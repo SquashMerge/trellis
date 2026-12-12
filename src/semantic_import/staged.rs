@@ -708,12 +708,11 @@ fn decode_reserved_claim(
 
 /// Parsed claims belong to one document/pass, not to the native cache or a cursor page.
 /// A delta join's copy scan (#1656): the symbols whose global facts the documents the delta
-/// does not inherit may change, charged to the live budget. Captured discovery loads every
+/// does not inherit may change, held within the scan's own allowance. Captured discovery loads every
 /// document's claims; a candidate (a `delta_copies` row) any of whose claims names one of the
 /// symbols is dropped there, and settled.
 struct DeltaScan {
     symbols: HashSet<String>,
-    _reservation: Reservation,
 }
 
 impl DeltaScan {
@@ -2147,36 +2146,32 @@ impl StagedJoin<'_> {
     /// inherited documents whose head tuples `join_staged` staged in `delta_copies`; the
     /// symbols are those whose discovery rows the documents the delta does not inherit can
     /// change: each symbol their claims (base and delta copies) give presence to. The symbol
-    /// set is charged to the live budget for as long as discovery holds it; a set that does not
-    /// fit copies nothing. Returns whether the scan runs.
+    /// set is held within the scan's own allowance, apart from the batch's budgets; a set past
+    /// it copies nothing. Returns whether the scan runs.
     fn prepare_copies(&self) -> Result<bool> {
         let conn = self.conn();
         if self.copies_disqualified()? {
             return Ok(false);
         }
-        conn.execute(
-            "INSERT OR IGNORE INTO delta_prior_symbols SELECT DISTINCT c.symbol FROM claims c \
-             JOIN coverage v ON v.source_ord=c.source_ord \
-             WHERE v.inherited=0 AND c.symbol IS NOT NULL AND substr(c.symbol,1,6)<>'local '",
-            [],
-        )?;
-        let mut reservation = self.ctx.live.reserve(0)?;
+        // The set is optional work: it is held against the scan's own allowance, never the
+        // batch's live budget, and a set past that allowance copies nothing.
+        let allowance = crate::semantic_batch::delta::scan_allowance();
+        let mut held = 0u64;
         let mut symbols = HashSet::new();
         let mut statement = conn.prepare("SELECT symbol FROM delta_prior_symbols")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             self.ctx.check_cancel()?;
             let symbol = row.get_ref(0)?.as_str()?;
-            let bytes = sizes::sum(&[sizes::map_entries::<String, ()>(1)?, sizes::text(symbol)])?;
-            if reservation.grow(bytes).is_err() {
+            held = held
+                .saturating_add(sizes::map_entries::<String, ()>(1)?)
+                .saturating_add(sizes::text(symbol));
+            if held > allowance {
                 return Ok(false);
             }
             symbols.insert(symbol.to_owned());
         }
-        *self.ctx.delta_scan.borrow_mut() = Some(DeltaScan {
-            symbols,
-            _reservation: reservation,
-        });
+        *self.ctx.delta_scan.borrow_mut() = Some(DeltaScan { symbols });
         Ok(true)
     }
 
@@ -2269,12 +2264,13 @@ impl StagedJoin<'_> {
                 return Ok(());
             };
             after = ord;
-            let _decoded = self.ctx.live.reserve(sizes::sum(&[
-                sizes::text(&record),
-                sizes::text(&bases),
-                sizes::text(&language),
-                sizes::text(&path),
-            ])?)?;
+            // Each record is decoded within the scan's own allowance; one past it is settled.
+            if sizes::sum(&[sizes::text(&record), sizes::text(&bases)])?
+                > crate::semantic_batch::delta::scan_allowance()
+            {
+                conn.execute("DELETE FROM delta_copies WHERE source_ord=?1", [ord])?;
+                continue;
+            }
             let document = native::DocumentKey {
                 source_set_id: self.captured.source_set_id().to_owned(),
                 language,
@@ -2337,7 +2333,6 @@ impl StagedJoin<'_> {
             return Ok(false);
         };
         self.ctx.check_cancel()?;
-        let _decoded = self.ctx.live.reserve(sizes::text(&record))?;
         let record: SettlementRecord =
             serde_json::from_str(&record).context("settlement record")?;
         self.ctx.row("w_docs")?;
@@ -3317,6 +3312,8 @@ fn stage_copy_candidates(
         return Ok(());
     };
     if captured_pin != destination || parts.reimport_destination.is_some() {
+        // No scan bounds this join's changes: every inherited document is affected.
+        conn.execute("INSERT OR IGNORE INTO delta_prior_unknown VALUES(1)", [])?;
         return Ok(());
     }
     let mut inherited = |language: &str, path: &str| -> Result<bool> {
@@ -3332,6 +3329,14 @@ fn stage_copy_candidates(
         conn.execute("INSERT OR IGNORE INTO delta_prior_unknown VALUES(1)", [])?;
         return Ok(());
     }
+    // The delta copies' presence symbols join the base copies' before the join starts, so
+    // the scan's stage writes are not the join's output.
+    conn.execute(
+        "INSERT OR IGNORE INTO delta_prior_symbols SELECT DISTINCT c.symbol FROM claims c \
+         JOIN coverage v ON v.source_ord=c.source_ord \
+         WHERE v.inherited=0 AND c.symbol IS NOT NULL AND substr(c.symbol,1,6)<>'local '",
+        [],
+    )?;
     // One inherited document at a time, by source ordinal.
     let mut after = -1i64;
     let mut next = || -> Result<Option<(String, String)>> {

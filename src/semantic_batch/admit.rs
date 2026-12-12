@@ -600,7 +600,7 @@ impl Passes<'_> {
                 self.cancel,
             ) {
                 Ok(Some(_)) => return Ok(()),
-                Ok(None) => self.budget.check()?,
+                Ok(None) => {}
                 Err(error) => {
                     return Err(sink
                         .take_fault()

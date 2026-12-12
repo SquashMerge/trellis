@@ -48,8 +48,10 @@ holds in the import and in every later settlement of the delta's effective batch
 (#1665).
 
 When the delta's join cannot bound what it changed, every inherited document is affected. That is
-when any of the "nothing is copied" conditions below holds, or when the symbol set does not fit
-the batch's live budget. Unaffected settled documents keep the R1 rule.
+when any of the "nothing is copied" conditions above holds, or when the copy analysis does not
+finish within its own allowance. The copy analysis is the old-presence read and the symbol set.
+That analysis is optional work, kept apart from the batch's admission and join budgets, so it
+never fails a delta that fits them. Unaffected settled documents keep the R1 rule.
 
 **What a copy records.** A copied document's freshness is computed as for a settled one, by the
 same rule, against the delta's capture N. Its coverage row is the head tuple's. It adds the same

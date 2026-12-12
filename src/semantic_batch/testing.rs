@@ -193,6 +193,20 @@ pub(crate) fn run_before_delta_copy() {
     }
 }
 
+thread_local! {
+    static DELTA_SCAN_ALLOWANCE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets this thread's allowance for a delta's optional copy analysis (#1656); `None` restores
+/// the production allowance.
+pub fn set_delta_scan_allowance(bytes: Option<u64>) {
+    DELTA_SCAN_ALLOWANCE.with(|cell| cell.set(bytes));
+}
+
+pub(crate) fn delta_scan_allowance() -> Option<u64> {
+    DELTA_SCAN_ALLOWANCE.with(std::cell::Cell::get)
+}
+
 /// What staged joins on this thread settled and copied since the last call (#1656).
 pub fn take_settled_documents() -> SettledDocuments {
     SETTLEMENTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))

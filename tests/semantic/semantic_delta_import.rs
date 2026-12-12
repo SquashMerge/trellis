@@ -352,6 +352,14 @@ impl World {
     }
 
     fn stage(&self, run: &Run) -> anyhow::Result<trellis::semantic_batch::AdmittedBatch> {
+        self.stage_with(run, &BatchLimits::PRODUCTION)
+    }
+
+    fn stage_with(
+        &self,
+        run: &Run,
+        limits: &BatchLimits,
+    ) -> anyhow::Result<trellis::semantic_batch::AdmittedBatch> {
         let input =
             StageInput::generated(&self.root, GenerationOrigin::TrellisRun, &run.id, &run.dir)?;
         let request = format!("request-{}", run.id);
@@ -364,7 +372,7 @@ impl World {
             },
             &run.descriptor,
             &run.sha,
-            &BatchLimits::PRODUCTION,
+            limits,
             &mut BatchCounters::default(),
             &self.cancel,
         )
@@ -372,9 +380,21 @@ impl World {
 
     fn publish_admitted(
         &self,
-        mut admitted: trellis::semantic_batch::AdmittedBatch,
+        admitted: trellis::semantic_batch::AdmittedBatch,
     ) -> anyhow::Result<IndexPin> {
-        let limits = BatchLimits::PRODUCTION;
+        self.publish_admitted_with(admitted, BatchLimits::PRODUCTION)
+    }
+
+    /// Stages and joins `run` under `limits`, then publishes it.
+    fn import_with(&self, run: &Run, limits: BatchLimits) -> anyhow::Result<IndexPin> {
+        self.publish_admitted_with(self.stage_with(run, &limits)?, limits)
+    }
+
+    fn publish_admitted_with(
+        &self,
+        mut admitted: trellis::semantic_batch::AdmittedBatch,
+        limits: BatchLimits,
+    ) -> anyhow::Result<IndexPin> {
         let joined = join_staged(
             &mut admitted,
             &self.store,
@@ -829,6 +849,83 @@ fn a_rejoin_after_an_affected_delta_keeps_its_documents_off_their_base_keys() {
     assert!(!calls.is_empty());
     for call in calls {
         assert_eq!(call.resolution, SemanticResolution::External, "{call:?}");
+    }
+}
+
+/// The wholly-replaced-artifact world of `a_wholly_replaced_base_artifact_...`, with its base
+/// imported and y.js edited; returns the world and the delta to import.
+fn replaced_artifact_world() -> (World, Run) {
+    let world = world_of(
+        &[
+            ("src/x.js", "function main(){ shared(); }\n"),
+            ("src/y.js", "// shares shared\nfunction other(){ }\n"),
+            ("src/z.js", "function zed(){ }\n"),
+        ],
+        "javascript",
+    );
+    world
+        .import(&split(&world, world.full(), &["src/y.js"]))
+        .unwrap();
+    world.edit(&[("src/y.js", Some("function other(){ }\n"))]);
+    let delta = world.delta(&["src/y.js"]);
+    (world, delta)
+}
+
+/// #1656: the copy analysis is optional. Past its own allowance (here none), the delta still
+/// imports, settles every document, copies nothing and equals FULL.
+#[test]
+fn a_copy_analysis_past_its_allowance_copies_nothing() {
+    let (world, delta) = replaced_artifact_world();
+    testing::set_delta_scan_allowance(Some(0));
+    let _ = testing::take_settled_documents();
+    let imported = world.import(&delta);
+    testing::set_delta_scan_allowance(None);
+    let pin = imported.unwrap();
+    let work = testing::take_settled_documents();
+    assert!(work.copied.is_empty(), "{work:?}");
+    assert_eq!(work.settled, keys(&["src/x.js", "src/y.js", "src/z.js"]));
+    let full = world.import(&world.full()).unwrap();
+    testing::delta_equals_full((&world.store, pin), (&world.store, full), STUB).unwrap();
+}
+
+/// #1656: under tightened admission and join limits, the copy analysis never makes a delta
+/// fail that imports without it (allowance none). It may let one through that fails without
+/// it, since a copy skips its document's settlement.
+#[test]
+fn the_copy_analysis_never_fails_a_delta_the_batch_fits() {
+    type Field = fn(&mut BatchLimits) -> &mut u64;
+    let fields: [(&str, Field); 5] = [
+        ("candidates", |l| &mut l.candidates),
+        ("wire_fields", |l| &mut l.wire_fields),
+        ("unit_expansion_bytes", |l| &mut l.unit_expansion_bytes),
+        ("staged_rows", |l| &mut l.staged_rows),
+        ("lookup_steps", |l| &mut l.lookup_steps),
+    ];
+    let attempt = |limits: BatchLimits, allowance: Option<u64>| {
+        let (world, delta) = replaced_artifact_world();
+        testing::set_delta_scan_allowance(allowance);
+        let imported = world.import_with(&delta, limits);
+        testing::set_delta_scan_allowance(None);
+        imported.is_ok()
+    };
+    for (name, field) in fields {
+        let mut outcomes = BTreeSet::new();
+        for shift in (2..=20).step_by(2) {
+            let mut limits = BatchLimits::PRODUCTION;
+            *field(&mut limits) = 1u64 << shift;
+            let without = attempt(limits.clone(), Some(0));
+            let with = attempt(limits, None);
+            assert!(
+                with || !without,
+                "{name} = 2^{shift}: imports without the copy analysis, fails with it"
+            );
+            outcomes.insert(without);
+        }
+        assert_eq!(
+            outcomes.len(),
+            2,
+            "{name}: the sweep must include a limit the delta fits and one it does not"
+        );
     }
 }
 
