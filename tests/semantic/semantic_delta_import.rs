@@ -38,11 +38,17 @@ const STUB: &str = "trellis-synthetic-scip";
 const SETTINGS: &str = "5e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e77";
 
 /// The stub's SCIP for one JavaScript document: each `NAME(...){` (a function or a class
-/// method) defines `pkg NAME.`, and each other `NAME(` uses it. Output depends only on the
-/// document's own text, so an unchanged document has the same output in every run.
+/// method) defines `pkg NAME.`, and each other `NAME(` uses it. A `// shares NAME` line gives
+/// only symbol information for `pkg NAME.`, as a producer claiming another document's key does
+/// (#1611). Output depends only on the document's own text, so an unchanged document has the
+/// same output in every run.
 fn doc_spec(path: &str, text: &str) -> DocSpec {
     let mut doc = DocSpec::new(path);
     for (line, content) in text.lines().enumerate() {
+        if let Some(name) = content.strip_prefix("// shares ") {
+            doc = doc.symbol(&format!("pkg {name}."), 17, &[]);
+            continue;
+        }
         let line = line as i32;
         let bytes = content.as_bytes();
         let trimmed = content.trim_start();
@@ -308,6 +314,7 @@ impl World {
                         ),
                         snapshot: false,
                         delta,
+                        nested: None,
                     },
                 )
             })
@@ -448,6 +455,7 @@ fn record(id: &str, trust: TrustProfile, settings: Option<&str>) -> RunRecord {
         resident: None,
         coverage: None,
         build_output_omitted: None,
+        nested_roots: None,
     }
 }
 
@@ -561,6 +569,51 @@ fn inherited_documents_reuse_base_payloads_by_key() {
     assert_ne!(delta_a, base_a);
     assert_eq!(delta_a_batch, selected.batch_id);
     assert_eq!(world.payload(pin, "src/b.js").1, selected.batch_id);
+}
+
+/// #1611 over an inherited document: x.js defines `dup` and y.js also gives its symbol
+/// information, so the base artifact shares the key; x.js has no dependency on y.js. Renaming `beta` misses x.js's base payload, so the delta keys x.js's payload, which
+/// leaves `dup` out. Deleting y.js then restores `dup` in x.js through S's FULL over the
+/// effective batch: the base's retained shared claims decide x.js's restored keys for either
+/// candidate batch, so the delta's earlier payload is not reused (the in-S oracle checks hits).
+#[test]
+fn an_inherited_document_restores_a_shared_key_without_reusing_its_suppressed_payload() {
+    let world = world_of(
+        &[
+            ("src/b.js", "function beta(){ }\n"),
+            ("src/x.js", "function dup(){ beta(); }\n"),
+            ("src/y.js", "// shares dup\nfunction other(){ }\n"),
+        ],
+        "javascript",
+    );
+    world.import(&world.full()).unwrap();
+    world.edit(&[("src/b.js", Some("function beta2(){ }\n"))]);
+    let delta = world.delta(&["src/b.js"]);
+    let pin = world.import(&delta).unwrap();
+    let selected = world
+        .store
+        .selected_batch_for_tests(pin, STUB)
+        .unwrap()
+        .unwrap();
+    let (suppressed, batch) = world.payload(pin, "src/x.js");
+    assert_eq!(batch, selected.batch_id);
+    let dup = |pin| {
+        world
+            .store
+            .semantic_at(pin)
+            .unwrap()
+            .symbols
+            .iter()
+            .any(|row| row.key.symbol == "pkg dup.")
+    };
+    assert!(!dup(pin));
+    world
+        .store
+        .update_semantic_test_hooks_for_tests(|hooks| hooks.full_oracle = true);
+    world.edit(&[("src/y.js", None)]);
+    let head = world.head();
+    assert!(dup(head));
+    assert_ne!(world.payload(head, "src/x.js").0, suppressed);
 }
 
 // ---------------------------------------------------------------------------------------------

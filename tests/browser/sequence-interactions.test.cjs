@@ -218,6 +218,22 @@ test("#907: a branch around an arrow is an alt frame, an arm an opt frame, and a
   assert.deepEqual(await page.locator("#sequence-diagram .pele-frame .pele-frame-kind").allTextContents(), ["opt", "alt"]);
 });
 
+test("Sequence outlines use the message stroke while guides keep the decorative stroke", async () => {
+  const result = await render(enqueueView());
+  assert.equal(result.status, "rendered", result.reason);
+  const svg = page.locator("#sequence-diagram svg.trellis-pele");
+  const strokes = selector => svg.locator(selector).evaluateAll(nodes => [...new Set(nodes.map(node => getComputedStyle(node).stroke))]);
+  const [control] = await strokes(".pele-edges");
+  const [decorative] = await strokes(".pele-lifeline");
+  assert.ok(control && control !== "none" && decorative && decorative !== "none");
+  assert.notEqual(control, decorative);
+  for (const selector of [".pele-actor > rect", ".pele-note > rect", ".pele-activation", '.pele-frame > rect:not([stroke="none"])']) {
+    assert.deepEqual(await strokes(selector), [control], selector);
+  }
+  assert.deepEqual(await strokes(".pele-frame-alt > path[stroke-dasharray]"), [decorative]);
+  assert.deepEqual(await strokes(".pele-frame text"), ["none"], "frame text stays unoutlined");
+});
+
 test("a nested chain starts on its callee's column and returns before its caller does", async () => {
   assert.equal((await render(coordinateView())).status, "rendered");
   const inbox = await box(actor("Inbox")), frame = await box(actor("FrameWindow")), mcp = await box(actor("mcp"));

@@ -9,6 +9,13 @@ import { createRequire } from "node:module";
 const require = createRequire(new URL("./mcp/package.json", import.meta.url));
 const { ListToolsResultSchema, ListPromptsResultSchema, GetPromptResultSchema } = require("@modelcontextprotocol/sdk/types.js");
 const tools = JSON.parse(readFileSync(new URL("./fixtures/mcp/catalog.json", import.meta.url)));
+// #1645: a published full schema inlines each definition wherever that is smaller (every one
+// used once, for example), so a test names where a definition sits by its JSON pointer.
+const at = (schema, pointer) => pointer.split("/").slice(1).reduce((node, key) => node[key], schema);
+const SYMBOL = "/oneOf/0/properties/data/properties/symbols/items/anyOf/0";
+const SEARCH_HIT = "/oneOf/0/properties/data/properties/hits/items/anyOf/0";
+const SEARCH_INDEX = "/oneOf/0/properties/data/properties/searchIndex";
+const CALL_ITEM = "/oneOf/0/properties/data/properties/calls/items";
 
 test("the MCP catalog is a valid tools/list result for the MCP SDK", () => {
   for (const result of [{ tools }, { resultType: "complete", ttlMs: 0, cacheScope: "private", tools }]) {
@@ -32,7 +39,7 @@ test("the default envelope catalog is a valid tools/list result for the MCP SDK"
     assert.ok(parsed.success, JSON.stringify(parsed.error?.issues));
   }
   const defaults = tools.filter(tool => tool.name !== "trellis_read_source");
-  assert.equal(envelopes.length, 14);
+  assert.equal(envelopes.length, 15);
   assert.deepEqual(envelopes.map(tool => tool.name), defaults.map(tool => tool.name));
   envelopes.forEach((envelope, index) => {
     const { outputSchema, ...rest } = envelope;
@@ -53,13 +60,34 @@ test("the default envelope catalog is a valid tools/list result for the MCP SDK"
   });
 });
 
+// `trellis mcp --tools explore` (#1584): one tool, with a small advertised envelope.
+const explore = JSON.parse(readFileSync(new URL("./fixtures/mcp/explore-catalog.json", import.meta.url)));
+
+test("the explore catalog is a valid one-tool tools/list result for the MCP SDK", () => {
+  for (const result of [{ tools: explore }, { resultType: "complete", ttlMs: 0, cacheScope: "private", tools: explore }]) {
+    const parsed = ListToolsResultSchema.safeParse(result);
+    assert.ok(parsed.success, JSON.stringify(parsed.error?.issues));
+  }
+  assert.deepEqual(explore.map(tool => tool.name), ["trellis_explore"]);
+  assert.ok(!tools.some(tool => tool.name === "trellis_explore"));
+  const [entry] = explore;
+  assert.ok(Buffer.byteLength(JSON.stringify(entry)) <= 3072);
+  const text = JSON.stringify(entry.outputSchema);
+  for (const keyword of ["$defs", "$ref", "oneOf", "anyOf", "allOf", "additionalProperties"]) {
+    assert.ok(!text.includes(`"${keyword}"`), keyword);
+  }
+  assert.deepEqual(Object.keys(entry.outputSchema.properties.data.properties).sort(),
+    ["candidates", "omitted", "page", "resolved", "sections"]);
+  assert.ok("basis" in entry.outputSchema.properties);
+});
+
 test("find and declaration schemas require closed declaration roles", () => {
-  for (const [toolName, definitionName] of [
-    ["trellis_find_symbols", "Symbol"],
-    ["trellis_search_symbols", "SearchHit"],
-    ["trellis_declaration", "Declaration"],
+  for (const [toolName, pointer] of [
+    ["trellis_find_symbols", SYMBOL],
+    ["trellis_search_symbols", SEARCH_HIT],
+    ["trellis_declaration", "/oneOf/0/properties/data/properties/declaration"],
   ]) {
-    const definition = tools.find(tool => tool.name === toolName).outputSchema.$defs[definitionName];
+    const definition = at(tools.find(tool => tool.name === toolName).outputSchema, pointer);
     assert.deepEqual(definition.properties.role.enum, ["test", "production"]);
     assert.ok(definition.required.includes("role"));
     assert.equal(definition.additionalProperties, false);
@@ -76,33 +104,128 @@ test("architecture prompt messages and catalog use SDK prompt shapes", () => {
   for (const result of [{messages}, {resultType: "complete", messages}]) {
     assert.ok(GetPromptResultSchema.safeParse(result).success);
   }
-  assert.equal(tools.length, 15);
+  assert.equal(tools.length, 16);
   assert.ok(!tools.some(tool => tool.name === "trellis_propose_rules"));
 });
 
 // Draft 2020-12 is the advertised wire schema, rather than an SDK-only shape check.
 const Ajv2020 = require("ajv/dist/2020.js").default;
 const ajv = new Ajv2020({ strict: false });
+const compileAt = (schema, pointer) => ajv.compile({ ...at(schema, pointer), $defs: schema.$defs });
 const search = tools.find(tool => tool.name === "trellis_search_symbols");
 
-test("the opt-in fifteen-tool order and describe version are explicit", () => {
+test("the opt-in sixteen-tool order and describe version are explicit", () => {
   assert.deepEqual(tools.map(tool => tool.name), [
     "trellis_workspace_describe", "trellis_find_symbols", "trellis_search_symbols",
     "trellis_declaration", "trellis_outgoing_calls", "trellis_incoming_calls",
     "trellis_read_source", "trellis_call_graph", "trellis_references", "trellis_rules_check",
     "trellis_rules_explain", "trellis_show", "trellis_endpoints", "trellis_rules_diff",
-    "trellis_rules_for",
+    "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 50);
+  assert.equal(describe.toolVersion.const, 58);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
-  const findSymbol = tools[1].outputSchema.$defs.Symbol;
-  const { rank, matchedBy, ...symbolFields } = search.outputSchema.$defs.SearchHit.properties;
+  const findSymbol = at(tools[1].outputSchema, SYMBOL);
+  const hit = at(search.outputSchema, SEARCH_HIT);
+  const { rank, matchedBy, ...symbolFields } = hit.properties;
   assert.deepEqual(symbolFields, findSymbol.properties);
-  assert.deepEqual(search.outputSchema.$defs.SearchHit.required,
+  assert.deepEqual(hit.required,
     [...findSymbol.required, "rank", "matchedBy"]);
+});
+
+test("ranked metrics success and every failure branch are explicit", () => {
+  const { AjvJsonSchemaValidator } = require("@modelcontextprotocol/sdk/validation/ajv");
+  const sdk = new AjvJsonSchemaValidator();
+  const ranked = tools.find(tool => tool.name === "trellis_metrics");
+  const validate = sdk.getValidator(ranked.outputSchema);
+  const basis = { indexGeneration: "123e4567-e89b-42d3-a456-426614174000", indexRevision: 1 };
+  const row = {
+    sourceSetId: `source-set:v1:path-${"a".repeat(64)}`, language: "javascript", path: "a.js",
+    sid: `sid:v1:${"a".repeat(32)}`, range: { start: 0, end: 12 }, name: null,
+    kind: "anonymousFunction", role: "production", value: 0,
+  };
+  const success = {
+    schemaVersion: 1, requestId: "r", workspace: "/w", catchingUp: false, evidenceBasis: basis,
+    data: {
+      metricsVersion: "metrics:v1", ...basis, scope: "revision", app: null, sourceSetId: null,
+      path: null, role: "all", metric: "parameters", min: null, eligibleCount: 2,
+      crossingCount: 1, declarations: [row], page: { offset: 0, nextOffset: null, total: 1 },
+      partialFiles: [{ sourceSetId: row.sourceSetId, language: row.language, path: row.path,
+        reason: "syntax_error", range: { start: 0, end: 12 }, subtrees: 1 }],
+    },
+    warnings: [{ code: "syntaxOnly", message: "Structural evidence", provenanceId: null }],
+    partial: true, truncated: false, truncationReason: null,
+  };
+  assert.ok(validate(success).valid);
+  for (const field of Object.keys(success.data)) {
+    const bad = structuredClone(success);
+    delete bad.data[field];
+    assert.equal(validate(bad).valid, false, `missing data.${field}`);
+  }
+  for (const patch of [{ kind: "class" }, { value: -1 }, { value: 0.5 }, { extra: 1 },
+    { language: "unknown" }, { range: { start: 0 } }, { name: 1 }]) {
+    const bad = structuredClone(success);
+    Object.assign(bad.data.declarations[0], patch);
+    assert.equal(validate(bad).valid, false, JSON.stringify(patch));
+  }
+  const codes = ["invalid_request", "range_too_large", "unsupported_encoding", "revision_conflict",
+    "index_not_ready", "not_found", "too_many_requests", "deadline_exceeded", "rebuild_in_progress",
+    "root_changed", "store_unavailable", "checkout_capacity", "daemon_unavailable", "daemon_stopping",
+    "outcome_unknown", "input_bounds_exceeded", "invalid_rules", "bounded_work", "response_too_large",
+    "workspace_selection_failed", "building"];
+  assert.deepEqual(ranked.outputSchema.oneOf.at(-1).properties.error.properties.code.enum, codes);
+  for (const code of codes) {
+    const failure = {
+      schemaVersion: 1, requestId: "r", workspace: "/w", catchingUp: false,
+      error: { code, message: "m", retryable: false, currentBasis: null, currentContentHash: null },
+    };
+    if (code === "building") Object.assign(failure.error, {
+      retryable: true, currentBasis: basis, progress: { phase: "reading", completed: 0, total: 1 },
+      retryAfterMs: 250,
+    });
+    assert.ok(validate(failure).valid, code);
+    for (const field of ["code", "message", "retryable", "currentBasis", "currentContentHash"]) {
+      const bad = structuredClone(failure);
+      delete bad.error[field];
+      assert.equal(validate(bad).valid, false, `${code} missing ${field}`);
+    }
+    const bad = structuredClone(failure);
+    bad.error.diagnostic = { path: "repo text" };
+    assert.equal(validate(bad).valid, false, `${code} diagnostic`);
+    delete bad.error.diagnostic;
+    bad.error.progress = null;
+    if (code !== "building") assert.equal(validate(bad).valid, false, `${code} progress`);
+    else {
+      assert.ok(validate(bad).valid);
+      delete bad.error.retryAfterMs;
+      assert.equal(validate(bad).valid, false, "building requires retryAfterMs");
+    }
+  }
+  for (const code of ["rules_not_found", "cancelled", "other"]) {
+    assert.equal(validate({
+      schemaVersion: 1, requestId: "r",
+      error: { code, message: "m", retryable: false, currentBasis: null, currentContentHash: null },
+    }).valid, false, code);
+  }
+});
+
+test("ranked metrics selectors and numeric schema are closed", () => {
+  const input = ajv.compile(tools.find(tool => tool.name === "trellis_metrics").inputSchema);
+  const base = { schemaVersion: 1, metric: "loc" };
+  const sourceSetId = `source-set:v1:path-${"a".repeat(64)}`;
+  for (const extra of [{}, { app: "web" }, { min: 0, limit: 50, offset: 9007199254740991 },
+    ...["", "src", ".hidden/lib"].map(path => ({ scope: "directory", sourceSetId, path }))])
+    assert.ok(input({ ...base, ...extra }), JSON.stringify(input.errors));
+  for (const extra of [{ scope: "file" }, { scope: "directory" }, { sourceSetId }, { path: "" },
+    { scope: "directory", sourceSetId, path: "", app: "web" },
+    ...["/src", "a/../b", "a//b", "a/", "a\\b", "a:b"].map(path => ({ scope: "directory", sourceSetId, path })),
+    { min: -1 }, { min: 0.1 }, { min: 9007199254740992 }, { limit: 0 }, { limit: 51 },
+    { offset: null }, { role: "any" }, { aggregate: "sum" }])
+    assert.equal(input({ ...base, ...extra }), false, JSON.stringify(extra));
+  for (const field of Object.keys(tools.find(tool => tool.name === "trellis_metrics").inputSchema.properties))
+    assert.equal(input({ ...base, [field]: null }), false, field);
 });
 
 test("declaration advertises a boolean body opt-in and has a closed body schema", () => {
@@ -123,9 +246,7 @@ test("declaration advertises a boolean body opt-in and has a closed body schema"
 });
 
 test("describe configuration is optional, closed, and separate from query readiness", () => {
-  const schema = tools[0].outputSchema;
-  const validate = ajv.compile({ $schema: schema.$schema, $defs: schema.$defs,
-    $ref: "#/$defs/SearchAvailability" });
+  const validate = compileAt(tools[0].outputSchema, SEARCH_INDEX);
   const availability = { backend: "cpu", unavailableReason: "model_not_configured" };
   const configuration = {
     configFile: "/home/test/.config/trellis/config.toml", modelsDir: "/home/test/models",
@@ -152,8 +273,7 @@ test("describe configuration is optional, closed, and separate from query readin
   ]) {
     assert.equal(validate({ ...availability, configuration: invalid }), false);
   }
-  const validateReadiness = ajv.compile({ $schema: search.outputSchema.$schema,
-    $defs: search.outputSchema.$defs, $ref: "#/$defs/SearchIndexStatus" });
+  const validateReadiness = compileAt(search.outputSchema, SEARCH_INDEX);
   const readiness = { state: "unavailable", modelId: null, modelName: null, backend: "cpu",
     declarations: 1, embedded: 0, lexical: "complete", unavailableReason: "model_not_configured" };
   assert.ok(validateReadiness(readiness), JSON.stringify(validateReadiness.errors));
@@ -161,15 +281,22 @@ test("describe configuration is optional, closed, and separate from query readin
 });
 
 test("native coverage labels do not claim the selected semantic tier", () => {
+  const scope = "/properties/data/properties/scopeCoverage/items";
+  const languageStatus = {
+    trellis_workspace_describe: "/oneOf/0/properties/data/properties/languages/items",
+    trellis_find_symbols: `/oneOf/0${scope}`, trellis_search_symbols: `/oneOf/0${scope}`,
+    trellis_declaration: `/oneOf/1${scope}`, trellis_outgoing_calls: `/oneOf/1${scope}`,
+    trellis_incoming_calls: "/$defs/LanguageStatus", trellis_call_graph: `/oneOf/1${scope}`,
+  };
   for (const tool of tools) {
-    const schema = tool.outputSchema;
-    if (!schema.$defs?.LanguageStatus) continue;
-    const validate = ajv.compile({ $schema: schema.$schema, $defs: schema.$defs,
-      $ref: "#/$defs/LanguageStatus" });
+    if (!(tool.name in languageStatus)) continue;
+    const validate = compileAt(tool.outputSchema, languageStatus[tool.name]);
     const coverage = { selected: 2, complete: 1, partial: 1, failed: 0, unselected: 0 };
     const documentStatus = { olderBasis: 3, catchingUp: 1, needsReimport: 0 };
+    const opaqueSkips = { macroInvocation: 9, attributeItem: 2, macroDefinition: 0, other: 1 };
+    const sites = { bound: 90, unresolved: 3, noEvidence: 7, opaqueSkips };
     const semantic = { available: true, producerId: "rust-analyzer", freshness: "fresh",
-      coverage, note: null, reimport: null, documentStatus };
+      coverage, note: null, reimport: null, documentStatus, sites };
     if (tool.name === "trellis_workspace_describe") semantic.partialReasons = null;
     const status = { language: "rust", nativeCoverageTier: "syntax", coverage, semantic };
     assert.ok(validate(status), `${tool.name}: ${JSON.stringify(validate.errors)}`);
@@ -192,11 +319,20 @@ test("native coverage labels do not claim the selected semantic tier", () => {
       { ...reimport, extra: true }, { ...reimport, reason: "" }]) {
       assert.equal(validate({ ...status, semantic: { ...semantic, reimport: invalid } }), false, tool.name);
     }
+    // #1637: the site summary is required and closed, with counts by gap kind.
+    const { sites: ___, ...unsited } = semantic;
+    assert.equal(validate({ ...status, semantic: unsited }), false, tool.name);
+    const { noEvidence: ____, ...short } = sites;
+    for (const invalid of [short, { ...sites, total: 100 }, { ...sites, bound: -1 },
+      { ...sites, opaqueSkips: { ...opaqueSkips, other: "1" } },
+      { ...sites, opaqueSkips: { ...opaqueSkips, procMacro: 0 } }]) {
+      assert.equal(validate({ ...status, semantic: { ...semantic, sites: invalid } }), false, tool.name);
+    }
   }
   // The field rename must not rewrite item-level evidence semantics.
-  assert.deepEqual(tools[1].outputSchema.$defs.Symbol.properties.evidenceTier,
+  assert.deepEqual(at(tools[1].outputSchema, SYMBOL).properties.evidenceTier,
     { const: "syntax" });
-  assert.deepEqual(tools[4].outputSchema.$defs.CallItem.properties.evidenceTier.enum,
+  assert.deepEqual(at(tools[4].outputSchema, CALL_ITEM).properties.evidenceTier.enum,
     ["syntax", "semantic"]);
 });
 
@@ -217,10 +353,7 @@ test("search accepts only its closed public input", () => {
 });
 
 test("search status and rank membership definitions are closed", () => {
-  const defs = search.outputSchema.$defs;
-  const definition = name => ajv.compile({ $schema: search.outputSchema.$schema,
-    $defs: defs, $ref: `#/$defs/${name}` });
-  const validateStatus = definition("SearchIndexStatus");
+  const validateStatus = compileAt(search.outputSchema, SEARCH_INDEX);
   const status = { state: "unavailable", modelId: null, modelName: null, backend: null,
     declarations: 3, embedded: 0, lexical: "complete", unavailableReason: null };
   for (const backend of [null, "cpu", "metal"]) {
@@ -235,14 +368,15 @@ test("search status and rank membership definitions are closed", () => {
     delete missing[field];
     assert.equal(validateStatus(missing), false, field);
   }
-  const validateArms = ajv.compile(defs.SearchHit.properties.matchedBy);
+  const hit = at(search.outputSchema, SEARCH_HIT);
+  const validateArms = ajv.compile(hit.properties.matchedBy);
   for (const arms of [["lexical"], ["vector"], ["lexical", "vector"]]) {
     assert.ok(validateArms(arms));
   }
   for (const arms of [[], ["vector", "lexical"], ["lexical", "lexical"], ["other"]]) {
     assert.equal(validateArms(arms), false);
   }
-  const validateRank = ajv.compile(defs.SearchHit.properties.rank);
+  const validateRank = ajv.compile(hit.properties.rank);
   assert.ok(validateRank(1));
   for (const rank of [0, -1, 1.5, null]) assert.equal(validateRank(rank), false);
 });
@@ -255,6 +389,10 @@ test("call graph accepts only its closed, unclamped public input", () => {
   assert.ok(validate({ ...valid, depth: 0, maxNodes: 1, maxCalls: 0 }));
   assert.ok(validate({ ...valid, depth: 5, maxNodes: 150, maxCalls: 500, semanticProducerId: null }));
   assert.ok(validate({ ...valid, semanticProducerId: "scip-typescript" }));
+  assert.equal(graph.inputSchema.properties.direction.default, "callees");
+  for (const direction of ["callees", "callers"]) assert.ok(validate({ ...valid, direction }));
+  for (const direction of [null, "incoming", 1]) assert.equal(validate({ ...valid, direction }), false);
+  assert.match(graph.description, /which functions reach X within N calls\?/);
   for (const depth of [6, -1, 1.5, null, "2"]) assert.equal(validate({ ...valid, depth }), false, `depth ${depth}`);
   for (const maxNodes of [0, 151, 1.5, null, "2"]) assert.equal(validate({ ...valid, maxNodes }), false, `maxNodes ${maxNodes}`);
   for (const maxCalls of [-1, 501, 1.5, null, "2"]) assert.equal(validate({ ...valid, maxCalls }), false, `maxCalls ${maxCalls}`);
@@ -288,7 +426,7 @@ test("outgoing calls accept a closed includeExternal; incoming calls do not", ()
 // scope rows may be fewer than five but never none; the full shapes still validate.
 test("compact call items drop hints and labels; compact incoming keeps at least one scope row", () => {
   const outgoing = tools.find(tool => tool.name === "trellis_outgoing_calls").outputSchema;
-  const item = ajv.compile({ $defs: outgoing.$defs, $ref: "#/$defs/CallItem" });
+  const item = compileAt(outgoing, CALL_ITEM);
   const compact = {
     callId: `occ:v2:${"b".repeat(32)}`, ownerSyntaxId: `sid:v1:${"a".repeat(32)}`, ordinal: 0, doc: 0,
     lines: { start: 3, end: 3 }, range: { start: 40, end: 50 }, calleeRange: { start: 40, end: 43 },
@@ -311,7 +449,9 @@ test("compact call items drop hints and labels; compact incoming keeps at least 
   const counts = { selected: 2, complete: 2, partial: 0, failed: 0, unselected: 0 };
   const row = (language) => ({ language, nativeCoverageTier: "syntax", coverage: counts,
     semantic: { available: false, producerId: null, freshness: "unavailable", coverage: counts, note: null,
-      reimport: null, documentStatus: { olderBasis: 0, catchingUp: 0, needsReimport: 0 } } });
+      reimport: null, documentStatus: { olderBasis: 0, catchingUp: 0, needsReimport: 0 },
+      sites: { bound: 0, unresolved: 0, noEvidence: 4,
+        opaqueSkips: { macroInvocation: 0, attributeItem: 0, macroDefinition: 0, other: 0 } } } });
   const languages = ["java", "rust", "python", "javascript", "typescript"];
   assert.ok(scope([row("javascript")]), JSON.stringify(scope.errors));
   assert.ok(scope(languages.map(row)), JSON.stringify(scope.errors));
@@ -463,7 +603,7 @@ test("each tool's one failure schema accepts exactly the #864 failure shape", ()
     "trellis_endpoints", "trellis_rules_diff"];
   // #851: an `app` filter of these fails as the rules check does, and answers `building`
   // while the core builds (#1278).
-  const appFiltered = ["trellis_find_symbols", "trellis_search_symbols", "trellis_call_graph"];
+  const appFiltered = ["trellis_find_symbols", "trellis_search_symbols", "trellis_call_graph", "trellis_metrics"];
   // #1376: rules_for fails as the rules tools do, but reads no core, so never `building`.
   const rulesFor = ["trellis_rules_for"];
   // #930: every tool may answer `response_too_large` for a finished answer over the cap.
@@ -522,9 +662,10 @@ test("each tool's one failure schema accepts exactly the #864 failure shape", ()
       assert.equal(validate(failure).valid, want, `${tool.name} ${JSON.stringify(failure)}`);
     }
     // The root keeps one failure branch, last, and the old per-shape definitions are gone.
-    assert.deepEqual(tool.outputSchema.oneOf.at(-1), { $ref: "#/$defs/Failure" }, tool.name);
-    for (const gone of ["NoWorkspaceFailure", "AttemptedWorkspace", "ResolvedFailureCode", "BuildingError",
-      "LocatedRuleError"])
+    // #1645: the one `Failure` is written in place there.
+    assert.deepEqual(tool.outputSchema.oneOf.at(-1).required, ["schemaVersion", "requestId", "error"], tool.name);
+    for (const gone of ["Failure", "NoWorkspaceFailure", "AttemptedWorkspace", "ResolvedFailureCode",
+      "BuildingError", "LocatedRuleError"])
       assert.ok(!(gone in tool.outputSchema.$defs), `${tool.name} ${gone}`);
   }
   assert.ok(accepted > 2000, `${accepted} accepted failures`);
@@ -535,6 +676,7 @@ test("the app filter is a closed string on references, check, find, search, the 
   const sid = `sid:v1:${"a".repeat(32)}`;
   const base = {
     trellis_references: {}, trellis_rules_check: {}, trellis_endpoints: {},
+    trellis_metrics: { metric: "cognitive" },
     trellis_find_symbols: { query: "a" }, trellis_search_symbols: { query: "a" },
     trellis_call_graph: { symbolId: sid },
   };

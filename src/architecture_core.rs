@@ -413,6 +413,34 @@ impl ArchitectureCore {
             check,
         )
     }
+    pub(crate) fn incoming_references(
+        &self,
+        sources: &std::collections::BTreeSet<String>,
+        destinations: &std::collections::BTreeSet<String>,
+        test_features: &[String],
+        sample_limit: usize,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<Projection> {
+        self.references
+            .select_incoming(sources, destinations, test_features, sample_limit, check)
+    }
+
+    pub(crate) fn references_for_files(
+        &self,
+        sources: &std::collections::BTreeSet<String>,
+        test_features: &[String],
+        sample_limit: usize,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<Projection> {
+        self.references.select_files(
+            sources,
+            test_features,
+            sample_limit,
+            self.site_rules(),
+            check,
+        )
+    }
+
     /// The rules part for exactly this file.
     pub(crate) fn rules(&self, config: &Config) -> Result<&RulesBase> {
         match &self.rules {
@@ -1768,12 +1796,25 @@ impl ArchitectureCore {
                 .collect(),
             Err(error) => failure(error),
         });
-        let app_candidates = match app_candidates {
-            Ok(crate::apps::Candidates { manifests }) => manifests
-                .iter()
-                .map(|(path, outcome)| json!([path, format!("{outcome:?}")]))
-                .collect(),
-            Err(error) => failure(error),
+        let (app_candidates, nested_candidates) = match app_candidates {
+            Ok(crate::apps::Candidates {
+                manifests,
+                within,
+                nested,
+            }) => (
+                manifests
+                    .iter()
+                    .map(|(path, outcome)| json!([path, format!("{outcome:?}")]))
+                    .collect::<serde_json::Value>(),
+                json!([
+                    within,
+                    nested
+                        .iter()
+                        .map(|candidate| format!("{candidate:?}"))
+                        .collect::<Vec<_>>(),
+                ]),
+            ),
+            Err(error) => (failure(error), serde_json::Value::Null),
         };
         let interfaces = interfaces.as_ref().map(|interfaces| match interfaces {
             Ok(crate::interfaces::Extraction {
@@ -1799,6 +1840,7 @@ impl ArchitectureCore {
             "rules": rules,
             "metrics": metrics,
             "appCandidates": app_candidates,
+            "nestedAppCandidates": nested_candidates,
             "interfaces": interfaces,
             "dependencies": dependencies.canonical(),
             "specifiers": specifiers
@@ -2007,6 +2049,8 @@ fn detected_apps(candidates: &crate::apps::Candidates) -> usize {
         .iter()
         .filter(|(_, outcome)| matches!(outcome, crate::apps::Outcome::App(_)))
         .count()
+        // #1569: each nested app candidate may be an app.
+        + candidates.nested.len()
 }
 
 /// Metrics of the documents already read, in parallel. Each measured document advances

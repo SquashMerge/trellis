@@ -164,16 +164,66 @@ pub struct CallSemantic {
 }
 
 impl CallSemantic {
+    pub(crate) fn fresh_direct_target(&self) -> Option<&str> {
+        engine::fresh_direct_target(
+            self.boundary_reason,
+            self.effective_freshness,
+            self.target_id.as_deref(),
+        )
+    }
+
     /// #724: a fresh binding the graph would traverse directly (`boundaryReason:"none"`)
     /// whose located target is not `selected`. A dispatch boundary, a stale or possibly
     /// stale binding and a binding without a located target never qualify.
     pub fn bound_elsewhere(&self, selected: &str) -> bool {
-        self.boundary_reason == BoundaryReason::None
-            && self.effective_freshness == sem::Freshness::Fresh
-            && self
-                .target_id
-                .as_deref()
-                .is_some_and(|target| target != selected)
+        self.fresh_direct_target()
+            .is_some_and(|target| target != selected)
+    }
+}
+
+/// #994 (owner ruling 2026-11-26): what an incoming caller's selected binding says about the
+/// selected declaration. The tests apply in this order: proven here (the #724 test with the
+/// located target equal to `selected`), a declared target of `selected` without proof, any
+/// other declared target, else none (no binding, or an ambiguous or unresolved one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingMatch {
+    BoundHere,
+    PointsHere,
+    PointsElsewhere,
+    NoTarget,
+}
+
+impl BindingMatch {
+    pub const ALL: [Self; 4] = [
+        Self::BoundHere,
+        Self::PointsHere,
+        Self::PointsElsewhere,
+        Self::NoTarget,
+    ];
+
+    pub fn of(bound: Option<&CallSemantic>, selected: &str) -> Self {
+        let Some(bound) = bound else {
+            return Self::NoTarget;
+        };
+        if bound.fresh_direct_target() == Some(selected) {
+            return Self::BoundHere;
+        }
+        match &bound.binding.declared_target {
+            Some(sem::Target::Internal { syntax_id, .. }) if syntax_id == selected => {
+                Self::PointsHere
+            }
+            Some(_) => Self::PointsElsewhere,
+            None => Self::NoTarget,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BoundHere => "boundHere",
+            Self::PointsHere => "pointsHere",
+            Self::PointsElsewhere => "pointsElsewhere",
+            Self::NoTarget => "noTarget",
+        }
     }
 }
 
@@ -227,7 +277,43 @@ pub(super) struct SemanticCalls<'a> {
     selected: &'a ReadRevision,
     pub selection: ProducerSelection,
     tuples: BTreeMap<(String, String), Option<i64>>,
+    /// #1638: per document, the selected tuple `certainly_external` may read, or `None` when
+    /// it cannot select a binding there.
+    external_documents: BTreeMap<(String, String), Option<std::rc::Rc<ExternalDocument<'a>>>>,
+    /// #1638: documents whose selected tuple the full per-call reader has read and validated in
+    /// this scan, and bases whose lookup dependencies the shortcut has validated.
+    validated_documents: BTreeSet<(String, String)>,
+    /// #1638: (document, basis) pairs whose proofs the full per-call reader has decoded in this
+    /// scan. The shortcut decides a call only when every basis its proofs use is in here.
+    validated_bases: BTreeSet<(String, String, i64)>,
     locate: Locate<'a>,
+}
+
+/// #1638: every binding row of one call in a payload: the whole stored row (columns 0 to 28, as
+/// `semantic_call_binding_row` reads them), then its proof: basis (29), payload hash (30),
+/// evidence kind (31), derived raw proof ID (32), basis artifact hash, language and captured
+/// revision (33 to 35), capture (36), raw proof record kind and fact digest (37, 38), literal
+/// provenance ID (39), and whether the provenance row exists (40). The proof columns are NULL
+/// when the row has no provenance or basis. The rows come in no particular order: an `ORDER BY
+/// ordinal` would walk the payload's ordinal index instead of the `(payload_id, call_id)` one.
+const EXTERNAL_CALL_ROWS: &str = "SELECT b.*,
+        s.basis_id,pay.content_hash,p.evidence_kind,
+        CASE WHEN p.derived_from_provenance_id IS NULL THEN NULL ELSE lower(hex(p.derived_from_provenance_id)) END,
+        s.artifact_hash,s.language,s.captured_native_revision_id,p.capture_id,r.record_kind,r.fact_digest,
+        p.provenance_id,p.ordinal IS NOT NULL
+    FROM semantic_call_bindings b
+    LEFT JOIN semantic_provenance p ON p.payload_id=b.payload_id AND p.ordinal=b.provenance_ordinal
+    LEFT JOIN semantic_basis s ON s.payload_id=p.payload_id AND s.basis_id=p.basis_id
+    LEFT JOIN semantic_payloads pay ON pay.payload_id=p.payload_id
+    LEFT JOIN semantic_raw_proofs r ON r.capture_id=p.capture_id AND r.proof_id=p.derived_from_provenance_id
+    WHERE b.payload_id=?1 AND b.call_id=?2";
+/// #1638: what `certainly_external` reads once per document: the selected tuple's payload,
+/// projected as the per-call reader projects it (freshness, provenance IDs, target scope),
+/// and its producer.
+struct ExternalDocument<'a> {
+    payload: i64,
+    projection: semantic_payload::PayloadProjection<'a>,
+    producer: String,
 }
 
 impl<'a> SemanticCalls<'a> {
@@ -242,6 +328,9 @@ impl<'a> SemanticCalls<'a> {
             selected,
             selection,
             tuples: BTreeMap::new(),
+            external_documents: BTreeMap::new(),
+            validated_documents: BTreeSet::new(),
+            validated_bases: BTreeSet::new(),
             locate: Locate {
                 db,
                 selected,
@@ -288,6 +377,214 @@ impl<'a> SemanticCalls<'a> {
         let tuple = tuple.context(SelectedIntegrity("missing producer coverage tuple".into()))?;
         self.tuples.insert(key, Some(tuple));
         Ok(Some(tuple))
+    }
+
+    /// #1638: `true` only when [`Self::call`] would select a binding that declares an external
+    /// target, so `BindingMatch::of` is `PointsElsewhere` and the call is not bound elsewhere,
+    /// read with one keyed query instead of the whole per-call reader. It holds when the
+    /// document's selected tuple is complete or partial and every binding row `select_binding`
+    /// considers for the call (joined at this document, with a published proof) declares the
+    /// same external target, with no candidates: whichever row represents the call names that
+    /// target, and contradictory rows cannot occur. `false` decides nothing; ask [`Self::call`].
+    ///
+    /// The first call of each document is first read by [`Self::call`], which validates the
+    /// document's selected tuple and that call's proofs with all of the reader's checks; the
+    /// document is not used before the reader accepts it. Then every binding row of the call is
+    /// decoded by the tuple reader's own decoder
+    /// (`decode_semantic_call_binding`: join range, hash, kind, status and candidate IDs,
+    /// resolution, declared target, candidates, dispatch, possible dispatch, provenance ID), and
+    /// every proof gets the reader's checks: payload hash, evidence kind, basis language,
+    /// raw-proof link and freshness row (through the same payload projection). A call whose
+    /// proofs use a basis the reader has not yet decoded for this document is first read by
+    /// [`Self::call`] too, so no basis is trusted before the reader accepts it. Corruption fails typed
+    /// (`SelectedIntegrity`) and is never read as an omission.
+    pub(super) fn certainly_external(
+        &mut self,
+        call: &crate::native_records::Call,
+    ) -> Result<bool> {
+        let (language, path) = (&call.document.language, &call.document.path);
+        let Some(tuple) = self.tuple(language, path)? else {
+            return Ok(false);
+        };
+        let key = (language.to_owned(), path.to_owned());
+        let document = match self.external_documents.get(&key) {
+            Some(document) => document.clone(),
+            None => {
+                let document = self.external_document(call, tuple)?.map(std::rc::Rc::new);
+                self.external_documents.insert(key, document.clone());
+                document
+            }
+        };
+        let Some(document) = document else {
+            return Ok(false);
+        };
+        // The first call of each document goes through the full per-call reader, which reads and
+        // validates the document's selected tuple (producers, coverage and its roles, payload
+        // context) and the call's own proofs, with every check it has, ordinals included. A
+        // document the reader rejects therefore fails here, before any omission.
+        let key = (language.to_owned(), path.to_owned());
+        let read_by_reader = !self.validated_documents.contains(&key);
+        if read_by_reader {
+            self.call(call)?;
+            self.validated_documents.insert(key);
+        }
+        let mut bases = BTreeSet::new();
+        let db = self.db;
+        let encoded = id_codec::encode_occ(&call.id)
+            .context(SelectedIntegrity("invalid selected call ID".into()))?;
+        let projection = &document.projection;
+        let mut children = super::SemanticCallChildren::prepare(db)?;
+        let mut statement = db.prepare_cached(EXTERNAL_CALL_ROWS)?;
+        let mut rows = statement.query(params![document.payload, encoded])?;
+        let mut target = None;
+        let mut external = true;
+        while let Some(row) = rows.next()? {
+            // The binding row, decoded by the tuple reader's own decoder: join (document,
+            // revision, hash, range, kind, status, candidate IDs), resolution, declared target,
+            // candidates, dispatch and possible dispatch, and the row's provenance ID.
+            let stored = super::semantic_call_binding_row(row, projection)?;
+            let provenance = if row.get::<_, bool>(40)? {
+                projection.provenance_id_of(
+                    stored.provenance,
+                    row.get(39)?,
+                    row.get(32)?,
+                    row.get(31)?,
+                )?
+            } else {
+                // No provenance row: the reader's own read fails typed here.
+                projection.provenance_id(stored.provenance)?
+            };
+            let binding = super::decode_semantic_call_binding(
+                stored,
+                projection,
+                &projection.source_set,
+                &mut children,
+                provenance,
+            )?;
+            // Its proof, as `read_semantic_tuple_with_reasons` decodes it, including the reading
+            // revision's freshness for its basis.
+            let basis: Option<i64> = row.get(29)?;
+            let proven = basis.is_some();
+            if let Some(basis) = basis {
+                id_codec::decode_digest(&row.get::<_, Option<Vec<u8>>>(30)?.context(
+                    SelectedIntegrity(
+                        "incompatible_index: semantic payload without its content hash".into(),
+                    ),
+                )?)?;
+                semantic_enum::<sem::EvidenceKind>(row.get(31)?)?;
+                let artifact_hash: String = row.get(33)?;
+                semantic_enum::<sem::Language>(row.get(34)?)?;
+                let basis_revision: String = row.get(35)?;
+                super::semantic_derived_from(
+                    db,
+                    true,
+                    (row.get(36)?, row.get(32)?, row.get(37)?, row.get(38)?),
+                    &super::RawProofContext {
+                        language,
+                        path,
+                        producer_id: &document.producer,
+                        source_set: &projection.source_set,
+                        basis_revision: &basis_revision,
+                        artifact_hash: &artifact_hash,
+                    },
+                )?;
+                // Freshness does not decide the tag: an external target is `pointsElsewhere`
+                // whatever its freshness, and never proven bound elsewhere. Only its absence is
+                // corruption, as for the reader.
+                projection.freshness(basis)?;
+                bases.insert(basis);
+            }
+            // `select_binding` considers only this document's rows with a proof.
+            if !(proven && binding.join.anchor.document == *call.document) {
+                continue;
+            }
+            match binding.declared_target {
+                Some(declared @ sem::Target::External { .. })
+                    if binding.candidates.is_empty() && binding.possible_dispatch.is_empty() =>
+                {
+                    if target.get_or_insert_with(|| declared.clone()) != &declared {
+                        external = false;
+                    }
+                }
+                _ => external = false,
+            }
+        }
+        drop(rows);
+        drop(statement);
+        // A proof basis the full reader has not decoded for this document yet: the reader reads
+        // this call first, decoding that basis (every column, its lookup dependencies with their
+        // ordinals, its freshness), so the shortcut never trusts a basis the reader has not
+        // accepted. A damaged basis fails there, before any omission.
+        let unread = bases.iter().any(|basis| {
+            !self
+                .validated_bases
+                .contains(&(language.to_owned(), path.to_owned(), *basis))
+        });
+        if unread && !read_by_reader {
+            self.call(call)?;
+        }
+        for basis in bases {
+            self.validated_bases
+                .insert((language.to_owned(), path.to_owned(), basis));
+        }
+        Ok(external && target.is_some())
+    }
+
+    /// A document's selected tuple, read as [`Self::call`] reads it, when that tuple can select
+    /// a binding: selected, complete or partial, in the call's source set, with a payload.
+    fn external_document(
+        &self,
+        call: &crate::native_records::Call,
+        tuple: i64,
+    ) -> Result<Option<ExternalDocument<'a>>> {
+        let producer = self
+            .selection
+            .producer(&call.document.language)
+            .expect("selected tuple producer");
+        let projection = native_first::semantic_projection_for(
+            self.db,
+            self.selected.pin,
+            producer,
+            &call.document.language,
+            &call.document.path,
+        )?;
+        let basis_key = projection.map_or_else(
+            || self.selected.key.clone(),
+            |projection| semantic_pin_key(projection.semantic_basis_pin),
+        );
+        type Row = (String, String, bool, String, Option<i64>);
+        let row: Option<Row> = self
+            .db
+            .query_row(
+                "SELECT r.source_set_id,c.producer_id,c.selected,c.state,c.payload_id FROM semantic_coverage c JOIN native_revisions r ON r.id=c.revision_id WHERE c.tuple_id=?1 AND c.revision_id=?2",
+                params![tuple, basis_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((source_set, tuple_producer, selected, state, payload)) = row else {
+            return Ok(None);
+        };
+        if source_set != call.document.source_set_id
+            || !selected
+            || !matches!(state.as_str(), "complete" | "partial")
+        {
+            return Ok(None);
+        }
+        native_first::context::validate_tuple(self.db, &basis_key, producer, payload)?;
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        let projection = semantic_payload::project_payload(
+            self.db,
+            &basis_key,
+            tuple,
+            semantic_payload::FreshnessSource::Stored,
+        )?;
+        Ok(Some(ExternalDocument {
+            payload,
+            projection,
+            producer: tuple_producer,
+        }))
     }
 
     /// The selected binding of one measured call, or `None` for syntax-only evidence.
@@ -471,23 +768,23 @@ pub(super) fn status_semantics(
         status.stats.semantic_state = SemanticState::Unavailable;
         return Ok(());
     }
-    // Measured calls of each indexed language at this revision.
-    let languages = db
-        .prepare_cached(
-            "SELECT r.language,count(c.id) FROM revision_documents r
-             LEFT JOIN native_version_calls c ON c.vid=r.vid
-             WHERE r.revision_id=?1 GROUP BY r.language ORDER BY r.language",
-        )?
-        .query_map([&key], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
-        })?
-        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-    let mut languages = languages;
+    // Measured calls of each indexed language at this revision, from the per-version counts
+    // native publication stored (#1637), so the site summary partitions the same total.
+    let mut languages = measured_calls(db, &key)?
+        .into_iter()
+        .map(|(language, calls)| {
+            usize::try_from(calls)
+                .map(|calls| (language, calls))
+                .map_err(|_| SelectedIntegrity("invalid measured call count".into()).into())
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
     for language in reimports.keys() {
         languages.entry(language.clone()).or_insert(0);
     }
     let mut selected = BTreeSet::new();
     let mut notes: Vec<String> = Vec::new();
+    // Each language's site counts: head tuples, then older-basis documents (#1637).
+    let mut sites: BTreeMap<String, SiteCounts> = BTreeMap::new();
     for (language, calls) in languages {
         let producer = defaults.producer(&language).map(str::to_owned);
         let reimport = reimports.get(&language).cloned();
@@ -506,10 +803,15 @@ pub(super) fn status_semantics(
             external: 0,
             ambiguous: 0,
             unresolved: calls,
+            sites: Default::default(),
             coverage: None,
         };
         if let Some(producer) = producer {
             language_counts(db, &key, &producer, &mut row)?;
+            sites.insert(
+                row.language.clone(),
+                language_site_counts(db, &key, &producer, &row.language)?,
+            );
             selected.insert(producer);
         }
         if let Some(note) = &row.semantic_note
@@ -547,9 +849,26 @@ pub(super) fn status_semantics(
                 language.unresolved = language
                     .calls
                     .saturating_sub(language.internal + language.external + language.ambiguous);
+                sites
+                    .entry(language.language.clone())
+                    .or_default()
+                    .add(document_site_counts(
+                        db,
+                        &basis,
+                        &document.producer_id,
+                        &document.language,
+                        &document.path,
+                    )?)?;
             }
             language.documents.push(document);
         }
+    }
+    for row in &mut status.semantic_languages {
+        row.sites = sites
+            .get(&row.language)
+            .copied()
+            .unwrap_or_default()
+            .summary(row.calls as u64)?;
     }
     status.catching_up |= db.query_row(
         "SELECT EXISTS(SELECT 1 FROM semantic_pending_target WHERE revision_id=?1)",
@@ -609,6 +928,191 @@ fn pending_note(pending: &LanguagePending) -> String {
             reason: pending.reason.clone(),
         }),
     }
+}
+
+/// The measured calls of each language at revision `key`, by language name: the sum of the
+/// call counts native publication stored on each document version (#1637), one row per
+/// document rather than one per call.
+fn measured_calls(db: &Connection, key: &str) -> Result<BTreeMap<String, u64>> {
+    let mut statement = db.prepare_cached(
+        "SELECT r.language,total(v.call_count) FROM revision_documents r
+         JOIN document_versions v ON v.vid=r.vid
+         WHERE r.revision_id=?1 GROUP BY r.language ORDER BY r.language",
+    )?;
+    let rows = statement.query_map([key], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+    })?;
+    let mut calls = BTreeMap::new();
+    for row in rows {
+        let (language, total) = row?;
+        calls.insert(language, stored_total(total)?);
+    }
+    Ok(calls)
+}
+
+/// A `total()` of stored nonnegative counts, each at most 2^53-1, as an exact count. SQLite's
+/// integer `sum()` fails with a plain SQL error on overflow, which is not typed corruption, so
+/// these sums use the floating `total()`: exact while it stays within 2^53-1, because every
+/// partial sum of nonnegative values is at most the total. A total beyond that, or a negative
+/// or fractional one, cannot come from valid counts, so it is selected-index corruption, typed
+/// and rebuilt, like any other count the read rejects (#1637).
+pub(super) fn stored_total(total: f64) -> Result<u64> {
+    if (0.0..=MAX_SITE_COUNT as f64).contains(&total) && total.fract() == 0.0 {
+        Ok(total as u64)
+    } else {
+        Err(SelectedIntegrity("store_unavailable: semantic count total out of range".into()).into())
+    }
+}
+
+/// A payload's joined calls by outcome (#1637), as `[bound, unresolved]`: each call once,
+/// bound when any of its rows names a target (resolved, external or ambiguous), as the reader
+/// prefers such a row ([`engine::call_disposition`]), else unresolved. Rows that joined no
+/// call count nothing.
+pub(super) fn call_sites<'a>(bindings: impl IntoIterator<Item = &'a sem::CallBinding>) -> [u64; 2] {
+    let mut calls: BTreeMap<&str, bool> = BTreeMap::new();
+    for binding in bindings {
+        if let Some(call) = &binding.call_id {
+            *calls.entry(call.as_str()).or_default() |=
+                binding.resolution != sem::Resolution::Unresolved;
+        }
+    }
+    let bound = calls.values().filter(|bound| **bound).count() as u64;
+    [bound, calls.len() as u64 - bound]
+}
+
+/// The stored site counts of a tuple selection (#1637): its payloads' `[bound, unresolved]`
+/// calls and its partial tuples' unsupported occurrences by gap kind, in [`sem::GAP_KINDS`]
+/// order. Publication stored both, so a read sums one row per document.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SiteCounts {
+    calls: [u64; 2],
+    skips: [u64; 4],
+}
+
+impl SiteCounts {
+    /// Adds another selection's counts. Each combined count must stay a wire `UInt`, at most
+    /// 2^53-1, like each stored total: past that, the counts are typed corruption (#1637).
+    fn add(&mut self, other: SiteCounts) -> Result<()> {
+        for (total, part) in self
+            .calls
+            .iter_mut()
+            .chain(&mut self.skips)
+            .zip(other.calls.iter().chain(&other.skips))
+        {
+            *total = total
+                .checked_add(*part)
+                .filter(|sum| *sum <= MAX_SITE_COUNT)
+                .ok_or_else(|| {
+                    SelectedIntegrity("store_unavailable: semantic site counts out of range".into())
+                })?;
+        }
+        Ok(())
+    }
+
+    /// The language's site summary over `calls` measured calls. Stored counts that bind more
+    /// calls than were measured, or any count past 2^53-1, are selected-index corruption: the
+    /// read fails typed, never with numbers that do not partition the calls or fit the wire.
+    fn summary(self, calls: u64) -> Result<crate::model::SiteSummary> {
+        let [bound, unresolved] = self.calls;
+        if calls
+            .max(bound)
+            .max(unresolved)
+            .max(self.skips.into_iter().max().unwrap_or(0))
+            > MAX_SITE_COUNT
+        {
+            return Err(SelectedIntegrity(
+                "store_unavailable: semantic site counts out of range".into(),
+            )
+            .into());
+        }
+        let no_evidence = bound
+            .checked_add(unresolved)
+            .and_then(|seen| calls.checked_sub(seen))
+            .ok_or_else(|| {
+                SelectedIntegrity(
+                    "store_unavailable: semantic call site counts exceed the measured calls".into(),
+                )
+            })?;
+        let [macro_invocation, attribute_item, macro_definition, other] = self.skips;
+        Ok(crate::model::SiteSummary {
+            bound,
+            unresolved,
+            no_evidence,
+            opaque_skips: crate::model::GapOccurrences {
+                macro_invocation,
+                attribute_item,
+                macro_definition,
+                other,
+            },
+        })
+    }
+}
+
+/// The largest count a site summary carries: the wire `UInt` bound, 2^53-1.
+const MAX_SITE_COUNT: u64 = 9_007_199_254_740_991;
+
+/// The site counts summed over selected complete and partial tuples; `{path}` narrows them.
+const SITE_COUNTS: &str = "SELECT total(p.bound_calls),total(p.unresolved_calls),
+    total(CASE WHEN c.state='partial' THEN COALESCE(rp.macro_invocation,rt.macro_invocation) END),
+    total(CASE WHEN c.state='partial' THEN COALESCE(rp.attribute_item,rt.attribute_item) END),
+    total(CASE WHEN c.state='partial' THEN COALESCE(rp.macro_definition,rt.macro_definition) END),
+    total(CASE WHEN c.state='partial' THEN COALESCE(rp.other,rt.other) END)
+    FROM semantic_coverage c LEFT JOIN semantic_payloads p ON p.payload_id=c.payload_id
+    LEFT JOIN semantic_coverage_reasons rp ON rp.payload_id=c.payload_id
+    LEFT JOIN semantic_coverage_reasons rt ON rt.tuple_id=c.tuple_id
+    WHERE c.revision_id=?1 AND c.producer_id=?2 AND c.language=?3 AND c.selected=1
+      AND c.state IN ('complete','partial')";
+
+fn read_site_counts(
+    db: &Connection,
+    sql: &str,
+    values: impl rusqlite::Params,
+) -> Result<SiteCounts> {
+    let row: [f64; 6] = db.prepare_cached(sql)?.query_row(values, |row| {
+        Ok([
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+        ])
+    })?;
+    let mut counts = [0_u64; 6];
+    for (count, total) in counts.iter_mut().zip(row) {
+        *count = stored_total(total)?;
+    }
+    Ok(SiteCounts {
+        calls: [counts[0], counts[1]],
+        skips: [counts[2], counts[3], counts[4], counts[5]],
+    })
+}
+
+/// A language's site counts over the selected tuples at revision `key`: one row per
+/// document of the language, read through the tuple key's language range.
+fn language_site_counts(
+    db: &Connection,
+    key: &str,
+    producer: &str,
+    language: &str,
+) -> Result<SiteCounts> {
+    read_site_counts(db, SITE_COUNTS, params![key, producer, language])
+}
+
+/// One document's site counts at revision `key`, a point lookup on the tuple key: an
+/// older-basis document (#620) reads its basis tuple this way.
+fn document_site_counts(
+    db: &Connection,
+    key: &str,
+    producer: &str,
+    language: &str,
+    path: &str,
+) -> Result<SiteCounts> {
+    read_site_counts(
+        db,
+        &format!("{SITE_COUNTS} AND c.path=?4"),
+        params![key, producer, language, path],
+    )
 }
 
 /// One language's selected bindings and state under its producer.
@@ -674,8 +1178,8 @@ pub(super) fn coverage_summary(
                              AND COALESCE(rp.capped,rt.capped)=0 AND COALESCE(rp.omitted,rt.omitted)=0 AND COALESCE(rp.captured_diagnostics,rt.captured_diagnostics)=0),0),
                 coalesce(sum(COALESCE(rp.capped,rt.capped)),0), coalesce(sum(COALESCE(rp.omitted,rt.omitted)),0),
                 coalesce(sum(COALESCE(rp.captured_diagnostics,rt.captured_diagnostics)),0),
-                coalesce(sum(COALESCE(rp.macro_invocation,rt.macro_invocation)),0), coalesce(sum(COALESCE(rp.attribute_item,rt.attribute_item)),0),
-                coalesce(sum(COALESCE(rp.macro_definition,rt.macro_definition)),0), coalesce(sum(COALESCE(rp.other,rt.other)),0),
+                total(COALESCE(rp.macro_invocation,rt.macro_invocation)), total(COALESCE(rp.attribute_item,rt.attribute_item)),
+                total(COALESCE(rp.macro_definition,rt.macro_definition)), total(COALESCE(rp.other,rt.other)),
                 coalesce(sum(c.diagnostic='excluded_failed_by_producer'),0),
                 coalesce(sum(c.diagnostic='unmeasurable_source_anchor'),0),
                 coalesce(sum(c.diagnostic LIKE 'selected raw capture unavailable:%'),0)
@@ -701,8 +1205,9 @@ pub(super) fn coverage_summary(
             "partial" => {
                 let documents =
                     |index| -> rusqlite::Result<usize> { Ok(row.get::<_, i64>(index)? as usize) };
+                // Floating totals, checked exact, so an overflowing sum is typed (#1637).
                 let occurrences =
-                    |index| -> rusqlite::Result<u64> { Ok(row.get::<_, i64>(index)? as u64) };
+                    |index| -> Result<u64> { stored_total(row.get::<_, f64>(index)?) };
                 summary.partial += count;
                 summary.partial_reasons = PartialReasons {
                     native_gaps: documents(3)?,
@@ -1121,6 +1626,8 @@ pub struct LanguageTier {
     pub partial_reasons: Option<crate::model::SemanticCoverageSummary>,
     /// Set when the language has pending semantic evidence, from committed data only.
     pub pending: Option<LanguagePending>,
+    /// The language's measured calls by selected semantic evidence (#1637).
+    pub sites: crate::model::SiteSummary,
 }
 
 impl LanguageTier {
@@ -1194,8 +1701,11 @@ impl EvidenceResponse {
         let mut defaults = default_producers(&self.db, &selected.key)?;
         self.auto_run.relabel(&mut defaults);
         let reimports = super::semantic_retention::semantic_reimport_at(&self.db, &selected.key)?;
+        let calls = measured_calls(&self.db, &selected.key)?;
         let mut tiers: [LanguageTier; 5] = Default::default();
-        for (tier, language) in tiers.iter_mut().zip(MCP_LANGUAGES) {
+        // Site counts per language, head tuples then older-basis documents (#1637).
+        let mut sites = [SiteCounts::default(); 5];
+        for ((tier, language), sites) in tiers.iter_mut().zip(MCP_LANGUAGES).zip(&mut sites) {
             tier.freshness = "unavailable";
             tier.reimport = reimports.get(language).cloned();
             // The call tools' note (#1255); a selected producer's language keeps its reason.
@@ -1264,6 +1774,7 @@ impl EvidenceResponse {
                     language,
                 )?);
             }
+            *sites = language_site_counts(&self.db, &selected.key, producer, language)?;
             if tier.counts[1] + tier.counts[2] == 0 {
                 continue;
             }
@@ -1328,11 +1839,19 @@ impl EvidenceResponse {
                     if tiers[at].freshness != "stale" {
                         tiers[at].freshness = "possiblyStale";
                     }
+                    sites[at].add(document_site_counts(
+                        &self.db,
+                        &basis,
+                        &document.producer_id,
+                        &document.language,
+                        &document.path,
+                    )?)?;
                 }
                 tiers[at].documents.push(document);
             }
         }
-        for (tier, language) in tiers.iter_mut().zip(MCP_LANGUAGES) {
+        for ((tier, language), sites) in tiers.iter_mut().zip(MCP_LANGUAGES).zip(sites) {
+            tier.sites = sites.summary(calls.get(language).copied().unwrap_or(0))?;
             tier.pending = apply_auto_run_labels(
                 language,
                 &mut tier.documents,
@@ -3056,6 +3575,303 @@ mod mcp_languages_tests {
         assert_eq!(
             partial_reasons([Some(false), Some(true), Some(true), Some(true)]),
             ["capped", "omitted", "capturedDiagnostics"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod site_tests {
+    use super::*;
+
+    /// A binding of call `call` (none for `None`) with `resolution`.
+    fn binding(call: Option<&str>, resolution: sem::Resolution) -> sem::CallBinding {
+        sem::CallBinding {
+            call_id: call.map(str::to_owned),
+            join: sem::Join {
+                anchor: sem::MeasuredAnchor {
+                    document: DocumentKey {
+                        source_set_id: "set".into(),
+                        language: "rust".into(),
+                        path: "a.rs".into(),
+                    },
+                    revision_id: "r".into(),
+                    content_hash: "a".repeat(64),
+                    range: crate::native_records::Range { start: 0, end: 1 },
+                    kind: sem::JoinKind::Callee,
+                },
+                status: sem::JoinStatus::Exact,
+                candidate_ids: vec![],
+                diagnostic: None,
+            },
+            resolution,
+            declared_target: None,
+            candidates: vec![],
+            dispatch: sem::Dispatch::Direct,
+            possible_dispatch: vec![],
+            possible_dispatch_complete: false,
+            stale_target: None,
+            provenance_id: "p".into(),
+        }
+    }
+
+    /// #1637: publication counts each joined call once, bound when any of its rows names a
+    /// target and unresolved when none does; a row that joined no call counts nothing.
+    #[test]
+    fn call_sites_count_each_joined_call_once() {
+        use sem::Resolution::{Ambiguous, External, Resolved, Unresolved};
+        let rows = [
+            binding(Some("one"), Unresolved),
+            binding(Some("one"), Resolved),
+            binding(Some("two"), Unresolved),
+            binding(Some("two"), Unresolved),
+            binding(Some("three"), External),
+            binding(Some("four"), Ambiguous),
+            binding(Some("four"), Ambiguous),
+            binding(None, Resolved),
+        ];
+        assert_eq!(call_sites(&rows), [3, 1]);
+        assert_eq!(call_sites(&rows[2..4]), [0, 1]);
+        assert_eq!(call_sites(&rows[7..]), [0, 0]);
+        assert_eq!(call_sites(&[]), [0, 0]);
+    }
+
+    /// #1637: reads sum the stored counts of the selected complete and partial tuples'
+    /// payloads, and the partial tuples' recorded skips by gap kind (on the payload or, for a
+    /// payload-less tuple, on the tuple); unselected and failed tuples count nothing. One
+    /// document is a point lookup on the tuple key.
+    #[test]
+    fn site_counts_sum_the_selected_tuples() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(CACHE_SCHEMA_V53).unwrap();
+        db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        for (tuple, path, selected, state, bound, unresolved) in [
+            (1, "a.rs", 1, "complete", 3, 1),
+            (2, "b.rs", 1, "partial", 5, 2),
+            (3, "c.rs", 0, "omitted", 7, 0),
+            (4, "d.rs", 1, "failed", 11, 0),
+            (5, "e.rs", 1, "partial", 0, 0),
+        ] {
+            db.execute(
+                "INSERT INTO semantic_payloads(payload_id,producer_id,producer_version,language,path,version_id,bound_calls,unresolved_calls) VALUES(?1,'p','1','rust',?2,'v',?3,?4)",
+                params![tuple, path, bound, unresolved],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO semantic_coverage VALUES(?1,'r','p','1','rust',?2,1,?3,?4,NULL,?1)",
+                params![tuple, path, selected, state],
+            )
+            .unwrap();
+        }
+        db.execute("INSERT INTO semantic_coverage_reasons(payload_id,tuple_id,macro_invocation,attribute_item,macro_definition,other,capped,omitted,captured_diagnostics) VALUES(2,NULL,4,1,0,0,0,0,0)", []).unwrap();
+        db.execute("INSERT INTO semantic_coverage_reasons(payload_id,tuple_id,macro_invocation,attribute_item,macro_definition,other,capped,omitted,captured_diagnostics) VALUES(NULL,5,0,0,2,3,0,0,0)", []).unwrap();
+        let counts = |calls: [u64; 2], skips: [u64; 4]| SiteCounts { calls, skips };
+        assert_eq!(
+            language_site_counts(&db, "r", "p", "rust").unwrap(),
+            counts([8, 3], [4, 1, 2, 3])
+        );
+        assert_eq!(
+            document_site_counts(&db, "r", "p", "rust", "b.rs").unwrap(),
+            counts([5, 2], [4, 1, 0, 0])
+        );
+        assert_eq!(
+            document_site_counts(&db, "r", "p", "rust", "c.rs").unwrap(),
+            SiteCounts::default()
+        );
+        assert_eq!(
+            language_site_counts(&db, "r", "q", "rust").unwrap(),
+            SiteCounts::default()
+        );
+        // One document searches the whole tuple key, never the language's range.
+        let plan: Vec<String> = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {SITE_COUNTS} AND c.path=?4"))
+            .unwrap()
+            .query_map(params!["r", "p", "rust", "b.rs"], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|step| step.contains("SEARCH c USING INDEX")
+                && step.contains("language=? AND path=?")),
+            "{plan:?}"
+        );
+    }
+
+    /// #1637: the summary partitions the measured calls, and stored counts that bind more
+    /// calls than were measured, or overflow, are typed selected corruption.
+    #[test]
+    fn site_summary_partitions_measured_calls_or_fails_typed() {
+        use crate::model::{GapOccurrences, SiteSummary};
+        let counts = SiteCounts {
+            calls: [6, 1],
+            skips: [7, 2, 1, 0],
+        };
+        assert_eq!(
+            counts.summary(10).unwrap(),
+            SiteSummary {
+                bound: 6,
+                unresolved: 1,
+                no_evidence: 3,
+                opaque_skips: GapOccurrences {
+                    macro_invocation: 7,
+                    attribute_item: 2,
+                    macro_definition: 1,
+                    other: 0,
+                },
+            }
+        );
+        assert_eq!(counts.summary(7).unwrap().no_evidence, 0);
+        assert_eq!(
+            serde_json::to_value(SiteCounts::default().summary(4).unwrap()).unwrap(),
+            json!({"bound":0,"unresolved":0,"noEvidence":4,"opaqueSkips":{"macroInvocation":0,
+                "attributeItem":0,"macroDefinition":0,"other":0}})
+        );
+        let error = counts.summary(6).unwrap_err();
+        assert!(error.is::<SelectedIntegrity>(), "{error:#}");
+        assert!(
+            error.to_string().contains("exceed the measured calls"),
+            "{error:#}"
+        );
+        // Every combined count stays a wire `UInt`: the maximum plus zero passes, the maximum
+        // plus one across two selections fails typed, for each count.
+        const MAX: u64 = MAX_SITE_COUNT;
+        for index in 0..6 {
+            let at = |value: u64| {
+                let mut counts = SiteCounts::default();
+                if index < 2 {
+                    counts.calls[index] = value;
+                } else {
+                    counts.skips[index - 2] = value;
+                }
+                counts
+            };
+            let mut head = at(MAX);
+            head.add(at(0)).unwrap();
+            assert_eq!(head, at(MAX), "{index}");
+            assert!(head.summary(MAX).is_ok(), "{index}");
+            let mut head = at(1);
+            let error = head.add(at(MAX)).unwrap_err();
+            assert!(error.is::<SelectedIntegrity>(), "{index}: {error:#}");
+            assert!(error.to_string().contains("out of range"), "{error:#}");
+            let error = at(MAX + 1).summary(MAX + 1).unwrap_err();
+            assert!(error.is::<SelectedIntegrity>(), "{index}: {error:#}");
+        }
+        let mut huge = SiteCounts::default();
+        let unbounded = SiteCounts {
+            calls: [u64::MAX, 0],
+            skips: [0; 4],
+        };
+        assert!(huge.add(unbounded).unwrap_err().is::<SelectedIntegrity>());
+    }
+
+    /// #1637: stored counts whose SQL sum would overflow a 64-bit integer, each within the
+    /// schema's bound, are typed selected corruption on every read that totals them, not a raw
+    /// SQL error that would skip the rebuild.
+    #[test]
+    fn overflowing_count_totals_fail_typed() {
+        const MAX: i64 = 9_007_199_254_740_991;
+        const ROWS: i64 = 1_025;
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(CACHE_SCHEMA_V53).unwrap();
+        db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        for row in 1..=ROWS {
+            let path = format!("f{row}.rs");
+            db.execute(
+                "INSERT INTO document_versions(vid,id,language,path,content_hash,extraction_context,producer_id,producer_version,byte_length,source_bytes,native_witness,call_count) VALUES(?1,?2,'rust',?3,?4,?4,'native','1',0,x'',?4,?5)",
+                params![row, format!("v{row}"), path, "a".repeat(64), MAX],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO revision_documents VALUES('r','rust',?1,?2,1,NULL,NULL,1,1,'complete',NULL,?2,1)",
+                params![path, row],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO semantic_payloads(payload_id,producer_id,producer_version,language,path,version_id,bound_calls,unresolved_calls) VALUES(?1,'p','1','rust',?2,'v',?3,0)",
+                params![row, path, MAX],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO semantic_coverage VALUES(?1,'r','p','1','rust',?2,1,1,'partial','unsupported_native_gap',?1)",
+                params![row, path],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO semantic_coverage_reasons(payload_id,tuple_id,macro_invocation,attribute_item,macro_definition,other,capped,omitted,captured_diagnostics) VALUES(?1,NULL,?2,0,0,0,0,0,0)",
+                params![row, MAX],
+            )
+            .unwrap();
+        }
+        // SQLite's integer sum of these rows overflows.
+        for (table, column) in [
+            ("document_versions", "call_count"),
+            ("semantic_payloads", "bound_calls"),
+            ("semantic_coverage_reasons", "macro_invocation"),
+        ] {
+            assert!(
+                db.query_row(&format!("SELECT sum({column}) FROM {table}"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .is_err(),
+                "{table}"
+            );
+        }
+        let typed = |error: anyhow::Error| {
+            assert!(error.is::<SelectedIntegrity>(), "{error:#}");
+            assert!(error.to_string().contains("out of range"), "{error:#}");
+        };
+        typed(measured_calls(&db, "r").unwrap_err());
+        typed(language_site_counts(&db, "r", "p", "rust").unwrap_err());
+        typed(coverage_summary(&db, "r", "p", "rust").unwrap_err());
+        // One document's counts stay in range.
+        assert_eq!(
+            document_site_counts(&db, "r", "p", "rust", "f1.rs").unwrap(),
+            SiteCounts {
+                calls: [MAX as u64, 0],
+                skips: [MAX as u64, 0, 0, 0],
+            }
+        );
+        for (total, valid) in [
+            (0.0, true),
+            (9_007_199_254_740_991.0, true),
+            (-1.0, false),
+            (0.5, false),
+            (9_007_199_254_740_992.0, false),
+            (f64::INFINITY, false),
+        ] {
+            assert_eq!(stored_total(total).is_ok(), valid, "{total}");
+        }
+    }
+
+    /// #1637: measured calls sum the stored per-version counts of the revision's documents,
+    /// per language; another revision's versions do not count.
+    #[test]
+    fn measured_calls_sum_each_language_at_the_revision() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(CACHE_SCHEMA_V53).unwrap();
+        db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        for (ordinal, (revision, language, path, vid, calls)) in [
+            ("r", "rust", "a.rs", 1, 2),
+            ("r", "rust", "b.rs", 2, 1),
+            ("r", "javascript", "c.js", 3, 0),
+            ("old", "rust", "a.rs", 4, 5),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            db.execute(
+                "INSERT INTO document_versions(vid,id,language,path,content_hash,extraction_context,producer_id,producer_version,byte_length,source_bytes,native_witness,call_count) VALUES(?1,?2,?3,?4,?5,?5,'native','1',0,x'',?5,?6)",
+                params![vid, format!("v{vid}"), language, path, vid.to_string().repeat(64), calls],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO revision_documents VALUES(?1,?2,?3,?4,1,NULL,NULL,1,1,'complete',NULL,?5,1)",
+                params![revision, language, path, vid, ordinal as i64],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            measured_calls(&db, "r").unwrap(),
+            BTreeMap::from([("javascript".to_owned(), 0), ("rust".to_owned(), 3)])
         );
     }
 }

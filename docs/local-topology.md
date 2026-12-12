@@ -156,6 +156,8 @@ independent matrix build remains owned by the background fill owner and finishes
 even after a query's vector-budget fallback or cancellation/drop; it is not detached query
 inference. There is no per-vector checksum, signing or same-user tamper-detection requirement.
 
+*Amended by [#1599](amendments/mcp-readonly-pilot-contract/1599-queue-concurrent-calls.md): The optional vector budget starts at worker admission.*
+
 The model is local, pinned and in-process via Candle. One model is active at a time. Supported
 models only: verify configured files against Trellis’s reviewed model pin; do not execute
 upstream Python code. Unknown/mismatched or not-yet-loaded models give the search unavailable
@@ -314,6 +316,8 @@ The labels here are fixture placeholders, **not #22 identity vectors**. For each
 *Amended by [#1528: trusted scip-java runs in the real checkout](amendments/local-topology/1528-trusted-java-in-checkout.md): that row runs in the checkout itself, bound to the captured tree before and after the producer runs.*
 
 *Amended by [#1547: scip-java's resident row keeps a warm Gradle build in the checkout](amendments/local-topology/1547-java-resident.md): a resident scip-java server also runs in the checkout, bound before and after each use, and keeps one Gradle daemon in its group.*
+
+*Amended by [#1636: rust-analyzer runs on each proved nested Cargo workspace](amendments/local-topology/1636-nested-workspace-runs.md): each nested root is analysed alone, in a worktree of its own files, and its documents join the run's one artifact.*
 
 **Environment.** The child environment is an allow-list built in one place: `HOME=<run>/home`, `TMPDIR=<run>/tmp`, `LANG`, a `PATH` set per profile row, and only the declared cache variables a row names. The caller's environment is used for resolving executables and cache locations, never inherited. Credential and injection variables (`NODE_OPTIONS`, `JAVA_TOOL_OPTIONS`, `RUSTC_WRAPPER`, `PYTHONPATH`, `LD_PRELOAD`, `DYLD_*`, `*_TOKEN`, `AWS_*`, proxies, `TRELLIS_*`) are absent.
 

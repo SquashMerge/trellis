@@ -359,11 +359,16 @@ impl<'a> IndexedJoinStore for MemoryJoinStore<'a> {
         = MemoryJoinStore<'i>
     where
         Self: 'i;
-    fn restrict<'i>(&'i self, claims: &'i CapturedScipInventory) -> Result<MemoryJoinStore<'i>> {
-        // A restriction keeps the whole artifact's shared keys (#1602): a key shared by the
-        // captured claims stays suppressed whatever documents a destination leaves out.
+    fn restrict<'i>(
+        &'i self,
+        claims: &'i CapturedScipInventory,
+        shared: BTreeSet<String>,
+    ) -> Result<MemoryJoinStore<'i>> {
+        // The caller decides the shared keys over the claims its destination keeps (#1611),
+        // not over the restricted set alone: a key of a kept but ineligible document still
+        // counts.
         let mut raw = InventoryIndex::new(claims)?;
-        raw.shared_information = self.raw.shared_information.clone();
+        raw.shared_information = shared;
         Ok(MemoryJoinStore {
             raw: RawIndex::Owned(raw),
             coordinates: self.coordinates,

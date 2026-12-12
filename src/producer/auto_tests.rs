@@ -1080,6 +1080,7 @@ fn record(
         resident: None,
         coverage: None,
         build_output_omitted: None,
+        nested_roots: None,
     }
 }
 

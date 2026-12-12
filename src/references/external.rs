@@ -1195,6 +1195,12 @@ impl RustPackages {
             for (section, dependencies) in super::cargo_workspace::dependency_tables(member.table) {
                 for (key, value) in dependencies {
                     super::owner_step(work, check)?;
+                    // Slice 2 selects these paths separately by effective extern name.
+                    // Do not let them erase an independent package or manufacture a
+                    // #1265 conflict merely because they reuse a manifest key.
+                    if member.admitted_cross_path(&section, key) {
+                        continue;
+                    }
                     let name = key.replace('-', "_");
                     if !identifier(&name) {
                         continue;
@@ -1237,6 +1243,22 @@ impl RustPackages {
         let workspace = super::cargo_workspace::Workspace::new(manifests, work, check)?;
         Self::new(manifests, &workspace, work, check)
     }
+    /// Whether #1265 already decides this name (an explicit package or conflict).
+    /// The implicit standard library fallback is not a manifest binding.
+    pub(super) fn has_declared_binding(
+        &self,
+        source_set_id: &str,
+        root_path: &str,
+        name: &str,
+    ) -> bool {
+        self.roots
+            .get(&(source_set_id.to_owned(), root_path.to_owned()))
+            .and_then(|&index| self.bindings[index].get(name))
+            .is_some_and(Option::is_some)
+    }
+    pub(super) fn is_implicit_stdlib(name: &str) -> bool {
+        matches!(name, "std" | "core" | "alloc")
+    }
     /// What `import_root` binds in the crate rooted at `root_path`. The Rust module resolver,
     /// not this manifest parser, proves the root; call only after applying the language's
     /// local binding precedence. A crate root no proved member owns binds only `std`, `core`
@@ -1254,7 +1276,7 @@ impl RustPackages {
         {
             return binding.clone();
         }
-        if !matches!(import_root, "std" | "core" | "alloc") {
+        if !Self::is_implicit_stdlib(import_root) {
             return None;
         }
         Some(RustBinding::Package(ExternalPackage {
@@ -1273,6 +1295,7 @@ impl RustPackages {
         }))
     }
     /// The package `import_root` binds in the crate rooted at `root_path`, as `binding`.
+    #[cfg(test)]
     pub fn resolve(
         &self,
         source_set_id: &str,
@@ -1348,6 +1371,8 @@ pub(crate) struct RustMember {
     pub source_set_id: String,
     /// The member's package name.
     pub package: String,
+    /// The member's directory, `""` for the root package (#1569, slice 3).
+    pub dir: String,
     /// The crate root files it owns alone, its library root first.
     pub roots: Vec<String>,
     /// Each declaration, as the package and whether its table is a dev table (test role).
@@ -1360,6 +1385,8 @@ pub(crate) struct RustMember {
 pub(crate) struct RustDeclarations {
     /// The package name of every proved member, with or without a crate root it owns.
     pub members: std::collections::BTreeSet<String>,
+    /// The package name and directory of every proved member (#1569, slice 3).
+    pub member_dirs: Vec<(String, String)>,
     /// The members that own a crate root alone, with their declarations.
     pub owners: Vec<RustMember>,
     /// The captured manifests a package or member needs that prove nothing, by source set and
@@ -1385,6 +1412,10 @@ pub(crate) fn rust_declarations(
             .member_packages()
             .into_iter()
             .map(str::to_owned)
+            .collect(),
+        member_dirs: workspace
+            .member_dirs()
+            .map(|(package, dir)| (package.to_owned(), dir.to_owned()))
             .collect(),
         owners: Vec::new(),
         unproved: workspace.unproved().to_vec(),
@@ -1430,6 +1461,7 @@ pub(crate) fn rust_declarations(
         result.owners.push(RustMember {
             source_set_id: member.source_set.to_owned(),
             package: member.package.to_owned(),
+            dir: member.dir.to_owned(),
             roots,
             declarations,
         });

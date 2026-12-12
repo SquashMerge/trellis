@@ -1,7 +1,9 @@
 #![cfg(feature = "test-support")]
 //! Graph filters use only published bindings and stored declaration roles.
 use trellis::{
-    graph_query::{BoundaryReason, FrontierReason, GraphQuery, GraphResult, Visit},
+    graph_query::{
+        BoundaryReason, FrontierReason, GraphAnswer, GraphDirection, GraphQuery, GraphResult, Visit,
+    },
     native_evidence::DeclarationRole,
     semantic_evidence::Resolution,
 };
@@ -281,4 +283,152 @@ fn an_app_filter_stops_at_calls_into_files_outside_the_app() {
     assert_eq!(both.nodes.len(), 3);
     assert_eq!(both.omitted.filtered, 0);
     assert!(both.hints.is_empty());
+}
+
+fn directed(publisher: &Publisher, query: &GraphQuery, direction: GraphDirection) -> GraphAnswer {
+    publisher
+        .store
+        .evidence_response()
+        .unwrap()
+        .graph_query_directed(query, direction, None, &mut || Ok(()))
+        .unwrap()
+}
+
+/// #1617: a fresh `external` binding proves a target outside the repository. Its name match
+/// is neither a caller nor an evidence cut, and caller traversal reads no document for it,
+/// nor for a match that only cuts the expanded node.
+#[test]
+fn caller_traversal_neither_reads_nor_cuts_external_bound_name_matches() {
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut publisher = Publisher::open(state.path(), root.path());
+    let mut spec = Spec::new(&[
+        ("a.rs", "fn root() {}\nfn caller() { root(); }\n"),
+        ("b.rs", "#[test]\nfn external_user() { root(); }\n"),
+        ("c.rs", "fn unproven() { root(); }\n"),
+    ]);
+    spec.bindings = vec![
+        bind("caller", 0, "root"),
+        Bind {
+            resolution: Resolution::External,
+            target: None,
+            ..bind("external_user", 0, "unused")
+        },
+        Bind {
+            resolution: Resolution::Unresolved,
+            target: None,
+            ..bind("unproven", 0, "unused")
+        },
+    ];
+    publisher.publish(&spec);
+    let root_id = syntax_id(publisher.native(), "root");
+    let caller_id = syntax_id(publisher.native(), "caller");
+    // The standalone name search still lists every match, the external one included.
+    let incoming = publisher
+        .store
+        .evidence_response()
+        .unwrap()
+        .mcp_incoming_with_lines(&root_id, 50, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(incoming.calls.len(), 3);
+    for include_tests in [true, false] {
+        let answer = directed(
+            &publisher,
+            &query(&root_id, true, false, include_tests),
+            GraphDirection::Callers,
+        );
+        let result = answer.outcome.as_ref().unwrap();
+        let nodes: Vec<_> = result
+            .nodes
+            .iter()
+            .map(|node| node.declaration.syntax_id.as_str())
+            .collect();
+        assert_eq!(nodes, [root_id.as_str(), caller_id.as_str()]);
+        assert_eq!(result.edges.len(), 1);
+        assert_eq!(result.edges[0].from, caller_id);
+        let cuts: Vec<_> = result
+            .frontier
+            .iter()
+            .filter(|row| row.reason == FrontierReason::Evidence)
+            .map(|row| (row.node_id.as_str(), row.boundary_reason, row.omitted_calls))
+            .collect();
+        assert_eq!(
+            cuts,
+            [(root_id.as_str(), Some(BoundaryReason::Unresolved), 1)]
+        );
+        assert_eq!(result.omitted.evidence, Some(1));
+        // Without includeTests the test-role external match is filtered from its stored role.
+        assert_eq!(result.omitted.filtered, u64::from(!include_tests));
+        let read: Vec<_> = answer
+            .facts
+            .documents
+            .keys()
+            .map(|key| key.path.as_str())
+            .collect();
+        assert_eq!(read, ["a.rs"], "include_tests={include_tests}");
+    }
+}
+
+/// #1617: caller edges are classified from each call's own evidence; they carry exactly the
+/// binding, freshness and projection that the whole-document callee traversal gives the
+/// same call.
+#[test]
+fn caller_edges_match_the_callee_edges_of_the_same_calls() {
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut publisher = Publisher::open(state.path(), root.path());
+    let mut spec = Spec::new(&[
+        (
+            "a.rs",
+            "fn root() {}\nfn direct() { root(); }\nfn twice() { root(); root(); }\n",
+        ),
+        ("b.rs", "#[test]\nfn unit() { direct(); root(); }\n"),
+    ]);
+    let twice = bind("twice", 0, "root");
+    spec.bindings = vec![
+        bind("direct", 0, "root"),
+        twice.clone(),
+        Bind { nth: 1, ..twice },
+        bind("unit", 0, "direct"),
+        bind("unit", 1, "root"),
+    ];
+    publisher.publish(&spec);
+    let root_id = syntax_id(publisher.native(), "root");
+    for include_tests in [true, false] {
+        let answer = directed(
+            &publisher,
+            &query(&root_id, true, false, include_tests),
+            GraphDirection::Callers,
+        );
+        let result = answer.outcome.as_ref().unwrap();
+        assert_eq!(result.nodes.len(), if include_tests { 4 } else { 3 });
+        assert_eq!(result.edges.len(), if include_tests { 4 } else { 2 });
+        assert_eq!(result.omitted.evidence, Some(0));
+        for edge in &result.edges {
+            let callees = directed(
+                &publisher,
+                &GraphQuery {
+                    depth: 1,
+                    ..query(&edge.from, true, false, true)
+                },
+                GraphDirection::Callees,
+            );
+            let callees = callees.outcome.unwrap();
+            let same = callees
+                .edges
+                .iter()
+                .find(|other| other.call.id == edge.call.id)
+                .unwrap_or_else(|| panic!("callee edge of {}", edge.call.id));
+            assert_eq!(
+                (same.visit, &same.to),
+                (Visit::New, &edge.to),
+                "{}",
+                edge.call.id
+            );
+            let mut same = same.clone();
+            same.visit = edge.visit;
+            assert_eq!(&same, edge);
+        }
+    }
 }
