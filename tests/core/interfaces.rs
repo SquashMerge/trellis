@@ -1116,7 +1116,7 @@ fn trellis_web_and_herdr_mod_clients_each_have_one_interface() {
         .filter_entry(|entry| {
             !matches!(
                 entry.file_name().to_str(),
-                Some(".git" | "node_modules" | ".venv" | "target" | "dist" | "build")
+                Some(".git" | "node_modules" | ".venv" | "target" | "dist")
             )
         })
         .build();

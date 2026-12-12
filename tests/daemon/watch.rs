@@ -1440,3 +1440,207 @@ fn failed_ack_keeps_periodic_inventory_due_until_certified_full_ack() {
     );
     assert!(!work.periodic_inventory_due_for_tests());
 }
+
+/// How long the nested-checkout test waits for an edit's OS file event
+/// before it runs the periodic inventory instead. It chooses which product
+/// path delivers the edit and bounds no outcome.
+const EVENT_GRACE: Duration = Duration::from_secs(5);
+
+/// One checkout's watcher owner: its store, writer session and native
+/// `WatcherWork`.
+struct Checkout {
+    _state: tempfile::TempDir,
+    store: Store,
+    session: Arc<trellis::store::topology::WriterSession>,
+    options: IndexOptions,
+    work: WatcherWork,
+}
+
+impl Checkout {
+    /// Open `root` with a native watcher and publish its startup inventory.
+    /// The periodic inventory is then pushed out of reach, so only an OS
+    /// event drives a reconciliation until the test forces an inventory.
+    fn open(root: &std::path::Path, cancel: &Arc<AtomicBool>) -> Self {
+        let state = tempfile::tempdir().unwrap();
+        let store = Store::open_for_tests(state.path(), root).unwrap();
+        let options = IndexOptions::new(root.to_path_buf());
+        let session =
+            index_coordinator::establish_serving_session(&store, Some(&options), cancel).unwrap();
+        let mut work = WatcherWork::new(&store, &session, &options).unwrap();
+        // Registration is checked apart from delivery: a watcher that failed
+        // to register runs degraded, and the forced inventory would still
+        // publish every change, hiding the failure.
+        assert!(
+            !work.watcher_degraded(),
+            "{}: the native watcher did not register (Trellis defect, not a lost OS event)",
+            root.display()
+        );
+        assert!(
+            work.reconcile_due(&store, &session, &options, cancel, true)
+                .unwrap()
+        );
+        work.delay_periodic_inventory_for_tests();
+        Self {
+            _state: state,
+            store,
+            session,
+            options,
+            work,
+        }
+    }
+
+    /// Run one ordinary watcher tick; with `inventory`, first make the
+    /// periodic full inventory due, as 60 s without one would.
+    fn tick(&mut self, cancel: &Arc<AtomicBool>, inventory: bool) -> anyhow::Result<bool> {
+        if inventory {
+            self.work.force_periodic_inventory_for_tests();
+        }
+        self.work
+            .reconcile_due(&self.store, &self.session, &self.options, cancel, false)
+    }
+
+    /// The published text of `path`, if any. A store error fails the test
+    /// with that error: only this thread publishes.
+    fn text(&self, path: &str) -> Option<String> {
+        let selected = self.store.status().unwrap().revision;
+        let source = self.store.source_at(path, Some(selected)).unwrap();
+        source.map(|(_, source)| source.text)
+    }
+}
+
+/// Which product path made a checkout see a change.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SeenBy {
+    Event,
+    Inventory,
+}
+
+/// Tick each checkout until `seen` holds for it: first on OS events alone,
+/// for up to [`EVENT_GRACE`], then with the periodic inventory forced. A
+/// change neither path delivers within the hang backstop is a Trellis defect.
+fn see(
+    checkouts: &mut [(&str, &mut Checkout)],
+    cancel: &Arc<AtomicBool>,
+    what: &str,
+    seen: impl Fn(&str, &Checkout, anyhow::Result<bool>) -> bool,
+) -> Vec<SeenBy> {
+    let mut by = vec![None; checkouts.len()];
+    let started = Instant::now();
+    loop {
+        let inventory = started.elapsed() >= EVENT_GRACE;
+        for ((name, checkout), by) in checkouts.iter_mut().zip(by.iter_mut()) {
+            if by.is_none() {
+                let ticked = checkout.tick(cancel, inventory);
+                if seen(name, checkout, ticked) {
+                    *by = Some(if inventory {
+                        SeenBy::Inventory
+                    } else {
+                        SeenBy::Event
+                    });
+                }
+            }
+        }
+        if by.iter().all(Option::is_some) {
+            return by.into_iter().flatten().collect();
+        }
+        let missing: Vec<_> = checkouts
+            .iter()
+            .zip(&by)
+            .filter(|(_, by)| by.is_none())
+            .map(|((name, _), _)| *name)
+            .collect();
+        assert!(
+            started.elapsed() < trellis::testing::HANG_BACKSTOP,
+            "{what}: neither an OS event nor the periodic inventory made {missing:?} see it \
+             (Trellis defect)"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+/// The product guarantee for a checkout nested inside another watched
+/// checkout, with real OS delivery: each sees an edit inside the inner
+/// checkout, and the inner one sees its root move, through its watcher's
+/// event or, when the host loses that event, through the periodic inventory
+/// that covers lost events (#1654). A forced inventory stands in for 60 s
+/// without one. Under heavy load macOS's file-event
+/// service drops file events with no rescan notice and delays the rest, so
+/// this cannot wait on an event alone. Which path delivered each change is
+/// reported, with whether an unrelated witness watcher saw its own edit
+/// within the grace: when it did not, the host delivered nothing then. The
+/// path form of nested events is checked with synthetic delivery in
+/// `watch::notify9_tests`.
+#[test]
+fn a_nested_checkout_sees_its_own_edit_and_root_change_by_event_or_inventory() {
+    let roots = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(roots.path()).unwrap();
+    let outer_root = base.join("outer");
+    let inner_root = outer_root.join("inner");
+    let witness_root = base.join("witness");
+    fs::create_dir_all(&inner_root).unwrap();
+    fs::create_dir_all(&witness_root).unwrap();
+    fs::write(inner_root.join("a.js"), "function before() {}\n").unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut outer = Checkout::open(&outer_root, &cancel);
+    let mut inner = Checkout::open(&inner_root, &cancel);
+    assert_eq!(
+        outer.text("inner/a.js").as_deref(),
+        Some("function before() {}\n")
+    );
+    let mut witness = trellis::watch::WatchSignals::new(witness_root.clone());
+    assert!(witness.watching(), "the witness watcher did not register");
+    // The inner watcher registered under an already watched outer root, and
+    // both are still registered natively once both exist.
+    for (name, checkout) in [("outer", &outer), ("inner", &inner)] {
+        assert!(
+            !checkout.work.watcher_degraded(),
+            "{name}: the native watcher is degraded before the edit (Trellis defect, not a lost OS \
+             event)"
+        );
+    }
+    let witness_saw = |witness: &mut trellis::watch::WatchSignals, name: &str| {
+        witness.drain().paths.contains(std::path::Path::new(name))
+    };
+
+    let after = "function after() {}\n";
+    fs::write(inner_root.join("a.js"), after).unwrap();
+    fs::write(witness_root.join("edit.js"), after).unwrap();
+    let edit = see(
+        &mut [("inner", &mut inner), ("outer", &mut outer)],
+        &cancel,
+        "the inner edit",
+        |name, checkout, ticked| {
+            ticked.unwrap();
+            let path = if name == "inner" {
+                "a.js"
+            } else {
+                "inner/a.js"
+            };
+            checkout.text(path).as_deref() == Some(after)
+        },
+    );
+    let edit_witness = witness_saw(&mut witness, "edit.js");
+
+    fs::write(witness_root.join("move.js"), after).unwrap();
+    fs::rename(&inner_root, base.join("moved")).unwrap();
+    // Every watcher tick first verifies the checkout's root, so the next tick
+    // fails however it is woken. What wakes it is the root-change event or,
+    // when the host drops that, the periodic inventory.
+    let started = Instant::now();
+    while started.elapsed() < EVENT_GRACE && !inner.work.accepted_watch_intent(&inner.options) {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let moved = if inner.work.accepted_watch_intent(&inner.options) {
+        SeenBy::Event
+    } else {
+        SeenBy::Inventory
+    };
+    assert!(inner.tick(&cancel, moved == SeenBy::Inventory).is_err());
+    let lost = inner.store.status().unwrap_err();
+    assert!(format!("{lost:#}").contains("root_changed"), "{lost:#}");
+    let move_witness = witness_saw(&mut witness, "move.js");
+    eprintln!(
+        "nested checkout: edit seen by (inner, outer) {edit:?}, witness event {edit_witness}; \
+         root move woke the watcher by {moved:?}, witness event {move_witness}"
+    );
+}
