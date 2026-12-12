@@ -291,7 +291,9 @@ mod tests {
                 .pointer("/oneOf/0/properties/data/properties/partialFiles/items")
                 .unwrap();
             let item = match item["$ref"].as_str() {
-                Some(reference) => schema.pointer(reference.strip_prefix('#').unwrap()).unwrap(),
+                Some(reference) => schema
+                    .pointer(reference.strip_prefix('#').unwrap())
+                    .unwrap(),
                 None => item,
             };
             assert!(

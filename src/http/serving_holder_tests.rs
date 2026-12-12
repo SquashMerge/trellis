@@ -533,17 +533,23 @@ async fn selected_startup_failure_must_not_fail_valid_q1_before_reconciliation()
     let encoded =
         serde_json::to_string(&crate::indexer::ReconcileOptions::from(&q1_options)).unwrap();
     assert_eq!(q1.options_json, encoded);
-    // Startup reconciliation fails on an input it refuses. No input cap depends on the file
-    // cap any more: a source over it is skipped (#576), and config and ignore inputs have
-    // their own cap (#581, #586). A symlinked ignore file is still refused.
-    std::os::unix::fs::symlink("a.js", root.join(".gitignore")).unwrap();
+    // Linked ignore files are skipped (#1607), but linked root config must still
+    // fail startup reconciliation before it consumes the already-queued request.
+    fs::create_dir_all(root.join(".trellis")).unwrap();
+    let rules_path = fs::canonicalize(&root)
+        .unwrap()
+        .join(crate::rules::RULES_PATH);
+    std::os::unix::fs::symlink("../a.js", &rules_path).unwrap();
     drop(old_owner);
     let error = state.worker_step().unwrap_err();
     assert_eq!(
         crate::store::requests::stored_failure(crate::store::requests::RequestKind::Index, &error),
         "index_failed: unsupported input type"
     );
-    assert!(format!("{error:#}").contains("/.gitignore\""), "{error:#}");
+    assert!(
+        format!("{error:#}").contains(&format!("{rules_path:?}")),
+        "{error:#}"
+    );
     let row = store.request_by_id(&q1.id).unwrap().unwrap();
     assert_eq!(
         (
