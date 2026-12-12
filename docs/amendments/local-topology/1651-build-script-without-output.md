@@ -3,7 +3,7 @@
 - **Issue:** [#1651](https://github.com/SquashMerge/trellis/issues/1651)
 - **Owner ruling:** keep the driver's whole-package fallback when a build script's output is missing, but make the missing output visible in the run record or status, so it can't recur silently (owner, 2026-12-11, recorded on [#1651](https://github.com/SquashMerge/trellis/issues/1651))
 - **Date:** 2026-12-11
-- **Ratification:** Ratified by the supervisor on 2026-12-11 under the owner's amendment-ratification delegation (2026-11-08). It is an additive run-record diagnostic within the owner-directed #1651 fix and changes no existing rule. Text cleared by Prime at efe6e970 (PR #1652)
+- **Ratification:** Ratified by the supervisor on 2026-12-11 and re-ratified on 2026-12-12 under the owner's amendment-ratification delegation (2026-11-08). It is an additive run-record diagnostic within the owner-directed #1651 fix and changes no existing rule. The re-ratification covers the nested-session and bounded-scan text, including the supervisor's T00 ruling that the scan is not atomic against concurrent same-user changes. Text cleared by Prime at 1aec6fb8 (PR #1652)
 - **Amends:** [Automatic producer re-runs (#660)](../../local-topology.md#automatic-producer-re-runs-660)
 
 This adds to the **Build inputs** rule of
