@@ -36,6 +36,30 @@ use std::{
 type DocumentCommonHook =
     Box<dyn FnMut(u8, &native::DocumentKey, &crate::semantic_import::JoinedFacts, &Connection)>;
 
+/// Actual raw-prewrite cursor rows, by artifact ordinal: `(documents, claims)`.
+/// These count driving input, including rows already stored on a replay, not SQLite changes.
+pub type RawPrewriteWork = BTreeMap<i64, (u64, u64)>;
+
+thread_local! {
+    static RAW_PREWRITE: std::cell::RefCell<RawPrewriteWork> = const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+pub fn take_raw_prewrite_work() -> RawPrewriteWork {
+    RAW_PREWRITE.with(|work| std::mem::take(&mut *work.borrow_mut()))
+}
+
+pub(crate) fn note_raw_prewrite(artifact: i64, documents: bool, rows: u64) {
+    RAW_PREWRITE.with(|work| {
+        let mut work = work.borrow_mut();
+        let counts = work.entry(artifact).or_default();
+        if documents {
+            counts.0 += rows;
+        } else {
+            counts.1 += rows;
+        }
+    });
+}
+
 thread_local! {
     static DOCUMENT_COMMON: std::cell::RefCell<Option<DocumentCommonHook>> = const { std::cell::RefCell::new(None) };
 }

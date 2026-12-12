@@ -69,7 +69,9 @@ CREATE TABLE artifacts(ordinal INTEGER PRIMARY KEY, path TEXT NOT NULL, language
 CREATE TABLE delta_base(singleton INTEGER PRIMARY KEY CHECK(singleton=1), batch_id INTEGER NOT NULL, descriptor_sha256 TEXT NOT NULL, descriptor_bytes BLOB NOT NULL, captured_revision TEXT NOT NULL, captured_generation TEXT NOT NULL, captured_index_revision INTEGER NOT NULL);
 CREATE TABLE base_documents(language TEXT NOT NULL, path TEXT NOT NULL, content_hash TEXT, byte_length INTEGER, artifact INTEGER, exclusion TEXT, PRIMARY KEY(language, path)) WITHOUT ROWID;
 CREATE TABLE documents(source_ord INTEGER PRIMARY KEY, artifact INTEGER NOT NULL, path TEXT NOT NULL, wire_digest TEXT NOT NULL, capped INTEGER NOT NULL CHECK(capped IN (0,1,2,3)), UNIQUE(artifact,path));
+CREATE INDEX documents_artifact ON documents(artifact,source_ord);
 CREATE TABLE claims(claim_id INTEGER PRIMARY KEY, artifact INTEGER NOT NULL, source_ord INTEGER NOT NULL, record_kind TEXT NOT NULL, fact_digest TEXT NOT NULL, proof_id TEXT NOT NULL, canonical_bytes BLOB NOT NULL, symbol TEXT, presence INTEGER NOT NULL, target_root INTEGER, target_lib INTEGER NOT NULL DEFAULT 0, target_package TEXT, target_version TEXT, UNIQUE(artifact,fact_digest));
+CREATE INDEX claims_artifact ON claims(artifact,claim_id);
 CREATE INDEX claims_order ON claims(source_ord, canonical_bytes);
 CREATE UNIQUE INDEX claims_proof ON claims(proof_id);
 CREATE INDEX claims_symbol ON claims(symbol, presence, target_root) WHERE symbol IS NOT NULL;

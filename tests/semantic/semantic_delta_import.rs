@@ -697,6 +697,206 @@ fn report_languages(world: &World, pin: IndexPin, run: &Run) -> serde_json::Valu
         .clone()
 }
 
+/// Raw publication retains the entire cumulative incoming artifact, not just settled rows:
+/// repeated documents, suppressed shared information, and documents with no claims still
+/// belong to the new capture. Inherited input must not drive any raw cursor.
+#[test]
+fn retained_stage_raw_repeated_own_completeness() {
+    use protobuf::Message;
+    let world = world_of(
+        &[
+            ("src/a.js", "function alpha(){ beta(); }\n"),
+            ("src/b.js", "function beta(){ }\n"),
+            ("src/c.js", "function gamma(){ }\n"),
+            ("src/empty.js", "// no claims\n"),
+            ("src/x.js", "function dup(){ }\n"),
+            ("src/y.js", "// shares dup\n"),
+        ],
+        "javascript",
+    );
+    let emit = |reemitted: Option<&[&str]>| {
+        let paths = reemitted.map_or_else(
+            || world.sources(),
+            |paths| paths.iter().map(|p| (*p).to_owned()).collect(),
+        );
+        let mut artifact = scip::types::Index::parse_from_bytes(&world.artifact(&paths)).unwrap();
+        // DocSpec supplies a default occurrence for an empty list. This document really has
+        // no claims, but must still be retained as an own raw document and proof owner.
+        let empty = artifact
+            .documents
+            .iter_mut()
+            .find(|d| d.relative_path == "src/empty.js")
+            .unwrap();
+        empty.occurrences.clear();
+        empty.symbols.clear();
+        world.run_artifact(
+            TrustProfile::Restricted,
+            artifact.write_to_bytes().unwrap(),
+            reemitted.map(|_| paths.into_iter().collect()),
+            Some(SETTINGS),
+        )
+    };
+    world.import(&emit(None)).unwrap();
+    world.edit(&[("src/b.js", Some(B_EDITED))]);
+    world
+        .import(&emit(Some(&[
+            "src/b.js",
+            "src/empty.js",
+            "src/x.js",
+            "src/y.js",
+        ])))
+        .unwrap();
+    world.edit(&[("src/c.js", Some("function gamma(){ return 2; }\n"))]);
+    let run = emit(Some(&[
+        "src/b.js",
+        "src/c.js",
+        "src/empty.js",
+        "src/x.js",
+        "src/y.js",
+    ]));
+    let mut admitted = world.stage(&run).unwrap();
+    // Only own rows are observed here: this stays valid when inherited staging is selective.
+    let conn = admitted.stage_mut().conn().unwrap();
+    let strings = |sql: &str| -> Vec<Vec<String>> {
+        let mut statement = conn.prepare(sql).unwrap();
+        let columns = statement.column_count();
+        statement
+            .query_map([], |r| (0..columns).map(|n| r.get(n)).collect())
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let expected_docs = strings(
+        "SELECT a.sha256,s.language,s.path,s.content_hash,d.wire_digest,CAST(d.capped AS TEXT) FROM documents d JOIN sources s ON s.ord=d.source_ord JOIN artifacts a ON a.ordinal=d.artifact WHERE a.base=0 ORDER BY 1,2,3",
+    );
+    let expected_proofs = strings(
+        "SELECT a.sha256,c.proof_id,c.record_kind,c.fact_digest,s.language,s.path FROM claims c JOIN sources s ON s.ord=c.source_ord JOIN artifacts a ON a.ordinal=c.artifact WHERE a.base=0 ORDER BY 1,2",
+    );
+    let expected_shared = strings(
+        "SELECT a.sha256,c.symbol,COALESCE(r.path,''),s.language,s.path,c.fact_digest FROM claims c JOIN sources s ON s.ord=c.source_ord JOIN artifacts a ON a.ordinal=c.artifact LEFT JOIN sources r ON r.ord=c.target_root WHERE a.base=0 AND c.symbol='pkg dup.' AND c.presence=2 ORDER BY s.path",
+    );
+    assert_eq!(expected_shared.len(), 2);
+    assert_eq!(expected_docs.len(), 5);
+    assert!(expected_docs.iter().any(|r| r[2] == "src/empty.js"));
+    assert!(expected_proofs.iter().all(|r| r[5] != "src/empty.js"));
+    let _ = testing::take_raw_prewrite_work();
+    world.store.set_prewrite_chunk_rows_for_tests(1);
+    let pin = world.publish_admitted(admitted).unwrap();
+    assert_eq!(
+        testing::take_raw_prewrite_work(),
+        [(0, (5, expected_proofs.len() as u64))].into(),
+        "raw cursors visit only complete incoming-own documents and claims"
+    );
+    let selected = world
+        .store
+        .selected_batch_for_tests(pin, STUB)
+        .unwrap()
+        .unwrap();
+    let db =
+        Connection::open_with_flags(world.index_db(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let stored = |sql: &str| -> Vec<Vec<String>> {
+        let mut statement = db.prepare(sql).unwrap();
+        let columns = statement.column_count();
+        statement
+            .query_map([selected.batch_id], |r| {
+                (0..columns).map(|n| r.get(n)).collect()
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        stored(
+            "SELECT c.artifact_hash,d.language,d.path,d.source_hash,d.wire_digest,CAST(d.capped AS TEXT) FROM semantic_raw_documents d JOIN semantic_raw_captures c ON c.capture_id=d.capture_id WHERE c.batch_id=?1 ORDER BY 1,2,3"
+        ),
+        expected_docs,
+        "all own documents, including the zero-claim owner, belong to this capture"
+    );
+    assert_eq!(
+        stored(
+            "SELECT c.artifact_hash,lower(hex(p.proof_id)),p.record_kind,lower(hex(p.fact_digest)),d.language,d.path FROM semantic_raw_proofs p JOIN semantic_raw_proof_documents d ON d.document_id=p.document_id AND d.capture_id=p.capture_id JOIN semantic_raw_captures c ON c.capture_id=p.capture_id WHERE c.batch_id=?1 ORDER BY 1,2"
+        ),
+        expected_proofs,
+        "every own proof retains its exact artifact, digest and document owner"
+    );
+    assert_eq!(
+        stored(
+            "SELECT d.path FROM semantic_raw_proof_documents d JOIN semantic_raw_captures c ON c.capture_id=d.capture_id WHERE c.batch_id=?1 ORDER BY d.path"
+        ),
+        [
+            "src/b.js",
+            "src/c.js",
+            "src/empty.js",
+            "src/x.js",
+            "src/y.js"
+        ]
+        .map(|path| vec![path.to_owned()])
+    );
+    assert_eq!(
+        stored(
+            "SELECT c.artifact_hash,k.symbol,k.scope,k.language,k.path,k.fact_digest FROM semantic_raw_shared_keys k JOIN semantic_raw_captures c ON c.capture_id=k.capture_id WHERE c.batch_id=?1 ORDER BY k.path"
+        ),
+        expected_shared,
+        "suppressed shared information retains its own artifact, scope, owner and digest"
+    );
+    testing::check_own_captures(&world.store, pin, STUB).unwrap();
+    let full = world.import(&emit(None)).unwrap();
+    testing::delta_equals_full((&world.store, pin), (&world.store, full), STUB).unwrap();
+}
+
+#[test]
+fn retained_stage_raw_own_cursor_plans() {
+    let (world, _, _) = based(&[("src/b.js", Some(B_EDITED))]);
+    let run = world.delta(&["src/b.js"]);
+    let mut admitted = world.stage(&run).unwrap();
+    admitted.stage_mut().release_connection();
+    let db = Connection::open(world.index_db()).unwrap();
+    db.execute(
+        "ATTACH DATABASE ?1 AS stage",
+        [admitted.stage().db_path().to_str().unwrap()],
+    )
+    .unwrap();
+    let mut checked = 0;
+    for sql in trellis::store::batch_publication_statements_for_tests() {
+        if !sql.starts_with("WITH capture_ids") && !sql.starts_with("SELECT max(") {
+            continue;
+        }
+        let mut statement = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let params = vec![rusqlite::types::Value::Null; statement.parameter_count()];
+        let plan: Vec<String> = statement
+            .query_map(rusqlite::params_from_iter(params), |r| r.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let index = if sql.contains("stage.claims") {
+            "claims_artifact"
+        } else {
+            "documents_artifact"
+        };
+        assert!(
+            plan.iter()
+                .any(|s| s.contains(index) && s.contains("artifact=?")),
+            "{sql}: {plan:?}"
+        );
+        assert!(
+            plan.iter().all(|s| !s.contains("TEMP B-TREE")),
+            "{sql}: {plan:?}"
+        );
+        assert!(
+            plan.iter().all(|s| ![
+                "SCAN c",
+                "SCAN d",
+                "SCAN stage.claims",
+                "SCAN stage.documents"
+            ]
+            .contains(&s.as_str())),
+            "{sql}: {plan:?}"
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 6, "both range cursors and all four raw writers");
+}
+
 /// #1656: a one-file body edit settles only the edited document and the one that calls into
 /// it; every other inherited document keeps its head tuple. The delta's evidence and its
 /// report's tallies still equal a full import of the same capture.
