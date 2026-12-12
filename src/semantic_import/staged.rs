@@ -3339,15 +3339,17 @@ fn stage_copy_candidates(
         crate::store::staging::give_up_scan(conn)?;
         return Ok(());
     }
-    // The delta copies' presence symbols join the base copies' in the in-memory scratch.
-    conn.execute(
-        "INSERT OR IGNORE INTO scratch.delta_prior_symbols SELECT DISTINCT c.symbol FROM claims c \
-         JOIN coverage v ON v.source_ord=c.source_ord \
-         WHERE v.inherited=0 AND c.symbol IS NOT NULL AND substr(c.symbol,1,6)<>'local '",
-        [],
-    )?;
-    if !crate::store::staging::scratch_fits(conn)? {
-        crate::store::staging::give_up_scan(conn)?;
+    // The delta copies' presence symbols join the base copies' in the in-memory scratch,
+    // under its cap.
+    if !crate::store::staging::scratch_write(conn, || {
+        conn.execute(
+            "INSERT OR IGNORE INTO scratch.delta_prior_symbols SELECT DISTINCT c.symbol FROM claims c \
+             JOIN coverage v ON v.source_ord=c.source_ord \
+             WHERE v.inherited=0 AND c.symbol IS NOT NULL AND substr(c.symbol,1,6)<>'local '",
+            [],
+        )?;
+        Ok(())
+    })? {
         return Ok(());
     }
     // One inherited document at a time, by source ordinal.
@@ -3365,26 +3367,29 @@ fn stage_copy_candidates(
             (language, path)
         }))
     };
-    // Each candidate goes to the in-memory scratch, checked against the allowance; past it
-    // the analysis gives up and the stream stops.
+    // Each candidate goes to the in-memory scratch under its cap; past it the analysis gives
+    // up and the stream stops.
     let mut staged = 0usize;
     let mut emit = |candidate: crate::store::delta_batch::CopyCandidate| -> Result<bool> {
-        conn.prepare_cached(
-            "INSERT INTO scratch.delta_copy_candidates(source_ord,tuple_id,payload_id,record,bases) SELECT ord,?3,?4,?5,?6 FROM sources WHERE language=?1 AND path=?2",
-        )?
-        .execute(params![
-            candidate.language,
-            candidate.path,
-            candidate.tuple_id,
-            candidate.payload_id,
-            candidate.record,
-            to_json(&candidate.bases)?
-        ])?;
-        if crate::store::staging::scratch_fits(conn)? {
+        let bases = to_json(&candidate.bases)?;
+        let written = crate::store::staging::scratch_write(conn, || {
+            conn.prepare_cached(
+                "INSERT INTO scratch.delta_copy_candidates(source_ord,tuple_id,payload_id,record,bases) SELECT ord,?3,?4,?5,?6 FROM sources WHERE language=?1 AND path=?2",
+            )?
+            .execute(params![
+                candidate.language,
+                candidate.path,
+                candidate.tuple_id,
+                candidate.payload_id,
+                candidate.record,
+                bases
+            ])?;
+            Ok(())
+        })?;
+        if written {
             staged += 1;
             return Ok(true);
         }
-        crate::store::staging::give_up_scan(conn)?;
         #[cfg(feature = "test-support")]
         crate::semantic_batch::testing::note_scan_give_up(staged);
         Ok(false)

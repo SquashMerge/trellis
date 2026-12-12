@@ -988,6 +988,42 @@ fn the_copy_analysis_never_grows_the_stage() {
     );
 }
 
+/// #1656: SQLite enforces the scratch's allowance. With 32 KiB and a re-emitted document whose
+/// presence symbols alone take more, the bulk insert is refused mid-statement with the scratch
+/// at its cap, the analysis gives up, and the delta imports, copies nothing and equals FULL.
+#[test]
+fn the_scratch_cap_refuses_a_symbol_population_past_the_allowance() {
+    let big: String = (0..3000)
+        .map(|n| format!("function generated{n:05}(){{ }}\n"))
+        .collect();
+    let world = world_of(
+        &[
+            ("src/big.js", big.as_str()),
+            ("src/x.js", "function main(){ }\n"),
+            ("src/z.js", "function zed(){ }\n"),
+        ],
+        "javascript",
+    );
+    world.import(&world.full()).unwrap();
+    world.edit(&[("src/big.js", Some(&format!("{big}function tail(){{ }}\n")))]);
+    testing::set_delta_scan_allowance(Some(32 * 1024));
+    let _ = testing::take_scratch_full();
+    let _ = testing::take_settled_documents();
+    let imported = world.import(&world.delta(&["src/big.js"]));
+    testing::set_delta_scan_allowance(None);
+    let pin = imported.unwrap();
+    let full_writes = testing::take_scratch_full();
+    assert!(!full_writes.is_empty(), "the bulk insert must hit the cap");
+    for (pages, cap, size) in &full_writes {
+        assert!(pages <= cap, "scratch {pages} pages past its cap {cap}");
+        assert!(cap * size <= 32 * 1024, "cap {cap} pages of {size} bytes");
+    }
+    let work = testing::take_settled_documents();
+    assert!(work.copied.is_empty(), "{work:?}");
+    let full = world.import(&world.full()).unwrap();
+    testing::delta_equals_full((&world.store, pin), (&world.store, full), STUB).unwrap();
+}
+
 /// #1656: a cancel during the copy walk ends the join typed `cancelled`, and nothing
 /// publishes.
 #[test]

@@ -248,10 +248,13 @@ pub(crate) fn base_artifact_pass(
         passes.decode(side, &dest, conn, native, cargo_targets, counters)?;
     }
     // Every skipped base copy's presence is read, unless the analysis gave up.
-    conn.execute(
-        "INSERT OR IGNORE INTO scratch.delta_scan_ready VALUES(1)",
-        [],
-    )?;
+    crate::store::staging::scratch_write(conn, || {
+        conn.execute(
+            "INSERT OR IGNORE INTO scratch.delta_scan_ready VALUES(1)",
+            [],
+        )?;
+        Ok(())
+    })?;
     Ok(())
 }
 

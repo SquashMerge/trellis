@@ -108,7 +108,7 @@ CREATE TABLE delta_copies(source_ord INTEGER PRIMARY KEY, tuple_id INTEGER NOT N
 /// A delta's optional copy analysis (#1656) keeps its scratch in an in-memory database each
 /// stage connection attaches as `scratch`, never in the stage's files, so it is outside the
 /// stage's staging and disk gates. Its own allowance bounds its page bytes
-/// ([`scratch_fits`]). A reopened connection starts with an empty scratch, which is not ready:
+/// (`cap_scratch`). A reopened connection starts with an empty scratch, which is not ready:
 /// the analysis then gives up, and every inherited document is settled.
 const SCRATCH_SCHEMA: &str = "
 ATTACH DATABASE ':memory:' AS scratch;
@@ -118,24 +118,78 @@ CREATE TABLE scratch.delta_scan_given_up(singleton INTEGER PRIMARY KEY CHECK(sin
 CREATE TABLE scratch.delta_copy_candidates(source_ord INTEGER PRIMARY KEY, tuple_id INTEGER NOT NULL, payload_id INTEGER NOT NULL, record TEXT NOT NULL, bases TEXT NOT NULL);
 ";
 
-/// Whether the copy analysis's in-memory scratch is within its allowance, by its own page count
-/// (#1656).
-pub(crate) fn scratch_fits(conn: &Connection) -> rusqlite::Result<bool> {
-    let pages: i64 = conn.query_row("PRAGMA scratch.page_count", [], |row| row.get(0))?;
+/// Caps the in-memory scratch at the analysis's allowance (#1656): SQLite itself fails any
+/// write past `max_page_count` with `SQLITE_FULL`, mid-statement. The schema's own pages are
+/// already allocated; a cap below them leaves the scratch unable to grow at all.
+fn cap_scratch(conn: &Connection) -> rusqlite::Result<()> {
     let size: i64 = conn.query_row("PRAGMA scratch.page_size", [], |row| row.get(0))?;
-    Ok(
-        u64::try_from(pages.saturating_mul(size)).unwrap_or(u64::MAX)
-            <= crate::semantic_batch::delta::scan_allowance(),
+    let allowance =
+        i64::try_from(crate::semantic_batch::delta::scan_allowance()).unwrap_or(i64::MAX);
+    let pages = (allowance / size.max(1)).max(1);
+    conn.query_row(
+        &format!("PRAGMA scratch.max_page_count={pages}"),
+        [],
+        |row| row.get::<_, i64>(0),
+    )?;
+    Ok(())
+}
+
+/// Whether the copy analysis has given up for this stage (#1656).
+pub(crate) fn scan_given_up(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM scratch.delta_scan_given_up)",
+        [],
+        |row| row.get(0),
     )
 }
 
 /// Ends the copy analysis for this stage (#1656): its scratch is cleared and marked given up,
-/// so nothing is copied and every inherited document is settled.
+/// so nothing is copied and every inherited document is settled. It frees pages before it
+/// marks, so it fits under the scratch's cap.
 pub(crate) fn give_up_scan(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "DELETE FROM scratch.delta_prior_symbols; DELETE FROM scratch.delta_copy_candidates; \
+         DELETE FROM scratch.delta_scan_ready; \
          INSERT OR IGNORE INTO scratch.delta_scan_given_up VALUES(1);",
     )
+}
+
+/// Runs one write into the scratch, unless the analysis has given up (#1656). A write the
+/// scratch's cap refuses (`SQLITE_FULL`) gives up: `Ok(false)`, never a failed import. Every
+/// other error is returned. It writes only in autocommit, so a refused statement undoes
+/// nothing but itself.
+pub(crate) fn scratch_write(
+    conn: &Connection,
+    write: impl FnOnce() -> rusqlite::Result<()>,
+) -> rusqlite::Result<bool> {
+    if scan_given_up(conn)? {
+        return Ok(false);
+    }
+    // A refused write may roll back the open transaction with it, so the scratch is written
+    // only outside one; inside one the analysis gives up instead.
+    if !conn.is_autocommit() {
+        give_up_scan(conn)?;
+        return Ok(false);
+    }
+    match write() {
+        Ok(()) => Ok(true),
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if error.code == rusqlite::ErrorCode::DiskFull =>
+        {
+            #[cfg(feature = "test-support")]
+            {
+                let pages: i64 =
+                    conn.query_row("PRAGMA scratch.page_count", [], |row| row.get(0))?;
+                let cap: i64 =
+                    conn.query_row("PRAGMA scratch.max_page_count", [], |row| row.get(0))?;
+                let size: i64 = conn.query_row("PRAGMA scratch.page_size", [], |row| row.get(0))?;
+                crate::semantic_batch::testing::note_scratch_full(pages, cap, size);
+            }
+            give_up_scan(conn)?;
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Tables one join attempt fills from its claims and destination. Every attempt clears them all;
@@ -328,6 +382,7 @@ fn open_connection(path: &Path) -> Result<Connection> {
     .context("stage pragmas")?;
     conn.execute_batch(SCRATCH_SCHEMA)
         .context("stage scratch")?;
+    cap_scratch(&conn).context("stage scratch")?;
     Ok(conn)
 }
 
@@ -1076,18 +1131,16 @@ impl ClaimSink for StageClaimSink<'_> {
             self.record(given_up)?;
             return Ok(());
         };
-        for symbol in symbols {
-            let inserted = self
-                .conn
-                .prepare_cached("INSERT OR IGNORE INTO scratch.delta_prior_symbols VALUES(?1)")
-                .and_then(|mut statement| statement.execute([symbol]));
-            self.record(inserted)?;
-        }
-        let fits = scratch_fits(self.conn);
-        if !self.record(fits)? {
-            let given_up = give_up_scan(self.conn);
-            self.record(given_up)?;
-        }
+        let conn = self.conn;
+        let written = scratch_write(conn, || {
+            let mut statement = conn
+                .prepare_cached("INSERT OR IGNORE INTO scratch.delta_prior_symbols VALUES(?1)")?;
+            for symbol in symbols {
+                statement.execute([symbol])?;
+            }
+            Ok(())
+        });
+        self.record(written)?;
         Ok(())
     }
 

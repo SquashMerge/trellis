@@ -52,8 +52,9 @@ when any of the "nothing is copied" conditions above holds, or when the copy ana
 finish within its own allowance. The copy analysis is the old-presence read and the symbol set.
 That analysis is optional work, kept apart from the batch's admission and join budgets, so it
 never fails a delta that fits them. Its scratch lives in memory, never in the stage's files, and
-its own allowance bounds it, measured by the scratch's page count. Past the allowance it gives
-up: nothing is copied, and every inherited document is affected. With the analysis on, the stage
+its own allowance bounds it. SQLite enforces that bound as the scratch's page cap, and a write past
+the cap is refused mid-statement. Then the analysis gives up and writes nothing more: nothing is
+copied, and every inherited document is affected. With the analysis on, the stage
 never holds more than with it off. A copied document writes one row in place of its settled
 rows. Unaffected settled documents keep the R1 rule.
 

@@ -211,6 +211,22 @@ thread_local! {
     static SCAN_GIVE_UPS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    static SCRATCH_FULL: std::cell::RefCell<Vec<(i64, i64, i64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A scratch write hit the scratch's cap: its `(page_count, max_page_count, page_size)` right
+/// after the refused insert (#1656).
+pub(crate) fn note_scratch_full(pages: i64, cap: i64, size: i64) {
+    SCRATCH_FULL.with(|cell| cell.borrow_mut().push((pages, cap, size)));
+}
+
+/// The scratch's `(page_count, max_page_count, page_size)` after each refused write since the
+/// last call (#1656).
+pub fn take_scratch_full() -> Vec<(i64, i64, i64)> {
+    SCRATCH_FULL.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
 /// The copy analysis gave up while staging candidates, after `staged` of them (#1656).
 pub(crate) fn note_scan_give_up(staged: usize) {
     SCAN_GIVE_UPS.with(|cell| cell.borrow_mut().push(staged));
