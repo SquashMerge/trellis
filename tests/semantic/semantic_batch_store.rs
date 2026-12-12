@@ -14725,6 +14725,104 @@ const RUST_ANALYZER_SHARED_KEYS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/scip-rust-analyzer-shared-keys"
 );
+
+#[test]
+fn compact_join_1663_artifact_aggregates() {
+    let evidence = tempfile::tempdir().unwrap();
+    let rust = rust_analyzer_world();
+    let (pin, _, _) = rust.publish(&rust_analyzer_batch(&rust)).unwrap();
+    fs::write(rust.root.join("src/lib.rs"), "// not the captured source\n").unwrap();
+    let result = testing::compact_join_prove_selected(
+        &rust.store,
+        pin,
+        "rust-analyzer",
+        &evidence.path().join("rust"),
+    )
+    .unwrap();
+    assert!(result["aggregates"]["claims"].as_u64().unwrap() > 0);
+    assert!(result["captures"][0]["publishedOwners"].as_u64().unwrap() > 0);
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/resident-ts");
+    for name in ["full-c", "full-n", "delta-n"] {
+        let world = world(|root| {
+            copy_tree(&fixtures.join("union-order"), root);
+            if name != "full-c" {
+                let path = root.join("src/b.js");
+                let text = fs::read_to_string(&path).unwrap();
+                fs::write(path, text.replace("? left : right", "? right : left")).unwrap();
+            }
+        });
+        let bytes = fs::read(fixtures.join(format!("union-order-scip/{name}.scip"))).unwrap();
+        let index = scip::types::Index::parse_from_bytes(&bytes).unwrap();
+        let mut fixture = world.fixture().reference("scip-typescript");
+        let docs: Vec<_> = index
+            .documents
+            .iter()
+            .map(|doc| DocSpec::new(&doc.relative_path))
+            .collect();
+        for doc in fixture.paths("javascript") {
+            if !index
+                .documents
+                .iter()
+                .any(|wire| wire.relative_path == doc.path)
+            {
+                fixture.exclude("javascript", &doc.path, "failed");
+            }
+        }
+        let ordinal = fixture.artifact("javascript", docs);
+        fixture.override_artifact_raw(ordinal, bytes);
+        let (pin, _, _) = world.publish(&world.write(&fixture)).unwrap();
+        let result = testing::compact_join_prove_selected(
+            &world.store,
+            pin,
+            "scip-typescript",
+            &evidence.path().join(name),
+        )
+        .unwrap();
+        assert!(result["captures"][0]["preDedupClaims"].as_u64().unwrap() > 0);
+        assert!(result["aggregates"]["info_symbols"].as_u64().unwrap() > 0);
+    }
+}
+
+#[test]
+fn compact_join_1663_scoped_sharing() {
+    let evidence = tempfile::tempdir().unwrap();
+    let targets = rust_targets_world();
+    let descriptor = rust_targets_batch(&targets, None);
+    let (pin, _, _) = targets.publish(&descriptor).unwrap();
+    let result = testing::compact_join_prove_selected(
+        &targets.store,
+        pin,
+        "rust-analyzer",
+        &evidence.path().join("targets"),
+    )
+    .unwrap();
+    assert!(result["aggregates"]["info_keys"].as_u64().unwrap() > 0);
+    let spans: Vec<Value> =
+        serde_json::from_slice(&fs::read(evidence.path().join("targets/0.spans.json")).unwrap())
+            .unwrap();
+    assert!(spans.iter().any(|span| !span["cargoTarget"].is_null()));
+    let shared = world(|root| {
+        copy_tree(
+            &Path::new(RUST_ANALYZER_SHARED_KEYS).join("workspace"),
+            root,
+        )
+    });
+    let (pin, _, _) = shared.publish(&rust_shared_keys_batch(&shared)).unwrap();
+    let result = testing::compact_join_prove_selected(
+        &shared.store,
+        pin,
+        "rust-analyzer",
+        &evidence.path().join("shared"),
+    )
+    .unwrap();
+    assert!(
+        result["captures"][0]["publishedSharedKeys"]
+            .as_u64()
+            .unwrap()
+            >= 3,
+        "global sharing is compared separately from Cargo-target namespaces"
+    );
+}
 const SHARED_CRATE: &str = "rust-analyzer cargo fixture 0.1.0 crate/";
 
 fn rust_shared_keys_batch(world: &World) -> (PathBuf, String) {

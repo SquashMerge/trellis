@@ -242,6 +242,45 @@ fn four_language_batch(world: &World) -> (PathBuf, String) {
     world.write(&fixture)
 }
 
+#[test]
+fn compact_join_1663_java_multicapture() {
+    let world = World::new(|root| uniform_workspace(root, &["java"], 2), &[]);
+    let mut fixture = world.fixture().synthetic();
+    for doc in fixture.paths("java") {
+        fixture.artifact("java", vec![doc.symbol("shared#", 17, &[])]);
+    }
+    let (descriptor, sha) = world.write(&fixture);
+    let imported = succeeded(&world.import(&descriptor, &sha));
+    let pin: IndexPin = serde_json::from_value(imported["publishedRevision"].clone()).unwrap();
+    let evidence = tempfile::tempdir().unwrap();
+    let result = trellis::semantic_batch::testing::compact_join_prove_selected(
+        &world.store,
+        pin,
+        "trellis-synthetic-scip",
+        &evidence.path().join("captures"),
+    )
+    .unwrap();
+    let captures = result["captures"].as_array().unwrap();
+    assert_eq!(
+        captures.len(),
+        2,
+        "independent authenticated captures, not compiler shards"
+    );
+    assert_eq!(captures[0]["ordinal"], 0);
+    assert_eq!(captures[1]["ordinal"], 1);
+    assert_ne!(captures[0]["captureId"], captures[1]["captureId"]);
+    assert_ne!(captures[0]["artifactHash"], captures[1]["artifactHash"]);
+    assert!(
+        captures
+            .iter()
+            .all(|capture| capture["publishedOwners"] == 1 && capture["publishedSharedKeys"] == 0)
+    );
+    assert_eq!(
+        result["aggregates"]["info_symbols"], 2,
+        "each artifact has its own information domain"
+    );
+}
+
 fn wait_for(path: &Path, what: &str) {
     trellis::testing::wait_until(what, || path.exists());
 }

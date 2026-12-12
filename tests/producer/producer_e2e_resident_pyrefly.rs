@@ -16,6 +16,12 @@ use std::{fs, path::PathBuf, process::Command};
 
 const PRODUCER: &str = "pyrefly";
 
+#[test]
+#[ignore = "strict bound real Pyrefly stored FULL acquisition"]
+fn compact_join_1663_pyrefly_stored_proof() {
+    crate::producer_e2e_resident::compact_producer_proof(PRODUCER, None);
+}
+
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }

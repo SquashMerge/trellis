@@ -16,6 +16,16 @@ use std::{fs, path::PathBuf, process::Command};
 
 const PRODUCER: &str = "scip-java";
 
+#[test]
+#[ignore = "strict bound real Java first FULL and original compiler shards"]
+fn compact_join_1663_java_stored_proof() {
+    assert!(std::env::var_os("TRELLIS_TEST_1663_JAVA_SHARDS").is_some());
+    crate::producer_e2e_resident::compact_producer_proof(
+        PRODUCER,
+        Some("src/main/java/demo/A.java"),
+    );
+}
+
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
