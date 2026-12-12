@@ -3,7 +3,7 @@
 - **Issue:** [#1656](https://github.com/SquashMerge/trellis/issues/1656), [#1665](https://github.com/SquashMerge/trellis/issues/1665)
 - **Owner ruling:** the #669 H1 copy ruling extends to delta imports. An inherited document that the delta cannot affect keeps the head's tuple instead of being settled again, and equality with FULL is the oracle (owner approval 2026-12-11, supervisor relay)
 - **Date:** 2026-12-11
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-12 under the owner's amendment-ratification delegation (2026-11-08). The copy rule records the owner's 2026-12-11 approval extending #669 H1 to delta imports. The base-key rule (#1665) and the bounded optional analysis are more conservative than before and are required by the ratified #1416 equality-with-FULL rule. Text cleared by Prime at 776c3d1e (PR #1664)
 - **Amends:** [#1416: delta batches and inherited documents](1416-delta-batches.md#amendment-1416-delta-batches-and-inherited-documents), [#1416: reuse within a delta](../0021-shared-semantic-payloads/1416-delta-reuse.md#amendment-1416-reuse-within-a-delta)
 
 The join of a [delta batch](1416-delta-batches.md) still computes FULL over the effective batch.
