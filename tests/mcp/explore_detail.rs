@@ -1,0 +1,296 @@
+#![cfg(feature = "test-support")]
+use crate::explore_catalog::{Checkout, rows, section, success};
+use crate::graph_fixtures::{Publisher, Spec, bind};
+use serde_json::{Value, json};
+use trellis::{
+    mcp::catalog::ToolSet,
+    semantic_evidence::Resolution,
+    store::topology::{TopologyRoots, WorkspaceIdentity},
+};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_detail_default_keeps_navigation_and_unresolved_status() {
+    let checkout = Checkout::new().await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let mut args = json!({"schemaVersion":1,"target":"src/lib.rs::target"});
+    let default = session.explore(args.clone());
+    assert_eq!(default["partial"], true, "{default}");
+    assert_eq!(default["truncated"], false, "{default}");
+    let declaration = &rows(section(&default, "declaration"), "declaration")[0];
+    assert_eq!(declaration["document"]["path"], "src/lib.rs");
+    assert_eq!(
+        declaration["value"]["stableLookupKey"],
+        "src/lib.rs::target"
+    );
+    assert_eq!(declaration["value"]["declaration"]["name"], "target");
+    assert_eq!(declaration["value"]["declaration"]["kind"], "function");
+    assert_eq!(declaration["value"]["lines"], json!({"start":2,"end":2}));
+    assert_eq!(declaration["value"]["freshness"], "fresh");
+    assert_eq!(declaration["value"]["evidenceTier"], "syntax");
+    assert!(declaration["value"]["declaration"].get("header").is_none());
+
+    let callers = section(&default, "callers");
+    let incoming = rows(callers, "incoming_call");
+    assert_eq!(incoming.len(), 5);
+    for row in &incoming {
+        assert_eq!(row["freshness"], "fresh");
+        assert_eq!(row["bindingMatch"], "noTarget");
+        assert_eq!(row["disposition"], "unresolved");
+        assert_eq!(row["boundaryReason"], "missingEvidence");
+        assert!(row["callId"].is_string() && row["ownerSyntaxId"].is_string());
+        assert!(row["document"]["path"].is_string() && row["lines"]["start"].is_number());
+        assert!(row.get("doc").is_none());
+    }
+    assert_eq!(
+        callers["meta"]["native"]["incoming"]["bindingMatches"]["noTarget"],
+        5
+    );
+    assert_no_proofs(&default);
+
+    args["detail"] = json!("compact");
+    let mut explicit = session.explore(args);
+    explicit["requestId"] = default["requestId"].clone();
+    assert_eq!(explicit, default);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_detail_keeps_current_target_selectors() {
+    let checkout = calls_checkout("v1").await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
+        "target":"a.rs::run","aspects":["callees"]}));
+    let calls = rows(section(&answer, "callees"), "outgoing_call");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["freshness"], "fresh");
+    assert_eq!(calls[0]["disposition"], "resolved");
+    assert_eq!(calls[0]["target"]["kind"], "internal");
+    assert_eq!(calls[0]["target"]["syntaxId"], calls[0]["targetId"]);
+    assert_eq!(calls[0]["target"]["document"]["path"], "a.rs");
+    assert_eq!(calls[1]["disposition"], "external");
+    assert_eq!(calls[1]["target"]["kind"], "external");
+    assert!(calls[1]["target"]["symbol"]["symbol"].is_string());
+    assert_no_proofs(&answer);
+}
+
+async fn calls_checkout(requested_version: &str) -> Checkout {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("checkout");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let identity = WorkspaceIdentity::discover(Some(&root), &root)
+        .unwrap()
+        .attach_marker()
+        .unwrap();
+    let mut spec = Spec::new(&[("a.rs", "fn run() { helper(); outside(); } fn helper() {}\n")]);
+    let mut external = bind("run", 1, "outside");
+    external.resolution = Resolution::External;
+    external.target = None;
+    spec.bindings = vec![bind("run", 0, "helper"), external];
+    spec.requested_version = requested_version.into();
+    let mut publisher = Publisher::open(temp.path(), &root);
+    publisher
+        .store
+        .mcp_prepare_virgin_queue_for_tests()
+        .unwrap();
+    publisher.publish(&spec);
+    drop(publisher);
+    let topology =
+        TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
+    Checkout::published(temp, identity, topology).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_detail_keeps_effective_stale_status_without_a_target_claim() {
+    let checkout = calls_checkout("v2").await;
+    let mut session = checkout.session(ToolSet::Explore);
+
+    for (target, aspect, tag, count) in [
+        ("a.rs::run", "callees", "outgoing_call", 2),
+        ("a.rs::helper", "callers", "incoming_call", 1),
+    ] {
+        let mut args =
+            json!({"schemaVersion":1,"kind":"symbol","target":target,"aspects":[aspect]});
+        let default = session.explore(args.clone());
+        args["detail"] = json!("full");
+        let full = session.explore(args);
+        for answer in [&default, &full] {
+            success(answer);
+            assert_eq!(answer["partial"], true, "{answer}");
+            assert_eq!(answer["truncated"], false, "{answer}");
+            let calls = rows(section(answer, aspect), tag);
+            assert_eq!(calls.len(), count);
+            for call in calls {
+                assert_eq!(call["freshness"], "possiblyStale", "{call}");
+                assert_eq!(call["disposition"], "staleTarget");
+                assert_eq!(call["boundaryReason"], "stale");
+                assert!(call["targetId"].is_null());
+            }
+        }
+        let detailed = rows(section(&full, aspect), tag);
+        assert_eq!(detailed[0]["binding"]["declaredTarget"]["kind"], "internal");
+        if count == 2 {
+            assert_eq!(detailed[1]["binding"]["declaredTarget"]["kind"], "external");
+        }
+        assert!(
+            !section(&full, aspect)["meta"]["native"]["provenance"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let targets: Vec<_> = rows(section(&default, aspect), tag)
+            .into_iter()
+            .filter_map(|call| call.get("target").cloned())
+            .collect();
+        assert!(
+            targets.is_empty(),
+            "stale targets were exposed: {targets:?}"
+        );
+        assert_no_proofs(&default);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_detail_compacts_architecture_and_source_rows() {
+    let mut files = crate::explore_catalog::files();
+    files.retain(|(path, _)| *path != "web/app.js");
+    files.push((
+        "web/app.js",
+        "import './missing.js';\nimport 'node:fs';\nimport {util} from './util.js';\n\
+         export async function load() { await fetch('/health'); await fetch('/missing'); util(); }\n",
+    ));
+    let checkout = Checkout::with_files(&files).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let file = session.explore(
+        json!({"schemaVersion":1,"kind":"file","target":"web/app.js",
+        "aspects":["declaration","references","rules","endpoints","source"]}),
+    );
+    success(&file);
+    assert_no_proofs(&file);
+
+    let membership = &rows(section(&file, "declaration"), "membership")[0];
+    assert_eq!(membership["document"]["path"], "web/app.js");
+    assert_eq!(membership["app"]["app"]["name"], "web");
+    assert_eq!(membership["layer"]["name"], "web");
+    let references = section(&file, "references");
+    let modules = rows(references, "reference_module");
+    assert!(
+        modules
+            .iter()
+            .any(|row| row["value"]["identity"]["path"] == "web/util.js")
+    );
+    let packages = rows(references, "reference_external_package");
+    assert_eq!(packages[0]["value"]["identity"]["package"], "fs");
+    assert_eq!(packages[0]["value"]["evidence"][0]["entry"], "fs");
+    let edges = rows(references, "reference_production");
+    let edge = edges
+        .iter()
+        .find(|row| row["value"]["target"]["path"] == "web/util.js")
+        .unwrap();
+    assert_eq!(edge["value"]["freshness"], "fresh");
+    assert_eq!(edge["value"]["sites"][0]["freshness"], "fresh");
+    assert!(edge["value"]["sites"][0]["lines"]["start"].is_number());
+    let unresolved = &rows(references, "reference_unresolved")[0]["value"];
+    assert_eq!(unresolved["site"]["spelling"], "'./missing.js'");
+    assert_eq!(unresolved["disposition"], "unresolved");
+    assert!(unresolved["reason"].is_string());
+    assert!(references["meta"]["references"]["out"]["counts"]["mappedSites"].is_number());
+
+    let rules = section(&file, "rules");
+    let governance = &rows(rules, "governance")[0];
+    assert_eq!(governance["paths"][0]["path"], "web/app.js");
+    assert!(governance.get("layerPolicy").is_none());
+    assert!(rules["meta"]["rules"]["governance"]["layerPolicy"].is_object());
+    assert!(rules["meta"]["rules"]["check"]["testCounts"].is_object());
+    let instances = rows(rules, "rule_instance");
+    assert!(!instances.is_empty());
+    for instance in instances {
+        assert!(instance["status"].is_string());
+        assert!(instance["freshness"].is_string());
+        assert!(instance["target"].is_object());
+    }
+
+    let endpoints = rows(section(&file, "endpoints"), "endpoint");
+    let missing = endpoints
+        .iter()
+        .find(|row| row["pathTemplate"] == "/missing")
+        .unwrap();
+    assert_eq!(missing["callSites"][0]["confidence"], "unresolved");
+    assert_eq!(missing["callSites"][0]["freshness"], "fresh");
+    let source = section(&file, "source");
+    let first = &rows(source, "source_line")[0];
+    assert_eq!(first["path"], "web/app.js");
+    assert_eq!(first["startLine"], 1);
+    assert_eq!(first["freshness"], "fresh");
+    assert_eq!(first["evidenceTier"], "syntax");
+    assert!(first["text"].as_str().unwrap().contains("./missing.js"));
+    assert!(first.get("contentHash").is_none());
+    assert!(source["meta"]["source"]["contentHash"].is_string());
+
+    let endpoint = session.explore(
+        json!({"schemaVersion":1,"kind":"endpoint","target":"GET /health",
+        "aspects":["declaration","callers"]}),
+    );
+    success(&endpoint);
+    assert_no_proofs(&endpoint);
+    let handlers = rows(section(&endpoint, "declaration"), "handler");
+    assert_eq!(handlers[0]["stableLookupKey"], "src/main.rs::health");
+    assert_eq!(handlers[0]["freshness"], "fresh");
+    let sites = rows(section(&endpoint, "callers"), "endpoint_site");
+    assert_eq!(
+        sites[0]["site"]["caller"]["stableLookupKey"],
+        "web/app.js::load"
+    );
+    assert_eq!(sites[0]["site"]["freshness"], "fresh");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_detail_failed_governance_is_not_a_partial_read() {
+    let checkout = Checkout::with_files(&[("a.rs", "fn a() {}\n")]).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let mut args = json!({"schemaVersion":1,"kind":"symbol","target":"a.rs::a",
+        "aspects":["declaration","rules"]});
+    for detail in [None, Some("full")] {
+        if let Some(detail) = detail {
+            args["detail"] = json!(detail);
+        }
+        let reply = session.request(
+            "tools/call",
+            json!({"name":"trellis_explore","arguments":args}),
+        );
+        let failure = &reply["result"]["structuredContent"];
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(failure["error"]["code"], "rules_not_found", "{failure}");
+        assert!(failure.get("data").is_none());
+        assert!(failure.get("partial").is_none());
+    }
+}
+
+fn assert_no_proofs(value: &Value) {
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                assert!(
+                    !matches!(
+                        key.as_str(),
+                        "coverage"
+                            | "scopeCoverage"
+                            | "documents"
+                            | "provenance"
+                            | "provenanceId"
+                            | "derivedFrom"
+                            | "basisRef"
+                            | "semanticBases"
+                            | "semanticBasisRef"
+                            | "semanticDocuments"
+                            | "partialFiles"
+                            | "binding"
+                            | "projection"
+                    ),
+                    "unexpected detail {key}: {value}"
+                );
+                assert_no_proofs(value);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(assert_no_proofs),
+        _ => {}
+    }
+}
