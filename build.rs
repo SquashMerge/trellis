@@ -55,12 +55,7 @@ fn java_driver_source() {
     ];
     let mut hash = Sha256::new();
     for file in files {
-        println!("cargo:rerun-if-changed={file}");
-        let bytes = std::fs::read(file).unwrap_or_else(|error| panic!("read {file}: {error}"));
-        hash.update(file.as_bytes());
-        hash.update([0]);
-        hash.update((bytes.len() as u64).to_le_bytes());
-        hash.update(&bytes);
+        hash_driver_file(&mut hash, file);
     }
     let hex: String = hash
         .finalize()
@@ -68,6 +63,29 @@ fn java_driver_source() {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     println!("cargo:rustc-env=TRELLIS_JAVA_DRIVER_SHA256={hex}");
+}
+
+/// Add `file` to a driver hash as its path, a NUL, its length and its bytes, and name it with
+/// `rerun-if-changed`. A file that is not there, such as a lockfile or patch in a producer's
+/// worktree, which holds only what Trellis captures (#1651), is hashed as its path, a NUL and
+/// `u64::MAX`, a length no file has, with a warning: the script still succeeds and records its
+/// `rerun-if-changed` paths, and the hash names no driver a pin qualifies.
+fn hash_driver_file(hash: &mut sha2::Sha256, file: &str) {
+    use sha2::Digest;
+    println!("cargo:rerun-if-changed={file}");
+    hash.update(file.as_bytes());
+    hash.update([0]);
+    match std::fs::read(file) {
+        Ok(bytes) => {
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(&bytes);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            println!("cargo:warning={file} is missing: the driver hash names no qualified driver");
+            hash.update(u64::MAX.to_le_bytes());
+        }
+        Err(error) => panic!("read {file}: {error}"),
+    }
 }
 
 /// The SHA-256 of a released native resident driver's sources, as `env`: its manifest,
@@ -92,12 +110,7 @@ fn native_driver_source(root: &str, patch: &str, env: &str) {
     println!("cargo:rerun-if-changed={root}/src");
     let mut hash = Sha256::new();
     for file in &files {
-        println!("cargo:rerun-if-changed={file}");
-        let bytes = std::fs::read(file).unwrap_or_else(|error| panic!("read {file}: {error}"));
-        hash.update(file.as_bytes());
-        hash.update([0]);
-        hash.update((bytes.len() as u64).to_le_bytes());
-        hash.update(&bytes);
+        hash_driver_file(&mut hash, file);
     }
     let hex: String = hash
         .finalize()
