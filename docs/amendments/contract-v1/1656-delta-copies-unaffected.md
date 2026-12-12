@@ -1,6 +1,6 @@
 # Amendment (#1656): a delta copies its unaffected inherited documents from the head
 
-- **Issue:** [#1656](https://github.com/SquashMerge/trellis/issues/1656)
+- **Issue:** [#1656](https://github.com/SquashMerge/trellis/issues/1656), [#1665](https://github.com/SquashMerge/trellis/issues/1665)
 - **Owner ruling:** the #669 H1 copy ruling extends to delta imports. An inherited document that the delta cannot affect keeps the head's tuple instead of being settled again, and equality with FULL is the oracle (owner approval 2026-12-11, supervisor relay)
 - **Date:** 2026-12-11
 - **Ratification:** proposed, for ratification under the supervisor's delegation
@@ -43,7 +43,9 @@ Every other document is settled as before.
 does not name the presence of a symbol its claims only reference. So when the delta changes such
 a presence, the document can settle differently while its base key still matches. An inherited
 document whose claims name an affected symbol is therefore **affected**: it is settled and keyed
-by the delta, and never reused by its base key.
+by the delta, and never reused by its base key. The marking is stored with the delta, so this
+holds in the import and in every later settlement of the delta's effective batch, S's included
+(#1665).
 
 When the delta's join cannot bound what it changed, every inherited document is affected. That is
 when any of the "nothing is copied" conditions below holds, or when the symbol set does not fit
