@@ -176,6 +176,36 @@ impl Store {
 
     /// Copies the stored original artifact `ordinal` of raw batch `batch_id` to `dest`,
     /// returning its length and SHA-256.
+    /// Reads the stored original artifact `ordinal` of raw batch `batch_id` into memory, with
+    /// its SHA-256, for a read the caller has bounded by the artifact's length.
+    pub(crate) fn read_raw_capture(
+        &self,
+        batch_id: i64,
+        ordinal: u32,
+    ) -> Result<(Vec<u8>, String)> {
+        self.with_evidence(|db| {
+            let capture: i64 = db
+                .query_row(
+                    "SELECT capture_id FROM semantic_raw_captures WHERE batch_id=?1 AND ordinal=?2",
+                    params![batch_id, ordinal],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .context("delta base artifact missing")?;
+            let mut blob = db.blob_open(
+                rusqlite::MAIN_DB,
+                "semantic_raw_captures",
+                "binary_bytes",
+                capture,
+                true,
+            )?;
+            let mut bytes = Vec::new();
+            blob.read_to_end(&mut bytes)?;
+            let sha = hex::encode(Sha256::digest(&bytes));
+            Ok((bytes, sha))
+        })
+    }
+
     pub(crate) fn copy_raw_capture(
         &self,
         batch_id: i64,
@@ -339,6 +369,180 @@ impl Store {
                 .query_map([], |row| row.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             Ok(ids)
+        })
+    }
+}
+
+/// One stored basis of a payload a delta may copy, with what freshness compares (#1656).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CopyBasis {
+    pub basis_id: i64,
+    pub language: String,
+    pub producer_version: String,
+    pub producer_hash: String,
+    pub toolchain_hash: String,
+    pub config_hash: String,
+    pub dependency_hash: String,
+}
+
+/// An inherited document whose head tuple a delta may copy instead of settling it again
+/// (#1656): the head serves the tuple, which names a keyed payload of the base batch, written
+/// by the running build's join inputs at the document's current version, and every document
+/// its rows name is also inherited. The join decides the rest.
+#[derive(Clone, Debug)]
+pub(crate) struct CopyCandidate {
+    pub language: String,
+    pub path: String,
+    pub tuple_id: i64,
+    pub payload_id: i64,
+    /// The payload's settlement record, which the join's report and eligibility read.
+    pub record: String,
+    pub bases: Vec<CopyBasis>,
+}
+
+impl Store {
+    /// Streams the copy candidates among a delta's inherited documents, which `next` yields one
+    /// at a time and `inherited` tests, at `destination` for `producer` over base batch
+    /// `base_batch`, to `emit`, until it returns false (#1656). Nothing is collected;
+    /// cancellation is checked per document.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn delta_copy_candidates(
+        &self,
+        destination: IndexPin,
+        producer: &str,
+        base_batch: i64,
+        next: &mut dyn FnMut() -> Result<Option<(String, String)>>,
+        inherited: &mut dyn FnMut(&str, &str) -> Result<bool>,
+        emit: &mut dyn FnMut(CopyCandidate) -> Result<bool>,
+        cancel: &CancelFlag,
+    ) -> Result<()> {
+        let join_inputs = self.payload_key_inputs().join_inputs().to_owned();
+        self.with_evidence(|db| {
+            let key = semantic_pin_key(destination);
+            let origin: Option<String> = db
+                .prepare_cached(
+                    "SELECT basis_pin FROM semantic_projection_origins WHERE revision_id=?1 AND producer_id=?2",
+                )?
+                .query_row(params![key, producer], |row| row.get(0))
+                .optional()?;
+            let basis = origin.clone().unwrap_or_else(|| key.clone());
+            while let Some((language, path)) = next()? {
+                check_cancel(cancel)?;
+                let (language, path) = (&language, &path);
+                if origin.is_some() {
+                    let pending: Option<bool> = db
+                        .prepare_cached(
+                            "SELECT pending FROM semantic_projection_documents WHERE revision_id=?1 AND producer_id=?2 AND language=?3 AND path=?4",
+                        )?
+                        .query_row(params![key, producer, language, path], |row| row.get(0))
+                        .optional()?;
+                    if pending != Some(false) {
+                        continue;
+                    }
+                }
+                // The tuple and its payload, as S's copy rule takes them (copy_source): no
+                // omitted association, no unavailable S's failure, no restored shared key.
+                let row: Option<(i64, i64, String, String)> = db
+                    .prepare_cached(
+                        "SELECT c.tuple_id,p.payload_id,p.tally,p.version_id FROM semantic_coverage c \
+                         JOIN semantic_payloads p ON p.payload_id=c.payload_id \
+                         WHERE c.revision_id=?1 AND c.producer_id=?2 AND c.language=?3 AND c.path=?4 \
+                         AND p.payload_key IS NOT NULL AND p.batch_id=?5 AND p.join_inputs=?6 \
+                         AND p.tally IS NOT NULL \
+                         AND NOT COALESCE(c.state='failed' AND substr(c.diagnostic,1,length(?7)+1)=?7||':',0) \
+                         AND NOT EXISTS(SELECT 1 FROM semantic_coverage_reasons r WHERE (r.payload_id=c.payload_id OR r.tuple_id=c.tuple_id) AND r.omitted=1) \
+                         AND NOT EXISTS(SELECT 1 FROM semantic_raw_captures rc JOIN semantic_raw_shared_keys k ON k.capture_id=rc.capture_id \
+                             AND k.language=c.language AND k.path=c.path JOIN semantic_symbols s ON s.payload_id=c.payload_id AND s.key_symbol=k.symbol \
+                             WHERE rc.batch_id=?5)",
+                    )?
+                    .query_row(
+                        params![
+                            basis,
+                            producer,
+                            language,
+                            path,
+                            base_batch,
+                            join_inputs,
+                            super::native_first::UNAVAILABLE_DIAGNOSTIC
+                        ],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()?;
+                let Some((tuple_id, payload_id, record, version)) = row else {
+                    continue;
+                };
+                if document_version_id(db, &key, language, path)?.as_deref() != Some(&version) {
+                    continue;
+                }
+                let mut dependencies = db.prepare_cached(
+                    "SELECT language,path FROM semantic_projection_dependencies WHERE payload_id=?1",
+                )?;
+                let mut dependent = false;
+                let mut rows = dependencies.query([payload_id])?;
+                while let Some(row) = rows.next()? {
+                    let dependency: (String, String) = (row.get(0)?, row.get(1)?);
+                    if (&dependency.0, &dependency.1) != (language, path)
+                        && !inherited(&dependency.0, &dependency.1)?
+                    {
+                        dependent = true;
+                        break;
+                    }
+                }
+                if dependent {
+                    continue;
+                }
+                let bases = db
+                    .prepare_cached(
+                        "SELECT basis_id,language,producer_version,producer_hash,toolchain_hash,config_hash,dependency_hash FROM semantic_basis WHERE payload_id=?1 ORDER BY basis_id",
+                    )?
+                    .query_map([payload_id], |row| {
+                        Ok(CopyBasis {
+                            basis_id: row.get(0)?,
+                            language: row.get(1)?,
+                            producer_version: row.get(2)?,
+                            producer_hash: row.get(3)?,
+                            toolchain_hash: row.get(4)?,
+                            config_hash: row.get(5)?,
+                            dependency_hash: row.get(6)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                if !emit(CopyCandidate {
+                    language: language.clone(),
+                    path: path.clone(),
+                    tuple_id,
+                    payload_id,
+                    record,
+                    bases,
+                })? {
+                    break;
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Store {
+    /// Whether base batch `base_batch` admitted a document the delta does not inherit under a
+    /// document or range cap: its base copy's claims were not read (#1656).
+    pub(crate) fn delta_base_unread(
+        &self,
+        base_batch: i64,
+        inherited: &mut dyn FnMut(&str, &str) -> Result<bool>,
+    ) -> Result<bool> {
+        self.with_evidence(|db| {
+            let mut statement = db.prepare(
+                "SELECT d.language,d.path FROM semantic_raw_documents d JOIN semantic_raw_captures c \
+                 ON c.capture_id=d.capture_id WHERE c.batch_id=?1 AND d.capped<>0",
+            )?;
+            let mut rows = statement.query([base_batch])?;
+            while let Some(row) = rows.next()? {
+                if !inherited(row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })
     }
 }

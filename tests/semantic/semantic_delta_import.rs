@@ -27,7 +27,7 @@ use trellis::{
         BatchCounters, BatchLimits, LookupBudget, StageInput, StageOwner,
         descriptor::GenerationOrigin, stage_batch, testing,
     },
-    semantic_evidence::{CoverageState, Freshness},
+    semantic_evidence::{CoverageState, Freshness, Resolution as SemanticResolution},
     semantic_import::{DestinationMutations, join_staged},
     store::Store,
 };
@@ -352,6 +352,14 @@ impl World {
     }
 
     fn stage(&self, run: &Run) -> anyhow::Result<trellis::semantic_batch::AdmittedBatch> {
+        self.stage_with(run, &BatchLimits::PRODUCTION)
+    }
+
+    fn stage_with(
+        &self,
+        run: &Run,
+        limits: &BatchLimits,
+    ) -> anyhow::Result<trellis::semantic_batch::AdmittedBatch> {
         let input =
             StageInput::generated(&self.root, GenerationOrigin::TrellisRun, &run.id, &run.dir)?;
         let request = format!("request-{}", run.id);
@@ -364,7 +372,7 @@ impl World {
             },
             &run.descriptor,
             &run.sha,
-            &BatchLimits::PRODUCTION,
+            limits,
             &mut BatchCounters::default(),
             &self.cancel,
         )
@@ -372,9 +380,21 @@ impl World {
 
     fn publish_admitted(
         &self,
-        mut admitted: trellis::semantic_batch::AdmittedBatch,
+        admitted: trellis::semantic_batch::AdmittedBatch,
     ) -> anyhow::Result<IndexPin> {
-        let limits = BatchLimits::PRODUCTION;
+        self.publish_admitted_with(admitted, BatchLimits::PRODUCTION)
+    }
+
+    /// Stages and joins `run` under `limits`, then publishes it.
+    fn import_with(&self, run: &Run, limits: BatchLimits) -> anyhow::Result<IndexPin> {
+        self.publish_admitted_with(self.stage_with(run, &limits)?, limits)
+    }
+
+    fn publish_admitted_with(
+        &self,
+        mut admitted: trellis::semantic_batch::AdmittedBatch,
+        limits: BatchLimits,
+    ) -> anyhow::Result<IndexPin> {
         let joined = join_staged(
             &mut admitted,
             &self.store,
@@ -679,6 +699,348 @@ fn a_delta_equals_a_full_import_at_the_same_capture() {
         testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB)
             .unwrap_or_else(|error| panic!("{name}: {error:#}"));
     }
+}
+
+fn keys(paths: &[&str]) -> BTreeSet<(String, String)> {
+    paths
+        .iter()
+        .map(|path| ("javascript".to_owned(), (*path).to_owned()))
+        .collect()
+}
+
+/// The `languages` tallies of the report `pin` holds for `run`.
+fn report_languages(world: &World, pin: IndexPin, run: &Run) -> serde_json::Value {
+    world
+        .store
+        .semantic_batch_report_at(pin, &run.sha)
+        .unwrap()
+        .unwrap()["languages"]
+        .clone()
+}
+
+/// #1656: a one-file body edit settles only the edited document and the one that calls into
+/// it; every other inherited document keeps its head tuple. The delta's evidence and its
+/// report's tallies still equal a full import of the same capture.
+#[test]
+fn a_one_file_delta_settles_only_the_affected_documents() {
+    let (world, _, _) = based(&[("src/b.js", Some(B_EDITED))]);
+    let _ = testing::take_settled_documents();
+    let delta_run = world.delta(&["src/b.js"]);
+    let delta = world.import(&delta_run).unwrap();
+    let work = testing::take_settled_documents();
+    // a.js calls `beta`, which b.js defines: its rows name b.js, and its claims name a
+    // symbol b.js gives presence to.
+    assert_eq!(work.settled, keys(&["src/a.js", "src/b.js"]));
+    assert_eq!(work.copied, keys(&["src/c.js", "src/k.js", "src/u.js"]));
+    let full_run = world.full();
+    let full = world.import(&full_run).unwrap();
+    testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
+    assert_eq!(
+        report_languages(&world, delta, &delta_run),
+        report_languages(&world, full, &full_run)
+    );
+}
+
+/// #1656 over a selected delta: the next delta on the same base re-emits both edited
+/// documents, settles them and their callers, and copies the rest from the head, which the
+/// earlier delta published. It still equals a full import of its capture.
+#[test]
+fn a_delta_after_a_delta_copies_from_the_head() {
+    let (world, _, _) = based(&[("src/b.js", Some(B_EDITED))]);
+    world.import(&world.delta(&["src/b.js"])).unwrap();
+    world.edit(&[("src/k.js", Some("class K { run(){ return 1; } }\n"))]);
+    let _ = testing::take_settled_documents();
+    let delta_run = world.delta(&["src/b.js", "src/k.js"]);
+    let delta = world.import(&delta_run).unwrap();
+    let work = testing::take_settled_documents();
+    assert_eq!(
+        work.settled,
+        keys(&["src/a.js", "src/b.js", "src/k.js", "src/u.js"])
+    );
+    assert_eq!(work.copied, keys(&["src/c.js"]));
+    let full_run = world.full();
+    let full = world.import(&full_run).unwrap();
+    testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
+    assert_eq!(
+        report_languages(&world, delta, &delta_run),
+        report_languages(&world, full, &full_run)
+    );
+}
+
+/// #1656 over a base artifact the delta inherits nothing from: y.js alone fills artifact 1 and
+/// gives the only symbol information for `pkg shared.`, which x.js (artifact 0) calls with no
+/// dependency row on y.js. Re-emitting y.js without it drops that information, so x.js must be
+/// settled, not copied: the skipped artifact's old presence is still read.
+#[test]
+fn a_wholly_replaced_base_artifact_still_names_its_old_symbols() {
+    let world = world_of(
+        &[
+            ("src/x.js", "function main(){ shared(); }\n"),
+            ("src/y.js", "// shares shared\nfunction other(){ }\n"),
+            ("src/z.js", "function zed(){ }\n"),
+        ],
+        "javascript",
+    );
+    let base_pin = world
+        .import(&split(&world, world.full(), &["src/y.js"]))
+        .unwrap();
+    let (x_payload, _) = world.payload(base_pin, "src/x.js");
+    let db =
+        Connection::open_with_flags(world.index_db(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let names_y: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM semantic_projection_dependencies WHERE payload_id=?1 AND path='src/y.js')",
+            [x_payload],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!names_y, "x.js's base payload must not depend on y.js");
+    drop(db);
+    world.edit(&[("src/y.js", Some("function other(){ }\n"))]);
+    let _ = testing::take_settled_documents();
+    let delta = world.import(&world.delta(&["src/y.js"])).unwrap();
+    let work = testing::take_settled_documents();
+    assert_eq!(work.settled, keys(&["src/x.js", "src/y.js"]));
+    assert_eq!(work.copied, keys(&["src/z.js"]));
+    let full = world.import(&world.full()).unwrap();
+    testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
+}
+
+/// #1656 and #1665 through S: after the delta of `a_wholly_replaced_base_artifact_...` an
+/// unrelated native edit makes S re-join the delta's effective batch. x.js, which the delta
+/// affected, stays off its base key there too, so its call is external, as FULL settles it,
+/// not the base payload's unresolved one.
+#[test]
+fn a_rejoin_after_an_affected_delta_keeps_its_documents_off_their_base_keys() {
+    let world = world_of(
+        &[
+            ("src/x.js", "function main(){ shared(); }\n"),
+            ("src/y.js", "// shares shared\nfunction other(){ }\n"),
+            ("src/z.js", "function zed(){ }\n"),
+        ],
+        "javascript",
+    );
+    let base_pin = world
+        .import(&split(&world, world.full(), &["src/y.js"]))
+        .unwrap();
+    let (base_x, _) = world.payload(base_pin, "src/x.js");
+    world.edit(&[("src/y.js", Some("function other(){ }\n"))]);
+    world.import(&world.delta(&["src/y.js"])).unwrap();
+    world.edit(&[("src/z.js", Some("function zed(){ return 1; }\n"))]);
+    let head = world.head();
+    assert!(
+        world
+            .store
+            .selected_batch_for_tests(head, STUB)
+            .unwrap()
+            .unwrap()
+            .base
+            .is_some()
+    );
+    assert_ne!(world.payload(head, "src/x.js").0, base_x);
+    let calls: Vec<_> = world
+        .store
+        .semantic_at(head)
+        .unwrap()
+        .call_bindings
+        .into_iter()
+        .filter(|call| call.join.anchor.document.path == "src/x.js")
+        .collect();
+    assert!(!calls.is_empty());
+    for call in calls {
+        assert_eq!(call.resolution, SemanticResolution::External, "{call:?}");
+    }
+}
+
+/// The wholly-replaced-artifact world of `a_wholly_replaced_base_artifact_...`, with its base
+/// imported and y.js edited; returns the world and the delta to import.
+fn replaced_artifact_world() -> (World, Run) {
+    let world = world_of(
+        &[
+            ("src/x.js", "function main(){ shared(); }\n"),
+            ("src/y.js", "// shares shared\nfunction other(){ }\n"),
+            ("src/z.js", "function zed(){ }\n"),
+        ],
+        "javascript",
+    );
+    world
+        .import(&split(&world, world.full(), &["src/y.js"]))
+        .unwrap();
+    world.edit(&[("src/y.js", Some("function other(){ }\n"))]);
+    let delta = world.delta(&["src/y.js"]);
+    (world, delta)
+}
+
+/// #1656: the copy analysis is optional. Past its own allowance (here none), the delta still
+/// imports, settles every document, copies nothing and equals FULL.
+#[test]
+fn a_copy_analysis_past_its_allowance_copies_nothing() {
+    let (world, delta) = replaced_artifact_world();
+    testing::set_delta_scan_allowance(Some(0));
+    let _ = testing::take_settled_documents();
+    let imported = world.import(&delta);
+    testing::set_delta_scan_allowance(None);
+    let pin = imported.unwrap();
+    let work = testing::take_settled_documents();
+    assert!(work.copied.is_empty(), "{work:?}");
+    assert_eq!(work.settled, keys(&["src/x.js", "src/y.js", "src/z.js"]));
+    let full = world.import(&world.full()).unwrap();
+    testing::delta_equals_full((&world.store, pin), (&world.store, full), STUB).unwrap();
+}
+
+/// #1656: under tightened admission and join limits, the copy analysis never makes a delta
+/// fail that imports without it (allowance none). It may let one through that fails without
+/// it, since a copy skips its document's settlement.
+#[test]
+fn the_copy_analysis_never_fails_a_delta_the_batch_fits() {
+    type Field = fn(&mut BatchLimits) -> &mut u64;
+    let fields: [(&str, Field); 7] = [
+        ("candidates", |l| &mut l.candidates),
+        ("wire_fields", |l| &mut l.wire_fields),
+        ("unit_expansion_bytes", |l| &mut l.unit_expansion_bytes),
+        ("staged_rows", |l| &mut l.staged_rows),
+        ("lookup_steps", |l| &mut l.lookup_steps),
+        ("staging_bytes", |l| &mut l.staging_bytes),
+        ("disk_growth_bytes", |l| &mut l.disk_growth_bytes),
+    ];
+    let attempt = |limits: BatchLimits, allowance: Option<u64>| {
+        let (world, delta) = replaced_artifact_world();
+        testing::set_delta_scan_allowance(allowance);
+        let imported = world.import_with(&delta, limits);
+        testing::set_delta_scan_allowance(None);
+        imported.is_ok()
+    };
+    for (name, field) in fields {
+        let mut outcomes = BTreeSet::new();
+        for shift in (2..=26).step_by(2) {
+            let mut limits = BatchLimits::PRODUCTION;
+            *field(&mut limits) = 1u64 << shift;
+            let without = attempt(limits.clone(), Some(0));
+            let with = attempt(limits, None);
+            assert!(
+                with || !without,
+                "{name} = 2^{shift}: imports without the copy analysis, fails with it"
+            );
+            outcomes.insert(without);
+        }
+        assert_eq!(
+            outcomes.len(),
+            2,
+            "{name}: the sweep must include a limit the delta fits and one it does not"
+        );
+    }
+}
+
+/// #1656: the copy analysis keeps its scratch in memory, so with it on the stage file is never
+/// larger than with it off (allowance none), also when the analysis gives up after staging
+/// some candidates.
+#[test]
+fn the_copy_analysis_never_grows_the_stage() {
+    // Enough inherited documents that their candidates span several scratch pages.
+    let files: Vec<(String, String)> = (0..48)
+        .map(|n| {
+            (
+                format!("src/f{n:02}.js"),
+                format!("function f{n:02}(){{ }}\n"),
+            )
+        })
+        .chain([("src/b.js".to_owned(), "function beta(){ }\n".to_owned())])
+        .collect();
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let stage_bytes = |allowance: Option<u64>| {
+        let world = world_of(&files, "javascript");
+        world.import(&world.full()).unwrap();
+        world.edit(&[("src/b.js", Some(B_EDITED))]);
+        let bytes = std::rc::Rc::new(std::cell::Cell::new(0i64));
+        let seen = bytes.clone();
+        testing::before_join_closure(move |conn| {
+            let pages: i64 = conn
+                .query_row("PRAGMA main.page_count", [], |row| row.get(0))
+                .unwrap();
+            let size: i64 = conn
+                .query_row("PRAGMA main.page_size", [], |row| row.get(0))
+                .unwrap();
+            seen.set(pages * size);
+        });
+        testing::set_delta_scan_allowance(allowance);
+        let _ = testing::take_scan_give_ups();
+        let imported = world.import(&world.delta(&["src/b.js"]));
+        testing::set_delta_scan_allowance(None);
+        imported.unwrap();
+        (bytes.get(), testing::take_scan_give_ups())
+    };
+    let (off, _) = stage_bytes(Some(0));
+    let mut partway = false;
+    for allowance in (0..=64).map(|kib| Some(kib * 1024)).chain([None]) {
+        let (on, give_ups) = stage_bytes(allowance);
+        assert!(
+            on <= off,
+            "allowance {allowance:?}: stage {on} bytes, off {off}"
+        );
+        partway |= give_ups.iter().any(|staged| *staged > 0);
+    }
+    assert!(
+        partway,
+        "some allowance must give up after staging candidates"
+    );
+}
+
+/// #1656: SQLite enforces the scratch's allowance. With 32 KiB and a re-emitted document whose
+/// presence symbols alone take more, the bulk insert is refused mid-statement with the scratch
+/// at its cap, the analysis gives up, and the delta imports, copies nothing and equals FULL.
+#[test]
+fn the_scratch_cap_refuses_a_symbol_population_past_the_allowance() {
+    let big: String = (0..3000)
+        .map(|n| format!("function generated{n:05}(){{ }}\n"))
+        .collect();
+    let world = world_of(
+        &[
+            ("src/big.js", big.as_str()),
+            ("src/x.js", "function main(){ }\n"),
+            ("src/z.js", "function zed(){ }\n"),
+        ],
+        "javascript",
+    );
+    world.import(&world.full()).unwrap();
+    world.edit(&[("src/big.js", Some(&format!("{big}function tail(){{ }}\n")))]);
+    testing::set_delta_scan_allowance(Some(32 * 1024));
+    let _ = testing::take_scratch_full();
+    let _ = testing::take_settled_documents();
+    let imported = world.import(&world.delta(&["src/big.js"]));
+    testing::set_delta_scan_allowance(None);
+    let pin = imported.unwrap();
+    let full_writes = testing::take_scratch_full();
+    assert!(!full_writes.is_empty(), "the bulk insert must hit the cap");
+    for (pages, cap, size) in &full_writes {
+        assert!(pages <= cap, "scratch {pages} pages past its cap {cap}");
+        assert!(cap * size <= 32 * 1024, "cap {cap} pages of {size} bytes");
+    }
+    let work = testing::take_settled_documents();
+    assert!(work.copied.is_empty(), "{work:?}");
+    let full = world.import(&world.full()).unwrap();
+    testing::delta_equals_full((&world.store, pin), (&world.store, full), STUB).unwrap();
+}
+
+/// #1656: a cancel during the copy walk ends the join typed `cancelled`, and nothing
+/// publishes.
+#[test]
+fn a_cancelled_copy_walk_publishes_nothing() {
+    let (world, _, _) = based(&[("src/b.js", Some(B_EDITED))]);
+    let head = world.head();
+    let cancel = world.cancel.clone();
+    testing::before_delta_copy(move || cancel.store(true, std::sync::atomic::Ordering::Release));
+    let error = world.import(&world.delta(&["src/b.js"])).unwrap_err();
+    assert!(
+        format!("{error:#}").to_lowercase().contains("cancelled"),
+        "{error:#}"
+    );
+    world
+        .cancel
+        .store(false, std::sync::atomic::Ordering::Release);
+    assert_eq!(world.head(), head);
 }
 
 /// A direct call to a method another document declares keeps its `direct` while that document

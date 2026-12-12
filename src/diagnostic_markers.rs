@@ -63,6 +63,36 @@ pub(crate) fn diagnostic_marker(incarnation: &str, event: &str, detail: &str) {
     }
 }
 
+/// Opt-in wall-clock phases of one semantic import (#1656), as `semantic_import_phase`
+/// markers: each names its phase and the time since the previous mark.
+pub(crate) struct PhaseTimer {
+    scope: &'static str,
+    last: std::time::Instant,
+}
+impl PhaseTimer {
+    pub(crate) fn new(scope: &'static str) -> Self {
+        Self {
+            scope,
+            last: std::time::Instant::now(),
+        }
+    }
+    pub(crate) fn mark(&mut self, phase: &str) {
+        let now = std::time::Instant::now();
+        if diagnostics_enabled() {
+            diagnostic_marker(
+                "import",
+                "semantic_import_phase",
+                &format!(
+                    "scope={} phase={phase} duration_us={}",
+                    self.scope,
+                    now.duration_since(self.last).as_micros()
+                ),
+            );
+        }
+        self.last = now;
+    }
+}
+
 #[cfg(test)]
 #[path = "diagnostic_markers_tests.rs"]
 mod tests;
