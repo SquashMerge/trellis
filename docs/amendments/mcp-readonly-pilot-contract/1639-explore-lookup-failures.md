@@ -3,7 +3,7 @@
 - **Issue:** [#1639](https://github.com/SquashMerge/trellis/issues/1639)
 - **Owner ruling:** The owner approved building [#1639](https://github.com/SquashMerge/trellis/issues/1639) on 2026-12-10: make lookup failures actionable without changing literal resolution.
 - **Date:** 2026-12-10
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-12 under the owner's amendment-ratification delegation (2026-11-08): it records the owner's 2026-12-10 approval to build #1639. Text cleared by Prime at 77cf8153 (PR #1646)
 - **Amends:** [#1584 session selection and input](1584-explore.md#session-selection-and-input), [#1584 closed output and rows](1584-explore.md#closed-output-and-rows)
 
 ## Lookup failures
