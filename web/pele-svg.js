@@ -7,6 +7,7 @@
   const NS = "http://www.w3.org/2000/svg";
   const ROOT = '<svg xmlns="http://www.w3.org/2000/svg" class="pele pele-';
   const MAX_BYTES = 8 * 1024 * 1024, MAX_NODES = 12000;
+  // This vendor signature is checked and stripped on admission. It is never a Trellis palette.
   const THEME = "--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg)";
   function unsupported(reason) { const error = new Error(reason); error.code = "unsupported"; throw error; }
   const bytes = value => new TextEncoder().encode(value).length;
@@ -57,6 +58,20 @@
     node.addEventListener("click", activate);
     node.addEventListener("keydown", event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); activate(event); } });
   }
+  function colorReader() {
+    // The palette lives on :root; Architecture can render into a detached app column.
+    const style = window.getComputedStyle(document.documentElement);
+    return token => {
+      const color = style.getPropertyValue(token).trim();
+      if (!color) {
+        const error = new Error(`Missing CSS palette token ${token}`);
+        error.code = "missing_palette_token";
+        throw error;
+      }
+      return color;
+    };
+  }
+  const heatColors = color => [0, 1, 2, 3].map(band => color(`--heat-${band}`));
   // A text-width function over one 2D canvas context, or null where the host has none.
   // `measure.font(value)` sets the font the following widths are measured in.
   function textMeasurer(font) {
@@ -67,5 +82,5 @@
     if (font) measure.font(font);
     return measure;
   }
-  window.TrellisPeleSvg = Object.freeze({NS, unsupported, bytes, encode, rootStyle, themeOnce, admit, asButton, textMeasurer});
+  window.TrellisPeleSvg = Object.freeze({NS, unsupported, bytes, encode, rootStyle, themeOnce, admit, asButton, colorReader, heatColors, textMeasurer});
 })();

@@ -2,7 +2,7 @@
 // Pele supplies layout only. Native DTO records remain the evidence owner.
 (() => {
   const NS = "http://www.w3.org/2000/svg";
-  const {unsupported, bytes, themeOnce, asButton, textMeasurer} = window.TrellisPeleSvg;
+  const {unsupported, bytes, themeOnce, asButton, colorReader, heatColors, textMeasurer} = window.TrellisPeleSvg;
   const {plan:planRoutes, paths:routePaths, placement, countLanes, channelWidth, round} = window.TrellisArchitectureRouting;
   const ROOT_STYLE = window.TrellisPeleSvg.rootStyle(14);
   const tags = new Set(["svg","g","path","rect","text","tspan"]);
@@ -10,7 +10,6 @@
   const ADMISSION = {kind:"block", theme:raw => themeOnce(raw, ROOT_STYLE), active:/<\/?(?:script|style|foreignObject|image|a)\b/i, tags, attrs, words:{
     large:"Architecture SVG too large", root:"Changed Pele block root/theme", theme:"Changed Pele block root/theme", style:"Unexpected inline Architecture style",
     active:"Unexpected Architecture SVG element", invalid:"Invalid Architecture SVG", element:"Unexpected Architecture SVG element", attribute:"Unexpected Architecture SVG attribute"}};
-  const colors = ["#343644","#FFC20A","#FFAA10","#FF7A00"];
   const identity = module => JSON.stringify([module.identity?.sourceSetId,module.identity?.language,module.identity?.path,module.identity?.sid]);
   const edgeKey = edge => JSON.stringify([edge.sourceLayer,edge.destinationLayer,edge.role,edge.status,edge.excepted,edge.exceptionReason]);
   // Display chips: compact module/file chips, more per band row, and a narrow shared box.
@@ -371,7 +370,7 @@
   // Deviations use the error colour and keep their glyph, so colour is never the only cue.
   // A stat with an `action` that has a callback is its own focusable button, the next sibling
   // of its band; the returned entries let routing move it with the band.
-  function statChips(node, label, item, measure, handlers = {}) {
+  function statChips(node, label, item, measure, palette, handlers = {}) {
     const actions = [];
     const spans = [...label.querySelectorAll("tspan")];
     for (const {stats, line:index} of item.statLines) {
@@ -384,8 +383,8 @@
       let left = anchor === "middle" ? x - total / 2 : anchor === "end" ? x - total : x;
       line.textContent = "";
       stats.forEach((stat, i) => {
-        const color = stat.tone === "error" ? "#FF8E9A" : "#B8BAC8", chip = document.createElementNS(NS,"rect"), text = document.createElementNS(NS,"text");
-        for (const [name,value] of Object.entries({x:left,y:y-14,width:widths[i],height:18,fill:"#14151D",stroke:color,rx:3})) chip.setAttribute(name,String(value));
+        const color = stat.tone === "error" ? palette.error : palette.muted, chip = document.createElementNS(NS,"rect"), text = document.createElementNS(NS,"text");
+        for (const [name,value] of Object.entries({x:left,y:y-14,width:widths[i],height:18,fill:palette.panel,stroke:color,rx:3})) chip.setAttribute(name,String(value));
         for (const [name,value] of Object.entries({x:left + widths[i] / 2,y,fill:color,"text-anchor":"middle","font-size":"14"})) text.setAttribute(name,String(value));
         text.setAttribute("class","trellis-architecture-stat"); text.setAttribute("data-tone",stat.tone === "error" ? "error" : "neutral");
         text.textContent = stat.text; const origin = left; left += widths[i] + gap;
@@ -551,11 +550,13 @@
     }
     return {projection, raw};
   }
-  const PALETTE = {"var(--_bg)":"#0B0C10","var(--_fg)":"#F7F7FB","var(--_m)":"#B8BAC8","var(--_l)":"#777A8E","var(--_s)":"#14151D","var(--_a)":"#1D1E2A","var(--_b)":"#777A8E"};
-  function applyPalette(root) {
+  function applyPalette(root, palette, color) {
+    // Sequence and Classes both use --node for Pele's surface and --card for its alternate.
+    const paints = {"var(--_bg)":palette.ink,"var(--_fg)":palette.text,"var(--_m)":palette.muted,"var(--_l)":palette.control,
+      "var(--_s)":color("--node"),"var(--_a)":color("--card"),"var(--_b)":palette.control};
     root.classList.add("trellis-architecture-svg"); root.setAttribute("font-size","14"); root.setAttribute("font-family","Inter, sans-serif");
     for (const node of [root,...root.querySelectorAll("*")]) for (const attr of [...node.attributes]) {
-      if (PALETTE[attr.value]) node.setAttribute(attr.name,PALETTE[attr.value]);
+      if (Object.hasOwn(paints, attr.value)) node.setAttribute(attr.name,paints[attr.value]);
       if (attr.name === "rx" && attr.value === "var(--_r)") node.setAttribute("rx","4");
     }
   }
@@ -569,11 +570,14 @@
     }
     return noteIds;
   }
+  function colorChip({node,label,item}, palette) {
+    node.querySelector("rect")?.setAttribute("fill",item.band === null ? palette.panel : palette.heat[item.band]);
+    label.setAttribute("fill",item.band > 0 ? palette.ink : palette.text);
+  }
   // A module or closed directory chip: metric colour, and its own callback.
-  function tile({node,label,item}, {options}) {
-    const fill = item.band === null ? "#14151D" : colors[item.band];
-    node.querySelector("rect")?.setAttribute("fill",fill); label.setAttribute("fill",item.band > 0 ? "#0B0C10" : "#F7F7FB");
-    return item.kind === "M" ? {callback:options.onSelectModule, expanded:null} : {callback:options.onToggleDirectory, expanded:false};
+  function tile(control, {options, palette}) {
+    colorChip(control, palette);
+    return control.item.kind === "M" ? {callback:options.onSelectModule, expanded:null} : {callback:options.onToggleDirectory, expanded:false};
   }
   // The decorator table: how each kind of drawn control is styled, and the callback and
   // disclosure state (`expanded`; null for a selectable control) that make it a button. A kind
@@ -581,36 +585,36 @@
   const DECORATE = {
     __proto__:null,
     // A summary chip: metric colour and name only; its band header is the one toggle.
-    C({node,label,item}) {
-      node.querySelector("rect")?.setAttribute("fill",item.band === null ? "#14151D" : colors[item.band]);
-      label.setAttribute("fill",item.band > 0 ? "#0B0C10" : "#F7F7FB");
+    C(control, {palette}) {
+      const {node,item} = control;
+      colorChip(control, palette);
       node.setAttribute("data-trellis-summary-chip",typeof item.record.layerKey === "string" ? item.record.layerKey : "");
     },
     M:tile,
     D:(control, context) => control.item.composite ? {callback:context.options.onToggleDirectory, expanded:true} : tile(control, context),
     U:({item}, {options}) => ({callback:options.onToggleUnassigned, expanded:item.expanded}),
     N:(control, {options}) => ({callback:options.onSelectNote, expanded:null}),
-    L({node,label,item}, {options, measure, current, actions}) {
+    L({node,label,item}, {options, measure, current, actions, palette}) {
       const callback = options.onToggleLayer;
       if (item.statLines?.length) {
         const handlers = {onOpenDeviation:options.onOpenDeviation, onSelectInterface:options.onSelectInterface, isCurrent:current};
-        statChips(node,label,item,measure,handlers).reduce((previous,{node:button}) => {
+        statChips(node,label,item,measure,palette,handlers).reduce((previous,{node:button}) => {
           previous.after(button); actions.push({node:button,label:null,item:{kind:"A",id:`${item.id}.a${actions.length}`,host:item.host}});
           return button;
         },node);
       }
       return {callback, expanded:item.expanded};
     },
-    E({node,label,item,path}, {options}) {
+    E({node,label,item,path}, {options, palette}) {
       // Deviations are highlighted; allowed (conforming or excepted) arrows are dimmed, not dropped (#449).
       const danger = item.record.role === "production" && item.record.status === "deviates" && !item.record.excepted;
       const tone = item.tone || (danger ? "deviation" : "neutral");
-      const color = tone === "deviation" ? "#FF8E9A" : tone === "allowed" ? "#777A8E" : "#B8BAC8";
+      const color = tone === "deviation" ? palette.error : tone === "allowed" ? palette.control : palette.muted;
       for (const p of path.querySelectorAll("path")) {
         p.setAttribute("stroke",color);
         if (p.classList.contains("pele-marker")) p.setAttribute("fill",color);
       }
-      const rect = node.querySelector("rect"); rect?.setAttribute("stroke",color); rect?.setAttribute("fill","#14151D"); label.setAttribute("fill",color);
+      const rect = node.querySelector("rect"); rect?.setAttribute("stroke",color); rect?.setAttribute("fill",palette.panel); label.setAttribute("fill",color);
       if (tone === "allowed") { path.setAttribute("opacity","0.45"); node.setAttribute("opacity","0.75"); }
       node.setAttribute("data-trellis-edge-tone",tone);
       return {callback:options.onSelectEdge, expanded:null};
@@ -636,8 +640,8 @@
   }
   // Label, style and bind every control, in drawing order. Returns the stat-chip buttons made
   // on the way; they join `controls` only after the pause that follows.
-  function decorate(controls, projection, options, measure, current) {
-    const context = {options, measure, current, controls, noteIds:noteIdentities(projection), actions:[]};
+  function decorate(controls, projection, options, measure, current, palette) {
+    const context = {options, measure, current, controls, palette, noteIds:noteIdentities(projection), actions:[]};
     for (const control of controls.values()) {
       replaceLabel(control.label,control.item);
       const made = DECORATE[control.item.kind]?.(control, context);
@@ -662,8 +666,11 @@
     yield CHECK;
     const {root,controls} = validatedSvg(raw,projection);
     yield PAUSE;
-    applyPalette(root);
-    const actions = decorate(controls, projection, options, measure, current);
+    const color = options.readColor || colorReader();
+    const palette = {ink:color("--sm-ink"), text:color("--sm-white"), muted:color("--sm-muted"), control:color("--sm-control"),
+      panel:color("--sm-surface"), error:color("--sm-error"), heat:heatColors(color)};
+    applyPalette(root, palette, color);
+    const actions = decorate(controls, projection, options, measure, current, palette);
     yield PAUSE;
     for (const control of actions) controls.set(control.item.id,control);
     route(root,controls,projection);
