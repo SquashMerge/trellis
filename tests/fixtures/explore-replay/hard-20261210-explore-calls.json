@@ -1,0 +1,10319 @@
+{
+ "source": "trellis-explore arm of the 2026-12-10 hard benchmark run (#1377), Trellis 6261e96b; every trellis_explore call whose arguments did not depend on an earlier response, deduplicated within each code execution",
+ "calls": [
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "call_disposition",
+    "paths": [
+     "src/call_selection.rs"
+    ],
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/call_selection.rs::call_disposition",
+    "aspects": [
+     "callers",
+     "references"
+    ],
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/graph_query.rs::classify",
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/graph_read.rs::navigation_calls",
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/graph_read.rs::syntax_fallback",
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/graph_read.rs::hide_incidental",
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/graph_read.rs::implementation@3.steps",
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/graph_query.rs::classify",
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/graph_read.rs::navigation_calls",
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/graph_read.rs::syntax_fallback",
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/graph_read.rs::hide_incidental",
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "steps",
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/graph_read.rs::Enrichment::steps",
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "inspect_owner",
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "call_disposition",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "callers",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/graph_query.rs::classify",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/graph_read.rs::navigation_calls",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/graph_read.rs::syntax_fallback",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/graph_read.rs::hide_incidental",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/graph_read.rs::implementation@3.steps",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/graph_query.rs::classify",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/graph_read.rs::navigation_calls",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/graph_read.rs::syntax_fallback",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/graph_read.rs::hide_incidental",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "steps",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "Enrichment::steps",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/graph_read.rs#implementation@3.steps",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/graph_read.rs::Enrichment::steps",
+    "kind": "symbol",
+    "aspects": [
+     "callers",
+     "declaration"
+    ],
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/graph_query.rs#implementation@6.inspect_owner",
+    "kind": "symbol",
+    "aspects": [
+     "callers",
+     "declaration"
+    ],
+    "paths": [
+     "src/graph_query.rs",
+     "src/graph_read.rs",
+     "src/graph_read/sequence_callbacks.rs"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "call_disposition",
+    "aspects": [
+     "declaration",
+     "callers",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/graph_query.rs::classify",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/graph_read.rs::navigation_calls",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/graph_read.rs::syntax_fallback",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/graph_read.rs::hide_incidental",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/graph_read.rs::implementation@3.steps",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/graph_query.rs::classify",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/graph_read.rs::navigation_calls",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/graph_read.rs::syntax_fallback",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/graph_read.rs::hide_incidental",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "steps",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-002",
+   "trial": "t3",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/graph_read.rs::Enrichment::steps",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "trellis_show"
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "trellis_show"
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/mcp/show.rs",
+    "aspects": [
+     "source"
+    ],
+    "limit": 2
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/mcp/readers.rs",
+    "aspects": [
+     "source"
+    ],
+    "limit": 2
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/app-agent.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 2
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/agent-show.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 2
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "endpoint",
+    "target": "sequence",
+    "limit": 2
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "endpoint",
+    "target": "source",
+    "limit": 2
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "endpoint",
+    "target": "class",
+    "limit": 2
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/mcp/readers.rs",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 504
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/mcp/show.rs",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 90
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/mcp/show.rs",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 140
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/app-agent.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 82
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/app-agent.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 132
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/agent-show.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/client.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/app-agent.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 49,
+    "offset": 188
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/sequence-view.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 34,
+    "offset": 66
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/client.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 26,
+    "offset": 84
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/client.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 19,
+    "offset": 138
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/http.rs",
+    "aspects": [
+     "source"
+    ],
+    "limit": 18,
+    "offset": 1491
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/http.rs",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 2660
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/http.rs",
+    "aspects": [
+     "source"
+    ],
+    "limit": 45,
+    "offset": 2731
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/app-source.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 35,
+    "offset": 15
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/classes.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 23,
+    "offset": 339
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/app-files.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 12,
+    "offset": 144
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/app-navigation.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 39,
+    "offset": 76
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/http.rs",
+    "aspects": [
+     "source"
+    ],
+    "limit": 16,
+    "offset": 1769
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t1",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/mcp/mod.rs",
+    "aspects": [
+     "source"
+    ],
+    "limit": 32,
+    "offset": 1428
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "trellis_show",
+    "limit": 12
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/mcp/readers.rs",
+    "limit": 12
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/agent-show.js",
+    "limit": 12
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/mcp/show.rs",
+    "limit": 12
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "limit": 8,
+    "target": "src/mcp/show.rs::check",
+    "kind": "symbol",
+    "aspects": [
+     "callees"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "limit": 8,
+    "target": "src/http.rs::sequence_answer",
+    "kind": "symbol",
+    "aspects": [
+     "callees"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "limit": 8,
+    "target": "herdr-mod/src/agent-show.js",
+    "kind": "file",
+    "aspects": [
+     "source"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "limit": 8,
+    "target": "web/app-agent.js",
+    "kind": "file",
+    "aspects": [
+     "declaration"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "target": "trellis_show",
+    "schemaVersion": 1,
+    "aspects": [
+     "declaration",
+     "callees",
+     "references"
+    ],
+    "limit": 25
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "target": "src/mcp/readers.rs",
+    "kind": "file",
+    "schemaVersion": 1,
+    "aspects": [
+     "declaration"
+    ],
+    "limit": 25
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "target": "src/mcp/show.rs",
+    "kind": "file",
+    "schemaVersion": 1,
+    "aspects": [
+     "source"
+    ],
+    "limit": 5
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "target": "web/app-agent.js",
+    "kind": "file",
+    "schemaVersion": 1,
+    "aspects": [
+     "source"
+    ],
+    "limit": 5
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "target": "src/mcp/show.rs",
+    "kind": "file",
+    "schemaVersion": 1,
+    "aspects": [
+     "source"
+    ],
+    "offset": 110,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "target": "web/app-agent.js",
+    "kind": "file",
+    "schemaVersion": 1,
+    "aspects": [
+     "source"
+    ],
+    "offset": 174,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "target": "herdr-mod/src/agent-show.js",
+    "kind": "file",
+    "schemaVersion": 1,
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "target": "herdr-mod/src/agent-show.js",
+    "kind": "file",
+    "schemaVersion": 1,
+    "aspects": [
+     "source"
+    ],
+    "offset": 50,
+    "limit": 40
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t3",
+   "exec": 5,
+   "args": {
+    "target": "src/mcp/show.rs",
+    "kind": "file",
+    "schemaVersion": 1,
+    "aspects": [
+     "source"
+    ],
+    "offset": 75,
+    "limit": 37
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t3",
+   "exec": 5,
+   "args": {
+    "target": "src/mcp/show.rs",
+    "kind": "file",
+    "schemaVersion": 1,
+    "aspects": [
+     "source"
+    ],
+    "offset": 158,
+    "limit": 49
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t3",
+   "exec": 5,
+   "args": {
+    "target": "src/http.rs",
+    "kind": "file",
+    "schemaVersion": 1,
+    "aspects": [
+     "source"
+    ],
+    "offset": 2665,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t3",
+   "exec": 5,
+   "args": {
+    "target": "src/http.rs",
+    "kind": "file",
+    "schemaVersion": 1,
+    "aspects": [
+     "source"
+    ],
+    "offset": 2723,
+    "limit": 45
+   }
+  },
+  {
+   "question": "trellis-hard-callers-003",
+   "trial": "t3",
+   "exec": 5,
+   "args": {
+    "target": "herdr-mod/src/client.js",
+    "kind": "file",
+    "schemaVersion": 1,
+    "aspects": [
+     "source"
+    ],
+    "offset": 115,
+    "limit": 40
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/http/direct.rs",
+    "aspects": [
+     "source",
+     "endpoints"
+    ],
+    "limit": 30
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "BrowserCoreRoute::parse",
+    "paths": [
+     "src/http.rs"
+    ],
+    "aspects": [
+     "source"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/http.rs",
+    "aspects": [
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/http/direct.rs",
+    "aspects": [
+     "source",
+     "endpoints"
+    ],
+    "limit": 30
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/http.rs",
+    "aspects": [
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/http/direct.rs",
+    "aspects": [
+     "source"
+    ],
+    "limit": 48
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/http.rs",
+    "aspects": [
+     "source"
+    ],
+    "offset": 1469,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/http/direct.rs",
+    "aspects": [
+     "source",
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/http.rs",
+    "aspects": [
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/http/direct.rs",
+    "aspects": [
+     "source"
+    ],
+    "limit": 48
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/http.rs",
+    "aspects": [
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/http.rs",
+    "aspects": [
+     "source"
+    ],
+    "offset": 1380,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": ".",
+    "kind": "directory",
+    "aspects": [
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/http.rs",
+    "kind": "file",
+    "aspects": [
+     "source"
+    ],
+    "limit": 15
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/http/direct.rs",
+    "kind": "file",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/http/direct.rs",
+    "kind": "file",
+    "aspects": [
+     "source"
+    ],
+    "offset": 50,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/http.rs",
+    "kind": "file",
+    "aspects": [
+     "source"
+    ],
+    "offset": 1245,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/http.rs",
+    "kind": "file",
+    "aspects": [
+     "source"
+    ],
+    "offset": 1310,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/http.rs",
+    "kind": "file",
+    "aspects": [
+     "source"
+    ],
+    "offset": 1360,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/http.rs",
+    "kind": "file",
+    "aspects": [
+     "source"
+    ],
+    "offset": 1410,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/http.rs",
+    "kind": "file",
+    "aspects": [
+     "source"
+    ],
+    "offset": 1460,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/http.rs",
+    "kind": "file",
+    "aspects": [
+     "source"
+    ],
+    "offset": 1510,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t3",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/http/direct.rs",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-006",
+   "trial": "t3",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/http.rs",
+    "aspects": [
+     "source"
+    ],
+    "offset": 1474,
+    "limit": 31
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "observePinnedHead",
+    "kind": "symbol",
+    "paths": [
+     "web/app-agent.js"
+    ],
+    "aspects": [
+     "source",
+     "endpoints"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "setFilesBasis",
+    "kind": "symbol",
+    "paths": [
+     "web/app-files.js"
+    ],
+    "aspects": [
+     "source",
+     "endpoints"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "details",
+    "kind": "symbol",
+    "paths": [
+     "web/architecture.js"
+    ],
+    "aspects": [
+     "source",
+     "endpoints"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "previewDraft",
+    "kind": "symbol",
+    "paths": [
+     "web/architecture.js"
+    ],
+    "aspects": [
+     "source",
+     "endpoints"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "applyDraft",
+    "kind": "symbol",
+    "paths": [
+     "web/architecture.js"
+    ],
+    "aspects": [
+     "source",
+     "endpoints"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "loadDiagram",
+    "kind": "symbol",
+    "paths": [
+     "web/classes.js"
+    ],
+    "aspects": [
+     "source",
+     "endpoints"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "open",
+    "kind": "symbol",
+    "paths": [
+     "web/navigation.js"
+    ],
+    "aspects": [
+     "source",
+     "endpoints"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "observePinnedHead",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "setFilesBasis",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:04d1a17cdc91c0a498658bf57886f3b7",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:753c56fdf08b8f2f9b38de053258e897",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:b291e38e3c264bf13f01a2e9fee91e3d",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "previewDraft",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "applyDraft",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "loadDiagram",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "loadDiagram",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "open",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/navigation.js",
+    "kind": "file",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/http.rs::provisioned_core",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/http.rs::provisioned_core_answer",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "GET /api/checkouts/{root_key}/status/head",
+    "kind": "endpoint",
+    "aspects": [
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/navigation.js",
+    "kind": "file",
+    "offset": 50,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/navigation.js",
+    "kind": "file",
+    "offset": 100,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/navigation.js",
+    "kind": "file",
+    "offset": 150,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/navigation.js",
+    "kind": "file",
+    "offset": 200,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/navigation.js",
+    "kind": "file",
+    "offset": 250,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/navigation.js",
+    "kind": "file",
+    "offset": 300,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/navigation.js",
+    "kind": "file",
+    "offset": 350,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "endpoint",
+    "target": "GET /api/checkouts/{root_key}/status/head",
+    "aspects": [
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "endpoint",
+    "target": "GET /api/checkouts/{root_key}/git",
+    "aspects": [
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "endpoint",
+    "target": "GET /api/checkouts/{root_key}/git/diff",
+    "aspects": [
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "endpoint",
+    "target": "GET /api/checkouts/{root_key}/architecture/details",
+    "aspects": [
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "endpoint",
+    "target": "POST /api/checkouts/{root_key}/architecture/rules/preview",
+    "aspects": [
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "endpoint",
+    "target": "POST /api/checkouts/{root_key}/architecture/rules/apply",
+    "aspects": [
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "endpoint",
+    "target": "POST /api/checkouts/{root_key}/class-diagram",
+    "aspects": [
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "endpoint",
+    "target": "POST /api/checkouts/{root_key}/navigation",
+    "aspects": [
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "endpoint",
+    "target": "GET /api/checkouts/{root_key}/source",
+    "aspects": [
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/http.rs::provisioned_core",
+    "kind": "symbol",
+    "offset": 50,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/navigation.js",
+    "kind": "file",
+    "offset": 50,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/navigation.js",
+    "kind": "file",
+    "offset": 100,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/navigation.js",
+    "kind": "file",
+    "offset": 150,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/navigation.js",
+    "kind": "file",
+    "offset": 200,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/navigation.js",
+    "kind": "file",
+    "offset": 250,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/navigation.js",
+    "kind": "file",
+    "offset": 300,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/navigation.js",
+    "kind": "file",
+    "offset": 350,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "GET /api/checkouts/{root_key}/status/head",
+    "kind": "endpoint",
+    "aspects": [
+     "endpoints"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "GET /api/checkouts/{root_key}/git",
+    "kind": "endpoint",
+    "aspects": [
+     "endpoints"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "GET /api/checkouts/{root_key}/git/diff",
+    "kind": "endpoint",
+    "aspects": [
+     "endpoints"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "GET /api/checkouts/{root_key}/architecture/details",
+    "kind": "endpoint",
+    "aspects": [
+     "endpoints"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "POST /api/checkouts/{root_key}/architecture/rules/preview",
+    "kind": "endpoint",
+    "aspects": [
+     "endpoints"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "POST /api/checkouts/{root_key}/architecture/rules/apply",
+    "kind": "endpoint",
+    "aspects": [
+     "endpoints"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "POST /api/checkouts/{root_key}/class-diagram",
+    "kind": "endpoint",
+    "aspects": [
+     "endpoints"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "POST /api/checkouts/{root_key}/navigation",
+    "kind": "endpoint",
+    "aspects": [
+     "endpoints"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/navigation.js",
+    "kind": "file",
+    "offset": 150,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/navigation.js",
+    "kind": "file",
+    "offset": 200,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/http.rs::provisioned_core",
+    "kind": "symbol",
+    "offset": 50,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/classes.js::loadDiagram",
+    "kind": "symbol",
+    "offset": 0,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/app-files.js::setFilesBasis",
+    "kind": "symbol",
+    "offset": 0,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 9,
+   "args": {
+    "schemaVersion": 1,
+    "target": "observePinnedHead",
+    "kind": "symbol",
+    "offset": 0,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 9,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:b291e38e3c264bf13f01a2e9fee91e3d",
+    "kind": "symbol",
+    "offset": 0,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 9,
+   "args": {
+    "schemaVersion": 1,
+    "target": "previewDraft",
+    "kind": "symbol",
+    "offset": 0,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 9,
+   "args": {
+    "schemaVersion": 1,
+    "target": "applyDraft",
+    "kind": "symbol",
+    "offset": 0,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 9,
+   "args": {
+    "schemaVersion": 1,
+    "target": "loadDiagram",
+    "kind": "symbol",
+    "offset": 50,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t1",
+   "exec": 9,
+   "args": {
+    "schemaVersion": 1,
+    "target": "git_answer",
+    "kind": "symbol",
+    "offset": 0,
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "observePinnedHead",
+    "kind": "symbol",
+    "paths": [
+     "web/app-agent.js"
+    ],
+    "aspects": [
+     "source"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "setFilesBasis",
+    "kind": "symbol",
+    "paths": [
+     "web/app-files.js"
+    ],
+    "aspects": [
+     "source"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "details",
+    "kind": "symbol",
+    "paths": [
+     "web/architecture.js"
+    ],
+    "aspects": [
+     "source"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "previewDraft",
+    "kind": "symbol",
+    "paths": [
+     "web/architecture.js"
+    ],
+    "aspects": [
+     "source"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "applyDraft",
+    "kind": "symbol",
+    "paths": [
+     "web/architecture.js"
+    ],
+    "aspects": [
+     "source"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "loadDiagram",
+    "kind": "symbol",
+    "paths": [
+     "web/classes.js"
+    ],
+    "aspects": [
+     "source"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "open",
+    "kind": "symbol",
+    "paths": [
+     "web/navigation.js"
+    ],
+    "aspects": [
+     "source"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "observePinnedHead",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "setFilesBasis",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "details",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "previewDraft",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "applyDraft",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "loadDiagram",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "loadDiagram",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/navigation.js::open",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "provisioned_core",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "provisioned_core_answer",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:04d1a17cdc91c0a498658bf57886f3b7",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:753c56fdf08b8f2f9b38de053258e897",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:b291e38e3c264bf13f01a2e9fee91e3d",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "BrowserCoreRoute::parse",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "/api/checkouts/{root_key}/{*suffix}",
+    "kind": "endpoint",
+    "aspects": [
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "api",
+    "kind": "symbol",
+    "aspects": [
+     "declaration"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "provisioned_core",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:04d1a17cdc91c0a498658bf57886f3b7",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:753c56fdf08b8f2f9b38de053258e897",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:b291e38e3c264bf13f01a2e9fee91e3d",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/http.rs::BrowserCoreRoute::parse",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "/api/checkouts/{root_key}/{*suffix}",
+    "kind": "endpoint",
+    "aspects": [
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "api",
+    "kind": "symbol",
+    "aspects": [
+     "declaration"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "provisioned_core",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/http/cli_api.rs::cli_api",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web/app-api.js::api",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "git_answer",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "status_answer",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "metrics_family_answer",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "rules_answer",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "class_diagram_answer",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "navigation_answer",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "provisioned_core",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "offset": 50,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "selectedUrl",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/http.rs",
+    "kind": "file",
+    "aspects": [
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t2",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "request",
+    "kind": "symbol",
+    "aspects": [
+     "declaration"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "observePinnedHead",
+    "paths": [
+     "web/app-agent.js"
+    ],
+    "aspects": [
+     "source",
+     "endpoints"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "setFilesBasis",
+    "paths": [
+     "web/app-files.js"
+    ],
+    "aspects": [
+     "source",
+     "endpoints"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "details",
+    "paths": [
+     "web/architecture.js"
+    ],
+    "aspects": [
+     "source",
+     "endpoints"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "previewDraft",
+    "paths": [
+     "web/architecture.js"
+    ],
+    "aspects": [
+     "source",
+     "endpoints"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "applyDraft",
+    "paths": [
+     "web/architecture.js"
+    ],
+    "aspects": [
+     "source",
+     "endpoints"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "loadDiagram",
+    "paths": [
+     "web/classes.js"
+    ],
+    "aspects": [
+     "source",
+     "endpoints"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "open",
+    "paths": [
+     "web/navigation.js"
+    ],
+    "aspects": [
+     "source",
+     "endpoints"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "observePinnedHead",
+    "paths": [
+     "web/app-agent.js"
+    ],
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "setFilesBasis",
+    "paths": [
+     "web/app-files.js"
+    ],
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "sid:v1:04d1a17cdc91c0a498658bf57886f3b7",
+    "paths": [
+     "web/architecture.js"
+    ],
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "sid:v1:753c56fdf08b8f2f9b38de053258e897",
+    "paths": [
+     "web/architecture.js"
+    ],
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "sid:v1:b291e38e3c264bf13f01a2e9fee91e3d",
+    "paths": [
+     "web/architecture.js"
+    ],
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "previewDraft",
+    "paths": [
+     "web/architecture.js"
+    ],
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "applyDraft",
+    "paths": [
+     "web/architecture.js"
+    ],
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "loadDiagram",
+    "paths": [
+     "web/classes.js"
+    ],
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "open",
+    "paths": [
+     "web/navigation.js"
+    ],
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/http.rs::provisioned_core",
+    "paths": [
+     "src/http.rs"
+    ],
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/http.rs::provisioned_core_answer",
+    "paths": [
+     "src/http.rs"
+    ],
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/navigation.js",
+    "aspects": [
+     "declaration"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "web/navigation.js::open",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/http.rs::provisioned_core_answer",
+    "aspects": [
+     "source"
+    ],
+    "offset": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/http.rs::BrowserCoreRoute::parse",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "loadDiagram",
+    "aspects": [
+     "source"
+    ],
+    "offset": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "api",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "sid:v1:b291e38e3c264bf13f01a2e9fee91e3d",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "endpoint",
+    "target": "GET /api/checkouts/{root_key}/status/head",
+    "aspects": [
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "endpoint",
+    "target": "GET /api/checkouts/{root_key}/architecture/details",
+    "aspects": [
+     "endpoints"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "web/app-api.js::api",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/http.rs::git_answer",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-endpoints-007",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/http.rs::rules_answer",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "install",
+    "paths": [
+     "src/measured_parse.rs"
+    ],
+    "aspects": [
+     "declaration",
+     "callers",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/measured_parse.rs::install",
+    "aspects": [
+     "declaration",
+     "callers",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/measured_parse.rs::parser",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/main.rs::main",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/measured_parse.rs::parser",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50,
+    "offset": 14
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/measured_parse.rs::parser",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50,
+    "offset": 31
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/measured_parse.rs::parse",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t1",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/measured_parse.rs::parser",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "install",
+    "kind": "symbol",
+    "paths": [
+     "src/measured_parse.rs"
+    ],
+    "aspects": [
+     "declaration",
+     "callers",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/measured_parse.rs::install",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "callers",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/main.rs::main",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/measured_parse.rs::parser",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/measured_parse.rs::parser",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "offset": 14,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/measured_parse.rs::parser",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "offset": 28,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/measured_parse.rs::parser",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "offset": 42,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/measured_parse.rs::parse",
+    "kind": "symbol",
+    "aspects": [
+     "callers",
+     "declaration"
+    ],
+    "limit": 40
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:9a0d70bb53cdeb41d88ecea1c2bd0dcb",
+    "kind": "symbol",
+    "aspects": [
+     "callers",
+     "declaration"
+    ],
+    "limit": 40
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/native_rust_macros.rs::parse",
+    "kind": "symbol",
+    "aspects": [
+     "callers",
+     "declaration"
+    ],
+    "limit": 40
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:50d6b6e3bd237657be996e35aeebf89d",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:fe62a3cc96c529b12b59a8f47344fa9e",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:4389f3ee26aec086167b50cdca468d67",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:c978656f7a010d298b21c2933ad8546a",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:62b18cd650e210be7061b6cd425da680",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:eb355c167a523cc2144895edb10752ec",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:defe9f57cc87564c983b30c4375339fb",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:d782fdc3a048a1ba13a7f29f37d68aab",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:11e5666297d492ae7bc986d82480a6e1",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:4de9b5deeab156cce442ff37d7166d24",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:1034813af56176052b18044ca4d7036e",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:79ffdd9377f4ff70ba881740fdb44726",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:b2b73340bedfa5975e5f53b46c09f730",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:2397e8d09178c45cfc47aba303213f27",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:3224cb34849f0c81d28fddd33912bc62",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:ddd22efd682388b1d521a146e51f700c",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:58bbb9d3cdd54b007e2a6e343bd81167",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:85701aa4115ad3e8830c847a0a7bfd5b",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:60937e43c9a6358e2b95aa80dfc25188",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:c457f7158a47300b460d4fe35e1c31f3",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:7ed379a1ca7474f9bdd30be7703041d6",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:5d209878c4486944511780b9d0f6276d",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:fd8b23198b4be59be3733c8d335c49f2",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:bae1bf8c25e3d4f6d3aa6acedd477a44",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:771f1caab18db324ee0cd25ea5a55d30",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:4f15c977d9d14bf79e6c63a7bd745c09",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:e44e4fa8a7047e5d64100e23a588b1cf",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:ab8bd3333edde6667369fc1f11d19465",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:3f765e23ae11a9c131dc05569e55f7ac",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:d79d0b45d84bba54fcfd121b3eaf357f",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:7426ad406a2363768e8478ef05bce005",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:11487cb7b8750b1141876519b0b27a60",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 9,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:2397e8d09178c45cfc47aba303213f27",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 9,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:3224cb34849f0c81d28fddd33912bc62",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 9,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:ddd22efd682388b1d521a146e51f700c",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 9,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:58bbb9d3cdd54b007e2a6e343bd81167",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 9,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:85701aa4115ad3e8830c847a0a7bfd5b",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 9,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:60937e43c9a6358e2b95aa80dfc25188",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 9,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:c457f7158a47300b460d4fe35e1c31f3",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 9,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:7ed379a1ca7474f9bdd30be7703041d6",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 9,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:5d209878c4486944511780b9d0f6276d",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 9,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:fd8b23198b4be59be3733c8d335c49f2",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 10,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:bae1bf8c25e3d4f6d3aa6acedd477a44",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 10,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:771f1caab18db324ee0cd25ea5a55d30",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 10,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:4f15c977d9d14bf79e6c63a7bd745c09",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 10,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:e44e4fa8a7047e5d64100e23a588b1cf",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 10,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:ab8bd3333edde6667369fc1f11d19465",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 10,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:3f765e23ae11a9c131dc05569e55f7ac",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 10,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:d79d0b45d84bba54fcfd121b3eaf357f",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 10,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:7426ad406a2363768e8478ef05bce005",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 10,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:11487cb7b8750b1141876519b0b27a60",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 11,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/dependency_rust_symbols.rs::extract",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "offset": 20,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 11,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/behavior_java.rs::build",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "offset": 20,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 11,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/behavior_js.rs::build",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "offset": 20,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t2",
+   "exec": 11,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/behavior_python.rs::build",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "offset": 20,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "install",
+    "kind": "symbol",
+    "paths": [
+     "src/measured_parse.rs"
+    ],
+    "aspects": [
+     "declaration",
+     "callers",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/measured_parse.rs::install",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "callers",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/main.rs::main",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/measured_parse.rs::parser",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/measured_parse.rs::parse",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/measured_parse.rs::tests::calls_of",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/measured_parse.rs::parser",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50,
+    "offset": 14
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:50d6b6e3bd237657be996e35aeebf89d",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:fe62a3cc96c529b12b59a8f47344fa9e",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:4389f3ee26aec086167b50cdca468d67",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:c978656f7a010d298b21c2933ad8546a",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:62b18cd650e210be7061b6cd425da680",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:eb355c167a523cc2144895edb10752ec",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:defe9f57cc87564c983b30c4375339fb",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:d782fdc3a048a1ba13a7f29f37d68aab",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:11e5666297d492ae7bc986d82480a6e1",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:4de9b5deeab156cce442ff37d7166d24",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:1034813af56176052b18044ca4d7036e",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:79ffdd9377f4ff70ba881740fdb44726",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:b2b73340bedfa5975e5f53b46c09f730",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:2397e8d09178c45cfc47aba303213f27",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:3224cb34849f0c81d28fddd33912bc62",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:ddd22efd682388b1d521a146e51f700c",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:58bbb9d3cdd54b007e2a6e343bd81167",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:85701aa4115ad3e8830c847a0a7bfd5b",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:60937e43c9a6358e2b95aa80dfc25188",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:c457f7158a47300b460d4fe35e1c31f3",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:7ed379a1ca7474f9bdd30be7703041d6",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:5d209878c4486944511780b9d0f6276d",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:fd8b23198b4be59be3733c8d335c49f2",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:e44e4fa8a7047e5d64100e23a588b1cf",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:ab8bd3333edde6667369fc1f11d19465",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:3f765e23ae11a9c131dc05569e55f7ac",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:d79d0b45d84bba54fcfd121b3eaf357f",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:7426ad406a2363768e8478ef05bce005",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:11487cb7b8750b1141876519b0b27a60",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/behavior_java.rs::build",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/behavior_js.rs::build",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/behavior_python.rs::build",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/dependency_rust_symbols.rs::extract",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:b2b73340bedfa5975e5f53b46c09f730",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "sid:v1:d79d0b45d84bba54fcfd121b3eaf357f",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-impact-001",
+   "trial": "t3",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/measured_parse.rs::parse",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "rules_for_read",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "callees",
+     "source"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "cli_architecture_read",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "callees",
+     "source"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/rules/rules_for.rs",
+    "kind": "file",
+    "aspects": [
+     "source"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "rules_for_read",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "cli_architecture_read",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "cli_architecture_read",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 100
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/rules/rules_for.rs::rules_for",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "cli_architecture_read",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "rules_for",
+    "kind": "symbol",
+    "aspects": [
+     "declaration"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/rules/rules_for.rs::rules_for",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "EvidenceToolRead",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/architecture_read.rs::EvidenceResponse::rules_for",
+    "kind": "symbol",
+    "aspects": [
+     "source",
+     "declaration"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "architecture_tool",
+    "kind": "symbol",
+    "aspects": [
+     "source",
+     "declaration"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "EvidenceToolReadFn",
+    "kind": "symbol",
+    "aspects": [
+     "source",
+     "declaration"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "await_architecture_tool",
+    "kind": "symbol",
+    "aspects": [
+     "source",
+     "declaration"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/rules.rs::rules_for",
+    "kind": "symbol",
+    "aspects": [
+     "source",
+     "declaration"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "CheckoutEvidence",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 30
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "CheckoutRuntime",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 30
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/daemon/registry/runtime_architecture.rs::CheckoutRuntime::architecture_tool",
+    "kind": "symbol",
+    "aspects": [
+     "declaration"
+    ],
+    "limit": 30
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/architecture_read.rs::EvidenceResponse::rules_for",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 30
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "rules_for_read",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "callees",
+     "source"
+    ],
+    "limit": 15
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "cli_architecture_read",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "callees",
+     "source"
+    ],
+    "limit": 15
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/rules/rules_for.rs",
+    "kind": "file",
+    "aspects": [
+     "source"
+    ],
+    "limit": 15
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "rules_for_read",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "cli_architecture_read",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "cli_architecture_read",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 100
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/rules/rules_for.rs::rules_for",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "cli_architecture_read",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "rules_for",
+    "kind": "symbol",
+    "aspects": [
+     "declaration"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/rules/rules_for.rs::rules_for",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/architecture_read.rs::EvidenceResponse::rules_for",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/rules.rs::rules_for",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "architecture_tool",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "await_architecture_tool",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t2",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "EvidenceToolRead",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t2",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "CheckoutEvidence",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t2",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/architecture_read.rs::EvidenceResponse::rules_for",
+    "kind": "symbol",
+    "aspects": [
+     "callees"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t2",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "EvidenceToolReadFn",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t2",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/architecture_read.rs::EvidenceResponse::rules_for",
+    "kind": "symbol",
+    "aspects": [
+     "callees"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "rules_for_read",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "callees",
+     "source"
+    ],
+    "limit": 25
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "cli_architecture_read",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "callees",
+     "source"
+    ],
+    "limit": 25
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/rules/rules_for.rs",
+    "kind": "file",
+    "aspects": [
+     "declaration"
+    ],
+    "limit": 25
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "cli_architecture_read",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 45
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "cli_architecture_read",
+    "aspects": [
+     "source"
+    ],
+    "offset": 45,
+    "limit": 45
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "cli_architecture_read",
+    "aspects": [
+     "source"
+    ],
+    "offset": 90,
+    "limit": 45
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "rules_for",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 45
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "architecture_tool",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "await_architecture_tool",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/architecture_read.rs::EvidenceResponse::rules_for",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/rules.rs::rules_for",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/rules/rules_for.rs::rules_for",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "rules_for_read",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t3",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "CheckoutEvidence",
+    "aspects": [
+     "source"
+    ],
+    "limit": 30
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t3",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "EvidenceToolRead",
+    "aspects": [
+     "source"
+    ],
+    "limit": 30
+   }
+  },
+  {
+   "question": "trellis-hard-impact-011",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "EvidenceToolReadFn",
+    "aspects": [
+     "source"
+    ],
+    "limit": 30
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "path",
+    "paths": [
+     "src/interfaces/rust_calls.rs"
+    ],
+    "aspects": [
+     "declaration",
+     "references",
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/interfaces/rust_calls.rs::path",
+    "aspects": [
+     "declaration",
+     "references",
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/interfaces/rust_calls.rs::path",
+    "aspects": [
+     "references"
+    ],
+    "limit": 25
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/interfaces/rust_calls.rs::path",
+    "aspects": [
+     "callers",
+     "declaration"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/interfaces/rust_calls.rs::path",
+    "aspects": [
+     "declaration"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/interfaces/rust_calls.rs",
+    "aspects": [
+     "source"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/interfaces/java_calls.rs",
+    "aspects": [
+     "source"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/interfaces/python_calls.rs",
+    "aspects": [
+     "source"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t2",
+   "exec": 1,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "path",
+    "paths": [
+     "src/interfaces/rust_calls.rs"
+    ],
+    "aspects": [
+     "declaration",
+     "references",
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/interfaces/rust_calls.rs::path",
+    "aspects": [
+     "declaration",
+     "references",
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/interfaces/rust_calls.rs::path",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/interfaces/rust_calls.rs::path",
+    "aspects": [
+     "callers"
+    ],
+    "paths": [
+     "src/interfaces"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "path",
+    "paths": [
+     "src/interfaces/rust_calls.rs"
+    ],
+    "aspects": [
+     "declaration",
+     "references",
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/interfaces/rust_calls.rs::path",
+    "aspects": [
+     "declaration",
+     "references",
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/interfaces/rust_calls.rs::path",
+    "aspects": [
+     "references"
+    ],
+    "paths": [
+     "src"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t3",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "sid:v1:63764e6701e1e8fa44918cd701279e25",
+    "aspects": [
+     "declaration",
+     "callers",
+     "references"
+    ],
+    "limit": 25
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/interfaces/rust_calls.rs::path",
+    "aspects": [
+     "declaration"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "symbol",
+    "target": "src/interfaces/rust_calls.rs::path",
+    "aspects": [
+     "source"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t3",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/interfaces/java_calls.rs::Reader::base",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t3",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/interfaces/java_calls.rs::assemble",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t3",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/interfaces/python_calls.rs::client_path",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-004",
+   "trial": "t3",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/interfaces/rust_calls.rs::Document::url",
+    "kind": "symbol",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-display.js",
+    "aspects": [
+     "references",
+     "source"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "references",
+     "source"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-model.js",
+    "aspects": [
+     "references",
+     "source"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-pele.js",
+    "aspects": [
+     "references",
+     "source"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-display.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-model.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/diagram.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/sequence.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-display.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-model.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/diagram.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/sequence.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/diagram.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/sequence.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/web-scripts.mjs",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/metric-heat.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-apps.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/pele-svg.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-routing.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/source-witness.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/web-scripts.mjs",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/metric-heat.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": null
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-apps.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": null
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/pele-svg.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": null
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-routing.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": null
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/source-witness.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": null
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-display.js",
+    "aspects": [
+     "references",
+     "source"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "references",
+     "source"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-model.js",
+    "aspects": [
+     "references",
+     "source"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-pele.js",
+    "aspects": [
+     "references",
+     "source"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-display.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-model.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/diagram.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/sequence.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-display.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-model.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/diagram.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/sequence.js",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/metric-heat.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 40
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-apps.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 40
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/pele-svg.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 40
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-routing.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 40
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/source-witness.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 40
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/build.mjs",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 40
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "herdr-mod/build.mjs",
+    "kind": "file",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "herdr-mod/web-plugin.mjs",
+    "kind": "file",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t2",
+   "exec": 8,
+   "args": {
+    "schemaVersion": 1,
+    "target": "herdr-mod/web-scripts.mjs",
+    "kind": "file",
+    "aspects": [
+     "source"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 1,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-display.js",
+    "aspects": [
+     "source",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 1,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "source",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 1,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-model.js",
+    "aspects": [
+     "source",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 1,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-pele.js",
+    "aspects": [
+     "source",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-display.js",
+    "aspects": [
+     "source",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "source",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-model.js",
+    "aspects": [
+     "source",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-pele.js",
+    "aspects": [
+     "source",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/diagram.js",
+    "aspects": [
+     "source",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-display.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-display.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 50,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-display.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 100,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-display.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 150,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-display.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 200,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-display.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 250,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-display.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 300,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-display.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 350,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 50,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 100,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 150,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 200,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 250,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 300,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 350,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 400,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 450,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 500,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 550,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 600,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 650,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-model.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-model.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 50,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-model.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 100,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-model.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 150,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-model.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 200,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-model.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 250,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-model.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 300,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-model.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 350,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-model.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 400,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 0,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 50,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 100,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 150,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 200,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 250,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 300,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 350,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-pele.js",
+    "aspects": [
+     "source"
+    ],
+    "offset": 400,
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/sequence.js",
+    "aspects": [
+     "source",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/metric-heat.js",
+    "aspects": [
+     "source",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-apps.js",
+    "aspects": [
+     "source",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/pele-svg.js",
+    "aspects": [
+     "source",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-routing.js",
+    "aspects": [
+     "source",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-references-005",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/source-witness.js",
+    "aspects": [
+     "source",
+     "references"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "directory",
+    "target": "herdr-mod/src",
+    "aspects": [
+     "source",
+     "rules"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "layer",
+    "target": "$layers",
+    "aspects": [
+     "rules"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "herdr-mod/src/client.js",
+    "kind": "file",
+    "aspects": [
+     "rules",
+     "source"
+    ],
+    "limit": 2
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "herdr-mod/src/diagram.js",
+    "kind": "file",
+    "aspects": [
+     "rules",
+     "source"
+    ],
+    "limit": 2
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "herdr-mod/src/runtime.js",
+    "kind": "file",
+    "aspects": [
+     "rules",
+     "source"
+    ],
+    "limit": 2
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "herdr-mod/src/sequence.js",
+    "kind": "file",
+    "aspects": [
+     "rules",
+     "source"
+    ],
+    "limit": 2
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "web-adapters",
+    "kind": "layer",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 2
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "trellis-herdr-mod",
+    "kind": "app",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 2
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "herdr-mod/src/client.js",
+    "kind": "file",
+    "aspects": [
+     "source",
+     "rules"
+    ],
+    "limit": 25
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "herdr-mod/src/diagram.js",
+    "kind": "file",
+    "aspects": [
+     "source",
+     "rules"
+    ],
+    "limit": 25
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "herdr-mod/src/runtime.js",
+    "kind": "file",
+    "aspects": [
+     "source",
+     "rules"
+    ],
+    "limit": 25
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "herdr-mod/src/sequence.js",
+    "kind": "file",
+    "aspects": [
+     "source",
+     "rules"
+    ],
+    "limit": 25
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "directory",
+    "target": "herdr-mod/src",
+    "aspects": [
+     "references",
+     "rules"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/client.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/diagram.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/runtime.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/sequence.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/index-pin.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/dto-core.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/metric-heat.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-apps.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-display.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/pele-svg.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-routing.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/architecture-pele.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/deviations-model.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/vendor/pele-1.10.0-trellis.2.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/source-witness.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-model.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-pele.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/client.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/diagram.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/runtime.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/sequence.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/vendor/pele-1.10.0-trellis.2.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "web/sequence-pele.js",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 1
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "directory",
+    "target": "herdr-mod/src",
+    "aspects": [
+     "rules"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": ".trellis/rules.toml",
+    "aspects": [
+     "source"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "directory",
+    "target": "herdr-mod/src",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/diagram.js",
+    "aspects": [
+     "source",
+     "rules"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/client.js",
+    "aspects": [
+     "source",
+     "rules"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/runtime.js",
+    "aspects": [
+     "source",
+     "rules"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/sequence.js",
+    "aspects": [
+     "source",
+     "rules"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "app",
+    "target": "trellis-herdr-mod",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/client.js",
+    "aspects": [
+     "rules",
+     "source"
+    ],
+    "limit": 25
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/diagram.js",
+    "aspects": [
+     "rules",
+     "source"
+    ],
+    "limit": 25
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/runtime.js",
+    "aspects": [
+     "rules",
+     "source"
+    ],
+    "limit": 25
+   }
+  },
+  {
+   "question": "trellis-hard-rules-008",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "herdr-mod/src/sequence.js",
+    "aspects": [
+     "rules",
+     "source"
+    ],
+    "limit": 25
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "target": "$layers",
+    "kind": "layer",
+    "schemaVersion": 1,
+    "aspects": [
+     "rules"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "limit": 30,
+    "target": "$layers",
+    "aspects": [
+     "rules"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "limit": 30,
+    "target": "src/store.rs",
+    "kind": "file",
+    "aspects": [
+     "rules"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "limit": 30,
+    "target": "validate_native_graph",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "extract_file",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 40
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "validate_evidence",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 40
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "captured_components",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 40
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "BASE_BATCH_CHANGED",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 40
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "IO_BUFFER_BYTES",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 40
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "pinned_producer_by_id",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 40
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "reset_publication_work",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 40
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "cli_read_retryable_contention",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "callers"
+    ],
+    "limit": 40
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "validate_native_graph",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "paths": [
+     "src/store.rs"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/classes.rs::FileExtraction::extract_file",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "paths": [
+     "src/store.rs"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "validate_evidence",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "paths": [
+     "src/store.rs"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "captured_components",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "paths": [
+     "src/store.rs"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "pinned_producer_by_id",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "paths": [
+     "src/store.rs"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "reset_publication_work",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "paths": [
+     "src/store.rs"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "cli_read_retryable_contention",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "paths": [
+     "src/testing.rs"
+    ],
+    "limit": 20
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/semantic_batch/delta.rs",
+    "kind": "file",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 3
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/semantic_batch/limits.rs",
+    "kind": "file",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 3
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/producer_pin.rs",
+    "kind": "file",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 3
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/semantic_import/work.rs",
+    "kind": "file",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 3
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/testing.rs",
+    "kind": "file",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 3
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/semantic_batch/delta.rs",
+    "kind": "file",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 4
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/semantic_batch/limits.rs",
+    "kind": "file",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 4
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/producer_pin.rs",
+    "kind": "file",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 4
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/semantic_import/work.rs",
+    "kind": "file",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 4
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t1",
+   "exec": 7,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/testing.rs",
+    "kind": "file",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 4
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "validate_native_graph",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 12
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "FileExtraction::extract_file",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 12
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "validate_evidence",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 12
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "captured_components",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 12
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "BASE_BATCH_CHANGED",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 12
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "IO_BUFFER_BYTES",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 12
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "pinned_producer_by_id",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 12
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "reset_publication_work",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 12
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "cli_read_retryable_contention",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 12
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "$layers",
+    "kind": "layer",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 30
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "validate_native_graph",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "FileExtraction::extract_file",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "validate_evidence",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "captured_components",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "BASE_BATCH_CHANGED",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "IO_BUFFER_BYTES",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "pinned_producer_by_id",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "reset_publication_work",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "cli_read_retryable_contention",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 10
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "$layers",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 25
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "limit": 12,
+    "target": "extract_file",
+    "kind": "symbol",
+    "paths": [
+     "src/classes.rs"
+    ],
+    "aspects": [
+     "declaration"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "limit": 12,
+    "target": "storage",
+    "kind": "layer",
+    "aspects": [
+     "rules"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "limit": 12,
+    "target": "src/store.rs",
+    "kind": "file",
+    "aspects": [
+     "rules"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "limit": 12,
+    "target": "src/testing.rs",
+    "kind": "file",
+    "aspects": [
+     "rules"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/store.rs",
+    "kind": "file",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t2",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/testing.rs",
+    "kind": "file",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 50,
+    "offset": 0
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "$layers",
+    "kind": "layer",
+    "aspects": [
+     "rules"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": ".trellis/rules.toml",
+    "kind": "file",
+    "aspects": [
+     "source"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "validate_native_graph",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 18
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "FileExtraction::extract_file",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 18
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "validate_evidence",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 18
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "captured_components",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 18
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "BASE_BATCH_CHANGED",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 18
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "IO_BUFFER_BYTES",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 18
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "pinned_producer_by_id",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 18
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "reset_publication_work",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 18
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "cli_read_retryable_contention",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 18
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "$layers",
+    "kind": "layer",
+    "aspects": [
+     "rules"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": ".trellis/rules.toml",
+    "kind": "file",
+    "aspects": [
+     "source"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "validate_native_graph",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 13
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "FileExtraction::extract_file",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 13
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "validate_evidence",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 13
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "captured_components",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 13
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "BASE_BATCH_CHANGED",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 13
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "IO_BUFFER_BYTES",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 13
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "pinned_producer_by_id",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 13
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "reset_publication_work",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 13
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 3,
+   "args": {
+    "schemaVersion": 1,
+    "target": "cli_read_retryable_contention",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "references"
+    ],
+    "limit": 13
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "extract_file",
+    "kind": "symbol",
+    "aspects": [
+     "declaration",
+     "callers"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "storage",
+    "kind": "layer",
+    "aspects": [
+     "rules"
+    ]
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/store.rs",
+    "kind": "file",
+    "aspects": [
+     "rules",
+     "references"
+    ],
+    "limit": 3
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 4,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/testing.rs",
+    "kind": "file",
+    "aspects": [
+     "rules",
+     "references"
+    ],
+    "limit": 3
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 5,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/store.rs",
+    "kind": "file",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "validate_native_graph",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "validate_evidence",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "captured_components",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "pinned_producer_by_id",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "reset_publication_work",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-rules-009",
+   "trial": "t3",
+   "exec": 6,
+   "args": {
+    "schemaVersion": 1,
+    "target": "cli_read_retryable_contention",
+    "kind": "symbol",
+    "aspects": [
+     "callers"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-rules-010",
+   "trial": "t1",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/semantic_batch/limits.rs",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-rules-010",
+   "trial": "t2",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "kind": "file",
+    "target": "src/semantic_batch/limits.rs",
+    "aspects": [
+     "rules"
+    ],
+    "limit": 50
+   }
+  },
+  {
+   "question": "trellis-hard-rules-010",
+   "trial": "t3",
+   "exec": 2,
+   "args": {
+    "schemaVersion": 1,
+    "target": "src/semantic_batch/limits.rs",
+    "kind": "file",
+    "aspects": [
+     "rules"
+    ]
+   }
+  }
+ ]
+}
