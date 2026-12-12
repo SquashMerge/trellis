@@ -114,6 +114,16 @@ const ajv = new Ajv2020({ strict: false });
 const compileAt = (schema, pointer) => ajv.compile({ ...at(schema, pointer), $defs: schema.$defs });
 const search = tools.find(tool => tool.name === "trellis_search_symbols");
 
+test("Explore advertises compact by default and accepts full explicitly", () => {
+  const schema = explore[0].inputSchema;
+  assert.equal(schema.properties.detail.default, "compact");
+  const validate = ajv.compile(schema);
+  const base = { schemaVersion: 1, target: "src/lib.rs" };
+  assert.ok(validate(base));
+  for (const detail of ["compact", "full"]) assert.ok(validate({ ...base, detail }));
+  for (const detail of ["FULL", "", null, true, {}]) assert.ok(!validate({ ...base, detail }));
+});
+
 test("the opt-in sixteen-tool order and describe version are explicit", () => {
   assert.deepEqual(tools.map(tool => tool.name), [
     "trellis_workspace_describe", "trellis_find_symbols", "trellis_search_symbols",
@@ -123,7 +133,7 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 58);
+  assert.equal(describe.toolVersion.const, 61);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);

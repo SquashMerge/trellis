@@ -1,0 +1,140 @@
+//! Guidance after exhaustive literal resolution found no target.
+use super::KINDS;
+use crate::architecture_read::ArchitectureConfiguration;
+use crate::daemon::registry::CheckoutEvidence;
+use crate::mcp::{catalog, tools};
+use crate::native_records::DocumentKey;
+use crate::store::mcp_read::APP_FIND_SCAN;
+use anyhow::Result;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+pub(super) const SUGGESTIONS: usize = 5;
+
+pub(super) fn answer(
+    id: &Value,
+    literal: &str,
+    kind: Option<&str>,
+    response: &CheckoutEvidence,
+    documents: &[DocumentKey],
+    configuration: &ArchitectureConfiguration,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Value> {
+    if let Some(answer) = unsupported(id, literal, documents, configuration) {
+        return Ok(answer);
+    }
+    let candidates = suggestions(literal, response, documents, configuration, check)?;
+    let mut result = tools::failure(id, "not_found");
+    let error = &mut result["error"];
+    error["acceptedKinds"] = json!(KINDS);
+    if let Some(kind) = kind {
+        error["attemptedKind"] = json!(kind);
+    }
+    error["candidates"] = Value::Array(candidates);
+    Ok(result)
+}
+
+fn unsupported(
+    id: &Value,
+    literal: &str,
+    documents: &[DocumentKey],
+    configuration: &ArchitectureConfiguration,
+) -> Option<Value> {
+    let mut result = tools::failure(id, "unsupported_target");
+    let error = &mut result["error"];
+    let directory = literal.trim_end_matches('/');
+    let message = if literal.strip_prefix("./").unwrap_or(literal) == crate::rules::RULES_PATH {
+        error["tool"] = json!("trellis_rules_check");
+        "For the rules configuration, use trellis_rules_check in a default or all tool session"
+    } else if matches!(
+        literal,
+        "$layers" | "$external" | "$non_production" | "$unassigned" | crate::rules::DECLARATIONS
+    ) || configuration.has_rule_name(literal)
+    {
+        error["tool"] = json!("trellis_rules_explain");
+        "For a rule instance, use trellis_rules_explain with the rule and instance target in a default or all tool session; trellis_rules_check lists instances"
+    } else if catalog::known(literal) {
+        "This is an MCP tool name; call it by name in a session that lists it"
+    } else if directory != literal
+        && !directory.is_empty()
+        && documents
+            .iter()
+            .any(|document| super::read::in_directory(&document.path, directory))
+    {
+        error["alternative"] = json!({"kind":"directory","target":directory});
+        "For an indexed directory, pass its path without the trailing slash"
+    } else {
+        return None;
+    };
+    error["message"] = json!(message);
+    Some(result)
+}
+
+fn suggestions(
+    literal: &str,
+    response: &CheckoutEvidence,
+    documents: &[DocumentKey],
+    configuration: &ArchitectureConfiguration,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<Value>> {
+    // Longer literals still resolve exactly; only similarity work is skipped.
+    if literal.len() > tools::FIND_QUERY_BYTES {
+        return Ok(Vec::new());
+    }
+    let leaf = literal.rsplit("::").next().unwrap_or(literal);
+    // Only probe strings the existing trigram index can represent. A typo can
+    // break a full-name lookup while leaving one end of the name intact.
+    let symbols = if let Some((last_start, _)) = leaf.char_indices().rev().nth(2)
+        && !leaf.contains('\0')
+    {
+        let first_end = leaf.char_indices().nth(3).map_or(leaf.len(), |(at, _)| at);
+        let probes = BTreeSet::from([leaf, &leaf[..first_end], &leaf[last_start..]]);
+        response.mcp_indexed_symbol_names(
+            &probes.into_iter().collect::<Vec<_>>(),
+            tools::FIND_QUERY_BYTES,
+            check,
+        )?
+    } else {
+        Vec::new()
+    };
+
+    let leaf = leaf.to_ascii_lowercase();
+    let folded_path = literal.to_ascii_lowercase();
+    let qualified_path = literal.contains('/');
+    let mut best = BTreeSet::new();
+    let mut consider = |kind, needle: &str, name: &str, target| -> Result<()> {
+        check()?;
+        // Apply the same window to the exact selector, so even a short basename
+        // cannot produce a full path that exceeds the wire bounds when encoded.
+        if !needle.is_empty() && str::len(target) <= tools::FIND_QUERY_BYTES {
+            let max_edits = (needle.chars().count() / 3).clamp(1, 3);
+            let distance = strsim::osa_distance(needle, &name.to_ascii_lowercase());
+            if distance <= max_edits {
+                best.insert((distance, kind, target));
+                if best.len() > SUGGESTIONS {
+                    best.pop_last();
+                }
+            }
+        }
+        Ok(())
+    };
+    for (name, id) in &symbols {
+        consider("symbol", &leaf, name, id.as_str())?;
+    }
+    for document in documents.iter().take(APP_FIND_SCAN) {
+        let path = document.path.as_str();
+        let name = if qualified_path {
+            path
+        } else {
+            path.rsplit('/').next().unwrap_or(path)
+        };
+        consider("file", &folded_path, name, path)?;
+    }
+    for name in configuration.layer_names().take(APP_FIND_SCAN) {
+        consider("layer", &leaf, name, name)?;
+    }
+    Ok(best
+        .into_iter()
+        .map(|(_, kind, target)| json!({"kind":kind,"target":target}))
+        .collect())
+}

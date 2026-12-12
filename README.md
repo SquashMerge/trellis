@@ -151,8 +151,9 @@ code-mode clients turn output schemas into types the model reads;
 Clients without their own file reader can add `--tools all` to enable `trellis_read_source`.
 `--tools explore` lists only `trellis_explore`, one tool that resolves a literal target (a
 symbol, file, directory, endpoint, layer or app) and returns its declaration, callers, callees,
-references, rules, endpoints or source in independently paged sections (#1584). That set has
-no `trellis_workspace_describe`, which starts the first index of a cold checkout, so run
+references, rules, endpoints or source in independently paged sections (#1584). Sections
+are compact by default; pass `detail: "full"` for proofs, provenance, coverage and bindings.
+That set has no `trellis_workspace_describe`, which starts the first index of a cold checkout, so run
 `trellis index` once before using it on a checkout Trellis has not indexed.
 The flags can be used together. The daemon serves evidence from one selected, validated
 cached snapshot; before a valid head is ready, evidence tools return typed

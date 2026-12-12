@@ -6,8 +6,9 @@ use serde_json::{Value, json};
 use trellis::mcp::catalog::ToolSet;
 
 /// One explore section and the single-purpose tool's answer, both on the same basis.
-async fn pair(explore: Value, aspect: &str, tool: &str, arguments: Value) -> (Value, Value) {
+async fn pair(mut explore: Value, aspect: &str, tool: &str, arguments: Value) -> (Value, Value) {
     let checkout = Checkout::new().await;
+    explore["detail"] = json!("full");
     let answer = checkout.session(ToolSet::Explore).explore(explore);
     success(&answer);
     let direct = checkout.session(ToolSet::All).ask(tool, arguments);
@@ -115,9 +116,9 @@ async fn explore_parity_callees() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_parity_references() {
     let checkout = Checkout::new().await;
-    let answer = checkout
-        .session(ToolSet::Explore)
-        .explore(json!({"schemaVersion":1,"target":"src/lib.rs","aspects":["references"]}));
+    let answer = checkout.session(ToolSet::Explore).explore(
+        json!({"schemaVersion":1,"target":"src/lib.rs","aspects":["references"],"detail":"full"}),
+    );
     success(&answer);
     let section = section(&answer, "references");
     let mut all = checkout.session(ToolSet::All);
@@ -185,8 +186,9 @@ async fn explore_parity_rules() {
     let checkout = Checkout::new().await;
     let mut explore = checkout.session(ToolSet::Explore);
     let mut all = checkout.session(ToolSet::All);
-    let file =
-        explore.explore(json!({"schemaVersion":1,"target":"src/lib.rs","aspects":["rules"]}));
+    let file = explore.explore(
+        json!({"schemaVersion":1,"target":"src/lib.rs","aspects":["rules"],"detail":"full"}),
+    );
     success(&file);
     let rules_for = all.ask(
         "trellis_rules_for",
@@ -197,7 +199,7 @@ async fn explore_parity_rules() {
         [rules_for["data"].clone()]
     );
     let app = explore.explore(json!({"schemaVersion":1,"target":"srv","kind":"app",
-        "aspects":["rules"],"limit":50}));
+        "aspects":["rules"],"limit":50,"detail":"full"}));
     success(&app);
     let rules = section(&app, "rules");
     // The app's checker rows are the checker's answer for its member files.
@@ -273,9 +275,9 @@ async fn explore_parity_endpoints() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_parity_source() {
     let checkout = Checkout::new().await;
-    let answer = checkout
-        .session(ToolSet::Explore)
-        .explore(json!({"schemaVersion":1,"target":"src/lib.rs","aspects":["source"]}));
+    let answer = checkout.session(ToolSet::Explore).explore(
+        json!({"schemaVersion":1,"target":"src/lib.rs","aspects":["source"],"detail":"full"}),
+    );
     success(&answer);
     let section = section(&answer, "source");
     let lines = rows(section, "source_line");

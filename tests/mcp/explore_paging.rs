@@ -1,8 +1,15 @@
 #![cfg(feature = "test-support")]
 //! Sections page independently; a page never drops a row silently (#1584).
-use crate::explore_catalog::{Checkout, section, success};
+use crate::explore_catalog::{Checkout, Session, section, success};
 use serde_json::{Value, json};
 use trellis::mcp::catalog::ToolSet;
+
+fn page_call(session: &mut Session, mut arguments: Value, detail: Option<&str>) -> Value {
+    if let Some(detail) = detail {
+        arguments["detail"] = json!(detail);
+    }
+    session.explore(arguments)
+}
 
 /// A page's rows with each section-local document reference replaced by its document, so
 /// rows from different pages compare.
@@ -26,11 +33,24 @@ fn page_rows(answer: &Value, aspect: &str) -> Vec<Value> {
 async fn explore_paging_sections_continue_independently() {
     let checkout = Checkout::new().await;
     let mut session = checkout.session(ToolSet::Explore);
-    let first = session.explore(json!({"schemaVersion":1,"target":"src","limit":2}));
+    for detail in [None, Some("full")] {
+        assert_sections_continue(&mut session, detail);
+    }
+}
+
+fn assert_sections_continue(session: &mut Session, detail: Option<&str>) {
+    let first = page_call(
+        session,
+        json!({"schemaVersion":1,"target":"src","limit":2}),
+        detail,
+    );
     success(&first);
     for aspect in ["declaration", "references", "rules"] {
-        let whole = session
-            .explore(json!({"schemaVersion":1,"target":"src","aspects":[aspect],"limit":50}));
+        let whole = page_call(
+            session,
+            json!({"schemaVersion":1,"target":"src","aspects":[aspect],"limit":50}),
+            detail,
+        );
         let expected = page_rows(&whole, aspect);
         let total = section(&whole, aspect)["page"]["total"].clone();
         assert_eq!(section(&whole, aspect)["page"]["nextOffset"], Value::Null);
@@ -38,8 +58,12 @@ async fn explore_paging_sections_continue_independently() {
         let mut page = section(&first, aspect)["page"].clone();
         assert_eq!(page["total"], total, "{aspect}");
         while let Some(offset) = page["nextOffset"].as_u64() {
-            let next = session.explore(json!({"schemaVersion":1,"target":"src",
-                "aspects":[aspect],"offset":offset,"limit":2}));
+            let next = page_call(
+                session,
+                json!({"schemaVersion":1,"target":"src",
+                    "aspects":[aspect],"offset":offset,"limit":2,"expectedBasis":first["basis"]}),
+                detail,
+            );
             success(&next);
             assert_eq!(next["data"]["sections"].as_array().unwrap().len(), 1);
             rows.extend(page_rows(&next, aspect));
@@ -51,6 +75,9 @@ async fn explore_paging_sections_continue_independently() {
     }
     // `declaration` has more rows than the limit, so the first page continues it.
     assert_eq!(section(&first, "declaration")["page"]["nextOffset"], 2);
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["partial"], true);
+    assert_eq!(first["truncationReason"], "limit");
 }
 
 /// `offset` needs exactly one explicit aspect; an offset at the total is an empty last page
@@ -77,6 +104,32 @@ async fn explore_paging_offset_rules() {
     let past = session
         .explore(json!({"schemaVersion":1,"target":"target","aspects":["callers"],"offset":6}));
     assert_eq!(past["error"]["code"], "range_too_large", "{past}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_paging_source_byte_bound_applies_to_both_details() {
+    let line = format!("// {}\r\n", "x".repeat(8000));
+    let source = line.repeat(3);
+    let checkout = Checkout::with_files(&[("src/large.rs", &source)]).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for detail in [None, Some("full")] {
+        let mut arguments = json!({"schemaVersion":1,"target":"src/large.rs","kind":"file",
+            "aspects":["source"],"limit":50});
+        let first = page_call(&mut session, arguments.clone(), detail);
+        let page = section(&first, "source");
+        assert_eq!(page["page"], json!({"offset":0,"nextOffset":2,"total":3}));
+        assert_eq!(page["rows"][0]["row"]["text"], line);
+        assert_eq!(page["rows"][1]["row"]["text"], line);
+        assert_eq!(first["partial"], true);
+        arguments["offset"] = page["page"]["nextOffset"].clone();
+        arguments["expectedBasis"] = first["basis"].clone();
+        let second = page_call(&mut session, arguments, detail);
+        let page = section(&second, "source");
+        assert_eq!(page["page"], json!({"offset":2,"nextOffset":null,"total":3}));
+        assert_eq!(page["rows"][0]["row"]["text"], line);
+        assert_eq!(page["rows"][0]["row"]["startLine"], 3);
+        assert_eq!(second["truncated"], false);
+    }
 }
 
 /// The same input on the same index gives the same bytes.
@@ -114,16 +167,22 @@ async fn explore_paging_over_budget_cut_is_disclosed_and_resumable() {
         .map(|i| {
             format!(
                 "pub fn caller_{}_{i:03}() {{ crate::target(); }}\n",
-                "x".repeat(800)
+                "x".repeat(1800)
             )
         })
         .collect();
     files.push(("src/many.rs", &many));
     let checkout = Checkout::with_files(&files).await;
     let mut session = checkout.session(ToolSet::Explore);
+    for detail in [None, Some("full")] {
+        assert_budget_cut(&mut session, detail);
+    }
+}
+
+fn assert_budget_cut(session: &mut Session, detail: Option<&str>) {
     let arguments = json!({"schemaVersion":1,"target":"src/lib.rs::target",
         "aspects":["declaration","callers"],"limit":50});
-    let answer = session.explore(arguments);
+    let answer = page_call(session, arguments, detail);
     success(&answer);
     let callers = section(&answer, "callers");
     let total = callers["page"]["total"].as_u64().unwrap();
@@ -146,6 +205,8 @@ async fn explore_paging_over_budget_cut_is_disclosed_and_resumable() {
         "response_bytes"
     );
     assert_eq!(answer["truncated"], true);
+    assert_eq!(answer["partial"], true);
+    assert_eq!(answer["truncationReason"], "response_bytes");
     // The declaration section is whole.
     assert_eq!(
         section(&answer, "declaration")["page"]["nextOffset"],
@@ -154,8 +215,12 @@ async fn explore_paging_over_budget_cut_is_disclosed_and_resumable() {
     let mut seen = callers["rows"].as_array().unwrap().len() as u64;
     let mut offset = Some(next);
     while let Some(at) = offset {
-        let page = session.explore(json!({"schemaVersion":1,"target":"src/lib.rs::target",
-            "aspects":["callers"],"offset":at,"limit":50}));
+        let page = page_call(
+            session,
+            json!({"schemaVersion":1,"target":"src/lib.rs::target",
+                "aspects":["callers"],"offset":at,"limit":50}),
+            detail,
+        );
         success(&page);
         let callers = section(&page, "callers");
         seen += callers["rows"].as_array().unwrap().len() as u64;

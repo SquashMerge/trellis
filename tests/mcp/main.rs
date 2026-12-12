@@ -19,6 +19,7 @@ mod explore_catalog;
 mod explore_oracle;
 mod explore_paging;
 mod explore_parity;
+mod explore_replay;
 mod explore_resolution;
 mod graph_query;
 mod graph_query_store;

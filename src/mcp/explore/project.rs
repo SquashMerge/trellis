@@ -1,5 +1,5 @@
 //! Page-local projection and frame fitting. Nothing here opens a read or loads configuration.
-use super::{ASPECTS, NAME};
+use super::{ASPECTS, NAME, compact};
 use crate::mcp::{architecture, projection, tools, wire};
 use crate::store::mcp_read::{McpDeclarationWithLines, McpNativeIncoming, McpOutgoingWithLines};
 use anyhow::{Result, ensure};
@@ -136,6 +136,7 @@ pub(super) struct Section {
     pub offset: usize,
     pub limit: usize,
     pub architecture: bool,
+    pub compact: bool,
 }
 
 pub(super) fn structural_labels(semantic: bool) -> Value {
@@ -194,7 +195,7 @@ impl Section {
             "range_too_large: explore section offset"
         );
         let mut meta = self.meta.clone();
-        let rows = match &self.rows {
+        let mut rows: Vec<Value> = match &self.rows {
             Rows::Values(rows) => rows[range.clone()].to_vec(),
             Rows::References(rows) => {
                 let rows = rows[range.clone()].to_vec();
@@ -375,6 +376,11 @@ impl Section {
             meta["labels"]["partial"] = json!(true);
             meta["labels"]["truncated"] = json!(true);
             meta["labels"]["truncationReason"] = json!("limit");
+        }
+        // Project before the page and frame checks. The retained reads, closure validation
+        // and label computation above are common to both wire shapes.
+        if self.compact {
+            compact::section(&mut rows, &mut meta)?;
         }
         Ok(json!({"aspect":self.aspect,"rows":rows,"meta":meta,
             "page":{"offset":range.start,"nextOffset":next,"total":self.total()}}))
@@ -723,7 +729,7 @@ mod tests {
                 &mut || Ok(()),
             )
             .unwrap();
-        let section = Section {
+        let mut section = Section {
             aspect: "callers",
             rows: Rows::Incoming {
                 facts: Box::new(facts),
@@ -733,6 +739,7 @@ mod tests {
             offset: 0,
             limit: 6,
             architecture: false,
+            compact: false,
         };
         let page = section.project(0, &Default::default(), 0).unwrap();
         assert_eq!(page["rows"], json!([]), "{page}");
@@ -745,5 +752,12 @@ mod tests {
             "{page}"
         );
         assert_eq!(page["meta"]["native"]["documents"], json!([]), "{page}");
+
+        section.compact = true;
+        let page = section.project(0, &Default::default(), 0).unwrap();
+        assert_eq!(page["rows"], json!([]), "{page}");
+        let incoming = &page["meta"]["native"]["incoming"];
+        assert_eq!(incoming["pointsElsewhereOmitted"], 2, "{page}");
+        assert!(incoming.get("bindingMatches").is_none(), "{page}");
     }
 }

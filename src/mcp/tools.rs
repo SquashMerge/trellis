@@ -463,6 +463,7 @@ const EXPLORE_SPEC: ToolSpec = ToolSpec {
         "target",
         "kind",
         "aspects",
+        "detail",
         "paths",
         "limit",
         "offset",
@@ -493,6 +494,13 @@ fn explore_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
             .is_some_and(|kind| super::explore::KINDS.contains(&kind))
     }) {
         return Err(r.bad("kind"));
+    }
+    if !o.get("detail").is_none_or(|detail| {
+        detail
+            .as_str()
+            .is_some_and(|detail| super::explore::DETAILS.contains(&detail))
+    }) {
+        return Err(r.bad("detail"));
     }
     if !o.get("aspects").is_none_or(|value| {
         value.as_array().is_some_and(|aspects| {
@@ -559,6 +567,7 @@ fn field_message(name: &str, field: &str) -> &'static str {
         ("trellis_explore", "aspects") => {
             "`aspects` must be a nonempty array of distinct exploration aspects"
         }
+        ("trellis_explore", "detail") => "`detail` must be compact or full",
         ("trellis_rules_for", "paths") => {
             "`paths` must be 1 to 20 distinct checkout-relative file paths, not globs: no `*` \
              or `?`, no empty, `.` or `..` segment, each at most 4096 bytes"
@@ -965,6 +974,8 @@ fn query(o: &Args, r: &Reject, max_bytes: usize) -> Result<(), Rejection> {
     }
     Ok(())
 }
+pub(super) const FIND_QUERY_BYTES: usize = 256;
+
 fn find_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     if o.contains_key("lookupKey") {
         if o.contains_key("query") {
@@ -974,7 +985,7 @@ fn find_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
             return Err(r.bad("lookupKey"));
         }
     } else {
-        query(o, r, 256)?;
+        query(o, r, FIND_QUERY_BYTES)?;
     }
     limit(o).map_err(|code| r.coded("limit", code))
 }
@@ -1197,6 +1208,7 @@ fn details(code: &str) -> (&'static str, bool) {
         "revision_conflict" => ("Revision conflict", false),
         "index_not_ready" => ("Index is not ready", true),
         "not_found" => ("Not found", false),
+        "unsupported_target" => ("Explore does not support this target", false),
         "too_many_requests" => ("Too many requests", true),
         "deadline_exceeded" => ("Deadline exceeded", true),
         "rebuild_in_progress" => ("Index is being rebuilt; retry after it finishes", true),

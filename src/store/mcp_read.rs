@@ -995,6 +995,47 @@ impl EvidenceResponse {
         Ok(documents)
     }
 
+    /// The standalone find index's bounded hits, with only names and exact symbol IDs.
+    /// Suggestions do not need hydrated declarations, provenance or source lines.
+    pub(crate) fn mcp_indexed_symbol_names(
+        &self,
+        probes: &[&str],
+        max_name_bytes: usize,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Vec<(String, String)>> {
+        const PROBE_HITS: i64 = 32;
+        let max_name_bytes = i64::try_from(max_name_bytes)?;
+        let selected = self.selected(None)?;
+        let mut hits = BTreeSet::new();
+        for probe in probes {
+            check()?;
+            hits.extend(super::symbol_trigrams::w2_hits(
+                &self.db,
+                &selected.key,
+                probe,
+                PROBE_HITS,
+            )?);
+        }
+        let mut statement = self.db.prepare_cached(
+            "SELECT CASE WHEN length(CAST(d.name AS BLOB)) <= ?3 THEN d.name END
+             FROM document_versions v
+             JOIN native_version_declarations d ON d.vid=v.vid
+             WHERE v.id=?1 AND d.syntax_id=?2",
+        )?;
+        let mut names = Vec::with_capacity(hits.len());
+        for (version, id) in hits {
+            check()?;
+            let name: Option<String> = statement.query_row(
+                params![version, id_codec::encode_sid(&id), max_name_bytes],
+                |row| row.get(0),
+            )?;
+            if let Some(name) = name {
+                names.push((name, id));
+            }
+        }
+        Ok(names)
+    }
+
     /// Exhaustive literal matching, never a ranked search or a first-page uniqueness test.
     pub fn mcp_resolve_native(
         &self,
