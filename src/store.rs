@@ -7659,6 +7659,8 @@ pub(crate) struct PayloadBatch<'a> {
     pub batch: i64,
     pub captured_pin: &'a str,
     pub base: Option<(i64, &'a str)>,
+    /// The attached stage marks the inherited documents a delta import may affect (#1656).
+    pub staged_affected: bool,
 }
 
 impl<'a> PayloadBatch<'a> {
@@ -7680,7 +7682,16 @@ impl<'a> PayloadBatch<'a> {
             params![self.batch, language, path],
             |r| r.get(0),
         )?;
-        Ok(if inherited {
+        // An inherited document the delta may affect through a changed symbol's presence is
+        // keyed by the delta only: its base key does not capture that change (#1656).
+        let affected: bool = self.staged_affected
+            && query_row_cached(
+                db,
+                "SELECT EXISTS(SELECT 1 FROM stage.delta_affected a JOIN stage.sources s ON s.ord=a.source_ord WHERE s.language=?1 AND s.path=?2)",
+                params![language, path],
+                |r| r.get(0),
+            )?;
+        Ok(if inherited && !affected {
             vec![base, own]
         } else {
             vec![own]
@@ -15255,6 +15266,7 @@ impl Store {
                         .delta
                         .as_ref()
                         .map(|delta| (delta.base_batch_id, delta.base_captured_key.as_str())),
+                    staged_affected: true,
                 },
                 &self.payload_key_inputs(),
                 &gate,

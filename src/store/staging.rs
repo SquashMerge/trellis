@@ -103,6 +103,7 @@ CREATE TABLE out_type_relationships(ord INTEGER PRIMARY KEY, doc INTEGER NOT NUL
 CREATE TABLE out_settlements(ord INTEGER PRIMARY KEY, language TEXT NOT NULL, path TEXT NOT NULL, record TEXT NOT NULL, UNIQUE(language,path));
 CREATE TABLE delta_prior_symbols(symbol TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE delta_prior_unknown(singleton INTEGER PRIMARY KEY CHECK(singleton=1));
+CREATE TABLE delta_affected(source_ord INTEGER PRIMARY KEY);
 CREATE TABLE delta_copies(source_ord INTEGER PRIMARY KEY, tuple_id INTEGER NOT NULL, payload_id INTEGER NOT NULL, record TEXT NOT NULL, bases TEXT NOT NULL, freshness TEXT);
 ";
 
@@ -121,6 +122,7 @@ pub const JOIN_TABLES: &[&str] = &[
     "out_call_bindings",
     "out_type_relationships",
     "out_settlements",
+    "delta_affected",
 ];
 
 fn valid_component(text: &str) -> bool {

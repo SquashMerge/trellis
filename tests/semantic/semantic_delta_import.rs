@@ -747,6 +747,64 @@ fn a_delta_after_a_delta_copies_from_the_head() {
     );
 }
 
+/// #1656 over a base artifact the delta inherits nothing from: y.js alone fills artifact 1 and
+/// gives the only symbol information for `pkg shared.`, which x.js (artifact 0) calls with no
+/// dependency row on y.js. Re-emitting y.js without it drops that information, so x.js must be
+/// settled, not copied: the skipped artifact's old presence is still read.
+#[test]
+fn a_wholly_replaced_base_artifact_still_names_its_old_symbols() {
+    let world = world_of(
+        &[
+            ("src/x.js", "function main(){ shared(); }\n"),
+            ("src/y.js", "// shares shared\nfunction other(){ }\n"),
+            ("src/z.js", "function zed(){ }\n"),
+        ],
+        "javascript",
+    );
+    let base_pin = world
+        .import(&split(&world, world.full(), &["src/y.js"]))
+        .unwrap();
+    let (x_payload, _) = world.payload(base_pin, "src/x.js");
+    let db =
+        Connection::open_with_flags(world.index_db(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let names_y: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM semantic_projection_dependencies WHERE payload_id=?1 AND path='src/y.js')",
+            [x_payload],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!names_y, "x.js's base payload must not depend on y.js");
+    drop(db);
+    world.edit(&[("src/y.js", Some("function other(){ }\n"))]);
+    let _ = testing::take_settled_documents();
+    let delta = world.import(&world.delta(&["src/y.js"])).unwrap();
+    let work = testing::take_settled_documents();
+    assert_eq!(work.settled, keys(&["src/x.js", "src/y.js"]));
+    assert_eq!(work.copied, keys(&["src/z.js"]));
+    let full = world.import(&world.full()).unwrap();
+    testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
+}
+
+/// #1656: a cancel during the copy walk ends the join typed `cancelled`, and nothing
+/// publishes.
+#[test]
+fn a_cancelled_copy_walk_publishes_nothing() {
+    let (world, _, _) = based(&[("src/b.js", Some(B_EDITED))]);
+    let head = world.head();
+    let cancel = world.cancel.clone();
+    testing::before_delta_copy(move || cancel.store(true, std::sync::atomic::Ordering::Release));
+    let error = world.import(&world.delta(&["src/b.js"])).unwrap_err();
+    assert!(
+        format!("{error:#}").to_lowercase().contains("cancelled"),
+        "{error:#}"
+    );
+    world
+        .cancel
+        .store(false, std::sync::atomic::Ordering::Release);
+    assert_eq!(world.head(), head);
+}
+
 /// A direct call to a method another document declares keeps its `direct` while that document
 /// is unchanged since the capture, and every read demotes it otherwise (#1279). An inherited
 /// caller's base payload names the target's hash at C, so it is reused only while the target is

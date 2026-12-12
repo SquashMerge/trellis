@@ -1493,9 +1493,24 @@ pub(super) fn discover_document(
     ])?)?;
     let claims = DocumentClaims::load(side, document)?;
     if side.side == 0
-        && let Some(scan) = side.ctx.delta_scan.borrow_mut().as_mut()
+        && let Some(scan) = side.ctx.delta_scan.borrow().as_ref()
     {
-        scan.check(document, &claims);
+        // An inherited document whose claims name a symbol the delta may change is affected:
+        // it is settled, not copied, and keyed by the delta, not reused by its base key.
+        let conn = side.ctx.conn;
+        let inherited: Option<i64> = conn
+            .prepare_cached(
+                "SELECT s.ord FROM sources s JOIN coverage c ON c.source_ord=s.ord \
+                 WHERE s.language=?1 AND s.path=?2 AND c.inherited=1",
+            )?
+            .query_row(params![document.language, document.path], |row| row.get(0))
+            .optional()?;
+        if let Some(ord) = inherited
+            && scan.names(&claims)
+        {
+            conn.execute("INSERT OR IGNORE INTO delta_affected VALUES(?1)", [ord])?;
+            conn.execute("DELETE FROM delta_copies WHERE source_ord=?1", [ord])?;
+        }
     }
     if claims.claims.is_empty() {
         return Ok(());

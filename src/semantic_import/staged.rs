@@ -707,29 +707,22 @@ fn decode_reserved_claim(
 }
 
 /// Parsed claims belong to one document/pass, not to the native cache or a cursor page.
-/// A delta join's copy scan (#1656): the symbols whose global facts the delta's documents may
-/// change, and the inherited documents still eligible for a copy. Captured discovery loads
-/// every document's claims; a candidate any of whose claims names one of the symbols is
-/// settled again.
+/// A delta join's copy scan (#1656): the symbols whose global facts the documents the delta
+/// does not inherit may change, charged to the live budget. Captured discovery loads every
+/// document's claims; a candidate (a `delta_copies` row) any of whose claims names one of the
+/// symbols is dropped there, and settled.
 struct DeltaScan {
     symbols: HashSet<String>,
-    candidates: HashSet<(String, String)>,
-    hits: HashSet<(String, String)>,
+    _reservation: Reservation,
 }
 
 impl DeltaScan {
-    fn check(&mut self, document: &native::DocumentKey, claims: &DocumentClaims) {
-        let key = (document.language.clone(), document.path.clone());
-        if !self.candidates.contains(&key) || self.hits.contains(&key) {
-            return;
-        }
-        if claims
+    /// Whether any of `claims` names a scanned symbol.
+    fn names(&self, claims: &DocumentClaims) -> bool {
+        claims
             .claims
             .iter()
             .any(|claim| names_any(&claim.envelope.raw, &self.symbols))
-        {
-            self.hits.insert(key);
-        }
     }
 }
 
@@ -1844,9 +1837,6 @@ struct StagedJoin<'a> {
     identity_kind: &'static str,
     descriptor_sha256: &'a str,
     witnessed: bool,
-    /// A delta's inherited documents whose head tuples it copies, with their settlement
-    /// records, by `(language, path)` (#1656).
-    copies: RefCell<HashMap<(String, String), SettlementRecord>>,
 }
 
 const COVERAGE: usize = 0;
@@ -2114,9 +2104,7 @@ impl StagedJoin<'_> {
         self.identical_joins.set(true);
         for document in self.destination.documents() {
             let document = document?;
-            let key = (document.language.clone(), document.path.clone());
-            if let Some(record) = self.copies.borrow().get(&key) {
-                self.copied_document(&document, record, settling.then_some(&mut tallies))?;
+            if self.copied_document(&document, settling.then_some(&mut tallies))? {
                 continue;
             }
             let (_, joined) = self.eligibility_document(&document, global)?;
@@ -2147,7 +2135,6 @@ impl StagedJoin<'_> {
         }
         self.identical_joins.set(false);
         // The separate settlement settles every document: nothing is copied.
-        self.copies.borrow_mut().clear();
         self.conn().execute("DELETE FROM delta_copies", [])?;
         for table in OUTPUT_TABLES.iter().chain(&["out_settlements"]) {
             self.conn().execute(&format!("DELETE FROM {table}"), [])?;
@@ -2157,47 +2144,51 @@ impl StagedJoin<'_> {
     }
 
     /// Starts a delta's copy scan before captured discovery (#1656). The candidates are the
-    /// inherited documents whose head tuples `join_staged` staged in `delta_copies` and that
-    /// settled; the symbols are those whose discovery rows the documents the delta does not
-    /// inherit can change: each symbol their claims (base and delta copies) give presence to.
-    /// Returns whether any candidate remains.
+    /// inherited documents whose head tuples `join_staged` staged in `delta_copies`; the
+    /// symbols are those whose discovery rows the documents the delta does not inherit can
+    /// change: each symbol their claims (base and delta copies) give presence to. The symbol
+    /// set is charged to the live budget for as long as discovery holds it; a set that does not
+    /// fit copies nothing. Returns whether the scan runs.
     fn prepare_copies(&self) -> Result<bool> {
         let conn = self.conn();
-        let mut candidates = HashSet::new();
-        {
-            let mut statement = conn.prepare(
-                "SELECT s.language,s.path,d.record FROM delta_copies d JOIN sources s ON s.ord=d.source_ord",
-            )?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                let record: SettlementRecord =
-                    serde_json::from_str(row.get_ref(2)?.as_str()?).context("settlement record")?;
-                if record.settled() {
-                    candidates.insert((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
-                }
-            }
-        }
-        if candidates.is_empty() || self.copies_disqualified()? {
+        if self.copies_disqualified()? {
             return Ok(false);
         }
-        let mut symbols = HashSet::new();
-        for sql in [
-            "SELECT symbol FROM delta_prior_symbols",
-            "SELECT DISTINCT c.symbol FROM claims c JOIN coverage v ON v.source_ord=c.source_ord \
+        conn.execute(
+            "INSERT OR IGNORE INTO delta_prior_symbols SELECT DISTINCT c.symbol FROM claims c \
+             JOIN coverage v ON v.source_ord=c.source_ord \
              WHERE v.inherited=0 AND c.symbol IS NOT NULL AND substr(c.symbol,1,6)<>'local '",
-        ] {
-            let mut statement = conn.prepare(sql)?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                symbols.insert(row.get::<_, String>(0)?);
+            [],
+        )?;
+        let mut reservation = self.ctx.live.reserve(0)?;
+        let mut symbols = HashSet::new();
+        let mut statement = conn.prepare("SELECT symbol FROM delta_prior_symbols")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            self.ctx.check_cancel()?;
+            let symbol = row.get_ref(0)?.as_str()?;
+            let bytes = sizes::sum(&[sizes::map_entries::<String, ()>(1)?, sizes::text(symbol)])?;
+            if reservation.grow(bytes).is_err() {
+                return Ok(false);
             }
+            symbols.insert(symbol.to_owned());
         }
         *self.ctx.delta_scan.borrow_mut() = Some(DeltaScan {
             symbols,
-            candidates,
-            hits: HashSet::new(),
+            _reservation: reservation,
         });
         Ok(true)
+    }
+
+    /// Marks every inherited document affected (#1656): none is copied, and none reuses its
+    /// base payload by key, because the scan that would bound what the delta changed for it
+    /// did not run or did not hold.
+    fn all_inherited_affected(&self) -> Result<()> {
+        self.conn().execute_batch(
+            "INSERT OR IGNORE INTO delta_affected SELECT source_ord FROM coverage WHERE inherited=1; \
+             DELETE FROM delta_copies;",
+        )?;
+        Ok(())
     }
 
     /// Whether the documents the delta does not inherit change a language-wide fact the
@@ -2237,51 +2228,67 @@ impl StagedJoin<'_> {
 
     /// Ends the copy scan after captured discovery (#1656). Every discovery row the documents
     /// the delta does not inherit own must name a symbol the scan checked, or nothing is
-    /// copied. A candidate whose claims named one is settled; each other one is copied, with
-    /// its bases' freshness at the destination.
+    /// copied. Then each remaining candidate, one at a time, is copied when it settled, with
+    /// its bases' freshness at the destination, or dropped and settled.
     fn finish_copies(&self) -> Result<()> {
         let Some(scan) = self.ctx.delta_scan.borrow_mut().take() else {
             return Ok(());
         };
         let conn = self.conn();
-        let mut owned = conn.prepare(
-            "SELECT symbol FROM g_definitions WHERE side=0 AND owner_doc IN (SELECT source_ord FROM coverage WHERE inherited=0) \
-             UNION SELECT symbol FROM g_methods WHERE side=0 AND owner_doc IN (SELECT source_ord FROM coverage WHERE inherited=0)",
-        )?;
-        let mut rows = owned.query([])?;
-        while let Some(row) = rows.next()? {
-            let symbol = row.get_ref(0)?.as_str()?;
-            if !symbol.starts_with("local ") && !scan.symbols.contains(symbol) {
-                conn.execute("DELETE FROM delta_copies", [])?;
-                return Ok(());
+        {
+            let mut owned = conn.prepare(
+                "SELECT symbol FROM g_definitions WHERE side=0 AND owner_doc IN (SELECT source_ord FROM coverage WHERE inherited=0) \
+                 UNION SELECT symbol FROM g_methods WHERE side=0 AND owner_doc IN (SELECT source_ord FROM coverage WHERE inherited=0)",
+            )?;
+            let mut rows = owned.query([])?;
+            while let Some(row) = rows.next()? {
+                self.ctx.check_cancel()?;
+                let symbol = row.get_ref(0)?.as_str()?;
+                if !symbol.starts_with("local ") && !scan.symbols.contains(symbol) {
+                    return self.all_inherited_affected();
+                }
             }
         }
+        drop(scan);
         let unchanged = self.producer_documents_unchanged()?;
-        let staged: Vec<(i64, String, String, String, String)> = conn
-            .prepare(
-                "SELECT d.source_ord,s.language,s.path,d.record,d.bases FROM delta_copies d JOIN sources s ON s.ord=d.source_ord",
-            )?
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut copies = self.copies.borrow_mut();
-        for (ord, language, path, record, bases) in staged {
-            let key = (language, path);
+        let mut after = -1i64;
+        loop {
+            #[cfg(feature = "test-support")]
+            crate::semantic_batch::testing::run_before_delta_copy();
+            self.ctx.check_cancel()?;
+            let row: Option<(i64, String, String, String, String)> = conn
+                .prepare_cached(
+                    "SELECT d.source_ord,s.language,s.path,d.record,d.bases FROM delta_copies d \
+                     JOIN sources s ON s.ord=d.source_ord WHERE d.source_ord>?1 ORDER BY d.source_ord LIMIT 1",
+                )?
+                .query_row([after], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+                })
+                .optional()?;
+            let Some((ord, language, path, record, bases)) = row else {
+                return Ok(());
+            };
+            after = ord;
+            let _decoded = self.ctx.live.reserve(sizes::sum(&[
+                sizes::text(&record),
+                sizes::text(&bases),
+                sizes::text(&language),
+                sizes::text(&path),
+            ])?)?;
             let document = native::DocumentKey {
                 source_set_id: self.captured.source_set_id().to_owned(),
-                language: key.0.clone(),
-                path: key.1.clone(),
+                language,
+                path,
             };
-            let captured = self.captured.doc_row(&document)?;
-            let destination = self.destination.doc_row(&document)?;
             let record: SettlementRecord =
                 serde_json::from_str(&record).context("settlement record")?;
+            let captured = self.captured.doc_row(&document)?;
+            let destination = self.destination.doc_row(&document)?;
             let (Some((_, captured)), Some((_, destination))) = (captured, destination) else {
                 conn.execute("DELETE FROM delta_copies WHERE source_ord=?1", [ord])?;
                 continue;
             };
-            if scan.hits.contains(&key) || !record.settled() || !scan.candidates.contains(&key) {
+            if !record.settled() {
                 conn.execute("DELETE FROM delta_copies WHERE source_ord=?1", [ord])?;
                 continue;
             }
@@ -2307,21 +2314,32 @@ impl StagedJoin<'_> {
                 "UPDATE delta_copies SET freshness=?2 WHERE source_ord=?1",
                 params![ord, to_json(&freshness)?],
             )?;
-            copies.insert(key, record);
         }
-        Ok(())
     }
 
-    /// A copied document's eligibility row and report contribution, from its payload's
-    /// settlement record (#1656). It emits no `out_*` row: the publication names its head
-    /// tuple's payload.
+    /// Writes a copied document's eligibility row and adds its report contribution, from its
+    /// payload's settlement record (#1656), and returns whether `document` is copied. It emits
+    /// no `out_*` row: the publication names its head tuple's payload.
     fn copied_document(
         &self,
         document: &native::DocumentKey,
-        record: &SettlementRecord,
         tallies: Option<&mut BTreeMap<semantic::Language, LanguageTally>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let record: Option<String> = self
+            .conn()
+            .prepare_cached(
+                "SELECT d.record FROM delta_copies d JOIN sources s ON s.ord=d.source_ord \
+                 WHERE s.language=?1 AND s.path=?2 AND d.freshness IS NOT NULL",
+            )?
+            .query_row(params![document.language, document.path], |row| row.get(0))
+            .optional()?;
+        let Some(record) = record else {
+            return Ok(false);
+        };
         self.ctx.check_cancel()?;
+        let _decoded = self.ctx.live.reserve(sizes::text(&record))?;
+        let record: SettlementRecord =
+            serde_json::from_str(&record).context("settlement record")?;
         self.ctx.row("w_docs")?;
         let w = record
             .w
@@ -2349,11 +2367,11 @@ impl StagedJoin<'_> {
         if let Some(tallies) = tallies
             && self.producer.languages.contains(&language)
         {
-            add_tally(tallies, language, &document.path, record);
+            add_tally(tallies, language, &document.path, &record);
         }
         #[cfg(feature = "test-support")]
         crate::semantic_batch::testing::note_settlement(document, true);
-        Ok(())
+        Ok(true)
     }
 
     /// Classifies each claim of one captured document against its captured facts and the
@@ -2833,9 +2851,13 @@ impl StagedJoin<'_> {
         #[cfg(not(feature = "test-support"))]
         let fuse = shared;
         // A delta copies only through the fused walk, whose settlement is the one it skips.
-        let copying = fuse && self.prepare_copies()?;
+        let delta = exists(self.conn(), "SELECT 1 FROM delta_base", &[])?;
+        let copying = delta && fuse && self.prepare_copies()?;
         if !copying {
             self.conn().execute("DELETE FROM delta_copies", [])?;
+        }
+        if delta && !copying {
+            self.all_inherited_affected()?;
         }
         let captured = in_transaction(self.conn(), || {
             streaming::discover_side(
@@ -3435,7 +3457,6 @@ fn build_join<'a>(
         identity_kind: descriptor.producer.identity_kind.as_str(),
         descriptor_sha256: parts.descriptor_sha256,
         witnessed: resume.witnessed,
-        copies: RefCell::default(),
     }
 }
 

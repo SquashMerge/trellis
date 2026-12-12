@@ -177,6 +177,22 @@ pub(crate) fn note_settlement(document: &native::DocumentKey, copied: bool) {
     });
 }
 
+thread_local! {
+    static BEFORE_DELTA_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `hook` once on this thread, before a delta join's copy walk decides its first
+/// candidate (#1656).
+pub fn before_delta_copy(hook: impl FnOnce() + 'static) {
+    BEFORE_DELTA_COPY.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn run_before_delta_copy() {
+    if let Some(hook) = BEFORE_DELTA_COPY.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
 /// What staged joins on this thread settled and copied since the last call (#1656).
 pub fn take_settled_documents() -> SettledDocuments {
     SETTLEMENTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))

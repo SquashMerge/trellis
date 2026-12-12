@@ -213,7 +213,8 @@ fn recover_base_assignments(
 
 /// Stages and decodes each base artifact that an inherited document is assigned to, from its
 /// stored original. A base artifact keeps its base identity: its proofs name the base artifact
-/// and C, and its documents the delta does not inherit are skipped.
+/// and C, and its documents the delta does not inherit are skipped. A base artifact with no
+/// inherited document is read only for its skipped documents' presence symbols (#1656).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn base_artifact_pass(
     passes: &Passes<'_>,
@@ -228,16 +229,21 @@ pub(crate) fn base_artifact_pass(
     for entry in &base.descriptor.artifacts {
         check_cancel(passes.cancel)?;
         let side = ArtifactSide::base(entry, &base.descriptor);
-        if !stage_base_artifact(conn, side)? {
-            continue;
-        }
+        let staged = stage_base_artifact(conn, side)?;
         let dest = artifact_file(stage_dir, side.ordinal);
         let (length, sha256) = store.copy_raw_capture(base.batch_id, entry.ordinal, &dest)?;
         if length != entry.byte_length || sha256 != entry.sha256 {
             return Err(delta_base());
         }
         passes.budget.check()?;
-        passes.decode(side, &dest, conn, native, cargo_targets, counters)?;
+        if staged {
+            passes.decode(side, &dest, conn, native, cargo_targets, counters)?;
+        } else {
+            // No inherited document is assigned to it: every document it holds is replaced
+            // or gone, and a copy must still see the presence its old claims gave (#1656).
+            passes.scan_skipped(side, &dest, conn, cargo_targets, counters)?;
+            std::fs::remove_file(&dest)?;
+        }
     }
     Ok(())
 }

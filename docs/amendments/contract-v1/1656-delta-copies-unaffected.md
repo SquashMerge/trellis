@@ -29,13 +29,25 @@ published, and reads trust them (#261).
 **When nothing is copied.** The delta's join copies nothing when any of these holds:
 - a document the delta does not inherit was admitted under a cap or read as a placeholder at
   either capture, which would change a language-wide fact the settlement reads;
-- the base copy of such a document could not be read;
+- the base copy of such a document could not be read (every base artifact is read for the
+  presence of the documents it no longer contributes, including an artifact the delta inherits
+  nothing from);
 - discovery gives such a document a definition or method row under a symbol that the copy scan
   did not check;
 - the join is not the fused, shared-pin walk.
 
-Every other document is settled as before, and the [R1](../0021-shared-semantic-payloads/1416-delta-reuse.md)
-reuse rule still applies to it.
+Every other document is settled as before.
+
+**Base keys.** An inherited document's base key (the
+[R1](../0021-shared-semantic-payloads/1416-delta-reuse.md) rule) names its dependency terms. It
+does not name the presence of a symbol its claims only reference. So when the delta changes such
+a presence, the document can settle differently while its base key still matches. An inherited
+document whose claims name an affected symbol is therefore **affected**: it is settled and keyed
+by the delta, and never reused by its base key.
+
+When the delta's join cannot bound what it changed, every inherited document is affected. That is
+when any of the "nothing is copied" conditions below holds, or when the symbol set does not fit
+the batch's live budget. Unaffected settled documents keep the R1 rule.
 
 **What a copy records.** A copied document's freshness is computed as for a settled one, by the
 same rule, against the delta's capture N. Its coverage row is the head tuple's. It adds the same

@@ -544,6 +544,73 @@ impl Passes<'_> {
         Ok(())
     }
 
+    /// The authenticated identity one artifact side decodes under.
+    fn artifact_context<'c>(
+        &'c self,
+        side: ArtifactSide<'c>,
+        cargo_targets: &'c scip_raw::CargoTargets,
+        assigned_documents: u64,
+    ) -> AuthenticatedArtifact<'c> {
+        let descriptor = self.descriptor;
+        AuthenticatedArtifact {
+            artifact_hash: &side.entry.sha256,
+            producer_id: &self.producer.name,
+            producer_version: &self.producer.version,
+            source_set_id: &descriptor.source_set.id,
+            source_revision: side.source_revision,
+            position_encoding: self.producer.position_encoding,
+            protocol_version: descriptor.metadata.protocol_version,
+            text_document_encoding: descriptor.metadata.text_document_encoding,
+            project_root_uri: side.project_root,
+            module_roots: self.module_roots,
+            cargo_targets,
+            assigned_documents,
+        }
+    }
+
+    /// Reads a delta's base artifact that no inherited document is assigned to, only for the
+    /// presence symbols of the documents it skips, all of them (#1656). It stages no row of
+    /// its own; a capped document's symbols are unknown.
+    pub(crate) fn scan_skipped(
+        &self,
+        side: ArtifactSide<'_>,
+        staged: &Path,
+        conn: &Connection,
+        cargo_targets: &scip_raw::CargoTargets,
+        counters: &mut BatchCounters,
+    ) -> Result<()> {
+        let mut decoder = scip_raw::ScipDecodeContinuation::new(
+            std::fs::File::open(staged).context("staged artifact")?,
+            side.entry.byte_length,
+            self.limits,
+        )?;
+        let context = self.artifact_context(side, cargo_targets, 0);
+        let mut sink = StageClaimSink::new(conn, &self.budget, side.ordinal);
+        let mut skip =
+            |_: &str, _: &str| -> std::result::Result<DocumentSource<'static>, ScipCaptureError> {
+                Err(ScipCaptureError::Skip)
+            };
+        loop {
+            match decoder.advance(
+                &context,
+                &mut skip,
+                counters,
+                self.limits,
+                &mut sink,
+                self.cancel,
+            ) {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) => self.budget.check()?,
+                Err(error) => {
+                    return Err(sink
+                        .take_fault()
+                        .or_else(|| decoder.take_read_fault().map(Into::into))
+                        .unwrap_or_else(|| error.into()));
+                }
+            }
+        }
+    }
+
     /// Decode one original top-level wire unit and commit only that unit to the private stage.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode_advance(
@@ -557,20 +624,7 @@ impl Passes<'_> {
         assigned_documents: u64,
     ) -> Result<bool> {
         let descriptor = self.descriptor;
-        let context = AuthenticatedArtifact {
-            artifact_hash: &side.entry.sha256,
-            producer_id: &self.producer.name,
-            producer_version: &self.producer.version,
-            source_set_id: &descriptor.source_set.id,
-            source_revision: side.source_revision,
-            position_encoding: self.producer.position_encoding,
-            protocol_version: descriptor.metadata.protocol_version,
-            text_document_encoding: descriptor.metadata.text_document_encoding,
-            project_root_uri: side.project_root,
-            module_roots: self.module_roots,
-            cargo_targets,
-            assigned_documents,
-        };
+        let context = self.artifact_context(side, cargo_targets, assigned_documents);
         let mut sink = StageClaimSink::new(conn, &self.budget, side.ordinal);
         let mut fault: Option<anyhow::Error> = None;
         let mut resolve = |path: &str, language: &str| {
