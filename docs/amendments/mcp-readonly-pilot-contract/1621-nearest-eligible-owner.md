@@ -3,7 +3,7 @@
 - **Issue:** [#1621](https://github.com/SquashMerge/trellis/issues/1621)
 - **Owner ruling:** none recorded for this amendment; implements the [nearest-owner follow-up in #990](990-explain-group-by-declaration.md#follow-ups)
 - **Date:** 2026-12-12
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-12 under the owner's amendment-ratification delegation (2026-11-08): it implements the nearest-owner follow-up named in the ratified #990 amendment. Text cleared by Prime at 19923ae9 (PR #1657)
 - **Amends:** [Group explanation references by declaration (#990)](990-explain-group-by-declaration.md#group-explanation-references-by-declaration)
 
 This amendment supersedes #990's ownership rule for `groupBy:"declaration"`.
