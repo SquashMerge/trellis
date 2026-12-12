@@ -789,6 +789,7 @@ fn resource_work_past_its_budget_is_a_typed_refusal() {
             &config,
             &base,
             &interfaces,
+            false,
             &[],
             &mut instances,
             &mut tests,
@@ -808,6 +809,48 @@ fn resource_work_past_its_budget_is_a_typed_refusal() {
         );
     }
     assert_eq!(run(0).0.err().unwrap().to_string(), BUDGET);
+}
+
+#[test]
+fn declaration_groups_count_endpoint_calls_beyond_the_resource_sample() {
+    let source = format!(
+        "export function load(id) {{ {} }}\n",
+        "fetch(\"/api/items/\" + id);".repeat(65)
+    );
+    let shot = snapshot(&[("srv/app.js", SERVER), ("web/a.js", &source)]);
+    let config = parse(&centralize("file", "any")).unwrap();
+    let refs = crate::rules::project_for_rules(
+        &[&config],
+        &shot,
+        &[],
+        None,
+        None,
+        &[],
+        crate::references::COMPLETE_EVIDENCE,
+        &mut || Ok(()),
+    )
+    .unwrap();
+    let evaluated = crate::rules::evaluate(&config, &shot, &refs, &[], &mut || Ok(())).unwrap();
+    let row = evaluated["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["rule"] == "one-owner")
+        .unwrap();
+    let mut explained = crate::rules::explain(
+        evaluated.clone(),
+        "one-owner",
+        &row["target"],
+        Some(&row["destination"]),
+        &mut || Ok(()),
+    )
+    .unwrap();
+    crate::rules::group_declarations(&mut explained, &shot, 0, None, &mut || Ok(())).unwrap();
+    let summary = &explained["instances"][0]["declarationGroups"];
+    assert_eq!(summary["referenceCount"], 65);
+    assert_eq!(summary["totalGroups"], 1);
+    assert_eq!(summary["groups"][0]["declaration"]["name"], "load");
+    assert_eq!(summary["groups"][0]["kindCounts"]["call"], 65);
 }
 
 /// A Rust module's standing for each listed file: none of them has producer evidence.
@@ -1080,8 +1123,9 @@ for (const name of ['trellis_rules_check','trellis_rules_explain']) {
   const destination = ajv.compile({$defs:defs,$ref:'#/$defs/Destination'});
   if (destination({...instances[0].destination, extra:1})) throw Error(name + ' accepted an open endpoint');
 }
+// #1645: Change is used once, so it is written in place as the Changes item.
 const defs = tool('trellis_rules_diff').outputSchema.$defs;
-const validate = ajv.compile({$defs:defs,$ref:'#/$defs/Change'});
+const validate = ajv.compile({...defs.Changes.items, $defs:defs});
 for (const change of changes) {
   if (!validate(change)) throw Error('diff: ' + JSON.stringify(validate.errors) + JSON.stringify(change));
 }

@@ -1,0 +1,943 @@
+//! Adapters over the admitted native facts and the owner-published architecture context.
+use super::project::{self, Frame, Rows, Section, tagged};
+use super::{ASPECTS, KINDS, applicable, defaults};
+use crate::architecture_read::{
+    ArchitectureConfiguration, ArchitectureContext, ArchitectureEndpointInventory,
+};
+use crate::daemon::registry::{CheckoutEvidence, CheckoutRuntime};
+use crate::mcp::{architecture, readers::ReadCx};
+use crate::native_records::DocumentKey;
+use crate::store::mcp_read::{McpDeclaration, McpDeclarationWithLines};
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+struct Target {
+    candidate: Value,
+    symbol: Option<String>,
+    document: Option<DocumentKey>,
+    ordinal: Option<usize>,
+}
+
+fn candidate(kind: &str, path: &str, key: &str, identity: Value) -> Value {
+    json!({"kind":kind,"path":path,"lookupKey":key,"identity":identity})
+}
+
+fn identity(ordinal: usize, configuration: &Option<Value>) -> Value {
+    json!({"ordinal":ordinal,"configuration":configuration})
+}
+
+fn app_ref(context: &ArchitectureContext, ordinal: usize) -> Value {
+    json!({"identity":identity(ordinal,&context.configuration().descriptor()),
+        "app":context.apps()["items"][ordinal]})
+}
+
+/// A layer by identity and name. Its app contexts are not copied into every row that
+/// names it: a shared layer can serve many apps.
+fn layer_ref(context: &ArchitectureContext, ordinal: usize) -> Value {
+    let layer = &context.layers()[ordinal];
+    json!({"identity":identity(ordinal,&context.configuration().descriptor()),"name":layer.name})
+}
+
+fn membership(context: &ArchitectureContext, document: &DocumentKey) -> Value {
+    let found = context
+        .memberships()
+        .iter()
+        .find(|member| member.document == *document);
+    json!({"document":document,
+        "app":found.and_then(|member|member.app).map(|app|app_ref(context,app)),
+        "layer":found.and_then(|member|member.layer).map(|layer|layer_ref(context,layer))})
+}
+
+fn architecture_labels(payload: &Value, semantic: bool) -> Value {
+    let envelope = architecture::envelope_with(&Value::Null, payload.clone(), semantic);
+    let mut labels = project::header(
+        &envelope,
+        &["schemaVersion", "requestId", "evidenceBasis", "data"],
+    );
+    labels["semanticStatus"] = json!([]);
+    labels
+}
+
+fn configured_meta(descriptor: Option<Value>) -> Value {
+    json!({"rulesFile":descriptor,"check":null,"semanticBases":[]})
+}
+
+fn resolve(
+    literal: &str,
+    kind: Option<&str>,
+    response: &CheckoutEvidence,
+    documents: &[DocumentKey],
+    context: Option<&ArchitectureContext>,
+    endpoints: Option<&ArchitectureEndpointInventory>,
+    check: &mut (impl FnMut() -> Result<()> + Send),
+) -> Result<Vec<Target>> {
+    let mut targets = Vec::new();
+    let wanted = |name| kind.is_none_or(|kind| kind == name);
+    if wanted("symbol") {
+        let found = response.mcp_resolve_native(literal, None, check)?;
+        let mut seen = BTreeSet::new();
+        for found in found.symbols {
+            check()?;
+            let declaration = found.symbol.declaration;
+            if !seen.insert((declaration.document.clone(), declaration.syntax_id.clone())) {
+                continue;
+            }
+            let key = found
+                .source
+                .stable_lookup_key
+                .as_deref()
+                .unwrap_or(&declaration.syntax_id);
+            targets.push(Target {
+                candidate: candidate(
+                    "symbol",
+                    &declaration.document.path,
+                    key,
+                    json!({"document":declaration.document,"syntaxId":declaration.syntax_id}),
+                ),
+                symbol: Some(declaration.syntax_id),
+                document: Some((*declaration.document).clone()),
+                ordinal: None,
+            });
+        }
+    }
+    if wanted("file") {
+        for document in documents.iter().filter(|document| document.path == literal) {
+            targets.push(Target {
+                candidate: candidate(
+                    "file",
+                    &document.path,
+                    &document.path,
+                    json!({"document":document}),
+                ),
+                symbol: None,
+                document: Some(document.clone()),
+                ordinal: None,
+            });
+        }
+    }
+    if wanted("directory")
+        && !literal.ends_with('/')
+        && documents.iter().any(|document| {
+            literal == "."
+                || document
+                    .path
+                    .strip_prefix(literal)
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+        })
+    {
+        targets.push(Target {
+            candidate: candidate("directory", literal, literal, json!({"path":literal})),
+            symbol: None,
+            document: None,
+            ordinal: None,
+        });
+    }
+    if wanted("endpoint") {
+        for endpoint in &endpoints
+            .context("store_unavailable: endpoint inventory absent")?
+            .items
+        {
+            check()?;
+            let value = &endpoint.value;
+            let Some(method) = value["method"].as_str() else {
+                continue;
+            };
+            let Some(template) = value["pathTemplate"].as_str() else {
+                continue;
+            };
+            if !["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].contains(&method)
+                || literal != format!("{method} {template}")
+            {
+                continue;
+            }
+            let path = endpoint
+                .handler
+                .as_ref()
+                .and_then(|handler| handler["document"]["path"].as_str())
+                .or_else(|| {
+                    endpoint
+                        .sites
+                        .first()
+                        .map(|site| site.document.path.as_str())
+                })
+                .context("store_unavailable: endpoint location absent")?;
+            let descriptor = context
+                .context("store_unavailable: architecture context absent")?
+                .configuration()
+                .descriptor();
+            targets.push(Target {
+                candidate: candidate(
+                    "endpoint",
+                    path,
+                    literal,
+                    identity(endpoint.ordinal, &descriptor),
+                ),
+                symbol: None,
+                document: None,
+                ordinal: Some(endpoint.ordinal),
+            });
+        }
+    }
+    if wanted("layer") || wanted("app") {
+        let context = context.context("store_unavailable: architecture context absent")?;
+        let descriptor = context.configuration().descriptor();
+        let apps = context.apps()["items"]
+            .as_array()
+            .context("store_unavailable: apps absent")?;
+        if wanted("layer") {
+            for layer in context.layers() {
+                check()?;
+                let matches = literal == layer.name
+                    || layer.apps.iter().any(|ordinal| {
+                        let app = &apps[*ordinal];
+                        [app["name"].as_str(), app["manifest"].as_str()]
+                            .into_iter()
+                            .flatten()
+                            .any(|selector| literal == format!("{selector}::{}", layer.name))
+                    });
+                if matches {
+                    targets.push(Target {
+                        candidate: candidate(
+                            "layer",
+                            ".trellis/rules.toml",
+                            &layer.name,
+                            identity(layer.ordinal, &descriptor),
+                        ),
+                        symbol: None,
+                        document: None,
+                        ordinal: Some(layer.ordinal),
+                    });
+                }
+            }
+        }
+        if wanted("app") {
+            for (ordinal, app) in apps.iter().enumerate() {
+                check()?;
+                if app["name"] != literal && app["manifest"] != literal {
+                    continue;
+                }
+                let path = app["manifest"].as_str().unwrap_or(".trellis/rules.toml");
+                let key = app["manifest"]
+                    .as_str()
+                    .or_else(|| app["name"].as_str())
+                    .context("store_unavailable: app selector absent")?;
+                targets.push(Target {
+                    candidate: candidate("app", path, key, identity(ordinal, &descriptor)),
+                    symbol: None,
+                    document: None,
+                    ordinal: Some(ordinal),
+                });
+            }
+        }
+    }
+    targets.sort_by_cached_key(|target| {
+        let value = &target.candidate;
+        (
+            KINDS
+                .iter()
+                .position(|kind| Some(*kind) == value["kind"].as_str())
+                .unwrap_or(KINDS.len()),
+            value["path"].as_str().unwrap_or_default().to_owned(),
+            value["lookupKey"].as_str().unwrap_or_default().to_owned(),
+            serde_json::to_string(&value["identity"]).expect("JSON identity"),
+        )
+    });
+    Ok(targets)
+}
+
+fn source_set(
+    documents: &[DocumentKey],
+    args: &serde_json::Map<String, Value>,
+) -> Result<BTreeSet<DocumentKey>> {
+    let patterns = args.get("paths").and_then(Value::as_array);
+    if patterns.is_none_or(Vec::is_empty) {
+        return Ok(documents.iter().cloned().collect());
+    }
+    let mut builder = globset::GlobSetBuilder::new();
+    for pattern in patterns.into_iter().flatten() {
+        builder.add(
+            globset::GlobBuilder::new(pattern.as_str().context("invalid_request: paths")?)
+                .literal_separator(true)
+                .build()?,
+        );
+    }
+    let globs = builder.build()?;
+    Ok(documents
+        .iter()
+        .filter(|document| globs.is_match(&document.path))
+        .cloned()
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn attempt(
+    cx: ReadCx<'_>,
+    args: &serde_json::Map<String, Value>,
+    runtime: &CheckoutRuntime,
+    response: &CheckoutEvidence,
+    sampled: bool,
+    pin: crate::model::IndexPin,
+    check: &mut (impl FnMut() -> Result<()> + Send),
+    #[cfg(feature = "test-support")] hook: Option<&super::TestHook>,
+) -> Result<Value> {
+    let kind = args.get("kind").and_then(Value::as_str);
+    let explicit = args.get("aspects").and_then(Value::as_array);
+    let requested =
+        |aspect| explicit.is_none_or(|aspects| aspects.iter().any(|value| value == aspect));
+    let native = kind.is_some_and(|kind| matches!(kind, "symbol" | "file" | "directory"));
+    let core_needed = !native
+        || match kind {
+            Some("symbol") => explicit.is_some() && requested("endpoints"),
+            Some("file" | "directory") => {
+                explicit.is_none()
+                    || requested("declaration")
+                    || requested("references")
+                    || requested("rules")
+                    || requested("endpoints")
+            }
+            _ => true,
+        };
+    let strict = core_needed
+        || explicit.is_some_and(|aspects| aspects.iter().any(|aspect| aspect == "rules"));
+    let configuration = response.capture_architecture_configuration(strict)?;
+    let descriptor = configuration.descriptor();
+    let (context, configuration): (
+        Option<ArchitectureContext>,
+        Option<ArchitectureConfiguration>,
+    ) = if core_needed {
+        (
+            Some(runtime.explore_architecture_context(response, configuration, check)?),
+            None,
+        )
+    } else {
+        (None, Some(configuration))
+    };
+    let configuration = configuration
+        .as_ref()
+        .or_else(|| context.as_ref().map(ArchitectureContext::configuration))
+        .context("store_unavailable: configuration capture absent")?;
+    #[cfg(feature = "test-support")]
+    if let Some(hook) = hook {
+        hook(super::Stage::Captured);
+    }
+    let documents = response.mcp_native_documents(None, check)?;
+    let sources = source_set(&documents, args)?;
+    let source_paths: BTreeSet<_> = sources
+        .iter()
+        .map(|document| document.path.clone())
+        .collect();
+    let endpoint_inventory = if kind.is_none()
+        || kind == Some("endpoint")
+        || (explicit.is_some() && requested("endpoints"))
+    {
+        Some(
+            context
+                .as_ref()
+                .context("store_unavailable: endpoint context absent")?
+                .endpoints(check)?,
+        )
+    } else {
+        None
+    };
+    let literal = args["target"]
+        .as_str()
+        .context("invalid_request: literal target")?;
+    let mut targets = resolve(
+        literal,
+        kind,
+        response,
+        &documents,
+        context.as_ref(),
+        endpoint_inventory.as_ref(),
+        check,
+    )?;
+    let tiers = response.mcp_language_tiers()?;
+    let frame = Frame {
+        id: cx.id,
+        root: cx.root,
+        sampled,
+        pin,
+        modern: cx.modern,
+        tiers: &tiers,
+    };
+    let offset = args
+        .get("offset")
+        .and_then(crate::mcp::wire::uint)
+        .unwrap_or(0) as usize;
+    let limit = args
+        .get("limit")
+        .and_then(crate::mcp::wire::uint)
+        .map(|value| value as usize);
+    if targets.is_empty() {
+        return Ok(crate::mcp::tools::failure(cx.id, "not_found"));
+    }
+    if targets.len() > 1 {
+        return frame.candidates(
+            &targets
+                .into_iter()
+                .map(|target| target.candidate)
+                .collect::<Vec<_>>(),
+            offset,
+            limit.unwrap_or(20),
+        );
+    }
+    let target = targets.pop().expect("one resolved target");
+    #[cfg(feature = "test-support")]
+    if let Some(hook) = hook {
+        hook(super::Stage::Resolved);
+    }
+    let kind = target.candidate["kind"].as_str().expect("closed kind");
+    let endpoint = if kind == "endpoint" {
+        Some(
+            &endpoint_inventory
+                .as_ref()
+                .context("store_unavailable: endpoint inventory absent")?
+                .items[target
+                .ordinal
+                .context("store_unavailable: endpoint ordinal absent")?],
+        )
+    } else {
+        None
+    };
+    let handler = endpoint.and_then(|endpoint| endpoint.handler.as_ref());
+    let handler_document = handler
+        .map(|handler| serde_json::from_value::<DocumentKey>(handler["document"].clone()))
+        .transpose()?;
+    let symbol = target
+        .symbol
+        .as_deref()
+        .or_else(|| handler.and_then(|handler| handler["syntaxId"].as_str()));
+    let declaration = symbol
+        .map(|symbol| response.mcp_declaration_with_lines(symbol, None, false))
+        .transpose()?
+        .flatten();
+    let callable = declaration.as_ref().is_some_and(|declaration| {
+        matches!(
+            declaration.selected.declaration.kind.as_str(),
+            "function" | "method"
+        )
+    });
+    let requested: Vec<&str> = explicit
+        .map(|aspects| aspects.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_else(|| defaults(kind, callable).to_vec());
+    let has_handler = handler.is_some() && symbol.is_some() && declaration.is_some();
+    let members: BTreeSet<DocumentKey> = match kind {
+        "symbol" | "file" => target.document.iter().cloned().collect(),
+        "directory" => documents
+            .iter()
+            .filter(|document| {
+                literal == "."
+                    || document
+                        .path
+                        .strip_prefix(literal)
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+            })
+            .cloned()
+            .collect(),
+        "endpoint" => handler_document.iter().cloned().collect(),
+        "layer" | "app" => context
+            .as_ref()
+            .context("store_unavailable: membership context absent")?
+            .memberships()
+            .iter()
+            .filter(|member| {
+                if kind == "layer" {
+                    member.layer == target.ordinal
+                } else {
+                    member.app == target.ordinal
+                }
+            })
+            .map(|member| member.document.clone())
+            .collect(),
+        _ => BTreeSet::new(),
+    };
+    let included: BTreeSet<_> = members.intersection(&sources).cloned().collect();
+    let included_paths: BTreeSet<_> = included
+        .iter()
+        .map(|document| document.path.clone())
+        .collect();
+    let member_paths: BTreeSet<_> = members
+        .iter()
+        .map(|document| document.path.clone())
+        .collect();
+    let mut sections = Vec::new();
+    let mut omitted = Vec::new();
+    for aspect in ASPECTS {
+        check()?;
+        if !requested.contains(&aspect) {
+            omitted.push(json!({"aspect":aspect,"reason":"not_requested"}));
+            continue;
+        }
+        if !applicable(kind, aspect, has_handler) {
+            omitted.push(json!({"aspect":aspect,"reason":"not_applicable"}));
+            continue;
+        }
+        let effective_limit = limit.unwrap_or(if matches!(aspect, "callers" | "callees") {
+            6
+        } else {
+            20
+        });
+        let mut meta = project::meta();
+        let rows = match aspect {
+            "declaration" => {
+                let mut rows = Vec::new();
+                let mut declarations = Vec::new();
+                let mut indices = Vec::new();
+                let mut scope = None;
+                if kind == "symbol" || kind == "endpoint" {
+                    if !included.is_empty() {
+                        if let Some(endpoint) = endpoint {
+                            rows.push(tagged("handler", endpoint.value["handler"].clone()));
+                            indices.push(None);
+                        }
+                        if let Some(declaration) = &declaration {
+                            rows.push(tagged(
+                                "declaration",
+                                json!({"document":declaration.selected.declaration.document}),
+                            ));
+                            indices.push(Some(0));
+                            declarations.push(declaration.clone());
+                        }
+                    }
+                    if let Some(endpoint) = endpoint {
+                        meta["endpoints"] = json!({"query":endpoint_inventory.as_ref().expect("endpoint inventory").header,
+                            "target":project::header(&endpoint.row(true),&["callSites"])});
+                        if declaration.is_some() {
+                            meta["native"] = json!({});
+                        }
+                        meta["labels"] = architecture_labels(
+                            &endpoint_inventory
+                                .as_ref()
+                                .expect("endpoint inventory")
+                                .header,
+                            false,
+                        );
+                    }
+                } else {
+                    let context = context
+                        .as_ref()
+                        .context("store_unavailable: declaration membership context absent")?;
+                    let found = response.mcp_native_declarations_in(
+                        &included,
+                        kind != "file",
+                        None,
+                        check,
+                    )?;
+                    if !included.is_empty() {
+                        scope = Some(found.scope);
+                    }
+                    let mut by_document = BTreeMap::<DocumentKey, Vec<_>>::new();
+                    for symbol in found.symbols {
+                        let selected = McpDeclaration {
+                            coverage: vec![symbol.symbol.coverage],
+                            provenance: found
+                                .provenance
+                                .iter()
+                                .filter(|proof| {
+                                    *proof.id == *symbol.symbol.declaration.provenance_id
+                                })
+                                .cloned()
+                                .collect(),
+                            declaration: symbol.symbol.declaration,
+                            content_hash: symbol.symbol.content_hash,
+                            pin: found.pin,
+                        };
+                        by_document
+                            .entry((*selected.declaration.document).clone())
+                            .or_default()
+                            .push(McpDeclarationWithLines {
+                                selected,
+                                source: symbol.source,
+                                body: None,
+                            });
+                    }
+                    for document in &included {
+                        rows.push(tagged("membership", membership(context, document)));
+                        indices.push(None);
+                        for declaration in by_document.remove(document).unwrap_or_default() {
+                            rows.push(tagged("declaration", json!({"document":document})));
+                            indices.push(Some(declarations.len()));
+                            declarations.push(declaration);
+                        }
+                    }
+                    meta["rules"] = configured_meta(descriptor.clone());
+                }
+                Rows::Declarations {
+                    rows,
+                    declarations,
+                    indices,
+                    scope,
+                }
+            }
+            "callers" if kind == "endpoint" => {
+                let endpoint = endpoint.expect("endpoint target");
+                meta["endpoints"] = json!({"query":endpoint_inventory.as_ref().expect("endpoint inventory").header,
+                    "target":project::header(&endpoint.row(true),&["callSites"])});
+                meta["labels"] = architecture_labels(
+                    &endpoint_inventory
+                        .as_ref()
+                        .expect("endpoint inventory")
+                        .header,
+                    false,
+                );
+                Rows::Values(endpoint.scoped_sites(&source_paths).into_iter().map(|site|
+                    tagged("endpoint_site",json!({"endpoint":identity(endpoint.ordinal,&descriptor),"site":site.value}))).collect())
+            }
+            "callers" => {
+                let symbol = symbol.context("not_found")?;
+                let facts = response
+                    .mcp_native_incoming(symbol, None, None, Some(&sources), check)?
+                    .context("not_found")?;
+                let semantic = response.mcp_native_call_semantics(
+                    None,
+                    &facts.relation.selected.selected.declaration.document,
+                    facts.relation.calls.iter().map(|call| &call.call),
+                    facts
+                        .relation
+                        .calls
+                        .iter()
+                        .map(|call| call.call.document.as_ref()),
+                    check,
+                )?;
+                Rows::Incoming {
+                    facts: Box::new(facts),
+                    semantic,
+                }
+            }
+            "callees" => {
+                let mut facts = response
+                    .mcp_native_outgoing(
+                        symbol.context("not_found")?,
+                        None,
+                        Some(&sources),
+                        std::time::Instant::now()
+                            + cx.deadline
+                                .saturating_duration_since(runtime.mcp_clock_now()),
+                        check,
+                    )?
+                    .context("not_found")?;
+                if let Some(handler) = handler {
+                    let range: crate::native_records::Range =
+                        serde_json::from_value(handler["range"].clone())?;
+                    facts.calls.retain(|call| {
+                        call.selected.call.range.start >= range.start
+                            && call.selected.call.range.end <= range.end
+                    });
+                }
+                let semantic = response.mcp_native_call_semantics(
+                    None,
+                    &facts.owner.selected.declaration.document,
+                    facts.calls.iter().map(|call| &call.selected.call),
+                    facts.calls.iter().flat_map(|call| {
+                        std::iter::once(call.selected.call.document.as_ref()).chain(
+                            call.selected
+                                .candidates
+                                .iter()
+                                .map(|hint| hint.declaration.document.as_ref()),
+                        )
+                    }),
+                    check,
+                )?;
+                if let Some(endpoint) = endpoint {
+                    meta["endpoints"] = json!({"query":endpoint_inventory.as_ref().expect("endpoint inventory").header,
+                        "target":project::header(&endpoint.row(true),&["callSites"])});
+                    meta["labels"] = architecture_labels(
+                        &endpoint_inventory
+                            .as_ref()
+                            .expect("endpoint inventory")
+                            .header,
+                        false,
+                    );
+                }
+                Rows::Outgoing {
+                    facts: Box::new(facts),
+                    semantic,
+                }
+            }
+            "references" => {
+                let context = context
+                    .as_ref()
+                    .context("store_unavailable: references context absent")?;
+                let (mut out, mut incoming) =
+                    context.references(&source_paths, &member_paths, limit.unwrap_or(5), check)?;
+                architecture::public_data(&mut out);
+                architecture::public_data(&mut incoming);
+                let removed = [
+                    "modules",
+                    "externalPackages",
+                    "production",
+                    "tests",
+                    "unresolved",
+                    "groups",
+                    "page",
+                ];
+                meta["references"] = json!({"out":project::header(&out,&removed),
+                    "in":project::header(&incoming,&removed),"users":null});
+                let semantic = architecture::uses_semantic_evidence(&out)
+                    || architecture::uses_semantic_evidence(&incoming);
+                meta["labels"] = architecture_labels(&out, semantic);
+                Rows::References(
+                    reference_rows(&out, "out", &members)?
+                        .into_iter()
+                        .chain(reference_rows(&incoming, "in", &members)?)
+                        .collect(),
+                )
+            }
+            "rules" => {
+                let mut rows = Vec::new();
+                if !included.is_empty() {
+                    let paths: Vec<_> = included
+                        .iter()
+                        .map(|document| document.path.clone())
+                        .collect();
+                    if let Some(context) = &context {
+                        let governance = context.governance(response, &paths, check)?;
+                        for index in 0..governance.len() {
+                            check()?;
+                            rows.push(tagged(
+                                "governance",
+                                governance
+                                    .row(index)
+                                    .context("store_unavailable: governance row absent")?,
+                            ));
+                        }
+                    } else {
+                        rows.push(tagged(
+                            "governance",
+                            response.rules_for_configuration(configuration, &paths, check)?,
+                        ));
+                    }
+                }
+                meta["rules"] = configured_meta(descriptor.clone());
+                if kind == "symbol" {
+                    Rows::Values(rows)
+                } else {
+                    let context = context
+                        .as_ref()
+                        .context("store_unavailable: checker context absent")?;
+                    let mut dependencies = Vec::new();
+                    let at = rows.len();
+                    if matches!(kind, "layer" | "app") {
+                        let (layer, app) = if kind == "layer" {
+                            (target.ordinal, None)
+                        } else {
+                            (None, target.ordinal)
+                        };
+                        dependencies =
+                            context.dependencies(layer, app, super::DEPENDENCY_ROWS, check)?;
+                        let (_, mut users) = context.references(
+                            &source_paths,
+                            &member_paths,
+                            limit.unwrap_or(5),
+                            check,
+                        )?;
+                        architecture::public_data(&mut users);
+                        meta["references"] = json!({"out":null,"in":null,"users":project::header(&users,
+                            &["modules","externalPackages","production","tests","unresolved","groups","page"])});
+                        let member = if kind == "layer" {
+                            json!({"kind":"layer","layer":layer_ref(context,target.ordinal.expect("layer ordinal"))})
+                        } else {
+                            json!({"kind":"app","app":app_ref(context,target.ordinal.expect("app ordinal"))})
+                        };
+                        for (field, role) in [("production", "production"), ("tests", "test")] {
+                            for edge in users[field].as_array().into_iter().flatten() {
+                                rows.push(tagged(
+                                    "observed_user",
+                                    json!({"target":member,"role":role,"value":edge}),
+                                ));
+                            }
+                        }
+                    }
+                    let payload = if let Some(endpoint) = endpoint {
+                        meta["endpoints"] = json!({"query":endpoint_inventory.as_ref().expect("endpoint inventory").header,
+                            "target":project::header(&endpoint.row(true),&["callSites"])});
+                        context.rules_matching(
+                            &source_paths,
+                            &mut |row| {
+                                row["destination"]["kind"] == "endpoint"
+                                    && row["destination"]["method"] == endpoint.value["method"]
+                                    && row["destination"]["pathTemplate"]
+                                        == endpoint.value["pathTemplate"]
+                            },
+                            check,
+                        )?
+                    } else {
+                        context.rules(&included_paths, check)?
+                    };
+                    // The checker's public projection, as standalone rules check answers it.
+                    let mut payload = payload;
+                    architecture::public_data(&mut payload);
+                    meta["rules"]["check"] = project::header(
+                        &payload,
+                        &[
+                            "instances",
+                            "testOnly",
+                            "unassigned",
+                            "externalPackages",
+                            "semanticBases",
+                            "rulesFile",
+                            "page",
+                        ],
+                    );
+                    if let Some(rules_file) = payload.get("rulesFile") {
+                        meta["rules"]["rulesFile"] = rules_file.clone();
+                    }
+                    for (field, row) in architecture::check_rows(&payload) {
+                        rows.push(tagged(
+                            match field {
+                                "instances" => "rule_instance",
+                                "testOnly" => "rule_test_only",
+                                "unassigned" => "rule_unassigned",
+                                _ => "rule_external_package",
+                            },
+                            row,
+                        ));
+                    }
+                    Rows::Check {
+                        rows: project::CheckRows {
+                            rows,
+                            at,
+                            dependencies,
+                            layers: (0..context.layers().len())
+                                .map(|ordinal| layer_ref(context, ordinal))
+                                .collect(),
+                            configuration: descriptor.clone(),
+                        },
+                        payload,
+                        arguments: args.clone(),
+                    }
+                }
+            }
+            "endpoints" => {
+                let inventory = endpoint_inventory
+                    .as_ref()
+                    .context("store_unavailable: endpoint inventory absent")?;
+                meta["endpoints"] = json!({"query":inventory.header,"target":null});
+                meta["labels"] = architecture_labels(&inventory.header, false);
+                let mut rows = Vec::new();
+                for endpoint in &inventory.items {
+                    let matches = if kind == "endpoint" {
+                        Some(endpoint.ordinal) == target.ordinal
+                    } else if kind == "symbol" {
+                        endpoint.handler.as_ref().is_some_and(|handler| {
+                            handler["syntaxId"].as_str() == symbol
+                                && target
+                                    .document
+                                    .as_ref()
+                                    .is_some_and(|document| json!(document) == handler["document"])
+                        }) || endpoint.sites.iter().any(|site| {
+                            site.caller
+                                .as_ref()
+                                .is_some_and(|caller| caller["syntaxId"].as_str() == symbol)
+                                && target.document.as_ref() == Some(&site.document)
+                        })
+                    } else {
+                        endpoint.handler.as_ref().is_some_and(|handler| {
+                            member_paths
+                                .contains(handler["document"]["path"].as_str().unwrap_or_default())
+                        }) || endpoint
+                            .sites
+                            .iter()
+                            .any(|site| member_paths.contains(&site.document.path))
+                    };
+                    if matches && endpoint.witnessed_by(&source_paths) {
+                        rows.push(tagged("endpoint", endpoint.row(kind == "endpoint")));
+                    }
+                }
+                Rows::Values(rows)
+            }
+            "source" => {
+                let document = target
+                    .document
+                    .as_ref()
+                    .or(handler_document.as_ref())
+                    .context("store_unavailable: source document absent")?;
+                meta["source"] = json!({"document":document,"contentHash":null,"startLine":null,"endLine":null,"totalLines":0});
+                let source = if sources.contains(document) {
+                    let range = if kind == "file" {
+                        None
+                    } else if kind == "endpoint" {
+                        Some(serde_json::from_value(
+                            handler.expect("source handler")["range"].clone(),
+                        )?)
+                    } else {
+                        declaration
+                            .as_ref()
+                            .map(|declaration| declaration.selected.declaration.range.clone())
+                    };
+                    let source = response
+                        .mcp_native_source_lines(document, range.as_ref(), None, check)?
+                        .context("not_found")?;
+                    let total = source.total_lines();
+                    let first = (total > 0)
+                        .then(|| source.line(0))
+                        .transpose()?
+                        .map(|line| line.start_line);
+                    meta["source"] = json!({"document":document,"contentHash":source.content_hash,
+                        "startLine":first,"endLine":first.map(|line| line + total as u64 - 1),"totalLines":total});
+                    if total > 0 {
+                        meta["labels"]["warnings"] = json!([{"code":"syntaxOnly","message":"This answer is syntax-derived","provenanceId":null}]);
+                    }
+                    Some(source)
+                } else {
+                    None
+                };
+                Rows::Source(source)
+            }
+            _ => unreachable!("closed aspect"),
+        };
+        sections.push(Section {
+            aspect,
+            rows,
+            meta,
+            offset,
+            limit: effective_limit,
+            architecture: matches!(aspect, "references" | "rules" | "endpoints"),
+        });
+    }
+    check()?;
+    #[cfg(feature = "test-support")]
+    if let Some(hook) = hook {
+        hook(super::Stage::Materialized);
+    }
+    frame.sections(&target.candidate, &sections, &omitted, check)
+}
+
+fn reference_rows(
+    payload: &Value,
+    view: &str,
+    members: &BTreeSet<DocumentKey>,
+) -> Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    for (field, value) in architecture::reference_rows(payload) {
+        let tag = match field {
+            "modules" => "reference_module",
+            "externalPackages" => "reference_external_package",
+            "production" => "reference_production",
+            "tests" => "reference_test",
+            _ => "reference_unresolved",
+        };
+        if matches!(field, "modules" | "externalPackages") {
+            rows.push(tagged(tag, json!({"view":view,"value":value})));
+            continue;
+        }
+        if field == "unresolved" && view == "in" {
+            continue;
+        }
+        let path = if view == "out" {
+            value["source"]["path"].as_str()
+        } else {
+            value["target"]["path"].as_str()
+        };
+        let document = members
+            .iter()
+            .find(|document| Some(document.path.as_str()) == path)
+            .context("store_unavailable: reference member identity absent")?;
+        rows.push(tagged(
+            tag,
+            json!({"view":view,"file":document,"value":value}),
+        ));
+    }
+    Ok(rows)
+}

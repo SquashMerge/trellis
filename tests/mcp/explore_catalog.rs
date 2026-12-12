@@ -1,0 +1,316 @@
+#![cfg(feature = "test-support")]
+use crate::mcp_protocol::{architecture_built, modern, next_reply, published_inactive_checkout};
+use serde_json::{Value, json};
+use std::io::{BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use trellis::daemon::registry::CheckoutRegistry;
+use trellis::mcp::catalog::ToolSet;
+
+pub(super) const RULES: &str = "version = 1\n\
+[layers.server]\napp = \"srv\"\norder = 1\npaths = [\"src/**\"]\n\
+[layers.web]\napp = \"web\"\norder = 2\npaths = [\"web/**\"]\n";
+
+pub(super) fn files() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "Cargo.toml",
+            "[package]\nname = \"srv\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "mod outside;\npub fn target() {}\npub fn caller() { target(); target(); }\n#[test]\nfn test_caller() { target(); }\n",
+        ),
+        ("src/outside.rs", "pub fn outside() { crate::target(); }\n"),
+        (
+            "tests/it.rs",
+            "use srv::target;\n#[test]\nfn integration_caller() { target(); }\n",
+        ),
+        (
+            "src/main.rs",
+            "async fn health() {}\nfn router() -> Router { Router::new().route(\"/health\", get(health)) }\nfn main() {}\n",
+        ),
+        ("web/package.json", "{\"name\":\"web\"}\n"),
+        (
+            "web/app.js",
+            "import {util} from './util.js';\nexport async function load() { await fetch('/health'); util(); }\n",
+        ),
+        ("web/util.js", "export function util() {}\n"),
+        (".trellis/rules.toml", RULES),
+    ]
+}
+
+pub(super) struct Checkout {
+    _temp: tempfile::TempDir,
+    pub identity: trellis::store::topology::WorkspaceIdentity,
+    pub registry: Arc<tokio::sync::Mutex<CheckoutRegistry>>,
+}
+
+impl Checkout {
+    pub async fn new() -> Self {
+        Self::with_files(&files()).await
+    }
+
+    pub async fn with_files(files: &[(&str, &str)]) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let (identity, topology) = published_inactive_checkout(temp.path(), files);
+        let mut registry = CheckoutRegistry::with_roots(topology);
+        registry.attach_launch(1584, &identity).unwrap();
+        let runtime = registry.activate(&identity.root_key).unwrap();
+        let registry = Arc::new(tokio::sync::Mutex::new(registry));
+        architecture_built(&registry, &identity).await;
+        runtime.settled_for_tests(None).await.unwrap();
+        Self {
+            _temp: temp,
+            identity,
+            registry,
+        }
+    }
+
+    pub fn session(&self, selection: ToolSet) -> Session {
+        self.hooked(selection, Default::default())
+    }
+
+    pub fn hooked(
+        &self,
+        selection: ToolSet,
+        hooks: trellis::mcp::TransportHooksForTests,
+    ) -> Session {
+        let (client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
+            .unwrap();
+        let workspace = trellis::mcp::OpenedWorkspace::new(
+            trellis::store::topology::WorkspaceIdentity::discover(
+                Some(&self.identity.root),
+                &self.identity.root,
+            )
+            .unwrap()
+            .attach_marker()
+            .unwrap(),
+        )
+        .with_tool_set(selection)
+        .with_transport_hooks_for_tests(hooks)
+        .with_call_workers_for_tests(Default::default());
+        let registry = self.registry.clone();
+        let handle = tokio::runtime::Handle::current();
+        let thread = std::thread::spawn(move || {
+            trellis::mcp::run_socket(workspace, server, registry, 1584, handle)
+        });
+        Session {
+            reader: Some(BufReader::new(client.try_clone().unwrap())),
+            client: Some(client),
+            thread: Some(thread),
+            next: 0,
+        }
+    }
+}
+
+pub(super) struct Session {
+    client: Option<UnixStream>,
+    reader: Option<BufReader<UnixStream>>,
+    thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    next: u64,
+}
+impl Session {
+    pub fn request(&mut self, method: &str, fields: Value) -> Value {
+        self.next += 1;
+        writeln!(
+            self.client.as_mut().unwrap(),
+            "{}",
+            modern(json!(self.next), method, fields)
+        )
+        .unwrap();
+        next_reply(self.reader.as_mut().unwrap())
+    }
+    pub fn ask(&mut self, name: &str, arguments: Value) -> Value {
+        let reply = self.request("tools/call", json!({"name":name,"arguments":arguments}));
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["result"]["structuredContent"].clone()
+    }
+    pub fn explore(&mut self, arguments: Value) -> Value {
+        self.ask("trellis_explore", arguments)
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            let _ = client.shutdown(std::net::Shutdown::Both);
+        }
+        self.reader.take();
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap().unwrap();
+        }
+    }
+}
+
+/// A section's rows, untagged, of one row type.
+pub(super) fn rows(section: &Value, tag: &str) -> Vec<Value> {
+    section["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["type"] == tag)
+        .map(|row| row["row"].clone())
+        .collect()
+}
+
+/// The labels an envelope or a section's `meta.labels` carries.
+pub(super) fn labels(value: &Value) -> Value {
+    json!({"warnings":value["warnings"],"semanticStatus":value["semanticStatus"],
+        "partial":value["partial"],"truncated":value["truncated"],
+        "truncationReason":value["truncationReason"]})
+}
+
+pub(super) fn section<'a>(answer: &'a Value, aspect: &str) -> &'a Value {
+    assert!(answer.get("error").is_none(), "{answer}");
+    answer["data"]["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|section| section["aspect"] == aspect)
+        .unwrap_or_else(|| panic!("missing {aspect}: {answer}"))
+}
+
+pub(super) fn success(answer: &Value) {
+    assert!(answer.get("error").is_none(), "{answer}");
+    assert!(answer.get("basis").is_some(), "{answer}");
+    assert!(answer.get("evidenceBasis").is_none(), "{answer}");
+}
+
+/// `--tools explore` lists and accepts only `trellis_explore`; other sets never list it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_catalog_lists_and_accepts_only_explore() {
+    use trellis::mcp::catalog::{OutputSchemas, advertised};
+    let checkout = Checkout::new().await;
+    let mut explore = checkout.session(ToolSet::Explore);
+    let listed = explore.request("tools/list", json!({}));
+    assert_eq!(
+        listed["result"]["tools"],
+        json!(advertised(OutputSchemas::Envelope, ToolSet::Explore))
+    );
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["result"]["tools"][0]["name"], "trellis_explore");
+    for name in ["trellis_incoming_calls", "trellis_workspace_describe"] {
+        let refused = explore.request(
+            "tools/call",
+            json!({"name":name,"arguments":{"schemaVersion":1}}),
+        );
+        assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    }
+    for set in [ToolSet::Default, ToolSet::All] {
+        let mut session = checkout.session(set);
+        let listed = session.request("tools/list", json!({}));
+        assert!(
+            !listed["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["name"] == "trellis_explore")
+        );
+        let refused = session.request(
+            "tools/call",
+            json!({"name":"trellis_explore","arguments":{"schemaVersion":1,"target":"target"}}),
+        );
+        assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    }
+}
+
+/// After discovery, one call answers "who calls `target`?": the callers are in the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_catalog_one_call_answers_a_callers_question() {
+    let checkout = Checkout::new().await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let listed = session.request("tools/list", json!({}));
+    assert_eq!(listed["result"]["tools"][0]["name"], "trellis_explore");
+    let reply = session.request(
+        "tools/call",
+        json!({"name":"trellis_explore","arguments":{"schemaVersion":1,"target":"target"}}),
+    );
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let answer = &reply["result"]["structuredContent"];
+    success(answer);
+    assert_eq!(
+        answer["data"]["resolved"]["lookupKey"],
+        "src/lib.rs::target"
+    );
+    let callers = section(answer, "callers");
+    let mut names: Vec<_> = rows(callers, "incoming_call")
+        .iter()
+        .map(|row| row["callerDisplayKey"].as_str().unwrap().to_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "src/lib.rs#caller",
+            "src/lib.rs#caller",
+            "src/lib.rs#test_caller",
+            "src/outside.rs#outside",
+            "tests/it.rs#integration_caller",
+        ]
+    );
+    assert_eq!(
+        callers["page"],
+        json!({"offset":0,"nextOffset":null,"total":5})
+    );
+    // Production and test callers keep their roles.
+    let roles: std::collections::BTreeSet<_> = rows(callers, "incoming_call")
+        .iter()
+        .map(|row| row["callerRole"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(roles, ["production".to_owned(), "test".to_owned()].into());
+}
+
+/// Real explore answers validate against both advertised schemas: the full one
+/// (`--full-output-schemas`) and the default envelope. That includes failures before
+/// admission and after it, whose `currentBasis` and `currentContentHash` may be null.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_catalog_answers_and_failures_validate_against_both_schemas() {
+    use trellis::mcp::catalog::{OutputSchemas, advertised};
+    let full = advertised(OutputSchemas::Full, ToolSet::Explore)[0]["outputSchema"].clone();
+    let envelope = advertised(OutputSchemas::Envelope, ToolSet::Explore)[0]["outputSchema"].clone();
+    let checkout = Checkout::new().await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let mut pairs = Vec::new();
+    let mut codes = Vec::new();
+    for arguments in [
+        // Rejected before admission.
+        json!({"schemaVersion":1,"target":""}),
+        json!({"schemaVersion":1,"target":"target","offset":0}),
+        // Failed after admission.
+        json!({"schemaVersion":1,"target":"no_such_thing"}),
+        json!({"schemaVersion":1,"target":"target","aspects":["callers"],"offset":99}),
+        json!({"schemaVersion":1,"target":"target","expectedBasis":
+            {"indexGeneration":"00000000-0000-4000-8000-000000000001","indexRevision":1}}),
+        // Answers.
+        json!({"schemaVersion":1,"target":"web"}),
+        json!({"schemaVersion":1,"target":"src/lib.rs::target"}),
+        json!({"schemaVersion":1,"target":"srv","aspects":["rules","references"]}),
+    ] {
+        let answer = session.explore(arguments);
+        codes.push(answer["error"]["code"].clone());
+        pairs.push(json!({"name":"trellis_explore","structuredContent":answer,
+            "fullSchema":full,"advertisedSchema":envelope}));
+    }
+    assert_eq!(
+        codes,
+        [
+            json!("invalid_request"),
+            json!("invalid_request"),
+            json!("not_found"),
+            json!("range_too_large"),
+            json!("revision_conflict"),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ]
+    );
+    // Both null and present basis fields occur among these failures.
+    let bases: Vec<_> = pairs[..5]
+        .iter()
+        .map(|pair| pair["structuredContent"]["error"]["currentBasis"].is_null())
+        .collect();
+    assert!(bases.contains(&true) && bases.contains(&false), "{bases:?}");
+    crate::mcp_protocol::validate_structured_content(&pairs);
+}

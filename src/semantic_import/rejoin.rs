@@ -297,7 +297,18 @@ fn rejoin_with_stores<S: IndexedJoinStore + NativeFacts>(
             .iter()
             .any(|doc| doc.language == claim.language && doc.path == claim.envelope.relative_path)
     });
-    let filtered_store = destination_store.restrict(&filtered)?;
+    // The destination shares a key over the claims of the documents it keeps unchanged
+    // (#1611): a deleted or edited document's claims no longer count, so a key one of them
+    // shared publishes from its one remaining claim. Unchanged but ineligible documents still
+    // count, so nothing but a source change moves the shared set.
+    let shared = super::coordinates::shared_information(inventory.claims.iter().filter(|claim| {
+        unchanged_documents.contains(&native::DocumentKey {
+            source_set_id: captured_native.revision.source_set_id.clone(),
+            language: claim.language.clone(),
+            path: claim.envelope.relative_path.clone(),
+        })
+    }));
+    let filtered_store = destination_store.restrict(&filtered, shared)?;
     let destination = join_into_facts(admitted_encoding, &filtered_store)?;
     let metadata = inventory.proof_identities();
     let filtered_metadata = filtered.proof_identities();
@@ -520,7 +531,8 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
             _ => true,
         }
     };
-    let facts = destination;
+    let mut facts = destination;
+    let destination_diagnostics = std::mem::take(&mut facts.diagnostics);
     let mut provenance_sources = BTreeSet::<(String, semantic::EvidenceKind)>::new();
     for raw_id in &captured.fused_proofs {
         provenance_sources.insert((raw_id.clone(), semantic::EvidenceKind::SemanticReference));
@@ -970,7 +982,11 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
                 .unwrap_or_default(),
             capped,
             omitted.contains(&Some(doc.key.clone())),
-            captured.diagnostics.contains_key(&doc.key),
+            super::join::reports_captured_diagnostic(
+                &captured.diagnostics,
+                &destination_diagnostics,
+                &doc.key,
+            ),
         );
         let partial = excluded == Some(&"unsupported") || !reasons.is_empty();
         let state = if !requested {

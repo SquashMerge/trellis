@@ -144,6 +144,53 @@ impl Coverage {
     }
 }
 
+/// How a run treated the nested Cargo workspace roots of its revision (#1636), in `run.json`.
+/// A delta compares its own keys with its base run's to decide what it inherits.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NestedRoots {
+    /// The content key of the documents outside every planned nested root: the root
+    /// workspace's own.
+    pub root_key: String,
+    /// Whether the root workspace's documents came from this run's emission (`false` when a
+    /// delta inherited them all).
+    pub root_emitted: bool,
+    /// Each planned root, in path order.
+    pub roots: Vec<NestedRoot>,
+    /// Each nested root that was not planned, with why, in path order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<NestedSkipped>,
+}
+
+/// One planned nested root of a run (#1636).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NestedRoot {
+    /// Its directory.
+    pub path: String,
+    /// The SHA-256 of what its analysis reads: its captured files, the toolchain and the
+    /// producer's settings.
+    pub key: String,
+    /// `emitted` (by `via`), `inherited` (a delta kept the base's disposition) or `failed`.
+    pub outcome: String,
+    /// How an emitted root was produced: `cache`, `session` or `oneShot`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// The documents its emission covered.
+    pub documents: u64,
+    /// Why it failed: a typed code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// A nested root a run did not plan (#1636): `refused` (it overlaps another root, #1569),
+/// `capped` (past the per-revision count) or `planFailed (<typed line>)`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NestedSkipped {
+    pub path: String,
+    pub reason: String,
+}
 /// Documents a scip-java artifact named under build output directories that Trellis dropped
 /// before admission (#1510): generated sources the checkout's inventory never holds, such as
 /// annotation-processor output under Gradle's `build/` or Maven's `target/`.

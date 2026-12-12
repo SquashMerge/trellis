@@ -94,6 +94,20 @@ pub fn entries() -> Vec<Value> {
             defs["ManifestEvidence"] = json!({"anyOf":[full, compact]});
         }
     }
+    let explain = entries
+        .iter_mut()
+        .find(|entry| entry["name"] == "trellis_rules_explain")
+        .unwrap();
+    explain["inputSchema"]["properties"]["groupBy"] = json!({
+        "enum":["declaration"],
+        "description":"Group complete evidence by indexed declaration. With grouping, offset pages groups; limit also caps groups (default 20, max 20)."
+    });
+    explain["outputSchema"]["$defs"]["DeclarationGroups"] =
+        serde_json::from_str(include_str!("declaration_groups_schema.json")).expect("group schema");
+    explain["outputSchema"]["$defs"]["RuleInstance"]["properties"]["declarationGroups"] =
+        json!({"$ref":"#/$defs/DeclarationGroups"});
+    explain["outputSchema"]["oneOf"][0]["properties"]["data"]["properties"]["groupBy"] =
+        json!({"const":"declaration"});
     entries
 }
 
@@ -243,22 +257,23 @@ pub fn envelope(id: &Value, payload: Value) -> Value {
 /// sites, or rule evidence that cites a producer's call binding or type relationship. Read
 /// before evidence sampling, so evidence the sample leaves out still counts.
 pub fn uses_semantic_evidence(payload: &Value) -> bool {
-    fn binding(value: &Value) -> bool {
-        match value {
-            Value::Object(object) => {
-                matches!(
-                    object.get("kind").and_then(Value::as_str),
-                    Some("semanticBinding" | "typeRelationship")
-                ) || object.values().any(binding)
-            }
-            Value::Array(items) => items.iter().any(binding),
-            _ => false,
-        }
-    }
     payload["evidenceTier"] == "mixed"
         || ["instances", "testOnly"]
             .iter()
-            .any(|field| binding(&payload[*field]))
+            .any(|field| semantic_binding(&payload[*field]))
+}
+
+fn semantic_binding(value: &Value) -> bool {
+    match value {
+        Value::Object(object) => {
+            matches!(
+                object.get("kind").and_then(Value::as_str),
+                Some("semanticBinding" | "typeRelationship")
+            ) || object.values().any(semantic_binding)
+        }
+        Value::Array(items) => items.iter().any(semantic_binding),
+        _ => false,
+    }
 }
 
 /// The envelope of an answer whose evidence tier was read before sampling.
@@ -276,7 +291,8 @@ pub fn envelope_with(id: &Value, payload: Value, semantic: bool) -> Value {
 }
 
 /// The envelope of a `trellis_rules_for` answer (#1376): its basis is the head it read, and
-/// it is whole, since its verdicts rest on the rules file and the paths, not on evidence.
+/// it is whole, since its verdicts rest on the rules file, the paths and the head's retained
+/// `Cargo.toml` files (#1569), not on evidence.
 pub fn rules_for_envelope(id: &Value, payload: Value) -> Value {
     let basis = json!({"indexGeneration":payload["indexGeneration"],"indexRevision":payload["indexRevision"]});
     json!({"schemaVersion":1,"requestId":id,"evidenceBasis":basis,"data":payload,
@@ -406,7 +422,11 @@ pub fn response(id: &Value, mut result: Value) -> Value {
 pub fn store_arguments(name: &str, arguments: &Value) -> Value {
     let mut arguments = arguments.clone();
     if let Some(object) = arguments.as_object_mut() {
-        object.remove("offset");
+        if name != "trellis_rules_explain"
+            || object.get("groupBy").and_then(Value::as_str) != Some("declaration")
+        {
+            object.remove("offset");
+        }
         object.remove("status");
         object.remove("depth");
         object.remove("compact");
@@ -639,6 +659,142 @@ fn intern_rule_bases(items: &mut [(&str, Value)]) -> Vec<Value> {
     unique.into_values().collect()
 }
 
+/// Project retained, unsampled checker rows without paging or reopening the read.
+/// Every proposed composite fit gets its own evidence sample and local basis table.
+/// Whole-checkout and selected-relation header counters remain those of `header`.
+pub fn retained_check(header: &Value, rows: &[(&str, Value)]) -> Value {
+    let mut data = retained_header(
+        header,
+        &[
+            "instances",
+            "testOnly",
+            "unassigned",
+            "externalPackages",
+            "semanticBases",
+            crate::rules::UNJUDGED_CALLS,
+            crate::rules::UNPROVED_MANIFESTS,
+            crate::rules::NESTED_WORKSPACE_ROOTS,
+            crate::rules::UNRESOLVED_ENDPOINT_CALLS,
+        ],
+    );
+    for field in ["instances", "testOnly", "unassigned", "externalPackages"] {
+        data[field] = json!([]);
+    }
+    for (field, row) in rows {
+        if let Some(items) = data[*field].as_array_mut() {
+            items.push(row.clone());
+        }
+    }
+    sample_evidence(&mut data, CHECK_EVIDENCE_SAMPLE);
+    next_calls(&mut data);
+    retain_valid_next_calls(&mut data);
+    let mut instances = Vec::new();
+    for field in ["instances", "testOnly"] {
+        if let Some(items) = data[field].as_array_mut() {
+            instances.extend(std::mem::take(items).into_iter().map(|item| (field, item)));
+        }
+    }
+    let bases = intern_rule_bases(&mut instances);
+    for (field, item) in instances {
+        data[field]
+            .as_array_mut()
+            .expect("retained checker array")
+            .push(item);
+    }
+    data["semanticBases"] = bases
+        .iter()
+        .enumerate()
+        .map(|(index, basis)| basis_entry(basis, index))
+        .collect();
+    data
+}
+
+/// Full check sequence before the instance limit. Support rows do not consume that
+/// limit; callers retain their field tags when fitting a composite page.
+pub fn check_rows(payload: &Value) -> Vec<(&'static str, Value)> {
+    let mut items = Vec::new();
+    for field in ["instances", "testOnly", "unassigned", "externalPackages"] {
+        let mut rows = payload[field].as_array().cloned().unwrap_or_default();
+        if is_instance_field(field) {
+            rows.sort_by_key(status_rank);
+        }
+        items.extend(rows.into_iter().map(|row| (field, row)));
+    }
+    items
+}
+
+/// The retained rows' semantic claim, before nested evidence sampling. Whole-relation
+/// header counts are deliberately not a substitute for this page-local label.
+pub fn retained_semantic_evidence(rows: &[(&str, Value)]) -> bool {
+    rows.iter().any(|(field, row)| match *field {
+        "production" | "tests" => row["semanticSites"].as_u64().is_some_and(|count| count > 0),
+        "instances" | "testOnly" => semantic_binding(row),
+        _ => false,
+    })
+}
+
+/// The existing file-mode reference sequence, unpaged and with its original nested
+/// samples. Counts, status counts, partial files and limitations remain whole-relation.
+pub fn reference_rows(payload: &Value) -> Vec<(&'static str, Value)> {
+    [
+        "modules",
+        "externalPackages",
+        "production",
+        "tests",
+        "unresolved",
+    ]
+    .into_iter()
+    .flat_map(|field| {
+        payload[field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .cloned()
+            .map(move |row| (field, row))
+    })
+    .collect()
+}
+
+pub fn retained_references(header: &Value, rows: &[(&str, Value)]) -> Value {
+    let mut data = retained_header(
+        header,
+        &[
+            "modules",
+            "externalPackages",
+            "production",
+            "tests",
+            "unresolved",
+        ],
+    );
+    for field in [
+        "modules",
+        "externalPackages",
+        "production",
+        "tests",
+        "unresolved",
+    ] {
+        data[field] = json!([]);
+    }
+    for (field, row) in rows {
+        if let Some(items) = data[*field].as_array_mut() {
+            items.push(row.clone());
+        }
+    }
+    data
+}
+
+fn retained_header(header: &Value, omitted: &[&str]) -> Value {
+    Value::Object(
+        header
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(field, _)| !omitted.contains(&field.as_str()))
+            .map(|(field, value)| (field.clone(), value.clone()))
+            .collect(),
+    )
+}
+
 /// The whole-result basis refs one rule instance uses.
 fn basis_refs(item: &mut Value) -> std::collections::BTreeSet<usize> {
     let mut refs = std::collections::BTreeSet::new();
@@ -698,6 +854,31 @@ fn status_rank(instance: &Value) -> u8 {
     }
 }
 
+/// Remove the evaluator's private fields from an architecture payload's `data`, as every
+/// MCP answer does; returns the store's file apps for the caller's aggregation.
+pub(crate) fn public_data(data: &mut Value) -> Option<Value> {
+    // The store's file apps (#837) serve the aggregation only; they are never answered.
+    let path_apps = data
+        .as_object_mut()
+        .and_then(|data| data.remove(crate::rules::PATH_APPS));
+    // #1475: the per-source unjudged calls are the CLI's (the rules ratchet reads them); the
+    // tools answer only the limitation's total.
+    // #1269: so are the manifests whose declarations were not judged.
+    clear_internal_rule_fields(data);
+    path_apps
+}
+
+fn clear_internal_rule_fields(data: &mut Value) {
+    if let Some(data) = data.as_object_mut() {
+        data.remove(crate::rules::UNJUDGED_CALLS);
+        data.remove(crate::rules::UNPROVED_MANIFESTS);
+        // #1569: and the nested workspace roots those comparisons read.
+        data.remove(crate::rules::NESTED_WORKSPACE_ROOTS);
+        // #1273: and each source's unresolved endpoint calls.
+        data.remove(crate::rules::UNRESOLVED_ENDPOINT_CALLS);
+    }
+}
+
 /// Fit one page of a successful result into the page target. The paged arrays
 /// form one ordered sequence; this page holds the items from `offset` that fit,
 /// and `page.nextOffset` continues it. Counts always describe the whole result.
@@ -717,21 +898,7 @@ fn paged(id: &Value, name: &str, mut envelope: Value, paging: Paging, modern: bo
         compact,
     } = paging;
     let rules = matches!(name, "trellis_rules_check" | "trellis_rules_explain");
-    // The store's file apps (#837) serve the aggregation only; they are never answered.
-    let path_apps = envelope["data"]
-        .as_object_mut()
-        .and_then(|data| data.remove(crate::rules::PATH_APPS));
-    // #1475: the per-source unjudged calls are the CLI's (the rules ratchet reads them); the
-    // tools answer only the limitation's total.
-    // #1269: so are the manifests whose declarations were not judged.
-    if let Some(data) = envelope["data"].as_object_mut() {
-        data.remove(crate::rules::UNJUDGED_CALLS);
-        data.remove(crate::rules::UNPROVED_MANIFESTS);
-        // #1569: and the nested workspace roots those comparisons read.
-        data.remove(crate::rules::NESTED_WORKSPACE_ROOTS);
-        // #1273: and each source's unresolved endpoint calls.
-        data.remove(crate::rules::UNRESOLVED_ENDPOINT_CALLS);
-    }
+    let path_apps = public_data(&mut envelope["data"]);
     if name == "trellis_references" {
         envelope["data"]["groupBy"] = json!(match &group {
             None => "file",
@@ -1106,6 +1273,42 @@ pub fn capped(
     modern: bool,
 ) -> Value {
     match paging {
+        Some(paging)
+            if name == "trellis_rules_explain" && envelope["data"]["groupBy"] == "declaration" =>
+        {
+            // Offset was applied to groups, not to the matched rule instances or their
+            // descriptors. Keep this page together, including the usual evidence basis table.
+            let mut envelope = envelope;
+            let data = &mut envelope["data"];
+            if paging.compact {
+                for field in paged_fields(name) {
+                    if let Some(rows) = data.get_mut(*field) {
+                        crate::rules::output::compact_evidence(rows);
+                    }
+                }
+            }
+            let mut items = Vec::new();
+            for field in ["instances", "testOnly"] {
+                for item in data[field]
+                    .as_array_mut()
+                    .map(std::mem::take)
+                    .into_iter()
+                    .flatten()
+                {
+                    items.push((field, item));
+                }
+            }
+            let bases = intern_rule_bases(&mut items);
+            for (field, item) in items {
+                data[field]
+                    .as_array_mut()
+                    .expect("grouped rule rows")
+                    .push(item);
+            }
+            page_bases(data, &bases);
+            clear_internal_rule_fields(data);
+            capped_whole(id, name, envelope, modern)
+        }
         Some(paging) if is_tool(name) && envelope.get("data").is_some() => {
             paged(id, name, envelope, paging, modern)
         }

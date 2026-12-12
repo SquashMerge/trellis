@@ -98,6 +98,103 @@ fn sources(diff: &serde_json::Value, field: &str) -> Vec<(String, serde_json::Va
 }
 
 #[test]
+fn explore_context_policy_resource_rows_keep_checkout_owners_and_test_separation() {
+    let (_state, _root, store) = side(&[
+        ("srv/app.js", SERVER),
+        ("web/a.js", GET_ITEM),
+        ("web/b.js", GET_ITEM),
+        ("web/a.test.js", GET_ITEM),
+    ]);
+    let response = store.evidence_response().unwrap();
+    let configuration = response.capture_architecture_configuration(true).unwrap();
+    let core = Arc::new(
+        response
+            .architecture_core_at(
+                response.selected_pin(None).unwrap(),
+                configuration.config.as_ref(),
+                false,
+                &mut || Ok(()),
+                &|_| {},
+            )
+            .unwrap(),
+    );
+    EvidenceResponse::app_assignment_at(configuration.config.as_ref(), &core, &mut || Ok(()))
+        .unwrap();
+    let parsed = EvidenceResponse::architecture_arguments(
+        "check",
+        &serde_json::json!({
+            "paths":["web/a.js","web/a.test.js"],"limit":1
+        }),
+    )
+    .unwrap();
+    let expected = response
+        .architecture_response_at(
+            "check",
+            &serde_json::Value::Null,
+            &parsed,
+            configuration.config.as_ref(),
+            &core,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    let context = ArchitectureContext::from_published(configuration, core, &mut || Ok(())).unwrap();
+    let actual = context
+        .rules(
+            &BTreeSet::from(["web/a.js".into(), "web/a.test.js".into()]),
+            &mut || Ok(()),
+        )
+        .unwrap();
+    assert_eq!(actual, expected);
+    let instances = actual["instances"].as_array().unwrap();
+    let resource = instances
+        .iter()
+        .find(|row| row["rule"] == "one-owner")
+        .unwrap();
+    assert_eq!(
+        resource["status"], "deviates",
+        "out-of-scope production co-owner still counts"
+    );
+    assert_eq!(resource["target"]["path"], "web/a.js");
+    assert!(
+        !instances
+            .iter()
+            .any(|row| row["target"]["path"] == "web/b.js")
+    );
+    assert!(
+        actual["testOnly"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["rule"] == "one-owner"),
+        "{actual}"
+    );
+    let destination = resource["destination"].clone();
+    let selected = context
+        .rules_matching(
+            &BTreeSet::from(["web/a.js".into(), "web/a.test.js".into()]),
+            &mut |row| row["rule"] == "one-owner" && row["destination"] == destination,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    assert_eq!(selected["counts"]["comparable"], 1);
+    assert_eq!(selected["testCounts"]["comparable"], 1);
+    assert_eq!(selected["noApp"]["counts"], selected["counts"]);
+    assert_eq!(
+        selected["unassignedFileCount"],
+        actual["unassignedFileCount"]
+    );
+    let empty = context
+        .rules_matching(
+            &BTreeSet::from(["web/a.js".into()]),
+            &mut |_| false,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    assert_eq!(empty["counts"]["comparable"], 0);
+    assert_eq!(empty["noApp"]["counts"]["comparable"], 0);
+}
+
+#[test]
 fn a_scoped_diff_keeps_the_guards_of_co_owners_outside_its_scope() {
     let (_s, _r, base) = side(&[
         ("srv/app.js", SERVER),

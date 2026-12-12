@@ -55,6 +55,10 @@ struct Member {
     /// Dependency bindings: extern crate name to the member it names, or `None` when the
     /// name is bound to more than one crate or to an unproved one.
     bindings: BTreeMap<String, Option<usize>>,
+    /// Newly admitted candidates, grouped before per-crate selection.
+    cross_bindings: BTreeMap<String, BTreeSet<usize>>,
+    /// Exact Cargo entries, keyed by section and key, that name cross-workspace targets.
+    cross_declarations: BTreeMap<String, BTreeMap<String, usize>>,
     /// The member's parsed manifest, which also supplies its external packages (#1265).
     table: toml::Table,
     /// Its workspace root, an index into its source set's `workspaces`.
@@ -105,6 +109,21 @@ struct SourceSet {
     refused: BTreeSet<String>,
 }
 
+impl SourceSet {
+    fn library(&self, target: usize) -> Option<&str> {
+        let path = self.members[target].library.as_deref()?;
+        self.roots
+            .get(path)
+            .is_some_and(|root| root.member == target && root.library)
+            .then_some(path)
+    }
+
+    fn proved_library(&self, target: usize) -> Option<&str> {
+        self.library(target)
+            .filter(|path| !self.shared.contains(*path))
+    }
+}
+
 /// A proved member that owns crate roots alone, as [`Workspace::crate_manifests`] lists it.
 pub(super) struct CrateManifest<'a> {
     pub source_set: &'a str,
@@ -122,6 +141,19 @@ pub(super) struct CrateManifest<'a> {
     pub roots: Vec<&'a str>,
     /// Its library crate root, when it owns that alone.
     pub library: Option<&'a str>,
+    set: &'a SourceSet,
+    cross_declarations: &'a BTreeMap<String, BTreeMap<String, usize>>,
+}
+
+impl CrateManifest<'_> {
+    /// Only newly admitted paths are withheld from the independent #1265 fold.
+    /// A path whose target library is not proved still follows #1265.
+    pub(super) fn admitted_cross_path(&self, section: &str, key: &str) -> bool {
+        self.cross_declarations
+            .get(section)
+            .and_then(|entries| entries.get(key))
+            .is_some_and(|&target| self.set.proved_library(target).is_some())
+    }
 }
 
 /// The proved Cargo workspace members of each source set.
@@ -150,6 +182,10 @@ pub(crate) struct NestedRoots {
     /// `workspace` key and are not a proved root. A fact about each file: none is named a
     /// root.
     pub unproved: Vec<(String, String)>,
+    /// The nested workspace roots that parse and are not disjoint from every other root, so
+    /// are refused (#1569): a subset of `unproved`, which the semantic producer reports by
+    /// this reason (#1636).
+    pub refused: Vec<(String, String)>,
 }
 
 /// The path of the manifest in `dir`.
@@ -552,6 +588,8 @@ fn member(dir: &str, table: &toml::Table, root: &toml::Table) -> Option<Member> 
         binary,
         uniform_paths: false,
         bindings: BTreeMap::new(),
+        cross_bindings: BTreeMap::new(),
+        cross_declarations: BTreeMap::new(),
         table: toml::Table::new(),
         workspace: 0,
     })
@@ -1083,6 +1121,10 @@ impl Workspace {
             )? {
                 if !root.proved {
                     refused.insert(root.dir.to_owned());
+                    result
+                        .nested
+                        .refused
+                        .push((source_set.to_owned(), manifest_path(root.dir)));
                     continue;
                 }
                 let workspace = workspaces.len();
@@ -1139,8 +1181,7 @@ impl Workspace {
                     .push(index);
                 by_dir.insert(member.dir.as_str(), index);
             }
-            // The member a dependency declaration of `from` names, when it is a unique
-            // member of `from`'s own workspace.
+            // The package a declaration names, proved by its own workspace.
             let target =
                 |from: &Member, key: &str, declaration: &toml::Table| -> Option<(usize, bool)> {
                     let root = &workspaces[from.workspace];
@@ -1167,18 +1208,15 @@ impl Workspace {
                         None => key,
                     };
                     let index = *by_dir.get(path.as_str())?;
-                    // A path dependency outside the declaring member's own workspace binds
-                    // no name.
-                    if tables[index].0.workspace != from.workspace {
-                        return None;
-                    }
-                    let owners = by_package.get(&(from.workspace, package))?;
+                    let owners = by_package.get(&(tables[index].0.workspace, package))?;
                     (owners.as_slice() == [index]).then_some((index, renamed))
                 };
             let mut bindings = Vec::with_capacity(tables.len());
             for (member, table) in &tables {
                 let mut bound: BTreeMap<String, BTreeSet<Option<usize>>> = BTreeMap::new();
-                for (_, deps) in dependency_tables(table) {
+                let mut cross: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+                let mut cross_declarations = BTreeMap::<String, BTreeMap<String, usize>>::new();
+                for (section, deps) in dependency_tables(table) {
                     for (key, declaration) in deps {
                         super::owner_step(work, check)?;
                         let Some(declaration) = declaration.as_table() else {
@@ -1196,7 +1234,15 @@ impl Workspace {
                                 } else {
                                     tables[index].0.crate_name.clone()
                                 };
-                                bound.entry(name).or_default().insert(Some(index));
+                                if tables[index].0.workspace != member.workspace {
+                                    cross.entry(name).or_default().insert(index);
+                                    cross_declarations
+                                        .entry(section.clone())
+                                        .or_default()
+                                        .insert(key.clone(), index);
+                                } else {
+                                    bound.entry(name).or_default().insert(Some(index));
+                                }
                             }
                             None => {
                                 bound.entry(key.replace('-', "_")).or_default().insert(None);
@@ -1204,7 +1250,7 @@ impl Workspace {
                         }
                     }
                 }
-                bindings.push(
+                bindings.push((
                     bound
                         .into_iter()
                         .map(|(name, targets)| {
@@ -1215,7 +1261,9 @@ impl Workspace {
                             (name, target)
                         })
                         .collect::<BTreeMap<_, _>>(),
-                );
+                    cross,
+                    cross_declarations,
+                ));
             }
             let mut set = SourceSet {
                 shared: claims
@@ -1229,10 +1277,12 @@ impl Workspace {
                 ..SourceSet::default()
             };
             let mut claimed: BTreeMap<String, Vec<CrateRoot>> = BTreeMap::new();
-            for (index, ((mut member, table), bindings)) in
+            for (index, ((mut member, table), (bindings, cross_bindings, cross_declarations))) in
                 tables.into_iter().zip(bindings).enumerate()
             {
                 member.bindings = bindings;
+                member.cross_bindings = cross_bindings;
+                member.cross_declarations = cross_declarations;
                 member.table = table.clone();
                 if let Some(library) = &member.library {
                     claimed.entry(library.clone()).or_default().push(CrateRoot {
@@ -1294,6 +1344,8 @@ impl Workspace {
                     inherited: set.workspaces[member.workspace].inherited.as_ref(),
                     roots,
                     library,
+                    set,
+                    cross_declarations: &member.cross_declarations,
                 });
             }
         }
@@ -1316,6 +1368,16 @@ impl Workspace {
             .values()
             .flat_map(|set| set.members.iter().map(|member| member.package.as_str()))
             .collect()
+    }
+
+    /// Each proved member's package name and directory (`""` for the root package), so a
+    /// rules file can tell the members of its own scope (#1569, slice 3).
+    pub(super) fn member_dirs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.sets.values().flat_map(|set| {
+            set.members
+                .iter()
+                .map(|member| (member.package.as_str(), member.dir.as_str()))
+        })
     }
 
     /// Whether `path` is under the directory of a nested workspace root that is not
@@ -1350,37 +1412,201 @@ impl Workspace {
         })
     }
 
+    /// New cross-workspace names with multiple independently proved library targets.
+    /// Slice-1 bindings, including a binary's own library, keep precedence.
+    pub(super) fn extern_conflicts(
+        &self,
+        source_set: &str,
+        from: &CrateRoot,
+        declared_external: impl Fn(&str) -> bool,
+    ) -> BTreeSet<String> {
+        let Some(set) = self.sets.get(source_set) else {
+            return BTreeSet::new();
+        };
+        let member = &set.members[from.member];
+        member
+            .cross_bindings
+            .iter()
+            .filter_map(|(name, targets)| {
+                if member.bindings.contains_key(name)
+                    || (!from.library && name == &member.crate_name)
+                    || declared_external(name)
+                {
+                    return None;
+                }
+                let proved: BTreeSet<&str> = targets
+                    .iter()
+                    .filter_map(|&target| set.proved_library(target))
+                    .collect();
+                (proved.len() > 1).then(|| name.clone())
+            })
+            .collect()
+    }
+
     /// The extern crate names the crate `from` binds to member libraries: each dependency on
     /// another member, and a binary's own library, with the library root file, or `None`
     /// when the name is bound but unproved (to two crates, or to a crate with no proved
-    /// library root).
+    /// library root). The third value marks a newly elected cross-workspace library.
     pub(super) fn externs(
         &self,
         source_set: &str,
         from: &CrateRoot,
-    ) -> Vec<(String, Option<&str>)> {
+        declared_external: impl Fn(&str) -> bool,
+    ) -> Vec<(String, Option<&str>, bool)> {
         let Some(set) = self.sets.get(source_set) else {
             return Vec::new();
         };
-        let library = |target: usize| {
-            let library = set.members[target].library.as_deref()?;
-            // Another member claiming the same root file leaves it unproved.
-            set.roots
-                .get(library)
-                .is_some_and(|root| root.member == target && root.library)
-                .then_some(library)
-        };
         let member = &set.members[from.member];
-        let mut externs: Vec<(String, Option<&str>)> = member
+        let mut externs: Vec<_> = member
             .bindings
             .iter()
-            .map(|(name, target)| (name.clone(), target.and_then(library)))
+            .map(|(name, target)| {
+                (
+                    name.clone(),
+                    target.and_then(|target| set.library(target)),
+                    false,
+                )
+            })
             .collect();
         if !from.library && !member.bindings.contains_key(&member.crate_name) {
-            externs.push((member.crate_name.clone(), library(from.member)));
+            externs.push((member.crate_name.clone(), set.library(from.member), false));
+        }
+        // Select new names only after independent slice-1 bindings (including a
+        // binary's own library) and declared external bindings are fixed. New entries never create
+        // placeholders that can suppress another candidate in this group.
+        for (name, targets) in &member.cross_bindings {
+            if externs.iter().any(|(existing, _, _)| existing == name) || declared_external(name) {
+                continue;
+            }
+            let proved: BTreeSet<&str> = targets
+                .iter()
+                .filter_map(|&target| set.proved_library(target))
+                .collect();
+            let target = if proved.len() == 1
+                && targets
+                    .iter()
+                    .all(|&target| set.proved_library(target).is_some())
+            {
+                proved.first().copied()
+            } else {
+                None
+            };
+            externs.push((name.clone(), target, target.is_some()));
         }
         externs
     }
+}
+
+/// The nested Cargo workspace roots of one captured revision as the semantic producer plans
+/// them (#1636), each by its directory, in path order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NestedWorkspacePlan {
+    /// The proved nested roots (#1569).
+    pub proved: Vec<String>,
+    /// The nested roots that parse and are refused for overlapping another root.
+    pub refused: Vec<String>,
+    /// The proved roots a `path` entry of a retained manifest outside them names, in any
+    /// dependency, `[workspace.dependencies]` or `[patch]` table: another analysis may load
+    /// their crates. An over-approximation, used only to keep such a root's edits visible to
+    /// the checkout root's analysis, never to skip the root's own (#1636).
+    pub named_outside: BTreeSet<String>,
+}
+
+/// The nested workspace roots of the retained `Cargo.toml` files `manifests` (path and bytes,
+/// `None` when unreadable), by the #1569 proof, charged to `work`. Nothing is executed. A bound
+/// past `work` is the typed `bounded_work` error.
+pub(crate) fn nested_workspace_plan(
+    manifests: &[(String, Option<Vec<u8>>)],
+    work: &mut Work,
+) -> Result<NestedWorkspacePlan> {
+    let inputs: Vec<ManifestInput> = manifests
+        .iter()
+        .filter(|(path, _)| path == ROOT || path.ends_with("/Cargo.toml"))
+        .map(|(path, bytes)| ManifestInput {
+            source_set_id: String::new(),
+            native_revision_id: String::new(),
+            dependency_hash: String::new(),
+            path: path.clone(),
+            content_hash: None,
+            bytes: bytes.clone(),
+        })
+        .collect();
+    let mut check = || Ok(());
+    let workspace = Workspace::new(&inputs, work, &mut check)?;
+    let dir = |path: &str| {
+        path.strip_suffix(ROOT)
+            .map(|dir| dir.trim_end_matches('/').to_owned())
+            .unwrap_or_default()
+    };
+    let nested = workspace.nested_roots();
+    let mut roots = NestedWorkspacePlan {
+        proved: nested.proved.iter().map(|(_, path, _)| dir(path)).collect(),
+        refused: nested.refused.iter().map(|(_, path)| dir(path)).collect(),
+        named_outside: BTreeSet::new(),
+    };
+    roots.proved.sort();
+    roots.refused.sort();
+    if roots.proved.is_empty() {
+        return Ok(roots);
+    }
+    let proved: BTreeSet<String> = roots.proved.iter().cloned().collect();
+    // The proved root holding `path`, by its ancestors: bounded by the depth.
+    let holder = |path: &str, work: &mut Work| -> Result<Option<String>> {
+        for dir in std::iter::once(path).chain(ancestors(path)) {
+            ensure!(
+                work.charge(1),
+                "bounded_work: nested workspace path dependencies"
+            );
+            if proved.contains(dir) {
+                return Ok(Some(dir.to_owned()));
+            }
+        }
+        Ok(None)
+    };
+    for manifest in &inputs {
+        let Some(table) = parse(manifest, work)? else {
+            continue;
+        };
+        let from = dir(&manifest.path);
+        let own = holder(&from, work)?;
+        let mut sections = declaration_tables(&table);
+        let shared = table
+            .get("workspace")
+            .and_then(toml::Value::as_table)
+            .and_then(|workspace| workspace.get("dependencies"))
+            .and_then(toml::Value::as_table);
+        sections.extend(shared.map(|deps| (String::new(), deps)));
+        let patches = table.get("patch").and_then(toml::Value::as_table);
+        sections.extend(
+            patches
+                .into_iter()
+                .flat_map(|patch| patch.values())
+                .filter_map(toml::Value::as_table)
+                .map(|deps| (String::new(), deps)),
+        );
+        for (_, entries) in sections {
+            for entry in entries.values() {
+                ensure!(
+                    work.charge(1),
+                    "bounded_work: nested workspace path dependencies"
+                );
+                let Some(target) = entry
+                    .as_table()
+                    .and_then(|entry| entry.get("path"))
+                    .and_then(toml::Value::as_str)
+                    .and_then(|path| join(&from, path))
+                else {
+                    continue;
+                };
+                if let Some(root) = holder(&target, work)?
+                    && own.as_ref() != Some(&root)
+                {
+                    roots.named_outside.insert(root);
+                }
+            }
+        }
+    }
+    Ok(roots)
 }
 
 #[cfg(test)]
@@ -1572,7 +1798,11 @@ mod tests {
             .unwrap()
             .clone();
         assert!(!app.library);
-        let externs: BTreeMap<_, _> = ws.externs("s", &app).into_iter().collect();
+        let externs: BTreeMap<_, _> = ws
+            .externs("s", &app, |_| false)
+            .into_iter()
+            .map(|(name, target, _)| (name, target))
+            .collect();
         assert_eq!(
             externs,
             BTreeMap::from([
@@ -1603,8 +1833,8 @@ mod tests {
         ]);
         let app = ws.crate_root("s", "crates/app/src/lib.rs").unwrap().clone();
         assert_eq!(
-            ws.externs("s", &app),
-            vec![("wire".to_owned(), Some("crates/wire/src/lib.rs"))]
+            ws.externs("s", &app, |_| false),
+            vec![("wire".to_owned(), Some("crates/wire/src/lib.rs"), false)]
         );
         // `workspace = false`, which Cargo rejects, and an entry that itself says
         // `workspace` prove nothing, whatever path they name.
@@ -1621,8 +1851,11 @@ mod tests {
         ]);
         let app = ws.crate_root("s", "crates/app/src/lib.rs").unwrap().clone();
         assert_eq!(
-            ws.externs("s", &app),
-            vec![("nested".to_owned(), None), ("off".to_owned(), None)]
+            ws.externs("s", &app, |_| false),
+            vec![
+                ("nested".to_owned(), None, false),
+                ("off".to_owned(), None, false)
+            ]
         );
     }
 
@@ -1658,11 +1891,11 @@ mod tests {
         let main = ws.crate_root("s", "src/main.rs").unwrap().clone();
         assert!(!main.library);
         assert_eq!(
-            ws.externs("s", &main),
-            vec![("my_tool".to_owned(), Some("src/lib.rs"))]
+            ws.externs("s", &main, |_| false),
+            vec![("my_tool".to_owned(), Some("src/lib.rs"), false)]
         );
         let lib = ws.crate_root("s", "src/lib.rs").unwrap().clone();
-        assert!(ws.externs("s", &lib).is_empty());
+        assert!(ws.externs("s", &lib, |_| false).is_empty());
         let ws = workspace(&[(
             "Cargo.toml",
             "[package]\nname = 'my-tool'\nautobins = false\n[[bin]]\nname = 'stub'\npath = 'src/bin/stub.rs'\n",
@@ -1726,7 +1959,10 @@ mod tests {
             ("d/Cargo.toml", "[package]\nname = 'd'\n"),
         ]);
         let a = ws.crate_root("s", "a/src/lib.rs").unwrap().clone();
-        assert_eq!(ws.externs("s", &a), vec![("dup".to_owned(), None)]);
+        assert_eq!(
+            ws.externs("s", &a, |_| false),
+            vec![("dup".to_owned(), None, false)]
+        );
         assert!(ws.crate_root("s", "d/src/lib.rs").is_none());
     }
 

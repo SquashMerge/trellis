@@ -425,8 +425,19 @@
       arrow.setAttribute("data-trellis-target-id", entry.returnOf.target.id);
     }
   }
+  // Pele's border slot also colors lifelines and alternate-path dividers. Use its line
+  // slot (the host's control color) for outlines and keep the decorative strokes intact.
+  function themeOutlines(root, actors) {
+    for (const group of root.querySelectorAll(".pele-activations, .pele-notes")) group.setAttribute("stroke", "var(--_l)");
+    for (const group of [...actors, ...root.querySelectorAll(".pele-frame")]) {
+      for (const box of group.children) {
+        if (box.localName === "rect" && box.getAttribute("stroke") !== "none") box.setAttribute("stroke", "var(--_l)");
+      }
+    }
+  }
   // Synchronous: lane headers, then each row in order, then returns. Returns the group controls.
-  function decorate(call, projection, {notes, messages, messageLabels, actors}) {
+  function decorate(call, projection, {root, notes, messages, messageLabels, actors}) {
+    themeOutlines(root, actors);
     const d = {...call, projection, messages, actors, rowNodes:[...notes, ...messageLabels]};
     bindLaneActors(d);
     d.selected = {id:call.options.selectedId || null}; d.controls = new Map();

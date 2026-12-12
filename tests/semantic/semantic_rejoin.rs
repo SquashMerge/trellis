@@ -1757,9 +1757,16 @@ fn java_changed_base_body_does_not_invent_a_filtered_join_diagnostic() {
     )
     .unwrap();
     assert_eq!(result.publication.type_relationships.len(), 1);
-    assert_eq!(
-        document_row(&result.publication, 0),
-        document_row(&baseline.publication, 0)
+    // B changed, so A's is the only claim of Base's key the destination keeps: the key is
+    // restored (#1611), and A reports no diagnostic, captured or filtered.
+    assert_eq!(document_row(&result.publication, 0)["state"], "complete");
+    assert!(document_row(&result.publication, 0)["diagnostic"].is_null());
+    assert!(
+        result
+            .publication
+            .symbols
+            .iter()
+            .any(|row| row.key.symbol.ends_with("Base#"))
     );
     assert_eq!(document_row(&result.publication, 1)["state"], "failed");
     let base = captured
@@ -1918,17 +1925,27 @@ fn changed_base_body_preserves_captured_relationship_with_unique_r2_endpoints() 
             captured.revision.id
         );
         // With Base's symbol information in A as well, the artifact shares `pkg Base#` between
-        // A and B (#1602): A reports it in the baseline and keeps exactly that row.
-        let expected = if base_info_in_a {
-            shared_base_row(&baseline.publication)
+        // A and B (#1602): A reports it in the baseline. B changed, so A's is the only claim
+        // the destination keeps, and the key is restored from it (#1611).
+        if base_info_in_a {
+            assert_eq!(
+                document_row(&baseline.publication, 0)["state"],
+                shared_base_row(&baseline.publication)
+            );
+            assert!(
+                result
+                    .publication
+                    .symbols
+                    .iter()
+                    .any(|row| row.key.symbol == "pkg Base#")
+            );
         } else {
-            "complete".into()
-        };
-        assert_eq!(document_row(&result.publication, 0)["state"], expected);
-        assert_eq!(
-            document_row(&result.publication, 0),
-            document_row(&baseline.publication, 0)
-        );
+            assert_eq!(
+                document_row(&result.publication, 0),
+                document_row(&baseline.publication, 0)
+            );
+        }
+        assert_eq!(document_row(&result.publication, 0)["state"], "complete");
         assert_eq!(result.report["languages"][0]["matched"], 3);
         assert_eq!(document_row(&result.publication, 1)["state"], "failed");
         assert!(

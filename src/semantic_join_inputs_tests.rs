@@ -114,10 +114,6 @@ const NON_OUTPUT_ITEMS: &[(&str, &str)] = &[
         "producer profiles gate context validity (pending or failed), never a row's content",
     ),
     ("test_alloc", "test-only allocation measurement"),
-    (
-        "measured_parse::parser",
-        "a plain tree-sitter parser; its allocator only counts calls and then calls libc (#1282)",
-    ),
 ];
 
 /// Rust source with comments, string and char literals blanked out, so
@@ -324,7 +320,7 @@ const NON_OUTPUT_STORE_ITEMS: &[(&str, &str)] = &[
         "the test oracle's re-authenticated producer descriptor",
     ),
     (
-        "CACHE_SCHEMA_V51",
+        "CACHE_SCHEMA_V53",
         "the schema text; a change bumps the schema version",
     ),
     (

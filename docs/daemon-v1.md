@@ -117,6 +117,9 @@ cover this language" is only for a language that no published producer covers. `
 `semanticNote` joins the multiple-producer notes. With no producer published,
 `semanticLanguages` is omitted. When no indexed language has a producer, `semanticNote`
 says why, `semanticState` is `unavailable` and the counts stay syntax-only.
+
+*Amended by [#1637: language rows count call sites, not only documents](amendments/mcp-readonly-pilot-contract/1637-site-coverage.md#the-cli): each `semanticLanguages` row adds the `sites` call-site summary.*
+
 `GET /api/methods` and `trellis symbols` mark each symbol's `provenance.semantic` with its
 document language's producer state.
 

@@ -127,6 +127,7 @@ impl Config {
 pub(super) fn prepare(
     config: &Config,
     snapshot: &Snapshot,
+    scopes: &super::apps::Scopes,
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Prepared> {
@@ -135,9 +136,35 @@ pub(super) fn prepare(
     }
     let declared =
         crate::references::external::rust_declarations(&snapshot.manifests, work, check)?;
+    // #1569: the policy judges the members of this file's own scope, whose manifest no
+    // nested app holds.
+    let mut own = |dir: &str| -> Result<bool> {
+        let manifest = if dir.is_empty() {
+            "Cargo.toml".to_owned()
+        } else {
+            format!("{dir}/Cargo.toml")
+        };
+        Ok(scopes.nested(&manifest, work, check)?.is_none())
+    };
+    let mut members = std::collections::BTreeSet::new();
+    if scopes.is_empty() {
+        members = declared.members.iter().map(String::as_str).collect();
+    } else {
+        for (package, dir) in &declared.member_dirs {
+            if own(dir)? {
+                members.insert(package.as_str());
+            }
+        }
+    }
+    let mut owners = Vec::with_capacity(declared.owners.len());
+    for member in declared.owners {
+        if own(&member.dir)? {
+            owners.push(member);
+        }
+    }
     for rule in &config.access_rules {
         for (name, span) in rule.declare_only_in.iter().flatten() {
-            if !declared.members.contains(name) {
+            if !members.contains(name.as_str()) {
                 return Err(error(
                     &config.text,
                     span.clone(),
@@ -167,7 +194,7 @@ pub(super) fn prepare(
         }
     }
     let mut declarations = Vec::new();
-    for member in declared.owners {
+    for member in owners {
         check()?;
         let Some(target) = member
             .roots
