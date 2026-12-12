@@ -117,8 +117,8 @@ pub struct SourceOperations {
     pub hashes: usize,
 }
 impl SourceOperations {
-    /// Read whole at most once and hashed once. A source over the size cap is never opened
-    /// (#576); every other one is opened and read exactly once.
+    /// Read whole at most once and hashed once. Oversized and non-regular sources are never
+    /// opened; every other one is opened and read exactly once.
     pub fn read_once(&self) -> bool {
         self.opens <= 1 && self.complete_reads == self.opens && self.hashes == 1
     }

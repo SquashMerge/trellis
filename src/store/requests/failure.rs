@@ -5,8 +5,8 @@
 //! reason comes only from the closed set below, so repository content, paths and error chains
 //! never reach `requests.db` or its readers.
 
-/// A typed semantic import failure. `Display` keeps the internal spelling that opt-in
-/// diagnostics print; the terminal row records only `code` and a [`REASONS`] entry.
+/// A typed request failure. `Display` keeps the internal spelling for diagnostics;
+/// the terminal row records only `code` and a [`REASONS`] entry.
 #[derive(Debug)]
 pub(crate) struct TypedFailure {
     pub(crate) code: &'static str,
@@ -170,6 +170,7 @@ const REASONS: &[&str] = &[
     "unlisted document",
     "unsorted coverage rows",
     "unsorted source rows",
+    "unsupported input type",
     "varint overflow",
     "wire fields",
 ];

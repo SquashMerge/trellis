@@ -1,9 +1,10 @@
 //! Sources a capture admits without reading their text (#576).
 //!
-//! A source over `--max-file-bytes`, or one that isn't UTF-8, doesn't fail the index. The
-//! capture keeps it in the inventory, with a short placeholder as its text, and the rest of
-//! the checkout indexes. Its document then publishes like one past the evidence budget: its file
-//! module, `partial` coverage and a whole-file gap. It recovers when the file changes back.
+//! A source over `--max-file-bytes`, one that isn't UTF-8, or a non-regular source candidate
+//! (e.g. a FIFO) doesn't fail the index. The capture keeps it in the inventory, with a short
+//! placeholder as its text, and the rest of the checkout indexes. Its document then publishes
+//! like one past the evidence budget: its file module, `partial` coverage and a whole-file gap.
+//! It recovers when the file changes back. Source symlinks are excluded before this path.
 //!
 //! The placeholder is the stored meaning of a skipped file, so everything downstream reads it
 //! from the text alone: the content hash changes when a file starts or stops being skipped, and
@@ -25,10 +26,13 @@ pub(crate) enum Skip {
     Oversized,
     /// Not valid UTF-8.
     NotUtf8,
+    /// A non-directory, non-symlink entry without regular file contents.
+    NonRegular,
 }
 
 pub(crate) const LANGUAGES: [&str; 5] = ["java", "javascript", "python", "rust", "typescript"];
-const SKIPS: [Skip; 2] = [Skip::Oversized, Skip::NotUtf8];
+pub(crate) const SKIPS: [Skip; 3] = [Skip::Oversized, Skip::NotUtf8, Skip::NonRegular];
+pub(crate) const NON_REGULAR_DIAGNOSTIC_CODE: &str = "source-input-not-regular";
 
 impl Skip {
     /// The `partialFiles` reason.
@@ -36,6 +40,7 @@ impl Skip {
         match self {
             Skip::Oversized => "oversized",
             Skip::NotUtf8 => "not_utf8",
+            Skip::NonRegular => "non_regular",
         }
     }
     /// The coverage diagnostic of the document.
@@ -45,6 +50,9 @@ impl Skip {
                 "source is larger than --max-file-bytes and was not read; only the file module was kept"
             }
             Skip::NotUtf8 => "source is not UTF-8 and was not read; only the file module was kept",
+            Skip::NonRegular => {
+                "source is not a regular file and was not opened; only the file module was kept"
+            }
         }
     }
 }
@@ -55,6 +63,7 @@ pub(crate) fn placeholder(language: &str, skip: Skip) -> String {
     let why = match skip {
         Skip::Oversized => "it is larger than --max-file-bytes",
         Skip::NotUtf8 => "it is not UTF-8",
+        Skip::NonRegular => "it is not a regular file",
     };
     // U+0001 is a token in no grammar here, so the tree always has a parser error.
     format!("{comment} Trellis did not read this file: {why}.\n\u{1}\n")
@@ -62,7 +71,7 @@ pub(crate) fn placeholder(language: &str, skip: Skip) -> String {
 
 /// The content hashes of the placeholders of `language`: a stored document has one of them
 /// exactly when it was skipped.
-pub(crate) fn placeholder_hashes(language: &str) -> [String; 2] {
+pub(crate) fn placeholder_hashes(language: &str) -> [String; SKIPS.len()] {
     use sha2::{Digest, Sha256};
     SKIPS.map(|skip| hex::encode(Sha256::digest(placeholder(language, skip).as_bytes())))
 }

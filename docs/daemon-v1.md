@@ -332,6 +332,8 @@ and nothing that would make a read refuse it. A class row past its budget loses 
 members and is marked truncated, and a file whose class extraction would pass 64 MiB keeps no
 classes. Aggregate limits fail without publishing. These are guardrails, not a proven hostile-input resource sandbox.
 
+*Proposed amendment: [typed outcomes for unsupported index inputs](amendments/local-topology/1601-unsupported-index-inputs.md).*
+
 | Method | Path | Response / behavior |
 | --- | --- | --- |
 | GET | `/healthz` | Public `ok`, version; no workspace details |

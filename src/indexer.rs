@@ -757,26 +757,14 @@ fn project_native_selected(
     }
     for coverage in &native.coverage {
         if coverage.state != "complete" {
-            let recovered = coverage
-                .diagnostic
-                .as_deref()
-                .is_some_and(|message| message.contains("parser recovered"));
-            if recovered {
+            let diagnostic = crate::graph_projection::coverage_diagnostic(
+                &coverage.document_path,
+                coverage.diagnostic.as_deref(),
+            );
+            if diagnostic.code == "parse-error" {
                 graph.stats.parse_error_files += 1;
             }
-            graph.diagnostics.push(Diagnostic {
-                path: Some(coverage.document_path.clone()),
-                code: if recovered {
-                    "parse-error"
-                } else {
-                    "native-coverage-partial"
-                }
-                .into(),
-                message: coverage
-                    .diagnostic
-                    .clone()
-                    .unwrap_or_else(|| "Native extraction is incomplete".into()),
-            });
+            graph.diagnostics.push(diagnostic);
         }
     }
     graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));

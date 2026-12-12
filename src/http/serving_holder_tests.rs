@@ -539,7 +539,11 @@ async fn selected_startup_failure_must_not_fail_valid_q1_before_reconciliation()
     std::os::unix::fs::symlink("a.js", root.join(".gitignore")).unwrap();
     drop(old_owner);
     let error = state.worker_step().unwrap_err();
-    assert!(format!("{error:#}").contains("unsafe input"));
+    assert_eq!(
+        crate::store::requests::stored_failure(crate::store::requests::RequestKind::Index, &error),
+        "index_failed: unsupported input type"
+    );
+    assert!(format!("{error:#}").contains("/.gitignore\""), "{error:#}");
     let row = store.request_by_id(&q1.id).unwrap().unwrap();
     assert_eq!(
         (
