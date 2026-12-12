@@ -466,6 +466,9 @@ struct Run<'a> {
     recorder: Recorder<'a>,
     /// The revision's nested Cargo workspace roots, for a producer that analyses them (#1636).
     nested: Option<super::nested::Plan>,
+    /// Each nested root's build scripts its last resident session ran without recording their
+    /// output, by root directory (#1651).
+    nested_build_scripts: std::collections::BTreeMap<String, resident_use::BuildScriptScan>,
 }
 
 /// What a producer phase handed to batch writing.
@@ -1259,6 +1262,10 @@ impl Run<'_> {
             Err(refusal) => return Used::Fallback(refusal.code()),
         };
         test_hook("TRELLIS_TEST_PRODUCER_RESIDENT_LEASED_SOCKET");
+        if let Err(error) = self.note_build_scripts(&lease) {
+            lease.complete();
+            return Used::Fallback(resident_failed(&error));
+        }
         // Until the worktree is touched the server is as it was: a cancel returns it ready.
         match self.transition(RunState::Running) {
             Ok(true) => {}
@@ -1350,6 +1357,29 @@ impl Run<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Record the build scripts the leased server ran without recording their output (#1651).
+    /// Such a script makes its whole package a build input, so an edit anywhere in the package
+    /// restarts the server; the record says why.
+    fn note_build_scripts(&mut self, lease: &ResidentLease) -> Result<()> {
+        if !profiles::keeps_build_data(&self.prepared.row) {
+            return Ok(());
+        }
+        let (roots, identity) = self.ctx.store.state_topology();
+        let server = StateDir::open(roots, identity)?
+            .resident_dir(self.prepared.row.target.name(), lease.server_id())?;
+        // A restarted server replaces the stopped one's note.
+        let (missing, scan) =
+            resident_use::build_scripts_without_output(&server.join("target")).fields();
+        let record = &self.recorder.record;
+        if record.build_scripts_without_output == missing && record.build_scripts_scan == scan {
+            return Ok(());
+        }
+        self.recorder.update(|record| {
+            record.build_scripts_without_output = missing;
+            record.build_scripts_scan = scan;
+        })
     }
 
     /// The leased part of a use.
@@ -2247,6 +2277,8 @@ impl ProducerOwner {
             resident: None,
             coverage: None,
             build_output_omitted: None,
+            build_scripts_without_output: None,
+            build_scripts_scan: None,
             nested_roots: None,
         };
         // The directory appears with its record, so a concurrent sweep (this daemon's
@@ -2272,6 +2304,7 @@ impl ProducerOwner {
                 record,
             },
             nested: None,
+            nested_build_scripts: Default::default(),
         };
         let finish = match run.execute() {
             Ok(finish) => finish,

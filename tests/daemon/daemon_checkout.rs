@@ -2416,7 +2416,7 @@ async fn transient_build_output_does_not_make_reads_catch_up_or_hide_source() {
     let base = tempfile::tempdir().unwrap();
     let checkout = base.path().canonicalize().unwrap().join("work");
     let id = init_selection_checkout(&checkout, "function before() {}\n");
-    for dir in ["target", "dist", "build"] {
+    for dir in ["target", "dist"] {
         fs::create_dir(checkout.join(dir)).unwrap();
         fs::write(
             checkout.join(dir).join("ignored.js"),
@@ -2425,13 +2425,13 @@ async fn transient_build_output_does_not_make_reads_catch_up_or_hide_source() {
         .unwrap();
     }
     // Even explicit negations do not override inventory's layout exclusions.
-    fs::write(checkout.join(".gitignore"), "!target/\n!dist/\n!build/\n").unwrap();
+    fs::write(checkout.join(".gitignore"), "!target/\n!dist/\n").unwrap();
     fs::write(checkout.join("target/.ignore"), "!*.js\n").unwrap();
     let mut registry = CheckoutRegistry::with_roots(roots(base.path()));
     let runtime = idle_detached(&mut registry, &id).await;
     let held = runtime.clone();
     tokio::task::spawn_blocking(move || {
-        for dir in ["target", "dist", "build"] {
+        for dir in ["target", "dist"] {
             let temporary = checkout.join(dir).join("temporary");
             fs::create_dir(&temporary).unwrap();
             let path = temporary.join("gone.js");

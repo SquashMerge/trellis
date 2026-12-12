@@ -43,9 +43,10 @@ Supported root configuration files are hashed as data; nested/transitive compile
 and package environments are not attested.
 
 Ignored environments/build output and symlinks are excluded. Conventional Java source packages
-named `build`, `target` or `dist` remain indexable under `src/main/java`, `src/test/java` and
+named `target` or `dist` remain indexable under `src/main/java`, `src/test/java` and
 `src/testFixtures/java`; artifact ancestors and ignore rules still apply. Hidden directories and
-other `build` directories remain excluded, including Python helper scripts located there.
+other `target` and `dist` directories remain excluded. A `build` directory is captured like any
+other, unless an ignore rule excludes it, as it usually does for generated output (#1651).
 
 Automatic Maven/Gradle/pip library catalogs and Java/Python semantic resolution are **not** part
 of this slice. The automatic library panel still supports Rust/Cargo only. Angular/TypeScript
