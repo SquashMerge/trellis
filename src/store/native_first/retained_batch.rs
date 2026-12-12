@@ -379,3 +379,134 @@ impl RetainedBatchRows<'_> {
         filter.copies(self.db, document)
     }
 }
+
+#[cfg(feature = "test-support")]
+impl Store {
+    /// Existing-only proof access. Unlike activation this cannot initialize, recover or
+    /// recreate the preserved index. The ordinary pinned reader still admits each snapshot.
+    pub(crate) fn compact_proof_readonly(
+        roots: topology::TopologyRoots,
+        identity: topology::WorkspaceIdentity,
+    ) -> Result<Self> {
+        let _guard = roots.index_use_existing(&identity)?;
+        ensure!(roots.index_db(&identity).is_file(), "proof index missing");
+        Self::unopened(roots, identity)
+    }
+
+    pub(crate) fn with_compact_proof<T>(
+        &self,
+        pin: IndexPin,
+        producer: &str,
+        read: impl FnOnce(&NativeReader<'_>, &RetainedBatchRows<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.native_at(pin, |db, selected| {
+            let (batch_id, captured): (i64, String) = db.query_row(
+                "SELECT batch_id,captured_pin FROM semantic_revision_raw_selections WHERE revision_id=?1 AND producer_id=?2",
+                params![selected.key, producer],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let revision: i64 = db.query_row(
+                "SELECT published_index_revision FROM native_revisions WHERE id=?1",
+                [&captured],
+                |row| row.get(0),
+            )?;
+            let captured_pin = IndexPin {
+                index_generation: pin.index_generation,
+                index_revision: u64::try_from(revision)?,
+            };
+            let reader = NativeReader {
+                store: self,
+                db,
+                selected,
+            };
+            read(&reader, &RetainedBatchRows::new(db, batch_id, captured_pin))
+        })
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl RetainedBatchRows<'_> {
+    pub(crate) fn compact_capture_rows(&self) -> Result<Vec<(u32, i64, String, u64)>> {
+        let limit = crate::semantic_batch::BatchLimits::PRODUCTION.artifacts as i64;
+        let rows = self.db.prepare_cached(
+            "SELECT ordinal,capture_id,artifact_hash,length(binary_bytes) FROM semantic_raw_captures WHERE batch_id=?1 ORDER BY ordinal LIMIT ?2",
+        )?.query_map(params![self.batch_id, limit + 1], |row| {
+            Ok((row.get::<_, u32>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        ensure!(rows.len() as i64 <= limit, "proof capture limit");
+        rows.into_iter()
+            .map(|(ordinal, id, sha, length)| Ok((ordinal, id, sha, u64::try_from(length)?)))
+            .collect()
+    }
+
+    /// Streams published document/proof/shared-key ownership, not unselected raw prewrites.
+    pub(crate) fn compact_inventory(
+        &self,
+        capture: i64,
+        mut each: impl FnMut(&str, serde_json::Value) -> Result<()>,
+    ) -> Result<()> {
+        use serde_json::json;
+        let mut statement = self.db.prepare_cached(
+            "SELECT language,path,source_hash,wire_digest,capped FROM semantic_raw_documents WHERE capture_id=?1 ORDER BY language,path",
+        )?;
+        let mut rows = statement.query([capture])?;
+        while let Some(row) = rows.next()? {
+            each(
+                "documents",
+                json!({
+                    "language": row.get::<_, String>(0)?,
+                    "path": row.get::<_, String>(1)?,
+                    "sourceHash": row.get::<_, String>(2)?,
+                    "wireDigest": row.get::<_, String>(3)?,
+                    "capped": row.get::<_, i64>(4)?,
+                }),
+            )?;
+        }
+        let mut statement = self.db.prepare_cached(
+            "SELECT language,path FROM semantic_raw_proof_documents WHERE capture_id=?1 ORDER BY language,path",
+        )?;
+        let mut rows = statement.query([capture])?;
+        while let Some(row) = rows.next()? {
+            each(
+                "owners",
+                json!({
+                    "language": row.get::<_, String>(0)?,
+                    "path": row.get::<_, String>(1)?,
+                }),
+            )?;
+        }
+        let mut statement = self.db.prepare_cached(
+            "SELECT lower(hex(p.proof_id)),p.record_kind,lower(hex(p.fact_digest)),d.language,d.path FROM semantic_raw_proofs p JOIN semantic_raw_proof_documents d ON d.document_id=p.document_id WHERE p.capture_id=?1 ORDER BY p.proof_id",
+        )?;
+        let mut rows = statement.query([capture])?;
+        while let Some(row) = rows.next()? {
+            each(
+                "proofs",
+                json!({
+                    "proofId": row.get::<_, String>(0)?,
+                    "kind": row.get::<_, String>(1)?,
+                    "factDigest": row.get::<_, String>(2)?,
+                    "language": row.get::<_, String>(3)?,
+                    "path": row.get::<_, String>(4)?,
+                }),
+            )?;
+        }
+        let mut statement = self.db.prepare_cached(
+            "SELECT symbol,scope,language,path,fact_digest FROM semantic_raw_shared_keys WHERE capture_id=?1 ORDER BY symbol,scope,language,path,fact_digest",
+        )?;
+        let mut rows = statement.query([capture])?;
+        while let Some(row) = rows.next()? {
+            each(
+                "sharing",
+                json!({
+                    "symbol": row.get::<_, String>(0)?,
+                    "scope": row.get::<_, String>(1)?,
+                    "language": row.get::<_, String>(2)?,
+                    "path": row.get::<_, String>(3)?,
+                    "factDigest": row.get::<_, String>(4)?,
+                }),
+            )?;
+        }
+        Ok(())
+    }
+}

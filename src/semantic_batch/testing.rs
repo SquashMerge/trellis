@@ -1,4 +1,4 @@
-//! Test-support entry points: admission over in-memory bytes, and the whole-snapshot-read seam.
+//! Test-support admission, selected stored-artifact proofs, and whole-snapshot-read seams.
 use super::{
     AdmittedBatch, BatchCounters, BatchLimits, JoinedBatch, LookupBudget,
     admit::{BatchInputs, NativeSource, Passes, StageInput, StageOwner, stage_batch},
@@ -279,6 +279,1361 @@ impl NativeSource for MemoryNative<'_> {
 }
 
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+
+/// Explicit bindings for external stored-artifact proof. No default checkout, HOME, pin or
+/// current-head selection is permitted.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CompactProofBinding {
+    pub workspace: std::path::PathBuf,
+    pub home: std::path::PathBuf,
+    pub index_db: std::path::PathBuf,
+    #[serde(with = "compact_proof_pin")]
+    pub published_revision: crate::model::IndexPin,
+    pub captured_pin: crate::model::IndexPin,
+    pub published_native_revision: String,
+    pub producer: String,
+    pub run_id: String,
+    pub request_id: String,
+    pub batch_id: i64,
+    pub descriptor_sha256: String,
+    pub captures: Vec<CompactProofCapture>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CompactProofCapture {
+    pub ordinal: u32,
+    pub capture_id: i64,
+    pub artifact_hash: String,
+    pub byte_length: u64,
+}
+
+fn proof_capture_keys(
+    rows: &crate::store::native_first::retained_batch::RetainedBatchRows<'_>,
+    descriptor: &Descriptor,
+) -> Result<Vec<CompactProofCapture>> {
+    use crate::store::native_first::retained_batch::{BatchMetadata, CaptureKey};
+    let producer = descriptor.check_producer()?;
+    anyhow::ensure!(
+        rows.metadata_matches(&BatchMetadata {
+            producer_id: &producer.name,
+            producer_version: &producer.version,
+            profile_id: &descriptor.profile_id,
+            source_set_id: &descriptor.source_set.id,
+            captured_revision: &descriptor.source_revision,
+            source_manifest_hash: &descriptor.source_manifest_hash,
+            decoder_version: &descriptor.decoder_version,
+        })?,
+        "stored batch context identity"
+    );
+    let captures: Vec<_> = rows
+        .compact_capture_rows()?
+        .into_iter()
+        .map(
+            |(ordinal, capture_id, artifact_hash, byte_length)| CompactProofCapture {
+                ordinal,
+                capture_id,
+                artifact_hash,
+                byte_length,
+            },
+        )
+        .collect();
+    anyhow::ensure!(
+        captures.len() == descriptor.artifacts.len(),
+        "stored capture completion"
+    );
+    for (capture, entry) in captures.iter().zip(&descriptor.artifacts) {
+        let languages = entry.languages_json();
+        let key = CaptureKey {
+            ordinal: entry.ordinal,
+            languages_json: &languages,
+            producer_id: &producer.name,
+            artifact_hash: &entry.sha256,
+            source_set_id: &descriptor.source_set.id,
+            captured_revision: &descriptor.source_revision,
+            decoder_version: &descriptor.decoder_version,
+            byte_length: i64::try_from(entry.byte_length)?,
+        };
+        anyhow::ensure!(
+            capture.ordinal == entry.ordinal
+                && capture.artifact_hash == entry.sha256
+                && capture.byte_length == entry.byte_length
+                && rows.capture_id(&key)? == Some(capture.capture_id),
+            "stored capture context identity"
+        );
+    }
+    Ok(captures)
+}
+
+mod compact_proof_pin {
+    use crate::model::IndexPin;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(pin: &IndexPin, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&format!(
+            "pin:v1:{}:{}",
+            pin.index_generation, pin.index_revision
+        ))
+    }
+
+    pub fn parse(text: &str) -> anyhow::Result<IndexPin> {
+        let fields: Vec<_> = text.split(':').collect();
+        anyhow::ensure!(
+            fields.len() == 4 && fields[0] == "pin" && fields[1] == "v1",
+            "proof pin syntax"
+        );
+        let pin: IndexPin = serde_json::from_value(serde_json::json!({
+            "indexGeneration": fields[2], "indexRevision": fields[3].parse::<u64>()?,
+        }))?;
+        anyhow::ensure!(
+            text == format!("pin:v1:{}:{}", pin.index_generation, pin.index_revision),
+            "noncanonical proof pin"
+        );
+        Ok(pin)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<IndexPin, D::Error> {
+        parse(&String::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
+}
+
+fn proof_path(name: &str) -> Result<std::path::PathBuf> {
+    checked_proof_path(name, std::env::var_os(name))
+}
+
+fn checked_proof_path(name: &str, value: Option<std::ffi::OsString>) -> Result<std::path::PathBuf> {
+    let path = std::path::PathBuf::from(value.ok_or_else(|| anyhow!("missing explicit {name}"))?);
+    anyhow::ensure!(path.is_absolute(), "{name} must be absolute");
+    Ok(path)
+}
+
+fn proof_topology(home: &Path) -> crate::store::topology::TopologyRoots {
+    #[cfg(target_os = "macos")]
+    let (cache, data) = (
+        home.join("Library/Caches/dev.squashmerge.trellis"),
+        home.join("Library/Application Support/dev.squashmerge.trellis"),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (cache, data) = (
+        home.join(".cache/trellis"),
+        home.join(".local/share/trellis"),
+    );
+    crate::store::topology::TopologyRoots::isolated_for_tests(cache, data)
+}
+
+fn proof_store(binding: &CompactProofBinding) -> Result<Store> {
+    use crate::store::topology::WorkspaceIdentity;
+    let roots = proof_topology(&binding.home);
+    let identity =
+        WorkspaceIdentity::discover_unattached(Some(&binding.workspace), &binding.workspace)?;
+    anyhow::ensure!(
+        roots.index_db(&identity) == binding.index_db,
+        "explicit proof index does not match HOME/workspace topology"
+    );
+    Store::compact_proof_readonly(roots, identity)
+}
+
+/// Resolve the run's own durable publication, never today's HEAD. The preserved producer
+/// record, durable request result, selected batch and descriptor generation must all agree.
+pub fn compact_join_pin_from_env() -> Result<CompactProofBinding> {
+    use crate::store::{
+        producer_state::{RunState, StateDir},
+        topology::WorkspaceIdentity,
+    };
+    use rusqlite::OpenFlags;
+    let workspace = std::fs::canonicalize(proof_path("TRELLIS_1663_WORKSPACE")?)?;
+    let home = std::fs::canonicalize(proof_path("TRELLIS_1663_HOME")?)?;
+    anyhow::ensure!(
+        home.parent().is_some() && !workspace.starts_with(&home),
+        "invalid private topology"
+    );
+    let producer = std::env::var("TRELLIS_1663_PRODUCER")?;
+    anyhow::ensure!(!producer.is_empty(), "missing producer");
+    let reply: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(proof_path("TRELLIS_1663_RUN_JSON")?)?)?;
+    let run_id = reply["runId"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing runId"))?;
+    anyhow::ensure!(
+        reply["state"] == "done" && reply["outcome"] == "imported",
+        "unsuccessful proof run"
+    );
+    let roots = proof_topology(&home);
+    let identity = WorkspaceIdentity::discover_unattached(Some(&workspace), &workspace)?;
+    let _guard = roots.index_use_existing(&identity)?;
+    let state = StateDir::existing(&roots, &identity)?
+        .ok_or_else(|| anyhow!("missing preserved run state"))?;
+    let record = state
+        .read_run_record(run_id)?
+        .ok_or_else(|| anyhow!("missing preserved run"))?;
+    anyhow::ensure!(
+        record.state == RunState::Done
+            && record.outcome.as_deref() == Some("imported")
+            && record.finished_at.is_some()
+            && record.producer == producer
+            && record.run_id == run_id,
+        "preserved run binding"
+    );
+    let request_id = record
+        .request_id
+        .ok_or_else(|| anyhow!("missing requestId"))?;
+    if let Some(id) = reply
+        .pointer("/import/requestId")
+        .or_else(|| reply.get("requestId"))
+    {
+        anyhow::ensure!(id.as_str() == Some(&request_id), "run/request mismatch");
+    }
+    let queue = Connection::open_with_flags(
+        roots.requests_db(&identity),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let (generation, revision): (String, i64) = queue.query_row(
+        "SELECT result_generation,result_revision FROM requests WHERE id=?1 AND state='done' AND request_kind='semanticImport' AND error_code IS NULL",
+        [&request_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let pin = crate::model::IndexPin {
+        index_generation: generation.parse()?,
+        index_revision: u64::try_from(revision)?,
+    };
+    if let Some(expected) = reply.pointer("/import/publishedRevision") {
+        anyhow::ensure!(
+            serde_json::from_value::<crate::model::IndexPin>(expected.clone())? == pin,
+            "request/publication mismatch"
+        );
+    }
+    let mut binding = CompactProofBinding {
+        workspace,
+        home,
+        index_db: roots.index_db(&identity),
+        published_revision: pin,
+        captured_pin: pin,
+        published_native_revision: String::new(),
+        producer,
+        run_id: run_id.into(),
+        request_id,
+        batch_id: 0,
+        descriptor_sha256: String::new(),
+        captures: vec![],
+    };
+    let store = proof_store(&binding)?;
+    store.with_compact_proof(pin, &binding.producer.clone(), |reader, rows| {
+        let (bytes, sha) = rows.descriptor()?;
+        let descriptor = Descriptor::parse_admitted(&bytes, &sha, &BatchLimits::PRODUCTION)?;
+        descriptor.check_artifacts(&BatchLimits::PRODUCTION)?;
+        descriptor.check_pages(&BatchLimits::PRODUCTION)?;
+        anyhow::ensure!(
+            scip_raw::sha(&bytes) == sha
+                && descriptor.delta.is_none()
+                && descriptor.producer.name == binding.producer
+                && descriptor.source_revision == record.source_revision
+                && descriptor
+                    .generation
+                    .as_ref()
+                    .is_some_and(|g| g.generation_id == binding.run_id),
+            "selected FULL/run/source binding"
+        );
+        binding.batch_id = rows.batch_id();
+        binding.published_native_revision = reader.header()?.revision.id;
+        binding.captured_pin = rows.captured_pin();
+        binding.descriptor_sha256 = sha;
+        binding.captures = proof_capture_keys(rows, &descriptor)?;
+        anyhow::ensure!(
+            !binding.captures.is_empty()
+                && binding.captures.len() == descriptor.artifacts.len()
+                && binding
+                    .captures
+                    .iter()
+                    .zip(&descriptor.artifacts)
+                    .all(|(c, a)| c.ordinal == a.ordinal
+                        && c.artifact_hash == a.sha256
+                        && c.byte_length == a.byte_length),
+            "selected capture inventory"
+        );
+        Ok(())
+    })?;
+    Ok(binding)
+}
+
+fn proof_write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
+    use std::io::Write;
+    let bytes = serde_json::to_vec_pretty(value)?;
+    if path.exists() {
+        anyhow::ensure!(
+            std::fs::read(path)? == bytes,
+            "conflicting proof evidence {}",
+            path.display()
+        );
+        return Ok(());
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(&bytes)?;
+    Ok(())
+}
+
+/// Export original BLOBs through incremental retained reads and source bytes through the
+/// captured native reader. Workspace files and producer scratch never supply proof bytes.
+pub fn compact_join_export_from_env() -> Result<CompactProofBinding> {
+    let binding: CompactProofBinding =
+        serde_json::from_slice(&std::fs::read(proof_path("TRELLIS_1663_BINDING")?)?)?;
+    anyhow::ensure!(binding == compact_join_pin_from_env()?, "selection changed");
+    anyhow::ensure!(
+        proof_path("TRELLIS_1663_INDEX_DB")? == binding.index_db,
+        "explicit index mismatch"
+    );
+    let expected_pin = compact_proof_pin::parse(&std::env::var("TRELLIS_1663_PIN")?)?;
+    anyhow::ensure!(
+        expected_pin == binding.published_revision,
+        "explicit pin mismatch"
+    );
+    let bundle = proof_path("TRELLIS_1663_BUNDLE")?;
+    let store = proof_store(&binding)?;
+    compact_join_export_selection(&store, &binding, &bundle)?;
+    let (roots, identity) = store.state_topology();
+    let state = crate::store::producer_state::StateDir::existing(roots, identity)?
+        .ok_or_else(|| anyhow!("missing original run state"))?;
+    let record = state
+        .read_run_record(&binding.run_id)?
+        .ok_or_else(|| anyhow!("missing original run record"))?;
+    proof_write_json(&bundle.join("run.json"), &record)?;
+    Ok(binding)
+}
+
+fn compact_join_export_selection(
+    store: &Store,
+    binding: &CompactProofBinding,
+    bundle: &Path,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    std::fs::create_dir(bundle)?;
+    std::fs::create_dir(bundle.join("sources"))?;
+    store.with_compact_proof(binding.published_revision, &binding.producer, |_, rows| {
+        anyhow::ensure!(
+            rows.batch_id() == binding.batch_id,
+            "selected batch changed"
+        );
+        let (bytes, sha) = rows.descriptor()?;
+        anyhow::ensure!(
+            sha == binding.descriptor_sha256 && scip_raw::sha(&bytes) == sha,
+            "descriptor digest"
+        );
+        let descriptor = Descriptor::parse_admitted(&bytes, &sha, &BatchLimits::PRODUCTION)?;
+        descriptor.check_artifacts(&BatchLimits::PRODUCTION)?;
+        anyhow::ensure!(
+            descriptor.producer.name == binding.producer,
+            "selected producer binding"
+        );
+        anyhow::ensure!(
+            proof_capture_keys(rows, &descriptor)? == binding.captures,
+            "selected capture keys changed"
+        );
+        anyhow::ensure!(
+            descriptor.artifacts.len() == binding.captures.len(),
+            "capture completion"
+        );
+        std::fs::write(bundle.join("descriptor.json"), bytes)?;
+        for capture in &binding.captures {
+            anyhow::ensure!(
+                descriptor
+                    .artifacts
+                    .iter()
+                    .any(|entry| entry.ordinal == capture.ordinal
+                        && entry.sha256 == capture.artifact_hash
+                        && entry.byte_length == capture.byte_length),
+                "capture identity"
+            );
+            let mut file = std::fs::File::create(bundle.join(format!("{}.scip", capture.ordinal)))?;
+            let mut offset = 0;
+            let mut digest = Sha256::new();
+            let mut buffer = vec![0; 1 << 20];
+            loop {
+                let count = rows.read_capture(capture.capture_id, offset, &mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                file.write_all(&buffer[..count])?;
+                digest.update(&buffer[..count]);
+                offset += count as u64;
+                anyhow::ensure!(offset <= capture.byte_length, "stored capture grew");
+            }
+            anyhow::ensure!(
+                offset == capture.byte_length
+                    && hex::encode(digest.finalize()) == capture.artifact_hash,
+                "stored capture length/digest"
+            );
+            let mut documents =
+                std::fs::File::create(bundle.join(format!("{}.documents.jsonl", capture.ordinal)))?;
+            let mut proofs =
+                std::fs::File::create(bundle.join(format!("{}.proofs.jsonl", capture.ordinal)))?;
+            let mut sharing =
+                std::fs::File::create(bundle.join(format!("{}.sharing.jsonl", capture.ordinal)))?;
+            let mut owners =
+                std::fs::File::create(bundle.join(format!("{}.owners.jsonl", capture.ordinal)))?;
+            rows.compact_inventory(capture.capture_id, |kind, row| {
+                let output = match kind {
+                    "documents" => &mut documents,
+                    "proofs" => &mut proofs,
+                    "sharing" => &mut sharing,
+                    "owners" => &mut owners,
+                    _ => unreachable!(),
+                };
+                serde_json::to_writer(&mut *output, &row)?;
+                output.write_all(b"\n")?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })?;
+    store.with_native_reader(binding.captured_pin, |reader| {
+        let (toolchain, config, dependencies) = reader.retained_components()?;
+        proof_write_json(&bundle.join("native-config.json"), &config)?;
+        proof_write_json(
+            &bundle.join("native-environment.json"),
+            &serde_json::json!({
+                "toolchain": toolchain, "dependencies": dependencies,
+                "capturedPin": binding.captured_pin,
+                "publishedNativeRevision": binding.published_native_revision,
+            }),
+        )?;
+        let mut output = std::fs::File::create(bundle.join("sources.jsonl"))?;
+        let mut inventory = reader.inventory()?;
+        while let Some(document) = inventory.next_document()? {
+            let bytes = reader.source_bytes(&document)?;
+            let sha = scip_raw::sha(&bytes);
+            anyhow::ensure!(
+                sha == document.content_hash && bytes.len() == document.byte_length,
+                "captured source length/digest"
+            );
+            let path = bundle.join("sources").join(&sha);
+            if !path.exists() {
+                std::fs::write(path, &bytes)?;
+            }
+            serde_json::to_writer(
+                &mut output,
+                &serde_json::json!({
+                    "document": document, "storedSha256": sha,
+                }),
+            )?;
+            output.write_all(b"\n")?;
+        }
+        Ok(())
+    })?;
+    proof_write_json(&bundle.join("selection.json"), &binding)?;
+    Ok(())
+}
+
+/// Deterministic fixtures use the same selected-BLOB exporter and comparator as external
+/// acquisitions, without process-global environment changes or a live workspace read.
+pub fn compact_join_prove_selected(
+    store: &Store,
+    pin: crate::model::IndexPin,
+    producer: &str,
+    bundle: &Path,
+) -> Result<serde_json::Value> {
+    let (roots, identity) = store.state_topology();
+    let mut binding = CompactProofBinding {
+        workspace: identity.root.clone(),
+        home: roots.cache.clone(),
+        index_db: roots.index_db(identity),
+        published_revision: pin,
+        captured_pin: pin,
+        published_native_revision: String::new(),
+        producer: producer.to_owned(),
+        run_id: "deterministic-fixture".into(),
+        request_id: "deterministic-fixture".into(),
+        batch_id: 0,
+        descriptor_sha256: String::new(),
+        captures: vec![],
+    };
+    store.with_compact_proof(pin, producer, |reader, rows| {
+        binding.batch_id = rows.batch_id();
+        binding.captured_pin = rows.captured_pin();
+        binding.published_native_revision = reader.header()?.revision.id;
+        let (bytes, sha) = rows.descriptor()?;
+        let descriptor = Descriptor::parse_admitted(&bytes, &sha, &BatchLimits::PRODUCTION)?;
+        binding.captures = proof_capture_keys(rows, &descriptor)?;
+        binding.descriptor_sha256 = sha;
+        Ok(())
+    })?;
+    compact_join_export_selection(store, &binding, bundle)?;
+    compact_join_compare_bundle(bundle)
+}
+
+pub fn compact_join_prove_bound_selection(
+    binding: &CompactProofBinding,
+    bundle: &Path,
+) -> Result<serde_json::Value> {
+    let store = proof_store(binding)?;
+    if bundle.exists() {
+        let prior: CompactProofBinding =
+            serde_json::from_slice(&std::fs::read(bundle.join("selection.json"))?)?;
+        anyhow::ensure!(&prior == binding, "producer proof selection changed");
+    } else {
+        compact_join_export_selection(&store, binding, bundle)?;
+    }
+    let (roots, identity) = store.state_topology();
+    let state = crate::store::producer_state::StateDir::existing(roots, identity)?
+        .ok_or_else(|| anyhow!("missing original run state"))?;
+    let record = state
+        .read_run_record(&binding.run_id)?
+        .ok_or_else(|| anyhow!("missing original run record"))?;
+    proof_write_json(&bundle.join("run.json"), &record)?;
+    let result = compact_join_compare_bundle(bundle)?;
+    if binding.producer == "scip-java" {
+        compact_join_java_observation(binding, bundle, &result)?;
+    }
+    if binding.producer == "rust-analyzer" {
+        compact_join_rust_ownership(bundle)?;
+    }
+    Ok(result)
+}
+
+fn proof_lines(path: &Path, mut each: impl FnMut(serde_json::Value) -> Result<()>) -> Result<()> {
+    use std::io::BufRead;
+    for line in std::io::BufReader::new(std::fs::File::open(path)?).lines() {
+        each(serde_json::from_str(&line?)?)?;
+    }
+    Ok(())
+}
+
+fn proof_equal_query(left: &Connection, right: &Connection, sql: &str, class: &str) -> Result<u64> {
+    let mut a = left.prepare(sql)?;
+    let mut b = right.prepare(sql)?;
+    let columns = a.column_count();
+    anyhow::ensure!(columns == b.column_count(), "proof query shape");
+    let mut a = a.query([])?;
+    let mut b = b.query([])?;
+    let mut count = 0;
+    loop {
+        match (a.next()?, b.next()?) {
+            (None, None) => return Ok(count),
+            (Some(a), Some(b)) => {
+                for column in 0..columns {
+                    let a = a.get_ref(column)?;
+                    let b = b.get_ref(column)?;
+                    anyhow::ensure!(a == b, "compact proof {class}: row {count} column {column}");
+                }
+            }
+            _ => return Err(anyhow!("compact proof {class}: row count after {count}")),
+        }
+        count += 1;
+    }
+}
+
+fn proof_published_rows(conn: &Connection, ordinal: u32, path: &Path, sql: &str) -> Result<u64> {
+    let mut statement = conn.prepare(sql)?;
+    let mut rows = statement.query([ordinal])?;
+    let mut count = 0;
+    proof_lines(path, |expected| {
+        let actual = rows
+            .next()?
+            .ok_or_else(|| anyhow!("missing published proof row {count}"))?;
+        let actual: serde_json::Value = serde_json::from_str(actual.get_ref(0)?.as_str()?)?;
+        anyhow::ensure!(
+            actual == expected,
+            "published proof mismatch {} row {count}",
+            path.display()
+        );
+        count += 1;
+        Ok(())
+    })?;
+    anyhow::ensure!(
+        rows.next()?.is_none(),
+        "extra published proof row {}",
+        path.display()
+    );
+    Ok(count)
+}
+
+/// Independent prospective-skip reference over the original BLOB, including an entirely
+/// inactive artifact. Its counters belong to this optional proof scan, not required admission.
+fn proof_removed_presence(
+    file: &Path,
+    length: u64,
+    artifact: &scip_raw::AuthenticatedArtifact<'_>,
+    ranges: &scip_raw::DocumentRanges<'_>,
+    limits: &BatchLimits,
+    cancel: &CancelFlag,
+) -> Result<serde_json::Value> {
+    use scip_raw::{ClaimSink, DocumentSource, UnitDocument};
+    struct Priors<'a> {
+        expected: std::vec::IntoIter<(&'a scip_raw::DocumentSpan, Option<&'a [String]>)>,
+        owners: u64,
+        nonempty: u64,
+        empty: u64,
+        unknown: u64,
+    }
+    impl ClaimSink for Priors<'_> {
+        fn begin_document(
+            &mut self,
+            _: &UnitDocument<'_>,
+        ) -> std::result::Result<(), ScipCaptureError> {
+            Err(ScipCaptureError::InvalidArtifact(
+                "skip authored a document".into(),
+            ))
+        }
+        fn claim(&mut self, _: CapturedClaim) -> std::result::Result<(), ScipCaptureError> {
+            Err(ScipCaptureError::InvalidArtifact(
+                "skip authored a claim".into(),
+            ))
+        }
+        fn end_document(&mut self) -> std::result::Result<(), ScipCaptureError> {
+            Err(ScipCaptureError::InvalidArtifact(
+                "skip ended a document".into(),
+            ))
+        }
+        fn skipped_document(
+            &mut self,
+            actual: Option<&[String]>,
+        ) -> std::result::Result<(), ScipCaptureError> {
+            let (span, expected) = self.expected.next().ok_or_else(|| {
+                ScipCaptureError::InvalidArtifact("extra removed-owner callback".into())
+            })?;
+            if actual != expected {
+                return Err(ScipCaptureError::InvalidArtifact(format!(
+                    "removed_old_presence at document {}",
+                    span.document_ordinal,
+                )));
+            }
+            self.owners += 1;
+            match actual {
+                None => self.unknown += 1,
+                Some([]) => self.empty += 1,
+                Some(_) => self.nonempty += 1,
+            }
+            Ok(())
+        }
+    }
+    let expected: Vec<_> = ranges.skipped_priors().collect();
+    let mut resolved = 0;
+    let mut resolve = |path: &str,
+                       language: &str|
+     -> std::result::Result<DocumentSource<'static>, ScipCaptureError> {
+        let (span, _) = expected
+            .get(resolved)
+            .ok_or_else(|| ScipCaptureError::InvalidArtifact("extra removed owner".into()))?;
+        if span.relative_path != path || span.language != language {
+            return Err(ScipCaptureError::InvalidArtifact(
+                "removed-owner ordinal/identity".into(),
+            ));
+        }
+        resolved += 1;
+        Err(ScipCaptureError::Skip)
+    };
+    let mut sink = Priors {
+        expected: expected.clone().into_iter(),
+        owners: 0,
+        nonempty: 0,
+        empty: 0,
+        unknown: 0,
+    };
+    let context = scip_raw::AuthenticatedArtifact {
+        assigned_documents: 0,
+        ..*artifact
+    };
+    let mut counters = BatchCounters::default();
+    let summary = scip_raw::decode_streaming(
+        std::fs::File::open(file)?,
+        length,
+        &context,
+        &mut resolve,
+        &mut counters,
+        limits,
+        &mut sink,
+        cancel,
+    )?;
+    anyhow::ensure!(
+        summary.documents == 0
+            && resolved == expected.len()
+            && sink.owners as usize == expected.len()
+            && sink.expected.next().is_none(),
+        "missing removed_old_presence callbacks"
+    );
+    Ok(serde_json::json!({
+        "owners": sink.owners, "knownNonempty": sink.nonempty,
+        "knownEmpty": sink.empty, "identityOnlyUnknown": sink.unknown,
+        "optionalReferenceWireFields": counters.wire_fields,
+        "optionalReferenceCandidates": counters.candidates,
+        "assignedDocuments": 0,
+    }))
+}
+
+/// Exact pre-dedup comparison, followed by independent production insertion and published
+/// ownership checks. Only one document and one compared SQLite row are live at a time.
+pub fn compact_join_compare_bundle(bundle: &Path) -> Result<serde_json::Value> {
+    let result = compact_join_compare_bundle_inner(bundle);
+    if let Err(error) = &result {
+        let message = format!("{error:#}");
+        proof_write_json(
+            &bundle.join("mismatch.json"),
+            &serde_json::json!({
+                "result": "failed", "length": message.len(),
+                "sha256": scip_raw::sha(message.as_bytes()),
+                "excerptHex": hex::encode(&message.as_bytes()[..message.len().min(128)]),
+            }),
+        )?;
+    }
+    result
+}
+
+fn compact_join_compare_bundle_inner(bundle: &Path) -> Result<serde_json::Value> {
+    use crate::scip_raw::{AuthenticatedArtifact, DocumentSource};
+    use crate::store::staging::CompactProofSink;
+    use rusqlite::params;
+    use std::{
+        borrow::Cow,
+        sync::{Arc, atomic::AtomicBool},
+    };
+    let binding: CompactProofBinding =
+        serde_json::from_slice(&std::fs::read(bundle.join("selection.json"))?)?;
+    let descriptor_bytes = std::fs::read(bundle.join("descriptor.json"))?;
+    anyhow::ensure!(
+        scip_raw::sha(&descriptor_bytes) == binding.descriptor_sha256,
+        "bundle descriptor identity"
+    );
+    let limits = BatchLimits::PRODUCTION;
+    let descriptor =
+        Descriptor::parse_admitted(&descriptor_bytes, &binding.descriptor_sha256, &limits)?;
+    descriptor.check_artifacts(&limits)?;
+    descriptor.check_pages(&limits)?;
+    let producer = descriptor.check_producer()?;
+    let config: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(bundle.join("native-config.json"))?)?;
+    let roots = scip_raw::ModuleRoots::from_native_config(&config);
+    let mut cargo = scip_raw::CargoTargetsBuilder::from_native_config(&config);
+    let id = NEXT_STAGE.fetch_add(1, Ordering::Relaxed).to_string();
+    let mut whole_stage = Stage::create(bundle, "whole", &id)?;
+    let mut range_stage = Stage::create(bundle, "range", &id)?;
+    let whole_budget = whole_stage.budget(&limits);
+    let range_budget = range_stage.budget(&limits);
+    let whole = whole_stage.conn()?;
+    let ranged = range_stage.conn()?;
+    for conn in [whole, ranged] {
+        conn.execute_batch("CREATE TABLE compact_sources(language TEXT NOT NULL,path TEXT NOT NULL,sha256 TEXT NOT NULL,PRIMARY KEY(language,path)) WITHOUT ROWID")?;
+    }
+    let mut source_count = 0i64;
+    let mut source_order = super::descriptor::RowOrder::source();
+    let mut source_hasher = SourceManifestHasher::new(&descriptor.source_set.id);
+    proof_lines(&bundle.join("sources.jsonl"), |row| {
+        let document: native::Document = serde_json::from_value(row["document"].clone())?;
+        anyhow::ensure!(
+            document.key.source_set_id == descriptor.source_set.id
+                && document.revision_id == descriptor.source_revision,
+            "captured source identity"
+        );
+        source_order.push(&document.key.language, &document.key.path)?;
+        source_hasher.push(
+            &document.key.language,
+            &document.key.path,
+            &document.content_hash,
+        );
+        let sha = row["storedSha256"]
+            .as_str()
+            .ok_or_else(|| anyhow!("missing stored source digest"))?;
+        anyhow::ensure!(
+            sha == document.content_hash,
+            "captured source digest binding"
+        );
+        anyhow::ensure!(
+            sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "stored source digest syntax"
+        );
+        if document.key.language == "rust" {
+            let bytes = std::fs::read(bundle.join("sources").join(sha))?;
+            anyhow::ensure!(scip_raw::sha(&bytes) == sha, "stored source bytes");
+            cargo.add_document(&document.key.path, &bytes);
+        }
+        for conn in [whole, ranged] {
+            conn.execute(
+                "INSERT INTO sources VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    source_count,
+                    document.key.language,
+                    document.key.path,
+                    document.content_hash,
+                    i64::try_from(document.byte_length)?,
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO compact_sources VALUES(?1,?2,?3)",
+                params![document.key.language, document.key.path, sha],
+            )?;
+        }
+        source_count += 1;
+        anyhow::ensure!(
+            source_count as u64 <= limits.source_documents,
+            "source inventory limit"
+        );
+        Ok(())
+    })?;
+    anyhow::ensure!(
+        source_count as u64 == descriptor.totals.source_documents
+            && source_hasher.finish() == descriptor.source_manifest_hash,
+        "captured source manifest closure"
+    );
+    let source = |language: &str, path: &str| -> Result<Vec<u8>> {
+        let sha: String = whole.query_row(
+            "SELECT sha256 FROM compact_sources WHERE language=?1 AND path=?2",
+            params![language, path],
+            |row| row.get(0),
+        )?;
+        let bytes = std::fs::read(bundle.join("sources").join(&sha))?;
+        anyhow::ensure!(scip_raw::sha(&bytes) == sha, "stored source bytes");
+        Ok(bytes)
+    };
+    let cargo = cargo.finish(&mut |path| source("rust", path))?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut whole_counters = BatchCounters::default();
+    let mut range_counters = BatchCounters::default();
+    let mut captures = vec![];
+    for capture in &binding.captures {
+        let entry = descriptor
+            .artifacts
+            .iter()
+            .find(|entry| entry.ordinal == capture.ordinal)
+            .ok_or_else(|| anyhow!("capture ordinal missing"))?;
+        anyhow::ensure!(
+            capture.byte_length == entry.byte_length && capture.artifact_hash == entry.sha256,
+            "capture descriptor identity"
+        );
+        for conn in [whole, ranged] {
+            conn.execute(
+                "INSERT INTO artifacts(ordinal,path,languages,sha256,byte_length) VALUES(?1,?2,?3,?4,?5)",
+                params![entry.ordinal,entry.relative_path,entry.languages_json(),entry.sha256,i64::try_from(entry.byte_length)?],
+            )?;
+        }
+        let mut documents = 0u64;
+        proof_lines(
+            &bundle.join(format!("{}.documents.jsonl", capture.ordinal)),
+            |row| {
+                for conn in [whole, ranged] {
+                    let source_ord: i64 = conn.query_row(
+                        "SELECT ord FROM sources WHERE language=?1 AND path=?2 AND content_hash=?3",
+                        params![
+                            row["language"].as_str(),
+                            row["path"].as_str(),
+                            row["sourceHash"].as_str()
+                        ],
+                        |row| row.get(0),
+                    )?;
+                    conn.execute(
+                        "INSERT INTO coverage(source_ord,artifact) VALUES(?1,?2)",
+                        params![source_ord, capture.ordinal],
+                    )?;
+                }
+                documents += 1;
+                Ok(())
+            },
+        )?;
+        anyhow::ensure!(
+            documents > 0 || descriptor.delta.is_some(),
+            "zero document stored FULL capture"
+        );
+        let artifact = AuthenticatedArtifact {
+            artifact_hash: &capture.artifact_hash,
+            producer_id: &producer.name,
+            producer_version: &producer.version,
+            source_set_id: &descriptor.source_set.id,
+            source_revision: &descriptor.source_revision,
+            position_encoding: producer.position_encoding,
+            protocol_version: descriptor.metadata.protocol_version,
+            text_document_encoding: descriptor.metadata.text_document_encoding,
+            project_root_uri: &descriptor.metadata.project_root,
+            module_roots: &roots,
+            cargo_targets: &cargo,
+            assigned_documents: documents,
+        };
+        let mut resolve = |path: &str, raw_language: &str| {
+            let assigned = crate::store::staging::lookup_assigned(whole, capture.ordinal, path)
+                .map_err(|error| ScipCaptureError::InvalidArtifact(error.to_string()))?
+                .ok_or_else(|| ScipCaptureError::InvalidArtifact("unlisted document".into()))?;
+            scip_raw::bind_document_language(
+                raw_language,
+                &assigned.language,
+                &producer.languages,
+            )?;
+            let bytes = source(&assigned.language, path)
+                .map_err(|_| ScipCaptureError::InvalidArtifact("stored source read".into()))?;
+            Ok(DocumentSource {
+                language: assigned.language,
+                bytes: Cow::Owned(bytes),
+                content_hash: assigned.content_hash,
+            })
+        };
+        let file = bundle.join(format!("{}.scip", capture.ordinal));
+        // Hash acquisition BLOBs in bounded chunks, independently of the document walk.
+        let mut digest = sha2::Sha256::default();
+        let length = std::io::copy(
+            &mut std::fs::File::open(&file)?,
+            &mut digest_writer::HashWriter(&mut digest),
+        )?;
+        use sha2::Digest;
+        anyhow::ensure!(
+            length == capture.byte_length
+                && hex::encode(digest.finalize()) == capture.artifact_hash,
+            "bundle BLOB identity"
+        );
+        let mut sink = CompactProofSink::new(whole, &whole_budget, capture.ordinal, None)?;
+        let decoded = scip_raw::decode_document_ranges(
+            std::fs::File::open(&file)?,
+            capture.byte_length,
+            &artifact,
+            &mut resolve,
+            &mut whole_counters,
+            &limits,
+            &mut sink,
+            &cancel,
+        );
+        let ranges = decoded.map_err(|error| sink.take_fault().unwrap_or_else(|| error.into()))?;
+        let (whole_totals, events, rolling) = sink.finish()?;
+        let mut sink = CompactProofSink::new(ranged, &range_budget, capture.ordinal, Some(whole))?;
+        ranges
+            .replay(
+                &mut std::fs::File::open(&file)?,
+                &mut resolve,
+                &mut range_counters,
+                &mut sink,
+                &cancel,
+            )
+            .map_err(|error| sink.take_fault().unwrap_or_else(|| error.into()))?;
+        let (range_totals, range_events, range_rolling) = sink.finish()?;
+        anyhow::ensure!(
+            whole_totals == range_totals && events == range_events && rolling == range_rolling,
+            "aggregate completion"
+        );
+        let removed_presence = proof_removed_presence(
+            &file,
+            capture.byte_length,
+            &artifact,
+            &ranges,
+            &limits,
+            &cancel,
+        )?;
+        proof_published_rows(
+            whole,
+            capture.ordinal,
+            &bundle.join(format!("{}.documents.jsonl", capture.ordinal)),
+            "SELECT json_object('language',s.language,'path',s.path,'sourceHash',s.content_hash,'wireDigest',d.wire_digest,'capped',d.capped) FROM documents d JOIN sources s ON s.ord=d.source_ord WHERE d.artifact=?1 ORDER BY s.language,s.path",
+        )?;
+        let published_proofs = proof_published_rows(
+            whole,
+            capture.ordinal,
+            &bundle.join(format!("{}.proofs.jsonl", capture.ordinal)),
+            "SELECT json_object('proofId',c.proof_id,'kind',c.record_kind,'factDigest',c.fact_digest,'language',s.language,'path',s.path) FROM claims c JOIN sources s ON s.ord=c.source_ord WHERE c.artifact=?1 ORDER BY c.proof_id",
+        )?;
+        let owners = proof_published_rows(
+            whole,
+            capture.ordinal,
+            &bundle.join(format!("{}.owners.jsonl", capture.ordinal)),
+            "SELECT json_object('language',s.language,'path',s.path) FROM documents d JOIN sources s ON s.ord=d.source_ord WHERE d.artifact=?1 ORDER BY s.language,s.path",
+        )?;
+        let shared = proof_published_rows(
+            whole,
+            capture.ordinal,
+            &bundle.join(format!("{}.sharing.jsonl", capture.ordinal)),
+            "SELECT json_object('symbol',c.symbol,'scope',CASE WHEN substr(c.symbol,1,6)='local ' THEN '' ELSE COALESCE(r.path,'') END,'language',s.language,'path',s.path,'factDigest',c.fact_digest) FROM claims c JOIN sources s ON s.ord=c.source_ord LEFT JOIN sources r ON r.ord=c.target_root WHERE c.artifact=?1 AND c.presence=2 AND c.symbol IS NOT NULL AND (EXISTS(SELECT 1 FROM info_keys k WHERE k.artifact=c.artifact AND k.symbol=c.symbol AND k.scope=CASE WHEN substr(c.symbol,1,6)='local ' THEN c.source_ord ELSE COALESCE(c.target_root,-1) END AND k.claims>1) OR EXISTS(SELECT 1 FROM info_symbols i WHERE i.artifact=c.artifact AND i.symbol=c.symbol AND i.global>0 AND i.total>1)) ORDER BY c.symbol,CASE WHEN substr(c.symbol,1,6)='local ' THEN '' ELSE COALESCE(r.path,'') END,s.language,s.path,c.fact_digest",
+        )?;
+        let spans: Vec<_> = ranges
+            .skipped_priors()
+            .map(|(span, prior)| {
+                let mut value = serde_json::to_value(span).expect("document span serialization");
+                value["cargoTarget"] = cargo
+                    .target_of(&span.relative_path)
+                    .map(CapturedScipFactV1::cargo_target_json)
+                    .unwrap_or(serde_json::Value::Null);
+                value["oldPresence"] = serde_json::to_value(prior).expect("presence serialization");
+                value
+            })
+            .collect();
+        proof_write_json(
+            &bundle.join(format!("{}.spans.json", capture.ordinal)),
+            &spans,
+        )?;
+        proof_write_json(
+            &bundle.join(format!("{}.context.json", capture.ordinal)),
+            &ranges.context_spans(),
+        )?;
+        captures.push(serde_json::json!({
+            "ordinal": capture.ordinal, "captureId": capture.capture_id,
+            "artifactHash": capture.artifact_hash, "byteLength": capture.byte_length,
+            "documents": documents, "preDedupEvents": events, "preDedupDigest": rolling,
+            "preDedupClaims": events - 2 * documents,
+            "distinctClaims": whole_totals.claims,
+            "externalSymbols": ranges.summary().external_symbols,
+            "relationships": ranges.summary().relationships,
+            "sharedWireDigest": ranges.shared_wire_digest(),
+            "rangeContextReservationBytes": ranges.context_reservation_bytes(),
+            "publishedProofs": published_proofs, "publishedSharedKeys": shared,
+            "publishedOwners": owners,
+            "removedOldPresence": removed_presence,
+        }));
+    }
+    anyhow::ensure!(
+        !captures.is_empty() || descriptor.delta.is_some() && descriptor.artifacts.is_empty(),
+        "zero FULL captures compared"
+    );
+    anyhow::ensure!(
+        whole_counters.wire_fields == range_counters.wire_fields
+            && whole_counters.candidates == range_counters.candidates,
+        "effective wire budget replay"
+    );
+    let mut aggregates = serde_json::Map::new();
+    for (table, order) in [
+        ("documents", "source_ord"),
+        ("claims", "claim_id"),
+        ("info_keys", "artifact,symbol,scope"),
+        ("info_symbols", "artifact,symbol"),
+        ("artifacts", "ordinal"),
+    ] {
+        let count = proof_equal_query(
+            whole,
+            ranged,
+            &format!("SELECT * FROM {table} ORDER BY {order}"),
+            table,
+        )?;
+        aggregates.insert(table.into(), count.into());
+    }
+    // Independent aggregate oracle over the canonical winners, rather than comparing two
+    // copies of the insertion sink's incremented counters alone.
+    for (table, aggregate) in [
+        (
+            "info_keys",
+            "SELECT artifact,symbol,CASE WHEN substr(symbol,1,6)='local ' THEN source_ord ELSE COALESCE(target_root,-1) END,count(*) FROM claims WHERE presence=2 AND symbol IS NOT NULL GROUP BY 1,2,3",
+        ),
+        (
+            "info_symbols",
+            "SELECT artifact,symbol,sum(target_root IS NULL),count(*) FROM claims WHERE presence=2 AND symbol IS NOT NULL AND substr(symbol,1,6)<>'local ' GROUP BY 1,2",
+        ),
+    ] {
+        let mismatch: bool = whole.query_row(
+            &format!("SELECT EXISTS(SELECT * FROM {table} EXCEPT {aggregate}) OR EXISTS({aggregate} EXCEPT SELECT * FROM {table})"),
+            [], |row| row.get(0),
+        )?;
+        anyhow::ensure!(!mismatch, "independent {table} aggregate mismatch");
+    }
+    let (winner_bytes, presence_postings, distinct_symbols): (i64, i64, i64) = whole.query_row(
+        "SELECT COALESCE(sum(length(canonical_bytes)),0),COALESCE(sum(presence<>0),0),count(DISTINCT symbol) FROM claims",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let symbol_key_bytes: i64 = whole.query_row(
+        "SELECT COALESCE(sum(length(CAST(symbol AS BLOB))),0) FROM info_keys",
+        [],
+        |row| row.get(0),
+    )?;
+    let result = serde_json::json!({
+        "result": "passed", "captures": captures, "aggregates": aggregates,
+        "selectionKind": if descriptor.delta.is_some() { "delta-own" } else { "full" },
+        "sourceDocuments": source_count,
+        "wireFields": whole_counters.wire_fields, "candidates": whole_counters.candidates,
+        "sizingInputs": {
+            "kind": "observed input dimensions, not compact-store size or high-water",
+            "canonicalWinnerBytes": winner_bytes,
+            "presencePostings": presence_postings, "distinctSymbols": distinct_symbols,
+            "informationSymbolKeyUtf8Bytes": symbol_key_bytes,
+            "nativeConfigBytes": std::fs::metadata(bundle.join("native-config.json"))?.len(),
+            "artifactBytes": binding.captures.iter().map(|capture| capture.byte_length).sum::<u64>(),
+        },
+    });
+    proof_write_json(&bundle.join("comparison.json"), &result)?;
+    Ok(result)
+}
+
+mod digest_writer {
+    use sha2::Digest;
+    pub(super) struct HashWriter<'a>(pub &'a mut sha2::Sha256);
+    impl std::io::Write for HashWriter<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "explicit exported stored FULL bundle required"]
+fn compact_join_1663_compare_stored_bundle() {
+    let bundle = proof_path("TRELLIS_1663_BUNDLE").unwrap();
+    let binding: CompactProofBinding =
+        serde_json::from_slice(&std::fs::read(bundle.join("selection.json")).unwrap()).unwrap();
+    assert_eq!(
+        proof_path("TRELLIS_1663_INDEX_DB").unwrap(),
+        binding.index_db
+    );
+    assert_eq!(
+        compact_proof_pin::parse(&std::env::var("TRELLIS_1663_PIN").unwrap()).unwrap(),
+        binding.published_revision
+    );
+    assert_eq!(
+        serde_json::from_slice::<CompactProofBinding>(
+            &std::fs::read(proof_path("TRELLIS_1663_BINDING").unwrap()).unwrap(),
+        )
+        .unwrap(),
+        binding
+    );
+    assert_eq!(binding, compact_join_pin_from_env().unwrap());
+    let compared = compact_join_compare_bundle(&bundle).unwrap();
+    if binding.producer == "scip-java" {
+        compact_join_java_observation(&binding, &bundle, &compared).unwrap();
+    }
+    if binding.producer == "rust-analyzer" {
+        compact_join_rust_ownership(&bundle).unwrap();
+    }
+}
+
+pub fn compact_join_rust_ownership(bundle: &Path) -> Result<()> {
+    let record: crate::store::producer_state::RunRecord =
+        serde_json::from_slice(&std::fs::read(bundle.join("run.json"))?)?;
+    let binding: CompactProofBinding =
+        serde_json::from_slice(&std::fs::read(bundle.join("selection.json"))?)?;
+    let Some(nested) = record.nested_roots else {
+        // The ordinary Rust fixture has no nested workspace. A representative Trellis FULL
+        // and the nested selector require actual emission separately.
+        return Ok(());
+    };
+    if nested.roots.is_empty() {
+        return Ok(());
+    }
+    let mut ownership = vec![];
+    for root in nested.roots.iter().filter(|root| root.outcome == "emitted") {
+        anyhow::ensure!(root.documents > 0, "zero nested emission {}", root.path);
+        let mut documents = vec![];
+        for capture in &binding.captures {
+            let spans: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(
+                bundle.join(format!("{}.spans.json", capture.ordinal)),
+            )?)?;
+            for span in spans {
+                if span["relativePath"]
+                    .as_str()
+                    .is_some_and(|path| path.starts_with(&format!("{}/", root.path)))
+                {
+                    documents.push(serde_json::json!({
+                        "captureOrdinal": capture.ordinal, "artifactHash": capture.artifact_hash,
+                        "root": root.path, "rootKey": root.key, "span": span,
+                    }));
+                }
+            }
+        }
+        anyhow::ensure!(
+            documents.len() as u64 == root.documents,
+            "nested assigned range count {}",
+            root.path
+        );
+        ownership.push(serde_json::json!({"root": root.path, "key": root.key, "via": root.via, "documents": documents}));
+    }
+    anyhow::ensure!(
+        !ownership.is_empty(),
+        "nested directories without actual emitted owners do not prove nested decoding"
+    );
+    proof_write_json(&bundle.join("nested-ownership.json"), &ownership)
+}
+
+fn proof_file_identity(path: &Path) -> Result<(u64, String)> {
+    use sha2::Digest;
+    let mut digest = sha2::Sha256::new();
+    let length = std::io::copy(
+        &mut std::fs::File::open(path)?,
+        &mut digest_writer::HashWriter(&mut digest),
+    )?;
+    Ok((length, hex::encode(digest.finalize())))
+}
+
+/// Compiler shards are inputs to one stored aggregate, not independent authenticated captures.
+/// Link each final stored document to its original shard and pre-filter payload, and keep
+/// artifact-wide metadata/externals in their exact original wire order.
+pub fn compact_join_java_observation(
+    binding: &CompactProofBinding,
+    bundle: &Path,
+    compared: &serde_json::Value,
+) -> Result<()> {
+    let root = proof_path("TRELLIS_TEST_1663_JAVA_SHARDS")?.join(&binding.run_id);
+    anyhow::ensure!(
+        binding.captures.len() == 1,
+        "Java shard proof expects one stored aggregate"
+    );
+    let capture = &binding.captures[0];
+    let spans: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(
+        bundle.join(format!("{}.spans.json", capture.ordinal)),
+    )?)?;
+    let owners: BTreeMap<_, _> = spans
+        .iter()
+        .map(|span| {
+            (
+                span["relativePath"].as_str().unwrap().to_owned(),
+                span["wireDigest"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    anyhow::ensure!(
+        !owners.is_empty() && owners.len() == spans.len(),
+        "Java final owner inventory"
+    );
+    let mut matches = vec![];
+    let mut observations: Vec<_> = std::fs::read_dir(root)?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<_>>()?;
+    observations.sort();
+    for directory in observations {
+        let path = directory.join("observation.json");
+        let observation: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        anyhow::ensure!(
+            observation["runId"].as_str() == Some(&binding.run_id)
+                && observation["useId"].as_str()
+                    == directory.file_name().and_then(|name| name.to_str()),
+            "Java original run/use identity"
+        );
+        let shards = observation["shards"]
+            .as_array()
+            .ok_or_else(|| anyhow!("Java shards missing"))?;
+        anyhow::ensure!(
+            shards.len() >= 2,
+            "Java proof requires at least two actual compiler shards"
+        );
+        for item in shards
+            .iter()
+            .chain(std::iter::once(&observation["aggregate"]))
+        {
+            let name = item["file"]
+                .as_str()
+                .ok_or_else(|| anyhow!("missing observed file"))?;
+            anyhow::ensure!(
+                Path::new(name).file_name().and_then(|name| name.to_str()) == Some(name),
+                "observed file name"
+            );
+            let (length, sha) = proof_file_identity(&directory.join(name))?;
+            anyhow::ensure!(
+                item["byteLength"].as_u64() == Some(length)
+                    && item["sha256"].as_str() == Some(&sha),
+                "Java observed bytes changed"
+            );
+        }
+        let aggregate = &observation["aggregate"];
+        let kept: BTreeMap<_, _> = aggregate["documents"]
+            .as_array()
+            .ok_or_else(|| anyhow!("Java aggregate documents"))?
+            .iter()
+            .filter(|doc| doc["kept"] == true)
+            .map(|doc| {
+                (
+                    doc["path"].as_str().unwrap().to_owned(),
+                    doc["wireDigest"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        if kept != owners {
+            continue;
+        }
+        anyhow::ensure!(
+            aggregate["sharedWireDigest"] == compared["captures"][0]["sharedWireDigest"],
+            "Java metadata/external wire mismatch"
+        );
+        for (owner, digest) in &owners {
+            anyhow::ensure!(
+                shards.iter().any(
+                    |shard| shard["documents"].as_array().is_some_and(|docs| docs
+                        .iter()
+                        .any(|doc| doc["path"].as_str() == Some(owner)
+                            && doc["wireDigest"].as_str() == Some(digest)))
+                ),
+                "Java stored owner has no original compiler shard: {owner}"
+            );
+        }
+        matches.push(serde_json::json!({
+            "runId": binding.run_id, "useId": observation["useId"],
+            "compilerShards": shards.len(), "storedCaptures": 1,
+            "storedArtifactHash": capture.artifact_hash, "owners": owners.len(),
+            "aggregateSha256": aggregate["sha256"], "mismatches": 0,
+        }));
+    }
+    anyhow::ensure!(
+        matches.len() == 1,
+        "Java requires one exact original aggregate observation, got {}",
+        matches.len()
+    );
+    proof_write_json(&bundle.join("java-linkage.json"), &matches[0])
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "explicit private stored FULL selection required"]
+fn compact_join_1663_pin_selected_full() {
+    let binding = compact_join_pin_from_env().unwrap();
+    proof_write_json(&proof_path("TRELLIS_1663_BINDING").unwrap(), &binding).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn compact_join_1663_export_bindings() {
+    use crate::model::IndexPin;
+    assert!(checked_proof_path("workspace", None).is_err());
+    assert!(checked_proof_path("workspace", Some("relative".into())).is_err());
+    let temp = tempfile::tempdir().unwrap();
+    assert_eq!(
+        checked_proof_path("workspace", Some(temp.path().as_os_str().to_owned())).unwrap(),
+        temp.path()
+    );
+    let pin = IndexPin {
+        index_generation: uuid::Uuid::new_v4(),
+        index_revision: 9,
+    };
+    let text = format!("pin:v1:{}:9", pin.index_generation);
+    assert_eq!(compact_proof_pin::parse(&text).unwrap(), pin);
+    assert!(compact_proof_pin::parse(&text.replace(":9", ":09")).is_err());
+    assert!(compact_proof_pin::parse("pin:v1:00000000-0000-0000-0000-000000000000:9").is_err());
+    let binding = CompactProofBinding {
+        workspace: temp.path().to_owned(),
+        home: temp.path().join("private-home"),
+        index_db: temp.path().join("wrong-index.db"),
+        published_revision: pin,
+        captured_pin: pin,
+        published_native_revision: "native".into(),
+        producer: "rust-analyzer".into(),
+        run_id: "run".into(),
+        request_id: "request".into(),
+        batch_id: 1,
+        descriptor_sha256: "a".repeat(64),
+        captures: vec![CompactProofCapture {
+            ordinal: 0,
+            capture_id: 1,
+            artifact_hash: "b".repeat(64),
+            byte_length: 42,
+        }],
+    };
+    let mut serialized = serde_json::to_value(&binding).unwrap();
+    assert_eq!(serialized["publishedRevision"], text);
+    assert_eq!(
+        serde_json::from_value::<CompactProofBinding>(serialized.clone()).unwrap(),
+        binding
+    );
+    serialized["currentHeadFallback"] = true.into();
+    assert!(serde_json::from_value::<CompactProofBinding>(serialized).is_err());
+    assert!(
+        proof_store(&binding)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("explicit proof index")
+    );
+    assert!(
+        !binding.index_db.exists(),
+        "a rejected binding never activates or recreates an index"
+    );
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "explicit private stored FULL selection required"]
+fn compact_join_1663_export_selected_full() {
+    compact_join_export_from_env().unwrap();
+}
 
 #[allow(clippy::too_many_arguments)]
 fn admit(

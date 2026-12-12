@@ -16,6 +16,211 @@ use std::{
 
 const PRODUCER: &str = "scip-typescript";
 
+#[test]
+#[ignore = "strict bound real-producer stored-artifact acquisition"]
+fn compact_join_1663_typescript_stored_proof() {
+    compact_producer_proof(PRODUCER, None);
+}
+
+fn proof_env_path(name: &str) -> PathBuf {
+    let path =
+        PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("missing explicit {name}")));
+    assert!(path.is_absolute(), "{name} must be absolute");
+    path
+}
+
+/// External selectors use the caller's private checkout and binary, never the default fixture
+/// or the operator HOME. Successful supplied manual acquisitions may be reused.
+pub(crate) fn compact_producer_proof(
+    producer: &str,
+    resident_edit: Option<&str>,
+) -> trellis::semantic_batch::testing::CompactProofBinding {
+    use sha2::Digest;
+    use trellis::{
+        producer::state::{RunOrigin, RunState, StateDir},
+        semantic_batch::testing,
+        store::topology::{TopologyRoots, WorkspaceIdentity},
+    };
+    assert_eq!(std::env::var("TRELLIS_1663_PRODUCER").unwrap(), producer);
+    assert!(
+        std::env::var_os("MIMIR_HEAVY_LOCK_HELD").is_some(),
+        "external acquisition requires the shared lease"
+    );
+    let root = fs::canonicalize(proof_env_path("TRELLIS_1663_WORKSPACE")).unwrap();
+    let home = fs::canonicalize(proof_env_path("TRELLIS_1663_HOME")).unwrap();
+    let binary = proof_env_path("TRELLIS_1663_TRELLIS_BIN");
+    assert!(binary.is_file());
+    let run_json = proof_env_path("TRELLIS_1663_RUN_JSON");
+    if !run_json.is_file() || resident_edit.is_some() {
+        assert_eq!(
+            fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap(),
+            home,
+            "acquisition HOME must be private and explicit"
+        );
+    }
+    let commands = std::cell::RefCell::new(Vec::new());
+    let mut action = "reuse";
+    let mut edit_evidence = Value::Null;
+    let command = |args: &[&str]| {
+        let output = Command::new(&binary)
+            .args(args)
+            .arg("--workspace")
+            .arg(&root)
+            .env("HOME", &home)
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env(support::native_watcher().0, support::native_watcher().1)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let ordinal = commands.borrow().len();
+        let evidence = run_json.parent().unwrap();
+        fs::write(
+            evidence.join(format!("acquire-{ordinal}.stdout")),
+            &output.stdout,
+        )
+        .unwrap();
+        fs::write(
+            evidence.join(format!("acquire-{ordinal}.stderr")),
+            &output.stderr,
+        )
+        .unwrap();
+        commands.borrow_mut().push(serde_json::json!({
+            "argv": args, "workspace": root, "exit": output.status.code(),
+        }));
+        assert!(
+            output.status.success(),
+            "proof command {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    if !run_json.is_file() {
+        action = "manual-full";
+        command(&["index"]);
+        let trust = if producer == "scip-typescript" {
+            "restricted"
+        } else {
+            "trusted"
+        };
+        let plan: Value = serde_json::from_slice(&command(&[
+            "producer",
+            "plan",
+            "--producer",
+            producer,
+            "--trust",
+            trust,
+            "--timeout-secs",
+            "1800",
+        ]))
+        .unwrap();
+        let hash = plan["planSha256"].as_str().expect("planSha256");
+        let reply = command(&[
+            "producer",
+            "run",
+            "--producer",
+            producer,
+            "--trust",
+            trust,
+            "--timeout-secs",
+            "1800",
+            "--plan-sha256",
+            hash,
+        ]);
+        fs::write(&run_json, reply).unwrap();
+    }
+    let manual: Value = serde_json::from_slice(&fs::read(&run_json).unwrap()).unwrap();
+    assert_eq!(manual["state"], "done");
+    assert_eq!(manual["outcome"], "imported");
+    assert_eq!(manual["producer"], producer);
+    if let Some(edit_path) = resident_edit
+        && manual["resident"] != "resident: full (first use)"
+    {
+        action = "resident-first-full";
+        let roots =
+            TopologyRoots::isolated_for_tests(support::cache_dir(&home), support::data_dir(&home));
+        let identity = WorkspaceIdentity::discover_unattached(Some(&root), &root).unwrap();
+        let state = StateDir::existing(&roots, &identity)
+            .unwrap()
+            .expect("preserved producer state");
+        let previous: std::collections::BTreeSet<_> = state
+            .runs()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.run_id)
+            .collect();
+        support::enable_auto(
+            &root,
+            producer,
+            "resident = true\nloadGate = false\nbatteryGate = false",
+        );
+        let file = root.join(edit_path);
+        let mut text = fs::read_to_string(&file).unwrap();
+        let before = hex::encode(sha2::Sha256::digest(text.as_bytes()));
+        text.push_str("\n// compact document-range proof acquisition\n");
+        edit_evidence = serde_json::json!({
+            "path": edit_path, "beforeSha256": before,
+            "afterSha256": hex::encode(sha2::Sha256::digest(text.as_bytes())),
+        });
+        fs::write(&file, text).unwrap();
+        command(&["index"]);
+        let status: Value = serde_json::from_slice(&command(&["producer", "status"])).unwrap();
+        let expected_revision = status["head"]["sourceRevision"]
+            .as_str()
+            .expect("captured edit revision");
+        let mut selected = None;
+        trellis::testing::wait_until("bound first resident FULL publication", || {
+            for record in state.runs().unwrap() {
+                if previous.contains(&record.run_id)
+                    || record.producer != producer
+                    || record.origin != RunOrigin::Auto
+                    || record.source_revision != expected_revision
+                    || !record.state.is_terminal()
+                {
+                    continue;
+                }
+                assert_eq!(record.state, RunState::Done, "{record:?}");
+                assert_eq!(record.outcome.as_deref(), Some("imported"), "{record:?}");
+                assert_eq!(
+                    record.resident.as_deref(),
+                    Some("resident: full (first use)"),
+                    "{record:?}"
+                );
+                selected = Some(record);
+                return true;
+            }
+            false
+        });
+        fs::write(
+            &run_json,
+            serde_json::to_vec_pretty(&selected.unwrap()).unwrap(),
+        )
+        .unwrap();
+    }
+    let binding = testing::compact_join_pin_from_env().unwrap();
+    let binding_path = proof_env_path("TRELLIS_1663_BINDING");
+    fs::write(&binding_path, serde_json::to_vec_pretty(&binding).unwrap()).unwrap();
+    let bundle = proof_env_path("TRELLIS_1663_BUNDLE");
+    let proof = bundle.with_file_name("stored-producer-proof");
+    let compared = testing::compact_join_prove_bound_selection(&binding, &proof).unwrap();
+    assert_eq!(compared["result"], "passed");
+    fs::write(
+        run_json.parent().unwrap().join("acquisition.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "producer": producer, "action": action, "commands": commands.into_inner(),
+            "runId": binding.run_id, "publishedRevision": binding.published_revision,
+            "storedProof": proof, "edit": edit_evidence,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    println!(
+        "1663 acquisition producer={producer} action={action} runId={} storedProof=passed",
+        binding.run_id
+    );
+    binding
+}
+
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }

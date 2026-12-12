@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::sync::atomic::Ordering;
 
 pub mod cargo_targets;
@@ -1212,10 +1212,13 @@ impl<R: Read> ArtifactReader<R> {
         self.remaining -= 1;
         Ok(byte[0])
     }
-    fn varint(&mut self) -> Result<u64, ScipCaptureError> {
+    fn varint(&mut self, mut header: Option<&mut Vec<u8>>) -> Result<u64, ScipCaptureError> {
         let mut v = 0u64;
         for shift in (0..=63).step_by(7) {
             let x = self.byte("truncated varint")?;
+            if let Some(header) = header.as_deref_mut() {
+                header.push(x);
+            }
             if shift == 63 && x > 1 {
                 return Err(invalid("varint overflow"));
             }
@@ -1694,6 +1697,319 @@ pub fn decode_streaming<'s, R: Read>(
     }
 }
 
+/// Original stored coordinates of a document, before capping or generated protobuf parsing.
+/// Ordinals count all top-level fields, including metadata and external symbols.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentSpan {
+    pub ordinal: u64,
+    pub document_ordinal: u64,
+    pub relative_path: String,
+    pub language: String,
+    pub field_offset: u64,
+    pub field_length: u64,
+    pub payload_offset: u64,
+    pub payload_length: u64,
+    pub wire_digest: String,
+    pub field_digest: String,
+    pub wire_fields: u64,
+    pub candidates: u64,
+    pub relationships: u64,
+    pub occurrences: u64,
+    pub identity_only: bool,
+}
+
+/// Wire observation for the leased Java proof hook, not admission authority. Reuses the
+/// production field/identity readers without retaining a vector of metadata/external fields.
+#[cfg(feature = "test-support")]
+pub(crate) fn observe_index_fields(
+    bytes: &[u8],
+    limits: &BatchLimits,
+    each: &mut dyn FnMut(String, String, u64, u64) -> Result<(), ScipCaptureError>,
+    cancel: &CancelFlag,
+) -> Result<String, ScipCaptureError> {
+    cancelled(cancel)?;
+    let mut shared = Sha256::new();
+    let mut at = 0;
+    let mut fields = 0;
+    while at < bytes.len() {
+        fields += 1;
+        if fields > limits.wire_fields {
+            return Err(limit("wire fields"));
+        }
+        if fields.is_multiple_of(1024) {
+            cancelled(cancel)?;
+        }
+        let (number, full, payload) = next_field(bytes, at)?;
+        if !matches!(number, 1..=3) || bytes[full.start] & 7 != 2 {
+            return Err(invalid("index field"));
+        }
+        at = full.end;
+        if number == 2 {
+            let (path, _) = document_identity(&bytes[payload.clone()])?;
+            each(
+                path,
+                sha(&bytes[payload]),
+                full.start as u64,
+                full.len() as u64,
+            )?;
+        } else {
+            shared.update(&bytes[full]);
+        }
+    }
+    cancelled(cancel)?;
+    Ok(hex::encode(shared.finalize()))
+}
+
+/// Original metadata/external-symbol coordinates and effective raw-work charges. These are
+/// validated shared units, never document claims.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactContextSpan {
+    pub ordinal: u64,
+    pub field_number: u64,
+    pub field_offset: u64,
+    pub field_length: u64,
+    pub payload_offset: u64,
+    pub payload_length: u64,
+    pub field_digest: String,
+    pub wire_fields: u64,
+    pub candidates: u64,
+    pub relationships: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WireWork {
+    fields: u64,
+    candidates: u64,
+    relationships: u64,
+}
+
+struct RangeUnit {
+    span: DocumentSpan,
+    before: WireWork,
+    after: WireWork,
+    prior: Option<Vec<String>>,
+}
+
+/// A completed production walk's shared validation and original document coordinates.
+/// It borrows the original authenticated context and limits: a range never invents a new
+/// artifact hash, target namespace, encoding or producer binding.
+pub struct DocumentRanges<'a> {
+    artifact: &'a AuthenticatedArtifact<'a>,
+    limits: &'a BatchLimits,
+    units: Vec<RangeUnit>,
+    summary: ArtifactSummary,
+    initial: WireWork,
+    final_work: WireWork,
+    shared_wire_digest: String,
+    context_spans: Vec<ArtifactContextSpan>,
+    context_bytes: u64,
+}
+
+impl DocumentRanges<'_> {
+    pub fn spans(&self) -> impl ExactSizeIterator<Item = &DocumentSpan> {
+        self.units.iter().map(|unit| &unit.span)
+    }
+
+    pub fn summary(&self) -> ArtifactSummary {
+        self.summary
+    }
+
+    pub fn shared_wire_digest(&self) -> &str {
+        &self.shared_wire_digest
+    }
+
+    pub fn context_spans(&self) -> &[ArtifactContextSpan] {
+        &self.context_spans
+    }
+
+    pub fn context_reservation_bytes(&self) -> u64 {
+        self.context_bytes
+    }
+
+    /// Prospective skip inputs, captured before source-dependent capping. An empty slice is
+    /// known empty; `None` is the identity-only cap branch, not absence of an owner.
+    pub fn skipped_priors(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&DocumentSpan, Option<&[String]>)> {
+        self.units
+            .iter()
+            .map(|unit| (&unit.span, unit.prior.as_deref()))
+    }
+
+    /// Replays the artifact's original unit order. Metadata and external symbols have already
+    /// been validated by the producing walk; their wire charges are replayed, not parsed a
+    /// second time. Only exact stored document fields are read and decoded.
+    pub fn replay<'s, R: Read + Seek>(
+        &self,
+        reader: &mut R,
+        resolve: &mut dyn FnMut(&str, &str) -> Result<DocumentSource<'s>, ScipCaptureError>,
+        counters: &mut BatchCounters,
+        sink: &mut dyn ClaimSink,
+        cancel: &CancelFlag,
+    ) -> Result<ArtifactSummary, ScipCaptureError> {
+        cancelled(cancel)?;
+        if counters.wire_fields != self.initial.fields
+            || counters.candidates != self.initial.candidates
+        {
+            return Err(invalid("range accounting checkpoint"));
+        }
+        let mut documents = 0;
+        for unit in &self.units {
+            cancelled(cancel)?;
+            counters.wire_fields = unit.before.fields;
+            counters.candidates = unit.before.candidates;
+            documents += u64::from(self.decode_document(
+                unit.span.document_ordinal,
+                reader,
+                resolve,
+                counters,
+                sink,
+                cancel,
+            )?);
+        }
+        cancelled(cancel)?;
+        if documents != self.summary.documents {
+            return Err(invalid("missing artifact document"));
+        }
+        counters.wire_fields = self.final_work.fields;
+        counters.candidates = self.final_work.candidates;
+        Ok(self.summary)
+    }
+
+    /// Decode just one original document. Returns false for a resolver skip. This charges
+    /// actual document wire work to the supplied ledger; it does not complete assignment
+    /// closure or charge shared/unselected units. `replay` supplies that ordinary orchestration.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_document<'s, R: Read + Seek>(
+        &self,
+        document_ordinal: u64,
+        reader: &mut R,
+        resolve: &mut dyn FnMut(&str, &str) -> Result<DocumentSource<'s>, ScipCaptureError>,
+        counters: &mut BatchCounters,
+        sink: &mut dyn ClaimSink,
+        cancel: &CancelFlag,
+    ) -> Result<bool, ScipCaptureError> {
+        cancelled(cancel)?;
+        let unit = self
+            .units
+            .get(usize::try_from(document_ordinal).map_err(|_| invalid("document ordinal"))?)
+            .ok_or_else(|| invalid("document ordinal"))?;
+        let before_fields = counters.wire_fields;
+        let before_candidates = counters.candidates;
+        let mut budget = WireBudget::new(self.limits);
+        budget.fields = before_fields
+            .checked_add(1)
+            .ok_or_else(|| limit("wire fields"))?;
+        if budget.fields > self.limits.wire_fields {
+            return Err(limit("wire fields"));
+        }
+        let span = &unit.span;
+        let header_length = usize::try_from(span.payload_offset - span.field_offset)
+            .map_err(|_| invalid("document range identity"))?;
+        let mut header = [0; 20];
+        let header = header
+            .get_mut(..header_length)
+            .ok_or_else(|| invalid("document range identity"))?;
+        reader
+            .seek(SeekFrom::Start(span.field_offset))
+            .map_err(|_| invalid("artifact read"))?;
+        reader
+            .read_exact(header)
+            .map_err(|_| invalid("artifact read"))?;
+        let mut at = 0;
+        if varint(header, &mut at)? != 18
+            || varint(header, &mut at)? != span.payload_length
+            || at != header_length
+        {
+            return Err(invalid("document range identity"));
+        }
+        let length = usize::try_from(span.payload_length).map_err(|_| limit("unit expansion"))?;
+        let mut field = UnitBuffer::new(counters, length);
+        reader
+            .read_exact(&mut field.bytes)
+            .map_err(|_| invalid("artifact read"))?;
+        let mut digest = Sha256::new();
+        digest.update(header);
+        digest.update(&field.bytes);
+        if sha(&field.bytes) != span.wire_digest
+            || hex::encode(digest.finalize()) != span.field_digest
+        {
+            return Err(invalid("document range identity"));
+        }
+        budget.candidates = before_candidates;
+        budget.relationships = unit.before.relationships;
+        budget.in_document = true;
+        let walked = wire(&field.bytes, Node::Document, 1, &mut budget, cancel);
+        field.counters.wire_fields = budget.fields;
+        field.counters.candidates = budget.candidates;
+        walked?;
+        if budget.fields - before_fields != unit.after.fields - unit.before.fields
+            || budget.candidates - before_candidates
+                != unit.after.candidates - unit.before.candidates
+            || budget.relationships != unit.after.relationships
+        {
+            return Err(invalid("document range accounting"));
+        }
+        let mut decoder = ScipDecodeContinuation::new(std::io::empty(), 0, self.limits)?;
+        decoder.step_document(
+            self.artifact,
+            resolve,
+            &mut field,
+            &budget,
+            usize::try_from(self.limits.unit_expansion_bytes).unwrap_or(usize::MAX),
+            self.limits,
+            sink,
+            cancel,
+        )?;
+        cancelled(cancel)?;
+        Ok(decoder.documents == 1)
+    }
+}
+
+/// The ordinary bounded decoder, additionally retaining document coordinates and wire-work
+/// checkpoints for same-artifact range decoding. Shared validation completes before ranges
+/// become usable. Claims still go to the caller's ordinary sink in original wire order.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_document_ranges<'a, 's, R: Read>(
+    reader: R,
+    byte_length: u64,
+    artifact: &'a AuthenticatedArtifact<'a>,
+    resolve: &mut dyn FnMut(&str, &str) -> Result<DocumentSource<'s>, ScipCaptureError>,
+    counters: &mut BatchCounters,
+    limits: &'a BatchLimits,
+    sink: &mut dyn ClaimSink,
+    cancel: &CancelFlag,
+) -> Result<DocumentRanges<'a>, ScipCaptureError> {
+    let initial = WireWork {
+        fields: counters.wire_fields,
+        candidates: counters.candidates,
+        relationships: 0,
+    };
+    let mut decoder = ScipDecodeContinuation::new(reader, byte_length, limits)?;
+    decoder.record_ranges = true;
+    loop {
+        if let Some(summary) = decoder.advance(artifact, resolve, counters, limits, sink, cancel)? {
+            return Ok(DocumentRanges {
+                artifact,
+                limits,
+                units: decoder.ranges,
+                summary,
+                initial,
+                final_work: WireWork {
+                    fields: counters.wire_fields,
+                    candidates: counters.candidates,
+                    relationships: decoder.relationships,
+                },
+                shared_wire_digest: hex::encode(decoder.shared_hash.finalize()),
+                context_spans: decoder.context_spans,
+                context_bytes: decoder.context_bytes,
+            });
+        }
+    }
+}
+
 /// Owns the original wire cursor and budgets; each advance consumes exactly one top-level
 /// metadata, document or external-symbol unit. No unit bytes survive an advance.
 pub(crate) struct ScipDecodeContinuation<R> {
@@ -1706,6 +2022,13 @@ pub(crate) struct ScipDecodeContinuation<R> {
     /// The presence symbols of the document the resolver last skipped; `None` when its
     /// claims were not read.
     skipped: Option<Vec<String>>,
+    byte_length: u64,
+    ordinal: u64,
+    record_ranges: bool,
+    ranges: Vec<RangeUnit>,
+    shared_hash: Sha256,
+    context_spans: Vec<ArtifactContextSpan>,
+    context_bytes: u64,
 }
 
 impl<R: Read> ScipDecodeContinuation<R> {
@@ -1733,6 +2056,13 @@ impl<R: Read> ScipDecodeContinuation<R> {
             relationships: 0,
             traversed: 0,
             skipped: None,
+            byte_length,
+            ordinal: 0,
+            record_ranges: false,
+            ranges: Vec::new(),
+            shared_hash: Sha256::new(),
+            context_spans: Vec::new(),
+            context_bytes: 0,
         })
     }
 
@@ -1752,6 +2082,12 @@ impl<R: Read> ScipDecodeContinuation<R> {
         if self.input.remaining == 0 {
             return self.finish(artifact).map(Some);
         }
+        let before = WireWork {
+            fields: counters.wire_fields,
+            candidates: counters.candidates,
+            relationships: self.relationships,
+        };
+        let field_offset = self.byte_length - self.input.remaining;
         let mut budget = WireBudget::new(limits);
         budget.fields = counters.wire_fields;
         budget.candidates = counters.candidates;
@@ -1762,7 +2098,14 @@ impl<R: Read> ScipDecodeContinuation<R> {
         if budget.fields > limits.wire_fields {
             return Err(limit("wire fields"));
         }
-        let tag = self.input.varint()?;
+        let mut header = if self.record_ranges {
+            Vec::with_capacity(20)
+        } else {
+            Vec::new()
+        };
+        let tag = self
+            .input
+            .varint(self.record_ranges.then_some(&mut header))?;
         let number = tag >> 3;
         if !matches!(number, 1..=3) {
             return Err(invalid("unknown field"));
@@ -1770,7 +2113,10 @@ impl<R: Read> ScipDecodeContinuation<R> {
         if tag & 7 != 2 {
             return Err(invalid("field wire type"));
         }
-        let len = self.input.varint()?;
+        let len = self
+            .input
+            .varint(self.record_ranges.then_some(&mut header))?;
+        let payload_offset = self.byte_length - self.input.remaining;
         if len > self.input.remaining {
             return Err(invalid("protobuf parse"));
         }
@@ -1799,6 +2145,63 @@ impl<R: Read> ScipDecodeContinuation<R> {
         unit.counters.wire_fields = budget.fields;
         unit.counters.candidates = budget.candidates;
         walked?;
+        if number != 2 && self.record_ranges {
+            self.reserve_context((4 * std::mem::size_of::<ArtifactContextSpan>() + 64) as u64)?;
+            self.shared_hash.update(&header);
+            self.shared_hash.update(&unit.bytes);
+            let mut digest = Sha256::new();
+            digest.update(&header);
+            digest.update(&unit.bytes);
+            self.context_spans.push(ArtifactContextSpan {
+                ordinal: self.ordinal,
+                field_number: number,
+                field_offset,
+                field_length: payload_offset - field_offset + len as u64,
+                payload_offset,
+                payload_length: len as u64,
+                field_digest: hex::encode(digest.finalize()),
+                wire_fields: budget.fields - before.fields,
+                candidates: budget.candidates - before.candidates,
+                relationships: budget.relationships - before.relationships,
+            });
+        }
+        if number == 2 && self.record_ranges {
+            let (relative_path, language) = document_identity(&unit.bytes)?;
+            self.reserve_context(
+                (4 * std::mem::size_of::<RangeUnit>() + 128 + relative_path.len() + language.len())
+                    as u64,
+            )?;
+            let mut field_hash = Sha256::new();
+            field_hash.update(&header);
+            field_hash.update(&unit.bytes);
+            self.ranges.push(RangeUnit {
+                span: DocumentSpan {
+                    ordinal: self.ordinal,
+                    document_ordinal: self.ranges.len() as u64,
+                    relative_path,
+                    language,
+                    field_offset,
+                    field_length: payload_offset - field_offset + len as u64,
+                    payload_offset,
+                    payload_length: len as u64,
+                    wire_digest: sha(&unit.bytes),
+                    field_digest: hex::encode(field_hash.finalize()),
+                    wire_fields: budget.fields - before.fields,
+                    candidates: budget.candidates - before.candidates,
+                    relationships: budget.relationships - before.relationships,
+                    occurrences: budget.document_occurrences,
+                    identity_only: budget.document_cap_exceeded
+                        || budget.document_occurrences > limits.document_occurrences,
+                },
+                before,
+                after: WireWork {
+                    fields: budget.fields,
+                    candidates: budget.candidates,
+                    relationships: budget.relationships,
+                },
+                prior: None,
+            });
+        }
         match number {
             1 => self
                 .metadata
@@ -1811,6 +2214,7 @@ impl<R: Read> ScipDecodeContinuation<R> {
             )?,
         }
         self.relationships = budget.relationships;
+        self.ordinal += 1;
         Ok(None)
     }
 
@@ -1845,6 +2249,18 @@ impl<R: Read> ScipDecodeContinuation<R> {
             external_symbols: self.external_symbols,
             relationships: self.relationships,
         })
+    }
+
+    /// Range bookkeeping has a separate, fixed live bound; lowering a document's acceptance
+    /// limit must not turn bookkeeping into a different wire-acceptance rule. The ordinary
+    /// streaming path does not allocate this inventory.
+    fn reserve_context(&mut self, bytes: u64) -> Result<(), ScipCaptureError> {
+        self.context_bytes = self
+            .context_bytes
+            .checked_add(bytes)
+            .filter(|bytes| *bytes <= BatchLimits::PRODUCTION.unit_expansion_bytes)
+            .ok_or_else(|| limit("range context"))?;
+        Ok(())
     }
 
     /// One external-symbol unit: parsed and validated; it emits nothing.
@@ -1979,6 +2395,17 @@ impl<R: Read> ScipDecodeContinuation<R> {
             if !valid_path(&d.relative_path) {
                 return Err(invalid("unlisted document"));
             }
+            if self.record_ranges {
+                let prior = presence_symbols(&d);
+                let bytes = prior
+                    .iter()
+                    .map(|symbol| (4 * std::mem::size_of::<String>() + symbol.len()) as u64)
+                    .sum();
+                self.reserve_context(bytes)?;
+                if let Some(range) = self.ranges.last_mut() {
+                    range.prior = Some(prior);
+                }
+            }
             let source = match resolve(&d.relative_path, &d.language) {
                 Err(ScipCaptureError::Skip) => {
                     self.skipped = Some(presence_symbols(&d));
@@ -2106,6 +2533,10 @@ impl<R: Read> ScipDecodeContinuation<R> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "scip_raw/compact_decode_tests.rs"]
+mod compact_decode_tests;
 
 /// Whole-artifact decoder over an in-memory artifact: the streaming decoder into a `VecSink`.
 #[cfg(test)]

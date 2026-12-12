@@ -16,6 +16,55 @@ use std::{fs, path::PathBuf, process::Command};
 
 const PRODUCER: &str = "rust-analyzer";
 
+fn compact_nested_ownership() -> Value {
+    let bundle = PathBuf::from(std::env::var_os("TRELLIS_1663_BUNDLE").expect("explicit bundle"));
+    let path = bundle
+        .with_file_name("stored-producer-proof")
+        .join("nested-ownership.json");
+    let ownership: Value = serde_json::from_slice(
+        &fs::read(path)
+            .expect("actual emitted nested owners must have ranges in the final stored BLOB"),
+    )
+    .unwrap();
+    assert!(!ownership.as_array().unwrap().is_empty());
+    assert!(
+        ownership
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|root| !root["documents"].as_array().unwrap().is_empty())
+    );
+    ownership
+}
+
+#[test]
+#[ignore = "strict bound real Rust nested FULL acquisition"]
+fn compact_join_1663_rust_stored_proof() {
+    crate::producer_e2e_resident::compact_producer_proof(PRODUCER, None);
+    compact_nested_ownership();
+}
+
+#[test]
+#[ignore = "strict bound real Trellis first resident FULL acquisition, not timing"]
+fn compact_join_1663_trellis_first_full() {
+    let root =
+        PathBuf::from(std::env::var_os("TRELLIS_1663_WORKSPACE").expect("explicit workspace"));
+    assert!(root.join("src/interfaces/rust_calls.rs").is_file());
+    assert!(root.join("tools/metrics-oracle/Cargo.toml").is_file());
+    crate::producer_e2e_resident::compact_producer_proof(
+        PRODUCER,
+        Some("src/interfaces/rust_calls.rs"),
+    );
+    let ownership = compact_nested_ownership();
+    assert!(
+        ownership
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|root| root["root"] == "tools/metrics-oracle")
+    );
+}
+
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }

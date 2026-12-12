@@ -352,6 +352,14 @@ impl World {
     }
 
     fn stage(&self, run: &Run) -> anyhow::Result<trellis::semantic_batch::AdmittedBatch> {
+        self.stage_counted(run, &mut BatchCounters::default())
+    }
+
+    fn stage_counted(
+        &self,
+        run: &Run,
+        counters: &mut BatchCounters,
+    ) -> anyhow::Result<trellis::semantic_batch::AdmittedBatch> {
         let input =
             StageInput::generated(&self.root, GenerationOrigin::TrellisRun, &run.id, &run.dir)?;
         let request = format!("request-{}", run.id);
@@ -365,7 +373,7 @@ impl World {
             &run.descriptor,
             &run.sha,
             &BatchLimits::PRODUCTION,
-            &mut BatchCounters::default(),
+            counters,
             &self.cancel,
         )
     }
@@ -626,8 +634,22 @@ fn an_inherited_document_restores_a_shared_key_without_reusing_its_suppressed_pa
 /// the next step's base: one base, never chained.
 #[test]
 fn a_delta_equals_a_full_import_at_the_same_capture() {
+    delta_full_sequence(false);
+}
+
+fn delta_full_sequence(prove: bool) {
     let world = world();
-    world.import(&world.full()).unwrap();
+    let evidence = tempfile::tempdir().unwrap();
+    let base = world.import(&world.full()).unwrap();
+    if prove {
+        testing::compact_join_prove_selected(
+            &world.store,
+            base,
+            STUB,
+            &evidence.path().join("base"),
+        )
+        .unwrap();
+    }
     type Step = (
         &'static str,
         Vec<(&'static str, Option<&'static str>)>,
@@ -674,10 +696,101 @@ fn a_delta_equals_a_full_import_at_the_same_capture() {
         let delta = world
             .import(&world.delta(&reemitted))
             .unwrap_or_else(|error| panic!("{name}: {error:#}"));
+        if prove {
+            testing::compact_join_prove_selected(
+                &world.store,
+                delta,
+                STUB,
+                &evidence.path().join(format!("{name}-delta")),
+            )
+            .unwrap();
+        }
         let full = world.import(&world.full()).unwrap();
+        if prove {
+            testing::compact_join_prove_selected(
+                &world.store,
+                full,
+                STUB,
+                &evidence.path().join(format!("{name}-full")),
+            )
+            .unwrap();
+        }
         testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB)
             .unwrap_or_else(|error| panic!("{name}: {error:#}"));
     }
+}
+
+#[test]
+fn compact_join_1663_1466_exactness() {
+    delta_full_sequence(true);
+    repeated_own_completeness(true);
+    let world = world();
+    let evidence = tempfile::tempdir().unwrap();
+    let base = world.import(&world.full()).unwrap();
+    let removed = testing::compact_join_prove_selected(
+        &world.store,
+        base,
+        STUB,
+        &evidence.path().join("removed-base"),
+    )
+    .unwrap();
+    assert_eq!(
+        removed["captures"][0]["removedOldPresence"]["owners"],
+        FILES.len()
+    );
+    assert!(
+        removed["captures"][0]["removedOldPresence"]["knownNonempty"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    let spans: Vec<serde_json::Value> = serde_json::from_slice(
+        &fs::read(evidence.path().join("removed-base/0.spans.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(spans.len(), FILES.len());
+    assert!(spans.iter().all(|span| span["oldPresence"].is_array()));
+    assert!(
+        spans
+            .iter()
+            .any(|span| !span["oldPresence"].as_array().unwrap().is_empty()),
+        "wholly replaced owners have concrete nonempty old presence, independently of mandatory admission"
+    );
+    world.edit(&[("src/b.js", Some(B_EDITED))]);
+    let sources = world.sources();
+    let paths: Vec<_> = sources.iter().map(String::as_str).collect();
+    let run = world.delta(&paths);
+    let mut counters = BatchCounters::default();
+    let mut admitted = world.stage_counted(&run, &mut counters).unwrap();
+    let base_artifacts: i64 = admitted
+        .stage_mut()
+        .conn()
+        .unwrap()
+        .query_row("SELECT count(*) FROM artifacts WHERE base=1", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        base_artifacts, 0,
+        "zero inherited assignments perform no mandatory base admission"
+    );
+    let pin = world.publish_admitted(admitted).unwrap();
+    let compared = testing::compact_join_prove_selected(
+        &world.store,
+        pin,
+        STUB,
+        &evidence.path().join("all-own"),
+    )
+    .unwrap();
+    assert_eq!(
+        compared["wireFields"].as_u64().unwrap(),
+        counters.wire_fields,
+        "no base wire/metadata/external charges were hidden in required work"
+    );
+    assert_eq!(
+        compared["candidates"].as_u64().unwrap(),
+        counters.candidates
+    );
 }
 
 fn keys(paths: &[&str]) -> BTreeSet<(String, String)> {
@@ -702,6 +815,10 @@ fn report_languages(world: &World, pin: IndexPin, run: &Run) -> serde_json::Valu
 /// belong to the new capture. Inherited input must not drive any raw cursor.
 #[test]
 fn retained_stage_raw_repeated_own_completeness() {
+    repeated_own_completeness(false);
+}
+
+fn repeated_own_completeness(prove: bool) {
     use protobuf::Message;
     let world = world_of(
         &[
@@ -736,9 +853,19 @@ fn retained_stage_raw_repeated_own_completeness() {
             Some(SETTINGS),
         )
     };
-    world.import(&emit(None)).unwrap();
+    let evidence = tempfile::tempdir().unwrap();
+    let base = world.import(&emit(None)).unwrap();
+    if prove {
+        testing::compact_join_prove_selected(
+            &world.store,
+            base,
+            STUB,
+            &evidence.path().join("base"),
+        )
+        .unwrap();
+    }
     world.edit(&[("src/b.js", Some(B_EDITED))]);
-    world
+    let first = world
         .import(&emit(Some(&[
             "src/b.js",
             "src/empty.js",
@@ -746,6 +873,15 @@ fn retained_stage_raw_repeated_own_completeness() {
             "src/y.js",
         ])))
         .unwrap();
+    if prove {
+        testing::compact_join_prove_selected(
+            &world.store,
+            first,
+            STUB,
+            &evidence.path().join("first"),
+        )
+        .unwrap();
+    }
     world.edit(&[("src/c.js", Some("function gamma(){ return 2; }\n"))]);
     let run = emit(Some(&[
         "src/b.js",
@@ -782,6 +918,18 @@ fn retained_stage_raw_repeated_own_completeness() {
     let _ = testing::take_raw_prewrite_work();
     world.store.set_prewrite_chunk_rows_for_tests(1);
     let pin = world.publish_admitted(admitted).unwrap();
+    if prove {
+        let compared = testing::compact_join_prove_selected(
+            &world.store,
+            pin,
+            STUB,
+            &evidence.path().join("cumulative"),
+        )
+        .unwrap();
+        assert_eq!(compared["captures"][0]["documents"], 5);
+        assert_eq!(compared["captures"][0]["publishedOwners"], 5);
+        assert_eq!(compared["captures"][0]["publishedSharedKeys"], 2);
+    }
     assert_eq!(
         testing::take_raw_prewrite_work(),
         [(0, (5, expected_proofs.len() as u64))].into(),

@@ -1176,3 +1176,162 @@ impl ClaimSink for StageClaimSink<'_> {
         Ok(())
     }
 }
+
+/// Proof-only tee around the production insertion sink. The reference records are private
+/// stage rows, not an in-memory claim inventory or a textual dump of both decodes.
+#[cfg(feature = "test-support")]
+pub(crate) struct CompactProofSink<'a> {
+    sink: StageClaimSink<'a>,
+    reference: &'a Connection,
+    compare: bool,
+    cursor: i64,
+    digest: sha2::Sha256,
+    fault: Option<anyhow::Error>,
+}
+
+#[cfg(feature = "test-support")]
+impl<'a> CompactProofSink<'a> {
+    pub(crate) fn new(
+        conn: &'a Connection,
+        budget: &'a StageBudget,
+        artifact: u32,
+        reference: Option<&'a Connection>,
+    ) -> Result<Self> {
+        let compare = reference.is_some();
+        let reference = reference.unwrap_or(conn);
+        if !compare {
+            reference.execute_batch(
+                "CREATE TABLE IF NOT EXISTS compact_proof_events(ordinal INTEGER PRIMARY KEY,body BLOB NOT NULL)",
+            )?;
+            reference.execute("DELETE FROM compact_proof_events", [])?;
+        }
+        Ok(Self {
+            sink: StageClaimSink::new(conn, budget, artifact),
+            reference,
+            compare,
+            cursor: 0,
+            digest: sha2::Sha256::default(),
+            fault: None,
+        })
+    }
+
+    fn event(
+        &mut self,
+        class: &str,
+        metadata: serde_json::Value,
+        bytes: &[u8],
+    ) -> std::result::Result<(), ScipCaptureError> {
+        use sha2::Digest;
+        let mut body = crate::native_ids::canonical(&metadata);
+        body.push(0);
+        body.extend_from_slice(bytes);
+        self.cursor += 1;
+        let result = (|| -> Result<()> {
+            if self.compare {
+                let expected: Vec<u8> = self.reference.query_row(
+                    "SELECT body FROM compact_proof_events WHERE ordinal=?1",
+                    [self.cursor],
+                    |row| row.get(0),
+                )?;
+                ensure!(
+                    expected == body,
+                    "compact proof {class} at event {}: expected length={} sha256={} prefix={} actual length={} sha256={} prefix={}",
+                    self.cursor,
+                    expected.len(),
+                    crate::scip_raw::sha(&expected),
+                    hex::encode(&expected[..expected.len().min(128)]),
+                    body.len(),
+                    crate::scip_raw::sha(&body),
+                    hex::encode(&body[..body.len().min(128)]),
+                );
+            } else {
+                self.reference.execute(
+                    "INSERT INTO compact_proof_events VALUES(?1,?2)",
+                    params![self.cursor, body],
+                )?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.fault = Some(error);
+            return Err(ScipCaptureError::InvalidArtifact(format!(
+                "compact proof {class}"
+            )));
+        }
+        self.digest.update((body.len() as u64).to_le_bytes());
+        self.digest.update(&body);
+        Ok(())
+    }
+
+    pub(crate) fn take_fault(&mut self) -> Option<anyhow::Error> {
+        self.fault.take().or_else(|| self.sink.take_fault())
+    }
+
+    pub(crate) fn finish(self) -> Result<(SinkTotals, u64, String)> {
+        use sha2::Digest;
+        if self.compare {
+            let expected: i64 = self.reference.query_row(
+                "SELECT count(*) FROM compact_proof_events",
+                [],
+                |row| row.get(0),
+            )?;
+            ensure!(expected == self.cursor, "compact proof missing events");
+        }
+        Ok((
+            self.sink.finish()?,
+            self.cursor as u64,
+            hex::encode(self.digest.finalize()),
+        ))
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl ClaimSink for CompactProofSink<'_> {
+    fn begin_document(
+        &mut self,
+        doc: &UnitDocument<'_>,
+    ) -> std::result::Result<(), ScipCaptureError> {
+        self.event(
+            "disposition/owner",
+            serde_json::json!({
+                "event": "document", "path": doc.path, "language": doc.language,
+                "wireDigest": doc.wire_digest, "cap": crate::scip_raw::DocumentCap::code(doc.cap),
+            }),
+            &[],
+        )?;
+        self.sink.begin_document(doc)
+    }
+
+    fn claim(&mut self, claim: CapturedClaim) -> std::result::Result<(), ScipCaptureError> {
+        self.event(
+            "canonical/kind/digest/proof/owner",
+            serde_json::json!({
+                "event": "claim", "kind": claim.envelope.record_kind,
+                "path": claim.envelope.relative_path, "language": claim.language,
+                "artifactHash": claim.artifact_hash, "factDigest": claim.fact_digest,
+                "proofId": claim.captured_proof_id,
+            }),
+            &claim.canonical_bytes,
+        )?;
+        self.sink.claim(claim)
+    }
+
+    fn end_document(&mut self) -> std::result::Result<(), ScipCaptureError> {
+        self.event("completion", serde_json::json!({"event": "end"}), &[])?;
+        self.sink.end_document()
+    }
+
+    fn skipped_document(
+        &mut self,
+        symbols: Option<&[String]>,
+    ) -> std::result::Result<(), ScipCaptureError> {
+        self.event(
+            "removed_old_presence",
+            serde_json::json!({
+                "event": "skip", "symbols": symbols,
+            }),
+            &[],
+        )?;
+        self.sink.skipped_document(symbols)
+    }
+}

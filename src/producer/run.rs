@@ -1712,6 +1712,18 @@ impl Run<'_> {
             bytes <= limits.artifact_bytes,
             "limit_exceeded: producer artifact bytes"
         );
+        #[cfg(feature = "test-support")]
+        if driver.is_java() && matches!(reply, Reply::Full { .. }) {
+            observe_compact_java_shards(
+                &server,
+                &artifact,
+                &self.active.run_id,
+                &use_id,
+                &synced.manifest,
+                limits.artifact_bytes,
+                &self.active.cancel,
+            )?;
+        }
         // A native driver analysed exactly the captured revision's texts, and echoed one for
         // every document of its artifact (#1419, #1508).
         if let Reply::Full { documents, .. } | Reply::Delta { documents, .. } = &reply
@@ -2036,6 +2048,129 @@ impl Run<'_> {
         };
         Ok((finish, refused))
     }
+}
+
+/// Observe compiler output while the original resident lease still owns it. This deliberately
+/// lives outside the hashed Java driver: observation cannot change its qualified sources.
+#[cfg(feature = "test-support")]
+fn observe_compact_java_shards(
+    server: &Path,
+    artifact: &Path,
+    run_id: &str,
+    use_id: &str,
+    manifest: &worktree::ServerManifest,
+    artifact_limit: u64,
+    cancel: &crate::model::CancelFlag,
+) -> Result<()> {
+    use sha2::Digest;
+    use std::io::{Read, Write};
+    let limits = &crate::semantic_batch::BatchLimits::PRODUCTION;
+    let Some(destination) = std::env::var_os("TRELLIS_TEST_1663_JAVA_SHARDS") else {
+        return Ok(());
+    };
+    let destination = PathBuf::from(destination);
+    ensure!(
+        destination.is_absolute(),
+        "1663 Java observation must be absolute"
+    );
+    fs::create_dir_all(&destination)?;
+    let output = destination.join(run_id).join(use_id);
+    fs::create_dir_all(&output)?;
+    let root = server.join("targetroot/META-INF/scip");
+    let mut pending = vec![root.clone()];
+    let mut paths = Vec::new();
+    let mut entries_seen = 0u64;
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            entries_seen += 1;
+            ensure!(entries_seen <= 1_000_000, "1663 Java shard entries");
+            let kind = entry.file_type()?;
+            ensure!(!kind.is_symlink(), "1663 Java shard symlink");
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() && entry.path().extension().is_some_and(|ext| ext == "scip") {
+                paths.push(entry.path());
+            }
+        }
+    }
+    paths.sort();
+    let mut total = 0u64;
+    let mut copy = |path: &Path, name: &str| -> Result<serde_json::Value> {
+        let length = fs::metadata(path)?.len();
+        total = total.checked_add(length).context("1663 Java shard bytes")?;
+        ensure!(
+            length <= artifact_limit && total <= limits.total_artifact_bytes,
+            "1663 Java observation byte limit"
+        );
+        let mut input = fs::File::open(path)?;
+        let mut output_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(output.join(name))?;
+        let mut digest = sha2::Sha256::new();
+        let mut buffer = vec![0; 1 << 20];
+        let mut copied = 0u64;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(crate::scip_raw::ScipCaptureError::Cancelled.into());
+            }
+            let count = input.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            copied += count as u64;
+            ensure!(copied <= length, "1663 Java observation changed");
+            output_file.write_all(&buffer[..count])?;
+            digest.update(&buffer[..count]);
+        }
+        ensure!(copied == length, "1663 Java observation truncated");
+        let copied_bytes = batch::read_bounded(&output.join(name), artifact_limit)?;
+        let mut documents = Vec::new();
+        let shared = crate::scip_raw::observe_index_fields(
+            &copied_bytes,
+            limits,
+            &mut |path, digest, offset, length| {
+                if documents.len() as u64 >= limits.source_documents {
+                    return Err(crate::scip_raw::ScipCaptureError::LimitExceeded(
+                        "index entries".into(),
+                    ));
+                }
+                documents.push(json!({
+                    "kept": manifest.documents.contains_key(&path),
+                    "path": path, "wireDigest": digest,
+                    "fieldOffset": offset, "fieldLength": length,
+                }));
+                Ok(())
+            },
+            cancel,
+        )?;
+        Ok(json!({
+            "file": name, "byteLength": length,
+            "sha256": hex::encode(digest.finalize()), "documents": documents,
+            "sharedWireDigest": shared,
+        }))
+    };
+    let mut shards = vec![];
+    for (ordinal, path) in paths.iter().enumerate() {
+        let mut shard = copy(path, &format!("shard-{ordinal}.scip"))?;
+        shard["sourceShard"] = path
+            .strip_prefix(&root)?
+            .to_string_lossy()
+            .into_owned()
+            .into();
+        shards.push(shard);
+    }
+    let aggregate = copy(artifact, "aggregate.scip")?;
+    let observation = json!({
+        "runId": run_id, "useId": use_id, "shards": shards, "aggregate": aggregate,
+    });
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output.join("observation.json"))?;
+    serde_json::to_writer_pretty(&mut file, &observation)?;
+    Ok(())
 }
 
 fn writeln_stderr(text: &str) -> std::io::Result<()> {
