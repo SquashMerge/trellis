@@ -122,7 +122,43 @@ fn entry<K, V>(owner: &mut Reservation, payload: u64) -> Result<()> {
     owner.grow(sizes::sum(&[sizes::map_entries::<K, V>(1)?, payload])?)
 }
 
+/// What freshness compares of one basis (#1656 shares it with a delta's copies).
+pub(super) struct BasisComponents<'b> {
+    pub(super) toolchain_hash: &'b str,
+    pub(super) config_hash: &'b str,
+    pub(super) dependency_hash: &'b str,
+    pub(super) producer_version: &'b str,
+    pub(super) producer_hash: &'b str,
+    pub(super) language: semantic::Language,
+}
+
 impl StagedJoin<'_> {
+    /// A basis's freshness at the destination: stale when the document's captured bytes
+    /// differ from the destination's, possibly stale when any captured component, the
+    /// producer or the producer's documents differ, else fresh.
+    pub(super) fn basis_freshness(
+        &self,
+        bytes_changed: bool,
+        producer_documents_unchanged: bool,
+        basis: &BasisComponents<'_>,
+    ) -> semantic::Freshness {
+        let header = &self.destination_header.revision;
+        if bytes_changed {
+            semantic::Freshness::Stale
+        } else if (!self.reimport_context_matches && basis.toolchain_hash != header.toolchain_hash)
+            || !producer_documents_unchanged
+            || basis.config_hash != header.config_hash
+            || basis.dependency_hash != header.dependency_hash
+            || basis.producer_version != self.producer.version
+            || basis.producer_hash != self.producer.executable_hash
+            || !self.producer.languages.contains(&basis.language)
+        {
+            semantic::Freshness::PossiblyStale
+        } else {
+            semantic::Freshness::Fresh
+        }
+    }
+
     /// Whether a rejoined target still names a measured, unchanged declaration; an internal
     /// target that does is moved to the destination revision.
     fn retarget(
@@ -349,6 +385,8 @@ impl StagedJoin<'_> {
         prepared: Option<super::CapturedJoin>,
     ) -> Result<DocumentOutcome> {
         let encoding = self.admitted_encoding;
+        #[cfg(feature = "test-support")]
+        crate::semantic_batch::testing::note_settlement(doc, false);
         let _keys = self.view_keys(doc, 2)?;
         let witness = if self.witnessed {
             Some(witness::prepare(self, doc)?)
@@ -1070,20 +1108,18 @@ impl StagedJoin<'_> {
             .context("missing destination document")?;
         let captured_hash = self.captured.doc_row(doc)?.map(|(_, d)| d.content_hash);
         let header = &self.destination_header.revision;
-        let freshness = if captured_hash.is_none_or(|hash| hash != destination.content_hash) {
-            semantic::Freshness::Stale
-        } else if (!self.reimport_context_matches && basis.toolchain_hash != header.toolchain_hash)
-            || !producer_documents_unchanged
-            || basis.config_hash != header.config_hash
-            || basis.dependency_hash != header.dependency_hash
-            || basis.producer_version != self.producer.version
-            || basis.producer_hash != self.producer.executable_hash
-            || !self.producer.languages.contains(&basis.language)
-        {
-            semantic::Freshness::PossiblyStale
-        } else {
-            semantic::Freshness::Fresh
-        };
+        let freshness = self.basis_freshness(
+            captured_hash.is_none_or(|hash| hash != destination.content_hash),
+            producer_documents_unchanged,
+            &BasisComponents {
+                toolchain_hash: &basis.toolchain_hash,
+                config_hash: &basis.config_hash,
+                dependency_hash: &basis.dependency_hash,
+                producer_version: &basis.producer_version,
+                producer_hash: &basis.producer_hash,
+                language: basis.language,
+            },
+        );
         // A delta's inherited document keeps its base capture C and is validated against it
         // (#1416); every other document names the batch's own capture.
         let (capture, manifest) = self.basis.capture_of(doc)?;

@@ -213,7 +213,8 @@ fn recover_base_assignments(
 
 /// Stages and decodes each base artifact that an inherited document is assigned to, from its
 /// stored original. A base artifact keeps its base identity: its proofs name the base artifact
-/// and C, and its documents the delta does not inherit are skipped.
+/// and C, and its documents the delta does not inherit are skipped. A base artifact with no
+/// inherited document is read only for its skipped documents' presence symbols (#1656).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn base_artifact_pass(
     passes: &Passes<'_>,
@@ -228,10 +229,17 @@ pub(crate) fn base_artifact_pass(
     for entry in &base.descriptor.artifacts {
         check_cancel(passes.cancel)?;
         let side = ArtifactSide::base(entry, &base.descriptor);
+        let dest = artifact_file(stage_dir, side.ordinal);
         if !stage_base_artifact(conn, side)? {
+            // No inherited document is assigned to it: every document it holds is replaced
+            // or gone, and a copy must still see the presence its old claims gave (#1656).
+            // That read is optional, in memory and within its own allowance, so it never
+            // fails the delta: on any failure but cancellation the analysis gives up.
+            if !scan_unassigned(passes, store, base, side, conn, cargo_targets)? {
+                crate::store::staging::give_up_scan(conn)?;
+            }
             continue;
         }
-        let dest = artifact_file(stage_dir, side.ordinal);
         let (length, sha256) = store.copy_raw_capture(base.batch_id, entry.ordinal, &dest)?;
         if length != entry.byte_length || sha256 != entry.sha256 {
             return Err(delta_base());
@@ -239,7 +247,58 @@ pub(crate) fn base_artifact_pass(
         passes.budget.check()?;
         passes.decode(side, &dest, conn, native, cargo_targets, counters)?;
     }
+    // Every skipped base copy's presence is read, unless the analysis gave up.
+    crate::store::staging::scratch_write(conn, || {
+        conn.execute(
+            "INSERT OR IGNORE INTO scratch.delta_scan_ready VALUES(1)",
+            [],
+        )?;
+        Ok(())
+    })?;
     Ok(())
+}
+
+/// The optional work a delta's copy analysis may spend, apart from the effective batch's own
+/// budgets (#1656): bytes of a base artifact read only for its old presence, and bytes of the
+/// symbol set and each copy record the join holds.
+pub(crate) fn scan_allowance() -> u64 {
+    #[cfg(feature = "test-support")]
+    if let Some(bytes) = super::testing::delta_scan_allowance() {
+        return bytes;
+    }
+    64 << 20
+}
+
+/// Reads an unassigned base artifact's old presence within [`scan_allowance`], with counters of
+/// its own; `Ok(false)` when it does not finish. Only cancellation and storage faults fail.
+fn scan_unassigned(
+    passes: &Passes<'_>,
+    store: &Store,
+    base: &StagedDeltaBase,
+    side: ArtifactSide<'_>,
+    conn: &Connection,
+    cargo_targets: &scip_raw::CargoTargets,
+) -> Result<bool> {
+    if side.entry.byte_length > scan_allowance() {
+        return Ok(false);
+    }
+    let (bytes, sha256) = store.read_raw_capture(base.batch_id, side.entry.ordinal)?;
+    if bytes.len() as u64 != side.entry.byte_length || sha256 != side.entry.sha256 {
+        return Ok(false);
+    }
+    let mut own = BatchCounters::default();
+    match passes.scan_skipped(side, &bytes, conn, cargo_targets, &mut own) {
+        Ok(()) => Ok(true),
+        Err(error) if is_cancel(&error) => Err(error),
+        Err(error) if error.is::<rusqlite::Error>() || error.is::<std::io::Error>() => Err(error),
+        Err(_) => Ok(false),
+    }
+}
+
+fn is_cancel(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<scip_raw::ScipCaptureError>()
+        .is_some_and(|error| matches!(error, scip_raw::ScipCaptureError::Cancelled))
 }
 
 /// Adds a base artifact's stage row when an inherited document is assigned to it; returns

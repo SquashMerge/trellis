@@ -27,7 +27,21 @@ pub(crate) struct LanguageReasons {
 
 impl LanguageReasons {
     pub(crate) fn add(&mut self, row: &semantic::Coverage) {
-        let Some(reasons) = &row.reasons else {
+        self.add_document(
+            &row.document_path,
+            row.diagnostic.as_deref(),
+            row.reasons.as_ref(),
+        );
+    }
+
+    /// [`Self::add`] from the coverage row's path, diagnostic and reasons.
+    pub(crate) fn add_document(
+        &mut self,
+        document_path: &str,
+        diagnostic: Option<&str>,
+        reasons: Option<&semantic::CoverageReasons>,
+    ) {
+        let Some(reasons) = reasons else {
             return;
         };
         let gaps = reasons.native_gaps() > 0;
@@ -45,7 +59,7 @@ impl LanguageReasons {
             return;
         }
         let entry = serde_json::json!({
-            "path": row.document_path, "diagnostic": row.diagnostic, "reasons": reasons,
+            "path": document_path, "diagnostic": diagnostic, "reasons": reasons,
         });
         // The serialized array is `[` + entries joined by `,` + `]`: each entry plus its
         // separator or opening bracket, plus the closing bracket, must fit the bound.
