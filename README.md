@@ -394,7 +394,7 @@ Candle/Voyage embedding adaptation retains its [upstream terms](src/search_embed
 - [Automatic local libraries and resolution limits](docs/automatic-libraries.md)
 - [Rust indexing and static sequences](docs/rust-support.md)
 - [Java and Python indexing and static sequences](docs/java-python-support.md)
-- [Class diagrams and right-click related classes](docs/class-diagrams.md)
+- [Class diagrams and declaration navigation](docs/class-diagrams.md)
 - [Current-directory file tree and external participants](docs/cwd-file-browser.md)
 - [File → method → sequence workflow](docs/file-method-sequence.md)
 - [Extraction spike](docs/research/EXTRACTION-RESULTS.md)
