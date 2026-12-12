@@ -12,6 +12,7 @@ Initial meaningful support: Java/Python declared classes/types, direct members, 
 declared field/parameter/return type references. No inferred receiver types, runtime dispatch, ownership,
 composition/multiplicity, generated methods or Maven/pip resolution. Candidate links are syntax matches,
 not compiler resolution. Ambiguous/unmatched names remain terminal hints, hidden by default but revealable.
+*Amended by [#1585: declarations-only class diagrams](amendments/class-diagram-contract/1585-declarations-only.md): syntax-only hints stay stored and are never rendered as relationships or hint nodes.*
 JS/Rust class/type extraction was outside this initial slice; #452 adds it (below).
 
 JavaScript (#452 slice 1, owner direction 2026-10-29): a named ES `class_declaration` at module level,
@@ -106,6 +107,7 @@ AST visits/depth, declarations/members/references and global text/records; cance
 explicit. Two-step build ([Decision 0004](semantic-evidence/decisions/0004-compositional-class-catalog.md)):
 per-file extraction uses only per-file limits; global caps, warnings and truncation are applied when composing
 per-file results in path order. Catalog::build is that composition over every file. No function-body traversal for class relationship discovery. Preserve nested lexical classes safely.
+*Amended by [#1585: declarations-only class diagrams](amendments/class-diagram-contract/1585-declarations-only.md): catalog relations are terminal source hints, not scoped class matches.*
 
 Store/HTTP owner: src/store.rs, src/http.rs, src/class_diagram.rs, tests/class_diagram_http.rs.
 Persist Catalog projection atomically with existing index publication, building before transaction. Graph,
@@ -120,6 +122,7 @@ terminal. Edges owner->target; for hint target use placeholder node.id in DIAGRA
 stored relation certainty. Requests from class or method ID resolve nearest enclosing class, else readable400.
 Seed plus ONE-HOP incoming/outgoing declared references; expanded is additional class seeds (max12), retain
 all earlier expansions; max24nodes/64edges. Actual linked classes before unmatched hints. Explicit truncation.
+*Amended by [#1585: declarations-only class diagrams](amendments/class-diagram-contract/1585-declarations-only.md): the API returns declaration nodes only and an empty edge list.*
 Revision read transaction guard, seed/session/workspace safety, bounded search (literal LIKE escapes), strict
 request validation/auth/routes/error mapping. Serve /classes.js and /classes.css (root wires final assets).
 Coordinate on core DTOs. No opaque snapshots outside cache or graph export changes.
@@ -132,9 +135,11 @@ root wraps current session invalidation. open uses GET class lookup for path or 
 class tab must also allow global search. Context menu on actual class nodes: Show related classes (one-hop
 expansion), Read class source, Focus this class; member method click -> selectMethod(symbol). Explicit source
 via readSource({path,range},revision). No source fetch on plain selection, no provider requests ever.
+*Amended by [#1585: declarations-only class diagrams](amendments/class-diagram-contract/1585-declarations-only.md): there is no related-class chooser; cached source and declaration navigation remain.*
 Native right-click and Shift+F10/ContextMenu; visible menu button per node for discoverability/touch. Fixed/
 top-layer menu viewport-clamped, Arrow/Home/End/Escape, focus return, dismiss outside/scroll/session/revision.
 All source is text, no innerHTML/eval; immutable DTOs. Distinguish syntax candidates with dashed edges/labels.
+*Amended by [#1585: declarations-only class diagrams](amendments/class-diagram-contract/1585-declarations-only.md): syntax candidates never draw edges, dashed or otherwise; any future edge requires semantic proof.*
 Maintain charcoal/flame-orange, local fonts, 13px labels, no invented cardinalities. Contained scroll on
 mobile/large graphs. Bounded deterministic layout and stable node identities during expansion. Loading,
 empty, unindexed,error,partial and unsupported-language states; stale responses ignored. No root app/shell edits.
