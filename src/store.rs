@@ -8090,14 +8090,13 @@ fn fill_capture_blob(
     Ok(())
 }
 
-/// Raw rows of a batch. The document and proof statements join the ordinal-to-capture pairs of
-/// `with_capture_ids`; `CROSS JOIN` keeps the staged table as the driver, so every select reads in
-/// the order that table is stored and needs no sorter.
-const RAW_DOCUMENTS_SQL: &str = "INSERT OR IGNORE INTO semantic_raw_documents SELECT m.capture_id,s.language,s.path,s.content_hash,d.wire_digest,d.capped FROM stage.documents d CROSS JOIN stage.sources s ON s.ord=d.source_ord CROSS JOIN capture_ids m ON m.ordinal=d.artifact ORDER BY d.source_ord";
+/// Raw rows of one incoming-own artifact. `with_capture_ids` supplies its ordinal and capture;
+/// keyed document and claim ranges never traverse inherited input, even in a complete stage.
+const RAW_DOCUMENTS_SQL: &str = "INSERT OR IGNORE INTO semantic_raw_documents SELECT m.capture_id,s.language,s.path,s.content_hash,d.wire_digest,d.capped FROM capture_ids m CROSS JOIN stage.documents d ON d.artifact=m.ordinal CROSS JOIN stage.sources s ON s.ord=d.source_ord WHERE d.source_ord>?1 AND d.source_ord<=?2";
 /// The documents raw proofs name, by an integer key internal to the index (#1248 PR 4). Every
 /// staged claim belongs to a staged document. These rows are kept apart from the document
 /// accelerators above, whose absence stays recoverable by FULL.
-const RAW_PROOF_DOCUMENTS_SQL: &str = "INSERT OR IGNORE INTO semantic_raw_proof_documents(capture_id,language,path) SELECT m.capture_id,s.language,s.path FROM stage.documents d CROSS JOIN stage.sources s ON s.ord=d.source_ord CROSS JOIN capture_ids m ON m.ordinal=d.artifact ORDER BY d.source_ord";
+const RAW_PROOF_DOCUMENTS_SQL: &str = "INSERT OR IGNORE INTO semantic_raw_proof_documents(capture_id,language,path) SELECT m.capture_id,s.language,s.path FROM capture_ids m CROSS JOIN stage.documents d ON d.artifact=m.ordinal CROSS JOIN stage.sources s ON s.ord=d.source_ord WHERE d.source_ord>?1 AND d.source_ord<=?2";
 /// The symbol information claims with `?1 < claim_id <= ?2` that define a key their artifact
 /// shares (#1602), one row per claim: its symbol, its namespace (`''` for a local symbol, whose
 /// namespace is its document, and for a global key; else the Cargo target's crate root), its
@@ -8105,7 +8104,7 @@ const RAW_PROOF_DOCUMENTS_SQL: &str = "INSERT OR IGNORE INTO semantic_raw_proof_
 /// would restore (#1611). It runs over the raw proofs' claim ranges, in their pre-write
 /// transactions (#995): the claim key drives it, and the staged counts decide each claim with
 /// two keyed reads.
-const RAW_SHARED_KEYS_SQL: &str = "INSERT INTO semantic_raw_shared_keys SELECT m.capture_id,c.symbol,CASE WHEN substr(c.symbol,1,6)='local ' THEN '' ELSE COALESCE(r.path,'') END,s.language,s.path,c.fact_digest FROM stage.claims c CROSS JOIN stage.sources s ON s.ord=c.source_ord CROSS JOIN capture_ids m ON m.ordinal=c.artifact LEFT JOIN stage.sources r ON r.ord=c.target_root WHERE c.claim_id>?1 AND c.claim_id<=?2 AND c.symbol IS NOT NULL AND c.presence=2 AND (EXISTS(SELECT 1 FROM stage.info_keys k WHERE k.artifact=c.artifact AND k.symbol=c.symbol AND k.scope=CASE WHEN substr(c.symbol,1,6)='local ' THEN c.source_ord ELSE COALESCE(c.target_root,-1) END AND k.claims>1) OR EXISTS(SELECT 1 FROM stage.info_symbols i WHERE i.artifact=c.artifact AND i.symbol=c.symbol AND i.global>0 AND i.total>1)) ON CONFLICT DO NOTHING";
+const RAW_SHARED_KEYS_SQL: &str = "INSERT INTO semantic_raw_shared_keys SELECT m.capture_id,c.symbol,CASE WHEN substr(c.symbol,1,6)='local ' THEN '' ELSE COALESCE(r.path,'') END,s.language,s.path,c.fact_digest FROM capture_ids m CROSS JOIN stage.claims c ON c.artifact=m.ordinal CROSS JOIN stage.sources s ON s.ord=c.source_ord LEFT JOIN stage.sources r ON r.ord=c.target_root WHERE c.claim_id>?1 AND c.claim_id<=?2 AND c.symbol IS NOT NULL AND c.presence=2 AND (EXISTS(SELECT 1 FROM stage.info_keys k WHERE k.artifact=c.artifact AND k.symbol=c.symbol AND k.scope=CASE WHEN substr(c.symbol,1,6)='local ' THEN c.source_ord ELSE COALESCE(c.target_root,-1) END AND k.claims>1) OR EXISTS(SELECT 1 FROM stage.info_symbols i WHERE i.artifact=c.artifact AND i.symbol=c.symbol AND i.global>0 AND i.total>1)) ON CONFLICT DO NOTHING";
 const RAW_EXCLUSIONS_SQL: &str = "INSERT OR IGNORE INTO semantic_raw_exclusions SELECT ?1,s.language,s.path,c.exclusion FROM stage.coverage c JOIN stage.sources s ON s.ord=c.source_ord WHERE c.exclusion IS NOT NULL AND c.inherited=0 ORDER BY c.source_ord";
 /// A delta's inherited documents (#1416), which keep their base dispositions.
 const RAW_INHERITED_SQL: &str = "INSERT OR IGNORE INTO semantic_raw_inherited SELECT ?1,s.language,s.path FROM stage.coverage c JOIN stage.sources s ON s.ord=c.source_ord WHERE c.inherited=1 ORDER BY c.source_ord";
@@ -8116,7 +8115,12 @@ const RAW_INHERITED_SQL: &str = "INSERT OR IGNORE INTO semantic_raw_inherited SE
 /// batch's refill, so a malformed staged digest fails the publication instead of dropping its
 /// row. A proof names its document by its `semantic_raw_proof_documents` key, written first from
 /// the same staged document (#1248 PR 4); a proof without one would be NULL and fail too.
-const RAW_PROOFS_SQL: &str = "INSERT INTO semantic_raw_proofs(capture_id,proof_id,record_kind,fact_digest,document_id) SELECT m.capture_id,CASE WHEN c.proof_id=lower(c.proof_id) THEN unhex(c.proof_id) END,c.record_kind,CASE WHEN c.fact_digest=lower(c.fact_digest) THEN unhex(c.fact_digest) END,(SELECT d.document_id FROM semantic_raw_proof_documents d WHERE d.capture_id=m.capture_id AND d.language=s.language AND d.path=s.path) FROM stage.claims c CROSS JOIN stage.sources s ON s.ord=c.source_ord CROSS JOIN capture_ids m ON m.ordinal=c.artifact WHERE c.claim_id>?1 AND c.claim_id<=?2 ORDER BY c.claim_id ON CONFLICT DO NOTHING";
+const RAW_PROOFS_SQL: &str = "INSERT INTO semantic_raw_proofs(capture_id,proof_id,record_kind,fact_digest,document_id) SELECT m.capture_id,CASE WHEN c.proof_id=lower(c.proof_id) THEN unhex(c.proof_id) END,c.record_kind,CASE WHEN c.fact_digest=lower(c.fact_digest) THEN unhex(c.fact_digest) END,(SELECT d.document_id FROM semantic_raw_proof_documents d WHERE d.capture_id=m.capture_id AND d.language=s.language AND d.path=s.path) FROM capture_ids m CROSS JOIN stage.claims c ON c.artifact=m.ordinal CROSS JOIN stage.sources s ON s.ord=c.source_ord WHERE c.claim_id>?1 AND c.claim_id<=?2 ON CONFLICT DO NOTHING";
+
+/// Select at most one transaction's driving rows by artifact and ordered key, not by the
+/// distance between IDs. Sparse own IDs can straddle any number of inherited claims.
+const RAW_DOCUMENT_RANGE_SQL: &str = "SELECT max(source_ord),count(*) FROM (SELECT source_ord FROM stage.documents WHERE artifact=?1 AND source_ord>?2 ORDER BY source_ord LIMIT ?3)";
+const RAW_CLAIM_RANGE_SQL: &str = "SELECT max(claim_id),count(*) FROM (SELECT claim_id FROM stage.claims WHERE artifact=?1 AND claim_id>?2 ORDER BY claim_id LIMIT ?3)";
 
 fn with_capture_ids(values: &str, statement: &str) -> String {
     format!("WITH capture_ids(ordinal,capture_id) AS (VALUES {values}) {statement}")
@@ -8159,6 +8163,8 @@ pub fn batch_publication_statements_for_tests() -> Vec<String> {
         with_capture_ids("(0,1)", RAW_PROOF_DOCUMENTS_SQL),
         with_capture_ids("(0,1)", RAW_PROOFS_SQL),
         with_capture_ids("(0,1)", RAW_SHARED_KEYS_SQL),
+        RAW_DOCUMENT_RANGE_SQL.to_owned(),
+        RAW_CLAIM_RANGE_SQL.to_owned(),
     ];
     statements.extend(staging::publication::statements("stage."));
     statements
@@ -8362,36 +8368,46 @@ fn prewrite_raw_rows(
         capture_ids.push((*ordinal, capture_id));
         gate()?;
     }
-    let values = capture_ids
-        .iter()
-        .map(|(ordinal, capture_id)| format!("({ordinal},{capture_id})"))
-        .collect::<Vec<_>>()
-        .join(",");
-    db.execute(&with_capture_ids(&values, RAW_DOCUMENTS_SQL), [])?;
-    gate()?;
     db.execute(RAW_EXCLUSIONS_SQL, [batch_id])?;
     db.execute(RAW_INHERITED_SQL, [batch_id])?;
     gate()?;
-    db.execute(&with_capture_ids(&values, RAW_PROOF_DOCUMENTS_SQL), [])?;
     prewrite.next()?;
-    // Proofs, and the claims of shared keys (#1611), in claim ranges of one pre-write
-    // transaction each.
-    let (first, last): (Option<i64>, Option<i64>) = db.query_row(
-        "SELECT min(claim_id),max(claim_id) FROM stage.claims",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    if let (Some(first), Some(last)) = (first, last) {
-        let step = i64::try_from(prewrite.chunk_rows.max(1)).unwrap_or(i64::MAX);
-        let mut low = first.saturating_sub(1);
-        while low < last {
-            let high = low.saturating_add(step).min(last);
-            write_raw_proofs_range(db, &values, low, high)?;
-            db.execute(&with_capture_ids(&values, RAW_SHARED_KEYS_SQL), [low, high])?;
-            prewrite.check();
-            gate()?;
-            prewrite.next()?;
-            low = high;
+    let step = i64::try_from(prewrite.chunk_rows.max(1)).unwrap_or(i64::MAX);
+    for (ordinal, capture_id) in capture_ids {
+        let values = format!("({ordinal},{capture_id})");
+        // Include zero-claim documents and repeated cumulative own inputs, independently of
+        // which documents needed settlement. All proof owners land before their proofs.
+        for (range_sql, documents) in [(RAW_DOCUMENT_RANGE_SQL, true), (RAW_CLAIM_RANGE_SQL, false)]
+        {
+            let mut low = i64::MIN;
+            loop {
+                let (high, rows): (Option<i64>, i64) = db
+                    .prepare_cached(range_sql)?
+                    .query_row(params![ordinal, low, step], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                let Some(high) = high else { break };
+                #[cfg(feature = "test-support")]
+                crate::semantic_batch::testing::note_raw_prewrite(
+                    ordinal,
+                    documents,
+                    u64::try_from(rows)?,
+                );
+                #[cfg(not(feature = "test-support"))]
+                let _ = rows;
+                if documents {
+                    db.execute(&with_capture_ids(&values, RAW_DOCUMENTS_SQL), [low, high])?;
+                    db.execute(
+                        &with_capture_ids(&values, RAW_PROOF_DOCUMENTS_SQL),
+                        [low, high],
+                    )?;
+                } else {
+                    write_raw_proofs_range(db, &values, low, high)?;
+                    db.execute(&with_capture_ids(&values, RAW_SHARED_KEYS_SQL), [low, high])?;
+                }
+                prewrite.check();
+                gate()?;
+                prewrite.next()?;
+                low = high;
+            }
         }
     }
     Ok(batch_id)
