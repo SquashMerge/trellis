@@ -583,6 +583,43 @@ fn a_build_script_that_recorded_no_output_is_named_in_the_run_record() {
     assert_eq!(records[0]["buildScriptsWithoutOutput"], json!(["my-gen"]));
 }
 
+/// A scan that cannot finish, here because more packages recorded no output than a note
+/// holds, withholds the note and says so (#1651): it is never read as a clean result.
+#[test]
+fn an_incomplete_build_script_scan_is_recorded_as_incomplete() {
+    let world = world(&[], &[("TRELLIS_TEST_PRODUCER_BUILD_DATA", "1")]);
+    approve(&world, &[]);
+    let full = world.artifact(|_| {});
+    let scripts: serde_json::Map<String, Value> = (0
+        ..=trellis::producer::resident_use::BUILD_SCAN_MAX_NAMES)
+        .map(|at| (format!("p{at}-0123456789abcdef"), json!(false)))
+        .collect();
+    mode(
+        &world,
+        None,
+        json!({"buildScripts": scripts, "full": {"emit": full}}),
+    );
+    support::enable_auto(&world.checkout.root, STUB, "resident = true");
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    let records = ended(&world, 1);
+    assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
+    assert_eq!(
+        records[0]["buildScriptsScan"], "incomplete",
+        "{}",
+        records[0]
+    );
+    assert_eq!(
+        records[0].get("buildScriptsWithoutOutput"),
+        None,
+        "{}",
+        records[0]
+    );
+}
+
 #[test]
 fn build_scripts_that_recorded_their_output_are_not_named() {
     let world = world(&[], &[("TRELLIS_TEST_PRODUCER_BUILD_DATA", "1")]);

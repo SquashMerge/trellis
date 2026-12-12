@@ -41,6 +41,7 @@ impl NestedOutput {
                 root.via = None;
                 // Its session no longer served it (#1651).
                 root.build_scripts_without_output = None;
+                root.build_scripts_scan = None;
                 root.documents = 0;
                 root.error = Some(code.to_owned());
             }
@@ -367,6 +368,7 @@ impl Run<'_> {
                     documents: recorded.documents,
                     error: None,
                     build_scripts_without_output: None,
+                    build_scripts_scan: None,
                 });
                 continue;
             }
@@ -445,6 +447,7 @@ impl Run<'_> {
                         documents,
                         error: None,
                         build_scripts_without_output: None,
+                        build_scripts_scan: None,
                     });
                 }
                 Emitted::Failed(code) => {
@@ -457,6 +460,7 @@ impl Run<'_> {
                         documents: 0,
                         error: Some(code),
                         build_scripts_without_output: None,
+                        build_scripts_scan: None,
                     });
                 }
             }
@@ -464,9 +468,12 @@ impl Run<'_> {
         // What each root's last session ran without output (#1651), on a root that session
         // served: a root that fell back to its one-shot run, or failed, carries none.
         for recorded in &mut output.record.roots {
-            let note = self.nested_build_scripts.remove(&recorded.path);
-            if recorded.via.as_deref() == Some("session") {
-                recorded.build_scripts_without_output = note;
+            let scan = self.nested_build_scripts.remove(&recorded.path);
+            if let Some(scan) = scan.filter(|_| recorded.via.as_deref() == Some("session")) {
+                (
+                    recorded.build_scripts_without_output,
+                    recorded.build_scripts_scan,
+                ) = scan.fields();
             }
         }
         Ok(Some(output))
@@ -906,13 +913,8 @@ impl Run<'_> {
                 .and_then(|state| state.resident_dir(&root.session, lease.server_id()));
             match server {
                 Ok(server) => {
-                    let missing =
-                        resident_use::build_scripts_without_output(&server.join("target"));
-                    if missing.is_empty() {
-                        self.nested_build_scripts.remove(&root.dir);
-                    } else {
-                        self.nested_build_scripts.insert(root.dir.clone(), missing);
-                    }
+                    let scan = resident_use::build_scripts_without_output(&server.join("target"));
+                    self.nested_build_scripts.insert(root.dir.clone(), scan);
                 }
                 Err(error) => {
                     lease.complete();

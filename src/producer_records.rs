@@ -186,6 +186,9 @@ pub struct NestedRoot {
     /// checkout root's server. `None` when no session was used or every script recorded it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_scripts_without_output: Option<Vec<String>>,
+    /// `incomplete` when that session's scan could not finish (#1651), as the run record's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_scripts_scan: Option<String>,
 }
 
 /// A nested root a run did not plan (#1636): `refused` (it overlaps another root, #1569),

@@ -27,12 +27,22 @@ of whose run directories holds Cargo's `output`. A run directory is
 - **A nested Cargo workspace root's resident session (#1636)** that served the root's emission
   (`via: "session"`): `buildScriptsWithoutOutput` on that root's entry in `nestedRoots.roots`.
 
-**What isn't recorded.** A lease that only probes is not one of these. On a nested-only step, the
-checkout root's server is asked only whether the step changes its build inputs, and that leaves
-no run-level note. Each field is absent when every build script that ran under that server
-recorded its output. It is also absent on a nested root no session served: `cache`, `oneShot`
-(including a session that failed, or whose restart was refused, before the root fell back to
-its one-shot run), `inherited`, or `failed`.
+**What isn't recorded.** A lease that only probes is not one of these. On a nested-only step,
+the checkout root's server is asked only whether the step changes its build inputs, and that
+leaves no run-level note. Each field is absent when the scan completed and every build script
+that ran under that server recorded its output. It is also absent on a nested root no session
+served: `cache`, `oneShot` (including a session that failed, or whose restart was refused,
+before the root fell back to its one-shot run), `inherited`, or `failed`.
+
+**A bounded scan.** Build scripts are the repository's code and may write anything under a
+server's target directory, so the scan follows no symbolic link: a linked directory is not
+descended, and a linked `output` is not one. It reads at most 100,000 directory entries and
+names at most 256 packages. A target or `build` directory that does not exist is empty. When a
+directory cannot be read, the target is not a real directory, or the scan would pass either
+bound, the scan is incomplete. The note is then withheld, and the same record carries
+`buildScriptsScan: "incomplete"` instead: on the run record for the checkout root's server, and
+on a nested root's entry for its session. An incomplete scan is never read as "every build
+script recorded its output". A demoted or fallen-back nested root carries neither field.
 
 **Restarts.** A server or session started again after an inputs change or a `reload` replaces its
 own note.
