@@ -563,6 +563,7 @@ fn prompt_apps_list_authored_apps_first_and_drop_shadowed_ones() {
             candidate("svc", AppKind::Cargo, "svc/Cargo.toml"),
             candidate("ui", AppKind::Npm, "ui/package.json"),
         ],
+        ..Default::default()
     };
     let config = parse("version=1\n[apps.web]\nroots=['ui', 'gone']\n").unwrap();
     let rows = prompt_apps(Some(&config), &candidates, &mut || Ok(())).unwrap();
@@ -589,6 +590,7 @@ fn prompt_apps_list_every_manifest_without_rules() {
             candidate("ui", AppKind::Npm, "ui/package.json"),
             ("bad/package.json".into(), Outcome::Unread),
         ],
+        ..Default::default()
     };
     let rows = prompt_apps(None, &candidates, &mut || Ok(())).unwrap();
     assert_eq!(
@@ -607,6 +609,7 @@ fn prompt_apps_leave_out_a_manifest_a_hidden_layer_selects() {
             candidate("svc", AppKind::Cargo, "svc/Cargo.toml"),
             candidate("fixture", AppKind::Npm, "fixtures/package.json"),
         ],
+        ..Default::default()
     };
     let config =
         parse("version=1\n[layers.fix]\norder=1\ndisplay='hidden'\npaths=['fixtures/**']\n")

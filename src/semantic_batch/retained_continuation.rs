@@ -17,6 +17,9 @@ pub(crate) struct RetainedStageContinuation {
     cargo_builder: Option<scip_raw::CargoTargetsBuilder>,
     cargo: scip_raw::CargoTargets,
     cargo_continuation: Option<scip_raw::CargoTargetsContinuation>,
+    /// Documents whose `cfg_if!` branches the Cargo continuation reads again (#1614): their
+    /// identities, never their bytes.
+    cargo_sources: std::collections::BTreeMap<String, crate::native_evidence::Document>,
     hasher: Option<SourceManifestHasher>,
     order: RowOrder,
     source_cursor: CanonicalInventoryCursor,
@@ -192,6 +195,7 @@ impl RetainedStageContinuation {
             cargo_builder,
             cargo: scip_raw::CargoTargets::default(),
             cargo_continuation: None,
+            cargo_sources: std::collections::BTreeMap::new(),
             hasher,
             order: RowOrder::source(),
             source_cursor: CanonicalInventoryCursor::default(),
@@ -414,6 +418,7 @@ impl RetainedStageContinuation {
                             &document,
                             self.source_count,
                             self.cargo_builder.as_mut().expect("full cargo builder"),
+                            &mut self.cargo_sources,
                             hasher,
                         )?;
                     }
@@ -437,14 +442,22 @@ impl RetainedStageContinuation {
                 }
             }
             Phase::Cargo => {
+                let mut native = ReaderSource {
+                    reader,
+                    stream: None,
+                };
+                let sources = &self.cargo_sources;
                 if let Some(cargo) = self
                     .cargo_continuation
                     .as_mut()
                     .expect("cargo continuation")
-                    .advance()
+                    .advance(&mut |path| {
+                        crate::semantic_batch::admit::cargo_source(&mut native, sources, path)
+                    })?
                 {
                     self.cargo = cargo;
                     self.cargo_continuation = None;
+                    self.cargo_sources.clear();
                     self.phase = Phase::Coverage;
                 }
             }

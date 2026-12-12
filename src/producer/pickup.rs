@@ -593,6 +593,7 @@ impl PickupOwner {
                         generation: batch::pickup_generation(&generation_id),
                         snapshot: false,
                         delta: None,
+                        nested: None,
                     },
                 );
                 Ok((revision, Step::Write(written)))

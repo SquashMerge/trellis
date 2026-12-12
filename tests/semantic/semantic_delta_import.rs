@@ -314,6 +314,7 @@ impl World {
                         ),
                         snapshot: false,
                         delta,
+                        nested: None,
                     },
                 )
             })
@@ -454,6 +455,7 @@ fn record(id: &str, trust: TrustProfile, settings: Option<&str>) -> RunRecord {
         resident: None,
         coverage: None,
         build_output_omitted: None,
+        nested_roots: None,
     }
 }
 

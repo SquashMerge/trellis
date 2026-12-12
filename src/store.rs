@@ -1096,11 +1096,11 @@ SELECT (SELECT length(content_hash)+20 FROM class_projections WHERE cid=x.cid)+(
 UNION ALL
 SELECT (SELECT length(content_hash)+20 FROM class_projections WHERE cid=x.cid)+COALESCE(length(CAST(x.id AS BLOB)),0)+39+(CASE WHEN x.target IS NULL THEN 0 ELSE 39 END)+COALESCE(length(CAST(x.payload AS BLOB)),0) AS row_bytes,1 AS class,0 AS read_a FROM class_relations x WHERE x.cid=?2
 )"#;
-const DATABASE_SCHEMA_VERSION: u32 = 52;
+const DATABASE_SCHEMA_VERSION: u32 = 53;
 const EXTRACTOR_VERSION: &str = "native-v6-delta-v1";
 const EVIDENCE_FORMAT: &str = "terminal-native-graph-v1";
-const CACHE_SCHEMA_V52: &str = r#"
-CREATE TABLE index_metadata(singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL CHECK(schema_version=52), extractor_version TEXT NOT NULL CHECK(extractor_version='native-v6-delta-v1'), root_spelling TEXT NOT NULL, root_device TEXT NOT NULL, root_inode TEXT NOT NULL, index_generation TEXT NOT NULL, index_revision INTEGER NOT NULL CHECK(index_revision BETWEEN 0 AND 9007199254740991), last_opened_at INTEGER NOT NULL CHECK(last_opened_at BETWEEN 0 AND 9007199254740991), indexed_at TEXT NOT NULL, stats TEXT NOT NULL, diagnostics TEXT NOT NULL, reconcile_options TEXT);
+const CACHE_SCHEMA_V53: &str = r#"
+CREATE TABLE index_metadata(singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL CHECK(schema_version=53), extractor_version TEXT NOT NULL CHECK(extractor_version='native-v6-delta-v1'), root_spelling TEXT NOT NULL, root_device TEXT NOT NULL, root_inode TEXT NOT NULL, index_generation TEXT NOT NULL, index_revision INTEGER NOT NULL CHECK(index_revision BETWEEN 0 AND 9007199254740991), last_opened_at INTEGER NOT NULL CHECK(last_opened_at BETWEEN 0 AND 9007199254740991), indexed_at TEXT NOT NULL, stats TEXT NOT NULL, diagnostics TEXT NOT NULL, reconcile_options TEXT);
 CREATE TABLE native_producers(id TEXT NOT NULL,version TEXT NOT NULL,executable_hash TEXT NOT NULL CHECK(length(executable_hash)=64),kind TEXT NOT NULL CHECK(kind='native'),position_encoding TEXT NOT NULL CHECK(position_encoding='utf8'),PRIMARY KEY(id,version));
 CREATE TABLE native_producer_languages(producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,inventory_authenticated INTEGER NOT NULL CHECK(inventory_authenticated IN (0,1)),ordinal INTEGER NOT NULL CHECK(ordinal>=0),PRIMARY KEY(producer_id,producer_version,language),UNIQUE(producer_id,producer_version,ordinal),FOREIGN KEY(producer_id,producer_version) REFERENCES native_producers(id,version) DEFERRABLE INITIALLY DEFERRED);
 CREATE TABLE native_producer_inputs(producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,component_name TEXT NOT NULL,ordinal INTEGER NOT NULL CHECK(ordinal>=0),PRIMARY KEY(producer_id,producer_version,language,component_name),UNIQUE(producer_id,producer_version,language,ordinal),FOREIGN KEY(producer_id,producer_version,language) REFERENCES native_producer_languages(producer_id,producer_version,language) DEFERRABLE INITIALLY DEFERRED);
@@ -1118,7 +1118,7 @@ CREATE TABLE native_revisions(id TEXT PRIMARY KEY,source_set_id TEXT NOT NULL RE
 CREATE UNIQUE INDEX native_revisions_pin ON native_revisions(published_index_revision);
 CREATE INDEX native_revisions_header_cover ON native_revisions(source_set_id,published_index_revision,id);
 CREATE TABLE revision_capture_inputs(revision_id TEXT NOT NULL REFERENCES native_revisions(id) DEFERRABLE INITIALLY DEFERRED,input_key TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(revision_id,input_key));
-CREATE TABLE document_versions(vid INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE,language TEXT NOT NULL,path TEXT NOT NULL,content_hash TEXT NOT NULL CHECK(length(content_hash)=64),extraction_context TEXT NOT NULL CHECK(length(extraction_context)=64),producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,byte_length INTEGER NOT NULL CHECK(byte_length>=0 AND byte_length=length(source_bytes)),source_bytes BLOB NOT NULL,native_witness TEXT NOT NULL CHECK(length(native_witness)=64),UNIQUE(language,path,content_hash,extraction_context,producer_id,producer_version),UNIQUE(vid,language,path),UNIQUE(vid,language),FOREIGN KEY(producer_id,producer_version,language) REFERENCES native_producer_languages(producer_id,producer_version,language) DEFERRABLE INITIALLY DEFERRED);
+CREATE TABLE document_versions(vid INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE,language TEXT NOT NULL,path TEXT NOT NULL,content_hash TEXT NOT NULL CHECK(length(content_hash)=64),extraction_context TEXT NOT NULL CHECK(length(extraction_context)=64),producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,byte_length INTEGER NOT NULL CHECK(byte_length>=0 AND byte_length=length(source_bytes)),source_bytes BLOB NOT NULL,native_witness TEXT NOT NULL CHECK(length(native_witness)=64),call_count INTEGER NOT NULL DEFAULT 0 CHECK(call_count BETWEEN 0 AND 9007199254740991),UNIQUE(language,path,content_hash,extraction_context,producer_id,producer_version),UNIQUE(vid,language,path),UNIQUE(vid,language),FOREIGN KEY(producer_id,producer_version,language) REFERENCES native_producer_languages(producer_id,producer_version,language) DEFERRABLE INITIALLY DEFERRED);
 CREATE TABLE graph_projections(gid INTEGER PRIMARY KEY,vid INTEGER NOT NULL,language TEXT NOT NULL,graph_hash TEXT NOT NULL UNIQUE CHECK(length(graph_hash)=64),state TEXT NOT NULL CHECK(state IN ('staged','ready','unavailable')),class_extraction_state TEXT NOT NULL CHECK(class_extraction_state IN ('notApplicable','ready')),class_extraction_payload TEXT,class_summary_payload TEXT,CHECK((class_extraction_state='ready')=(class_extraction_payload IS NOT NULL)),CHECK((class_extraction_state='ready')=(class_summary_payload IS NOT NULL)),CHECK((language IN ('java','python','javascript','rust','typescript'))=(class_extraction_state IN ('ready'))),UNIQUE(vid,graph_hash),UNIQUE(gid,vid),FOREIGN KEY(vid,language) REFERENCES document_versions(vid,language) DEFERRABLE INITIALLY DEFERRED);
 CREATE TABLE graph_nodes(gid INTEGER NOT NULL REFERENCES graph_projections(gid) DEFERRABLE INITIALLY DEFERRED,id BLOB NOT NULL,name TEXT NOT NULL,kind TEXT NOT NULL,PRIMARY KEY(gid,id));
 CREATE INDEX graph_nodes_search_name ON graph_nodes(name COLLATE BINARY,id,gid);
@@ -1171,7 +1171,7 @@ CREATE TABLE semantic_producer_languages(id TEXT NOT NULL,version TEXT NOT NULL,
 CREATE TABLE semantic_revision_producers(revision_id TEXT NOT NULL REFERENCES native_revisions(id),id TEXT NOT NULL,version TEXT NOT NULL,context_mode TEXT NOT NULL CHECK(context_mode IN ('fullCaptured','controlledProfile')),context_trust TEXT,context_input_hash TEXT,CHECK((context_mode='fullCaptured' AND context_trust IS NULL AND context_input_hash IS NULL) OR (context_mode='controlledProfile' AND context_trust IS NOT NULL AND context_trust IN ('restricted','trusted') AND context_input_hash IS NOT NULL AND length(context_input_hash)=64)),PRIMARY KEY(revision_id,id),UNIQUE(revision_id,id,version),FOREIGN KEY(id,version) REFERENCES semantic_producers(id,version));
 CREATE TABLE semantic_requested_producers(revision_id TEXT NOT NULL REFERENCES native_revisions(id),id TEXT NOT NULL,version TEXT NOT NULL,executable_hash TEXT NOT NULL CHECK(length(executable_hash)=64),PRIMARY KEY(revision_id,id));
 CREATE TABLE semantic_requested_producer_languages(revision_id TEXT NOT NULL,id TEXT NOT NULL,language TEXT NOT NULL,ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 0 AND 9007199254740991),PRIMARY KEY(revision_id,id,language),UNIQUE(revision_id,id,ordinal),FOREIGN KEY(revision_id,id) REFERENCES semantic_requested_producers(revision_id,id));
-CREATE TABLE semantic_payloads(payload_id INTEGER PRIMARY KEY,payload_key TEXT UNIQUE CHECK(payload_key IS NULL OR length(payload_key)=64),producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,path TEXT NOT NULL,version_id TEXT NOT NULL,batch_id INTEGER REFERENCES semantic_raw_batches(batch_id),join_inputs TEXT,content_hash BLOB CHECK(content_hash IS NULL OR length(content_hash)=32),CHECK(payload_key IS NULL OR batch_id IS NOT NULL),FOREIGN KEY(producer_id,producer_version,language) REFERENCES semantic_producer_languages(id,version,language));
+CREATE TABLE semantic_payloads(payload_id INTEGER PRIMARY KEY,payload_key TEXT UNIQUE CHECK(payload_key IS NULL OR length(payload_key)=64),producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,path TEXT NOT NULL,version_id TEXT NOT NULL,batch_id INTEGER REFERENCES semantic_raw_batches(batch_id),join_inputs TEXT,content_hash BLOB CHECK(content_hash IS NULL OR length(content_hash)=32),bound_calls INTEGER NOT NULL DEFAULT 0 CHECK(bound_calls BETWEEN 0 AND 9007199254740991),unresolved_calls INTEGER NOT NULL DEFAULT 0 CHECK(unresolved_calls BETWEEN 0 AND 9007199254740991),CHECK(payload_key IS NULL OR batch_id IS NOT NULL),FOREIGN KEY(producer_id,producer_version,language) REFERENCES semantic_producer_languages(id,version,language));
 CREATE INDEX semantic_payloads_reuse ON semantic_payloads(batch_id,language,path,version_id);
 CREATE TABLE semantic_coverage(tuple_id INTEGER PRIMARY KEY,revision_id TEXT NOT NULL,producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,path TEXT NOT NULL,requested INTEGER NOT NULL CHECK(requested IN (0,1)),selected INTEGER NOT NULL CHECK(selected IN (0,1)),state TEXT NOT NULL CHECK(state IN ('notRequested','omitted','unsupported','failed','partial','complete')),diagnostic TEXT,payload_id INTEGER REFERENCES semantic_payloads(payload_id),UNIQUE(revision_id,producer_id,language,path),UNIQUE(tuple_id,revision_id),FOREIGN KEY(revision_id) REFERENCES native_revisions(id),FOREIGN KEY(producer_id,producer_version,language) REFERENCES semantic_producer_languages(id,version,language),FOREIGN KEY(revision_id,producer_id,producer_version) REFERENCES semantic_revision_producers(revision_id,id,version),FOREIGN KEY(revision_id,language,path) REFERENCES revision_documents(revision_id,language,path));
 CREATE INDEX semantic_coverage_history ON semantic_coverage(producer_id,language,path,revision_id);
@@ -2262,207 +2262,8 @@ impl EvidenceResponse {
             return Err(failure);
         }
         // Retained manifests belong to this selected row and this admitted transaction.
-        // Their stored bytes were charged with the documents; source bytes are charged
-        // before hex decoding.
-        check()?;
-        let (source_set_id, native_revision_id, dependency_hash, retained): (String, String, String, String) = self.db.query_row(
-            "SELECT source_set_id,native_revision_id,dependency_hash,retained_dependencies FROM native_revisions WHERE id=?1",
-            [&selected.key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
-        #[derive(serde::Deserialize)]
-        #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
-        enum RetainedInput<'a> {
-            Present {
-                #[serde(borrow)]
-                path: &'a str,
-                #[serde(borrow)]
-                bytes: &'a str,
-                #[serde(rename = "byteLength")]
-                byte_length: u64,
-            },
-            Absent {
-                #[serde(borrow)]
-                path: &'a str,
-            },
-        }
-        let inputs: Vec<RetainedInput<'_>> = serde_json::from_str(&retained).context(
-            SelectedIntegrity("incompatible_index: corrupt retained dependencies".into()),
-        )?;
-        check()?;
-        let mut manifests = BTreeMap::new();
-        for input in inputs {
-            check()?;
-            let path = match &input {
-                RetainedInput::Present { path, .. } | RetainedInput::Absent { path } => *path,
-            };
-            // pyproject.toml declares Python source roots (#771), pnpm-workspace.yaml pnpm
-            // workspace packages (#773), and the Maven and Gradle files Java apps (#854);
-            // none is required.
-            let label = match path {
-                "Cargo.toml" => "Cargo",
-                "package.json" => "package.json",
-                "pyproject.toml" => "pyproject",
-                "pnpm-workspace.yaml" => "pnpm workspace",
-                "pom.xml"
-                | "build.gradle"
-                | "build.gradle.kts"
-                | "settings.gradle"
-                | "settings.gradle.kts" => "Java build",
-                _ => continue,
-            };
-            selected_ensure!(
-                !manifests.contains_key(path),
-                "incompatible_index: duplicate retained {} manifest",
-                label
-            );
-            let (bytes, content_hash) = match input {
-                RetainedInput::Absent { .. } => (None, None),
-                RetainedInput::Present {
-                    bytes, byte_length, ..
-                } => {
-                    ArchitectureByteLimits::check_retained(path, byte_length)?;
-                    selected_ensure!(
-                        byte_length.checked_mul(2) == Some(bytes.len() as u64),
-                        "incompatible_index: corrupt retained {} length",
-                        label
-                    );
-                    check()?;
-                    let bytes = hex::decode(bytes).context(SelectedIntegrity(format!(
-                        "incompatible_index: corrupt retained {label} bytes"
-                    )))?;
-                    use sha2::{Digest, Sha256};
-                    let hash = hex::encode(Sha256::digest(&bytes));
-                    (Some(bytes), Some(hash))
-                }
-            };
-            manifests.insert(
-                path.to_owned(),
-                crate::architecture_inputs::ManifestInput {
-                    source_set_id: source_set_id.clone(),
-                    native_revision_id: native_revision_id.clone(),
-                    dependency_hash: dependency_hash.clone(),
-                    path: path.into(),
-                    bytes,
-                    content_hash,
-                },
-            );
-        }
-        for path in ["Cargo.toml", "package.json"] {
-            let label = if path == "Cargo.toml" {
-                "Cargo"
-            } else {
-                "package.json"
-            };
-            selected_ensure!(
-                manifests.contains_key(path),
-                "incompatible_index: missing retained {} entry",
-                label
-            );
-        }
-        // The root TypeScript config rides the retained native config: a present
-        // `tsconfig.json`, else a present `jsconfig.json`.
-        check()?;
-        let retained_config: String = self.db.query_row(
-            "SELECT retained_config FROM native_revisions WHERE id=?1",
-            [&selected.key],
-            |row| row.get(0),
-        )?;
-        // Entries of other inputs have shapes this read does not need. A root config
-        // entry it does need is strictly `present` with bytes or `absent`.
-        #[derive(serde::Deserialize)]
-        struct ConfigEntry<'a> {
-            #[serde(borrow, default)]
-            path: Option<std::borrow::Cow<'a, str>>,
-            #[serde(borrow, default, rename = "type")]
-            kind: Option<std::borrow::Cow<'a, str>>,
-            #[serde(borrow, default)]
-            bytes: Option<std::borrow::Cow<'a, str>>,
-            #[serde(default, rename = "byteLength")]
-            byte_length: Option<u64>,
-        }
-        let configs: Vec<ConfigEntry<'_>> = serde_json::from_str(&retained_config).context(
-            SelectedIntegrity("incompatible_index: corrupt retained config".into()),
-        )?;
-        check()?;
-        let mut root_tsconfig: Option<crate::architecture_inputs::RootTsconfigInput> = None;
-        for entry in configs {
-            check()?;
-            let ConfigEntry {
-                path: Some(path),
-                kind,
-                bytes,
-                byte_length,
-            } = entry
-            else {
-                continue;
-            };
-            let path = path.as_ref();
-            // Present nested manifests feed app detection (#784, #807, #854) and workspace
-            // member resolution (#772, #773); other consumers ignore them, as they do every
-            // path that is not a root input.
-            let nested = [
-                "/package.json",
-                "/Cargo.toml",
-                "/pyproject.toml",
-                "/pom.xml",
-                "/build.gradle",
-                "/build.gradle.kts",
-            ]
-            .iter()
-            .any(|suffix| path.ends_with(suffix));
-            if !nested && !matches!(path, "tsconfig.json" | "jsconfig.json") {
-                continue;
-            }
-            let (bytes, byte_length) = match (kind.as_deref(), bytes, byte_length) {
-                (Some("absent"), None, None) => continue,
-                (Some("present"), Some(bytes), Some(byte_length)) => (bytes, byte_length),
-                _ => {
-                    return Err(SelectedIntegrity(format!(
-                        "incompatible_index: corrupt retained {path} entry"
-                    ))
-                    .into());
-                }
-            };
-            if path == "jsconfig.json" && root_tsconfig.is_some() {
-                continue;
-            }
-            ArchitectureByteLimits::check_retained(path, byte_length)?;
-            selected_ensure!(
-                byte_length.checked_mul(2) == Some(bytes.len() as u64),
-                "incompatible_index: corrupt retained {} length",
-                path
-            );
-            check()?;
-            let bytes = hex::decode(bytes.as_ref()).context(SelectedIntegrity(format!(
-                "incompatible_index: corrupt retained {path} bytes"
-            )))?;
-            if nested {
-                use sha2::{Digest, Sha256};
-                let content_hash = hex::encode(Sha256::digest(&bytes));
-                selected_ensure!(
-                    manifests
-                        .insert(
-                            path.to_owned(),
-                            crate::architecture_inputs::ManifestInput {
-                                source_set_id: source_set_id.clone(),
-                                native_revision_id: native_revision_id.clone(),
-                                dependency_hash: dependency_hash.clone(),
-                                path: path.into(),
-                                bytes: Some(bytes),
-                                content_hash: Some(content_hash),
-                            },
-                        )
-                        .is_none(),
-                    "incompatible_index: duplicate retained nested manifest"
-                );
-                continue;
-            }
-            root_tsconfig = Some(crate::architecture_inputs::RootTsconfigInput {
-                source_set_id: source_set_id.clone(),
-                path: path.to_owned(),
-                bytes,
-            });
-        }
+        let (manifests, root_tsconfig) =
+            self.retained_manifests(&selected.key, &|_| true, &mut *check)?;
         // Every fallible step is done: only now are kept documents taken, so a read that
         // stops or fails anywhere leaves them where they were (#1315). The rest of the kept
         // set is superseded by this read.
@@ -2549,6 +2350,258 @@ impl EvidenceResponse {
             regions,
             tables,
         })
+    }
+
+    /// The retained build manifests and root TypeScript config of the selected native revision
+    /// `key` whose paths `keep` accepts, read in this admitted transaction. The caller has
+    /// charged their stored bytes; source bytes are checked before hex decoding, and an input
+    /// `keep` refuses is never decoded.
+    #[allow(clippy::type_complexity)]
+    fn retained_manifests(
+        &self,
+        key: &str,
+        keep: &dyn Fn(&str) -> bool,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<(
+        BTreeMap<String, crate::architecture_inputs::ManifestInput>,
+        Option<crate::architecture_inputs::RootTsconfigInput>,
+    )> {
+        // Their stored bytes were charged with the documents; source bytes are charged
+        // before hex decoding.
+        check()?;
+        let (source_set_id, native_revision_id, dependency_hash, retained): (String, String, String, String) = self.db.query_row(
+            "SELECT source_set_id,native_revision_id,dependency_hash,retained_dependencies FROM native_revisions WHERE id=?1",
+            [key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+        enum RetainedInput<'a> {
+            Present {
+                #[serde(borrow)]
+                path: &'a str,
+                #[serde(borrow)]
+                bytes: &'a str,
+                #[serde(rename = "byteLength")]
+                byte_length: u64,
+            },
+            Absent {
+                #[serde(borrow)]
+                path: &'a str,
+            },
+        }
+        let inputs: Vec<RetainedInput<'_>> = serde_json::from_str(&retained).context(
+            SelectedIntegrity("incompatible_index: corrupt retained dependencies".into()),
+        )?;
+        check()?;
+        let mut manifests = BTreeMap::new();
+        for input in inputs {
+            check()?;
+            let path = match &input {
+                RetainedInput::Present { path, .. } | RetainedInput::Absent { path } => *path,
+            };
+            // pyproject.toml declares Python source roots (#771), pnpm-workspace.yaml pnpm
+            // workspace packages (#773), and the Maven and Gradle files Java apps (#854);
+            // none is required.
+            let label = match path {
+                "Cargo.toml" => "Cargo",
+                "package.json" => "package.json",
+                "pyproject.toml" => "pyproject",
+                "pnpm-workspace.yaml" => "pnpm workspace",
+                "pom.xml"
+                | "build.gradle"
+                | "build.gradle.kts"
+                | "settings.gradle"
+                | "settings.gradle.kts" => "Java build",
+                _ => continue,
+            };
+            if !keep(path) {
+                continue;
+            }
+            selected_ensure!(
+                !manifests.contains_key(path),
+                "incompatible_index: duplicate retained {} manifest",
+                label
+            );
+            let (bytes, content_hash) = match input {
+                RetainedInput::Absent { .. } => (None, None),
+                RetainedInput::Present {
+                    bytes, byte_length, ..
+                } => {
+                    ArchitectureByteLimits::check_retained(path, byte_length)?;
+                    selected_ensure!(
+                        byte_length.checked_mul(2) == Some(bytes.len() as u64),
+                        "incompatible_index: corrupt retained {} length",
+                        label
+                    );
+                    check()?;
+                    let bytes = hex::decode(bytes).context(SelectedIntegrity(format!(
+                        "incompatible_index: corrupt retained {label} bytes"
+                    )))?;
+                    use sha2::{Digest, Sha256};
+                    let hash = hex::encode(Sha256::digest(&bytes));
+                    (Some(bytes), Some(hash))
+                }
+            };
+            manifests.insert(
+                path.to_owned(),
+                crate::architecture_inputs::ManifestInput {
+                    source_set_id: source_set_id.clone(),
+                    native_revision_id: native_revision_id.clone(),
+                    dependency_hash: dependency_hash.clone(),
+                    path: path.into(),
+                    bytes,
+                    content_hash,
+                },
+            );
+        }
+        for path in ["Cargo.toml", "package.json"]
+            .into_iter()
+            .filter(|path| keep(path))
+        {
+            let label = if path == "Cargo.toml" {
+                "Cargo"
+            } else {
+                "package.json"
+            };
+            selected_ensure!(
+                manifests.contains_key(path),
+                "incompatible_index: missing retained {} entry",
+                label
+            );
+        }
+        // The root TypeScript config rides the retained native config: a present
+        // `tsconfig.json`, else a present `jsconfig.json`.
+        check()?;
+        let retained_config: String = self.db.query_row(
+            "SELECT retained_config FROM native_revisions WHERE id=?1",
+            [key],
+            |row| row.get(0),
+        )?;
+        // Entries of other inputs have shapes this read does not need. A root config
+        // entry it does need is strictly `present` with bytes or `absent`.
+        #[derive(serde::Deserialize)]
+        struct ConfigEntry<'a> {
+            #[serde(borrow, default)]
+            path: Option<std::borrow::Cow<'a, str>>,
+            #[serde(borrow, default, rename = "type")]
+            kind: Option<std::borrow::Cow<'a, str>>,
+            #[serde(borrow, default)]
+            bytes: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, rename = "byteLength")]
+            byte_length: Option<u64>,
+        }
+        let configs: Vec<ConfigEntry<'_>> = serde_json::from_str(&retained_config).context(
+            SelectedIntegrity("incompatible_index: corrupt retained config".into()),
+        )?;
+        check()?;
+        let mut root_tsconfig: Option<crate::architecture_inputs::RootTsconfigInput> = None;
+        for entry in configs {
+            check()?;
+            let ConfigEntry {
+                path: Some(path),
+                kind,
+                bytes,
+                byte_length,
+            } = entry
+            else {
+                continue;
+            };
+            let path = path.as_ref();
+            // Present nested manifests feed app detection (#784, #807, #854) and workspace
+            // member resolution (#772, #773); other consumers ignore them, as they do every
+            // path that is not a root input.
+            let nested = [
+                "/package.json",
+                "/Cargo.toml",
+                "/pyproject.toml",
+                "/pom.xml",
+                "/build.gradle",
+                "/build.gradle.kts",
+            ]
+            .iter()
+            .any(|suffix| path.ends_with(suffix));
+            if (!nested && !matches!(path, "tsconfig.json" | "jsconfig.json")) || !keep(path) {
+                continue;
+            }
+            let (bytes, byte_length) = match (kind.as_deref(), bytes, byte_length) {
+                (Some("absent"), None, None) => continue,
+                (Some("present"), Some(bytes), Some(byte_length)) => (bytes, byte_length),
+                _ => {
+                    return Err(SelectedIntegrity(format!(
+                        "incompatible_index: corrupt retained {path} entry"
+                    ))
+                    .into());
+                }
+            };
+            if path == "jsconfig.json" && root_tsconfig.is_some() {
+                continue;
+            }
+            ArchitectureByteLimits::check_retained(path, byte_length)?;
+            selected_ensure!(
+                byte_length.checked_mul(2) == Some(bytes.len() as u64),
+                "incompatible_index: corrupt retained {} length",
+                path
+            );
+            check()?;
+            let bytes = hex::decode(bytes.as_ref()).context(SelectedIntegrity(format!(
+                "incompatible_index: corrupt retained {path} bytes"
+            )))?;
+            if nested {
+                use sha2::{Digest, Sha256};
+                let content_hash = hex::encode(Sha256::digest(&bytes));
+                selected_ensure!(
+                    manifests
+                        .insert(
+                            path.to_owned(),
+                            crate::architecture_inputs::ManifestInput {
+                                source_set_id: source_set_id.clone(),
+                                native_revision_id: native_revision_id.clone(),
+                                dependency_hash: dependency_hash.clone(),
+                                path: path.into(),
+                                bytes: Some(bytes),
+                                content_hash: Some(content_hash),
+                            },
+                        )
+                        .is_none(),
+                    "incompatible_index: duplicate retained nested manifest"
+                );
+                continue;
+            }
+            root_tsconfig = Some(crate::architecture_inputs::RootTsconfigInput {
+                source_set_id: source_set_id.clone(),
+                path: path.to_owned(),
+                bytes,
+            });
+        }
+        Ok((manifests, root_tsconfig))
+    }
+
+    /// The retained `Cargo.toml` files of the admitted head, for `rules_for` (#1569): which
+    /// nested Cargo workspaces are apps, with no snapshot or projection. The two retained
+    /// inputs are charged by their stored length against the architecture read's bound
+    /// before either is loaded, and no other manifest is decoded.
+    pub(crate) fn head_manifests(
+        &self,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Vec<crate::architecture_inputs::ManifestInput>> {
+        let selected = self.selected(None)?;
+        check()?;
+        let (dependencies, config): (i64, i64) = self.db.query_row(
+            "SELECT length(CAST(retained_dependencies AS BLOB)),length(CAST(retained_config AS BLOB)) FROM native_revisions WHERE id=?1",
+            [&selected.key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let stored = u64::try_from(dependencies)
+            .ok()
+            .zip(u64::try_from(config).ok())
+            .map(|(a, b)| a.saturating_add(b))
+            .context(SelectedIntegrity(
+                "incompatible_index: invalid retained input length".into(),
+            ))?;
+        ArchitectureByteLimits::current().check_stored(stored)?;
+        let cargo = |path: &str| path == "Cargo.toml" || path.ends_with("/Cargo.toml");
+        let (manifests, _) = self.retained_manifests(&selected.key, &cargo, check)?;
+        Ok(manifests.into_values().collect())
     }
 
     pub(crate) fn report_index_failure(&self, error: anyhow::Error) -> anyhow::Error {
@@ -3466,7 +3519,7 @@ fn expected_cache_objects() -> Result<&'static Vec<CacheObject>> {
     #[cfg(test)]
     EXPECTED_CACHE_SHAPE_BUILDS.with(|count| count.set(count.get() + 1));
     let expected = Connection::open_in_memory()?;
-    expected.execute_batch(CACHE_SCHEMA_V52)?;
+    expected.execute_batch(CACHE_SCHEMA_V53)?;
     let built = cache_objects(&expected)?;
     Ok(EXPECTED.get_or_init(|| built))
 }
@@ -3490,7 +3543,7 @@ mod cache_shape_once_tests {
 
     fn current_schema_db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V52).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V53).unwrap();
         db.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)
             .unwrap();
         db
@@ -5876,7 +5929,24 @@ fn authenticate_stored_batch(
             cargo_targets.add_document(&doc.key.path, bytes);
         }
     }
-    let cargo_targets = cargo_targets.finish();
+    // A queued `cfg_if!` document is read again from the retained sources, once a document
+    // (#1614).
+    let rust_sources: BTreeMap<&str, &crate::native_records::DocumentKey> = r1
+        .revision
+        .documents
+        .iter()
+        .filter(|document| document.key.language == "rust")
+        .map(|document| (document.key.path.as_str(), &document.key))
+        .collect();
+    let cargo_targets = cargo_targets.finish(&mut |path| {
+        let key = rust_sources
+            .get(path)
+            .context("raw retained document missing")?;
+        Ok(sources
+            .get(*key)
+            .context("raw retained document missing")?
+            .clone())
+    })?;
     // The limits admission ran under, so a document capped there is capped here.
     let limits = &store.batch_limits().map_err(anyhow::Error::msg)?;
     let mut claims = Vec::new();
@@ -8984,6 +9054,19 @@ fn write_semantic_tuple(
             )?;
         }
     }
+    // The payload's joined calls by outcome, which site summaries sum (#1637).
+    let [bound, unresolved] = semantic_display::call_sites(
+        publication
+            .call_bindings
+            .iter()
+            .filter(|b| provenance.contains_key(b.provenance_id.as_str())),
+    );
+    let changed = execute_cached(
+        db,
+        "UPDATE semantic_payloads SET bound_calls=?2,unresolved_calls=?3 WHERE payload_id=?1",
+        params![payload, i64::try_from(bound)?, i64::try_from(unresolved)?],
+    )?;
+    ensure!(changed == 1, "semantic call sites name no payload");
     for (ordinal, relationship) in publication
         .type_relationships
         .iter()
@@ -9475,7 +9558,7 @@ fn write_native(
         if !reuse.for_path(&file.path).native {
             immutable.insert(
                 db,
-                "INSERT INTO document_versions(id,language,path,content_hash,extraction_context,producer_id,producer_version,byte_length,source_bytes,native_witness) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                "INSERT INTO document_versions(id,language,path,content_hash,extraction_context,producer_id,producer_version,byte_length,source_bytes,native_witness,call_count) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                 params![
                     ids.version_id,
                     file.language,
@@ -9497,6 +9580,8 @@ fn write_native(
                             grouped,
                         )?,
                     },
+                    // The version's measured calls, which site summaries sum (#1637).
+                    grouped.native_calls.len() as i64,
                 ],
             )?;
         }
@@ -9865,7 +9950,7 @@ fn validate_v8_bootstrap(db: &Connection) -> Result<()> {
         indexed_at.is_empty() && options.is_none(),
         "incompatible_index: invalid v8 bootstrap metadata"
     );
-    // Fixed identifiers from CACHE_SCHEMA_V52 only. Do not read table names from
+    // Fixed identifiers from CACHE_SCHEMA_V53 only. Do not read table names from
     // sqlite_master or treat a partial publication as a valid empty bootstrap.
     for name in [
         "class_projections",
@@ -12872,7 +12957,7 @@ impl Store {
             db.pragma_update(None, "synchronous", "FULL")?;
             db.execute_batch("BEGIN IMMEDIATE")?;
             let result = (|| -> Result<()> {
-                db.execute_batch(CACHE_SCHEMA_V52)?;
+                db.execute_batch(CACHE_SCHEMA_V53)?;
                 let age = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
                 ensure!(age <= 9_007_199_254_740_991, "invalid_open_age");
                 db.execute(
@@ -21648,7 +21733,7 @@ impl Store {
 #[test]
 fn selected_ancillary_budget_matches_main_text_key_bytes() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V52).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V53).unwrap();
     // The aggregate needs only synthetic child rows; FK behavior is covered by
     // publication/retention tests, not this isolated budget-SQL fixture.
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
@@ -21791,7 +21876,7 @@ fn selected_ancillary_budget_matches_main_text_key_bytes() {
 #[test]
 fn immutable_reference_slot_rejects_changed_payload() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V52).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V53).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     let owner = [0x11u8; 16];
     let original = [0x22u8; 16];
@@ -21849,7 +21934,7 @@ fn immutable_rows(db: &Connection, table: &str) -> Vec<(Option<i64>, Option<i64>
 #[test]
 fn immutable_append_inserts_skips_identical_and_rejects_changed_rows() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V52).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V53).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     let sql = "INSERT INTO native_version_macro_expansions VALUES(?1,?2,?3,?4)";
     let mut append = ImmutableAppend::default();

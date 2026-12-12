@@ -140,7 +140,8 @@ pub(super) fn architecture_read<'a>(
     }))
 }
 
-/// `trellis_rules_for` (#1376): the rules file and the paths, with the head's stored roles.
+/// `trellis_rules_for` (#1376): the rules file and the paths, with the head's stored roles
+/// and retained `Cargo.toml` files (#1569).
 /// It reads no architecture core, so it never waits for the owner or answers `building`.
 pub(super) fn rules_for_read<'a>(
     cx: ReadCx<'a>,

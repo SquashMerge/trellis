@@ -41,6 +41,10 @@ pub(crate) struct App {
     /// directory; an authored app has the roots it lists.
     pub roots: Vec<String>,
     pub entries: Vec<String>,
+    /// A nested app (#1569): a proved nested Cargo workspace that the rules file above it
+    /// did not absorb. It is its own scope, and its one root names its implicit layer.
+    #[serde(skip)]
+    pub nested: bool,
 }
 
 impl App {
@@ -58,6 +62,7 @@ impl App {
             manifest: Some(manifest.to_owned()),
             roots: vec![directory(manifest)],
             entries,
+            nested: false,
         }
     }
 
@@ -70,7 +75,16 @@ impl App {
             manifest: None,
             roots,
             entries: Vec::new(),
+            nested: false,
         }
+    }
+
+    /// The root of a nested app (#1569), which names its implicit layer; `None` for any
+    /// other app.
+    pub(crate) fn nested_root(&self) -> Option<&str> {
+        self.nested
+            .then(|| self.roots.first().map(String::as_str))
+            .flatten()
     }
 }
 
@@ -94,10 +108,31 @@ pub(crate) enum Outcome {
     Unread,
 }
 
-/// Every listed manifest's outcome, ascending by manifest path.
+/// Every listed manifest's outcome, ascending by manifest path, and the nested app
+/// candidates among them (#1569).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Candidates {
+    /// Each manifest's outcome when no nested workspace is an app: a nested app candidate's
+    /// own manifest is `NotApp` here.
     pub manifests: Vec<(String, Outcome)>,
+    /// For each of `manifests`, the innermost nested app candidate whose root holds it, a
+    /// candidate's own manifest excepted: an index into `nested`. Missing entries are none.
+    pub within: Vec<Option<usize>>,
+    /// The nested app candidates (#1569), in directory order, so an outer candidate comes
+    /// before every candidate inside it.
+    pub nested: Vec<NestedCandidate>,
+}
+
+/// A nested Cargo workspace root that the proof model proves (#1569, slice 3): an app unless
+/// the rules file above it absorbs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NestedCandidate {
+    /// The app it detects when it is not absorbed.
+    pub app: App,
+    /// Its manifest's index in [`Candidates::manifests`].
+    pub manifest: usize,
+    /// The innermost other candidate whose root holds its root, an index into `nested`.
+    pub within: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -147,7 +182,21 @@ pub(crate) fn candidates(
     }
     let mut java = maven_outcomes(&listed, work, check)?;
     java.extend(gradle_outcomes(&listed, work, check)?);
+    // #1569: the nested workspace roots, from the model the resolver proves them with.
+    let nested_roots = if listed
+        .iter()
+        .any(|manifest| manifest.path != "Cargo.toml" && file_name(&manifest.path) == "Cargo.toml")
+    {
+        crate::references::nested_workspace_roots(manifests, work, check)?
+    } else {
+        Default::default()
+    };
+    let by_path: BTreeMap<&str, &ManifestInput> = listed
+        .iter()
+        .map(|manifest| (manifest.path.as_str(), *manifest))
+        .collect();
     let mut out = Vec::with_capacity(listed.len());
+    let mut nested = BTreeMap::new();
     for manifest in listed {
         check()?;
         let path = manifest.path.as_str();
@@ -159,24 +208,199 @@ pub(crate) fn candidates(
             python_outcome(manifest, parse(manifest, work)?)
         } else if path == "Cargo.toml" {
             cargo_outcome(manifest, root_parsed.take().flatten(), documents)
+        } else if let Some(proved) = nested_roots.proved.get(path) {
+            // The proof decides eligibility alone (#1569, decision 9). The outcome kept here
+            // is the one an absorbed workspace's manifest has, as on main: a member the root's
+            // `members` patterns match is still judged by #784.
+            let app = nested_app(manifest, proved, &by_path, documents, work, check)?;
+            nested.insert(directory(path), (out.len(), app));
+            if members
+                .as_ref()
+                .is_some_and(|members| members.contains(&directory(path)))
+            {
+                cargo_outcome(manifest, parse(manifest, work)?, documents)
+            } else {
+                Outcome::NotApp
+            }
         } else if members
             .as_ref()
             .is_some_and(|members| members.contains(&directory(path)))
         {
             cargo_outcome(manifest, parse(manifest, work)?, documents)
+        } else if nested_roots.unread.contains(path) && manifest.bytes.is_some() {
+            nested_unread(manifest, work)?
         } else {
             Outcome::NotApp
         };
         out.push((path.to_owned(), outcome));
     }
-    Ok(Candidates { manifests: out })
+    // Each manifest's and each candidate's innermost enclosing candidate, by keyed lookups of
+    // its ancestor directories, innermost first.
+    let index: BTreeMap<&str, usize> = nested
+        .keys()
+        .enumerate()
+        .map(|(at, dir)| (dir.as_str(), at))
+        .collect();
+    let mut enclosing = |path: &str, own: Option<usize>| -> Result<Option<usize>> {
+        if index.is_empty() {
+            return Ok(None);
+        }
+        for dir in ancestors(path) {
+            check()?;
+            ensure!(work.charge(1), "bounded_work: app manifest parsing");
+            if let Some(&at) = index.get(dir)
+                && Some(at) != own
+            {
+                return Ok(Some(at));
+            }
+        }
+        Ok(None)
+    };
+    let mut within = Vec::with_capacity(out.len());
+    let owns: BTreeMap<usize, usize> = nested
+        .values()
+        .enumerate()
+        .map(|(at, (manifest, _))| (*manifest, at))
+        .collect();
+    for (at, (path, _)) in out.iter().enumerate() {
+        within.push(enclosing(path, owns.get(&at).copied())?);
+    }
+    let nested = nested
+        .into_values()
+        .map(|(manifest, app)| NestedCandidate {
+            app,
+            manifest,
+            within: within[manifest],
+        })
+        .collect();
+    Ok(Candidates {
+        manifests: out,
+        within,
+        nested,
+    })
 }
 
-/// The apps detected after dropping every manifest in `hidden`.
-pub(crate) fn detect(candidates: &Candidates, hidden: &BTreeSet<String>) -> Detected {
+/// The directories that hold `path`, innermost first, ending before the checkout's.
+pub(crate) fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(path.rsplit_once('/').map(|(dir, _)| dir), |dir| {
+        dir.rsplit_once('/').map(|(dir, _)| dir)
+    })
+}
+
+/// The app a nested app candidate detects (#1569): one `cargo` app for its whole workspace,
+/// named by its `package.name`, else its directory, whose entries are the binary targets of
+/// its package and of its members, with or without any.
+fn nested_app(
+    manifest: &ManifestInput,
+    members: &[String],
+    manifests: &BTreeMap<&str, &ManifestInput>,
+    documents: &BTreeSet<&str>,
+    work: &mut Work,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<App> {
+    let name = match parse(manifest, work)? {
+        Some(Parsed::Toml(table)) => table
+            .get("package")
+            .and_then(toml::Value::as_table)
+            .and_then(|package| package.get("name"))
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned),
+        _ => None,
+    }
+    .unwrap_or_else(|| directory(&manifest.path));
+    let mut entries = BTreeSet::new();
+    for member in members {
+        check()?;
+        let Some(&input) = manifests.get(member.as_str()) else {
+            continue;
+        };
+        if let Outcome::App(app) = cargo_outcome(input, parse(input, work)?, documents) {
+            entries.extend(app.entries);
+        }
+    }
+    let mut app = App::detected(
+        name,
+        AppKind::Cargo,
+        &manifest.path,
+        entries.into_iter().collect(),
+    );
+    app.nested = true;
+    Ok(app)
+}
+
+/// A nested `Cargo.toml` the proof model could not read as a workspace root (#1569). It is
+/// unread when it has a `[workspace]` table that cannot be read: it parses with a
+/// `workspace` key and no `package.workspace`, or it does not parse and has a `[workspace]`
+/// header line, or it is over the size bound. Otherwise it is no app, as on main.
+fn nested_unread(manifest: &ManifestInput, work: &mut Work) -> Result<Outcome> {
+    let bytes = manifest.bytes.as_deref().unwrap_or_default();
+    if bytes == crate::skipped_config::PLACEHOLDER {
+        return Ok(Outcome::Unread);
+    }
+    Ok(match parse(manifest, work)? {
+        Some(Parsed::Toml(table)) => {
+            let plain = table
+                .get("package")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|package| package.contains_key("workspace"));
+            if table.contains_key("workspace") && !plain {
+                Outcome::Unread
+            } else {
+                Outcome::NotApp
+            }
+        }
+        _ => {
+            let header = String::from_utf8_lossy(bytes)
+                .lines()
+                .any(|line| line.trim_start().starts_with("[workspace"));
+            if header {
+                Outcome::Unread
+            } else {
+                Outcome::NotApp
+            }
+        }
+    })
+}
+
+/// Whether the root rules file hides a manifest: a hidden layer selects it (#783). Asked
+/// only of the manifests the root file governs.
+pub(crate) type Hidden<'h> = dyn FnMut(&str, &mut dyn FnMut() -> Result<()>) -> Result<bool> + 'h;
+
+/// The apps detected, with the nested app candidates (#1569) each the rules file above it
+/// absorbs, decided outside in. A candidate the root file governs (inside no active nested
+/// app) is absorbed when an `authored` root is at or above its root or `hidden` selects its
+/// manifest; one inside an active nested app is that app's, which absorbs nothing, and the
+/// root file's patterns are never matched against it. An absorbed candidate is plain files:
+/// its manifests detect as they would without it. Every manifest under an active nested
+/// app's root, outside a deeper one, detects nothing: it belongs to that app. Every other
+/// manifest `hidden` selects is dropped. In manifest-path order.
+pub(crate) fn detect(
+    candidates: &Candidates,
+    hidden: &mut Hidden<'_>,
+    authored: &[&str],
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Detected> {
+    let active = activate(candidates, hidden, authored, check)?;
+    let owner: BTreeMap<usize, usize> = candidates
+        .nested
+        .iter()
+        .enumerate()
+        .map(|(at, candidate)| (candidate.manifest, at))
+        .collect();
     let mut detected = Detected::default();
-    for (path, outcome) in &candidates.manifests {
-        if hidden.contains(path) {
+    for (at, (path, outcome)) in candidates.manifests.iter().enumerate() {
+        check()?;
+        if let Some(&candidate) = owner.get(&at)
+            && active[candidate]
+        {
+            detected.apps.push(candidates.nested[candidate].app.clone());
+            continue;
+        }
+        let within = candidates.within.get(at).copied().flatten();
+        if within.is_some_and(|outer| active[outer]) {
+            continue;
+        }
+        if hidden(path, check)? {
             continue;
         }
         match outcome {
@@ -185,11 +409,58 @@ pub(crate) fn detect(candidates: &Candidates, hidden: &BTreeSet<String>) -> Dete
             Outcome::Unread => detected.unread += 1,
         }
     }
-    detected
+    Ok(detected)
+}
+
+/// Which nested app candidates are active (#1569), outside in: one inside an active nested
+/// app is that app's, which absorbs nothing, and `hidden` is never asked of it; one the root
+/// file governs is absorbed when an `authored` root is at or above its root or `hidden`
+/// selects its manifest. Only candidates' manifests are asked.
+fn activate(
+    candidates: &Candidates,
+    hidden: &mut Hidden<'_>,
+    authored: &[&str],
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Vec<bool>> {
+    let mut active = vec![false; candidates.nested.len()];
+    for (at, candidate) in candidates.nested.iter().enumerate() {
+        check()?;
+        if candidate.within.is_some_and(|outer| active[outer]) {
+            active[at] = true;
+            continue;
+        }
+        let root = candidate.app.roots.first().map_or(".", String::as_str);
+        let absorbed = authored
+            .iter()
+            .any(|authored| depth(authored, root).is_some())
+            || hidden(&candidates.manifests[candidate.manifest].0, check)?;
+        active[at] = !absorbed;
+    }
+    Ok(active)
+}
+
+/// The active nested apps among `candidates` (#1569), as [`detect`] decides them, judging no
+/// manifest but the candidates': for `rules for`, whose answer for a path depends on these
+/// alone.
+pub(crate) fn active_nested(
+    candidates: &Candidates,
+    hidden: &mut Hidden<'_>,
+    authored: &[&str],
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Vec<App>> {
+    let active = activate(candidates, hidden, authored, check)?;
+    Ok(candidates
+        .nested
+        .iter()
+        .zip(active)
+        .filter(|(_, active)| *active)
+        .map(|(candidate, _)| candidate.app.clone())
+        .collect())
 }
 
 /// The effective app inventory (#794): the `authored` apps, in name order, then every
 /// `detected` app whose root is not equal to or under an authored root, in manifest-path order.
+/// A nested app (#1569) is never shadowed: [`detect`] already decided whether it is absorbed.
 pub(crate) fn effective(authored: Vec<App>, detected: Vec<App>) -> Vec<App> {
     let shadowing: Vec<&str> = authored
         .iter()
@@ -198,11 +469,12 @@ pub(crate) fn effective(authored: Vec<App>, detected: Vec<App>) -> Vec<App> {
     let surviving: Vec<App> = detected
         .into_iter()
         .filter(|app| {
-            !app.roots.iter().any(|root| {
-                shadowing
-                    .iter()
-                    .any(|authored| depth(authored, root).is_some())
-            })
+            app.nested
+                || !app.roots.iter().any(|root| {
+                    shadowing
+                        .iter()
+                        .any(|authored| depth(authored, root).is_some())
+                })
         })
         .collect();
     authored.into_iter().chain(surviving).collect()
@@ -740,6 +1012,13 @@ mod tests {
         }
     }
 
+    /// A `hidden` test that selects exactly `paths`.
+    fn hide(
+        paths: &BTreeSet<String>,
+    ) -> impl FnMut(&str, &mut dyn FnMut() -> Result<()>) -> Result<bool> + '_ {
+        |path, _| Ok(paths.contains(path))
+    }
+
     fn run(manifests: &[ManifestInput], documents: &[&str]) -> Candidates {
         let documents: BTreeSet<&str> = documents.iter().copied().collect();
         candidates(
@@ -904,6 +1183,86 @@ mod tests {
         assert_eq!(outcome(&found, "tools/y/Cargo.toml"), &Outcome::NotApp);
     }
 
+    /// #1569, slice 3: a nested workspace root the proof model proves is one candidate for
+    /// its whole workspace, named by its package, with the binaries of its members; no
+    /// manifest under it detects an app unless it is absorbed.
+    #[test]
+    fn a_proved_nested_workspace_is_one_candidate_for_its_workspace() {
+        let found = run(
+            &[
+                manifest("Cargo.toml", Some(PACKAGE)),
+                manifest(
+                    "inner/Cargo.toml",
+                    Some(b"[package]\nname = \"inner\"\n[workspace]\nmembers = [\"tool\"]\n"),
+                ),
+                manifest(
+                    "inner/tool/Cargo.toml",
+                    Some(b"[package]\nname = \"tool\"\n"),
+                ),
+                manifest("inner/web/package.json", Some(br#"{"name":"web"}"#)),
+                manifest("other/Cargo.toml", Some(b"[workspace]\n")),
+            ],
+            &["src/main.rs", "inner/src/lib.rs", "inner/tool/src/main.rs"],
+        );
+        let names =
+            |apps: &[App]| -> Vec<String> { apps.iter().map(|app| app.name.clone()).collect() };
+        assert_eq!(found.nested.len(), 2);
+        let inner = &found.nested[0].app;
+        assert_eq!(
+            (
+                inner.name.as_str(),
+                inner.nested_root(),
+                inner.entries.as_slice()
+            ),
+            ("inner", Some("inner"), &["tool".to_owned()][..])
+        );
+        // A virtual root is named by its directory, with or without a binary.
+        assert_eq!(found.nested[1].app.name, "other");
+        assert_eq!(outcome(&found, "inner/Cargo.toml"), &Outcome::NotApp);
+        let all = detect(&found, &mut hide(&BTreeSet::new()), &[], &mut || Ok(())).unwrap();
+        assert_eq!(names(&all.apps), ["daemon", "inner", "other"]);
+        // A hidden manifest, or an authored root at or above it, absorbs it: its files are
+        // plain files again, and the npm package beside it detects its app as on main.
+        let hidden = BTreeSet::from(["inner/Cargo.toml".to_owned()]);
+        let absorbed = detect(&found, &mut hide(&hidden), &[], &mut || Ok(())).unwrap();
+        assert_eq!(names(&absorbed.apps), ["daemon", "web", "other"]);
+        let absorbed = detect(&found, &mut hide(&BTreeSet::new()), &["inner"], &mut || {
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(names(&absorbed.apps), ["daemon", "web", "other"]);
+        let absorbed = detect(&found, &mut hide(&BTreeSet::new()), &["."], &mut || Ok(())).unwrap();
+        assert_eq!(names(&absorbed.apps), ["daemon", "web"]);
+    }
+
+    /// #1569, slice 3: a nested `Cargo.toml` whose `[workspace]` table cannot be read is
+    /// unread; a refused root and a malformed manifest with no `[workspace]` header are no
+    /// app, as on main.
+    #[test]
+    fn a_nested_workspace_that_cannot_be_read_is_unread() {
+        let found = run(
+            &[
+                manifest("Cargo.toml", Some(PACKAGE)),
+                manifest("a/Cargo.toml", Some(b"[workspace]\nmembers = 1\n")),
+                manifest("b/Cargo.toml", Some(b"[workspace\nmembers = []\n")),
+                manifest("c/Cargo.toml", Some(b"not toml [")),
+                manifest("d/Cargo.toml", Some(b"[workspace]\nmembers = [\"../c\"]\n")),
+                manifest("e/Cargo.toml", Some(PLACEHOLDER)),
+            ],
+            &["src/main.rs"],
+        );
+        for (path, expected) in [
+            ("a/Cargo.toml", Outcome::Unread),
+            ("b/Cargo.toml", Outcome::Unread),
+            ("c/Cargo.toml", Outcome::NotApp),
+            ("d/Cargo.toml", Outcome::NotApp),
+            ("e/Cargo.toml", Outcome::Unread),
+        ] {
+            assert_eq!(outcome(&found, path), &expected, "{path}");
+        }
+        assert!(found.nested.is_empty());
+    }
+
     #[test]
     fn unreadable_root_cargo_manifests_are_unread() {
         for bytes in [
@@ -941,7 +1300,12 @@ mod tests {
         );
         assert_eq!(outcome(&found, "package.json"), &Outcome::NotApp);
         assert_eq!(outcome(&found, "Cargo.toml"), &Outcome::NotApp);
-        assert_eq!(detect(&found, &BTreeSet::new()).unread, 0);
+        assert_eq!(
+            detect(&found, &mut hide(&BTreeSet::new()), &[], &mut || Ok(()))
+                .unwrap()
+                .unread,
+            0
+        );
     }
 
     #[test]
@@ -998,7 +1362,7 @@ mod tests {
         let hidden: BTreeSet<String> = ["fixtures/package.json", "fixtures/ok/package.json"]
             .map(String::from)
             .into();
-        let detected = detect(&found, &hidden);
+        let detected = detect(&found, &mut hide(&hidden), &[], &mut || Ok(())).unwrap();
         let manifests: Vec<&str> = detected
             .apps
             .iter()
@@ -1280,11 +1644,16 @@ exclude = ["packages/skip"]
         ]
         .map(String::from)
         .into();
-        let detected = detect(&found, &hidden);
+        let detected = detect(&found, &mut hide(&hidden), &[], &mut || Ok(())).unwrap();
         let names: Vec<&str> = detected.apps.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["svc"]);
         assert_eq!(detected.unread, 0);
-        assert_eq!(detect(&found, &BTreeSet::new()).unread, 1);
+        assert_eq!(
+            detect(&found, &mut hide(&BTreeSet::new()), &[], &mut || Ok(()))
+                .unwrap()
+                .unread,
+            1
+        );
     }
 
     /// mimir: a Python service and a Vite frontend share the checkout root, and a plugin is
@@ -1314,7 +1683,7 @@ exclude = ["packages/skip"]
                 "src/App.ts",
             ],
         );
-        let detected = detect(&found, &BTreeSet::new());
+        let detected = detect(&found, &mut hide(&BTreeSet::new()), &[], &mut || Ok(())).unwrap();
         let apps: Vec<(&str, AppKind, &str)> = detected
             .apps
             .iter()
@@ -1717,10 +2086,15 @@ exclude = ["packages/skip"]
         let hidden: BTreeSet<String> = ["tests/fixtures/pom.xml", "tests/bad/pom.xml"]
             .map(str::to_owned)
             .into();
-        let detected = detect(&found, &hidden);
+        let detected = detect(&found, &mut hide(&hidden), &[], &mut || Ok(())).unwrap();
         assert_eq!(names(&detected.apps), ["svc"]);
         assert_eq!(detected.unread, 0);
-        assert_eq!(detect(&found, &BTreeSet::new()).unread, 1);
+        assert_eq!(
+            detect(&found, &mut hide(&BTreeSet::new()), &[], &mut || Ok(()))
+                .unwrap()
+                .unread,
+            1
+        );
     }
 
     #[test]

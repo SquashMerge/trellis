@@ -26,6 +26,7 @@ cannot drift from what `rules check` enforces.
 - **The head.** The answer reads the admitted head once: `indexGeneration` and
   `indexRevision` are its pin, and each path's stored language and file-module role come
   from one keyed lookup. It needs no architecture core and never answers `building`.
+  *Amended by [#1569: a nested Cargo workspace is an app](1569-nested-workspace-apps.md#output): it also reads the head's retained `Cargo.toml` files, bounded, to find the nested apps whose scope holds a path.*
 
 ## Answer
 

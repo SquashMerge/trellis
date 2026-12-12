@@ -1371,6 +1371,8 @@ pub(crate) struct RustMember {
     pub source_set_id: String,
     /// The member's package name.
     pub package: String,
+    /// The member's directory, `""` for the root package (#1569, slice 3).
+    pub dir: String,
     /// The crate root files it owns alone, its library root first.
     pub roots: Vec<String>,
     /// Each declaration, as the package and whether its table is a dev table (test role).
@@ -1383,6 +1385,8 @@ pub(crate) struct RustMember {
 pub(crate) struct RustDeclarations {
     /// The package name of every proved member, with or without a crate root it owns.
     pub members: std::collections::BTreeSet<String>,
+    /// The package name and directory of every proved member (#1569, slice 3).
+    pub member_dirs: Vec<(String, String)>,
     /// The members that own a crate root alone, with their declarations.
     pub owners: Vec<RustMember>,
     /// The captured manifests a package or member needs that prove nothing, by source set and
@@ -1408,6 +1412,10 @@ pub(crate) fn rust_declarations(
             .member_packages()
             .into_iter()
             .map(str::to_owned)
+            .collect(),
+        member_dirs: workspace
+            .member_dirs()
+            .map(|(package, dir)| (package.to_owned(), dir.to_owned()))
             .collect(),
         owners: Vec::new(),
         unproved: workspace.unproved().to_vec(),
@@ -1453,6 +1461,7 @@ pub(crate) fn rust_declarations(
         result.owners.push(RustMember {
             source_set_id: member.source_set.to_owned(),
             package: member.package.to_owned(),
+            dir: member.dir.to_owned(),
             roots,
             declarations,
         });

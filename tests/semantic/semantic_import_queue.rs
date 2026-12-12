@@ -2400,6 +2400,19 @@ fn genuine_published_rust_macro_gap_reports_unsupported_without_losing_ordinary(
         rust["coverage"]["partialReasons"]["unsupportedOccurrences"]["macroInvocation"],
         1
     );
+    // #1637: the site summary shows the skip beside the measured calls.
+    let sites = &rust["sites"];
+    assert_eq!(
+        sites["opaqueSkips"],
+        json!({"macroInvocation":1,"attributeItem":0,"macroDefinition":0,"other":0})
+    );
+    assert_eq!(
+        sites["bound"].as_u64().unwrap()
+            + sites["unresolved"].as_u64().unwrap()
+            + sites["noEvidence"].as_u64().unwrap(),
+        rust["calls"].as_u64().unwrap(),
+        "{status}"
+    );
 }
 
 #[test]

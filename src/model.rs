@@ -451,6 +451,8 @@ pub struct LanguageSemantic {
     pub external: usize,
     pub ambiguous: usize,
     pub unresolved: usize,
+    /// The measured calls by selected semantic evidence, and the opaque-construct skips (#1637).
+    pub sites: SiteSummary,
     /// The producer's coverage tuples for the language by state, and why the partial ones are
     /// partial (#520). Absent when no producer is selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -516,6 +518,22 @@ pub struct GapOccurrences {
     pub attribute_item: u64,
     pub macro_definition: u64,
     pub other: u64,
+}
+/// One language's measured calls at the head by the selected semantic evidence each has
+/// (#1637), with the producer occurrences that skipped native constructs hid. `bound`,
+/// `unresolved` and `noEvidence` partition the measured calls; `opaqueSkips` counts producer
+/// occurrences, which are not measured calls: the partial tuples' #520 `unsupportedOccurrences`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteSummary {
+    /// Calls with a selected binding to a target: resolved, external or ambiguous.
+    pub bound: u64,
+    /// Calls whose selected bindings are all unresolved: the producer saw them, named no target.
+    pub unresolved: u64,
+    /// Calls with no selected binding.
+    pub no_evidence: u64,
+    /// Unsupported producer occurrences under a skipped native construct, by gap kind.
+    pub opaque_skips: GapOccurrences,
 }
 impl SemanticCoverageSummary {
     /// `failed: N · <reasons>; partial: M · <reasons>`, each part present only when its count

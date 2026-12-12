@@ -35,6 +35,8 @@
 /// - `native_ids`: canonical JSON, digests and the rejoined ID derivation.
 /// - `skipped_source`, `skipped_config`: placeholder hashes that enter the settled basis.
 /// - `indexer_ts`, `native_rust_macros`: the parsers the join uses on source it binds.
+/// - `measured_parse`: the bounded parse that reads a `cfg_if!` branch for Cargo targets
+///   (#1614); its parse-work budget decides whether a branch is followed.
 ///
 /// Not listed: `store.rs` (the row writer; its encoding is the schema, which a change
 /// bumps, and its size would rotate every payload on unrelated edits), query and read-time
@@ -43,6 +45,7 @@
 pub const JOIN_MODULES: &[&str] = &[
     "src/batch_descriptor.rs",
     "src/indexer_ts.rs",
+    "src/measured_parse.rs",
     "src/native_ids.rs",
     "src/native_rust_macros.rs",
     "src/producer_pin.rs",

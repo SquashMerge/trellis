@@ -77,6 +77,7 @@ fn record(n: u32, state: RunState, daemon: DaemonIdentity) -> RunRecord {
         resident: None,
         coverage: None,
         build_output_omitted: None,
+        nested_roots: None,
     }
 }
 

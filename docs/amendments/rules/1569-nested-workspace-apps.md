@@ -3,8 +3,8 @@
 - **Issue:** [#1569](https://github.com/SquashMerge/trellis/issues/1569)
 - **Owner ruling:** treat a nested workspace as a separate app, the way Trellis already treats the TypeScript code versus the Rust code in one checkout, and still find API interactions such as HTTP calls between the apps; without a rules file of its own it is its own single layer ([rulings of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7458955068), items 2 and 3); one app per nested workspace, unless its own rules file defines several; the root rules file may absorb a nested workspace by a hidden layer or an authored app; the implicit layer is named `<root>` ([answers of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7459462392), items 2, 4 and 6)
 - **Date:** 2026-12-06
-- **Ratification:** proposed, for the owner's review with the [design note](../../design/1569-nested-workspace-apps.md), whose builder decisions 9, 11 and 12 this text follows; not built
-- **Amends:** [Amendment (#783): apps and per-app layers](../../rules.md#amendment-783-apps-and-per-app-layers), [Implementation notes (#784)](../../rules.md#implementation-notes-784), [Start with reviewed layers](../../rules.md#start-with-reviewed-layers)
+- **Ratification:** Ratified by the owner on 2026-12-10, approving the design note's builder decisions 9 (only authored `[apps]` make apps inside a nested workspace), 11 (absorption is one rule at every level, deeper candidates judged on their own) and 12 (app detection reads the resolver's proof of nested roots), with the [design note](../../design/1569-nested-workspace-apps.md); built in PR #1634, text cleared by Prime2 at 0ddbbc1e. On 2026-12-10 the supervisor corrected the `rules for` Output sentence to list every reachable layer with the check's verdict, completing the ratified #1376 Answer ("each layer") under the owner's ruling 2 (cross-app unless `may_use`), after trellisbot review 6275543631
+- **Amends:** [Amendment (#783): apps and per-app layers](../../rules.md#amendment-783-apps-and-per-app-layers), [Implementation notes (#784)](../../rules.md#implementation-notes-784), [Start with reviewed layers](../../rules.md#start-with-reviewed-layers), [#1376: `rules for`, inputs and bounds](1376-rules-for.md#inputs-and-bounds), [#1376: `trellis_rules_for`](../mcp-readonly-pilot-contract/1376-rules-for.md#the-tool)
 
 **Changed:** "A nested Cargo package that is not a workspace member is not detected", the
 outcome-table row "Nested `Cargo.toml` that is not a workspace member: no app; never
@@ -105,4 +105,18 @@ No shape changes. `apps[]` of the check, the Architecture summary and
 `trellis_workspace_describe` gain one entry per nested app, in manifest-path order with the
 other detected apps. Instances inside it carry its layer name and count under it.
 `trellis_rules_for` answers a path under a nested root with that app and layer, still
-without a whole-checkout projection. `toolVersion` is unchanged.
+without a whole-checkout projection. Besides each asked path's stored role (#1376), it reads
+the head's retained `Cargo.toml` files, charged by their stored length against the
+architecture read's bound before they are loaded, and decides absorption from them as the
+check does; a root layer named like an implicit layer is the check's located `ambiguity`
+error. Only the nested app candidates' manifests are judged there, so an ordinary manifest
+elsewhere cannot change a path's answer. `references` lists every layer a reference from
+the path can reach, the rules file's layers and each active nested app's implicit layer,
+each with the verdict `rules check` gives: across scopes, `cross_app` unless the source's
+authored app declares `may_use` of that layer; a nested app declares none until it has a
+rules file of its own. For a nested path, `access` lists only the root rules that protect a
+layer. The tool description and the first limitation say that verdicts come from
+the rules file, the paths and the head's `Cargo.toml` files. That description is catalog
+text, so `toolVersion` becomes **55**, as [#1455](../mcp-readonly-pilot-contract/1455-catalog-budget.md)
+requires of any catalog change; `rulesForVersion` (`rules-for:v1`) and every schema are
+unchanged except describe's `toolVersion` const.

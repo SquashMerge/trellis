@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 pub mod cargo_targets;
 pub mod module_roots;
 pub(crate) use cargo_targets::CargoTargetsContinuation;
-pub use cargo_targets::{CargoTarget, CargoTargets, CargoTargetsBuilder};
+pub use cargo_targets::{CargoSource, CargoTarget, CargoTargets, CargoTargetsBuilder};
 pub use module_roots::{
     ModuleRoots, ambiguous_module_name, longest_first, python_identifier, python_root,
     python_source_roots, src_rooted,

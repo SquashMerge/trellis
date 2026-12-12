@@ -23,6 +23,7 @@ pub mod failure;
 pub mod import;
 pub mod install;
 pub mod java_driver;
+pub mod nested;
 pub mod pickup;
 pub mod pickup_watch;
 pub mod plan;
@@ -52,6 +53,8 @@ mod detect_tests;
 mod exec_tests;
 #[cfg(test)]
 mod install_tests;
+#[cfg(test)]
+mod nested_tests;
 #[cfg(test)]
 mod pickup_tests;
 #[cfg(test)]

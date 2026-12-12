@@ -417,12 +417,15 @@ pub(super) fn evaluate(
     let route = |found: &Option<crate::interfaces::Match>| {
         found.map(|found| (&interfaces.routes[found.route], found.confidence))
     };
+    // #1569: a call in a nested app is that app's scope's, which this file's resource rules
+    // do not judge or count.
+    let scopes = super::apps::Scopes::new(base.apps());
     // #1274: a call whose client identity is not proved is no rule site, not even an
     // unknown one; #788 readers still show it.
     let mut sites = Vec::new();
     for (call, found) in interfaces.calls.iter().zip(&interfaces.matched) {
         check()?;
-        if !call.proved {
+        if !call.proved || scopes.nested(&call.document.path, work, check)?.is_some() {
             continue;
         }
         sites.push(Site {
@@ -433,7 +436,7 @@ pub(super) fn evaluate(
     }
     for (call, found) in interfaces.test_calls.iter().zip(&interfaces.test_matched) {
         check()?;
-        if !call.proved {
+        if !call.proved || scopes.nested(&call.document.path, work, check)?.is_some() {
             continue;
         }
         sites.push(Site {

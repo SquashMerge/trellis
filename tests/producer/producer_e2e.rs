@@ -1053,6 +1053,7 @@ mod omitted_python_context {
                         ),
                         snapshot: true,
                         delta: None,
+                        nested: None,
                     },
                 )
             })

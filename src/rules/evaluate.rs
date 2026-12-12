@@ -2,7 +2,9 @@
 //! `RulesBase` stays in `rules.rs`.
 use super::{
     Config, DocumentEvaluation, ExceptionKind, ExternalSelector, RulesBase, Targets,
-    apps::{AppScope, LayerMatcher, effective_apps, hidden_layer_paths, validate_apps},
+    apps::{
+        AppScope, LayerMatcher, Scopes, authored_roots, detect_under, effective_apps, validate_apps,
+    },
     declarations::package_closure,
     error, glob_matches,
     parse::{descriptor, pattern},
@@ -42,20 +44,20 @@ pub(super) fn layer_verdict(
     s: &str,
     t: &str,
 ) -> (&'static str, &'static str) {
-    let from = &config.layers[s];
-    let to = &config.layers[t];
     if s == t {
         return ("conforms", "same_layer");
     }
     if !scope.share(s, t) {
         // #1131: a use one app declares of another's layers is judged; any other stays
-        // interface evidence.
+        // interface evidence. A nested app's implicit layer (#1569) shares no app.
         return match scope.declared_use(s, t) {
             Some(true) => ("conforms", "may_use"),
             Some(false) => ("deviates", "may_use"),
             None => ("unknown", "cross_app"),
         };
     }
+    let from = &config.layers[s];
+    let to = &config.layers[t];
     if to.order.is_none() {
         return ("conforms", "shared");
     }
@@ -448,11 +450,34 @@ fn prepare_with_workers(
         .roles
         .values()
         .any(|s| s.extends.is_some() || s.implements.is_some());
+    let apps = {
+        let document_paths: BTreeSet<&str> = snapshot
+            .documents
+            .iter()
+            .map(|doc| doc.key.path.as_str())
+            .collect();
+        let candidates =
+            crate::apps::candidates(&snapshot.manifests, &document_paths, &mut work, check)?;
+        // #1569: absorption and hidden manifests are decided outside in, so the root file's
+        // patterns never judge a manifest a nested app governs.
+        let authored = config.authored_apps();
+        let detected = detect_under(config, &candidates, &authored_roots(&authored), check)?;
+        (
+            effective_apps(config, detected.apps, &document_paths)?,
+            detected.unread,
+        )
+    };
+    validate_apps(config, &apps.0)?;
+    // #1569: the files of a nested app are another scope's, which this file's roles and
+    // rules do not select.
+    let scopes = Scopes::new(&apps.0);
     let mut source_bytes = 0usize;
     let mut documents = Vec::new();
     for doc in &snapshot.documents {
         check()?;
-        if !glob_matches(&filter, &doc.key.path) {
+        if !glob_matches(&filter, &doc.key.path)
+            || scopes.nested(&doc.key.path, &mut work, check)?.is_some()
+        {
             continue;
         }
         source_bytes = source_bytes.saturating_add(doc.file.text.len());
@@ -462,29 +487,10 @@ fn prepare_with_workers(
         );
         documents.push(doc);
     }
-    let apps = {
-        let document_paths: BTreeSet<&str> = snapshot
-            .documents
-            .iter()
-            .map(|doc| doc.key.path.as_str())
-            .collect();
-        let candidates =
-            crate::apps::candidates(&snapshot.manifests, &document_paths, &mut work, check)?;
-        let manifest_paths: Vec<&str> = candidates
-            .manifests
-            .iter()
-            .map(|(path, _)| path.as_str())
-            .collect();
-        let hidden = hidden_layer_paths(config, &manifest_paths, check)?;
-        let detected = crate::apps::detect(&candidates, &hidden);
-        (
-            effective_apps(config, detected.apps, &document_paths)?,
-            detected.unread,
-        )
-    };
-    validate_apps(config, &apps.0)?;
-    // #1269: the declarations the dependency-declaration policy judges.
-    let declarations = super::dependency_declarations::prepare(config, snapshot, &mut work, check)?;
+    // #1269: the declarations the dependency-declaration policy judges, those of this file's
+    // own scope (#1569).
+    let declarations =
+        super::dependency_declarations::prepare(config, snapshot, &scopes, &mut work, check)?;
     // #1266: `within` classifies every call site by its caller's supertype closure.
     let call_oracle = if config.has_within() {
         Some(super::inheritance::build(
@@ -621,7 +627,15 @@ fn evaluate_filtered<'a>(
         assignments,
         module_by_id,
         unassigned_files,
-    } = assign_modules(config, modules, &filter, &mut unassigned, &mut work, check)?;
+    } = assign_modules(
+        config,
+        base.apps(),
+        modules,
+        &filter,
+        &mut unassigned,
+        &mut work,
+        check,
+    )?;
     let external_packages = refs.data["externalPackages"]
         .as_array()
         .context("store_unavailable: external package descriptors absent")?;
@@ -667,7 +681,7 @@ fn evaluate_filtered<'a>(
             )?;
         }
     }
-    if !config.layers.is_empty() {
+    if !config.layers.is_empty() || !Scopes::new(base.apps()).is_empty() {
         join.unresolved_rows(refs, &mut instances, &mut test_only, check)?;
     }
     // #1273: resource instances, beside `$layers`, `$external` and the access rules.
@@ -812,13 +826,14 @@ struct ModuleAssignments<'a> {
 /// `unassigned`.
 fn assign_modules<'a>(
     config: &'a Config,
+    apps: &[crate::apps::App],
     modules: &'a [Value],
     filter: &[GlobSet],
     unassigned: &mut Vec<Value>,
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<ModuleAssignments<'a>> {
-    let mut matcher = LayerMatcher::new(config);
+    let mut matcher = LayerMatcher::scoped(config, apps);
     let mut unassigned_files = 0usize;
     let mut assignments = BTreeMap::new();
     let mut module_by_id = BTreeMap::new();
@@ -827,7 +842,7 @@ fn assign_modules<'a>(
         let path = module["identity"]["path"]
             .as_str()
             .context("store_unavailable: module path absent")?;
-        let layer = matcher.select(path, work, check)?;
+        let layer = matcher.assign(path, work, check)?;
         assignments.insert(path, layer);
         module_by_id.insert(module["identity"].to_string(), module);
         // Owner ruling 2026-10-31 (#559): the list follows the source filter; the total does not.
@@ -995,8 +1010,13 @@ impl PolicyJoin<'_, '_> {
             return Ok(());
         }
         let source_layer = assignments.get(path).copied().flatten();
+        // #1569: a source in a nested app is that app's: of this file's policies only the
+        // rules that protect a layer judge it, and its external packages are in no layer.
+        let nested = source_layer.is_some_and(|layer| scope.nested_layer(layer));
         let external = ExternalSelector::from_identity(target);
-        let target_layer = if external.is_some() {
+        let target_layer = if nested && external.is_some() {
+            None
+        } else if external.is_some() {
             *external_assignments
                 .get(&target.to_string())
                 .context("store_unavailable: edge external package descriptor absent")?
@@ -1010,11 +1030,12 @@ impl PolicyJoin<'_, '_> {
                 .copied()
                 .flatten()
         };
-        let denied = external
-            .as_ref()
-            .is_some_and(|s| config.external_deny.contains(s));
+        let denied = !nested
+            && external
+                .as_ref()
+                .is_some_and(|s| config.external_deny.contains(s));
         // #1266: the access rules that select the destination, by one lookup.
-        let access = if config.access_rules.is_empty() {
+        let access = if config.access_rules.is_empty() || (nested && external.is_some()) {
             BTreeSet::new()
         } else {
             ensure!(work.charge(1), "bounded_work: access rule lookup budget");
@@ -1022,7 +1043,8 @@ impl PolicyJoin<'_, '_> {
                 .access_index
                 .matching(external.as_ref(), target_layer)
         };
-        if config.layers.is_empty() && !denied && access.is_empty() {
+        let layered = nested || !config.layers.is_empty();
+        if !layered && !denied && access.is_empty() {
             return Ok(());
         }
         let module = module_by_id
@@ -1040,7 +1062,7 @@ impl PolicyJoin<'_, '_> {
             check()?;
             evidence.push(reference_evidence(module, site));
         }
-        if !config.layers.is_empty() {
+        if layered {
             let (status, mut unresolved) = layer_status(config, scope, source_layer, target_layer);
             if test {
                 unresolved.push("test_only".into());
@@ -1192,6 +1214,8 @@ impl PolicyJoin<'_, '_> {
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
         let Self {
+            config,
+            scope,
             filter,
             assignments,
             module_by_id,
@@ -1208,7 +1232,12 @@ impl PolicyJoin<'_, '_> {
             let path = source["path"]
                 .as_str()
                 .context("store_unavailable: unresolved source path absent")?;
-            if !glob_matches(filter, path) {
+            let source_layer = assignments.get(path).copied().flatten();
+            // A file with no layers has no `$layers` rows; a nested app has its one (#1569).
+            if !glob_matches(filter, path)
+                || (config.layers.is_empty()
+                    && !source_layer.is_some_and(|layer| scope.nested_layer(layer)))
+            {
                 continue;
             }
             let module = module_by_id
@@ -1224,7 +1253,7 @@ impl PolicyJoin<'_, '_> {
             if test {
                 reasons.push("test_only".into());
             }
-            let row = json!({"rule":"$layers","target":source,"destination":null,"sourceLayer":assignments.get(path).copied().flatten(),"destinationLayer":null,"status":"unknown",
+            let row = json!({"rule":"$layers","target":source,"destination":null,"sourceLayer":source_layer,"destinationLayer":null,"status":"unknown",
             "excepted":false,"exceptionReason":null,"constraints":[],"evidence":[reference_evidence(module,site)],"unresolved":reasons,"referenceCount":1,"kindCounts":unknown_kind_counts(site)});
             // One unresolved source instance keeps every unresolved observed site.
             let rows = if test {

@@ -61,6 +61,15 @@ impl World {
         })
     }
 
+    /// Like `with_env`, for a checkout that `setup` writes.
+    pub(crate) fn with_setup(
+        hooks: &[(&str, &str)],
+        extra: &[(&str, &str)],
+        setup: impl FnOnce(&Path),
+    ) -> Self {
+        Self::build(hooks, extra, setup)
+    }
+
     fn build(hooks: &[(&str, &str)], extra: &[(&str, &str)], setup: impl FnOnce(&Path)) -> Self {
         let stub_dir = tempfile::Builder::new()
             .prefix("producer-stub-")

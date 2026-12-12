@@ -846,6 +846,7 @@ mod tests {
                     resident: None,
                     coverage: None,
                     build_output_omitted: None,
+                    nested_roots: None,
                     request_id: None,
                     created_at: n as u64,
                     finished_at: Some(n as u64),

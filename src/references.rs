@@ -26,6 +26,7 @@ use package_parts::{ExternalPackageTable, SourcePackageDescriptors};
 mod incremental;
 #[cfg(all(test, feature = "test-support"))]
 mod incremental_tests;
+pub(crate) use cargo_workspace::nested_workspace_plan;
 pub(crate) use charge_plan::SourceChargePlan;
 pub use incremental::ReferenceReplayTrace;
 pub(crate) use incremental::SourceFacts;
@@ -3286,6 +3287,51 @@ impl<'a> RangeIndex<'a> {
         }
         Ok(found)
     }
+}
+
+/// What app detection reads of the Cargo workspace model the resolver proves crate roots with
+/// (#1569, slice 3), so that the two never disagree about `members`, `exclude` or a malformed
+/// pattern.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NestedWorkspaceRoots {
+    /// Each proved nested workspace root's manifest path, with the manifest paths of its proved
+    /// members, its own included when it is a package. A root that some source set does not
+    /// prove is left out.
+    pub proved: BTreeMap<String, Vec<String>>,
+    /// The retained nested manifests the model could not read as a workspace root: those that
+    /// do not parse, or have a `workspace` key and are neither proved nor refused as
+    /// overlapping another root. A refused root, and every manifest under one, is not here.
+    pub unread: BTreeSet<String>,
+}
+
+/// The nested workspace roots of `manifests` (#1569, slice 3), from
+/// [`cargo_workspace::Workspace`], bounded as it is.
+pub(crate) fn nested_workspace_roots(
+    manifests: &[external::ManifestInput],
+    work: &mut Work,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<NestedWorkspaceRoots> {
+    let workspace = cargo_workspace::Workspace::new(manifests, work, check)?;
+    let nested = workspace.nested_roots();
+    let unproved: BTreeSet<&str> = nested
+        .unproved
+        .iter()
+        .map(|(_, path)| path.as_str())
+        .collect();
+    let mut roots = NestedWorkspaceRoots::default();
+    for (_, path, members) in &nested.proved {
+        owner_step(work, check)?;
+        if !unproved.contains(path.as_str()) {
+            roots.proved.insert(path.clone(), members.clone());
+        }
+    }
+    for (source_set, path) in &nested.unproved {
+        owner_step(work, check)?;
+        if !workspace.refused(source_set, path) {
+            roots.unread.insert(path.clone());
+        }
+    }
+    Ok(roots)
 }
 
 fn owner_step(work: &mut Work, check: &mut impl FnMut() -> Result<()>) -> Result<()> {

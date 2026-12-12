@@ -36,6 +36,7 @@ mod producer_events_hook;
 mod producer_exec;
 mod producer_gc;
 mod producer_in_checkout;
+mod producer_nested;
 mod producer_pickup;
 mod producer_pickup_import;
 mod producer_plan;

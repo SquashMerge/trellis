@@ -1,11 +1,17 @@
 //! `rules_for(paths)` (#1376): what the reviewed rules say of each of a few paths, asked
-//! before an edit. It reads only `.trellis/rules.toml` and the paths, through the checker's
+//! before an edit. It reads `.trellis/rules.toml`, the paths, and the head's retained
+//! `Cargo.toml` files, which say which nested workspaces are apps (#1569), through the checker's
 //! own layer matching and `$layers` table, so its answer cannot drift from enforcement. A
 //! path need not exist; what the head stores of one that does is passed in.
 use super::{
-    Config, ExceptionKind, ExternalSelector, access::AccessSelector, apps::AppScope,
-    apps::LayerMatcher, diagnostic, evaluate::layer_verdict, glob_matches,
+    Config, ExceptionKind, ExternalSelector,
+    access::AccessSelector,
+    apps::{AppScope, LayerMatcher, authored_roots, nested_under, validate_implicit_layers},
+    diagnostic,
+    evaluate::layer_verdict,
+    glob_matches,
 };
+use crate::references::external::ManifestInput;
 use crate::references::work::{self, Work};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -19,7 +25,7 @@ const VERSION: &str = "rules-for:v1";
 
 /// What every answer says of its own limits.
 const LIMITATIONS: [&str; 4] = [
-    "Verdicts come from .trellis/rules.toml and the paths alone. App names are not checked against the checkout's apps here; trellis_rules_check reports an unknown app.",
+    "Verdicts come from .trellis/rules.toml, the paths, and the head's Cargo.toml files, which say which nested Cargo workspaces are apps. App names are not checked against the checkout's apps here; trellis_rules_check reports an unknown app.",
     "References from test code are reported apart from deviations. A reference to a file or package in no layer is unknown under $layers.",
     "A role marked conditional also selects by declaration name, extends or implements, so it applies only to the declarations it selects.",
     "Access lists reference access rules only. Dependency declaration placement ($declarations and declare_only_in) depends on Cargo workspace membership, so it is left to trellis_rules_check.",
@@ -97,6 +103,36 @@ fn named_apps(config: &Config) -> Vec<crate::apps::App> {
         .collect()
 }
 
+/// The nested apps of the head's `manifests` (#1569), absorbed as `rules check` absorbs them:
+/// the candidates the Cargo proof model proves, less those a hidden layer or an authored
+/// root of `config` absorbs, decided outside in as `rules check` decides them. It reads the
+/// head's `Cargo.toml` files only, with no projection, and judges no manifest but the
+/// candidates': an ordinary manifest elsewhere cannot change a path's scope.
+fn nested_apps(
+    config: &Config,
+    manifests: &[ManifestInput],
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Vec<crate::apps::App>> {
+    let manifests: Vec<ManifestInput> = manifests
+        .iter()
+        .filter(|manifest| manifest.path == "Cargo.toml" || manifest.path.ends_with("/Cargo.toml"))
+        .cloned()
+        .collect();
+    let manifests = manifests.as_slice();
+    let mut bytes = 0usize;
+    for manifest in manifests {
+        check()?;
+        bytes = bytes.saturating_add(manifest.bytes.as_ref().map_or(0, Vec::len));
+    }
+    let mut work = Work::new(work::rules_limit(manifests.len(), bytes));
+    let candidates = crate::apps::candidates(manifests, &BTreeSet::new(), &mut work, check)?;
+    if candidates.nested.is_empty() {
+        return Ok(Vec::new());
+    }
+    let authored = config.authored_apps();
+    nested_under(config, &candidates, &authored_roots(&authored), check)
+}
+
 /// The file-module role of `path`: the head's stored role for an indexed path, else the
 /// test-path convention, or `unknown` for a new Rust file (its parent's `#[cfg(test)]` may
 /// decide) or a path Trellis does not index.
@@ -112,10 +148,12 @@ fn role<'a>(facts: &'a PathFacts, language: Option<&str>) -> &'a str {
 
 /// The answer for `paths`, in the order asked, under `config`. Layer matching is the
 /// checker's, charged to a fixed work allowance; a path that matches equally specific layers
-/// carries the located error a check fails with once such a file exists.
+/// carries the located error a check fails with once such a file exists. A path under a
+/// nested app of the head's `manifests` (#1569) is in that app's implicit layer.
 pub(crate) fn rules_for(
     config: &Config,
     paths: &[PathFacts],
+    manifests: &[ManifestInput],
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Value> {
     let mut work = Work::new(work::rules_limit(paths.len(), 0));
@@ -128,14 +166,40 @@ pub(crate) fn rules_for(
         work.charge(paths.len().saturating_mul(patterns)),
         "bounded_work: layer assignment pattern budget"
     );
-    let apps = named_apps(config);
+    // #1569: the active nested apps are real apps, so a `may_use` that names one resolves to
+    // it; every other app the file names stands for itself.
+    let nested = nested_apps(config, manifests, check)?;
+    let mut apps: Vec<crate::apps::App> = named_apps(config)
+        .into_iter()
+        .filter(|named| !nested.iter().any(|app| app.name == named.name))
+        .collect();
+    apps.extend(nested);
+    let implicit: Vec<&str> = apps
+        .iter()
+        .filter_map(crate::apps::App::nested_root)
+        .collect();
+    // Every layer a reference can reach, in name order (#1376): each verdict group lists its
+    // layers so. Sorted once, for every asked path.
+    let mut reachable: Vec<&str> = config
+        .layers
+        .keys()
+        .map(String::as_str)
+        .chain(implicit.iter().copied())
+        .collect();
+    ensure!(
+        work.charge(reachable.len()),
+        "bounded_work: rules_for layer table budget"
+    );
+    reachable.sort_unstable();
+    // #1569: a root layer named like an implicit layer fails here as it fails the check.
+    validate_implicit_layers(config, &apps)?;
     let scope = AppScope::new(config, &apps);
-    let mut matcher = LayerMatcher::new(config);
+    let mut matcher = LayerMatcher::scoped(config, &apps);
     let mut answers = Vec::with_capacity(paths.len());
     for facts in paths {
         check()?;
         let path = facts.path.as_str();
-        let (layer, located) = match matcher.select(path, &mut work, check) {
+        let (layer, located) = match matcher.assign(path, &mut work, check) {
             Ok(layer) => (layer, None),
             Err(error) => match diagnostic(&error) {
                 Some(located) => (None, Some(located)),
@@ -159,17 +223,30 @@ pub(crate) fn rules_for(
                 })
             }
             (Some(name), None) => {
-                let own = &config.layers[name];
-                answer["layer"] = json!({"name":name,"order":own.order,
-                    "app":own.app.as_ref().map(|(app, _)| app),
-                    "apps":own.apps.as_ref().map(|apps| apps.iter().map(|(app, _)| app).collect::<Vec<_>>()),
-                    "production":own.production});
+                answer["layer"] = if scope.nested_layer(name) {
+                    // #1569: a nested app's one implicit layer, ordered, of that app.
+                    let app = scope
+                        .layer(name)
+                        .into_iter()
+                        .next()
+                        .and_then(|index| scope.name(index));
+                    json!({"name":name,"order":1,"app":app,"apps":null,"production":true})
+                } else {
+                    let own = &config.layers[name];
+                    json!({"name":name,"order":own.order,
+                        "app":own.app.as_ref().map(|(app, _)| app),
+                        "apps":own.apps.as_ref().map(|apps| apps.iter().map(|(app, _)| app).collect::<Vec<_>>()),
+                        "production":own.production})
+                };
+                // Every layer a reference can reach, the rules file's and each active nested
+                // app's implicit one (#1569), with the verdict `rules check` gives: across
+                // scopes, `cross_app` unless the source's app declares `may_use`.
                 ensure!(
-                    work.charge(config.layers.len()),
+                    work.charge(reachable.len()),
                     "bounded_work: rules_for layer table budget"
                 );
                 let mut groups: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
-                for other in config.layers.keys() {
+                for &other in &reachable {
                     check()?;
                     groups
                         .entry(layer_verdict(config, &scope, name, other))
@@ -184,10 +261,12 @@ pub(crate) fn rules_for(
                     .collect();
             }
         }
+        let nested = layer.is_some_and(|layer| scope.nested_layer(layer));
         if answer.get("diagnostic").is_none() {
-            answer["access"] = access(config, path, layer, &mut work, check)?.into();
+            answer["access"] = access(config, path, layer, nested, &mut work, check)?.into();
         }
-        if let Some(language) = language {
+        // #1569: this file's roles select no declaration of a nested app.
+        if let Some(language) = language.filter(|_| !nested) {
             answer["roles"] = roles(config, path, language, &mut work, check)?.into();
         }
         answer["exceptions"] = exceptions(config, path, &mut work, check)?.into();
@@ -207,11 +286,13 @@ pub(crate) fn rules_for(
 /// what a rule selects beyond its own layer, with whether its source lists allow it; as a
 /// destination when a rule selects its own layer; and `within` when a rule forbids calls
 /// between the files of its layer. `$non_production` (#1268) does not judge a source that is
-/// itself in a `production = false` layer.
+/// itself in a `production = false` layer. A path in a `nested` app (#1569) is judged only by
+/// the rules that protect a layer.
 fn access(
     config: &Config,
     path: &str,
     layer: Option<&str>,
+    nested: bool,
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Vec<Value>> {
@@ -236,7 +317,9 @@ fn access(
         let others: Vec<Value> = rule
             .select
             .iter()
-            .filter(|selected| !own(selected))
+            .filter(|selected| {
+                !own(selected) && (!nested || matches!(selected, AccessSelector::Layer(_)))
+            })
             .map(selector)
             .collect();
         let row = |r#as: &str, selects: Vec<Value>, allowed: Option<bool>, mode: bool| {

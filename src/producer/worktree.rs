@@ -482,6 +482,34 @@ pub fn sync_server(
     revision: &str,
     cancel: &AtomicBool,
 ) -> Result<Synced> {
+    sync_scoped(
+        source, rules, server, previous, languages, revision, None, cancel,
+    )
+}
+
+/// The path of checkout path `path` in a worktree of `scope`: the whole checkout (`None`), or
+/// only the directory `scope`, which is then the worktree's root (#1636).
+pub fn scoped<'a>(scope: Option<&str>, path: &'a str) -> Option<&'a str> {
+    match scope {
+        None => Some(path),
+        Some(dir) => path.strip_prefix(dir)?.strip_prefix('/'),
+    }
+}
+
+/// [`sync_server`] for a worktree that holds only the files under the checkout directory
+/// `scope`, at their paths below it, when it is `Some` (a nested Cargo workspace analysed
+/// alone, #1636). The manifest and the step name worktree paths.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_scoped(
+    source: &dyn SyncSource,
+    rules: &Rules,
+    server: &Path,
+    previous: Option<&ServerManifest>,
+    languages: &[&str],
+    revision: &str,
+    scope: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<Synced> {
     let worktree = server.join("worktree");
     private_dirs(&worktree)?;
     let inputs = RetainedInputs::read(source)?;
@@ -492,6 +520,7 @@ pub fn sync_server(
         .find(|file| {
             file.bytes == crate::skipped_config::PLACEHOLDER
                 && omission(rules, &file.path).is_none()
+                && scoped(scope, &file.path).is_some()
         })
     {
         anyhow::bail!(
@@ -505,25 +534,28 @@ pub fn sync_server(
     let mut documents = BTreeMap::new();
     source.each_entry(&mut |entry, bytes| {
         check_cancel(cancel)?;
-        if !supplied(rules, entry.path, documents.contains_key(entry.path)) {
+        let Some(path) = scoped(scope, entry.path) else {
+            return Ok(());
+        };
+        if !supplied(rules, entry.path, documents.contains_key(path)) {
             return Ok(());
         }
         let value = (entry.language.to_owned(), entry.content_hash.to_owned());
-        let before = old.documents.get(entry.path);
+        let before = old.documents.get(path);
         if before != Some(&value) {
-            write_replace(&worktree.join(entry.path), &bytes()?)?;
+            write_replace(&worktree.join(path), &bytes()?)?;
             if languages.contains(&entry.language) {
                 let list = if before.is_some() {
                     &mut synced.changed
                 } else {
                     &mut synced.added
                 };
-                list.push(entry.path.to_owned());
+                list.push(path.to_owned());
             } else {
-                synced.others.push(entry.path.to_owned());
+                synced.others.push(path.to_owned());
             }
         }
-        documents.insert(entry.path.to_owned(), value);
+        documents.insert(path.to_owned(), value);
         Ok(())
     })?;
     for (path, (language, _)) in &old.documents {
@@ -540,10 +572,13 @@ pub fn sync_server(
     // The config and dependency inputs a document path did not claim, then the generated files.
     let mut wanted: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for file in inputs.config.iter().chain(&inputs.dependencies) {
-        let claimed = documents.contains_key(&file.path)
-            || wanted.contains_key(&format!("worktree/{}", file.path));
+        let Some(path) = scoped(scope, &file.path) else {
+            continue;
+        };
+        let claimed =
+            documents.contains_key(path) || wanted.contains_key(&format!("worktree/{path}"));
         if supplied(rules, &file.path, claimed) {
-            wanted.insert(format!("worktree/{}", file.path), file.bytes.clone());
+            wanted.insert(format!("worktree/{path}"), file.bytes.clone());
         }
     }
     for file in &rules.generated {
@@ -612,6 +647,40 @@ pub fn sync_checkout(
     workspace: &Path,
     cancel: &AtomicBool,
 ) -> Result<Synced> {
+    let (mut synced, documents) = document_step(source, previous, languages, cancel)?;
+    let old_inputs = previous.map(|previous| &previous.inputs);
+    let retained = RetainedInputs::read(source)?;
+    let mut inputs: BTreeMap<String, String> = retained
+        .config
+        .iter()
+        .chain(&retained.dependencies)
+        .map(|file| (file.path.clone(), hex::encode(Sha256::digest(&file.bytes))))
+        .collect();
+    inputs.extend(live_build_logic(workspace, cancel)?);
+    synced.inputs_changed = old_inputs.is_some_and(|old| *old != inputs);
+    synced.manifest = ServerManifest {
+        version: 1,
+        revision: revision.to_owned(),
+        emitted: previous.and_then(|previous| previous.emitted.clone()),
+        documents,
+        inputs,
+    };
+    Ok(synced)
+}
+
+/// Every captured document by path: its language and content hash, as `worktree.json` records
+/// them.
+pub type Documents = BTreeMap<String, (String, String)>;
+
+/// The documents of `languages` that changed, were added or were deleted between `previous`
+/// and `source`, and every other language's among `others`, each sorted; and the documents
+/// `source` holds. Nothing is read or written but the captured identities.
+pub fn document_step(
+    source: &dyn SyncSource,
+    previous: Option<&ServerManifest>,
+    languages: &[&str],
+    cancel: &AtomicBool,
+) -> Result<(Synced, Documents)> {
     let empty = ServerManifest::default();
     let old = previous.unwrap_or(&empty);
     let mut synced = Synced::default();
@@ -647,27 +716,11 @@ pub fn sync_checkout(
             }
         }
     }
-    let retained = RetainedInputs::read(source)?;
-    let mut inputs: BTreeMap<String, String> = retained
-        .config
-        .iter()
-        .chain(&retained.dependencies)
-        .map(|file| (file.path.clone(), hex::encode(Sha256::digest(&file.bytes))))
-        .collect();
-    inputs.extend(live_build_logic(workspace, cancel)?);
-    synced.inputs_changed = previous.is_some() && old.inputs != inputs;
     synced.changed.sort();
     synced.added.sort();
     synced.deleted.sort();
     synced.others.sort();
-    synced.manifest = ServerManifest {
-        version: 1,
-        revision: revision.to_owned(),
-        emitted: old.emitted.clone(),
-        documents,
-        inputs,
-    };
-    Ok(synced)
+    Ok((synced, documents))
 }
 
 /// Whether `relative` (a checkout path) is Gradle build logic a warm build reads but the capture

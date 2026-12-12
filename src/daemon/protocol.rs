@@ -14,26 +14,31 @@ pub const MCP_RESTART_MESSAGE: &str =
 /// Bump the domain revision for incompatible relay changes outside the catalog.
 pub fn mcp_identity() -> &'static str {
     static IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    IDENTITY.get_or_init(|| {
-        use sha2::{Digest, Sha256};
-        let mut hash = Sha256::new();
-        // v4: the attach also carries the connection's tool set (#1597).
-        hash.update(b"trellis-mcp-relay-v4\0");
-        for schemas in [
-            crate::mcp::catalog::OutputSchemas::Full,
-            crate::mcp::catalog::OutputSchemas::Envelope,
-        ] {
-            hash.update(
-                serde_json::to_vec(&crate::mcp::catalog::advertised(
-                    schemas,
-                    crate::mcp::catalog::ToolSet::All,
-                ))
+    IDENTITY.get_or_init(|| identity_of(crate::mcp::catalog::advertised))
+}
+
+/// The MCP identity of the catalog that `advertised` lists.
+pub(crate) fn identity_of(
+    advertised: impl Fn(
+        crate::mcp::catalog::OutputSchemas,
+        crate::mcp::catalog::ToolSet,
+    ) -> Vec<serde_json::Value>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    // v4: the attach also carries the connection's tool set (#1597).
+    hash.update(b"trellis-mcp-relay-v4\0");
+    for schemas in [
+        crate::mcp::catalog::OutputSchemas::Full,
+        crate::mcp::catalog::OutputSchemas::Envelope,
+    ] {
+        hash.update(
+            serde_json::to_vec(&advertised(schemas, crate::mcp::catalog::ToolSet::All))
                 .expect("static MCP catalog"),
-            );
-        }
-        hash.update(serde_json::to_vec(&crate::mcp::events::list()).expect("static event list"));
-        hex::encode(hash.finalize())
-    })
+        );
+    }
+    hash.update(serde_json::to_vec(&crate::mcp::events::list()).expect("static event list"));
+    hex::encode(hash.finalize())
 }
 
 pub fn check_mcp_identity(value: Option<&serde_json::Value>) -> io::Result<()> {

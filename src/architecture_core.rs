@@ -1796,12 +1796,25 @@ impl ArchitectureCore {
                 .collect(),
             Err(error) => failure(error),
         });
-        let app_candidates = match app_candidates {
-            Ok(crate::apps::Candidates { manifests }) => manifests
-                .iter()
-                .map(|(path, outcome)| json!([path, format!("{outcome:?}")]))
-                .collect(),
-            Err(error) => failure(error),
+        let (app_candidates, nested_candidates) = match app_candidates {
+            Ok(crate::apps::Candidates {
+                manifests,
+                within,
+                nested,
+            }) => (
+                manifests
+                    .iter()
+                    .map(|(path, outcome)| json!([path, format!("{outcome:?}")]))
+                    .collect::<serde_json::Value>(),
+                json!([
+                    within,
+                    nested
+                        .iter()
+                        .map(|candidate| format!("{candidate:?}"))
+                        .collect::<Vec<_>>(),
+                ]),
+            ),
+            Err(error) => (failure(error), serde_json::Value::Null),
         };
         let interfaces = interfaces.as_ref().map(|interfaces| match interfaces {
             Ok(crate::interfaces::Extraction {
@@ -1827,6 +1840,7 @@ impl ArchitectureCore {
             "rules": rules,
             "metrics": metrics,
             "appCandidates": app_candidates,
+            "nestedAppCandidates": nested_candidates,
             "interfaces": interfaces,
             "dependencies": dependencies.canonical(),
             "specifiers": specifiers
@@ -2035,6 +2049,8 @@ fn detected_apps(candidates: &crate::apps::Candidates) -> usize {
         .iter()
         .filter(|(_, outcome)| matches!(outcome, crate::apps::Outcome::App(_)))
         .count()
+        // #1569: each nested app candidate may be an app.
+        + candidates.nested.len()
 }
 
 /// Metrics of the documents already read, in parallel. Each measured document advances

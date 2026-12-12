@@ -298,3 +298,62 @@ async fn explore_parity_source() {
         (json!(1), json!(5))
     );
 }
+
+/// #1634 review: a nested app's implicit layer (#1569) resolves as a `kind:"layer"` target,
+/// and the root layer's configured dependency into it follows `may_use`, as the standalone
+/// `trellis_rules_for` judges the same pair.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_parity_implicit_nested_layer() {
+    let outer = "[package]\nname = \"outer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let inner =
+        "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n";
+    for (may_use, allowed) in [("", false), ("may_use = { inner = [\"inner\"] }\n", true)] {
+        let rules = format!(
+            "version = 1\n[apps.core]\nroots = [\"src\"]\n{may_use}[layers.all]\napp = \"core\"\norder = 1\npaths = [\"src/**\"]\n"
+        );
+        let checkout = Checkout::with_files(&[
+            ("Cargo.toml", outer),
+            ("src/lib.rs", "pub fn shared() {}\n"),
+            ("inner/Cargo.toml", inner),
+            ("inner/src/lib.rs", "pub fn run() {}\n"),
+            (".trellis/rules.toml", &rules),
+        ])
+        .await;
+        let mut explore = checkout.session(ToolSet::Explore);
+        let mut all = checkout.session(ToolSet::All);
+        let layer = explore.explore(
+            json!({"schemaVersion":1,"target":"inner","kind":"layer","aspects":["rules"]}),
+        );
+        success(&layer);
+        assert_eq!(layer["data"]["resolved"]["kind"], "layer", "{layer}");
+        let root = explore
+            .explore(json!({"schemaVersion":1,"target":"all","kind":"layer","aspects":["rules"]}));
+        success(&root);
+        let into_inner = rows(section(&root, "rules"), "configured_dependency")
+            .into_iter()
+            .filter(|row| row["destination"]["name"] == "inner")
+            .count();
+        assert_eq!(into_inner, usize::from(allowed), "{root}");
+        let rules_for = all.ask(
+            "trellis_rules_for",
+            json!({"schemaVersion":1,"paths":["src/lib.rs"]}),
+        );
+        let verdict = rules_for["data"]["paths"][0]["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|group| {
+                group["layers"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("inner"))
+            })
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            verdict["key"],
+            if allowed { "may_use" } else { "cross_app" },
+            "{rules_for}"
+        );
+    }
+}

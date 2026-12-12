@@ -395,6 +395,8 @@ fn request(key: &str) -> AcquireRequest {
         prepare: Box::new(|dir| Ok(spec(dir))),
         handshake: Box::new(ping),
         build_data: None,
+        start: true,
+        nested: None,
     }
 }
 
@@ -1335,4 +1337,48 @@ fn activation_refuses_symlinked_resident_levels_and_leaves_external_state() {
         );
         assert!(!server.join("server.json").exists(), "{level}");
     }
+}
+
+/// Nested Cargo workspace sessions (#1636): with two live, a third start asks the least recently
+/// used to stop and waits until that stop has finished, so no more than two servers are ever
+/// alive. The eviction's stop is held, and nothing new starts meanwhile.
+#[test]
+fn a_third_nested_session_waits_for_the_evicted_ones_teardown() {
+    let h = H::new();
+    let session = |root: &str| {
+        let mut nested = request("k");
+        nested.producer = nested_session(STUB, root);
+        nested.nested = Some(NestedAcquire { cap: 2 });
+        nested
+    };
+    let acquire = |root: &str| {
+        h.owner
+            .acquire_server(session(root), &AtomicBool::new(false))
+            .map(ResidentLease::complete)
+    };
+    acquire("0000000000000001").unwrap();
+    let oldest = h.spawner.last();
+    h.clock.advance(secs(1));
+    acquire("0000000000000002").unwrap();
+    assert_eq!(h.spawner.count(), 2);
+    let (entered, release) = oldest.hold_stop();
+    std::thread::scope(|scope| {
+        let third = scope.spawn(|| acquire("0000000000000003"));
+        entered.recv().unwrap();
+        // The oldest session is stopping, not gone: the third has not started.
+        assert_eq!(h.spawner.count(), 2);
+        assert!(!oldest.stopped.load(Ordering::SeqCst));
+        release.send(()).unwrap();
+        third.join().unwrap().unwrap();
+    });
+    assert!(oldest.stopped.load(Ordering::SeqCst));
+    assert_eq!(h.spawner.count(), 3);
+    // The third waited for the stop under way and evicted nothing else: the second session is
+    // still warm and is lent again without a restart.
+    let second = h
+        .owner
+        .acquire_server(session("0000000000000002"), &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(h.spawner.count(), 3);
+    second.complete();
 }
