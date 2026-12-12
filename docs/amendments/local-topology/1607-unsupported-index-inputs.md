@@ -26,4 +26,4 @@ This supersedes the non-regular source refusal in #64 and the corresponding bull
 in the #1601 amendment. The existing rules for ordinary directories, regular inputs,
 size limits and capture drift still apply. The capture does not follow those links. The full
 MCP output schemas for references, rules check, rules explain and metrics advertise `non_regular`
-where they expose `partialFiles`; this catalog change uses `toolVersion` 59.
+where they expose `partialFiles`; this catalog change uses `toolVersion` 61.
