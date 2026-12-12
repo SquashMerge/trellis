@@ -3,7 +3,7 @@
 - **Issue:** [#1659](https://github.com/SquashMerge/trellis/issues/1659)
 - **Owner ruling:** [Approve the brief's successful-completion targets, capacity and rollback accounting, producer-batch compatibility, conservative dependency overflow and bounded dirty-candidate abandonment; t6 ratifies after independent review](https://github.com/SquashMerge/trellis/issues/1659#issuecomment-7641384932).
 - **Date:** 2026-12-11
-- **Ratification:** proposed, for ratification under the supervisor's delegation after independent review
+- **Ratification:** Ratified by the supervisor on 2026-12-12 under the owner's amendment-ratification delegation (2026-11-08). It records the owner's explicit 2026-12-11 ruling on #1659 (linked above). Text cleared by the factory's independent review at 75b1e9f3; Prime's PR source review still applies, and any later text change needs re-ratification.
 - **Amends:** [T06 — Rebuild and cleanup](../../local-topology.md#t06--rebuild-and-cleanup)
 
 ## Scope and authority
