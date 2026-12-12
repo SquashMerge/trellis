@@ -6673,7 +6673,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Find call sites whose callee name matches one declaration (name match, not proof), each annotated with its semantic binding where one is selected. Callers whose fresh direct binding targets another same-name declaration are left out and counted in `boundElsewhereOmitted`. Each caller's `bindingMatch` says whether its binding is proven here (`boundHere`), names this or another declaration without proof (`pointsHere`, `pointsElsewhere`) or names none (`noTarget`); `bindingMatches` counts the listed callers per tag. Default limit 6 (max 50); production callers first. Each distinct semantic basis appears once in `semanticBases`; `compact:true` omits bindings, coverage, provenance and empty-language rows. A `pointsElsewhere` caller is not ruled out, and only `boundHere` is proof.",
+    "description": "Find call sites whose callee name matches one declaration (name match, not proof), each annotated with its semantic binding where one is selected. Callers whose fresh direct binding targets another same-name declaration are left out and counted in `boundElsewhereOmitted`. Each caller's `bindingMatch` says whether its binding is proven here (`boundHere`), names this declaration without proof (`pointsHere`) or names none (`noTarget`). Callers whose binding names another target without proof (`pointsElsewhere`) are left out by default and counted in `pointsElsewhereOmitted`; `includeElsewhere:true` lists them. `bindingMatches` counts the listed callers per tag, and by default its `pointsElsewhere` counts the omitted ones. Default limit 6 (max 50); production callers first. Each distinct semantic basis appears once in `semanticBases`; `compact:true` omits bindings, coverage, provenance and empty-language rows. A `pointsElsewhere` caller is not ruled out, and only `boundHere` is proof.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -6734,6 +6734,10 @@
         "expectedBasis": {
           "$ref": "#/$defs/Basis",
           "type": "object"
+        },
+        "includeElsewhere": {
+          "default": false,
+          "type": "boolean"
         },
         "limit": {
           "default": 6,
@@ -7730,6 +7734,9 @@
                     "limitations"
                   ],
                   "type": "object"
+                },
+                "pointsElsewhereOmitted": {
+                  "$ref": "#/$defs/UInt"
                 },
                 "provenance": {
                   "items": {

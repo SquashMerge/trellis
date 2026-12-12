@@ -255,6 +255,7 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
             "limit",
             "semanticProducerId",
             "compact",
+            "includeElsewhere",
             "expectedBasis",
             "workspace",
         ],
@@ -671,6 +672,7 @@ fn field_message(name: &str, field: &str) -> &'static str {
              \"/api/items/{id}\""
         }
         (_, "includeExternal") => "`includeExternal` must be true or false",
+        (_, "includeElsewhere") => "`includeElsewhere` must be true or false",
         (_, "includeTests") => "`includeTests` must be true or false",
         (_, "includeBody") => "`includeBody` must be true or false",
         (_, "depth") => "`depth` must be an integer from 0 to 5",
@@ -1038,7 +1040,7 @@ fn declaration_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
 fn calls_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     one_selector(o, r)?;
     semantic_producer(o).map_err(|code| r.coded("semanticProducerId", code))?;
-    if let Some(field) = ["compact", "includeExternal"]
+    if let Some(field) = ["compact", "includeExternal", "includeElsewhere"]
         .into_iter()
         .find(|field| o.get(*field).is_some_and(|value| !value.is_boolean()))
     {
