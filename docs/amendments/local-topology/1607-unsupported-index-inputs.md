@@ -22,8 +22,11 @@ The index error chain and daemon log name the path. The CLI and browser job stat
 report the fixed reason from the row; the path stays in diagnostics. A startup
 reconciliation blocked on the same cause reports `recovery_blocked: unsupported input type`.
 
-This supersedes the non-regular source refusal in #64 and the corresponding bullet
-in the #1601 amendment. The existing rules for ordinary directories, regular inputs,
-size limits and capture drift still apply. The capture does not follow those links. The full
+This supersedes the non-regular source refusal in #64 and the non-regular-source
+and linked-ignore refusals in the #1601 amendment. Its linked-root-config refusal
+remains in force. If an ignore file becomes non-regular after the walk loads its
+rules, capture reports retryable drift so the next attempt can apply the skip policy.
+The existing rules for ordinary directories, regular inputs and size limits still
+apply. The capture does not follow those links. The full
 MCP output schemas for references, rules check, rules explain and metrics advertise `non_regular`
 where they expose `partialFiles`; this catalog change uses `toolVersion` 61.
