@@ -406,10 +406,10 @@ impl ArchitectureContext {
     }
 
     pub(crate) fn building(pin: IndexPin, config: Option<&crate::rules::Config>) -> anyhow::Error {
-        crate::http::architecture::ArchitectureBuilding {
+        crate::architecture_core::ArchitectureBuilding {
             pin,
             progress: None,
-            rules: crate::http::architecture::CoreRules::Exactly(
+            rules: crate::architecture_core::CoreRules::Exactly(
                 config.map(|config| config.content_hash.as_str()),
             )
             .into(),
@@ -1388,7 +1388,7 @@ impl EvidenceResponse {
         )?;
         if kind == "explain" && arguments["groupBy"] == "declaration" {
             let offset = arguments.get("offset").map_or(Ok(0), |value| {
-                crate::mcp::wire::uint(value).context("invalid_request: offset")
+                crate::json_integer::uint(value).context("invalid_request: offset")
             })?;
             crate::rules::group_declarations(
                 &mut payload,

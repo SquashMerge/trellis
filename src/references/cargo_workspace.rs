@@ -25,8 +25,8 @@
 //!   disjoint from every other root ([`nested_roots`]); its members then have this same
 //!   model, read from its own directory and its own `[workspace]` tables. The checkout
 //!   root's model is built first and never revised, and no name binds across two workspaces.
-use super::external::ManifestInput;
-use super::work::Work;
+use super::work::{Work, owner_step};
+use crate::architecture_inputs::ManifestInput;
 use anyhow::{Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -208,6 +208,26 @@ fn parse(manifest: &ManifestInput, work: &mut Work) -> Result<Option<toml::Table
     Ok(std::str::from_utf8(bytes)
         .ok()
         .and_then(|text| toml::from_str::<toml::Table>(text).ok()))
+}
+
+/// The path normalizes inside the checkout, but no captured Rust document is there.
+pub(crate) const UNCAPTURED: &str = "rust_path_uncaptured";
+/// The path is absolute, or its `..` segments leave the checkout.
+pub(crate) const OUTSIDE_CHECKOUT: &str = "rust_path_outside_checkout";
+/// The path is no plain literal, or does not normalize: a non-literal argument, an escape, a
+/// backslash, a NUL or an empty path.
+pub(crate) const UNNORMALIZED: &str = "rust_path_unnormalized";
+
+/// `path` read from the directory `dir` (`""` is the checkout's) and normalized, or why it
+/// cannot be.
+pub(crate) fn normalize(dir: &str, path: &str) -> std::result::Result<String, &'static str> {
+    if path.is_empty() || path.contains(['\\', '\0']) {
+        return Err(UNNORMALIZED);
+    }
+    if path.starts_with('/') {
+        return Err(OUTSIDE_CHECKOUT);
+    }
+    join(dir, path).ok_or(OUTSIDE_CHECKOUT)
 }
 
 /// `path` joined to `dir` and normalized, or `None` when it leaves the checkout or is
@@ -419,7 +439,7 @@ fn nested_roots<'a>(
                 .iter()
                 .take_while(|other| other.starts_with(&prefix))
             {
-                super::owner_step(work, check)?;
+                owner_step(work, check)?;
                 below.push(*other);
             }
         }
@@ -452,12 +472,12 @@ fn nested_roots<'a>(
     // 1: how many roots claim each manifest. A root's own manifest counts as its own.
     let mut claimants: BTreeMap<&str, usize> = BTreeMap::new();
     for &dir in outer.into_iter().flatten().chain(outer.map(|_| &"")) {
-        super::owner_step(work, check)?;
+        owner_step(work, check)?;
         *claimants.entry(dir).or_default() += 1;
     }
     for root in &roots {
         for &dir in std::iter::once(&root.dir).chain(&root.claims) {
-            super::owner_step(work, check)?;
+            owner_step(work, check)?;
             *claimants.entry(dir).or_default() += 1;
         }
     }
@@ -495,7 +515,7 @@ fn nested_roots<'a>(
         _ => Vec::new(),
     };
     for dir in &outer_dirs {
-        super::owner_step(work, check)?;
+        owner_step(work, check)?;
         place(0, dir);
     }
     let mut directories = Vec::with_capacity(roots.len());
@@ -505,7 +525,7 @@ fn nested_roots<'a>(
             &mut std::iter::once(root.dir).chain(root.claims.iter().copied()),
         );
         for dir in &dirs {
-            super::owner_step(work, check)?;
+            owner_step(work, check)?;
             place(index + 1, dir);
         }
         directories.push(dirs);
@@ -840,7 +860,6 @@ fn library_root(
     manifest: Option<&ManifestInput>,
     work: &mut Work,
 ) -> Result<std::result::Result<String, &'static str>> {
-    use super::rust::reach::{UNCAPTURED, UNNORMALIZED, normalize};
     let Some(table) = manifest
         .map(|manifest| parse(manifest, work))
         .transpose()?
@@ -880,7 +899,6 @@ impl Workspace {
         work: &mut Work,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<PathDependencies> {
-        use super::rust::reach::{UNNORMALIZED, normalize};
         let mut result = PathDependencies::new();
         // The captured manifests by source set and path, indexed at the first path dependency:
         // a checkout with none is charged nothing here.
@@ -921,7 +939,7 @@ impl Workspace {
                     let Some((dir, path)) = path else {
                         continue;
                     };
-                    super::owner_step(work, check)?;
+                    owner_step(work, check)?;
                     let library = match path.as_str().map(|path| normalize(dir, path)) {
                         None => Err(UNNORMALIZED),
                         Some(Err(reason)) => Err(reason),
@@ -933,7 +951,7 @@ impl Workspace {
                                 if by_path.is_none() {
                                     let mut index = BTreeMap::new();
                                     for manifest in manifests {
-                                        super::owner_step(work, check)?;
+                                        owner_step(work, check)?;
                                         index.insert(
                                             (
                                                 manifest.source_set_id.as_str(),
@@ -985,7 +1003,7 @@ impl Workspace {
         // The directories of the captured manifests whose content is unreadable.
         let mut unreadable: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for manifest in manifests {
-            super::owner_step(work, check)?;
+            owner_step(work, check)?;
             let dir = match manifest.path.strip_suffix(ROOT) {
                 Some("") => "",
                 Some(dir) => match dir.strip_suffix('/') {
@@ -1028,7 +1046,7 @@ impl Workspace {
             let mut parsed: BTreeMap<&str, toml::Table> = BTreeMap::new();
             for (&dir, &manifest) in manifests {
                 if !dir.is_empty() {
-                    super::owner_step(work, check)?;
+                    owner_step(work, check)?;
                 }
                 if let Some(table) = parse(manifest, work)? {
                     parsed.insert(dir, table);
@@ -1065,7 +1083,7 @@ impl Workspace {
             for (&dir, table) in &parsed {
                 for path in target_roots(dir, table) {
                     if !dir.is_empty() {
-                        super::owner_step(work, check)?;
+                        owner_step(work, check)?;
                     }
                     *claims.entry(path).or_default() += 1;
                 }
@@ -1133,7 +1151,7 @@ impl Workspace {
                 let mut members = Vec::new();
                 let own = root.table.contains_key("package").then_some(root.dir);
                 for dir in own.into_iter().chain(root.claims) {
-                    super::owner_step(work, check)?;
+                    owner_step(work, check)?;
                     let proved = parsed
                         .get(dir)
                         .and_then(|table| Some((member(dir, table, root.table)?, table)));
@@ -1218,7 +1236,7 @@ impl Workspace {
                 let mut cross_declarations = BTreeMap::<String, BTreeMap<String, usize>>::new();
                 for (section, deps) in dependency_tables(table) {
                     for (key, declaration) in deps {
-                        super::owner_step(work, check)?;
+                        owner_step(work, check)?;
                         let Some(declaration) = declaration.as_table() else {
                             continue;
                         };

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tree_sitter::{Node, Tree};
-use work::Work;
+use work::{Work, owner_step};
 
 pub(crate) mod callers;
 mod canonical;
@@ -3332,12 +3332,6 @@ pub(crate) fn nested_workspace_roots(
         }
     }
     Ok(roots)
-}
-
-fn owner_step(work: &mut Work, check: &mut impl FnMut() -> Result<()>) -> Result<()> {
-    check()?;
-    ensure!(work.charge(1), "bounded_work: reference owner lookup");
-    Ok(())
 }
 
 pub(crate) fn owner(doc: &DocumentInput, mut owners: Vec<usize>) -> Option<usize> {

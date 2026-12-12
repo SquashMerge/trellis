@@ -118,13 +118,23 @@ CREATE TABLE scratch.delta_scan_given_up(singleton INTEGER PRIMARY KEY CHECK(sin
 CREATE TABLE scratch.delta_copy_candidates(source_ord INTEGER PRIMARY KEY, tuple_id INTEGER NOT NULL, payload_id INTEGER NOT NULL, record TEXT NOT NULL, bases TEXT NOT NULL);
 ";
 
+/// The optional work a delta's copy analysis may spend, apart from the effective batch's own
+/// budgets (#1656): bytes of a base artifact read only for its old presence, and bytes of the
+/// symbol set and each copy record the join holds.
+pub(crate) fn scan_allowance() -> u64 {
+    #[cfg(feature = "test-support")]
+    if let Some(bytes) = crate::semantic_batch::testing::delta_scan_allowance() {
+        return bytes;
+    }
+    64 << 20
+}
+
 /// Caps the in-memory scratch at the analysis's allowance (#1656): SQLite itself fails any
 /// write past `max_page_count` with `SQLITE_FULL`, mid-statement. The schema's own pages are
 /// already allocated; a cap below them leaves the scratch unable to grow at all.
 fn cap_scratch(conn: &Connection) -> rusqlite::Result<()> {
     let size: i64 = conn.query_row("PRAGMA scratch.page_size", [], |row| row.get(0))?;
-    let allowance =
-        i64::try_from(crate::semantic_batch::delta::scan_allowance()).unwrap_or(i64::MAX);
+    let allowance = i64::try_from(scan_allowance()).unwrap_or(i64::MAX);
     let pages = (allowance / size.max(1)).max(1);
     conn.query_row(
         &format!("PRAGMA scratch.max_page_count={pages}"),

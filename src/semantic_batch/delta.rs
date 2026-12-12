@@ -258,19 +258,9 @@ pub(crate) fn base_artifact_pass(
     Ok(())
 }
 
-/// The optional work a delta's copy analysis may spend, apart from the effective batch's own
-/// budgets (#1656): bytes of a base artifact read only for its old presence, and bytes of the
-/// symbol set and each copy record the join holds.
-pub(crate) fn scan_allowance() -> u64 {
-    #[cfg(feature = "test-support")]
-    if let Some(bytes) = super::testing::delta_scan_allowance() {
-        return bytes;
-    }
-    64 << 20
-}
-
-/// Reads an unassigned base artifact's old presence within [`scan_allowance`], with counters of
-/// its own; `Ok(false)` when it does not finish. Only cancellation and storage faults fail.
+/// Reads an unassigned base artifact's old presence within the copy analysis's allowance
+/// ([`scan_allowance`](crate::store::staging::scan_allowance)), with counters of its own;
+/// `Ok(false)` when it does not finish. Only cancellation and storage faults fail.
 fn scan_unassigned(
     passes: &Passes<'_>,
     store: &Store,
@@ -279,7 +269,7 @@ fn scan_unassigned(
     conn: &Connection,
     cargo_targets: &scip_raw::CargoTargets,
 ) -> Result<bool> {
-    if side.entry.byte_length > scan_allowance() {
+    if side.entry.byte_length > crate::store::staging::scan_allowance() {
         return Ok(false);
     }
     let (bytes, sha256) = store.read_raw_capture(base.batch_id, side.entry.ordinal)?;
