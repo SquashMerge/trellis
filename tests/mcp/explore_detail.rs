@@ -2,7 +2,10 @@
 use crate::explore_catalog::{Checkout, rows, section, success};
 use crate::graph_fixtures::{Publisher, Spec, bind};
 use serde_json::{Value, json};
+use std::sync::{Arc, atomic::AtomicBool};
 use trellis::{
+    index_coordinator::IndexJobCoordinator,
+    indexer::IndexOptions,
     mcp::catalog::ToolSet,
     semantic_evidence::Resolution,
     store::topology::{TopologyRoots, WorkspaceIdentity},
@@ -55,7 +58,7 @@ async fn explore_detail_default_keeps_navigation_and_unresolved_status() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_detail_keeps_current_target_selectors() {
-    let checkout = calls_checkout("v1").await;
+    let checkout = calls_checkout(CallEvidence::Fresh).await;
     let mut session = checkout.session(ToolSet::Explore);
     let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
         "target":"a.rs::run","aspects":["callees"]}));
@@ -72,7 +75,13 @@ async fn explore_detail_keeps_current_target_selectors() {
     assert_no_proofs(&answer);
 }
 
-async fn calls_checkout(requested_version: &str) -> Checkout {
+enum CallEvidence {
+    Fresh,
+    StaleProducer,
+    Historical,
+}
+
+async fn calls_checkout(evidence: CallEvidence) -> Checkout {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("checkout");
     std::fs::create_dir_all(root.join(".git")).unwrap();
@@ -101,13 +110,34 @@ require = [{ calls = "helper" }]
     external.resolution = Resolution::External;
     external.target = None;
     spec.bindings = vec![bind("run", 0, "helper"), external];
-    spec.requested_version = requested_version.into();
+    if matches!(evidence, CallEvidence::StaleProducer) {
+        spec.requested_version = "v2".into();
+    }
+    if matches!(evidence, CallEvidence::Historical) {
+        spec.files.push(("z.rs".into(), "fn z() {}\n".into()));
+    }
     let mut publisher = Publisher::open(temp.path(), &root);
     publisher
         .store
         .mcp_prepare_virgin_queue_for_tests()
         .unwrap();
-    publisher.publish(&spec);
+    let basis = publisher.publish(&spec);
+    if matches!(evidence, CallEvidence::Historical) {
+        // A producer-version mismatch makes bindings stale but does not create a
+        // projection. Advance native indexing with an unrelated edit, leaving a.rs
+        // unchanged on the earlier semantic basis.
+        std::fs::write(root.join("z.rs"), "fn z() { z(); }\n").unwrap();
+        let writer = publisher.store.writer_session_for_tests().unwrap();
+        let head = IndexJobCoordinator::prepare_with_session(&publisher.store, Some(basis), writer)
+            .unwrap()
+            .run_serving(
+                &IndexOptions::new(root.clone()),
+                &Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .unwrap();
+        assert_ne!(head, basis);
+    }
     drop(publisher);
     let topology =
         TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
@@ -116,7 +146,7 @@ require = [{ calls = "helper" }]
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_detail_keeps_effective_stale_status_without_a_target_claim() {
-    let checkout = calls_checkout("v2").await;
+    let checkout = calls_checkout(CallEvidence::StaleProducer).await;
     let mut session = checkout.session(ToolSet::Explore);
 
     for (target, aspect, tag, count) in [
@@ -166,7 +196,7 @@ async fn explore_detail_keeps_effective_stale_status_without_a_target_claim() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_detail_compacts_projected_rule_constraints() {
-    let checkout = calls_checkout("v2").await;
+    let checkout = calls_checkout(CallEvidence::Historical).await;
     let mut session = checkout.session(ToolSet::Explore);
     let mut args = json!({"schemaVersion":1,"kind":"file","target":"a.rs","aspects":["rules"]});
     let compact = session.explore(args.clone());
@@ -185,10 +215,18 @@ async fn explore_detail_compacts_projected_rule_constraints() {
     let full_row = full_rows.iter().find(rule).unwrap();
     let compact_constraint = &compact_row["constraints"][0];
     let full_constraint = &full_row["constraints"][0];
-    assert!(
-        full_constraint["projection"].is_object(),
+    let projection = &full_constraint["projection"];
+    assert_eq!(
+        projection["semanticStatus"], "olderBasis",
         "{full_constraint}"
     );
+    assert!(
+        projection["basisNativeRevisionId"].is_string(),
+        "{projection}"
+    );
+    assert!(projection["currentPin"].is_object(), "{projection}");
+    assert!(projection["semanticBasisPin"].is_object(), "{projection}");
+    assert_ne!(projection["currentPin"], projection["semanticBasisPin"]);
     assert_eq!(compact_row["freshness"], "possiblyStale");
     assert_eq!(compact_row["status"], full_row["status"]);
     assert_eq!(compact_constraint["status"], full_constraint["status"]);
