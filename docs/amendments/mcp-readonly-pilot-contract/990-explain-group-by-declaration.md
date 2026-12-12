@@ -33,6 +33,9 @@ deepest ancestor chain on ties. Indistinguishable tied owners are unknown.
 Thus nested declarations get their own references, exactly once, never also on
 their ancestors. Unknown/missing ownership and file modules go into an explicit
 `attribution:"file", declaration:null` bucket per source document.
+
+*Amended by [#1621: nearest eligible declaration ownership](1621-nearest-eligible-owner.md).*
+
 Named groups include syntax ID, stable lookup key when available, display and
 qualified names, document identity, byte range (end-exclusive) and 1-based
 inclusive declaration lines. Same-named methods remain separate by syntax ID.
