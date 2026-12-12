@@ -3,7 +3,7 @@
 - **Issue:** [#1640](https://github.com/SquashMerge/trellis/issues/1640)
 - **Owner ruling:** [#1640](https://github.com/SquashMerge/trellis/issues/1640) requests compact Explore sections by default, with per-row freshness and proof status, and a full-detail opt-in under the existing bounds.
 - **Date:** 2026-12-10
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-12 under the owner's amendment-ratification delegation (2026-11-08): it implements #1640, which the owner approved as a benchmark fix (2026-12-10). Text cleared by Prime at 83253c83 (PR #1667)
 - **Amends:** [#1584 input](1584-explore.md#session-selection-and-input), [#1584 output](1584-explore.md#closed-output-and-rows), [#1584 fit](1584-explore.md#admission-hints-and-fit)
 
 ## Input and compatibility
