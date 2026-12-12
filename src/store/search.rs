@@ -354,7 +354,7 @@ impl Drop for SearchProgressGuard {
     }
 }
 impl EvidenceResponse {
-    fn search_read<T>(
+    pub(super) fn search_read<T>(
         &self,
         check: &mut dyn FnMut() -> Result<()>,
         read: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<T>,

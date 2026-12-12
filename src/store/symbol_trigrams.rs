@@ -536,6 +536,23 @@ thread_local! {
     static ORDERED_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+pub(super) fn ordered_searches() -> usize {
+    ORDERED_SEARCHES.get()
+}
+
+#[cfg(test)]
+pub(super) fn with_ordered_search<T>(read: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCE_ORDERED.set(self.0);
+        }
+    }
+    let _reset = Reset(FORCE_ORDERED.replace(true));
+    read()
+}
+
 /// How many ID scans this thread has run, so a test can see the shortcut.
 #[cfg(test)]
 pub(crate) fn id_scans() -> usize {
@@ -578,17 +595,6 @@ impl super::Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn with_ordered_search<T>(read: impl FnOnce() -> T) -> T {
-        struct Reset(bool);
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                FORCE_ORDERED.set(self.0);
-            }
-        }
-        let _reset = Reset(FORCE_ORDERED.replace(true));
-        read()
-    }
 
     fn ranking_fixture() -> Connection {
         let db = Connection::open_in_memory().unwrap();
