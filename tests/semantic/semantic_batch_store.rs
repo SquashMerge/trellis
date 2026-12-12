@@ -8972,7 +8972,7 @@ async fn real_typescript_bindings_show_in_query_mcp_status_and_methods() {
     // #528: describe and scopeCoverage report the imported JavaScript evidence beside the
     // native coverage, which keeps its syntax tier; other languages have no producer.
     let describe = mcp.call("trellis_workspace_describe", json!({"schemaVersion":1}));
-    assert_eq!(describe["data"]["toolVersion"], 56);
+    assert_eq!(describe["data"]["toolVersion"], 58);
     for (scope, rows) in [
         ("describe", &describe["data"]["languages"]),
         ("incoming", &incoming["data"]["scopeCoverage"]),
@@ -14462,8 +14462,10 @@ async fn incoming_calls_keep_unbound_name_matches() {
 /// #994 (owner ruling 2026-11-26, option B), real scip-typescript bindings: `caller` in
 /// `src/main.js` calls its own `plain` twice. Fresh, both calls are `boundHere`. An edit
 /// then adds a second `plain` in `src/other.js`, so the JavaScript evidence is possibly
-/// stale and #724 cannot leave those calls out of the new `plain`'s answer: they stay
-/// listed there as `pointsElsewhere`, and as `pointsHere` in the old `plain`'s answer.
+/// stale and #724 cannot leave those calls out of the new `plain`'s answer: they are
+/// `pointsElsewhere` there, and `pointsHere` in the old `plain`'s answer. Since #1638 (owner
+/// ruling 2026-12-10) the new `plain`'s answer leaves them out and counts them by default,
+/// and lists them with `includeElsewhere:true`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn incoming_callers_say_what_their_fresh_or_stale_binding_names() {
     let files = ["src/lib.js", "src/main.js"];
@@ -14492,12 +14494,14 @@ async fn incoming_callers_say_what_their_fresh_or_stale_binding_names() {
             "{page}"
         );
     };
-    let incoming = |mcp: &mut McpSession, symbol: &str| {
-        mcp.success(
-            "trellis_incoming_calls",
-            json!({"schemaVersion":1,"symbolId":symbol}),
-        )
+    let incoming_with = |mcp: &mut McpSession, symbol: &str, include: bool| {
+        let mut arguments = json!({"schemaVersion":1,"symbolId":symbol});
+        if include {
+            arguments["includeElsewhere"] = json!(true);
+        }
+        mcp.success("trellis_incoming_calls", arguments)
     };
+    let incoming = |mcp: &mut McpSession, symbol: &str| incoming_with(mcp, symbol, false);
     let mut mcp = McpSession::start(&world, 994);
     let page = incoming(&mut mcp, &plain);
     assert_page(&page, &caller, "boundHere", 1);
@@ -14546,7 +14550,32 @@ async fn incoming_callers_say_what_their_fresh_or_stale_binding_names() {
     for item in page["data"]["callers"].as_array().unwrap() {
         assert_eq!(item["freshness"], "possiblyStale", "{page}");
     }
-    assert_page(&incoming(&mut mcp, &other), &caller, "pointsElsewhere", 2);
+    // #1638: by default both calls are left out and counted, under the same tag.
+    let page = incoming(&mut mcp, &other);
+    assert_eq!(page["data"]["callers"], json!([]), "{page}");
+    assert_eq!(page["data"]["pointsElsewhereOmitted"], 2, "{page}");
+    assert_eq!(
+        page["data"]["bindingMatches"],
+        json!({"boundHere":0,"pointsHere":0,"pointsElsewhere":2,"noTarget":0}),
+        "{page}"
+    );
+    assert!(
+        page["data"].get("boundElsewhereOmitted").is_none(),
+        "{page}"
+    );
+    assert_eq!(page["truncated"], false, "{page}");
+    // The opt-in restores the #994 listing exactly.
+    let listed = incoming_with(&mut mcp, &other, true);
+    assert_page(&listed, &caller, "pointsElsewhere", 2);
+    assert!(
+        listed["data"].get("pointsElsewhereOmitted").is_none(),
+        "{listed}"
+    );
+    // The old `plain`'s `pointsHere` callers are listed either way.
+    assert_eq!(
+        incoming_with(&mut mcp, &plain, true)["data"],
+        incoming(&mut mcp, &plain)["data"]
+    );
     mcp.finish();
 }
 
@@ -14565,14 +14594,20 @@ fn incoming_exclusion_scan_fetches_rows_lazily() {
     let mut scan = |symbol: &str, limit: usize, fail_at: usize| {
         checks = 0;
         EvidenceResponse::take_incoming_rows_fetched_for_tests();
-        let outcome =
-            response.mcp_incoming_excluding_bound_elsewhere(symbol, limit, None, None, &mut || {
+        let outcome = response.mcp_incoming_excluding_bound_elsewhere(
+            symbol,
+            limit,
+            None,
+            None,
+            false,
+            &mut || {
                 checks += 1;
                 if checks == fail_at {
                     anyhow::bail!("deadline_exceeded: test deadline");
                 }
                 Ok(())
-            });
+            },
+        );
         (
             outcome,
             EvidenceResponse::take_incoming_rows_fetched_for_tests(),
@@ -14606,7 +14641,7 @@ fn incoming_exclusion_scan_fetches_rows_lazily() {
     let response = unbound.store.evidence_response().unwrap();
     EvidenceResponse::take_incoming_rows_fetched_for_tests();
     let found = response
-        .mcp_incoming_excluding_bound_elsewhere(&library, 1, None, None, &mut || Ok(()))
+        .mcp_incoming_excluding_bound_elsewhere(&library, 1, None, None, false, &mut || Ok(()))
         .unwrap()
         .unwrap();
     assert_eq!((found.calls.len(), found.has_more), (1, true));
@@ -15032,6 +15067,34 @@ fn warning<'v>(envelope: &'v Value, code: &str) -> Option<&'v Value> {
         .find(|w| w["code"] == code)
 }
 
+/// #1637: stored site counts that bind more calls than the head measured fail a public MCP
+/// evidence call typed, and that call alone schedules the rebuild: the handler's pin read is
+/// the head status, so the projection runs inside the reported read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overcounted_sites_fail_an_mcp_read_typed_and_schedule_a_rebuild() {
+    let world = mixed_world();
+    publish_real_fixture(&world, JS_FIXTURE, &JS_FILES);
+    let mut mcp = McpSession::start(&world, 1637);
+    assert!(!mcp.runtime.mcp_recovery_pending_for_tests().unwrap());
+    let db = rusqlite::Connection::open(&world.index_db).unwrap();
+    assert!(
+        db.execute(
+            "UPDATE document_versions SET call_count=0 WHERE language='javascript'",
+            []
+        )
+        .unwrap()
+            > 0
+    );
+    drop(db);
+    let found = mcp.call(
+        "trellis_find_symbols",
+        json!({"schemaVersion":1,"query":"caller"}),
+    );
+    assert_eq!(found["error"]["code"], "store_unavailable", "{found}");
+    assert!(mcp.runtime.mcp_recovery_pending_for_tests().unwrap());
+    mcp.finish();
+}
+
 /// With rust-analyzer and scip-typescript both published, each language selects its own
 /// producer: status, the CLI query and symbols, MCP and the web sequence. An explicit
 /// producer still overrides and is validated.
@@ -15065,6 +15128,23 @@ async fn each_language_selects_its_own_published_producer() {
             assert_eq!(
                 row.internal + row.external + row.ambiguous + row.unresolved,
                 row.calls,
+                "{row:?}"
+            );
+            // #1637: the site summary partitions the same measured calls.
+            let sites = &row.sites;
+            assert_eq!(
+                sites.bound as usize,
+                row.internal + row.external + row.ambiguous,
+                "{row:?}"
+            );
+            assert_eq!(
+                (sites.bound + sites.unresolved + sites.no_evidence) as usize,
+                row.calls,
+                "{row:?}"
+            );
+            assert_eq!(
+                sites.unresolved + sites.no_evidence,
+                row.unresolved as u64,
                 "{row:?}"
             );
         }
@@ -15226,6 +15306,21 @@ async fn each_language_selects_its_own_published_producer() {
             .any(|c| c["targetId"] == json!(double)),
         "{incoming}"
     );
+    // #1637: every scope row reports the language's measured calls as status counts them.
+    let status = world.store.status().unwrap();
+    for row in incoming["data"]["scopeCoverage"].as_array().unwrap() {
+        let language = row["language"].as_str().unwrap();
+        let expected = status
+            .semantic_languages
+            .iter()
+            .find(|status| status.language == language)
+            .map_or(json!({"bound":0,"unresolved":0,"noEvidence":0,
+                "opaqueSkips":{"macroInvocation":0,"attributeItem":0,"macroDefinition":0,"other":0}}),
+                |status| serde_json::to_value(&status.sites).unwrap());
+        assert_eq!(row["semantic"]["sites"], expected, "{language}: {incoming}");
+    }
+    let rust = &incoming["data"]["scopeCoverage"][1]["semantic"]["sites"];
+    assert!(rust["bound"].as_u64().unwrap() > 0, "{incoming}");
     // An explicit producer outside the root's language leaves its calls syntax only (D8).
     let graph = mcp.call(
         "trellis_call_graph",

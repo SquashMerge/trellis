@@ -1226,7 +1226,10 @@ fn build_scripts_without_output_are_the_packages_no_run_of_which_recorded_one() 
             fs::write(dir.join("output"), "cargo:rerun-if-changed=build.rs\n").unwrap();
         }
     };
-    assert!(build_scripts_without_output(target.path()).is_empty());
+    assert_eq!(
+        build_scripts_without_output(target.path()),
+        BuildScriptScan::Complete(vec![])
+    );
     run("debug/build/trellis-57874b13e3db3e30", false);
     run(
         "aarch64-apple-darwin/debug/build/cross-gen-0123456789abcdef",
@@ -1247,7 +1250,108 @@ fn build_scripts_without_output_are_the_packages_no_run_of_which_recorded_one() 
     .unwrap();
     assert_eq!(
         build_scripts_without_output(target.path()),
-        ["cross-gen", "trellis"]
+        BuildScriptScan::Complete(vec!["cross-gen".to_owned(), "trellis".to_owned()])
+    );
+    // A server that never made its target ran no build script.
+    assert_eq!(
+        build_scripts_without_output(&target.path().join("absent")),
+        BuildScriptScan::Complete(vec![])
+    );
+}
+
+/// A failed build script run directory under `target`.
+fn failed_run(target: &Path, relative: &str) {
+    fs::create_dir_all(target.join(relative).join("out")).unwrap();
+}
+
+/// Build scripts may write anything under the target (#1651): a symbolic link, here a loop back
+/// to the target and links out of it, is never followed, so the scan ends and counts only the
+/// target's own run directories.
+#[test]
+fn the_build_script_scan_follows_no_symbolic_link() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("target");
+    failed_run(&target, "debug/build/real-0123456789abcdef");
+    // Loops: a profile and a build entry that lead back to the target.
+    symlink(&target, target.join("debug/loop")).unwrap();
+    symlink(&target, target.join("debug/build/loop-0123456789abcdef")).unwrap();
+    symlink(&target, target.join("again")).unwrap();
+    // Escapes: a run directory, a `build` directory and an `output` outside the target.
+    let outside = temp.path().join("outside");
+    failed_run(&outside, "esc-0123456789abcdef");
+    failed_run(&outside, "build/far-0123456789abcdef");
+    symlink(
+        outside.join("esc-0123456789abcdef"),
+        target.join("debug/build/esc-0123456789abcdef"),
+    )
+    .unwrap();
+    fs::create_dir_all(target.join("release")).unwrap();
+    symlink(outside.join("build"), target.join("release/build")).unwrap();
+    failed_run(&target, "debug/build/linked-89abcdef01234567");
+    fs::write(outside.join("output"), "cargo:rerun-if-changed=build.rs\n").unwrap();
+    symlink(
+        outside.join("output"),
+        target.join("debug/build/linked-89abcdef01234567/output"),
+    )
+    .unwrap();
+    assert_eq!(
+        build_scripts_without_output(&target),
+        BuildScriptScan::Complete(vec!["linked".to_owned(), "real".to_owned()])
+    );
+    // A target that is itself a link is not read.
+    symlink(&target, temp.path().join("linked-target")).unwrap();
+    assert_eq!(
+        build_scripts_without_output(&temp.path().join("linked-target")),
+        BuildScriptScan::Incomplete
+    );
+}
+
+/// A scan that meets its entry bound, or would name more packages than a note holds, is
+/// incomplete, never a clean result.
+#[test]
+fn a_build_script_scan_past_its_bounds_is_incomplete() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("target");
+    for at in 0..BUILD_SCAN_MAX_NAMES {
+        failed_run(&target, &format!("debug/build/p{at}-0123456789abcdef"));
+    }
+    // `debug`, `build` and each run directory are entries.
+    assert!(matches!(
+        build_scripts_scan(&target, BUILD_SCAN_MAX_NAMES + 2),
+        BuildScriptScan::Complete(names) if names.len() == BUILD_SCAN_MAX_NAMES
+    ));
+    assert_eq!(
+        build_scripts_scan(&target, BUILD_SCAN_MAX_NAMES + 1),
+        BuildScriptScan::Incomplete
+    );
+    failed_run(&target, "debug/build/one-more-0123456789abcdef");
+    assert_eq!(
+        build_scripts_without_output(&target),
+        BuildScriptScan::Incomplete
+    );
+    assert_eq!(
+        BuildScriptScan::Incomplete.fields(),
+        (None, Some("incomplete".to_owned()))
+    );
+    assert_eq!(BuildScriptScan::Complete(vec![]).fields(), (None, None));
+}
+
+/// A directory the scan cannot read makes it incomplete, never a clean result.
+#[test]
+fn a_build_script_scan_that_cannot_read_a_directory_is_incomplete() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("target");
+    failed_run(&target, "debug/build/gen-0123456789abcdef");
+    let build = target.join("debug/build");
+    fs::set_permissions(&build, fs::Permissions::from_mode(0o000)).unwrap();
+    let scan = build_scripts_without_output(&target);
+    fs::set_permissions(&build, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(scan, BuildScriptScan::Incomplete);
+    assert_eq!(
+        build_scripts_without_output(&target),
+        BuildScriptScan::Complete(vec!["gen".to_owned()])
     );
 }
 

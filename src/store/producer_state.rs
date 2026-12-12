@@ -223,6 +223,11 @@ pub struct RunRecord {
     /// edit there restarts it. `None` when every build script recorded its output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_scripts_without_output: Option<Vec<String>>,
+    /// `incomplete` when the scan behind `build_scripts_without_output` could not finish: a
+    /// directory could not be read, or the scan met its bounds (#1651). The note is then
+    /// withheld rather than read as "every build script recorded its output".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_scripts_scan: Option<String>,
     /// How the run treated its revision's nested Cargo workspace roots (#1636). `None` for a
     /// producer that has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]

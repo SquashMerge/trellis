@@ -203,6 +203,7 @@ fn incoming(callers: usize) -> (McpIncomingWithLines, crate::store::McpSemantic)
             scope: [[0; 5], [355, 22, 333, 0, 0], [0; 5], [0; 5], [0; 5]],
             has_more: true,
             bound_elsewhere_omitted: 0,
+            points_elsewhere_omitted: 0,
         },
         crate::store::McpSemantic {
             documents: vec![],
@@ -267,7 +268,10 @@ fn explore_native_closure_incoming_rebases_offset_rows_counts_proofs_and_own_sta
                 compact: false,
                 local_closure: true,
             },
-            7,
+            super::native::IncomingOmitted {
+                bound_elsewhere: 7,
+                points_elsewhere: 0,
+            },
         )
         .unwrap()
     };
@@ -327,7 +331,7 @@ fn explore_native_closure_incoming_rebases_offset_rows_counts_proofs_and_own_sta
                 compact: false,
                 local_closure: true
             },
-            0
+            Default::default()
         )
         .is_err()
     );
@@ -348,7 +352,7 @@ fn explore_native_closure_incoming_keeps_root_coverage_outside_the_searched_scop
             compact: false,
             local_closure: true,
         },
-        0,
+        Default::default(),
     )
     .unwrap();
     assert_eq!(page.labels["partial"], true);
@@ -379,15 +383,17 @@ fn project(callers: usize, compact: bool) -> Value {
     .unwrap()
 }
 
+/// The default page of six semantic callers stays near the #528 sizing. #1637's site summary
+/// adds about 125 bytes to each of the five scope rows, so the guard is 26 KiB, not 25.
 #[test]
-fn default_semantic_caller_page_stays_under_25_kib() {
+fn default_semantic_caller_page_stays_under_26_kib() {
     let page = project(crate::mcp::CALL_DEFAULT_LIMIT, false);
     assert_eq!(
         page["data"]["callers"].as_array().unwrap().len(),
         crate::mcp::CALL_DEFAULT_LIMIT
     );
     let bytes = frame_bytes(&page);
-    assert!(bytes < 25 * 1024, "default incoming page is {bytes} bytes");
+    assert!(bytes < 26 * 1024, "default incoming page is {bytes} bytes");
     // The basis is emitted once and referenced from every caller and proof.
     let bases = page["data"]["semanticBases"].as_array().unwrap();
     assert_eq!(bases.len(), 1);

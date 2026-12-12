@@ -490,6 +490,29 @@ pub(crate) struct PayloadProjection<'a> {
     unchanged: RefCell<BTreeMap<(String, String), bool>>,
 }
 
+/// A provenance row's stable identity from its stored literal ID, derived raw proof ID (hex)
+/// and evidence kind: exactly one of the first two, else a typed corrupt ID. Shared by
+/// [`PayloadProjection::proof`] and #1638's external-target check.
+pub(in crate::store) fn proof_identity(
+    literal: Option<String>,
+    derived: Option<String>,
+    kind: String,
+) -> Result<sem::ProofIdentity> {
+    Ok(match (literal, derived) {
+        (Some(id), None) => sem::ProofIdentity::Literal(id),
+        (None, Some(raw)) => sem::ProofIdentity::Derived {
+            raw,
+            kind: semantic_enum(kind)?,
+        },
+        _ => {
+            return Err(SelectedIntegrity(
+                "incompatible_index: corrupt semantic provenance ID".into(),
+            )
+            .into());
+        }
+    })
+}
+
 /// The projection of the payload named by manifest row `tuple_id` of `revision_key`.
 pub(crate) fn project_payload<'a>(
     db: &'a Connection,
@@ -627,6 +650,25 @@ impl PayloadProjection<'_> {
         Ok(self.proof(ordinal)?.0)
     }
 
+    /// [`Self::provenance_id`] of the row at `ordinal` whose stored literal ID, derived raw proof
+    /// ID (hex) and evidence kind the caller already read: the same check and mint, without
+    /// reading the row again (#1638).
+    pub(in crate::store) fn provenance_id_of(
+        &self,
+        ordinal: i64,
+        literal: Option<String>,
+        derived: Option<String>,
+        kind: String,
+    ) -> Result<String> {
+        if let Some(proof) = self.ids.borrow().get(&ordinal) {
+            return Ok(proof.0.clone());
+        }
+        let identity = proof_identity(literal, derived, kind)?;
+        let proof = (identity.provenance_id(&self.native), identity);
+        self.ids.borrow_mut().insert(ordinal, proof.clone());
+        Ok(proof.0)
+    }
+
     /// The reading revision's provenance ID for the row at `ordinal`, and the stable identity
     /// it is minted from (#1310).
     pub(in crate::store) fn proof(&self, ordinal: i64) -> Result<(String, sem::ProofIdentity)> {
@@ -648,19 +690,7 @@ impl PayloadProjection<'_> {
         let (literal, derived, kind) = row.context(SelectedIntegrity(
             "incompatible_index: semantic fact without provenance".into(),
         ))?;
-        let identity = match (literal, derived) {
-            (Some(id), None) => sem::ProofIdentity::Literal(id),
-            (None, Some(raw)) => sem::ProofIdentity::Derived {
-                raw,
-                kind: semantic_enum(kind)?,
-            },
-            _ => {
-                return Err(SelectedIntegrity(
-                    "incompatible_index: corrupt semantic provenance ID".into(),
-                )
-                .into());
-            }
-        };
+        let identity = proof_identity(literal, derived, kind)?;
         let proof = (identity.provenance_id(&self.native), identity);
         self.ids.borrow_mut().insert(ordinal, proof.clone());
         Ok(proof)
@@ -1031,7 +1061,7 @@ mod tests {
     #[test]
     fn writer_rejects_dependency_endpoint_missing_from_revision() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V53).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V54).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute("INSERT INTO native_revisions VALUES('key','set',?1,?1,?1,'native','[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',1)", ["a".repeat(64)]).unwrap();
         let (_, mut publication) = every_endpoint();
@@ -1066,7 +1096,7 @@ mod tests {
     #[test]
     fn unbatched_payload_records_null_terms_and_no_targets() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V53).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V54).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute("INSERT INTO native_revisions VALUES('key','set',?1,?1,?1,'native','[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',1)", ["a".repeat(64)]).unwrap();
         let (_, mut publication) = every_endpoint();
@@ -1111,7 +1141,7 @@ mod tests {
     }
 
     fn payload_with_children(db: &Connection, key: Option<&str>, symbols: usize) {
-        db.execute_batch(CACHE_SCHEMA_V53).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V54).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute(
             "INSERT INTO semantic_payloads(payload_id,payload_key,producer_id,producer_version,language,path,version_id,batch_id) VALUES(1,?1,'p','1','javascript','a.js','v',1)",
@@ -1253,7 +1283,7 @@ mod tests {
     /// hash `1…` at `same` and `2…` at `edited`.
     fn bound_call(bound: bool, captured: Option<&str>) -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V53).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V54).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for (tuple, revision) in [(1, "same"), (2, "edited")] {
             db.execute("INSERT INTO native_revisions VALUES(?1,'set',?2,?2,?2,?1,'[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',?3)", params![revision, "a".repeat(64), tuple]).unwrap();
@@ -1402,8 +1432,10 @@ mod tests {
             ("src/graph_read.rs", 9),
             // Architecture semantic inputs (projected), counts, and the dependency-only
             // alternatives of visited bindings (two, by binding ID); the latter do not consume
-            // dispatch.
-            ("src/store/semantic_display.rs", 6),
+            // dispatch. #1638's external-target check reads only the declared target kind and
+            // external key and the join document, which the projection never remaps (it remaps
+            // revisions, and dispatch only for capture-bound internal targets).
+            ("src/store/semantic_display.rs", 7),
             // GC of unnamed payloads, and this module's projection tests.
             ("src/store/semantic_payload.rs", 7),
             // The original import's rows, read at the captured revision.

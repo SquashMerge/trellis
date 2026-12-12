@@ -466,6 +466,9 @@ struct Run<'a> {
     recorder: Recorder<'a>,
     /// The revision's nested Cargo workspace roots, for a producer that analyses them (#1636).
     nested: Option<super::nested::Plan>,
+    /// Each nested root's build scripts its last resident session ran without recording their
+    /// output, by root directory (#1651).
+    nested_build_scripts: std::collections::BTreeMap<String, resident_use::BuildScriptScan>,
 }
 
 /// What a producer phase handed to batch writing.
@@ -1366,14 +1369,17 @@ impl Run<'_> {
         let (roots, identity) = self.ctx.store.state_topology();
         let server = StateDir::open(roots, identity)?
             .resident_dir(self.prepared.row.target.name(), lease.server_id())?;
-        let missing = resident_use::build_scripts_without_output(&server.join("target"));
         // A restarted server replaces the stopped one's note.
-        let missing = (!missing.is_empty()).then_some(missing);
-        if self.recorder.record.build_scripts_without_output == missing {
+        let (missing, scan) =
+            resident_use::build_scripts_without_output(&server.join("target")).fields();
+        let record = &self.recorder.record;
+        if record.build_scripts_without_output == missing && record.build_scripts_scan == scan {
             return Ok(());
         }
-        self.recorder
-            .update(|record| record.build_scripts_without_output = missing)
+        self.recorder.update(|record| {
+            record.build_scripts_without_output = missing;
+            record.build_scripts_scan = scan;
+        })
     }
 
     /// The leased part of a use.
@@ -2272,6 +2278,7 @@ impl ProducerOwner {
             coverage: None,
             build_output_omitted: None,
             build_scripts_without_output: None,
+            build_scripts_scan: None,
             nested_roots: None,
         };
         // The directory appears with its record, so a concurrent sweep (this daemon's
@@ -2297,6 +2304,7 @@ impl ProducerOwner {
                 record,
             },
             nested: None,
+            nested_build_scripts: Default::default(),
         };
         let finish = match run.execute() {
             Ok(finish) => finish,

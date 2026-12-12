@@ -655,7 +655,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         json!(-9007199254740991_i64),
     ];
     let describe_expected = json!({"schemaVersion":1,"requestId":7,"evidenceBasis":null,"data":{
-        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":56,"schemaVersion":1,
+        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":58,"schemaVersion":1,
         "searchIndex":{"backend":null,"unavailableReason":null},
         "apps":{"state":"unavailable","items":[],"noApp":null},
         "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":4}},
@@ -1035,6 +1035,20 @@ fn compact_is_a_closed_boolean_on_the_call_and_symbol_tools() {
     let mut other = good("trellis_incoming_calls");
     other["includeExternal"] = json!(true);
     check("trellis_incoming_calls", &other, "invalid_request");
+    // #1638: incoming calls take a closed `includeElsewhere`; outgoing calls do not.
+    let name = "trellis_incoming_calls";
+    let mut valid = good(name);
+    for include in [json!(true), json!(false)] {
+        valid["includeElsewhere"] = include;
+        assert_eq!(validate(name, Some(&valid)), Ok(()));
+    }
+    for include in [Value::Null, json!(1), json!("true")] {
+        valid["includeElsewhere"] = include;
+        check(name, &valid, "invalid_request");
+    }
+    let mut other = good("trellis_outgoing_calls");
+    other["includeElsewhere"] = json!(true);
+    check("trellis_outgoing_calls", &other, "invalid_request");
 }
 #[test]
 fn summary_uses_the_singular_for_one_item() {

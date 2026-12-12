@@ -123,7 +123,7 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 56);
+  assert.equal(describe.toolVersion.const, 58);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -293,8 +293,10 @@ test("native coverage labels do not claim the selected semantic tier", () => {
     const validate = compileAt(tool.outputSchema, languageStatus[tool.name]);
     const coverage = { selected: 2, complete: 1, partial: 1, failed: 0, unselected: 0 };
     const documentStatus = { olderBasis: 3, catchingUp: 1, needsReimport: 0 };
+    const opaqueSkips = { macroInvocation: 9, attributeItem: 2, macroDefinition: 0, other: 1 };
+    const sites = { bound: 90, unresolved: 3, noEvidence: 7, opaqueSkips };
     const semantic = { available: true, producerId: "rust-analyzer", freshness: "fresh",
-      coverage, note: null, reimport: null, documentStatus };
+      coverage, note: null, reimport: null, documentStatus, sites };
     if (tool.name === "trellis_workspace_describe") semantic.partialReasons = null;
     const status = { language: "rust", nativeCoverageTier: "syntax", coverage, semantic };
     assert.ok(validate(status), `${tool.name}: ${JSON.stringify(validate.errors)}`);
@@ -316,6 +318,15 @@ test("native coverage labels do not claim the selected semantic tier", () => {
     for (const invalid of [{ state: "fresh", reason: "changed" }, { state: "needsReimport" },
       { ...reimport, extra: true }, { ...reimport, reason: "" }]) {
       assert.equal(validate({ ...status, semantic: { ...semantic, reimport: invalid } }), false, tool.name);
+    }
+    // #1637: the site summary is required and closed, with counts by gap kind.
+    const { sites: ___, ...unsited } = semantic;
+    assert.equal(validate({ ...status, semantic: unsited }), false, tool.name);
+    const { noEvidence: ____, ...short } = sites;
+    for (const invalid of [short, { ...sites, total: 100 }, { ...sites, bound: -1 },
+      { ...sites, opaqueSkips: { ...opaqueSkips, other: "1" } },
+      { ...sites, opaqueSkips: { ...opaqueSkips, procMacro: 0 } }]) {
+      assert.equal(validate({ ...status, semantic: { ...semantic, sites: invalid } }), false, tool.name);
     }
   }
   // The field rename must not rewrite item-level evidence semantics.
@@ -438,7 +449,9 @@ test("compact call items drop hints and labels; compact incoming keeps at least 
   const counts = { selected: 2, complete: 2, partial: 0, failed: 0, unselected: 0 };
   const row = (language) => ({ language, nativeCoverageTier: "syntax", coverage: counts,
     semantic: { available: false, producerId: null, freshness: "unavailable", coverage: counts, note: null,
-      reimport: null, documentStatus: { olderBasis: 0, catchingUp: 0, needsReimport: 0 } } });
+      reimport: null, documentStatus: { olderBasis: 0, catchingUp: 0, needsReimport: 0 },
+      sites: { bound: 0, unresolved: 0, noEvidence: 4,
+        opaqueSkips: { macroInvocation: 0, attributeItem: 0, macroDefinition: 0, other: 0 } } } });
   const languages = ["java", "rust", "python", "javascript", "typescript"];
   assert.ok(scope([row("javascript")]), JSON.stringify(scope.errors));
   assert.ok(scope(languages.map(row)), JSON.stringify(scope.errors));

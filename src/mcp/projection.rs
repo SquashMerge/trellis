@@ -73,7 +73,8 @@ fn document_status(tier: &crate::store::LanguageTier) -> Value {
 /// selected imported evidence (#528). `nativeCoverageTier` and `coverage` describe the
 /// native syntax tuples; `semantic` separately reports the selected producer, its
 /// freshness and its tuple counts, with `available` true when it is selected, fresh and
-/// covers at least one document. Partial coverage of either stays visible.
+/// covers at least one document. Partial coverage of either stays visible. `sites` counts
+/// the language's measured calls by selected binding, with the opaque-construct skips (#1637).
 fn language_status(rows: &[[u64; 5]; 5], tiers: &Tiers) -> Vec<Value> {
     crate::semantic_evidence::LANGUAGE_ORDER
         .into_iter()
@@ -84,13 +85,14 @@ fn language_status(rows: &[[u64; 5]; 5], tiers: &Tiers) -> Vec<Value> {
             "semantic":{"available":tier.semantic(),"producerId":tier.producer_id,
                 "freshness":if tier.freshness.is_empty() {"unavailable"} else {tier.freshness},
                 "coverage":counts(&tier.counts),"note":tier.note,"reimport":tier.reimport,
-                "documentStatus":document_status(tier)}})
+                "documentStatus":document_status(tier),"sites":tier.sites}})
         })
         .collect()
 }
 
 /// Describe's `LanguageStatus` rows: each semantic block also says why its partial tuples
-/// are partial (#520), or `null` when none is.
+/// are partial (#520), or `null` when none is. Their unsupported occurrences are the row's
+/// `sites.opaqueSkips` (#1637), so the reasons leave them out.
 fn describe_language_status(rows: &[[u64; 5]; 5], tiers: &Tiers) -> Vec<Value> {
     let mut languages = language_status(rows, tiers);
     for (status, tier) in languages.iter_mut().zip(tiers) {
@@ -99,6 +101,10 @@ fn describe_language_status(rows: &[[u64; 5]; 5], tiers: &Tiers) -> Vec<Value> {
                 .as_ref()
                 .map_or(Value::Null, |summary| {
                     let mut reasons = json!(summary.partial_reasons);
+                    // #1637: the row's `sites.opaqueSkips` carries the occurrences.
+                    if let Some(reasons) = reasons.as_object_mut() {
+                        reasons.remove("unsupportedOccurrences");
+                    }
                     reasons["summary"] = json!(summary.summary);
                     reasons
                 });
@@ -217,7 +223,7 @@ pub fn describe(
     let deadline_ms = u64::try_from(super::CALL_DEADLINE.as_millis()).unwrap_or(u64::MAX);
     json!({"schemaVersion":1,"requestId":id,"evidenceBasis":basis,
       "data":{"workspaceLabel":label,"indexState":state,"progress":progress,
-      "watcherDegraded":degraded,"languages":languages,"toolVersion":56,"schemaVersion":1,
+      "watcherDegraded":degraded,"languages":languages,"toolVersion":58,"schemaVersion":1,
       "searchIndex":crate::search_model::SearchAvailability::default(),
       // #851: the head's apps, when its architecture is read; the call fills them in.
       "apps":{"state":"unavailable","items":[],"noApp":null},
@@ -1569,7 +1575,10 @@ pub fn incoming(
                 compact,
                 local_closure: false,
             },
-            result.bound_elsewhere_omitted,
+            native::IncomingOmitted {
+                bound_elsewhere: result.bound_elsewhere_omitted,
+                points_elsewhere: result.points_elsewhere_omitted,
+            },
         )
         .map(|projection| projection.envelope(id, result.selected.selected.pin, root, catching_up))
     };
@@ -1599,25 +1608,8 @@ fn project_incoming(
     count: usize,
     include_root_coverage: bool,
 ) -> Result<native::NativeProjection, &'static str> {
+    use crate::store::BindingMatch;
     use std::collections::BTreeMap;
-    /// #994 (owner ruling 2026-11-26, option B): what a caller's selected binding says
-    /// about the selected declaration, as an index into `MATCHES`. It labels a listed
-    /// caller and removes none: proven here (the #724 test with the located target equal to
-    /// `selected`), then a declared target of `selected` without proof, then any other
-    /// declared target, else none (no binding, or an ambiguous or unresolved one).
-    const MATCHES: [&str; 4] = ["boundHere", "pointsHere", "pointsElsewhere", "noTarget"];
-    fn binding_match(bound: Option<&crate::store::CallSemantic>, selected: &str) -> usize {
-        use crate::semantic_records::Target;
-        let Some(bound) = bound else { return 3 };
-        if bound.fresh_direct_target() == Some(selected) {
-            return 0;
-        }
-        match &bound.binding.declared_target {
-            Some(Target::Internal { syntax_id, .. }) if syntax_id == selected => 1,
-            Some(_) => 2,
-            None => 3,
-        }
-    }
     let owner = &result.selected.selected;
     let mut syntax = scope_incomplete(&result.scope);
     if include_root_coverage {
@@ -1652,8 +1644,10 @@ fn project_incoming(
     }
     let mut callers = Vec::new();
     let mut boundary = false;
-    // #994 (owner ruling 2026-11-26, option B): emitted callers per binding match.
+    // #994 (owner ruling 2026-11-26, option B): emitted callers per binding match. #1638
+    // (owner ruling 2026-12-10): `pointsElsewhere` also counts the callers the scan left out.
     let mut matches = [0_u64; 4];
+    matches[BindingMatch::PointsElsewhere as usize] = result.points_elsewhere_omitted;
     for (index, item) in result.calls[..count].iter().enumerate() {
         let call = &item.call;
         let version = &item.source.document;
@@ -1706,8 +1700,8 @@ fn project_incoming(
         }
         boundary |= bound
             .is_none_or(|bound| bound.boundary_reason != crate::graph_query::BoundaryReason::None);
-        let tag = binding_match(bound, &owner.declaration.syntax_id);
-        matches[tag] += 1;
+        let tag = BindingMatch::of(bound, &owner.declaration.syntax_id);
+        matches[tag as usize] += 1;
         let evidence = call_evidence(bound, call_projection(semantic, &call.document))?;
         callers.push(
                 json!({"callId":call.id,"ownerSyntaxId":call.owner_syntax_id,
@@ -1720,7 +1714,7 @@ fn project_incoming(
                 "evidenceTier":evidence.evidence_tier,"semanticBasis":evidence.semantic_basis,
                 "freshness":evidence.freshness,"staleBecause":[],
                 "historicalFreshness":evidence.historical_freshness,"projection":evidence.projection,
-                "bindingMatch":MATCHES[tag]}),
+                "bindingMatch":tag.as_str()}),
             );
     }
     let mut coverage: Vec<_> = coverage.into_values().collect();
@@ -1771,10 +1765,10 @@ fn project_incoming(
                 .filter_map(|document| document["document"]["language"].as_str()),
         ),
     );
-    let binding_matches: serde_json::Map<String, Value> = MATCHES
+    let binding_matches: serde_json::Map<String, Value> = BindingMatch::ALL
         .iter()
         .zip(matches)
-        .map(|(tag, count)| ((*tag).to_owned(), json!(count)))
+        .map(|(tag, count)| (tag.as_str().to_owned(), json!(count)))
         .collect();
     let mut data = json!({
             "symbolId":owner.declaration.syntax_id,"displayKey":crate::references::display_key(&owner.declaration),
@@ -1791,6 +1785,10 @@ fn project_incoming(
     // declaration. Present only when some were excluded.
     if result.bound_elsewhere_omitted > 0 {
         data["boundElsewhereOmitted"] = json!(result.bound_elsewhere_omitted);
+    }
+    // #1638: `pointsElsewhere` callers left out by default. Present only when some were.
+    if result.points_elsewhere_omitted > 0 {
+        data["pointsElsewhereOmitted"] = json!(result.points_elsewhere_omitted);
     }
     if compact {
         compact_data(&mut data, "callers");

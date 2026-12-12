@@ -139,7 +139,7 @@ fn describe_closed_ready_and_missing_head() {
     );
     assert_eq!(ready["evidenceBasis"], basis);
     assert_eq!(ready["data"]["watcherDegraded"], true);
-    assert_eq!(ready["data"]["toolVersion"], 56);
+    assert_eq!(ready["data"]["toolVersion"], 58);
     assert_eq!(
         ready["data"]["languages"][1]["coverage"],
         json!({
@@ -449,10 +449,9 @@ fn describe_names_why_semantic_tuples_are_partial() {
         described["data"]["languages"][1]["semantic"]["partialReasons"],
         json!({"nativeGaps":54,"nativeGapsOnly":53,"capped":2,"omitted":0,
             "capturedDiagnostics":0,"unrecorded":0,
-            "unsupportedOccurrences":{"macroInvocation":900,"attributeItem":40,
-                "macroDefinition":0,"other":0},
             "summary":"partial: 55 · native gaps 54, document cap 2"})
     );
+    // #1637: the occurrences are the row's `sites.opaqueSkips`, not repeated here.
     assert_eq!(
         described["data"]["languages"][0]["semantic"]["partialReasons"],
         Value::Null
@@ -462,6 +461,48 @@ fn describe_names_why_semantic_tuples_are_partial() {
         language_status(&[[0; 5]; 5], &tiers)[1]["semantic"]
             .get("partialReasons")
             .is_none()
+    );
+}
+
+/// #1637: every language row, in describe and in scope coverage, counts the language's
+/// measured calls by selected binding beside the opaque-construct skips.
+#[test]
+fn language_rows_carry_the_site_summary() {
+    use crate::model::{GapOccurrences, SiteSummary};
+    let mut tiers = rust_semantic("fresh", [355, 300, 55, 0, 0]);
+    tiers[1].sites = SiteSummary {
+        bound: 9000,
+        unresolved: 40,
+        no_evidence: 12,
+        opaque_skips: GapOccurrences {
+            macro_invocation: 900,
+            attribute_item: 40,
+            macro_definition: 3,
+            other: 1,
+        },
+    };
+    let expected = json!({"bound":9000,"unresolved":40,"noEvidence":12,
+        "opaqueSkips":{"macroInvocation":900,"attributeItem":40,"macroDefinition":3,"other":1}});
+    let zero = json!({"bound":0,"unresolved":0,"noEvidence":0,
+        "opaqueSkips":{"macroInvocation":0,"attributeItem":0,"macroDefinition":0,"other":0}});
+    let scope = language_status(&[[0; 5]; 5], &tiers);
+    assert_eq!(scope[1]["semantic"]["sites"], expected);
+    assert_eq!(scope[0]["semantic"]["sites"], zero);
+    let described = describe(
+        &json!(1),
+        "project",
+        "ready",
+        None,
+        Some((
+            [[0; 5], [355, 300, 55, 0, 0], [0; 5], [0; 5], [0; 5]],
+            tiers,
+        )),
+        None,
+        false,
+    );
+    assert_eq!(
+        described["data"]["languages"][1]["semantic"]["sites"],
+        expected
     );
 }
 
@@ -496,7 +537,7 @@ fn describe_reports_the_imported_semantic_tier_per_language() {
         rust["semantic"],
         json!({"available":true,"producerId":"rust-analyzer","freshness":"fresh","note":null,
             "coverage":{"selected":355,"complete":300,"partial":55,"failed":0,"unselected":0},
-            "partialReasons":null,"reimport":null,"documentStatus":{"olderBasis":0,"catchingUp":0,"needsReimport":0}})
+            "partialReasons":null,"reimport":null,"documentStatus":{"olderBasis":0,"catchingUp":0,"needsReimport":0},"sites":{"bound":0,"unresolved":0,"noEvidence":0,"opaqueSkips":{"macroInvocation":0,"attributeItem":0,"macroDefinition":0,"other":0}}})
     );
     assert_eq!(
         fresh["data"]["languages"][0]["semantic"]["available"],
