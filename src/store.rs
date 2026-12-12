@@ -1194,7 +1194,7 @@ CREATE INDEX semantic_raw_captures_batch ON semantic_raw_captures(batch_id);
 CREATE TABLE semantic_batch_witnesses(batch_id INTEGER PRIMARY KEY REFERENCES semantic_raw_batches(batch_id));
 CREATE TABLE semantic_batch_witness_documents(batch_id INTEGER NOT NULL REFERENCES semantic_raw_batches(batch_id),language TEXT NOT NULL,path TEXT NOT NULL,snapshot_json TEXT NOT NULL CHECK(json_valid(snapshot_json)),PRIMARY KEY(batch_id,language,path));
 CREATE TABLE semantic_raw_exclusions(batch_id INTEGER NOT NULL REFERENCES semantic_raw_batches(batch_id),language TEXT NOT NULL,path TEXT NOT NULL,reason TEXT NOT NULL CHECK(reason IN ('notRequested','unsupported','failed')),PRIMARY KEY(batch_id,language,path));
-CREATE TABLE semantic_raw_inherited(batch_id INTEGER NOT NULL REFERENCES semantic_raw_batches(batch_id),language TEXT NOT NULL,path TEXT NOT NULL,PRIMARY KEY(batch_id,language,path));
+CREATE TABLE semantic_raw_inherited(batch_id INTEGER NOT NULL REFERENCES semantic_raw_batches(batch_id),language TEXT NOT NULL,path TEXT NOT NULL,affected INTEGER NOT NULL DEFAULT 0 CHECK(affected IN (0,1)),PRIMARY KEY(batch_id,language,path));
 CREATE TABLE semantic_revision_raw_selections(revision_id TEXT NOT NULL REFERENCES native_revisions(id),producer_id TEXT NOT NULL,batch_id INTEGER NOT NULL REFERENCES semantic_raw_batches(batch_id),captured_pin TEXT NOT NULL REFERENCES native_revisions(id),base_batch_id INTEGER REFERENCES semantic_raw_batches(batch_id),base_captured_pin TEXT REFERENCES native_revisions(id),deltas_on_base INTEGER NOT NULL CHECK(deltas_on_base BETWEEN 0 AND 9007199254740991),CHECK((base_batch_id IS NULL)=(base_captured_pin IS NULL) AND (base_batch_id IS NULL)=(deltas_on_base=0)),PRIMARY KEY(revision_id,producer_id));
 CREATE INDEX semantic_raw_selections_batch ON semantic_revision_raw_selections(batch_id);
 CREATE INDEX semantic_raw_selections_captured_pin ON semantic_revision_raw_selections(captured_pin);
@@ -7659,8 +7659,6 @@ pub(crate) struct PayloadBatch<'a> {
     pub batch: i64,
     pub captured_pin: &'a str,
     pub base: Option<(i64, &'a str)>,
-    /// The attached stage marks the inherited documents a delta import may affect (#1656).
-    pub staged_affected: bool,
 }
 
 impl<'a> PayloadBatch<'a> {
@@ -7676,26 +7674,16 @@ impl<'a> PayloadBatch<'a> {
         let Some(base) = self.base else {
             return Ok(vec![own]);
         };
-        let inherited: bool = query_row_cached(
+        // An inherited document the delta may affect through a changed symbol's presence is
+        // keyed by the delta only: its base key does not capture that change (#1656). The
+        // marking is the delta's, so every settlement of its effective batch withholds it.
+        let reusable: bool = query_row_cached(
             db,
-            "SELECT EXISTS(SELECT 1 FROM semantic_raw_inherited WHERE batch_id=?1 AND language=?2 AND path=?3)",
+            "SELECT EXISTS(SELECT 1 FROM semantic_raw_inherited WHERE batch_id=?1 AND language=?2 AND path=?3 AND affected=0)",
             params![self.batch, language, path],
             |r| r.get(0),
         )?;
-        // An inherited document the delta may affect through a changed symbol's presence is
-        // keyed by the delta only: its base key does not capture that change (#1656).
-        let affected: bool = self.staged_affected
-            && query_row_cached(
-                db,
-                "SELECT EXISTS(SELECT 1 FROM stage.delta_affected a JOIN stage.sources s ON s.ord=a.source_ord WHERE s.language=?1 AND s.path=?2)",
-                params![language, path],
-                |r| r.get(0),
-            )?;
-        Ok(if inherited && !affected {
-            vec![base, own]
-        } else {
-            vec![own]
-        })
+        Ok(if reusable { vec![base, own] } else { vec![own] })
     }
 }
 
@@ -8242,8 +8230,10 @@ const RAW_PROOF_DOCUMENTS_SQL: &str = "INSERT OR IGNORE INTO semantic_raw_proof_
 /// two keyed reads.
 const RAW_SHARED_KEYS_SQL: &str = "INSERT INTO semantic_raw_shared_keys SELECT m.capture_id,c.symbol,CASE WHEN substr(c.symbol,1,6)='local ' THEN '' ELSE COALESCE(r.path,'') END,s.language,s.path,c.fact_digest FROM stage.claims c CROSS JOIN stage.sources s ON s.ord=c.source_ord CROSS JOIN capture_ids m ON m.ordinal=c.artifact LEFT JOIN stage.sources r ON r.ord=c.target_root WHERE c.claim_id>?1 AND c.claim_id<=?2 AND c.symbol IS NOT NULL AND c.presence=2 AND (EXISTS(SELECT 1 FROM stage.info_keys k WHERE k.artifact=c.artifact AND k.symbol=c.symbol AND k.scope=CASE WHEN substr(c.symbol,1,6)='local ' THEN c.source_ord ELSE COALESCE(c.target_root,-1) END AND k.claims>1) OR EXISTS(SELECT 1 FROM stage.info_symbols i WHERE i.artifact=c.artifact AND i.symbol=c.symbol AND i.global>0 AND i.total>1)) ON CONFLICT DO NOTHING";
 const RAW_EXCLUSIONS_SQL: &str = "INSERT OR IGNORE INTO semantic_raw_exclusions SELECT ?1,s.language,s.path,c.exclusion FROM stage.coverage c JOIN stage.sources s ON s.ord=c.source_ord WHERE c.exclusion IS NOT NULL AND c.inherited=0 ORDER BY c.source_ord";
-/// A delta's inherited documents (#1416), which keep their base dispositions.
-const RAW_INHERITED_SQL: &str = "INSERT OR IGNORE INTO semantic_raw_inherited SELECT ?1,s.language,s.path FROM stage.coverage c JOIN stage.sources s ON s.ord=c.source_ord WHERE c.inherited=1 ORDER BY c.source_ord";
+/// A delta's inherited documents (#1416), which keep their base dispositions, each marked when
+/// the delta may affect it (#1656): such a document is never reused by its base key, by the
+/// import or by any later settlement of the delta's effective batch.
+const RAW_INHERITED_SQL: &str = "INSERT OR IGNORE INTO semantic_raw_inherited SELECT ?1,s.language,s.path,EXISTS(SELECT 1 FROM stage.delta_affected a WHERE a.source_ord=c.source_ord) FROM stage.coverage c JOIN stage.sources s ON s.ord=c.source_ord WHERE c.inherited=1 ORDER BY c.source_ord";
 /// A proof's ID and fact digest are stored as their 32 bytes. `unhex` takes only hex digits,
 /// and lowercase ones only once the text equals its `lower`; any other staged text becomes
 /// NULL or the wrong length and fails the columns' NOT NULL and CHECK constraints. Unlike
@@ -15266,7 +15256,6 @@ impl Store {
                         .delta
                         .as_ref()
                         .map(|delta| (delta.base_batch_id, delta.base_captured_key.as_str())),
-                    staged_affected: true,
                 },
                 &self.payload_key_inputs(),
                 &gate,

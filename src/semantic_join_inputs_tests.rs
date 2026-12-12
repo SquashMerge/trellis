@@ -14,6 +14,10 @@ const NON_OUTPUT_ITEMS: &[(&str, &str)] = &[
         "opt-in wall-clock phase markers on stderr (#1656); it writes no row",
     ),
     (
+        "store::delta_batch::CopyCandidate",
+        "a head tuple a delta may copy, streamed into the stage (#1656); it changes no payload row",
+    ),
+    (
         "store::delta_batch::CopyBasis",
         "a copied payload's stored basis components, read for the revision's freshness of a delta copy (#1656); it changes no payload row",
     ),

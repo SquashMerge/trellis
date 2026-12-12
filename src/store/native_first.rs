@@ -843,7 +843,6 @@ impl Store {
                                     base: base_key
                                         .as_ref()
                                         .map(|(batch, pin)| (*batch, pin.as_str())),
-                                    staged_affected: false,
                                 }),
                                 &inputs,
                             )?,

@@ -27,7 +27,7 @@ use trellis::{
         BatchCounters, BatchLimits, LookupBudget, StageInput, StageOwner,
         descriptor::GenerationOrigin, stage_batch, testing,
     },
-    semantic_evidence::{CoverageState, Freshness},
+    semantic_evidence::{CoverageState, Freshness, Resolution as SemanticResolution},
     semantic_import::{DestinationMutations, join_staged},
     store::Store,
 };
@@ -784,6 +784,52 @@ fn a_wholly_replaced_base_artifact_still_names_its_old_symbols() {
     assert_eq!(work.copied, keys(&["src/z.js"]));
     let full = world.import(&world.full()).unwrap();
     testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
+}
+
+/// #1656 and #1665 through S: after the delta of `a_wholly_replaced_base_artifact_...` an
+/// unrelated native edit makes S re-join the delta's effective batch. x.js, which the delta
+/// affected, stays off its base key there too, so its call is external, as FULL settles it,
+/// not the base payload's unresolved one.
+#[test]
+fn a_rejoin_after_an_affected_delta_keeps_its_documents_off_their_base_keys() {
+    let world = world_of(
+        &[
+            ("src/x.js", "function main(){ shared(); }\n"),
+            ("src/y.js", "// shares shared\nfunction other(){ }\n"),
+            ("src/z.js", "function zed(){ }\n"),
+        ],
+        "javascript",
+    );
+    let base_pin = world
+        .import(&split(&world, world.full(), &["src/y.js"]))
+        .unwrap();
+    let (base_x, _) = world.payload(base_pin, "src/x.js");
+    world.edit(&[("src/y.js", Some("function other(){ }\n"))]);
+    world.import(&world.delta(&["src/y.js"])).unwrap();
+    world.edit(&[("src/z.js", Some("function zed(){ return 1; }\n"))]);
+    let head = world.head();
+    assert!(
+        world
+            .store
+            .selected_batch_for_tests(head, STUB)
+            .unwrap()
+            .unwrap()
+            .base
+            .is_some()
+    );
+    assert_ne!(world.payload(head, "src/x.js").0, base_x);
+    let calls: Vec<_> = world
+        .store
+        .semantic_at(head)
+        .unwrap()
+        .call_bindings
+        .into_iter()
+        .filter(|call| call.join.anchor.document.path == "src/x.js")
+        .collect();
+    assert!(!calls.is_empty());
+    for call in calls {
+        assert_eq!(call.resolution, SemanticResolution::External, "{call:?}");
+    }
 }
 
 /// #1656: a cancel during the copy walk ends the join typed `cancelled`, and nothing

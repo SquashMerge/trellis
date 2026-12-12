@@ -371,15 +371,21 @@ pub(crate) struct CopyCandidate {
 }
 
 impl Store {
-    /// The copy candidates among `inherited`, a delta's inherited documents, at `destination`
-    /// for `producer` over base batch `base_batch` (#1656).
+    /// Streams the copy candidates among a delta's inherited documents, which `next` yields one
+    /// at a time and `inherited` tests, at `destination` for `producer` over base batch
+    /// `base_batch`, to `emit` (#1656). Nothing is collected; cancellation is checked per
+    /// document.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn delta_copy_candidates(
         &self,
         destination: IndexPin,
         producer: &str,
         base_batch: i64,
-        inherited: &BTreeSet<(String, String)>,
-    ) -> Result<Vec<CopyCandidate>> {
+        next: &mut dyn FnMut() -> Result<Option<(String, String)>>,
+        inherited: &mut dyn FnMut(&str, &str) -> Result<bool>,
+        emit: &mut dyn FnMut(CopyCandidate) -> Result<()>,
+        cancel: &CancelFlag,
+    ) -> Result<()> {
         let join_inputs = self.payload_key_inputs().join_inputs().to_owned();
         self.with_evidence(|db| {
             let key = semantic_pin_key(destination);
@@ -390,8 +396,9 @@ impl Store {
                 .query_row(params![key, producer], |row| row.get(0))
                 .optional()?;
             let basis = origin.clone().unwrap_or_else(|| key.clone());
-            let mut found = Vec::new();
-            for (language, path) in inherited {
+            while let Some((language, path)) = next()? {
+                check_cancel(cancel)?;
+                let (language, path) = (&language, &path);
                 if origin.is_some() {
                     let pending: Option<bool> = db
                         .prepare_cached(
@@ -445,7 +452,7 @@ impl Store {
                 while let Some(row) = rows.next()? {
                     let dependency: (String, String) = (row.get(0)?, row.get(1)?);
                     if (&dependency.0, &dependency.1) != (language, path)
-                        && !inherited.contains(&dependency)
+                        && !inherited(&dependency.0, &dependency.1)?
                     {
                         dependent = true;
                         break;
@@ -470,16 +477,16 @@ impl Store {
                         })
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                found.push(CopyCandidate {
+                emit(CopyCandidate {
                     language: language.clone(),
                     path: path.clone(),
                     tuple_id,
                     payload_id,
                     record,
                     bases,
-                });
+                })?;
             }
-            Ok(found)
+            Ok(())
         })
     }
 }
@@ -490,7 +497,7 @@ impl Store {
     pub(crate) fn delta_base_unread(
         &self,
         base_batch: i64,
-        inherited: &BTreeSet<(String, String)>,
+        inherited: &mut dyn FnMut(&str, &str) -> Result<bool>,
     ) -> Result<bool> {
         self.with_evidence(|db| {
             let mut statement = db.prepare(
@@ -499,7 +506,7 @@ impl Store {
             )?;
             let mut rows = statement.query([base_batch])?;
             while let Some(row) = rows.next()? {
-                if !inherited.contains(&(row.get(0)?, row.get(1)?)) {
+                if !inherited(row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?)? {
                     return Ok(true);
                 }
             }

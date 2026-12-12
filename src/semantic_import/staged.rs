@@ -3278,7 +3278,7 @@ pub fn join_staged(
     cancel: &CancelFlag,
 ) -> Result<JoinedBatch> {
     let captured_pin = admitted.captured_pin();
-    stage_copy_candidates(admitted, store, destination)?;
+    stage_copy_candidates(admitted, store, destination, cancel)?;
     join_staged_using(
         admitted,
         destination,
@@ -3307,6 +3307,7 @@ fn stage_copy_candidates(
     admitted: &mut AdmittedBatch,
     store: &Store,
     destination: IndexPin,
+    cancel: &CancelFlag,
 ) -> Result<()> {
     let captured_pin = admitted.captured_pin();
     let parts = admitted.join_parts()?;
@@ -3318,30 +3319,39 @@ fn stage_copy_candidates(
     if captured_pin != destination || parts.reimport_destination.is_some() {
         return Ok(());
     }
-    let inherited: BTreeSet<(String, String)> = conn
-        .prepare(
-            "SELECT s.language,s.path FROM coverage c JOIN sources s ON s.ord=c.source_ord WHERE c.inherited=1",
-        )?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    if inherited.is_empty() {
-        return Ok(());
-    }
-    if store.delta_base_unread(base.batch_id, &inherited)? {
+    let mut inherited = |language: &str, path: &str| -> Result<bool> {
+        Ok(conn
+            .prepare_cached(
+                "SELECT c.inherited FROM coverage c JOIN sources s ON s.ord=c.source_ord WHERE s.language=?1 AND s.path=?2",
+            )?
+            .query_row(params![language, path], |row| row.get::<_, bool>(0))
+            .optional()?
+            .unwrap_or(false))
+    };
+    if store.delta_base_unread(base.batch_id, &mut inherited)? {
         conn.execute("INSERT OR IGNORE INTO delta_prior_unknown VALUES(1)", [])?;
         return Ok(());
     }
-    let candidates = store.delta_copy_candidates(
-        destination,
-        &parts.producer.name,
-        base.batch_id,
-        &inherited,
-    )?;
-    let mut insert = conn.prepare(
-        "INSERT INTO delta_copies(source_ord,tuple_id,payload_id,record,bases) SELECT ord,?3,?4,?5,?6 FROM sources WHERE language=?1 AND path=?2",
-    )?;
-    for candidate in candidates {
-        insert.execute(params![
+    // One inherited document at a time, by source ordinal.
+    let mut after = -1i64;
+    let mut next = || -> Result<Option<(String, String)>> {
+        let row: Option<(i64, String, String)> = conn
+            .prepare_cached(
+                "SELECT s.ord,s.language,s.path FROM coverage c JOIN sources s ON s.ord=c.source_ord \
+                 WHERE c.inherited=1 AND s.ord>?1 ORDER BY s.ord LIMIT 1",
+            )?
+            .query_row([after], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .optional()?;
+        Ok(row.map(|(ord, language, path)| {
+            after = ord;
+            (language, path)
+        }))
+    };
+    let mut emit = |candidate: crate::store::delta_batch::CopyCandidate| -> Result<()> {
+        conn.prepare_cached(
+            "INSERT INTO delta_copies(source_ord,tuple_id,payload_id,record,bases) SELECT ord,?3,?4,?5,?6 FROM sources WHERE language=?1 AND path=?2",
+        )?
+        .execute(params![
             candidate.language,
             candidate.path,
             candidate.tuple_id,
@@ -3349,8 +3359,17 @@ fn stage_copy_candidates(
             candidate.record,
             to_json(&candidate.bases)?
         ])?;
-    }
-    Ok(())
+        Ok(())
+    };
+    store.delta_copy_candidates(
+        destination,
+        &parts.producer.name,
+        base.batch_id,
+        &mut next,
+        &mut inherited,
+        &mut emit,
+        cancel,
+    )
 }
 
 /// The two retained revisions a join reads, each with its header.
