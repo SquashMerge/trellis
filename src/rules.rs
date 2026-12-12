@@ -477,6 +477,16 @@ pub(crate) struct InterfaceWrapper {
 }
 
 impl Config {
+    pub(crate) fn has_rule_name(&self, name: &str) -> bool {
+        self.rules.iter().any(|rule| rule.id == name)
+            || self.access_rules.iter().any(|rule| rule.id == name)
+            || self.centralize.iter().any(|rule| rule.id == name)
+    }
+
+    pub(crate) fn layer_names(&self) -> impl Iterator<Item = &str> {
+        self.layers.keys().map(String::as_str)
+    }
+
     /// Whether evaluation needs every document's semantic evidence: for authored `[[rules]]`,
     /// or for a `within` access rule, whose calls are classified by inheritance (#1266).
     pub(crate) fn has_rules(&self) -> bool {
