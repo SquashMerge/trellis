@@ -217,6 +217,17 @@ pub struct RunRecord {
     /// admission (#1510). `None` when nothing was dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_output_omitted: Option<crate::producer_records::BuildOutputOmission>,
+    /// The packages whose build script a resident rust-analyzer use's server ran without
+    /// recording its output (#1651): the script failed, for example on a file its worktree
+    /// does not hold, so the server counts every file of the package as a build input and an
+    /// edit there restarts it. `None` when every build script recorded its output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_scripts_without_output: Option<Vec<String>>,
+    /// `incomplete` when the scan behind `build_scripts_without_output` could not finish: a
+    /// directory could not be read, or the scan met its bounds (#1651). The note is then
+    /// withheld rather than read as "every build script recorded its output".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_scripts_scan: Option<String>,
     /// How the run treated its revision's nested Cargo workspace roots (#1636). `None` for a
     /// producer that has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]

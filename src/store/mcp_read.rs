@@ -2526,21 +2526,48 @@ pub struct McpIncomingWithLines {
     /// another declaration, counted over the ranked callers scanned: those before the first
     /// kept caller beyond `limit`, or all of them when `has_more` is false.
     pub bound_elsewhere_omitted: u64,
+    /// #1638 (owner ruling 2026-12-10): name-matched callers left out by default because
+    /// their binding declares another target without proof (`pointsElsewhere`, #994),
+    /// counted over the same scanned callers as `bound_elsewhere_omitted`. Zero when the
+    /// caller asked to include them.
+    pub points_elsewhere_omitted: u64,
 }
 
-/// Complete kept relation and the exclusion count at every ranked kept position.
-/// The final entry records the exhausted stream, including trailing excluded callers.
+/// Complete kept relation and the exclusion counts at every ranked kept position.
+/// The final entries record the exhausted stream, including trailing excluded callers.
 pub struct McpNativeIncoming {
     pub relation: McpIncomingWithLines,
+    /// #724: callers proven bound elsewhere, ranked before each kept position.
     pub excluded_before: Vec<u64>,
+    /// #1638: `pointsElsewhere` callers left out, ranked before each kept position.
+    pub elsewhere_before: Vec<u64>,
 }
 
 impl McpNativeIncoming {
     /// #724's virtual scan includes the first kept caller beyond the requested page.
     /// Frame fitting must not change the effective requested limit supplied here.
     pub fn bound_elsewhere_omitted(&self, offset: usize, limit: usize) -> u64 {
-        self.excluded_before
-            .get(offset.saturating_add(limit).min(self.relation.calls.len()))
+        Self::before(
+            &self.excluded_before,
+            offset,
+            limit,
+            self.relation.calls.len(),
+        )
+    }
+
+    /// #1638: the `pointsElsewhere` callers the same virtual scan left out.
+    pub fn points_elsewhere_omitted(&self, offset: usize, limit: usize) -> u64 {
+        Self::before(
+            &self.elsewhere_before,
+            offset,
+            limit,
+            self.relation.calls.len(),
+        )
+    }
+
+    fn before(counts: &[u64], offset: usize, limit: usize, kept: usize) -> u64 {
+        counts
+            .get(offset.saturating_add(limit).min(kept))
             .copied()
             .unwrap_or(0)
     }
@@ -2550,6 +2577,38 @@ impl McpNativeIncoming {
 thread_local! {
     /// Ranked incoming name-match rows fetched from SQLite on this thread (#724 tests).
     static INCOMING_ROWS_FETCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    /// Incoming callers left out by the #1638 external-target fast path on this thread.
+    static INCOMING_EXTERNAL_FAST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// #1638, test-support builds only: a caller the fast path leaves out is exactly what the
+/// per-call reader would label `pointsElsewhere` and not bound elsewhere, so the two cannot
+/// drift. Every test that reaches the default scan checks it.
+#[cfg(feature = "test-support")]
+fn external_agrees_for_tests(
+    bindings: &mut super::semantic_display::SemanticCalls<'_>,
+    call: &crate::native_records::Call,
+    selected: &str,
+) -> Result<()> {
+    use super::semantic_display::BindingMatch;
+    INCOMING_EXTERNAL_FAST.with(|count| count.set(count.get() + 1));
+    let bound = bindings.call(call)?;
+    ensure!(
+        BindingMatch::of(bound.as_ref(), selected) == BindingMatch::PointsElsewhere
+            && bound.as_ref().is_some_and(|bound| {
+                !bound.bound_elsewhere(selected)
+                    && matches!(
+                        bound.binding.declared_target,
+                        Some(crate::semantic_records::Target::External { .. })
+                    )
+            }),
+        "store_unavailable: incoming external fast path disagrees with the call reader"
+    );
+    Ok(())
 }
 
 /// Count one fetched ranked incoming row for tests; nothing in production builds.
@@ -2565,6 +2624,12 @@ impl EvidenceResponse {
         INCOMING_ROWS_FETCHED.with(|rows| rows.replace(0))
     }
 
+    /// Callers the #1638 external-target fast path left out on this thread since the last call.
+    #[cfg(feature = "test-support")]
+    pub fn take_incoming_external_fast_for_tests() -> usize {
+        INCOMING_EXTERNAL_FAST.with(|count| count.replace(0))
+    }
+
     /// Name-matched incoming calls, every caller kept (no semantic exclusion).
     pub fn mcp_incoming_with_lines(
         &self,
@@ -2572,11 +2637,13 @@ impl EvidenceResponse {
         limit: usize,
         expected: Option<IndexPin>,
     ) -> Result<Option<McpIncomingWithLines>> {
-        self.mcp_incoming_scan(symbol_id, limit, expected, None, &mut || Ok(()))
+        self.mcp_incoming_scan(symbol_id, limit, expected, None, false, &mut || Ok(()))
     }
 
     /// #724 (owner ruling 2026-11-06): name-matched incoming calls without the callers
     /// whose fresh, direct binding under `producer`'s selection targets another declaration.
+    /// #1638 (owner ruling 2026-12-10): unless `include_elsewhere`, also without the
+    /// callers whose binding declares another target without proof (`pointsElsewhere`).
     /// The exclusion runs while the ranked callers are scanned, before `limit` and
     /// `has_more` are decided, so a page is full whenever enough callers remain. `check`
     /// runs once per scanned caller and bounds the scan by the call's deadline.
@@ -2586,26 +2653,46 @@ impl EvidenceResponse {
         limit: usize,
         expected: Option<IndexPin>,
         producer: Option<&str>,
+        include_elsewhere: bool,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpIncomingWithLines>> {
-        self.mcp_incoming_scan(symbol_id, limit, expected, Some(producer), check)
+        self.mcp_incoming_scan(
+            symbol_id,
+            limit,
+            expected,
+            Some(producer),
+            !include_elsewhere,
+            check,
+        )
     }
 
     /// `exclude` is `None` to keep every caller, or the explicit producer (itself optional)
-    /// whose selected bindings decide exclusion.
+    /// whose selected bindings decide exclusion. `omit_elsewhere` also leaves out the
+    /// `pointsElsewhere` callers (#1638); it needs `exclude`.
     fn mcp_incoming_scan(
         &self,
         symbol_id: &str,
         limit: usize,
         expected: Option<IndexPin>,
         exclude: Option<Option<&str>>,
+        omit_elsewhere: bool,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpIncomingWithLines>> {
-        self.mcp_incoming_scan_scoped(symbol_id, limit, expected, exclude, None, None, check)
+        self.mcp_incoming_scan_scoped(
+            symbol_id,
+            limit,
+            expected,
+            exclude,
+            omit_elsewhere,
+            None,
+            None,
+            check,
+        )
     }
 
     /// Complete incoming facts. Source filtering precedes exclusion and paging; name
     /// ambiguity remains checkout-wide. `sources` contains full native document identities.
+    /// Like the standalone tool's default, `pointsElsewhere` callers are left out (#1638).
     pub fn mcp_native_incoming(
         &self,
         symbol_id: &str,
@@ -2616,19 +2703,22 @@ impl EvidenceResponse {
     ) -> Result<Option<McpNativeIncoming>> {
         check()?;
         let mut excluded_before = Vec::new();
+        let mut elsewhere_before = Vec::new();
         Ok(self
             .mcp_incoming_scan_scoped(
                 symbol_id,
                 usize::MAX - 1,
                 expected,
                 Some(producer),
+                true,
                 sources,
-                Some(&mut excluded_before),
+                Some((&mut excluded_before, &mut elsewhere_before)),
                 check,
             )?
             .map(|relation| McpNativeIncoming {
                 relation,
                 excluded_before,
+                elsewhere_before,
             }))
     }
 
@@ -2639,8 +2729,9 @@ impl EvidenceResponse {
         limit: usize,
         expected: Option<IndexPin>,
         exclude: Option<Option<&str>>,
+        omit_elsewhere: bool,
         sources: Option<&BTreeSet<crate::native_records::DocumentKey>>,
-        mut excluded_before: Option<&mut Vec<u64>>,
+        mut excluded_before: Option<(&mut Vec<u64>, &mut Vec<u64>)>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpIncomingWithLines>> {
         use crate::native_records::{DeclarationRole, DocumentKey, Provenance};
@@ -2758,6 +2849,7 @@ impl EvidenceResponse {
         let mut same_name_declarations = 0;
         let mut has_more = false;
         let mut bound_elsewhere_omitted = 0_u64;
+        let mut points_elsewhere_omitted = 0_u64;
         // The same binding reader the emitted callers' annotations use (#466), built only
         // after the selected declaration is found, so `not_found` keeps its precedence.
         // Without a producer selected for the searched language no caller can be bound
@@ -2902,13 +2994,36 @@ impl EvidenceResponse {
                         "store_unavailable: incoming call or caller proof mismatch",
                     ));
                 }
-                if let Some(bindings) = bindings.as_mut()
-                    && bindings
-                        .call(call)?
-                        .is_some_and(|bound| bound.bound_elsewhere(&owner.declaration.syntax_id))
+                // #1638: most left-out callers name an external target; a keyed read of the
+                // call's binding rows proves that without the whole per-call reader. Such a
+                // caller points elsewhere and is never proven bound elsewhere (no internal
+                // target), so it counts only in `points_elsewhere_omitted`.
+                if omit_elsewhere
+                    && let Some(bindings) = bindings.as_mut()
+                    && bindings.certainly_external(call)?
                 {
-                    bound_elsewhere_omitted += 1;
+                    #[cfg(feature = "test-support")]
+                    external_agrees_for_tests(bindings, call, &owner.declaration.syntax_id)?;
+                    points_elsewhere_omitted += 1;
                     continue;
+                }
+                if let Some(bindings) = bindings.as_mut()
+                    && let Some(bound) = bindings.call(call)?
+                {
+                    let selected_id = &owner.declaration.syntax_id;
+                    if bound.bound_elsewhere(selected_id) {
+                        bound_elsewhere_omitted += 1;
+                        continue;
+                    }
+                    // #1638: the binding names another target without proof. The
+                    // projection labels a listed caller with this same test (#994).
+                    if omit_elsewhere
+                        && super::semantic_display::BindingMatch::of(Some(&bound), selected_id)
+                            == super::semantic_display::BindingMatch::PointsElsewhere
+                    {
+                        points_elsewhere_omitted += 1;
+                        continue;
+                    }
                 }
                 let provenance = Provenance {
                     id: scope.proof_id(),
@@ -2941,8 +3056,9 @@ impl EvidenceResponse {
                     })?
                     .to_owned();
                 if calls.len() < limit {
-                    if let Some(counts) = excluded_before.as_mut() {
-                        counts.push(bound_elsewhere_omitted);
+                    if let Some((bound, elsewhere)) = excluded_before.as_mut() {
+                        bound.push(bound_elsewhere_omitted);
+                        elsewhere.push(points_elsewhere_omitted);
                     }
                     calls.push(McpIncomingCallWithLines {
                         call: call.clone(),
@@ -2960,8 +3076,9 @@ impl EvidenceResponse {
                 }
             }
         }
-        if let Some(counts) = excluded_before {
-            counts.push(bound_elsewhere_omitted);
+        if let Some((bound, elsewhere)) = excluded_before {
+            bound.push(bound_elsewhere_omitted);
+            elsewhere.push(points_elsewhere_omitted);
         }
         Ok(Some(McpIncomingWithLines {
             selected: McpDeclarationWithLines {
@@ -2974,6 +3091,7 @@ impl EvidenceResponse {
             scope: scope_counts,
             has_more,
             bound_elsewhere_omitted,
+            points_elsewhere_omitted,
         }))
     }
 }
@@ -3364,14 +3482,36 @@ pub(crate) mod explore_semantic_tests {
                 else {
                     continue;
                 };
-                let declaration = native
-                    .declarations
-                    .iter()
-                    .find(|declaration| {
-                        declaration.document.path == *destination
-                            && declaration.name.as_deref() == Some("Target")
-                    })
-                    .unwrap();
+                // `external:<symbol>` binds the call to an external symbol (#1638).
+                let (resolution, declared_target, dispatch) =
+                    if let Some(symbol) = destination.strip_prefix("external:") {
+                        (
+                            s::Resolution::External,
+                            s::Target::External {
+                                symbol: s::SymbolKey {
+                                    scheme: s::SymbolScheme::Scip,
+                                    symbol: symbol.to_owned(),
+                                    scope: s::SymbolScope::Global,
+                                    document: None,
+                                },
+                            },
+                            s::Dispatch::Unknown,
+                        )
+                    } else {
+                        let declaration = native
+                            .declarations
+                            .iter()
+                            .find(|declaration| {
+                                declaration.document.path == *destination
+                                    && declaration.name.as_deref() == Some("Target")
+                            })
+                            .unwrap();
+                        (
+                            s::Resolution::Resolved,
+                            target(declaration),
+                            s::Dispatch::Direct,
+                        )
+                    };
                 let id = format!("native-facts-call-{ordinal}");
                 semantic.provenance.push(proof(
                     id.clone(),
@@ -3386,13 +3526,14 @@ pub(crate) mod explore_semantic_tests {
                         s::JoinKind::Callee,
                         call.id.clone(),
                     ),
-                    resolution: s::Resolution::Resolved,
-                    declared_target: Some(target(declaration)),
+                    resolution,
+                    stale_target: matches!(declared_target, s::Target::Internal { .. })
+                        .then_some(false),
+                    declared_target: Some(declared_target),
                     candidates: vec![],
-                    dispatch: s::Dispatch::Direct,
+                    dispatch,
                     possible_dispatch: vec![],
                     possible_dispatch_complete: false,
-                    stale_target: Some(false),
                     provenance_id: id,
                 });
             }
@@ -3578,6 +3719,274 @@ pub(crate) mod explore_semantic_tests {
         assert_eq!(all.excluded_before, [1, 2, 3, 4]);
         assert_eq!(all.relation.bound_elsewhere_omitted, 4);
         assert_eq!(all.bound_elsewhere_omitted(3, 1), 4);
+    }
+
+    /// #1638: the external-target shortcut keeps the per-call reader's typed corruption
+    /// checks. A damaged stored scheme, a negative join range, a proof whose raw-proof link is
+    /// broken, a gap in the basis's lookup-dependency ordinals or in the tuple's coverage-role
+    /// ordinals, or a missing freshness row for the proof's basis fails the default scan as
+    /// typed corruption (rebuild) before the shortcut omits anything (the fast-path counter and
+    /// its test-support re-read never run), instead of becoming an omitted caller.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn incoming_external_shortcut_rejects_corrupt_rows_typed() {
+        for (fault, corrupt) in [
+            (
+                "bad scheme",
+                // The table name is split so the call-bindings reader guard counts readers only.
+                concat!(
+                    "UPDATE semantic_",
+                    "call_bindings SET declared_external_scheme='bogus' WHERE declared_kind='external'"
+                ),
+            ),
+            (
+                "missing raw-proof link",
+                concat!(
+                    "UPDATE semantic_provenance SET capture_id=987654 WHERE (payload_id,ordinal) IN ",
+                    "(SELECT payload_id,provenance_ordinal FROM semantic_",
+                    "call_bindings WHERE declared_kind='external')"
+                ),
+            ),
+            (
+                "negative join range",
+                concat!(
+                    "UPDATE semantic_",
+                    "call_bindings SET join_start=-5 WHERE declared_kind='external'"
+                ),
+            ),
+            (
+                "lookup-dependency ordinal gap",
+                "INSERT INTO semantic_basis_lookup_dependencies(basis_id,ordinal,lookup_key) SELECT basis_id,3,'gap' FROM semantic_basis WHERE payload_id IN (SELECT payload_id FROM semantic_coverage WHERE path='src/b_ext.rs')",
+            ),
+            (
+                "coverage-role ordinal gap",
+                "UPDATE semantic_coverage_roles SET ordinal=ordinal+5 WHERE payload_id IN (SELECT payload_id FROM semantic_coverage WHERE path='src/b_ext.rs') OR tuple_id IN (SELECT tuple_id FROM semantic_coverage WHERE path='src/b_ext.rs')",
+            ),
+            (
+                "missing freshness",
+                "DELETE FROM semantic_coverage_freshness WHERE tuple_id IN (SELECT tuple_id FROM semantic_coverage WHERE path='src/b_ext.rs')",
+            ),
+        ] {
+            let fixture = PublishedFixture::new(
+                &[
+                    ("defs/target.rs", "fn Target() {}\n"),
+                    ("src/a_keep.rs", "fn A() { Target(); }\n"),
+                    ("src/b_ext.rs", "fn B() { Target(); }\n"),
+                ],
+                &[
+                    ("src/a_keep.rs", "defs/target.rs"),
+                    (
+                        "src/b_ext.rs",
+                        "external:rust-analyzer cargo std 1.0.0 Target().",
+                    ),
+                ],
+            );
+            {
+                let db = fixture.store.cache_write().unwrap();
+                // On-disk damage: the schema's checks and keys would refuse to write it.
+                db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+                db.pragma_update(None, "ignore_check_constraints", "ON")
+                    .unwrap();
+                assert!(db.execute(corrupt, []).unwrap() >= 1, "{fault}");
+                db.pragma_update(None, "ignore_check_constraints", "OFF")
+                    .unwrap();
+                db.pragma_update(None, "foreign_keys", "ON").unwrap();
+            }
+            let read = fixture.store.evidence_response().unwrap();
+            let root = fixture.declaration("defs/target.rs", "Target");
+            EvidenceResponse::take_incoming_external_fast_for_tests();
+            let error = read
+                .mcp_incoming_excluding_bound_elsewhere(
+                    &root.syntax_id,
+                    50,
+                    Some(fixture.pin),
+                    Some(PRODUCER),
+                    false,
+                    &mut || Ok(()),
+                )
+                .err()
+                .unwrap_or_else(|| panic!("{fault}: corruption read as an omission"));
+            // Typed corruption, which schedules a rebuild: `SelectedIntegrity`, or the typed
+            // conversion failure the reader's row decoder raises for a bad stored target.
+            assert_eq!(
+                super::super::recovery_class(&error),
+                super::super::RecoveryClass::Rebuild,
+                "{fault}: {error:#}"
+            );
+            assert!(
+                format!("{error:#}").contains("incompatible_index"),
+                "{fault}: {error:#}"
+            );
+            assert_eq!(
+                EvidenceResponse::take_incoming_external_fast_for_tests(),
+                0,
+                "{fault}: the shortcut itself must reject the row"
+            );
+        }
+    }
+
+    /// #1638: freshness never changes an external binding's tag, so a stale or possibly stale
+    /// one is left out by the shortcut exactly as the per-call reader labels it:
+    /// `pointsElsewhere`, not proven bound elsewhere. The reader's own decision is read
+    /// through the opt-in, independently of the test-support re-read.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn incoming_external_shortcut_matches_the_reader_for_stale_bindings() {
+        use super::super::semantic_display::BindingMatch;
+        for freshness in ["stale", "possiblyStale"] {
+            let fixture = PublishedFixture::new(
+                &[
+                    ("defs/target.rs", "fn Target() {}\n"),
+                    ("src/a_keep.rs", "fn A() { Target(); }\n"),
+                    ("src/b_ext.rs", "fn B() { Target(); }\n"),
+                ],
+                &[
+                    ("src/a_keep.rs", "defs/target.rs"),
+                    (
+                        "src/b_ext.rs",
+                        "external:rust-analyzer cargo std 1.0.0 Target().",
+                    ),
+                ],
+            );
+            {
+                let db = fixture.store.cache_write().unwrap();
+                let changed = db
+                    .execute(
+                        "UPDATE semantic_coverage_freshness SET freshness=?1 WHERE tuple_id IN (SELECT tuple_id FROM semantic_coverage WHERE path='src/b_ext.rs')",
+                        [freshness],
+                    )
+                    .unwrap();
+                assert!(changed >= 1, "{freshness}");
+            }
+            let read = fixture.store.evidence_response().unwrap();
+            let root = fixture.declaration("defs/target.rs", "Target");
+            let scan = |include| {
+                read.mcp_incoming_excluding_bound_elsewhere(
+                    &root.syntax_id,
+                    50,
+                    Some(fixture.pin),
+                    Some(PRODUCER),
+                    include,
+                    &mut || Ok(()),
+                )
+                .unwrap()
+                .unwrap()
+            };
+            let paths = |found: &McpIncomingWithLines| {
+                found
+                    .calls
+                    .iter()
+                    .map(|call| call.call.document.path.clone())
+                    .collect::<Vec<_>>()
+            };
+            EvidenceResponse::take_incoming_external_fast_for_tests();
+            let default = scan(false);
+            assert_eq!(
+                EvidenceResponse::take_incoming_external_fast_for_tests(),
+                1,
+                "{freshness}: the shortcut decides the external caller"
+            );
+            assert_eq!(paths(&default), ["src/a_keep.rs"], "{freshness}");
+            assert_eq!(default.points_elsewhere_omitted, 1, "{freshness}");
+            assert_eq!(default.bound_elsewhere_omitted, 0, "{freshness}");
+            // The per-call reader, through the opt-in, labels it the same way.
+            let listed = scan(true);
+            assert_eq!(
+                EvidenceResponse::take_incoming_external_fast_for_tests(),
+                0,
+                "{freshness}"
+            );
+            assert_eq!(
+                paths(&listed),
+                ["src/a_keep.rs", "src/b_ext.rs"],
+                "{freshness}"
+            );
+            let semantic = read
+                .mcp_call_semantics(
+                    Some(PRODUCER),
+                    &root.document,
+                    listed.calls.iter().map(|call| &call.call),
+                )
+                .unwrap();
+            let bound = semantic.call(1);
+            assert_eq!(
+                BindingMatch::of(bound, &root.syntax_id),
+                BindingMatch::PointsElsewhere,
+                "{freshness}"
+            );
+            assert!(
+                bound.is_some_and(|bound| !bound.bound_elsewhere(&root.syntax_id)),
+                "{freshness}"
+            );
+        }
+    }
+
+    /// #1638: a later call in a document whose proof uses a basis the full reader has not yet
+    /// decoded for that document is read by the reader before the shortcut decides it. Here the
+    /// document's second call is moved to a second basis whose producer hash is not text: the
+    /// first call is omitted by the shortcut, then the second fails the scan as typed corruption
+    /// (rebuild) before it is omitted.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn incoming_external_shortcut_reads_each_new_basis_through_the_reader() {
+        let fixture = PublishedFixture::new(
+            &[
+                ("defs/target.rs", "fn Target() {}\n"),
+                ("src/a_keep.rs", "fn A() { Target(); }\n"),
+                ("src/b_ext.rs", "fn B() { Target(); Target(); }\n"),
+            ],
+            &[
+                ("src/a_keep.rs", "defs/target.rs"),
+                (
+                    "src/b_ext.rs",
+                    "external:rust-analyzer cargo std 1.0.0 Target().",
+                ),
+            ],
+        );
+        {
+            let db = fixture.store.cache_write().unwrap();
+            db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            db.execute_batch(concat!(
+                "CREATE TEMP TABLE second AS SELECT * FROM semantic_basis WHERE payload_id=",
+                "(SELECT payload_id FROM semantic_coverage WHERE path='src/b_ext.rs');",
+                "UPDATE second SET basis_id=(SELECT max(basis_id)+1 FROM semantic_basis),",
+                "producer_hash=x'00';",
+                "INSERT INTO semantic_basis SELECT * FROM second;",
+                "INSERT INTO semantic_coverage_freshness SELECT f.revision_id,f.tuple_id,",
+                "(SELECT basis_id FROM second),f.freshness FROM semantic_coverage_freshness f ",
+                "WHERE f.basis_id=(SELECT min(basis_id) FROM semantic_basis WHERE payload_id=",
+                "(SELECT payload_id FROM second));",
+                "UPDATE semantic_provenance SET basis_id=(SELECT basis_id FROM second) ",
+                "WHERE payload_id=(SELECT payload_id FROM second) AND ordinal=(SELECT max(ordinal) ",
+                "FROM semantic_provenance WHERE payload_id=(SELECT payload_id FROM second) ",
+                "AND evidence_kind='semanticReference');",
+                "DROP TABLE second;"
+            ))
+            .unwrap();
+            db.pragma_update(None, "foreign_keys", "ON").unwrap();
+        }
+        let read = fixture.store.evidence_response().unwrap();
+        let root = fixture.declaration("defs/target.rs", "Target");
+        EvidenceResponse::take_incoming_external_fast_for_tests();
+        let error = read
+            .mcp_incoming_excluding_bound_elsewhere(
+                &root.syntax_id,
+                50,
+                Some(fixture.pin),
+                Some(PRODUCER),
+                false,
+                &mut || Ok(()),
+            )
+            .err()
+            .expect("the second basis is read as an omission");
+        assert_eq!(
+            super::super::recovery_class(&error),
+            super::super::RecoveryClass::Rebuild,
+            "{error:#}"
+        );
+        // Only the document's first call, on the reader-checked basis, was left out by the
+        // shortcut; the call on the damaged basis never was.
+        assert_eq!(EvidenceResponse::take_incoming_external_fast_for_tests(), 1);
     }
 }
 

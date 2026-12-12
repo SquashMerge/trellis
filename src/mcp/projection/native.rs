@@ -192,14 +192,23 @@ pub fn outgoing_rows(
     Ok(envelope)
 }
 
-/// Incoming page counts describe emitted rows only. The separate #724 virtual scan
-/// count is supplied from `McpNativeIncoming::bound_elsewhere_omitted` before frame cuts.
+/// The callers a virtual ranked scan left out, as `McpNativeIncoming` counts them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IncomingOmitted {
+    /// #724: proven bound to another declaration.
+    pub bound_elsewhere: u64,
+    /// #1638: a binding that names another target without proof (`pointsElsewhere`).
+    pub points_elsewhere: u64,
+}
+
+/// Incoming page counts describe emitted rows only. The separate #724 and #1638 virtual
+/// scan counts are supplied from `McpNativeIncoming` before frame cuts.
 pub fn incoming_rows(
     facts: &McpIncomingWithLines,
     semantic: &crate::store::McpSemantic,
     tiers: &Tiers,
     selection: RetainedRows,
-    bound_elsewhere_omitted: u64,
+    omitted: IncomingOmitted,
 ) -> Result<NativeProjection, &'static str> {
     if !selection.local_closure && selection.range.start != 0 {
         return Err("store_unavailable: standalone projection requires a prefix");
@@ -226,7 +235,8 @@ pub fn incoming_rows(
             same_name_declarations: facts.same_name_declarations,
             scope: facts.scope,
             has_more: facts.has_more || selection.range.end < facts.calls.len(),
-            bound_elsewhere_omitted,
+            bound_elsewhere_omitted: omitted.bound_elsewhere,
+            points_elsewhere_omitted: omitted.points_elsewhere,
         };
         project_incoming(&retained, &semantic, tiers, selection.compact, count, true)?
     } else {

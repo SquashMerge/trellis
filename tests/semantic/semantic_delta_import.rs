@@ -455,6 +455,8 @@ fn record(id: &str, trust: TrustProfile, settings: Option<&str>) -> RunRecord {
         resident: None,
         coverage: None,
         build_output_omitted: None,
+        build_scripts_without_output: None,
+        build_scripts_scan: None,
         nested_roots: None,
     }
 }

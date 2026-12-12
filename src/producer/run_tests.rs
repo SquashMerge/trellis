@@ -37,6 +37,8 @@ fn abandoned_record(id: &str) -> RunRecord {
         resident: None,
         coverage: None,
         build_output_omitted: None,
+        build_scripts_without_output: None,
+        build_scripts_scan: None,
         nested_roots: None,
     }
 }
