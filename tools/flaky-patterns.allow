@@ -141,6 +141,7 @@ store-open tests/daemon/watch.rs moved_root_stops_old_work_and_new_spelling_has_
 store-open tests/daemon/watch.rs daemon_root_loss_busy_transition_retains_resources_until_terminal_commit -- sync test: without a Tokio runtime http::new starts no worker, and every tick is forced on the test thread
 store-open tests/daemon/watch.rs accepted_watcher_intent_before_debounce_preempts_writer_unit -- opens before its maintenance thread starts
 store-open tests/daemon/watch.rs failed_ack_keeps_periodic_inventory_due_until_certified_full_ack -- watcher work runs on the test thread; no Trellis child, daemon or scheduler
+store-open tests/daemon/watch.rs open -- the nested-checkout fixture opens each store before its watcher work, which runs on the test thread; no Trellis child, daemon or scheduler
 store-open tests/http/class_diagram_http.rs incompatible_index_refuses_without_migrating_durable_data -- sync test: http::new started no worker, and the router is dropped before this open
 store-open tests/http/http.rs queued_request_is_durable_and_non_cancellable_during_lock_contention -- its first open precedes http::new; the reopen beside the worker uses retry_admission
 store-open tests/http/http.rs corrupt_recovery_fixture -- both opens precede http::new

@@ -181,6 +181,52 @@ impl CallSemantic {
     }
 }
 
+/// #994 (owner ruling 2026-11-26): what an incoming caller's selected binding says about the
+/// selected declaration. The tests apply in this order: proven here (the #724 test with the
+/// located target equal to `selected`), a declared target of `selected` without proof, any
+/// other declared target, else none (no binding, or an ambiguous or unresolved one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingMatch {
+    BoundHere,
+    PointsHere,
+    PointsElsewhere,
+    NoTarget,
+}
+
+impl BindingMatch {
+    pub const ALL: [Self; 4] = [
+        Self::BoundHere,
+        Self::PointsHere,
+        Self::PointsElsewhere,
+        Self::NoTarget,
+    ];
+
+    pub fn of(bound: Option<&CallSemantic>, selected: &str) -> Self {
+        let Some(bound) = bound else {
+            return Self::NoTarget;
+        };
+        if bound.fresh_direct_target() == Some(selected) {
+            return Self::BoundHere;
+        }
+        match &bound.binding.declared_target {
+            Some(sem::Target::Internal { syntax_id, .. }) if syntax_id == selected => {
+                Self::PointsHere
+            }
+            Some(_) => Self::PointsElsewhere,
+            None => Self::NoTarget,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BoundHere => "boundHere",
+            Self::PointsHere => "pointsHere",
+            Self::PointsElsewhere => "pointsElsewhere",
+            Self::NoTarget => "noTarget",
+        }
+    }
+}
+
 /// Only `locate` is read by `call_disposition`; it checks an exact target's location.
 struct Locate<'a> {
     db: &'a Connection,
@@ -231,7 +277,43 @@ pub(super) struct SemanticCalls<'a> {
     selected: &'a ReadRevision,
     pub selection: ProducerSelection,
     tuples: BTreeMap<(String, String), Option<i64>>,
+    /// #1638: per document, the selected tuple `certainly_external` may read, or `None` when
+    /// it cannot select a binding there.
+    external_documents: BTreeMap<(String, String), Option<std::rc::Rc<ExternalDocument<'a>>>>,
+    /// #1638: documents whose selected tuple the full per-call reader has read and validated in
+    /// this scan, and bases whose lookup dependencies the shortcut has validated.
+    validated_documents: BTreeSet<(String, String)>,
+    /// #1638: (document, basis) pairs whose proofs the full per-call reader has decoded in this
+    /// scan. The shortcut decides a call only when every basis its proofs use is in here.
+    validated_bases: BTreeSet<(String, String, i64)>,
     locate: Locate<'a>,
+}
+
+/// #1638: every binding row of one call in a payload: the whole stored row (columns 0 to 28, as
+/// `semantic_call_binding_row` reads them), then its proof: basis (29), payload hash (30),
+/// evidence kind (31), derived raw proof ID (32), basis artifact hash, language and captured
+/// revision (33 to 35), capture (36), raw proof record kind and fact digest (37, 38), literal
+/// provenance ID (39), and whether the provenance row exists (40). The proof columns are NULL
+/// when the row has no provenance or basis. The rows come in no particular order: an `ORDER BY
+/// ordinal` would walk the payload's ordinal index instead of the `(payload_id, call_id)` one.
+const EXTERNAL_CALL_ROWS: &str = "SELECT b.*,
+        s.basis_id,pay.content_hash,p.evidence_kind,
+        CASE WHEN p.derived_from_provenance_id IS NULL THEN NULL ELSE lower(hex(p.derived_from_provenance_id)) END,
+        s.artifact_hash,s.language,s.captured_native_revision_id,p.capture_id,r.record_kind,r.fact_digest,
+        p.provenance_id,p.ordinal IS NOT NULL
+    FROM semantic_call_bindings b
+    LEFT JOIN semantic_provenance p ON p.payload_id=b.payload_id AND p.ordinal=b.provenance_ordinal
+    LEFT JOIN semantic_basis s ON s.payload_id=p.payload_id AND s.basis_id=p.basis_id
+    LEFT JOIN semantic_payloads pay ON pay.payload_id=p.payload_id
+    LEFT JOIN semantic_raw_proofs r ON r.capture_id=p.capture_id AND r.proof_id=p.derived_from_provenance_id
+    WHERE b.payload_id=?1 AND b.call_id=?2";
+/// #1638: what `certainly_external` reads once per document: the selected tuple's payload,
+/// projected as the per-call reader projects it (freshness, provenance IDs, target scope),
+/// and its producer.
+struct ExternalDocument<'a> {
+    payload: i64,
+    projection: semantic_payload::PayloadProjection<'a>,
+    producer: String,
 }
 
 impl<'a> SemanticCalls<'a> {
@@ -246,6 +328,9 @@ impl<'a> SemanticCalls<'a> {
             selected,
             selection,
             tuples: BTreeMap::new(),
+            external_documents: BTreeMap::new(),
+            validated_documents: BTreeSet::new(),
+            validated_bases: BTreeSet::new(),
             locate: Locate {
                 db,
                 selected,
@@ -292,6 +377,214 @@ impl<'a> SemanticCalls<'a> {
         let tuple = tuple.context(SelectedIntegrity("missing producer coverage tuple".into()))?;
         self.tuples.insert(key, Some(tuple));
         Ok(Some(tuple))
+    }
+
+    /// #1638: `true` only when [`Self::call`] would select a binding that declares an external
+    /// target, so `BindingMatch::of` is `PointsElsewhere` and the call is not bound elsewhere,
+    /// read with one keyed query instead of the whole per-call reader. It holds when the
+    /// document's selected tuple is complete or partial and every binding row `select_binding`
+    /// considers for the call (joined at this document, with a published proof) declares the
+    /// same external target, with no candidates: whichever row represents the call names that
+    /// target, and contradictory rows cannot occur. `false` decides nothing; ask [`Self::call`].
+    ///
+    /// The first call of each document is first read by [`Self::call`], which validates the
+    /// document's selected tuple and that call's proofs with all of the reader's checks; the
+    /// document is not used before the reader accepts it. Then every binding row of the call is
+    /// decoded by the tuple reader's own decoder
+    /// (`decode_semantic_call_binding`: join range, hash, kind, status and candidate IDs,
+    /// resolution, declared target, candidates, dispatch, possible dispatch, provenance ID), and
+    /// every proof gets the reader's checks: payload hash, evidence kind, basis language,
+    /// raw-proof link and freshness row (through the same payload projection). A call whose
+    /// proofs use a basis the reader has not yet decoded for this document is first read by
+    /// [`Self::call`] too, so no basis is trusted before the reader accepts it. Corruption fails typed
+    /// (`SelectedIntegrity`) and is never read as an omission.
+    pub(super) fn certainly_external(
+        &mut self,
+        call: &crate::native_records::Call,
+    ) -> Result<bool> {
+        let (language, path) = (&call.document.language, &call.document.path);
+        let Some(tuple) = self.tuple(language, path)? else {
+            return Ok(false);
+        };
+        let key = (language.to_owned(), path.to_owned());
+        let document = match self.external_documents.get(&key) {
+            Some(document) => document.clone(),
+            None => {
+                let document = self.external_document(call, tuple)?.map(std::rc::Rc::new);
+                self.external_documents.insert(key, document.clone());
+                document
+            }
+        };
+        let Some(document) = document else {
+            return Ok(false);
+        };
+        // The first call of each document goes through the full per-call reader, which reads and
+        // validates the document's selected tuple (producers, coverage and its roles, payload
+        // context) and the call's own proofs, with every check it has, ordinals included. A
+        // document the reader rejects therefore fails here, before any omission.
+        let key = (language.to_owned(), path.to_owned());
+        let read_by_reader = !self.validated_documents.contains(&key);
+        if read_by_reader {
+            self.call(call)?;
+            self.validated_documents.insert(key);
+        }
+        let mut bases = BTreeSet::new();
+        let db = self.db;
+        let encoded = id_codec::encode_occ(&call.id)
+            .context(SelectedIntegrity("invalid selected call ID".into()))?;
+        let projection = &document.projection;
+        let mut children = super::SemanticCallChildren::prepare(db)?;
+        let mut statement = db.prepare_cached(EXTERNAL_CALL_ROWS)?;
+        let mut rows = statement.query(params![document.payload, encoded])?;
+        let mut target = None;
+        let mut external = true;
+        while let Some(row) = rows.next()? {
+            // The binding row, decoded by the tuple reader's own decoder: join (document,
+            // revision, hash, range, kind, status, candidate IDs), resolution, declared target,
+            // candidates, dispatch and possible dispatch, and the row's provenance ID.
+            let stored = super::semantic_call_binding_row(row, projection)?;
+            let provenance = if row.get::<_, bool>(40)? {
+                projection.provenance_id_of(
+                    stored.provenance,
+                    row.get(39)?,
+                    row.get(32)?,
+                    row.get(31)?,
+                )?
+            } else {
+                // No provenance row: the reader's own read fails typed here.
+                projection.provenance_id(stored.provenance)?
+            };
+            let binding = super::decode_semantic_call_binding(
+                stored,
+                projection,
+                &projection.source_set,
+                &mut children,
+                provenance,
+            )?;
+            // Its proof, as `read_semantic_tuple_with_reasons` decodes it, including the reading
+            // revision's freshness for its basis.
+            let basis: Option<i64> = row.get(29)?;
+            let proven = basis.is_some();
+            if let Some(basis) = basis {
+                id_codec::decode_digest(&row.get::<_, Option<Vec<u8>>>(30)?.context(
+                    SelectedIntegrity(
+                        "incompatible_index: semantic payload without its content hash".into(),
+                    ),
+                )?)?;
+                semantic_enum::<sem::EvidenceKind>(row.get(31)?)?;
+                let artifact_hash: String = row.get(33)?;
+                semantic_enum::<sem::Language>(row.get(34)?)?;
+                let basis_revision: String = row.get(35)?;
+                super::semantic_derived_from(
+                    db,
+                    true,
+                    (row.get(36)?, row.get(32)?, row.get(37)?, row.get(38)?),
+                    &super::RawProofContext {
+                        language,
+                        path,
+                        producer_id: &document.producer,
+                        source_set: &projection.source_set,
+                        basis_revision: &basis_revision,
+                        artifact_hash: &artifact_hash,
+                    },
+                )?;
+                // Freshness does not decide the tag: an external target is `pointsElsewhere`
+                // whatever its freshness, and never proven bound elsewhere. Only its absence is
+                // corruption, as for the reader.
+                projection.freshness(basis)?;
+                bases.insert(basis);
+            }
+            // `select_binding` considers only this document's rows with a proof.
+            if !(proven && binding.join.anchor.document == *call.document) {
+                continue;
+            }
+            match binding.declared_target {
+                Some(declared @ sem::Target::External { .. })
+                    if binding.candidates.is_empty() && binding.possible_dispatch.is_empty() =>
+                {
+                    if target.get_or_insert_with(|| declared.clone()) != &declared {
+                        external = false;
+                    }
+                }
+                _ => external = false,
+            }
+        }
+        drop(rows);
+        drop(statement);
+        // A proof basis the full reader has not decoded for this document yet: the reader reads
+        // this call first, decoding that basis (every column, its lookup dependencies with their
+        // ordinals, its freshness), so the shortcut never trusts a basis the reader has not
+        // accepted. A damaged basis fails there, before any omission.
+        let unread = bases.iter().any(|basis| {
+            !self
+                .validated_bases
+                .contains(&(language.to_owned(), path.to_owned(), *basis))
+        });
+        if unread && !read_by_reader {
+            self.call(call)?;
+        }
+        for basis in bases {
+            self.validated_bases
+                .insert((language.to_owned(), path.to_owned(), basis));
+        }
+        Ok(external && target.is_some())
+    }
+
+    /// A document's selected tuple, read as [`Self::call`] reads it, when that tuple can select
+    /// a binding: selected, complete or partial, in the call's source set, with a payload.
+    fn external_document(
+        &self,
+        call: &crate::native_records::Call,
+        tuple: i64,
+    ) -> Result<Option<ExternalDocument<'a>>> {
+        let producer = self
+            .selection
+            .producer(&call.document.language)
+            .expect("selected tuple producer");
+        let projection = native_first::semantic_projection_for(
+            self.db,
+            self.selected.pin,
+            producer,
+            &call.document.language,
+            &call.document.path,
+        )?;
+        let basis_key = projection.map_or_else(
+            || self.selected.key.clone(),
+            |projection| semantic_pin_key(projection.semantic_basis_pin),
+        );
+        type Row = (String, String, bool, String, Option<i64>);
+        let row: Option<Row> = self
+            .db
+            .query_row(
+                "SELECT r.source_set_id,c.producer_id,c.selected,c.state,c.payload_id FROM semantic_coverage c JOIN native_revisions r ON r.id=c.revision_id WHERE c.tuple_id=?1 AND c.revision_id=?2",
+                params![tuple, basis_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((source_set, tuple_producer, selected, state, payload)) = row else {
+            return Ok(None);
+        };
+        if source_set != call.document.source_set_id
+            || !selected
+            || !matches!(state.as_str(), "complete" | "partial")
+        {
+            return Ok(None);
+        }
+        native_first::context::validate_tuple(self.db, &basis_key, producer, payload)?;
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        let projection = semantic_payload::project_payload(
+            self.db,
+            &basis_key,
+            tuple,
+            semantic_payload::FreshnessSource::Stored,
+        )?;
+        Ok(Some(ExternalDocument {
+            payload,
+            projection,
+            producer: tuple_producer,
+        }))
     }
 
     /// The selected binding of one measured call, or `None` for syntax-only evidence.

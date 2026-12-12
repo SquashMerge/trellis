@@ -389,6 +389,8 @@ pub(super) fn incoming_read<'a>(
         wire::uint(v).expect("validated limit") as usize
     });
     let compact = args.get("compact").and_then(|v| v.as_bool()) == Some(true);
+    // #1638 (owner ruling 2026-12-10): `pointsElsewhere` callers are left out unless asked.
+    let include_elsewhere = args.get("includeElsewhere").and_then(|v| v.as_bool()) == Some(true);
     let expected = validated_expected_basis(args);
     let producer = args.get("semanticProducerId").and_then(|v| v.as_str());
     Some(Box::new(move |runtime, response, sampled, _query| {
@@ -422,7 +424,12 @@ pub(super) fn incoming_read<'a>(
             Ok(())
         };
         let found = match response.mcp_incoming_excluding_bound_elsewhere(
-            symbol_id, limit, expected, producer, &mut check,
+            symbol_id,
+            limit,
+            expected,
+            producer,
+            include_elsewhere,
+            &mut check,
         ) {
             Err(error) if error.is::<crate::store::ProducerNotPublished>() => {
                 return Ok(producer_failure(id));

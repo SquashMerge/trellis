@@ -1035,6 +1035,20 @@ fn compact_is_a_closed_boolean_on_the_call_and_symbol_tools() {
     let mut other = good("trellis_incoming_calls");
     other["includeExternal"] = json!(true);
     check("trellis_incoming_calls", &other, "invalid_request");
+    // #1638: incoming calls take a closed `includeElsewhere`; outgoing calls do not.
+    let name = "trellis_incoming_calls";
+    let mut valid = good(name);
+    for include in [json!(true), json!(false)] {
+        valid["includeElsewhere"] = include;
+        assert_eq!(validate(name, Some(&valid)), Ok(()));
+    }
+    for include in [Value::Null, json!(1), json!("true")] {
+        valid["includeElsewhere"] = include;
+        check(name, &valid, "invalid_request");
+    }
+    let mut other = good("trellis_outgoing_calls");
+    other["includeElsewhere"] = json!(true);
+    check("trellis_outgoing_calls", &other, "invalid_request");
 }
 #[test]
 fn summary_uses_the_singular_for_one_item() {

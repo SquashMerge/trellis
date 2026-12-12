@@ -490,6 +490,29 @@ pub(crate) struct PayloadProjection<'a> {
     unchanged: RefCell<BTreeMap<(String, String), bool>>,
 }
 
+/// A provenance row's stable identity from its stored literal ID, derived raw proof ID (hex)
+/// and evidence kind: exactly one of the first two, else a typed corrupt ID. Shared by
+/// [`PayloadProjection::proof`] and #1638's external-target check.
+pub(in crate::store) fn proof_identity(
+    literal: Option<String>,
+    derived: Option<String>,
+    kind: String,
+) -> Result<sem::ProofIdentity> {
+    Ok(match (literal, derived) {
+        (Some(id), None) => sem::ProofIdentity::Literal(id),
+        (None, Some(raw)) => sem::ProofIdentity::Derived {
+            raw,
+            kind: semantic_enum(kind)?,
+        },
+        _ => {
+            return Err(SelectedIntegrity(
+                "incompatible_index: corrupt semantic provenance ID".into(),
+            )
+            .into());
+        }
+    })
+}
+
 /// The projection of the payload named by manifest row `tuple_id` of `revision_key`.
 pub(crate) fn project_payload<'a>(
     db: &'a Connection,
@@ -627,6 +650,25 @@ impl PayloadProjection<'_> {
         Ok(self.proof(ordinal)?.0)
     }
 
+    /// [`Self::provenance_id`] of the row at `ordinal` whose stored literal ID, derived raw proof
+    /// ID (hex) and evidence kind the caller already read: the same check and mint, without
+    /// reading the row again (#1638).
+    pub(in crate::store) fn provenance_id_of(
+        &self,
+        ordinal: i64,
+        literal: Option<String>,
+        derived: Option<String>,
+        kind: String,
+    ) -> Result<String> {
+        if let Some(proof) = self.ids.borrow().get(&ordinal) {
+            return Ok(proof.0.clone());
+        }
+        let identity = proof_identity(literal, derived, kind)?;
+        let proof = (identity.provenance_id(&self.native), identity);
+        self.ids.borrow_mut().insert(ordinal, proof.clone());
+        Ok(proof.0)
+    }
+
     /// The reading revision's provenance ID for the row at `ordinal`, and the stable identity
     /// it is minted from (#1310).
     pub(in crate::store) fn proof(&self, ordinal: i64) -> Result<(String, sem::ProofIdentity)> {
@@ -648,19 +690,7 @@ impl PayloadProjection<'_> {
         let (literal, derived, kind) = row.context(SelectedIntegrity(
             "incompatible_index: semantic fact without provenance".into(),
         ))?;
-        let identity = match (literal, derived) {
-            (Some(id), None) => sem::ProofIdentity::Literal(id),
-            (None, Some(raw)) => sem::ProofIdentity::Derived {
-                raw,
-                kind: semantic_enum(kind)?,
-            },
-            _ => {
-                return Err(SelectedIntegrity(
-                    "incompatible_index: corrupt semantic provenance ID".into(),
-                )
-                .into());
-            }
-        };
+        let identity = proof_identity(literal, derived, kind)?;
         let proof = (identity.provenance_id(&self.native), identity);
         self.ids.borrow_mut().insert(ordinal, proof.clone());
         Ok(proof)
@@ -1402,8 +1432,10 @@ mod tests {
             ("src/graph_read.rs", 9),
             // Architecture semantic inputs (projected), counts, and the dependency-only
             // alternatives of visited bindings (two, by binding ID); the latter do not consume
-            // dispatch.
-            ("src/store/semantic_display.rs", 6),
+            // dispatch. #1638's external-target check reads only the declared target kind and
+            // external key and the join document, which the projection never remaps (it remaps
+            // revisions, and dispatch only for capture-bound internal targets).
+            ("src/store/semantic_display.rs", 7),
             // GC of unnamed payloads, and this module's projection tests.
             ("src/store/semantic_payload.rs", 7),
             // The original import's rows, read at the captured revision.
