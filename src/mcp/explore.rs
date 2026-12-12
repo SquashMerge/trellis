@@ -1,4 +1,5 @@
 //! Literal resolution and attempt-local composition of published evidence.
+mod lookup_failure;
 mod project;
 mod read;
 
@@ -162,9 +163,7 @@ pub fn entry() -> Value {
             "truncationReason",
         ],
     );
-    // Failures are the architecture tools' typed failures: reuse `trellis_rules_check`'s
-    // shared Failure definition and what it references, so nullable basis and hash fields,
-    // attempted-workspace rules and the code set match the other tools exactly.
+    // Reuse the architecture tools' typed failure envelope and add Explore lookup guidance.
     let rules_check = super::architecture::entries()
         .into_iter()
         .find(|entry| entry["name"] == "trellis_rules_check")
@@ -185,8 +184,26 @@ pub fn entry() -> Value {
         );
         closure.insert(name, definition);
     }
+    let failure = closure.get_mut("Failure").expect("failure schema");
+    let error = &mut failure["properties"]["error"]["properties"];
+    error["code"]["enum"]
+        .as_array_mut()
+        .expect("failure codes")
+        .push(json!("unsupported_target"));
+    let selector = |kinds: &[&str]| {
+        object(
+            json!({"kind":{"enum":kinds},"target":{"type":"string","minLength":1}}),
+            &["kind", "target"],
+        )
+    };
+    error["acceptedKinds"] = json!({"const":KINDS});
+    error["attemptedKind"] = json!({"enum":KINDS});
+    error["candidates"] = json!({"type":"array","maxItems":lookup_failure::SUGGESTIONS,
+        "items":selector(&["symbol","file","layer"])});
+    error["alternative"] = selector(&["directory"]);
+    error["tool"] = json!({"enum":["trellis_rules_check","trellis_rules_explain"]});
     json!({"name":NAME,
-        "description":"Resolve one literal indexed target, then read sections without lookup chaining. No prose or ranking. Defaults depend on kind. Section rows reuse declaration/call/reference/rule/endpoint/source DTOs; metadata retains proof, freshness, counts and limitations. Sections page independently; offset requires one explicit aspect. Ambiguity returns candidates only. See the explore wire contract for tagged rows, applicability and omissions.",
+        "description":"Resolve one literal indexed target, then read sections without lookup chaining. Resolution is unranked. Defaults depend on kind. Section rows reuse declaration/call/reference/rule/endpoint/source DTOs with evidence metadata. Sections page independently; offset requires one explicit aspect. Ambiguity returns candidates only. Lookup misses report accepted kinds and may suggest exact targets; unsupported targets get guidance. See the Explore wire contract.",
         "inputSchema":input,"outputSchema":{"type":"object","$defs":closure,
             "oneOf":[success,{"$ref":"#/$defs/Failure"}]},
         "annotations":{"destructiveHint":false,"idempotentHint":true,
