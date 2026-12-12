@@ -41,6 +41,7 @@ scip = "0.10"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
 sha2 = "0.11"
+strsim = "0.11"
 subtle = "2"
 tempfile = "3"
 tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"] }

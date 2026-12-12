@@ -65,7 +65,7 @@ struct Search<'a> {
     columns: &'a str,
     source: &'a str,
     names: &'a str,
-    ids: &'a str,
+    ids: Option<&'a str>,
     joins: &'a [&'a str],
     name: &'a str,
     id: &'a str,
@@ -90,7 +90,7 @@ impl Search<'_> {
         let Some(expression) = match_expression(query) else {
             return ranked(db, &self.sql(self.source), values).map(unranked);
         };
-        let id_shaped = can_match_an_id(query);
+        let id_shaped = self.ids.is_some() && can_match_an_id(query);
         let mut values = values.to_vec();
         values.push(&expression);
         // Open FTS even on misses, so corruption never becomes an empty answer.
@@ -136,19 +136,22 @@ impl Search<'_> {
             "(SELECT rowid AS r FROM {names} WHERE {names} MATCH ?{p} UNION {ids}) c
                 CROSS JOIN {table} {alias} ON {alias}.rowid=c.r",
             names = self.names,
-            ids = self.ids,
+            ids = self.ids.expect("ID matching is enabled"),
             p = self.match_parameter,
         );
         ranked(db, &self.sql(&both), &values).map(unranked)
     }
 
     fn literal(&self) -> String {
-        format!(
-            "instr(lower({name}),lower(?{q}))>0 OR {id}",
-            name = self.name,
-            q = self.query_parameter,
-            id = self.id_match(),
-        )
+        let name = format!(
+            "instr(lower({}),lower(?{}))>0",
+            self.name, self.query_parameter
+        );
+        if self.ids.is_some() {
+            format!("{name} OR {}", self.id_match())
+        } else {
+            name
+        }
     }
 
     fn id_match(&self) -> String {
@@ -359,6 +362,20 @@ pub(super) fn w2_hits(
     w2_search().hits(db, query, lookahead, &[&revision, &query, &lookahead])
 }
 
+/// Explore similarity only probes names; ID substrings cannot improve name distance.
+pub(super) fn w2_name_hits(
+    db: &Connection,
+    revision: &str,
+    query: &str,
+    lookahead: i64,
+) -> Result<Vec<(String, String)>> {
+    Search {
+        ids: None,
+        ..w2_search()
+    }
+    .hits(db, query, lookahead, &[&revision, &query, &lookahead])
+}
+
 /// Fields, variants, parameters and variables rank after every other kind (#665; variants by
 /// owner ruling 2026-11-19, #1234).
 macro_rules! w2_class {
@@ -377,9 +394,11 @@ fn w2_search() -> Search<'static> {
         ),
         source: "native_version_declarations d",
         names: "native_declaration_trigrams",
-        ids: "SELECT d.rowid FROM revision_documents m
+        ids: Some(
+            "SELECT d.rowid FROM revision_documents m
             JOIN native_version_declarations d ON d.vid=m.vid
             WHERE m.revision_id=?1 AND instr('sid:v1:'||lower(hex(d.syntax_id)),lower(?2))>0",
+        ),
         joins: &[
             "revision_documents m ON m.vid=d.vid AND m.revision_id=?1",
             "document_versions v ON v.vid=d.vid",
@@ -409,10 +428,10 @@ fn graph_search() -> Search<'static> {
         columns: "m.path,n.id,CASE WHEN lower(n.name)=lower(?1) THEN 0 WHEN instr(lower(n.name),lower(?1))=1 THEN 1 ELSE 2 END",
         source: "graph_nodes n",
         names: "graph_node_trigrams",
-        ids: "SELECT n.rowid FROM revision_documents m
+        ids: Some("SELECT n.rowid FROM revision_documents m
             JOIN graph_nodes n ON n.gid=m.gid
             WHERE m.revision_id=(SELECT 'pin:v1:'||index_generation||':'||index_revision FROM index_metadata WHERE singleton=1)
-            AND instr('sid:v1:'||lower(hex(n.id)),lower(?1))>0",
+            AND instr('sid:v1:'||lower(hex(n.id)),lower(?1))>0"),
         joins: &["revision_documents m ON m.revision_id=(SELECT 'pin:v1:'||index_generation||':'||index_revision FROM index_metadata WHERE singleton=1) AND m.gid=n.gid"],
         name: "n.name",
         id: "n.id",
@@ -517,6 +536,23 @@ thread_local! {
     static ORDERED_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+pub(super) fn ordered_searches() -> usize {
+    ORDERED_SEARCHES.get()
+}
+
+#[cfg(test)]
+pub(super) fn with_ordered_search<T>(read: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCE_ORDERED.set(self.0);
+        }
+    }
+    let _reset = Reset(FORCE_ORDERED.replace(true));
+    read()
+}
+
 /// How many ID scans this thread has run, so a test can see the shortcut.
 #[cfg(test)]
 pub(crate) fn id_scans() -> usize {
@@ -559,17 +595,6 @@ impl super::Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn with_ordered_search<T>(read: impl FnOnce() -> T) -> T {
-        struct Reset(bool);
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                FORCE_ORDERED.set(self.0);
-            }
-        }
-        let _reset = Reset(FORCE_ORDERED.replace(true));
-        read()
-    }
 
     fn ranking_fixture() -> Connection {
         let db = Connection::open_in_memory().unwrap();
@@ -618,6 +643,23 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn w2_name_hits_skip_id_union_for_hex_queries() {
+        let db = ranking_fixture();
+        insert_ranked(&db, 1, 1, Some("add_entry"));
+        insert_ranked(&db, 0xadd, 1, Some("unrelated"));
+        let revision = "pin:v1:test:1";
+        let before = ID_SCANS.get();
+        let names = w2_name_hits(&db, revision, "add", 32).unwrap();
+        assert_eq!(ID_SCANS.get(), before);
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0].1, format!("sid:v1:{:032x}", 1));
+        let ordinary = w2_hits(&db, revision, "add", 32).unwrap();
+        assert_eq!(ID_SCANS.get(), before + 1);
+        assert_eq!(ordinary.len(), 2);
+        assert_eq!(ordinary[1].1, format!("sid:v1:{:032x}", 0xadd));
     }
 
     #[test]

@@ -39,6 +39,9 @@ impl NestedOutput {
             if root.outcome == "emitted" {
                 root.outcome = "failed".to_owned();
                 root.via = None;
+                // Its session no longer served it (#1651).
+                root.build_scripts_without_output = None;
+                root.build_scripts_scan = None;
                 root.documents = 0;
                 root.error = Some(code.to_owned());
             }
@@ -364,6 +367,8 @@ impl Run<'_> {
                     via: None,
                     documents: recorded.documents,
                     error: None,
+                    build_scripts_without_output: None,
+                    build_scripts_scan: None,
                 });
                 continue;
             }
@@ -441,6 +446,8 @@ impl Run<'_> {
                         via: Some(via.to_owned()),
                         documents,
                         error: None,
+                        build_scripts_without_output: None,
+                        build_scripts_scan: None,
                     });
                 }
                 Emitted::Failed(code) => {
@@ -452,8 +459,21 @@ impl Run<'_> {
                         via: None,
                         documents: 0,
                         error: Some(code),
+                        build_scripts_without_output: None,
+                        build_scripts_scan: None,
                     });
                 }
+            }
+        }
+        // What each root's last session ran without output (#1651), on a root that session
+        // served: a root that fell back to its one-shot run, or failed, carries none.
+        for recorded in &mut output.record.roots {
+            let scan = self.nested_build_scripts.remove(&recorded.path);
+            if let Some(scan) = scan.filter(|_| recorded.via.as_deref() == Some("session")) {
+                (
+                    recorded.build_scripts_without_output,
+                    recorded.build_scripts_scan,
+                ) = scan.fields();
             }
         }
         Ok(Some(output))
@@ -885,6 +905,23 @@ impl Run<'_> {
             Err(_) => return Ok(SessionUse::Refused),
         };
         test_hook("TRELLIS_TEST_PRODUCER_NESTED_LEASED_SOCKET");
+        // The session ran its root's build scripts at start; one that left no output makes its
+        // whole package a build input (#1651). A restarted session replaces the root's entry.
+        if profiles::keeps_build_data(&row) {
+            let (roots, identity) = self.ctx.store.state_topology();
+            let server = StateDir::open(roots, identity)
+                .and_then(|state| state.resident_dir(&root.session, lease.server_id()));
+            match server {
+                Ok(server) => {
+                    let scan = resident_use::build_scripts_without_output(&server.join("target"));
+                    self.nested_build_scripts.insert(root.dir.clone(), scan);
+                }
+                Err(error) => {
+                    lease.complete();
+                    return Err(error);
+                }
+            }
+        }
         match self.drive_nested(&mut lease, driver, root) {
             Ok(SessionUse::Restart) => {
                 lease.discard("stopped: inputs changed");

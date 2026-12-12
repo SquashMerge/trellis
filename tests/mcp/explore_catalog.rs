@@ -280,6 +280,9 @@ async fn explore_catalog_answers_and_failures_validate_against_both_schemas() {
         json!({"schemaVersion":1,"target":"target","offset":0}),
         // Failed after admission.
         json!({"schemaVersion":1,"target":"no_such_thing"}),
+        json!({"schemaVersion":1,"target":"targte","kind":"symbol"}),
+        json!({"schemaVersion":1,"target":"$layers"}),
+        json!({"schemaVersion":1,"target":"src/"}),
         json!({"schemaVersion":1,"target":"target","aspects":["callers"],"offset":99}),
         json!({"schemaVersion":1,"target":"target","expectedBasis":
             {"indexGeneration":"00000000-0000-4000-8000-000000000001","indexRevision":1}}),
@@ -299,6 +302,9 @@ async fn explore_catalog_answers_and_failures_validate_against_both_schemas() {
             json!("invalid_request"),
             json!("invalid_request"),
             json!("not_found"),
+            json!("not_found"),
+            json!("unsupported_target"),
+            json!("unsupported_target"),
             json!("range_too_large"),
             json!("revision_conflict"),
             Value::Null,
@@ -307,7 +313,7 @@ async fn explore_catalog_answers_and_failures_validate_against_both_schemas() {
         ]
     );
     // Both null and present basis fields occur among these failures.
-    let bases: Vec<_> = pairs[..5]
+    let bases: Vec<_> = pairs[..8]
         .iter()
         .map(|pair| pair["structuredContent"]["error"]["currentBasis"].is_null())
         .collect();

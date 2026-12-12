@@ -101,7 +101,7 @@ fn real_manifests(root: &Path) -> Vec<(String, String)> {
         .filter_entry(|entry| {
             !matches!(
                 entry.file_name().to_str(),
-                Some(".git" | "node_modules" | ".venv" | "target" | "dist" | "build")
+                Some(".git" | "node_modules" | ".venv" | "target" | "dist")
             )
         })
         .build();

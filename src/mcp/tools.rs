@@ -965,6 +965,8 @@ fn query(o: &Args, r: &Reject, max_bytes: usize) -> Result<(), Rejection> {
     }
     Ok(())
 }
+pub(super) const FIND_QUERY_BYTES: usize = 256;
+
 fn find_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     if o.contains_key("lookupKey") {
         if o.contains_key("query") {
@@ -974,7 +976,7 @@ fn find_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
             return Err(r.bad("lookupKey"));
         }
     } else {
-        query(o, r, 256)?;
+        query(o, r, FIND_QUERY_BYTES)?;
     }
     limit(o).map_err(|code| r.coded("limit", code))
 }
@@ -1197,6 +1199,7 @@ fn details(code: &str) -> (&'static str, bool) {
         "revision_conflict" => ("Revision conflict", false),
         "index_not_ready" => ("Index is not ready", true),
         "not_found" => ("Not found", false),
+        "unsupported_target" => ("Explore does not support this target", false),
         "too_many_requests" => ("Too many requests", true),
         "deadline_exceeded" => ("Deadline exceeded", true),
         "rebuild_in_progress" => ("Index is being rebuilt; retry after it finishes", true),
