@@ -181,11 +181,14 @@ fn rule_instance(row: &mut Value) {
     for evidence in items(&mut row["evidence"]) {
         freshness = freshness.max(location(evidence));
     }
-    for evidence in items(&mut row["constraints"])
-        .filter_map(|constraint| constraint.get_mut("evidence"))
-        .flat_map(items)
-    {
-        freshness = freshness.max(location(evidence));
+    for constraint in items(&mut row["constraints"]) {
+        freshness = freshness.max(aggregate_freshness(constraint));
+        omit(constraint, &["projection"]);
+        if let Some(evidence) = constraint.get_mut("evidence") {
+            for site in items(evidence) {
+                freshness = freshness.max(location(site));
+            }
+        }
     }
     omit(row, &["projection"]);
     row["freshness"] = json!(freshness);

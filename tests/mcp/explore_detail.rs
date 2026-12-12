@@ -80,7 +80,23 @@ async fn calls_checkout(requested_version: &str) -> Checkout {
         .unwrap()
         .attach_marker()
         .unwrap();
-    let mut spec = Spec::new(&[("a.rs", "fn run() { helper(); outside(); } fn helper() {}\n")]);
+    let rules = r#"version = 1
+[layers.code]
+order = 1
+paths = ["a.rs"]
+[roles.entry]
+select = { name = "run" }
+[roles.helper]
+select = { name = "helper" }
+[[rules]]
+id = "entry-calls-helper"
+for_each = "entry"
+require = [{ calls = "helper" }]
+"#;
+    let mut spec = Spec::new(&[
+        ("a.rs", "fn run() { helper(); outside(); } fn helper() {}\n"),
+        (".trellis/rules.toml", rules),
+    ]);
     let mut external = bind("run", 1, "outside");
     external.resolution = Resolution::External;
     external.target = None;
@@ -146,6 +162,40 @@ async fn explore_detail_keeps_effective_stale_status_without_a_target_claim() {
         );
         assert_no_proofs(&default);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_detail_compacts_projected_rule_constraints() {
+    let checkout = calls_checkout("v2").await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let mut args = json!({"schemaVersion":1,"kind":"file","target":"a.rs","aspects":["rules"]});
+    let compact = session.explore(args.clone());
+    args["detail"] = json!("full");
+    let full = session.explore(args);
+    for answer in [&compact, &full] {
+        success(answer);
+        assert_eq!(answer["truncated"], false, "{answer}");
+    }
+    let compact_rules = section(&compact, "rules");
+    assert_no_proofs(&compact_rules["rows"]);
+    let compact_rows = rows(compact_rules, "rule_instance");
+    let full_rows = rows(section(&full, "rules"), "rule_instance");
+    let rule = |row: &&Value| row["rule"] == "entry-calls-helper";
+    let compact_row = compact_rows.iter().find(rule).unwrap();
+    let full_row = full_rows.iter().find(rule).unwrap();
+    let compact_constraint = &compact_row["constraints"][0];
+    let full_constraint = &full_row["constraints"][0];
+    assert!(
+        full_constraint["projection"].is_object(),
+        "{full_constraint}"
+    );
+    assert_eq!(compact_row["freshness"], "possiblyStale");
+    assert_eq!(compact_row["status"], full_row["status"]);
+    assert_eq!(compact_constraint["status"], full_constraint["status"]);
+    assert_eq!(
+        compact_constraint["unresolved"],
+        full_constraint["unresolved"]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
