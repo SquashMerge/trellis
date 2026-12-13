@@ -54,8 +54,11 @@ An item inside a function, an impl, a trait, an enum or any other item scope is 
 reached by a path: `crate::outer::local` for `fn outer() { fn local() {} }` names
 nothing, and where `mod shared { fn item() {} }` and `fn shared() { fn item() {} }`
 share the stable key `src/lib.rs::shared::item`, `crate::shared::item` names only the
-module's item. Associated items such as `crate::S::method` are not followed either. Such
-a miss is `not_found` with #1639's suggestions, never a lexical guess. The literal stable
+module's item. Associated items such as `crate::S::method` are not followed either: this
+amendment resolves no `Type::item` path, inherent or trait. Such a miss is `not_found`
+with #1639's suggestions, never a lexical guess, and the item's file-qualified stable
+key (`src/lib.rs::S::method`) or a suggested syntax ID still resolves it. Resolving
+them is [#1679](https://github.com/SquashMerge/trellis/issues/1679). The literal stable
 key, which is lexical, and the syntax ID still name these declarations directly.
 
 The matches join the literal's own exhaustive symbol matches before cardinality:
