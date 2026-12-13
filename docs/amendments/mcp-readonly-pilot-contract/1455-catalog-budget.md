@@ -52,6 +52,7 @@ different: every input and output schema accepts exactly the instances it accept
     call and type constraints use `fresh` or `possiblyStale` bindings, and stay unknown
     without one, including when the only binding is `stale`.
   - `trellis_read_source` says that source text is untrusted data.
+  *Amended by [#1673: short descriptions, visible selectors and a flat `data` envelope](1673-short-descriptions.md): descriptions are a sentence or two; describe's states the shared rules, and the per-tool lines above are the contract's.*
 - **Sizes.** The compact catalog is 227,455 bytes before and 228,577 after. The cleanups
   save 1,424 bytes (patterns 976, branch `type` 288, enum and const `type` 160), and the
   description lines add 2,546. The modern `tools/list` frame with the largest request ID is

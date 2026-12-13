@@ -71,7 +71,10 @@ fn metrics_ranked_validation() {
         args["path"] = json!(path);
         check(name, &args, "invalid_request");
         assert_eq!(
-            super::check(name, Some(&args)).unwrap_err().message,
+            super::check(name, Some(&args))
+                .unwrap_err()
+                .message
+                .as_deref(),
             Some(field_message(name, "path"))
         );
     }
@@ -137,7 +140,10 @@ fn metrics_ranked_validation() {
         assert_eq!(validate(name, Some(&args)), expected, "{args}");
         if offset != 0 {
             assert_eq!(
-                super::check(name, Some(&args)).unwrap_err().message,
+                super::check(name, Some(&args))
+                    .unwrap_err()
+                    .message
+                    .as_deref(),
                 Some(
                     "A nonzero `offset` needs `expectedBasis`: pass the first page's `evidenceBasis`."
                 )
@@ -197,7 +203,12 @@ fn rules_explain_declaration_grouping_is_opt_in_and_closed() {
 /// constants they check. Other codes keep their generic message.
 #[test]
 fn invalid_fields_name_themselves_in_static_messages() {
-    let message = |name: &str, v: &Value| super::check(name, Some(v)).unwrap_err().message;
+    let message = |name: &str, v: &Value| {
+        super::check(name, Some(v))
+            .unwrap_err()
+            .message
+            .map(Cow::into_owned)
+    };
     for name in TOOLS {
         let (accepted, required) = fields(name);
         for field in accepted {
@@ -225,14 +236,27 @@ fn invalid_fields_name_themselves_in_static_messages() {
             if required.contains(field) {
                 let mut missing = good(name);
                 missing.as_object_mut().unwrap().remove(*field);
-                assert_eq!(message(name, &missing), Some(text), "{name} {field}");
+                assert_eq!(
+                    message(name, &missing).as_deref(),
+                    Some(text),
+                    "{name} {field}"
+                );
             }
         }
+        // #1673: an unknown field is named, with the fields the tool accepts.
         let mut unknown = good(name);
         unknown["unexpected"] = json!(true);
-        assert_eq!(message(name, &unknown), Some(UNKNOWN_FIELD));
+        let text = message(name, &unknown).unwrap();
         assert_eq!(
-            message(name, &json!([])),
+            text,
+            format!(
+                "Invalid tool arguments: field \"unexpected\" is not in this tool's inputSchema; accepted: {}",
+                accepted.join(", ")
+            )
+        );
+        assert!(format!("{name} failed: invalid_request: {text}").len() <= 512);
+        assert_eq!(
+            message(name, &json!([])).as_deref(),
             Some("Tool arguments must be a JSON object")
         );
     }
@@ -276,6 +300,60 @@ fn invalid_fields_name_themselves_in_static_messages() {
         })
     );
 }
+/// #1673: an unknown field's name is caller text, so it is quoted as JSON (no control
+/// characters reach the message) and cut to 64 escaped bytes; the first unknown key in
+/// key order is the one named.
+#[test]
+fn unknown_field_names_are_escaped_and_bounded() {
+    let name = "trellis_incoming_calls";
+    let message = |args: Value| {
+        super::check(name, Some(&args))
+            .unwrap_err()
+            .message
+            .unwrap()
+            .into_owned()
+    };
+    let mut args = good(name);
+    args["includeTests"] = json!(true);
+    args["zzz"] = json!(true);
+    let text = message(args);
+    assert!(
+        text.starts_with(
+            "Invalid tool arguments: field \"includeTests\" is not in this tool's inputSchema; accepted: schemaVersion, symbolId, lookupKey, "
+        ),
+        "{text}"
+    );
+    assert!(text.contains("includeElsewhere"), "{text}");
+    // The quoted name, between `field "` and `" is not`.
+    let quoted = |field: String| {
+        let mut args = good(name);
+        args[field] = json!(1);
+        let text = message(args);
+        assert!(!text.chars().any(char::is_control), "{text}");
+        let start = text.find("field \"").unwrap() + "field \"".len();
+        let end = text.find("\" is not in").unwrap();
+        text[start..end].to_owned()
+    };
+    // JSON escapes C0 controls; DEL and the C1 range, which it leaves literal, are escaped too.
+    assert_eq!(
+        quoted("a\u{0}\n\u{7f}\u{80}\u{85}\u{9f}\"\\".to_owned()),
+        "a\\u0000\\n\\u007f\\u0080\\u0085\\u009f\\\"\\\\"
+    );
+    // At most 64 bytes, the cut marker included, cut between escaped characters.
+    assert_eq!(quoted("a".repeat(64)), "a".repeat(64));
+    assert_eq!(quoted("a".repeat(65)), "a".repeat(61) + "…");
+    assert_eq!(quoted("\u{0}\n".repeat(100)), "\\u0000\\n".repeat(7) + "…");
+    assert_eq!(quoted("é".repeat(40)), "é".repeat(30) + "…");
+    assert_eq!(quoted("\u{85}".repeat(11)), "\\u0085".repeat(10) + "…");
+    for field in [
+        "a".repeat(65),
+        "é".repeat(40),
+        "\u{85}".repeat(11),
+        "x\u{0}".repeat(40),
+    ] {
+        assert!(quoted(field.clone()).len() <= 64, "{field:?}");
+    }
+}
 /// #1376: `trellis_rules_for` takes 1 to 20 distinct file paths that are not globs, and no
 /// pin or other field; a bad list names `paths`.
 #[test]
@@ -316,15 +394,20 @@ fn rules_for_takes_one_to_twenty_distinct_file_paths() {
         let rejected = super::check(name, Some(&args(paths.clone()))).unwrap_err();
         assert_eq!(rejected.code, "invalid_request", "{paths}");
         assert_eq!(
-            rejected.message,
+            rejected.message.as_deref(),
             Some(field_message(name, "paths")),
             "{paths}"
         );
     }
     let pinned = json!({"schemaVersion":1,"paths":["src/a.rs"],"expectedBasis":pin()});
     assert_eq!(
-        super::check(name, Some(&pinned)).unwrap_err().message,
-        Some(UNKNOWN_FIELD)
+        super::check(name, Some(&pinned))
+            .unwrap_err()
+            .message
+            .as_deref(),
+        Some(
+            "Invalid tool arguments: field \"expectedBasis\" is not in this tool's inputSchema; accepted: schemaVersion, workspace, paths"
+        )
     );
 }
 #[test]
@@ -655,7 +738,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         json!(-9007199254740991_i64),
     ];
     let describe_expected = json!({"schemaVersion":1,"requestId":7,"evidenceBasis":null,"data":{
-        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":62,"schemaVersion":1,
+        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":63,"schemaVersion":1,
         "searchIndex":{"backend":null,"unavailableReason":null},
         "apps":{"state":"unavailable","items":[],"noApp":null},
         "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":4}},
@@ -1492,18 +1575,6 @@ fn explore_entry_stays_within_its_budget() {
     for field in ["schemaVersion", "catchingUp", "basis", "data", "error"] {
         assert!(output["properties"].get(field).is_some(), "{field}: {text}");
     }
-    let data: Vec<_> = output["properties"]["data"]["properties"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .cloned()
-        .collect();
-    assert_eq!(
-        data,
-        ["candidates", "omitted", "page", "resolved", "sections"]
-    );
-    assert_eq!(
-        output["properties"]["data"]["properties"]["sections"],
-        json!({"type":"array","items":{"type":"object"}})
-    );
+    // #1673: the advertised `data` is typed; its keys are left to the full schema.
+    assert_eq!(output["properties"]["data"], json!({"type":"object"}));
 }

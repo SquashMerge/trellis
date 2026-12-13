@@ -206,7 +206,7 @@ pub fn entry() -> Value {
     error["alternative"] = selector(&["directory"]);
     error["tool"] = json!({"enum":["trellis_rules_check","trellis_rules_explain"]});
     json!({"name":NAME,
-        "description":"Resolve one literal indexed target and read sections. Default aspects depend on kind. Sections are compact by default, with navigation keys, locations, freshness and resolution status; pass `detail:\"full\"` for proofs, provenance, coverage and bindings. Sections page independently; offset requires one explicit aspect. Ambiguity returns candidates only. Lookup misses may suggest exact targets; unsupported targets get guidance.",
+        "description":"Resolve one literal indexed `target` and read its sections. Compact by default; `detail:\"full\"` adds proofs. An ambiguous target returns candidates; `offset` needs one explicit aspect.",
         "inputSchema":input,"outputSchema":{"type":"object","$defs":closure,
             "oneOf":[success,{"$ref":"#/$defs/Failure"}]},
         "annotations":{"destructiveHint":false,"idempotentHint":true,

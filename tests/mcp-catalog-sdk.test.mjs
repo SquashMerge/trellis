@@ -5,6 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { discovery, inputType } from "./codemode-signature.mjs";
 
 const require = createRequire(new URL("./mcp/package.json", import.meta.url));
 const { ListToolsResultSchema, ListPromptsResultSchema, GetPromptResultSchema } = require("@modelcontextprotocol/sdk/types.js");
@@ -50,7 +51,8 @@ test("the default envelope catalog is a valid tools/list result for the MCP SDK"
     for (const keyword of ["$defs", "$ref", "oneOf", "anyOf", "allOf", "additionalProperties"]) {
       assert.ok(!text.includes(`"${keyword}"`), `${envelope.name}: ${keyword}`);
     }
-    assert.ok(Object.keys(outputSchema.properties.data.properties).length > 0, envelope.name);
+    // #1673: `data` is typed, and its keys are left to the full schema.
+    assert.deepEqual(outputSchema.properties.data, { type: "object" }, envelope.name);
     // The shared envelope fields every tool answers with are named.
     const named = Object.keys(outputSchema.properties);
     for (const field of ["schemaVersion", "requestId", "data", "error"]) {
@@ -76,8 +78,7 @@ test("the explore catalog is a valid one-tool tools/list result for the MCP SDK"
   for (const keyword of ["$defs", "$ref", "oneOf", "anyOf", "allOf", "additionalProperties"]) {
     assert.ok(!text.includes(`"${keyword}"`), keyword);
   }
-  assert.deepEqual(Object.keys(entry.outputSchema.properties.data.properties).sort(),
-    ["candidates", "omitted", "page", "resolved", "sections"]);
+  assert.deepEqual(entry.outputSchema.properties.data, { type: "object" });
   assert.ok("basis" in entry.outputSchema.properties);
 });
 
@@ -133,7 +134,7 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 62);
+  assert.equal(describe.toolVersion.const, 63);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -247,7 +248,7 @@ test("declaration advertises a boolean body opt-in and has a closed body schema"
   assert.ok(args({...base, includeBody: true}));
   assert.ok(args({...base, includeBody: false}));
   assert.equal(args({...base, includeBody: "true"}), false);
-  assert.deepEqual(compact.outputSchema.properties.data.properties.body, {type: "object"});
+  assert.deepEqual(compact.outputSchema.properties.data, {type: "object"});
   const full = declaration.outputSchema;
   const body = ajv.compile({...full.oneOf[0].properties.data.properties.body, $defs: full.$defs});
   assert.ok(body({text: "", truncated: true, omittedLines: 1}));
@@ -402,7 +403,7 @@ test("call graph accepts only its closed, unclamped public input", () => {
   assert.equal(graph.inputSchema.properties.direction.default, "callees");
   for (const direction of ["callees", "callers"]) assert.ok(validate({ ...valid, direction }));
   for (const direction of [null, "incoming", 1]) assert.equal(validate({ ...valid, direction }), false);
-  assert.match(graph.description, /which functions reach X within N calls\?/);
+  assert.match(graph.description, /which functions reach X within N calls/);
   for (const depth of [6, -1, 1.5, null, "2"]) assert.equal(validate({ ...valid, depth }), false, `depth ${depth}`);
   for (const maxNodes of [0, 151, 1.5, null, "2"]) assert.equal(validate({ ...valid, maxNodes }), false, `maxNodes ${maxNodes}`);
   for (const maxCalls of [-1, 501, 1.5, null, "2"]) assert.equal(validate({ ...valid, maxCalls }), false, `maxCalls ${maxCalls}`);
@@ -769,4 +770,63 @@ test("trellis_endpoints input is closed and its rows are structural evidence", (
     { endpoints: [{ ...rows[0], handler: { ...handler, layer: "web" } }] },
     { endpoints: [(({ callSiteCount, ...rest }) => rest)(rows[0])] },
   ]) assert.equal(output(envelope(bad)), false, JSON.stringify(bad));
+});
+
+// #1673: OpenCode code mode shows the model each tool's description and a signature rendered
+// from its schemas (./codemode-signature.mjs). A top-level `oneOf` of bare `required`
+// branches rendered as `unknown`, hiding every parameter, so a tool's selector choice is
+// advertised as `allOf:[{oneOf:[...]}]` instead, which validates the same.
+test("every tool's input renders with its parameters in code mode", () => {
+  for (const tool of [...tools, ...explore]) {
+    const rendered = inputType(tool);
+    assert.notEqual(rendered, "unknown", tool.name);
+    const required = new Set(tool.inputSchema.required);
+    for (const name of Object.keys(tool.inputSchema.properties)) {
+      const field = new RegExp(`^ +${name}${required.has(name) ? "" : "\\?"}: `, "m");
+      assert.match(rendered, field, `${tool.name}.${name}`);
+    }
+  }
+});
+
+test("a selector choice wrapped in allOf validates as the bare oneOf did", () => {
+  const sid = `sid:v1:${"a".repeat(32)}`;
+  const selectors = {
+    trellis_find_symbols: ["query", "x", "lookupKey", "src/a.rs::f"],
+    trellis_declaration: ["symbolId", sid, "lookupKey", "src/a.rs::f"],
+    trellis_outgoing_calls: ["symbolId", sid, "lookupKey", "src/a.rs::f"],
+    trellis_incoming_calls: ["symbolId", sid, "lookupKey", "src/a.rs::f"],
+    trellis_call_graph: ["symbolId", sid, "lookupKey", "src/a.rs::f"],
+    trellis_rules_diff: ["base", { indexGeneration: "0".repeat(7) + "1-0000-0000-0000-000000000000", indexRevision: 1 }, "patch", "diff"],
+  };
+  for (const [name, [a, av, b, bv]] of Object.entries(selectors)) {
+    const schema = tools.find(tool => tool.name === name).inputSchema;
+    assert.equal(schema.oneOf, undefined, name);
+    assert.equal(schema.allOf.length, 1, name);
+    const { allOf: [{ oneOf }], ...rest } = schema;
+    const wrapped = ajv.compile(schema);
+    const bare = ajv.compile({ ...rest, oneOf });
+    for (const [args, valid] of [
+      [{ [a]: av }, true], [{ [b]: bv }, true], [{ [a]: av, [b]: bv }, false], [{}, false],
+    ]) {
+      const value = { schemaVersion: 1, ...args };
+      assert.equal(wrapped(value), valid, `${name} ${JSON.stringify(value)}`);
+      assert.equal(bare(value), valid, `${name} ${JSON.stringify(value)}`);
+    }
+  }
+});
+
+// #1673: what `search({namespace:"trellis"})` returns for the whole default catalog, and for
+// `--tools explore`, in UTF-8 bytes. It was 29,304 and 1,560 bytes at toolVersion 62, and is
+// 18,474 and 1,187 at toolVersion 63.
+const DISCOVERY_BYTES = 18_944;
+const EXPLORE_DISCOVERY_BYTES = 1_280;
+test("code-mode discovery of the default and explore catalogs stays small", () => {
+  const bytes = catalog => Buffer.byteLength(discovery("trellis", catalog));
+  assert.ok(bytes(envelopes) <= DISCOVERY_BYTES, `default discovery is ${bytes(envelopes)} bytes`);
+  assert.ok(bytes(explore) <= EXPLORE_DISCOVERY_BYTES, `explore discovery is ${bytes(explore)} bytes`);
+  // Describe also carries the rules every tool shares; the others stay a sentence or two.
+  for (const tool of [...tools, ...explore]) {
+    const budget = tool.name === "trellis_workspace_describe" ? 512 : 256;
+    assert.ok(Buffer.byteLength(tool.description) <= budget, tool.name);
+  }
 });
