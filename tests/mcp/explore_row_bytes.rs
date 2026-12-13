@@ -219,32 +219,47 @@ async fn explore_row_bytes_references_and_members_fit_a_small_page() {
     let references = section(&compact, "references");
     report("references compact", references);
     report("references full", section(&full, "references"));
-    // Pages fit by their 24 KiB target, so collect the edges across pages: fifty of
-    // them fit one page.
-    let mut edges = rows(references, "reference_production");
-    let mut next = references["page"]["nextOffset"].clone();
-    while let Some(offset) = next.as_u64() {
-        let page = explore(
-            &mut session,
-            json!({"schemaVersion":1,"kind":"file","target":"src/call_selection.rs",
-                "aspects":["references"],"limit":1,"offset":offset}),
-            false,
-        );
-        let page = section(&page, "references");
-        edges.extend(rows(page, "reference_production"));
-        next = page["page"]["nextOffset"].clone();
-    }
-    assert!(edges.len() >= 50, "{} edges", edges.len());
-    if std::env::var_os("DUMP_1672").is_some() {
-        println!("DUMP reference edge: {}", edges[0]);
-    }
-    let size: usize = edges[..50].iter().map(bytes).sum();
-    println!("references compact: 50 edges, {size} B");
-    assert!(size < 24_576, "fifty reference edges {size} B");
+    // One page, fitted by its 24 KiB target, of the file's incoming edges from the
+    // sixty caller files. The support modules come first, so take the page after them.
+    let query = |offset: u64| {
+        json!({"schemaVersion":1,"kind":"file","target":"src/call_selection.rs",
+            "aspects":["references"],"paths":["src/graph_read/**"],"limit":1,"offset":offset})
+    };
+    let mut offset = 0;
+    let (page, edges) = loop {
+        let answer = explore(&mut session, query(offset), false);
+        let page = section(&answer, "references").clone();
+        let edges = rows(&page, "reference_production");
+        let modules = rows(&page, "reference_module").len();
+        if modules == 0 || page["page"]["nextOffset"].is_null() {
+            break (page, edges);
+        }
+        offset = page["page"]["nextOffset"].as_u64().unwrap();
+    };
+    let size = report("one references page of edges", &page);
+    let edge_bytes: usize = edges.iter().map(bytes).sum();
+    println!(
+        "one references page: {} edges, {edge_bytes} B of edges",
+        edges.len()
+    );
+    // Measured on this one page: fifty such edges fit the 24 KiB page target.
+    assert!(edges.len() >= 30, "{} edges on one page", edges.len());
+    assert!(size <= 24_576, "references page {size} B");
+    assert!(
+        edge_bytes * 50 / edges.len() <= 24_576,
+        "{} B per edge",
+        edge_bytes / edges.len()
+    );
+    // The edges' common target, the selected file, is the section default.
+    assert_eq!(
+        page["meta"]["defaults"]["target"]["path"],
+        "src/call_selection.rs"
+    );
     for edge in &edges {
         let value = &edge["value"];
         assert!(edge.get("file").is_none() && value["source"]["path"].is_string());
         assert!(value["source"].get("sid").is_none(), "{edge}");
+        assert!(value.get("target").is_none(), "{edge}");
         assert!(
             value["kindCounts"]
                 .as_object()

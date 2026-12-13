@@ -36,15 +36,29 @@ once each page's defaults are applied.
 | `incoming_call` | `callerRole`, `calleeText`, `disposition`, `boundaryReason`, `evidenceTier`, `freshness` |
 | `outgoing_call` | `path` (always the root's file), `boundaryReason`, `evidenceTier`, `freshness` |
 | `declaration` | `evidenceTier` and `freshness` (at `value`), `kind` and `role` (at `value.declaration`) |
-| `reference_production`, `reference_test`, `reference_unresolved`, `observed_user` (at `value`) | `evidenceTier`, `freshness` |
+| `reference_production`, `reference_test`, `observed_user` (at `value`) | `evidenceTier`, `freshness`, `source`, `target` |
+| `reference_unresolved` (at `value`) | `evidenceTier`, `freshness`, `source` |
 | `membership` | `app`, `layer`, `freshness` |
 
-Document and identity keys, in rows of every type, share `sourceSetId` and `language`
-the same way. A key here is any object in a row that has a `sourceSetId`, at any depth:
-document keys, module and package identities, and the like. The most common
-`language` and the most common `sourceSetId` across the page's keys go in `defaults`,
-when two or more keys share it, and a key whose value equals one leaves it out. So a
-document or identity key without a `sourceSetId` or `language` has the default.
+Document and identity keys share `sourceSetId` and `language` the same way. A key is an
+object with a `path` or `package` at one of these places, and nowhere else:
+
+| Row type | Keys |
+|---|---|
+| `incoming_call`, `outgoing_call` | the row, its `target`, each `nativeCandidates.items[]` |
+| `declaration`, `membership` | the row |
+| `reference_module`, `reference_external_package` | `value.identity` |
+| `reference_production`, `reference_test`, `observed_user` | `value.source`, `value.target`, each `value.sites[].target` |
+| `reference_unresolved` | `value.source`, `value.site.target` |
+
+The most common `sourceSetId` and the most common `language` across the page's keys go
+in `defaults` when two or more keys share it, and a key whose value equals one leaves it
+out. So a key without a `sourceSetId` or `language` has the default. A reader restores
+the row fields first, then the keys: an outgoing call's row is a key by the `path` its
+row default restores. Checker,
+governance and endpoint rows are untouched, and a ready-made request such as a checker
+row's `nextCall` ([#769](../../mcp-readonly-pilot-contract.md#amendment-769-rules-tools-point-to-the-next-call)) is never compacted: its
+`arguments` stay complete and work as given.
 
 So `freshness` is one section-level marker, and a row states its freshness only when
 it differs. A reference site states its freshness only when it differs from its
@@ -99,8 +113,9 @@ these changes:
 Nodes, edges, visits, frontiers, `omitted`, `hints`, warnings, `partial` and
 `truncated` are still those of the full answer for the same request, and the byte fit
 still uses the compact frame. The full output schema's compact node, call and edge
-variants and `result.defaults` say so; full edges still require `boundaryReason` and
-`callSiteCount`.
+variants and `result.defaults` say so, and `result.defaults` describes how an omitted
+field takes its value; full edges still require `boundaryReason` and `callSiteCount`.
+Explore's full output schema describes the same rule on its `sections`.
 
 ## Bounds and measurement
 

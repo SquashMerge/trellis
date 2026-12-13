@@ -164,24 +164,15 @@ pub(super) fn rows(section: &Value, tag: &str) -> Vec<Value> {
 }
 
 /// A compact section's tagged rows with its `meta.defaults` written back into each row
-/// (#1672), as the contract lists them per row type, and with every `sourceSetId` and
-/// `language` left out, so rows from pages with different defaults compare.
+/// (#1672), as the contract lists them per row type: the row fields, then `sourceSetId` and
+/// `language` of each document or identity key (an object with a `path` or `package` at
+/// the listed places).
 pub(super) fn expanded_rows(section: &Value) -> Vec<Value> {
-    fn strip(value: &mut Value) {
-        match value {
-            Value::Object(fields) => {
-                fields.remove("sourceSetId");
-                fields.remove("language");
-                fields.values_mut().for_each(strip);
-            }
-            Value::Array(values) => values.iter_mut().for_each(strip),
-            _ => {}
-        }
-    }
     let defaults = &section["meta"]["defaults"];
     let mut rows = section["rows"].as_array().unwrap().clone();
     for row in &mut rows {
-        let positions: &[(&str, &[&str])] = match row["type"].as_str().unwrap() {
+        let tag = row["type"].as_str().unwrap().to_owned();
+        let positions: &[(&str, &[&str])] = match tag.as_str() {
             "incoming_call" => &[(
                 "/row",
                 &[
@@ -201,10 +192,11 @@ pub(super) fn expanded_rows(section: &Value) -> Vec<Value> {
                 ("/row/value", &["evidenceTier", "freshness"]),
                 ("/row/value/declaration", &["kind", "role"]),
             ],
-            "reference_production"
-            | "reference_test"
-            | "reference_unresolved"
-            | "observed_user" => &[("/row/value", &["evidenceTier", "freshness"])],
+            "reference_production" | "reference_test" | "observed_user" => &[(
+                "/row/value",
+                &["evidenceTier", "freshness", "source", "target"],
+            )],
+            "reference_unresolved" => &[("/row/value", &["evidenceTier", "freshness", "source"])],
             "membership" => &[("/row", &["app", "layer", "freshness"])],
             _ => &[],
         };
@@ -218,7 +210,53 @@ pub(super) fn expanded_rows(section: &Value) -> Vec<Value> {
                 }
             }
         }
-        strip(row);
+        let count = |pointer: &str| {
+            row.pointer(pointer)
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len)
+        };
+        let mut keys: Vec<String> = match tag.as_str() {
+            "incoming_call" | "outgoing_call" => ["/row".to_owned(), "/row/target".to_owned()]
+                .into_iter()
+                .chain(
+                    (0..count("/row/nativeCandidates/items"))
+                        .map(|index| format!("/row/nativeCandidates/items/{index}")),
+                )
+                .collect(),
+            "declaration" | "membership" => vec!["/row".to_owned()],
+            "reference_module" | "reference_external_package" => {
+                vec!["/row/value/identity".to_owned()]
+            }
+            "reference_production" | "reference_test" | "observed_user" => [
+                "/row/value/source".to_owned(),
+                "/row/value/target".to_owned(),
+            ]
+            .into_iter()
+            .chain(
+                (0..count("/row/value/sites"))
+                    .map(|index| format!("/row/value/sites/{index}/target")),
+            )
+            .collect(),
+            "reference_unresolved" => vec![
+                "/row/value/source".to_owned(),
+                "/row/value/site/target".to_owned(),
+            ],
+            _ => Vec::new(),
+        };
+        keys.retain(|pointer| {
+            row.pointer(pointer)
+                .is_some_and(|key| key.get("path").is_some() || key.get("package").is_some())
+        });
+        for pointer in keys {
+            let key = row.pointer_mut(&pointer).unwrap().as_object_mut().unwrap();
+            for field in ["sourceSetId", "language"] {
+                if !key.contains_key(field)
+                    && let Some(value) = defaults.get(field)
+                {
+                    key.insert(field.to_owned(), value.clone());
+                }
+            }
+        }
     }
     rows
 }

@@ -41,7 +41,8 @@ const INCOMING_DEFAULTS: &[&str] = &[
 const OUTGOING_DEFAULTS: &[&str] = &["path", "boundaryReason", "evidenceTier", "freshness"];
 /// Declaration and reference fields hoisted the same way, at their row's value.
 const DECLARATION_DEFAULTS: &[&str] = &["evidenceTier", "freshness"];
-const EDGE_DEFAULTS: &[&str] = &["evidenceTier", "freshness"];
+/// An edge's `source` or `target` is often the selected file on every row of its view.
+const EDGE_DEFAULTS: &[&str] = &["evidenceTier", "freshness", "source", "target"];
 
 pub(super) fn page(rows: &mut [Value], meta: &mut Value) -> Result<()> {
     let documents = meta["native"]
@@ -54,6 +55,8 @@ pub(super) fn page(rows: &mut [Value], meta: &mut Value) -> Result<()> {
     }
     // #1672: values the page's rows share are written once.
     let mut defaults = Map::new();
+    // Keys first: a row is a key by its `path`, which an outgoing call's row then defaults.
+    identity_defaults(rows, &mut defaults);
     hoist(
         rows,
         "incoming_call",
@@ -82,14 +85,17 @@ pub(super) fn page(rows: &mut [Value], meta: &mut Value) -> Result<()> {
         &["kind", "role"],
         &mut defaults,
     );
-    for tag in [
-        "reference_production",
-        "reference_test",
-        "reference_unresolved",
-        "observed_user",
-    ] {
+    for tag in ["reference_production", "reference_test", "observed_user"] {
         hoist(rows, tag, "/row/value", EDGE_DEFAULTS, &mut defaults);
     }
+    // An unresolved site has no target.
+    hoist(
+        rows,
+        "reference_unresolved",
+        "/row/value",
+        &EDGE_DEFAULTS[..3],
+        &mut defaults,
+    );
     hoist(
         rows,
         "membership",
@@ -97,7 +103,6 @@ pub(super) fn page(rows: &mut [Value], meta: &mut Value) -> Result<()> {
         &["app", "layer", "freshness"],
         &mut defaults,
     );
-    identity_defaults(rows, &mut defaults);
     if !defaults.is_empty() {
         meta["defaults"] = Value::Object(defaults);
     }
@@ -407,66 +412,88 @@ fn member(target: &mut Value) {
     *target = json!({"kind":target["kind"],"name":name});
 }
 
-/// #1672: the most common `sourceSetId` and `language` of the page's document and identity
-/// keys (each object in a row that has a `sourceSetId`) go once in `defaults` (the first
-/// such value on a tie) when two or more keys share it, and the keys that have them leave
-/// them out.
+/// #1672: the document and identity keys of a compact row whose `sourceSetId` and
+/// `language` the page shares: at these places, an object with a `path` or `package`.
+/// Nothing else in a row is touched, so a ready-made `nextCall` and the checker,
+/// governance and endpoint rows keep their keys whole.
+fn identity_keys(tagged: &Value) -> Vec<String> {
+    let row = &tagged["row"];
+    let each = |array: &Value, prefix: &str, suffix: &str| -> Vec<String> {
+        (0..array.as_array().map_or(0, Vec::len))
+            .map(|index| format!("{prefix}/{index}{suffix}"))
+            .collect()
+    };
+    let mut keys: Vec<String> = match tagged["type"].as_str().unwrap_or_default() {
+        "incoming_call" | "outgoing_call" => {
+            let mut keys = vec!["/row".to_owned(), "/row/target".to_owned()];
+            keys.extend(each(
+                &row["nativeCandidates"]["items"],
+                "/row/nativeCandidates/items",
+                "",
+            ));
+            keys
+        }
+        "declaration" | "membership" => vec!["/row".to_owned()],
+        "reference_module" | "reference_external_package" => {
+            vec!["/row/value/identity".to_owned()]
+        }
+        "reference_production" | "reference_test" | "observed_user" => {
+            let mut keys = vec![
+                "/row/value/source".to_owned(),
+                "/row/value/target".to_owned(),
+            ];
+            keys.extend(each(&row["value"]["sites"], "/row/value/sites", "/target"));
+            keys
+        }
+        "reference_unresolved" => vec![
+            "/row/value/source".to_owned(),
+            "/row/value/site/target".to_owned(),
+        ],
+        _ => Vec::new(),
+    };
+    keys.retain(|pointer| {
+        tagged
+            .pointer(pointer)
+            .is_some_and(|key| key.get("path").is_some() || key.get("package").is_some())
+    });
+    keys
+}
+
+/// #1672: the most common `sourceSetId` and the most common `language` of the page's
+/// [`identity_keys`] go once in `defaults` (the first such value on a tie) when two or more
+/// keys share it, and the keys that have them leave them out.
 fn identity_defaults(rows: &mut [Value], defaults: &mut Map<String, Value>) {
-    fn count<'a>(value: &'a Value, field: &str, counts: &mut Vec<(&'a Value, usize)>) {
-        match value {
-            Value::Object(fields) => {
-                if fields.contains_key("sourceSetId")
-                    && let Some(value) = fields.get(field)
-                {
-                    match counts.iter_mut().find(|(seen, _)| *seen == value) {
+    let keys: Vec<Vec<String>> = rows.iter().map(identity_keys).collect();
+    for field in ["sourceSetId", "language"] {
+        let mut counts: Vec<(Value, usize)> = Vec::new();
+        for (row, pointers) in rows.iter().zip(&keys) {
+            for pointer in pointers {
+                if let Some(value) = row.pointer(pointer).and_then(|key| key.get(field)) {
+                    match counts.iter_mut().find(|(seen, _)| seen == value) {
                         Some((_, count)) => *count += 1,
-                        None => counts.push((value, 1)),
+                        None => counts.push((value.clone(), 1)),
                     }
                 }
-                fields
-                    .values()
-                    .for_each(|value| count(value, field, counts));
             }
-            Value::Array(values) => values.iter().for_each(|value| count(value, field, counts)),
-            _ => {}
         }
-    }
-    fn strip(value: &mut Value, field: &str, default: &Value) {
-        match value {
-            Value::Object(fields) => {
-                if fields.contains_key("sourceSetId") && fields.get(field) == Some(default) {
-                    fields.remove(field);
-                }
-                fields
-                    .values_mut()
-                    .for_each(|value| strip(value, field, default));
-            }
-            Value::Array(values) => values
-                .iter_mut()
-                .for_each(|value| strip(value, field, default)),
-            _ => {}
-        }
-    }
-    // `language` first: stripping `sourceSetId` first would hide which objects are keys.
-    for field in ["language", "sourceSetId"] {
-        let mut counts = Vec::new();
-        rows.iter()
-            .for_each(|row| count(&row["row"], field, &mut counts));
         let Some(most) = counts.iter().map(|(_, count)| *count).max() else {
             continue;
         };
         if most < 2 {
             continue;
         }
-        let Some(default) = counts
-            .into_iter()
-            .find(|(_, count)| *count == most)
-            .map(|(value, _)| value.clone())
-        else {
+        let Some((default, _)) = counts.into_iter().find(|(_, count)| *count == most) else {
             continue;
         };
-        rows.iter_mut()
-            .for_each(|row| strip(&mut row["row"], field, &default));
+        for (row, pointers) in rows.iter_mut().zip(&keys) {
+            for pointer in pointers {
+                if let Some(key) = row.pointer_mut(pointer).and_then(Value::as_object_mut)
+                    && key.get(field) == Some(&default)
+                {
+                    key.remove(field);
+                }
+            }
+        }
         defaults.insert(field.to_owned(), default);
     }
 }
@@ -572,4 +599,79 @@ fn omit(value: &mut Value, fields: &[&str]) {
 
 fn items(value: &mut Value) -> impl Iterator<Item = &mut Value> {
     value.as_array_mut().into_iter().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Map, Value, json};
+
+    /// #1672: keys of two source sets and three languages, nested in targets, hints and
+    /// sites, restore exactly from `meta.defaults`; a checker row and its `nextCall` are
+    /// never touched.
+    #[test]
+    fn identity_defaults_restore_mixed_keys_and_leave_next_calls_whole() {
+        let key = |path: &str, set: &str, language: &str| json!({"path":path,"sourceSetId":set,"language":language});
+        let call = |path: &str, set: &str, language: &str, target: Value| {
+            let mut row = key(path, set, language);
+            row["line"] = json!(1);
+            row["target"] = target;
+            json!({"type":"outgoing_call","row":row})
+        };
+        let mut hinted = call("c.py", "s2", "python", Value::Null);
+        hinted["row"].as_object_mut().unwrap().remove("target");
+        hinted["row"]["nativeCandidates"] = json!({"items":[key("d.rs", "s1", "rust"), key("e.py", "s2", "python")],
+                "omitted":0,"complete":false});
+        let target = json!({"rule":"layers","target":{"path":"a.rs","sid":"sid:v1:0",
+            "sourceSetId":"s1","language":"rust"}});
+        let rows = vec![
+            call("a.rs", "s1", "rust", {
+                let mut target = key("b.js", "s2", "javascript");
+                target["kind"] = json!("internal");
+                target
+            }),
+            call(
+                "b.rs",
+                "s1",
+                "rust",
+                json!({"kind":"external","symbol":{"symbol":"x"}}),
+            ),
+            hinted,
+            json!({"type":"reference_production","row":{"view":"out","value":{
+                "source":key("a.rs", "s1", "rust"),
+                "target":{"kind":"externalPackage","package":"serde","standardLibrary":false,
+                    "sourceSetId":"s1","language":"rust"},
+                "sites":[{"line":2,"target":key("f.js", "s2", "javascript")},
+                    {"line":3,"target":{"syntaxId":"sid:v1:1","line":4}}]}}}),
+            json!({"type":"rule_instance","row":{
+                "target":target["target"],"nextCall":{"tool":"trellis_rules_explain",
+                "arguments":target}}}),
+        ];
+        let mut page = rows.clone();
+        let mut defaults = Map::new();
+        super::identity_defaults(&mut page, &mut defaults);
+        assert_eq!(defaults["sourceSetId"], "s1");
+        assert_eq!(defaults["language"], "rust");
+        // Only defaulted values left the keys; the checker row is unchanged.
+        assert_ne!(page, rows);
+        assert_eq!(page[4], rows[4]);
+        assert!(page[0]["row"].get("sourceSetId").is_none());
+        assert_eq!(page[0]["row"]["target"]["sourceSetId"], "s2");
+        assert_eq!(
+            page[3]["row"]["value"]["sites"][1],
+            rows[3]["row"]["value"]["sites"][1]
+        );
+        // Restoring the defaults at each key (an object with a path or package at the
+        // listed places) gives back every original value.
+        for row in &mut page {
+            for pointer in super::identity_keys(row) {
+                let key = row.pointer_mut(&pointer).unwrap().as_object_mut().unwrap();
+                for field in ["sourceSetId", "language"] {
+                    if !key.contains_key(field) {
+                        key.insert(field.to_owned(), defaults[field].clone());
+                    }
+                }
+            }
+        }
+        assert_eq!(page, rows);
+    }
 }

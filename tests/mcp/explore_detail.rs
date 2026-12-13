@@ -370,6 +370,121 @@ async fn explore_detail_failed_governance_is_not_a_partial_read() {
     }
 }
 
+/// #1672: compact defaults never touch a ready-made `nextCall`. A layer's compact checker
+/// rows carry explain hints for instances with omitted evidence; each hint, sent back
+/// verbatim, succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_detail_compact_next_calls_work_as_given() {
+    let checkout = Checkout::with_files(&[
+        (
+            "app_main.js",
+            "import('external');\nimport('external');\nimport('external');\n",
+        ),
+        (
+            "lib_000.js",
+            "import './app_main.js';\nimport { y } from './app_main.js';\n",
+        ),
+        ("lib_001.js", "import './app_main.js';\n"),
+        (
+            ".trellis/rules.toml",
+            "version = 1\n[layers.app]\norder = 1\npaths = [\"app_main.js\"]\n\
+             [layers.lib]\norder = 2\npaths = [\"lib_*.js\"]\n",
+        ),
+    ])
+    .await;
+    let mut explore = checkout.session(ToolSet::Explore);
+    let mut all = checkout.session(ToolSet::All);
+    let mut hints = 0;
+    for (kind, target) in [("layer", "lib"), ("layer", "app"), ("file", "lib_000.js")] {
+        let answer = explore
+            .explore(json!({"schemaVersion":1,"kind":kind,"target":target,"aspects":["rules"]}));
+        success(&answer);
+        for row in section(&answer, "rules")["rows"].as_array().unwrap() {
+            let Some(next) = row["row"].get("nextCall") else {
+                continue;
+            };
+            hints += 1;
+            let target = &next["arguments"]["target"];
+            assert!(
+                target.get("sourceSetId").is_some() && target.get("language").is_some(),
+                "{next}"
+            );
+            let explained = all.ask(next["tool"].as_str().unwrap(), next["arguments"].clone());
+            assert!(explained.get("error").is_none(), "{next}: {explained}");
+        }
+    }
+    assert!(hints > 0, "no compact checker row carried a nextCall");
+}
+
+/// #1672: a page whose keys mix languages restores, from `meta.defaults`, exactly the
+/// document keys and identities of the full projection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_detail_compact_identities_restore_the_full_keys() {
+    let checkout = Checkout::new().await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let args = json!({"schemaVersion":1,"kind":"directory","target":".",
+        "aspects":["declaration","references"],"limit":50});
+    let compact = session.explore(args.clone());
+    let mut full_args = args;
+    full_args["detail"] = json!("full");
+    let full = session.explore(full_args);
+    success(&compact);
+    success(&full);
+
+    let declarations = section(&compact, "declaration");
+    let restored = crate::explore_catalog::expanded_rows(declarations);
+    let detailed = section(&full, "declaration")["rows"].as_array().unwrap();
+    assert_eq!(restored.len(), detailed.len());
+    let mut languages = std::collections::BTreeSet::new();
+    for (row, whole) in restored.iter().zip(detailed) {
+        assert_eq!(row["type"], whole["type"]);
+        let document = &whole["row"]["document"];
+        for field in ["path", "sourceSetId", "language"] {
+            assert_eq!(row["row"][field], document[field], "{field}: {row}");
+        }
+        languages.insert(document["language"].as_str().unwrap().to_owned());
+    }
+    assert!(languages.len() > 1, "{languages:?}");
+    // The default language is the most common one; the other rows state theirs.
+    let default = declarations["meta"]["defaults"]["language"]
+        .as_str()
+        .unwrap();
+    let mut stated = 0;
+    for row in declarations["rows"].as_array().unwrap() {
+        let language = row["row"].get("language").and_then(Value::as_str);
+        assert_ne!(language, Some(default), "{row}");
+        stated += usize::from(language.is_some());
+    }
+    assert!(
+        stated > 0,
+        "no row states a language other than the default"
+    );
+
+    let references = section(&compact, "references");
+    let restored = crate::explore_catalog::expanded_rows(references);
+    let detailed = section(&full, "references")["rows"].as_array().unwrap();
+    let shared = restored.len().min(detailed.len());
+    assert!(shared > 0);
+    let mut checked = 0;
+    for (row, whole) in restored.iter().zip(detailed).take(shared) {
+        assert_eq!(row["type"], whole["type"]);
+        let ends: &[&str] = match row["type"].as_str().unwrap() {
+            "reference_module" | "reference_external_package" => &["identity"],
+            "reference_production" | "reference_test" => &["source", "target"],
+            "reference_unresolved" => &["source"],
+            _ => &[],
+        };
+        for end in ends {
+            let (key, whole) = (&row["row"]["value"][end], &whole["row"]["value"][end]);
+            for field in ["path", "package", "sourceSetId", "language"] {
+                assert_eq!(key.get(field), whole.get(field), "{end}.{field}: {row}");
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
+}
+
 /// A compact row's field, or its section's default when the row leaves it out (#1672).
 fn value(section: &Value, row: &Value, field: &str) -> Value {
     row.get(field)

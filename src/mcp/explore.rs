@@ -142,7 +142,8 @@ pub fn entry() -> Value {
     let data = object(
         json!({"resolved":{"type":["object","null"]},
             "candidates":{"type":"array","items":{"type":"object"}},
-            "sections":{"type":"array","items":{"type":"object"}},
+            "sections":{"type":"array","items":{"type":"object"},
+                "description":"In a compact section, a row (or a document or identity key in it) leaves out a field equal to its value in the section's meta.defaults; read the field from there."},
             "omitted":{"type":"array","items":{"type":"object"}},"page":page}),
         &["resolved", "candidates", "sections", "omitted", "page"],
     );
