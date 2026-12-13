@@ -3,7 +3,7 @@
 - **Issue:** [#1607](https://github.com/SquashMerge/trellis/issues/1607)
 - **Owner ruling:** 2026-12-10: match Git for ignore files; keep root config fail-closed ([PR #1633](https://github.com/SquashMerge/trellis/pull/1633#issuecomment-7586339412))
 - **Date:** 2026-12-10
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-13 under the owner's amendment-ratification delegation (2026-11-08): it records the owner's 2026-12-10 ruling on #1607 (match Git for ignore files; keep root config fail-closed). Text cleared by Prime at 2fb7cfc1 (PR #1633)
 - **Amends:** [T04 — One native queue and explicit requests](../../local-topology.md#t04--one-native-queue-and-explicit-requests), [#64 one-capture admission boundary](../../local-topology.md#64-one-capture-admission-boundary-intermediate-not-a-rebuild-lifecycle), [HTTP and security](../../daemon-v1.md#http-and-security)
 
 The index admits only regular files for content reads. For existing unsupported entries:
@@ -29,4 +29,4 @@ rules, capture reports retryable drift so the next attempt can apply the skip po
 The existing rules for ordinary directories, regular inputs and size limits still
 apply. The capture does not follow those links. The full
 MCP output schemas for references, rules check, rules explain and metrics advertise `non_regular`
-where they expose `partialFiles`; this catalog change uses `toolVersion` 61.
+where they expose `partialFiles`; this catalog change uses `toolVersion` 62.
