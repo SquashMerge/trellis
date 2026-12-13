@@ -1,6 +1,6 @@
 //! Request-local work accounting, sized from the full admitted snapshot.
-use super::Snapshot;
-use anyhow::Result;
+use crate::architecture_inputs::Snapshot;
+use anyhow::{Result, ensure};
 
 pub(crate) const REFERENCE_CEILING: usize = 100_000_000;
 pub(crate) const RULES_CEILING: usize = 50_000_000;
@@ -25,6 +25,13 @@ impl Work {
         self.used = used;
         used <= self.limit
     }
+}
+
+/// Checks for cancellation, then charges one owner-lookup step to `work`.
+pub(crate) fn owner_step(work: &mut Work, check: &mut impl FnMut() -> Result<()>) -> Result<()> {
+    check()?;
+    ensure!(work.charge(1), "bounded_work: reference owner lookup");
+    Ok(())
 }
 
 fn scaled_limit(

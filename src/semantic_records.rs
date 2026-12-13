@@ -566,3 +566,19 @@ pub(crate) fn rejoin_provenance_id(raw_id: &str, revision_id: &str, kind: Eviden
         ),
     )
 }
+
+/// A failed publication closure check (#1603): the semantic join's typed error, holding only
+/// the closed check. The join raises it (`semantic_import/staged.rs`), and the request failure
+/// classifier (`store/requests/failure.rs`) records it as `index_failed: <check>`. Its
+/// `Display` is that same text, which a catch-up stores as its unavailable coverage
+/// diagnostic, so it is kept with the records here, among the hashed join inputs.
+#[derive(Debug)]
+pub(crate) struct ClosureFailure(pub(crate) &'static str);
+
+impl std::fmt::Display for ClosureFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "index_failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for ClosureFailure {}
