@@ -51,6 +51,7 @@ mod indexer_python;
 mod indexer_rust;
 mod indexer_ts;
 pub(crate) mod interfaces;
+pub mod json_integer;
 pub(crate) mod jsonc;
 #[cfg(test)]
 mod language_set_tests;

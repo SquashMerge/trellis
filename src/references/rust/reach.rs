@@ -14,13 +14,12 @@ pub(in crate::references) const INCLUDE: &str = "include";
 /// with range `{0,0}` and the entry's key as its spelling.
 pub(in crate::references) const CARGO_PATH: &str = "cargo_path";
 
-/// The path normalizes inside the checkout, but no captured Rust document is there.
-pub(in crate::references) const UNCAPTURED: &str = "rust_path_uncaptured";
-/// The path is absolute, or its `..` segments leave the checkout.
-pub(in crate::references) const OUTSIDE_CHECKOUT: &str = "rust_path_outside_checkout";
-/// The path is no plain literal, or does not normalize: a non-literal argument, an escape, a
-/// backslash, a NUL or an empty path.
-pub(in crate::references) const UNNORMALIZED: &str = "rust_path_unnormalized";
+// The path reasons and `normalize` are the Cargo workspace model's too (its library roots and
+// `path` dependencies), so they are kept with it, in the shared layer.
+pub(in crate::references) use crate::references::cargo_workspace::{
+    UNCAPTURED, UNNORMALIZED, normalize,
+};
+
 /// The directory a `#[path]` is read from is not proved: the `mod` item is inline, or is
 /// inside an inline module or a block.
 pub(in crate::references) const BASE_UNPROVED: &str = "rust_path_base_unproved";
@@ -28,21 +27,6 @@ pub(in crate::references) const BASE_UNPROVED: &str = "rust_path_base_unproved";
 /// Whether a raw site's kind is a path reach.
 pub(in crate::references) fn is_reach(kind: &str) -> bool {
     matches!(kind, PATH_ATTRIBUTE | INCLUDE | CARGO_PATH)
-}
-
-/// `path` read from the directory `dir` (`""` is the checkout's) and normalized, or why it
-/// cannot be.
-pub(in crate::references) fn normalize(
-    dir: &str,
-    path: &str,
-) -> std::result::Result<String, &'static str> {
-    if path.is_empty() || path.contains(['\\', '\0']) {
-        return Err(UNNORMALIZED);
-    }
-    if path.starts_with('/') {
-        return Err(OUTSIDE_CHECKOUT);
-    }
-    crate::references::cargo_workspace::join(dir, path).ok_or(OUTSIDE_CHECKOUT)
 }
 
 /// The directory of the file at `path`.
@@ -272,6 +256,7 @@ impl RustResolver<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::references::cargo_workspace::OUTSIDE_CHECKOUT;
 
     #[test]
     fn paths_normalize_inside_the_checkout_or_name_why_not() {

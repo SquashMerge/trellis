@@ -240,6 +240,16 @@ paths = [
   # built from it. It is a module of `semantic_batch` because Rust privacy is by module
   # tree: that is what restricts its constructor to admission.
   "src/semantic_batch/admission_proof.rs",
+  # The Cargo workspace model and the #1569 nested-root proof (#1668): bounded and pure over the
+  # retained manifests, executing nothing. The references read (query) resolves Rust crates
+  # through it, and rust-analyzer's run (indexing, src/producer/nested.rs) plans its nested
+  # roots with the same proof (#1636). It keeps the path reasons and `normalize` it shares
+  # with the Rust path reach sites. With it, the request-local work accounting it charges
+  # (`Work`, `owner_step` and the snapshot-scaled limits); their test-support overrides are test.
+  "src/references/cargo_workspace.rs", "src/references/work.rs",
+  # The exact JSON integer decoding (#1668): the MCP wire admits RPC IDs and integer arguments
+  # with it, and the Architecture reads (query) parse their integer arguments the same way.
+  "src/json_integer.rs",
 ]
 
 # Coarse developer-tool boundary; does not infer internal tooling architecture.

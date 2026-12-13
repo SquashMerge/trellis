@@ -29,6 +29,14 @@ web/sequence-pele.js share it.
   continuation guard with PipelineStep/Pipeline calls and return. Assert all IDs/ordering, immutable DTO, guards,
   callback original fullstep, keyboard and full-detail restoration. Existing grouping tests stay valid.
 
+### Historical class interaction design
+
+The class interaction design below predates the declarations-only renderer. The related-class
+chooser, hierarchy, arrows, bundled references and unmatched hint nodes described here are not
+current behavior. The current view shows declaration cards and member type text, without
+relationship edges. See [Class diagrams](class-diagrams.md) and the
+[proposed #1585 amendment](amendments/class-diagram-contract/1585-declarations-only.md).
+
 Class owner: web/classes.js web/classes.css tests/classes-ui.test.cjs ONLY.
 - Default starts with ONE focus class; no automatic24node spiderweb. Members show by default within
   the diagram size bounds (#559), with member counts and a reversible Members toggle. Qualification/path via disclosure/tooltip,

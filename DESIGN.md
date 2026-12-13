@@ -17,7 +17,7 @@ that imply those capabilities already work.
 - Diagrams has Architecture, Treemap, Sequence, Classes and Deviations; Classes shows only for production code in a class-catalog language (until that answer arrives, the tab keeps the checkout's last one, #559), and libraries open in context from external calls and references (#450, owner 2026-10-29). Architecture shows authored layer bands and counted structural-reference summaries, not module Flow; see the [Architecture contract](docs/architecture-view.md). Files is a real section of the same checkout/session frame, not another application. No placeholder capability tabs.
 - Section switching alone never selects a file, reads source or starts indexing. Explicit Files selection opens cached indexed source; cached files remain reachable after live deletion.
 - The left pane lists local checkouts and their observed index state above the filtered file tree.
-- Classes uses the full canvas without the call inspector; explicit file/directory metric selection may show the metric inspector. Class menus expose related classes and cached source.
+- Classes uses the full canvas without the call inspector; explicit file/directory metric selection may show the metric inspector. Class menus expose declaration navigation and cached source.
 - Diagrams shows the selected source step or pinned file/directory metrics, never both. Files shows the selected declaration's pinned evidence, honestly labelled same-spelling syntax matches and a faithful callable mini-sequence.
   See the [Viewer shell contract](docs/viewer-shell.md) for freshness, heat and metric scope, and the [Files contract](docs/files-view.md) for source and evidence boundaries.
 - Explicit Diagrams source reads open a collapsible source dock without losing the selected method. Files reuses that cached-source/navigation owner as its primary source surface.
@@ -62,9 +62,9 @@ not authorization to retire Tools, add unshipped tabs or expose gated capabiliti
 
 Use short message names, compact control frames, quiet lifelines, and selection highlighting.
 Analysis notes use short selectable rows; exact continuation guards stay visibly conditional with a rail.
-Class views start with a focus and its indexed ancestors/descendants, members shown within the diagram size bounds (#559), and a chooser
-for other related classes. Do not add unrelated peers merely because they share a base class.
-Bundle returned class references by ordered pair; keep the original records in folded evidence.
+Class views start with the focused declaration, with members shown within the diagram size bounds (#559).
+Show all returned classes reveals other declarations in the bounded response, not a related-class search.
+Recorded member types are text; the view draws no hierarchy or relationship edges.
 Keep collapsed-chain entry arrows. A preview shows the first measured call, not a claim that
 all calls share that receiver. Hide unused lanes and offer full detail through Show all.
 Guard/alternative/exit evidence, original ranges and call IDs stay available. Summaries must

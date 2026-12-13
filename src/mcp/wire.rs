@@ -7,7 +7,7 @@ pub const RESPONSE_BYTES: usize = 65_536;
 /// The static, server-authored `tools/list` catalog has its own cap (#165);
 /// every other response, including every tool result, stays within `RESPONSE_BYTES`.
 pub const CATALOG_BYTES: usize = 262_144;
-pub const SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+pub use crate::json_integer::{SAFE_INTEGER, exact_safe_integer, uint};
 
 /// A frame is complete only after LF. Oversized frames are drained, not retained.
 #[derive(Debug, PartialEq, Eq)]
@@ -128,53 +128,6 @@ fn read_capped_frame(reader: &mut impl BufRead, cap: usize) -> io::Result<Frame>
     }
 }
 
-/// Decode a JSON number without ever converting through floating point.
-/// Accept exact integral decimal/exponent spellings in the JSON safe-integer range.
-pub fn exact_safe_integer(raw: &str) -> Option<i64> {
-    let (negative, text) = if let Some(s) = raw.strip_prefix('-') {
-        (true, s)
-    } else {
-        (false, raw)
-    };
-    let (mantissa, exponent) = text
-        .split_once(['e', 'E'])
-        .map_or((text, "0"), |(a, b)| (a, b));
-    let (integer, fraction) = mantissa
-        .split_once('.')
-        .map_or((mantissa, ""), |(a, b)| (a, b));
-    if integer.is_empty()
-        || !integer.bytes().all(|b| b.is_ascii_digit())
-        || !fraction.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let digits = format!("{integer}{fraction}");
-    let significant = digits.trim_start_matches('0');
-    if significant.is_empty() {
-        return Some(0);
-    }
-    let scale = (exponent.parse::<i64>().ok()? as i128) - (fraction.len() as i128);
-    let (significant, zeros) = if scale < 0 {
-        let remove = usize::try_from(-scale).ok()?;
-        if remove > significant.len() - significant.trim_end_matches('0').len() {
-            return None;
-        }
-        (&significant[..significant.len() - remove], 0usize)
-    } else {
-        (significant, usize::try_from(scale).ok()?)
-    };
-    if significant.len().checked_add(zeros)? > 16 {
-        return None;
-    }
-    let mut value: i64 = 0;
-    for b in significant.bytes() {
-        value = value.checked_mul(10)?.checked_add(i64::from(b - b'0'))?;
-    }
-    for _ in 0..zeros {
-        value = value.checked_mul(10)?;
-    }
-    (value <= SAFE_INTEGER).then_some(if negative { -value } else { value })
-}
 /// JSON Schema integer for opaque protocol fields; unlike RPC IDs, no safe bound.
 pub fn exact_json_integer(raw: &str) -> bool {
     let text = raw.strip_prefix('-').unwrap_or(raw);
@@ -201,10 +154,6 @@ pub fn exact_json_integer(raw: &str) -> bool {
         return !exponent.starts_with('-');
     };
     exp.saturating_add(trailing as i128) >= (fraction.len() as i128)
-}
-pub fn uint(value: &Value) -> Option<u64> {
-    let number = value.as_number()?;
-    exact_safe_integer(&number.to_string()).and_then(|n| u64::try_from(n).ok())
 }
 
 pub fn compact_string_token_len(s: &str) -> usize {
