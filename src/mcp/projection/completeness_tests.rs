@@ -235,6 +235,10 @@ fn a_javascript_unicode_escape_could_spell_the_name() {
             "src/escaped.js",
             "function E() { \\u0054arget(); }\nfunction (\n",
         ),
+        (
+            "src/nbsp.js",
+            "function N() {\n  return\u{a0}Target();\n}\nfunction (\n",
+        ),
         ("src/plain.js", "function F() { other(); }\nfunction (\n"),
     ] {
         let path = workspace.path().join(path);
@@ -291,11 +295,12 @@ fn a_javascript_unicode_escape_could_spell_the_name() {
     .unwrap()
     .unwrap();
     super::size_tests::assert_catalog_valid("trellis_incoming_calls", &[&page]);
+    // A call after U+00A0, a JavaScript separator, counts too.
     let completeness = &page["data"]["completeness"];
-    assert_eq!(completeness["gapDocuments"], 1, "{page}");
+    assert_eq!(completeness["gapDocuments"], 2, "{page}");
     assert_eq!(
         completeness["gaps"],
-        json!([{"path":"src/escaped.js","line":1}]),
+        json!([{"path":"src/escaped.js","line":1},{"path":"src/nbsp.js","line":2}]),
         "{page}"
     );
     assert_eq!(completeness["status"], "partial", "{page}");
@@ -380,4 +385,224 @@ fn an_opaque_gap_with_a_call_shape_in_the_body_makes_outgoing_partial() {
         assert_eq!(page["partial"], false, "{page}");
         assert!(!codes(&page).contains(&"coverageIncomplete"), "{page}");
     }
+}
+
+/// A call graph's answer, with the reader's unmeasured probe of its expanded nodes.
+fn graph_page(fixture: &PublishedFixture, root: (&str, &str), callers: bool) -> Value {
+    graph_page_in(fixture, root, callers, None)
+}
+
+fn graph_page_in(
+    fixture: &PublishedFixture,
+    root: (&str, &str),
+    callers: bool,
+    app: Option<&[&str]>,
+) -> Value {
+    let read = fixture.store.evidence_response().unwrap();
+    let root = fixture.declaration(root.0, root.1);
+    let mut arguments = json!({"schemaVersion":1,"symbolId":root.syntax_id,
+        "semanticProducerId":PRODUCER});
+    let direction = if callers {
+        arguments["direction"] = json!("callers");
+        crate::graph_query::GraphDirection::Callers
+    } else {
+        crate::graph_query::GraphDirection::Callees
+    };
+    let mut query = crate::mcp::tools::call_graph_query(&arguments);
+    query.app_paths =
+        app.map(|files| std::sync::Arc::new(files.iter().map(|file| (*file).to_owned()).collect()));
+    let mut answer = read
+        .graph_query_directed(&query, direction, Some(fixture.pin), &mut || Ok(()))
+        .unwrap();
+    let unmeasured = match &answer.outcome {
+        Ok(result) => read
+            .mcp_graph_unmeasured(result, answer.basis, &mut || Ok(()))
+            .unwrap(),
+        Err(error) => panic!("graph failed: {error:?}"),
+    };
+    let page = call_graph(
+        &json!(1),
+        &mut answer,
+        &unmeasured,
+        None,
+        &Default::default(),
+        &Default::default(),
+        false,
+        std::path::Path::new("/workspace"),
+        false,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    super::size_tests::assert_catalog_valid("trellis_call_graph", &[&page]);
+    page
+}
+
+/// Caller graphs probe each expanded node's searched scope for its name: a macro gap that
+/// spells the root's name makes the graph partial and is listed; one that only spells a
+/// longer name does not.
+#[test]
+fn a_caller_graph_lists_a_macro_gap_spelling_an_expanded_name() {
+    for (hidden, gaps) in [
+        (
+            "fn H() {\n    wrap!(Target());\n}\n",
+            json!([{"path":"src/hidden.rs","line":2}]),
+        ),
+        ("fn H() {\n    wrap!(TargetLike());\n}\n", json!([])),
+    ] {
+        let fixture = PublishedFixture::new(
+            &[
+                ("defs/target.rs", "fn Target() {}\n"),
+                ("src/a.rs", "fn A() { Target(); }\n"),
+                ("src/hidden.rs", hidden),
+            ],
+            &[("src/a.rs", "defs/target.rs")],
+        );
+        let page = graph_page(&fixture, ("defs/target.rs", "Target"), true);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["gaps"], gaps, "{page}");
+        assert_eq!(completeness["boundSites"], 1, "{page}");
+        assert_eq!(completeness["unprovenSites"], 0, "{page}");
+        let partial = gaps != json!([]);
+        assert_eq!(completeness["gapDocuments"], u64::from(partial), "{page}");
+        assert_eq!(
+            completeness["status"],
+            if partial { "partial" } else { "complete" },
+            "{page}"
+        );
+        assert_eq!(page["partial"], partial, "{page}");
+        assert_eq!(
+            page["warnings"][0]["code"] == "coverageIncomplete",
+            partial,
+            "{page}"
+        );
+    }
+}
+
+/// Callee graphs probe each expanded node's own range: an opaque token tree with a `(` in
+/// the root's body makes the graph partial and is listed; one without cannot hold a call.
+#[test]
+fn a_callee_graph_lists_an_opaque_gap_with_a_call_shape_in_an_expanded_body() {
+    let fixture = PublishedFixture::new(
+        &[(
+            "src/o.rs",
+            "fn Target() {}\nfn O() {\n    Target();\n    wrap!(hidden());\n}\nfn P() {\n    Target();\n    quiet![1, 2];\n}\n",
+        )],
+        &[("src/o.rs", "src/o.rs")],
+    );
+    for (root, gaps) in [
+        ("O", json!([{"path":"src/o.rs","line":4}])),
+        ("P", json!([])),
+    ] {
+        let page = graph_page(&fixture, ("src/o.rs", root), false);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["gaps"], gaps, "{root} {page}");
+        assert_eq!(completeness["boundSites"], 1, "{root} {page}");
+        let partial = gaps != json!([]);
+        assert_eq!(
+            completeness["status"],
+            if partial { "partial" } else { "complete" },
+            "{root} {page}"
+        );
+        assert_eq!(page["partial"], partial, "{root} {page}");
+        assert_eq!(
+            completeness["limits"],
+            json!(["dynamicDispatch", "implicitCalls", "procMacros"])
+        );
+    }
+}
+
+/// Rust compares names after NFC, which maps the Kelvin sign to `K`: a macro gap spelling
+/// `K` with it could hide a call of `K`. A gap with only longer ASCII names cannot.
+#[test]
+fn a_kelvin_sign_in_a_macro_gap_could_spell_a_rust_name() {
+    for (hidden, partial) in [
+        ("fn H() {\n    wrap!(\u{212A}());\n}\n", true),
+        ("fn H() {\n    wrap!(KK(), Kx());\n}\n", false),
+    ] {
+        let fixture = PublishedFixture::new(
+            &[
+                ("defs/k.rs", "fn K() {}\n"),
+                ("src/a.rs", "fn A() { K(); }\n"),
+                ("src/hidden.rs", hidden),
+            ],
+            // The fixture producer binds only `Target`, so `A`'s call stays unproven here; the
+            // gap count is what this checks.
+            &[],
+        );
+        let page = incoming_page(&fixture, ("defs/k.rs", "K"), 50, false);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["unprovenSites"], 1, "{page}");
+        assert_eq!(completeness["gapDocuments"], u64::from(partial), "{page}");
+        assert_eq!(
+            page["warnings"][0]["code"] == "coverageIncomplete",
+            partial,
+            "{page}"
+        );
+        if partial {
+            assert_eq!(
+                completeness["gaps"],
+                json!([{"path":"src/hidden.rs","line":2}]),
+                "{page}"
+            );
+        }
+    }
+}
+
+/// A caller graph under an `app` filter admits only that app's callers, so only that app's
+/// unmeasured source could hide one: a matching gap elsewhere leaves the answer complete.
+#[test]
+fn a_caller_graph_probes_only_the_app_it_answers_for() {
+    let fixture = PublishedFixture::new(
+        &[
+            ("defs/target.rs", "fn Target() {}\n"),
+            ("src/a.rs", "fn A() { Target(); }\n"),
+            ("other/hidden.rs", "fn H() {\n    wrap!(Target());\n}\n"),
+        ],
+        &[("src/a.rs", "defs/target.rs")],
+    );
+    let app = ["defs/target.rs", "src/a.rs"];
+    let page = graph_page_in(&fixture, ("defs/target.rs", "Target"), true, Some(&app));
+    assert_eq!(page["data"]["completeness"]["status"], "complete", "{page}");
+    assert_eq!(page["data"]["completeness"]["gapDocuments"], 0, "{page}");
+    let app = ["defs/target.rs", "src/a.rs", "other/hidden.rs"];
+    let page = graph_page_in(&fixture, ("defs/target.rs", "Target"), true, Some(&app));
+    assert_eq!(
+        page["data"]["completeness"]["gaps"],
+        json!([{"path":"other/hidden.rs","line":2}]),
+        "{page}"
+    );
+}
+
+/// The scope read checks the deadline as it goes: a deadline that passes after the first
+/// check fails the read typed, with no answer, however few documents remain.
+#[test]
+fn the_unmeasured_scope_read_stops_at_the_deadline() {
+    let fixture = PublishedFixture::new(
+        &[
+            ("src/a.rs", "fn A() { wrap!(Target()); }\n"),
+            ("src/b.rs", "fn B() { wrap!(Target()); }\n"),
+        ],
+        &[],
+    );
+    let read = fixture.store.evidence_response().unwrap();
+    let mut checks = 0;
+    let mut check = || {
+        checks += 1;
+        if checks > 1 {
+            anyhow::bail!("deadline_exceeded: test deadline");
+        }
+        Ok(())
+    };
+    let error = read
+        .mcp_find_unmeasured("Target", None, &mut check)
+        .unwrap_err();
+    assert!(
+        error.to_string().starts_with("deadline_exceeded"),
+        "{error}"
+    );
+    let complete = read
+        .mcp_find_unmeasured("Target", None, &mut || Ok(()))
+        .unwrap();
+    assert_eq!(complete.documents, 2);
 }

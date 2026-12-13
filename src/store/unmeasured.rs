@@ -36,12 +36,18 @@ pub enum Probe<'a> {
     Within(usize, usize),
 }
 
+/// The coverage diagnostic of a document whose only unmeasured source is its recorded opaque
+/// Rust token-tree gaps, exactly as native extraction (`src/native_evidence/extract.rs`)
+/// writes it. It is repeated here, not exported from there, so the hashed extractor inputs
+/// stay byte-identical; `recorded_only_diagnostic_is_the_extractors` checks the two agree.
+pub(crate) const OPAQUE_ONLY_DIAGNOSTIC: &str = "opaque Rust macro/attribute token trees skipped; calls and definitions inside were not measured";
+
 /// Whether a selected tuple's only unmeasured source is its recorded gap ranges: a `partial`
 /// tuple whose diagnostic says its sole gaps are opaque Rust token trees. Parser recovery,
 /// walk bounds, a kept file module and a failed tuple can leave unrecorded source unmeasured,
 /// so they cover the whole document. An unselected or complete tuple has none in scope.
 fn recorded_only(state: &str, diagnostic: Option<&str>) -> bool {
-    state == "partial" && diagnostic == Some(crate::native_evidence::OPAQUE_ONLY_DIAGNOSTIC)
+    state == "partial" && diagnostic == Some(OPAQUE_ONLY_DIAGNOSTIC)
 }
 
 /// A document's unmeasured byte ranges: its merged recorded gaps when they are its only
@@ -65,31 +71,44 @@ fn ranges(recorded: bool, length: usize, gaps: &[(i64, i64)]) -> Result<Vec<(usi
     Ok(ranges)
 }
 
-/// The scope documents read between two deadline checks.
-const CHECK_EVERY: usize = 64;
+/// Grouped rows read between two deadline checks.
+const CHECK_ROWS: usize = 1024;
 
+/// An ASCII identifier byte. A non-ASCII byte never ends or starts an identifier here: it may
+/// be a separator (U+00A0 in JavaScript) and, where it could be part of a name, the other
+/// spellings below cover it.
 fn identifier_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
+    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-/// Whether a language decodes `\u` escapes in identifiers (Java before lexing; JavaScript
-/// and TypeScript inside a measured identifier), so a backslash could spell any name.
-fn escapes(language: &str) -> bool {
-    matches!(language, "java" | "javascript" | "typescript")
+/// The bytes of U+212A KELVIN SIGN, the one identifier character whose NFC form is ASCII
+/// (`K`); U+037E and U+1FEF normalize to punctuation.
+const KELVIN: &[u8] = "\u{212A}".as_bytes();
+
+/// The first place in `text` that could spell `name` other than byte for byte, under the
+/// language's identifier comparison: any non-ASCII byte for a non-ASCII name, or in Python
+/// (NFKC folds many characters to ASCII); a backslash in Java, JavaScript and TypeScript
+/// (`\u` escapes); in Rust (NFC) the Kelvin sign for a name with a `K`. `fold` also lets a
+/// lowercase `k` count, for the case-insensitive find probe.
+fn other_spelling(text: &[u8], language: &str, name: &str, fold: bool) -> Option<usize> {
+    let any_non_ascii = || text.iter().position(|&byte| byte >= 0x80);
+    if !name.is_ascii() {
+        return any_non_ascii();
+    }
+    match language {
+        "python" => any_non_ascii(),
+        "java" | "javascript" | "typescript" => text.iter().position(|&byte| byte == b'\\'),
+        "rust" => name
+            .bytes()
+            .any(|byte| byte == b'K' || (fold && byte == b'k'))
+            .then(|| occurrences(text, KELVIN).next())
+            .flatten(),
+        _ => text.iter().position(|&byte| byte >= 0x80 || byte == b'\\'),
+    }
 }
 
 /// The first offset in `text` where `probe` could match, conservatively.
 fn first_match(text: &[u8], language: &str, rust_opaque: bool, probe: Probe<'_>) -> Option<usize> {
-    // Another spelling of the name: an escape, or a non-ASCII byte when the name is not
-    // ASCII or Python's NFKC folding could map one to it. Rust's NFC and the other
-    // languages' code-point comparison give an ASCII name no non-ASCII spelling.
-    let other_spelling = |ascii: bool| {
-        let (folds, escapes) = (!ascii || language == "python", escapes(language));
-        (folds || escapes).then(|| {
-            text.iter()
-                .position(|&byte| (byte >= 0x80 && folds) || (byte == b'\\' && escapes))
-        })?
-    };
     match probe {
         Probe::Name(name) => {
             let needle = name.as_bytes();
@@ -103,7 +122,7 @@ fn first_match(text: &[u8], language: &str, rust_opaque: bool, probe: Probe<'_>)
                     })
                 })
                 .flatten();
-            min(exact, other_spelling(name.is_ascii()))
+            min(exact, other_spelling(text, language, name, false))
         }
         Probe::Contains(query) => {
             let needle = query.as_bytes().to_ascii_lowercase();
@@ -113,7 +132,7 @@ fn first_match(text: &[u8], language: &str, rust_opaque: bool, probe: Probe<'_>)
             } else {
                 occurrences(&folded, &needle).next()
             };
-            min(exact, other_spelling(query.is_ascii()))
+            min(exact, other_spelling(text, language, query, true))
         }
         // A Rust call always has a `(`; an unmeasured region of another kind could hide any.
         Probe::CallWithin(..) if rust_opaque => text.iter().position(|&byte| byte == b'('),
@@ -314,28 +333,24 @@ impl EvidenceResponse {
         Ok(())
     }
 
-    /// Every selected partial or failed document of the admitted head that `keep` accepts, in
-    /// path order, with its unmeasured source. Two grouped reads find the documents and the
-    /// recorded gaps of all of them; then each document's regions are read through one blob
-    /// handle. `check` runs before the reads and every [`CHECK_EVERY`] documents, so the
-    /// call's deadline bounds them.
-    pub(crate) fn mcp_scope_regions(
+    /// Visit every selected partial or failed document of the admitted head that `keep`
+    /// accepts, in path order, with its unmeasured source. Two grouped reads find the
+    /// documents and the recorded gaps of the kept ones; then each document's regions are read
+    /// through one reopened blob handle, visited and dropped before the next, so at most one
+    /// document's source is held. `check` runs every [`CHECK_ROWS`] grouped rows and before
+    /// each document, so the call's deadline bounds all of it.
+    pub(crate) fn mcp_scope_each(
         &self,
         selected: &ReadRevision,
         keep: &dyn Fn(&crate::native_records::DocumentKey) -> bool,
         check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<Vec<(crate::native_records::DocumentKey, DocumentRegions)>> {
+        visit: &mut dyn FnMut(&crate::native_records::DocumentKey, &DocumentRegions) -> Result<()>,
+    ) -> Result<()> {
         check()?;
-        type Row = (
-            crate::native_records::DocumentKey,
-            i64,
-            i64,
-            String,
-            Option<String>,
-        );
-        let documents: Vec<Row> = self
-            .db
-            .prepare_cached(
+        let mut documents = Vec::new();
+        let mut recorded_vids = BTreeSet::new();
+        {
+            let mut statement = self.db.prepare_cached(
                 "SELECT s.id,m.language,m.path,m.vid,d.byte_length,m.coverage_state,m.coverage_diagnostic
                  FROM revision_documents m
                  JOIN native_revisions r ON r.id=m.revision_id
@@ -344,66 +359,73 @@ impl EvidenceResponse {
                  WHERE m.revision_id=?1 AND m.coverage_selected=1
                    AND m.coverage_state IN ('partial','failed')
                  ORDER BY m.path,m.language,s.id",
-            )?
-            .query_map([&selected.key], |r| {
-                Ok((
-                    crate::native_records::DocumentKey {
-                        source_set_id: r.get(0)?,
-                        language: r.get(1)?,
-                        path: r.get(2)?,
-                    },
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        // Native extraction records the same gaps under every measurement family, so the
-        // callee family's rows are all of them; they are sorted here, not by SQLite.
-        let mut gaps: BTreeMap<i64, Vec<(i64, i64)>> = BTreeMap::new();
-        let mut statement = self.db.prepare_cached(
-            "SELECT g.vid,g.start_byte,g.end_byte FROM revision_documents m
-             JOIN native_version_capability_gaps g ON g.vid=m.vid AND g.kind='callee'
-             WHERE m.revision_id=?1 AND m.coverage_selected=1 AND m.coverage_state='partial'
-               AND m.coverage_diagnostic=?2",
-        )?;
-        let mut rows = statement.query(params![
-            selected.key,
-            crate::native_evidence::OPAQUE_ONLY_DIAGNOSTIC
-        ])?;
-        while let Some(row) = rows.next()? {
-            gaps.entry(row.get(0)?)
-                .or_default()
-                .push((row.get(1)?, row.get(2)?));
+            )?;
+            let mut rows = statement.query([&selected.key])?;
+            let mut read = 0_usize;
+            while let Some(row) = rows.next()? {
+                read += 1;
+                if read.is_multiple_of(CHECK_ROWS) {
+                    check()?;
+                }
+                let key = crate::native_records::DocumentKey {
+                    source_set_id: row.get(0)?,
+                    language: row.get(1)?,
+                    path: row.get(2)?,
+                };
+                if !keep(&key) {
+                    continue;
+                }
+                let (vid, length, state, diagnostic): (i64, i64, String, Option<String>) =
+                    (row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?);
+                let recorded = recorded_only(&state, diagnostic.as_deref());
+                if recorded {
+                    recorded_vids.insert(vid);
+                }
+                documents.push((key, vid, usize::try_from(length)?, recorded));
+            }
         }
-        drop(rows);
-        for ranges in gaps.values_mut() {
-            ranges.sort_unstable();
+        // Native extraction records the same gaps under every measurement family, so the
+        // callee family's rows are all of them. Only the kept documents' rows are held.
+        let mut gaps: BTreeMap<i64, Vec<(i64, i64)>> = BTreeMap::new();
+        if !recorded_vids.is_empty() {
+            let mut statement = self.db.prepare_cached(
+                "SELECT g.vid,g.start_byte,g.end_byte FROM revision_documents m
+                 JOIN native_version_capability_gaps g ON g.vid=m.vid AND g.kind='callee'
+                 WHERE m.revision_id=?1 AND m.coverage_selected=1 AND m.coverage_state='partial'
+                   AND m.coverage_diagnostic=?2",
+            )?;
+            let mut rows = statement.query(params![selected.key, OPAQUE_ONLY_DIAGNOSTIC])?;
+            let mut read = 0_usize;
+            while let Some(row) = rows.next()? {
+                read += 1;
+                if read.is_multiple_of(CHECK_ROWS) {
+                    check()?;
+                }
+                let vid: i64 = row.get(0)?;
+                if recorded_vids.contains(&vid) {
+                    gaps.entry(vid)
+                        .or_default()
+                        .push((row.get(1)?, row.get(2)?));
+                }
+            }
         }
         let mut blob = None;
-        let mut out = Vec::new();
-        for (index, (key, vid, length, state, diagnostic)) in documents
-            .into_iter()
-            .filter(|(key, ..)| keep(key))
-            .enumerate()
-        {
-            if index % CHECK_EVERY == CHECK_EVERY - 1 {
-                check()?;
-            }
-            let recorded = recorded_only(&state, diagnostic.as_deref());
+        for (key, vid, length, recorded) in documents {
+            check()?;
+            let mut document_gaps = gaps.remove(&vid).unwrap_or_default();
+            document_gaps.sort_unstable();
             let regions = self.read_regions(
                 &mut blob,
                 vid,
-                usize::try_from(length)?,
+                length,
                 &key.path,
                 &key.language,
                 recorded,
-                gaps.get(&vid).map_or(&[][..], Vec::as_slice),
+                &document_gaps,
             )?;
-            out.push((key, regions));
+            visit(&key, &regions)?;
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -455,9 +477,9 @@ impl EvidenceResponse {
             files.is_none_or(|files| files.contains(&key.path))
         };
         let mut unmeasured = Unmeasured::default();
-        for (_, document) in self.mcp_scope_regions(&selected, &keep, check)? {
-            self.mcp_probe_unmeasured(&document, Probe::Contains(query), &mut unmeasured)?;
-        }
+        self.mcp_scope_each(&selected, &keep, check, &mut |_, document| {
+            self.mcp_probe_unmeasured(document, Probe::Contains(query), &mut unmeasured)
+        })?;
         Ok(unmeasured)
     }
 }
@@ -527,14 +549,17 @@ impl EvidenceResponse {
                             .push(Probe::Name(name));
                     }
                 }
+                // The graph admits callers only in the `app` filter's files (#851), so only
+                // their unmeasured source could hide one.
+                let app = result.request.app_paths.as_deref();
                 let keep = |key: &crate::native_records::DocumentKey| {
                     by_scope.contains_key(&(key.source_set_id.clone(), key.language.clone()))
+                        && app.is_none_or(|files| files.contains(&key.path))
                 };
-                for (key, document) in self.mcp_scope_regions(&selected, &keep, check)? {
-                    check()?;
+                self.mcp_scope_each(&selected, &keep, check, &mut |key, document| {
                     let probes = &by_scope[&(key.source_set_id.clone(), key.language.clone())];
-                    self.mcp_probe_any(&document, probes, &mut unmeasured)?;
-                }
+                    self.mcp_probe_any(document, probes, &mut unmeasured)
+                })?;
             }
         }
         Ok(unmeasured)
@@ -557,8 +582,29 @@ mod tests {
             first_match(b"read_frames() pre_read_frame", "rust", true, name),
             None
         );
-        // Rust: no other spelling of an ASCII name; a non-ASCII byte is just text.
+        // Rust: an ASCII name without a `K` has no other spelling; a non-ASCII byte is text.
         assert_eq!(first_match("é \\n".as_bytes(), "rust", true, name), None);
+        // NFC maps the Kelvin sign to `K`, so it could spell a name with one.
+        let kelvin = "x \u{212A}()".as_bytes();
+        assert_eq!(first_match(kelvin, "rust", true, Probe::Name("K")), Some(2));
+        assert_eq!(
+            first_match(kelvin, "rust", true, Probe::Contains("k")),
+            Some(2)
+        );
+        assert_eq!(
+            first_match(b"KK() Kx()", "rust", true, Probe::Name("K")),
+            None
+        );
+        // A non-ASCII separator never hides a match: U+00A0 before a JavaScript call.
+        assert_eq!(
+            first_match(
+                "return\u{a0}Target();".as_bytes(),
+                "javascript",
+                false,
+                Probe::Name("Target")
+            ),
+            Some(8)
+        );
         // JavaScript `\u` escapes and Python NFKC can spell it with other bytes.
         assert_eq!(
             first_match(b"x \\u0072ead_frame()", "javascript", false, name),
@@ -572,6 +618,24 @@ mod tests {
             first_match("é".as_bytes(), "rust", true, Probe::Name("é")),
             Some(0)
         );
+    }
+
+    /// The diagnostic this module keys recorded-only gaps on is the one native extraction
+    /// writes for a document whose only gaps are opaque token trees.
+    #[test]
+    fn recorded_only_diagnostic_is_the_extractors() {
+        use crate::store::mcp_read::explore_semantic_tests::PublishedFixture;
+        let fixture = PublishedFixture::new(&[("src/a.rs", "fn A() { quiet!(1); }\n")], &[]);
+        let read = fixture.store.evidence_response().unwrap();
+        let diagnostic: Option<String> = read
+            .db
+            .query_row(
+                "SELECT coverage_diagnostic FROM revision_documents WHERE path='src/a.rs'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(diagnostic.as_deref(), Some(OPAQUE_ONLY_DIAGNOSTIC));
     }
 
     #[test]

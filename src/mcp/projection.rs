@@ -174,7 +174,7 @@ fn record_incomplete(coverage: &crate::native_evidence::Coverage) -> bool {
         && (coverage.state == "failed"
             || coverage.state == "partial"
                 && coverage.diagnostic.as_deref()
-                    != Some(crate::native_evidence::OPAQUE_ONLY_DIAGNOSTIC))
+                    != Some(crate::store::unmeasured::OPAQUE_ONLY_DIAGNOSTIC))
 }
 
 /// The languages of a searched scope (#156) with a selected partial or failed native tuple.

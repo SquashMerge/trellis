@@ -2934,13 +2934,13 @@ impl EvidenceResponse {
                     && key.language == selected_key.language
                     && sources.is_none_or(|sources| sources.contains(key))
             };
-            for (_, document) in self.mcp_scope_regions(&selected, &keep, check)? {
+            self.mcp_scope_each(&selected, &keep, check, &mut |_, document| {
                 self.mcp_probe_unmeasured(
-                    &document,
+                    document,
                     super::unmeasured::Probe::Name(lookup),
                     &mut unmeasured,
-                )?;
-            }
+                )
+            })?;
         }
         // The same binding reader the emitted callers' annotations use (#466), built only
         // after the selected declaration is found, so `not_found` keeps its precedence.

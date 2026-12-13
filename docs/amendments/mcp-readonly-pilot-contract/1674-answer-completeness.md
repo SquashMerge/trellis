@@ -46,22 +46,27 @@ From the admitted snapshot only, for a selected tuple:
 - any other `partial` (parser recovery, walk bounds, a kept file module) and `failed`: the
   whole document, since those can leave unrecorded source unmeasured.
 
-The reader takes the documents and their recorded gaps in two grouped reads per call, then
-reads only the regions' bytes of `partial` and `failed` documents from the captured source
-in the index. There is no re-measurement and no index change. The reads are charged to the
-call's deadline, checked before them and every 64 documents, so a slow scope fails
-`deadline_exceeded` (retryable), never a partial answer.
+The reader takes the documents and the kept documents' recorded gaps in two grouped reads
+per call. Then, one document at a time, it reads only that document's region bytes from the
+captured source in the index, probes them and drops them, so at most one document's source
+is held. There is no re-measurement and no index change: the extractor's sources, which are
+hashed into its producer identity, are unchanged. The deadline is checked every 1,024 grouped
+rows and before each document, so a slow scope fails `deadline_exceeded` (retryable), never
+a partial answer.
 
 ## Probes
 
 Whether unmeasured source could hold a site is conservative:
 
 - **A call of a name** (incoming calls, caller graphs): the region holds the declaration's
-  decoded name with no identifier byte (`[A-Za-z0-9_]` or any non-ASCII byte) on either
-  side. Other spellings match too: a backslash in Java, JavaScript or TypeScript (`\u`
-  escapes), a non-ASCII byte in Python (NFKC folding), and a non-ASCII byte in any language
-  when the name itself is not ASCII. Rust (NFC) and the code-point comparisons give an ASCII
-  name no other spelling.
+  decoded name with no ASCII identifier byte (`[A-Za-z0-9_]`) on either side. A non-ASCII
+  byte never blocks a match, since it may be a separator such as U+00A0. Other spellings
+  under the language's name comparison also match:
+  - any non-ASCII byte, for a non-ASCII name in any language;
+  - any non-ASCII byte in Python, whose NFKC folding maps many characters to ASCII;
+  - a backslash in Java, JavaScript and TypeScript (`\u` escapes);
+  - in Rust (NFC), the Kelvin sign U+212A for a name with a `K`, the one identifier
+    character whose NFC form is ASCII.
 - **A call inside a declaration** (outgoing calls, callee graphs): an opaque Rust region
   that overlaps the declaration and holds a `(`, since a Rust call always has one. Any other
   unmeasured region that overlaps it matches.
@@ -107,7 +112,8 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
   ambiguous, dispatch, stale or pending evidence, plus `omitted.evidence`. `gapDocuments`
   counts the documents whose unmeasured source could hold a site of a node the graph
   expanded: every returned node but those cut at the requested depth. Callee mode probes each
-  node's own range; caller mode probes the node's searched scope for its name. `truncated` is
+  node's own range. Caller mode probes the node's searched scope for its name, within the
+  `app` filter's files when there is one, since the graph admits only those callers. `truncated` is
   set by the graph's bounds as its envelope reports them (depth, nodes, calls, response
   bytes), and by filtered sites. A depth cut makes the answer `partial` only through
   `truncated`, and its `frontier` says where to continue.
