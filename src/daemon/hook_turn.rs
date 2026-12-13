@@ -50,6 +50,9 @@ pub const DIFF_RESERVE: Duration = Duration::from_secs(1);
 pub const MAX_BASELINES: usize = 32;
 /// Distinct turn-start results the baselines borrow, across all checkouts (#1375 Q4).
 pub const MAX_BORROWED: usize = 4;
+/// Released baselines waiting for the releasing thread (#1536); past them a begin drops its
+/// own, outside the registry's lock. With the one being dropped, at most this plus one.
+pub const RELEASE_QUEUE: usize = 2;
 /// Of begin's bound, what the daemon keeps for recording the baseline once it stops waiting for
 /// the Architecture owner's result.
 pub const BORROW_RESERVE: Duration = Duration::from_millis(250);
@@ -436,6 +439,60 @@ impl PartialEq for Borrowed {
 
 impl Eq for Borrowed {}
 
+/// Drops values on one long-lived thread, fed through a queue of a fixed capacity (#1536): a
+/// begin's released baselines, whose last borrowed result takes a while to free. A value the
+/// queue has no room for, or that no thread could be started for, is dropped by the caller.
+/// Nothing blocks and nothing panics.
+pub(crate) struct Releaser<T> {
+    queue: Option<std::sync::mpsc::SyncSender<T>>,
+    /// Values handed to the thread and not yet dropped by it.
+    outstanding: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<T: Send + 'static> Releaser<T> {
+    pub(crate) fn new(capacity: usize) -> Self {
+        use std::sync::atomic::Ordering;
+        let outstanding = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (queue, values) = std::sync::mpsc::sync_channel::<T>(capacity);
+        let dropped = outstanding.clone();
+        let started = std::thread::Builder::new()
+            .name("trellis-turn-release".into())
+            .spawn(move || {
+                for value in values {
+                    drop(value);
+                    dropped.fetch_sub(1, Ordering::AcqRel);
+                }
+            });
+        Self {
+            queue: started.is_ok().then_some(queue),
+            outstanding,
+        }
+    }
+
+    /// Hand `value` to the thread, or drop it here when the queue is full or has no thread.
+    pub(crate) fn release(&self, value: T) {
+        use std::sync::atomic::Ordering;
+        let Some(queue) = &self.queue else {
+            return drop(value);
+        };
+        self.outstanding.fetch_add(1, Ordering::AcqRel);
+        if let Err(
+            std::sync::mpsc::TrySendError::Full(refused)
+            | std::sync::mpsc::TrySendError::Disconnected(refused),
+        ) = queue.try_send(value)
+        {
+            self.outstanding.fetch_sub(1, Ordering::AcqRel);
+            drop(refused);
+        }
+    }
+
+    /// Values handed to the thread and not yet dropped.
+    #[cfg(test)]
+    pub(crate) fn outstanding(&self) -> usize {
+        self.outstanding.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// One turn's baseline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Baseline {
@@ -476,8 +533,12 @@ impl TurnBaselines {
     /// that then fails leaves no baseline (grade is `no_baseline`), never the previous turn's.
     /// The ticket lets only this begin record the next one. Past [`MAX_BASELINES`] the key used
     /// least recently is evicted.
-    pub fn start(&mut self, key: TurnKey, now: Instant) -> u64 {
-        self.expire(now);
+    ///
+    /// The baselines this drops are handed back with the ticket, not dropped here (#1536): a
+    /// borrowed result can be the last owner of a large core, so the caller drops them once it
+    /// no longer holds the registry's lock.
+    pub fn start(&mut self, key: TurnKey, now: Instant) -> (u64, Vec<Baseline>) {
+        let mut released = self.expired(now);
         if !self.entries.contains_key(&key) && self.entries.len() >= MAX_BASELINES {
             // The least recently used goes; ties by key, so eviction is deterministic.
             let oldest = self
@@ -486,11 +547,15 @@ impl TurnBaselines {
                 .min_by(|a, b| a.1.last_used.cmp(&b.1.last_used).then(a.0.cmp(b.0)))
                 .map(|(key, _)| key.clone());
             if let Some(oldest) = oldest {
-                self.entries.remove(&oldest);
+                released.extend(
+                    self.entries
+                        .remove(&oldest)
+                        .and_then(|entry| entry.baseline),
+                );
             }
         }
         self.tickets += 1;
-        self.entries.insert(
+        let replaced = self.entries.insert(
             key,
             Entry {
                 ticket: self.tickets,
@@ -499,7 +564,8 @@ impl TurnBaselines {
                 graded: None,
             },
         );
-        self.tickets
+        released.extend(replaced.and_then(|entry| entry.baseline));
+        (self.tickets, released)
     }
 
     /// Record `key`'s baseline for `turn` at `now`, for the begin that took `ticket`, with the
@@ -559,6 +625,15 @@ impl TurnBaselines {
         self.borrowed().len()
     }
 
+    /// How often each borrowed result was evaluated for a rules diff (#1536).
+    #[cfg(feature = "test-support")]
+    pub fn borrowed_evaluations(&self) -> Vec<usize> {
+        self.borrowed()
+            .iter()
+            .map(|borrowed| borrowed.0.diff_check_evaluations_for_tests())
+            .collect()
+    }
+
     /// `key`'s baseline when it was recorded for `turn`, which marks it used and graded at
     /// `now`: only grade asks for a baseline.
     pub fn baseline(
@@ -606,8 +681,20 @@ impl TurnBaselines {
 
     /// Drop every key not used for [`BASELINE_IDLE`] by `now`.
     pub fn expire(&mut self, now: Instant) {
-        self.entries
-            .retain(|_, entry| now < entry.last_used + BASELINE_IDLE);
+        drop(self.expired(now));
+    }
+
+    /// [`Self::expire`], handing back the baselines it removes.
+    fn expired(&mut self, now: Instant) -> Vec<Baseline> {
+        let mut released = Vec::new();
+        self.entries.retain(|_, entry| {
+            let live = now < entry.last_used + BASELINE_IDLE;
+            if !live {
+                released.extend(entry.baseline.take());
+            }
+            live
+        });
+        released
     }
 
     /// `trellis doctor` (#1375): how many live baselines `checkout` has recorded, and how long

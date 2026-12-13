@@ -1233,7 +1233,7 @@ impl DaemonState {
         // computes the assignment as before.
         let built = built.and_then(|core| {
             owner.hook("architecture_apps");
-            match crate::store::EvidenceResponse::app_assignment_at(
+            match crate::store::EvidenceResponse::owner_app_assignment_at(
                 config.as_ref(),
                 &core,
                 &mut check,

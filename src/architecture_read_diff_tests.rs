@@ -276,3 +276,302 @@ fn a_scoped_diff_without_a_resource_rule_evaluates_its_sources_only() {
     scoped_diff(&base, &head, &["web/a.js"]);
     assert_eq!(wide(), before + 2);
 }
+
+/// #1536: the owner's app assignment evaluates the whole checkout at a rules diff's evidence
+/// bound, and the core keeps that evaluation as the diff's: it is exactly a diff side's fresh
+/// evaluation. The bound changes the samples only, never an assigned layer or module.
+/// Two layers, and one upward edge of 8 sites: more than the app assignment's 5 samples.
+const LAYERS: &str = "version = 1\n[layers.low]\norder = 2\npaths = [\"src/low.rs\"]\n\
+                      [layers.high]\norder = 1\npaths = [\"src/high.rs\"]\n";
+
+fn layered() -> (tempfile::TempDir, tempfile::TempDir, Store) {
+    let calls: String = (0..8)
+        .map(|i| format!("fn f{i}() {{ crate::high::hook(); }}\n"))
+        .collect();
+    side(&[
+        ("Cargo.toml", "[package]\nname = \"one\"\n"),
+        ("src/lib.rs", "mod high;\nmod low;\n"),
+        ("src/high.rs", "pub fn hook() {}\n"),
+        ("src/low.rs", &calls),
+    ])
+}
+
+/// The whole checkout's evaluation of `core` with `samples` per edge: each module's layer.
+fn evaluated(
+    config: &crate::rules::Config,
+    core: &ArchitectureCore,
+    samples: usize,
+) -> Result<BTreeMap<String, Option<String>>> {
+    let whole = core.references(&[], config.test_features(), samples, &mut || Ok(()))?;
+    let evaluation = crate::rules::evaluate_prepared(
+        config,
+        core.rules(config)?,
+        &whole,
+        core.rules_interfaces(config)?,
+        &[],
+        &mut || Ok(()),
+    )?;
+    Ok(evaluation
+        .layers
+        .iter()
+        .map(|(path, layer)| ((*path).to_owned(), layer.map(str::to_owned)))
+        .collect())
+}
+
+/// Set `core`'s rules allowance to the smallest at which the whole checkout's evaluation fits
+/// at 5 samples per edge.
+fn only_five_fit(config: &crate::rules::Config, core: &mut ArchitectureCore) {
+    let (mut low, mut high) = (0, crate::references::work::rules_limit(1 << 20, 1 << 30));
+    core.set_rules_limit_for_tests(high);
+    assert!(evaluated(config, core, 5).is_ok());
+    while low + 1 < high {
+        let middle = low + (high - low) / 2;
+        core.set_rules_limit_for_tests(middle);
+        if evaluated(config, core, 5).is_ok() {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    core.set_rules_limit_for_tests(high);
+}
+
+#[test]
+fn the_app_assignment_keeps_the_diff_evaluation_and_its_bound_moves_no_assignment() {
+    let (_state, _root, store) = layered();
+    let config = crate::rules::parse(LAYERS).unwrap();
+    let response = store.evidence_response().unwrap();
+    let pin = response.selected_pin(None).unwrap();
+    let core = response
+        .architecture_core_at(pin, Some(&config), false, &mut || Ok(()), &|_| {})
+        .unwrap();
+    let parsed =
+        EvidenceResponse::architecture_arguments("diff", &serde_json::json!({ "base": pin }))
+            .unwrap();
+    let diff_side = EvidenceResponse::rules_diff_side(&parsed, pin);
+    let fresh =
+        EvidenceResponse::rules_diff_check_at(&diff_side, &config, &core, &mut || Ok(())).unwrap();
+    assert_eq!(fresh["counts"]["deviates"], 1, "{fresh}");
+
+    let (_, part) =
+        EvidenceResponse::owner_app_assignment_at(Some(&config), &core, &mut || Ok(())).unwrap();
+    let kept = core
+        .diff_check(&config.content_hash, &mut || Ok(()), |_| {
+            unreachable!("the app assignment kept it")
+        })
+        .unwrap();
+    assert_eq!(
+        *kept,
+        crate::rules::DiffFacts::of(&fresh, &mut || Ok(())).unwrap()
+    );
+    assert_eq!(core.diff_check_evaluations_for_tests(), 0);
+
+    // The assignment at the earlier bound of 5 samples is the same.
+    let assigned = |limit: usize| {
+        let whole = core
+            .references(&[], config.test_features(), limit, &mut || Ok(()))
+            .unwrap();
+        let data = whole.data.clone();
+        let evaluated = crate::rules::evaluate_prepared(
+            &config,
+            core.rules(&config).unwrap(),
+            &whole,
+            core.rules_interfaces(&config).unwrap(),
+            &[],
+            &mut || Ok(()),
+        )
+        .unwrap();
+        let layers: BTreeMap<String, Option<String>> = evaluated
+            .layers
+            .iter()
+            .map(|(path, layer)| ((*path).to_owned(), layer.map(str::to_owned)))
+            .collect();
+        let modules: Vec<(String, String)> = whole
+            .modules
+            .iter()
+            .map(|module| {
+                let identity = &module["identity"];
+                (
+                    identity["path"].as_str().unwrap().to_owned(),
+                    identity["language"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        (layers, modules, data)
+    };
+    let (five_layers, five_modules, five) = assigned(5);
+    let (layers, modules, fifty) = assigned(crate::rules::DIFF_EVIDENCE);
+    assert_ne!(five, fifty, "the bound keeps fewer samples");
+    assert_eq!(five_layers, layers);
+    assert_eq!(five_modules, modules);
+    assert_eq!(part.layers, layers);
+    assert_eq!(part.modules, modules);
+    assert!(
+        part.layers.values().any(Option::is_some),
+        "{:?}",
+        part.layers
+    );
+}
+
+/// #1536 (review): the diff's bound of 50 samples charges more of the rules budget than the
+/// app assignment's 5. A checkout that fits at 5 but not at 50 keeps its app assignment
+/// exactly as before, and an app-filtered check still answers; nothing is kept for a diff,
+/// whose side then evaluates as before and fails as before.
+#[test]
+fn an_assignment_that_fits_only_at_five_samples_is_kept_as_before() {
+    let (_state, _root, store) = layered();
+    // An authored app, for an app-filtered read.
+    let config = crate::rules::parse(&format!("{LAYERS}[apps.one]\nroots = [\"src\"]\n")).unwrap();
+    let response = store.evidence_response().unwrap();
+    let pin = response.selected_pin(None).unwrap();
+    let mut core = response
+        .architecture_core_at(pin, Some(&config), false, &mut || Ok(()), &|_| {})
+        .unwrap();
+    only_five_fit(&config, &mut core);
+    let five = evaluated(&config, &core, 5).unwrap();
+    let fifty = evaluated(&config, &core, crate::rules::DIFF_EVIDENCE).unwrap_err();
+    assert!(fifty.to_string().starts_with("bounded_work"), "{fifty:#}");
+
+    let (_, part) =
+        EvidenceResponse::owner_app_assignment_at(Some(&config), &core, &mut || Ok(())).unwrap();
+    assert_eq!(part.layers, five);
+    assert!(
+        part.layers.values().any(Option::is_some),
+        "{:?}",
+        part.layers
+    );
+    let arguments = serde_json::json!({ "app": part.apps[0].name });
+    let parsed = EvidenceResponse::architecture_arguments("check", &arguments).unwrap();
+    let filtered = response
+        .architecture_response_at(
+            "check",
+            &arguments,
+            &parsed,
+            Some(&config),
+            &core,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    assert_eq!(filtered["counts"]["deviates"], 1, "{filtered}");
+
+    let parsed =
+        EvidenceResponse::architecture_arguments("diff", &serde_json::json!({ "base": pin }))
+            .unwrap();
+    let diff_side = EvidenceResponse::rules_diff_side(&parsed, pin);
+    let diff = core.diff_check(&config.content_hash, &mut || Ok(()), |check| {
+        let checked = EvidenceResponse::rules_diff_check_at(&diff_side, &config, &core, check)?;
+        crate::rules::DiffFacts::of(&checked, check)
+    });
+    assert!(
+        diff.as_ref()
+            .is_err_and(|error| error.to_string().starts_with("bounded_work")),
+        "{diff:?}"
+    );
+    assert_eq!(
+        core.diff_check_evaluations_for_tests(),
+        1,
+        "nothing was kept"
+    );
+}
+
+/// #1536 (review): a failure of the caller's check is returned unchanged by the app
+/// assignment, never taken for the diff evaluation's own failure: during the evaluation at 50
+/// samples and its digest, and during the fallback at 5 where only 5 fit. A one-shot stop at
+/// each of the check's calls in turn, as a yield to a publication whose intent then clears,
+/// keeps nothing; the assignment then computes, and keeps the digest only where 50 fit.
+#[test]
+fn a_stop_during_the_diff_evaluation_is_returned_unchanged() {
+    let (_state, _root, store) = layered();
+    let config = crate::rules::parse(LAYERS).unwrap();
+    let response = store.evidence_response().unwrap();
+    let pin = response.selected_pin(None).unwrap();
+    let build = || {
+        response
+            .architecture_core_at(pin, Some(&config), false, &mut || Ok(()), &|_| {})
+            .unwrap()
+    };
+    for bounded in [false, true] {
+        let mut counted = build();
+        let mut core = build();
+        if bounded {
+            only_five_fit(&config, &mut counted);
+            only_five_fit(&config, &mut core);
+        }
+        let mut calls = 0;
+        EvidenceResponse::owner_app_assignment_at(Some(&config), &counted, &mut || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(calls > 0);
+        for stop in 1..=calls {
+            let mut call = 0;
+            let outcome =
+                EvidenceResponse::owner_app_assignment_at(Some(&config), &core, &mut || {
+                    call += 1;
+                    anyhow::ensure!(call != stop, "cancelled: injected yield");
+                    Ok(())
+                });
+            let error = outcome
+                .err()
+                .unwrap_or_else(|| panic!("stop {stop} of {calls} (bounded {bounded}) swallowed"));
+            assert!(
+                format!("{error:#}").contains("cancelled: injected yield"),
+                "stop {stop} (bounded {bounded}): {error:#}"
+            );
+            assert!(core.app_part(Some(&config)).is_none(), "stop {stop}");
+        }
+        EvidenceResponse::owner_app_assignment_at(Some(&config), &core, &mut || Ok(())).unwrap();
+        let kept = core.diff_check(&config.content_hash, &mut || Ok(()), |_| {
+            anyhow::bail!("nothing kept")
+        });
+        assert_eq!(kept.is_ok(), !bounded, "{kept:?}");
+    }
+}
+
+/// #1536 (review): only the owner keeps a rules diff's evaluation. A read whose core has no
+/// app assignment yet computes it at 5 samples, exactly as before, inside its own check: a
+/// read with only the checks that evaluation takes succeeds, and keeps no diff evaluation,
+/// where the owner's assignment, which also evaluates at 50, would run out of them.
+#[test]
+fn a_cold_read_assigns_apps_at_five_samples_only() {
+    let (_state, _root, store) = layered();
+    let config = crate::rules::parse(LAYERS).unwrap();
+    let response = store.evidence_response().unwrap();
+    let pin = response.selected_pin(None).unwrap();
+    let build = || {
+        response
+            .architecture_core_at(pin, Some(&config), false, &mut || Ok(()), &|_| {})
+            .unwrap()
+    };
+    let counted = build();
+    let mut five = 0;
+    let (_, expected) = EvidenceResponse::app_assignment_at(Some(&config), &counted, &mut || {
+        five += 1;
+        Ok(())
+    })
+    .unwrap();
+    let budget = |calls: &mut usize| {
+        *calls += 1;
+        anyhow::ensure!(*calls <= five, "deadline_exceeded: injected read budget");
+        Ok(())
+    };
+    let read = build();
+    let mut calls = 0;
+    let (_, part) =
+        EvidenceResponse::app_assignment_at(Some(&config), &read, &mut || budget(&mut calls))
+            .unwrap();
+    assert_eq!(part.layers, expected.layers);
+    assert_eq!(part.modules, expected.modules);
+    let kept = read.diff_check(&config.content_hash, &mut || Ok(()), |_| {
+        anyhow::bail!("nothing kept")
+    });
+    assert!(kept.is_err(), "a read keeps no diff evaluation");
+
+    let owner = build();
+    let mut calls = 0;
+    let outcome = EvidenceResponse::owner_app_assignment_at(Some(&config), &owner, &mut || {
+        budget(&mut calls)
+    });
+    assert!(outcome.is_err(), "the owner's assignment takes more checks");
+}
