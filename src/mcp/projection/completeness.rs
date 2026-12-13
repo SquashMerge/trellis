@@ -1,0 +1,173 @@
+//! #1674: one answer's completeness, scoped to the sites it covers. The status is `complete`
+//! only when the answer holds the whole relation, every site in it is proven, and no
+//! unmeasured source in the searched scope could hold another site; otherwise `partial`.
+use crate::store::unmeasured::Unmeasured;
+use serde_json::{Value, json};
+
+/// Which relation the sites belong to, for the limits and the note's wording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Relation {
+    /// Name-matched call sites of one declaration (incoming calls, caller graphs).
+    Callers,
+    /// The measured calls inside one declaration or graph (outgoing calls, callee graphs).
+    Callees,
+}
+
+/// Why an answer holds less than the whole relation, and how to get the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum More {
+    /// The whole relation is here.
+    None,
+    /// `limit` cut it: raise the limit.
+    Limit,
+    /// The response byte cap cut it.
+    Bytes,
+    /// A page cut it: continue from this offset.
+    Offset(usize),
+    /// The graph's own bounds (depth, nodes, calls, filters) cut it.
+    Bounds,
+}
+
+impl More {
+    /// How a call list holds less than its relation: `next` is a section's page cursor, and
+    /// `reason` the standalone tool's truncation reason.
+    pub fn of(truncated: bool, next: Option<usize>, reason: Option<&str>) -> Self {
+        match (truncated, next, reason) {
+            (false, ..) => Self::None,
+            (true, Some(offset), _) => Self::Offset(offset),
+            (true, None, Some("response_bytes")) => Self::Bytes,
+            (true, None, _) => Self::Limit,
+        }
+    }
+}
+
+/// An Explore section's page of a call list: the offset that continues it, and the bound and
+/// unproven sites of its whole relation.
+#[derive(Clone, Copy, Debug)]
+pub struct Section {
+    pub next: Option<usize>,
+    pub whole: (u64, u64),
+}
+
+/// The counts behind one answer's summary.
+#[derive(Clone, Debug)]
+pub struct Sites<'a> {
+    pub relation: Relation,
+    /// Sites whose fresh binding proves their target.
+    pub bound: u64,
+    /// Sites in the answer, or left out of it, whose target is not proven.
+    pub unproven: u64,
+    pub unmeasured: &'a Unmeasured,
+    pub more: More,
+}
+
+const CALLER_LIMITS: [&str; 6] = [
+    "aliases",
+    "functionValues",
+    "reExports",
+    "dynamicDispatch",
+    "implicitCalls",
+    "procMacros",
+];
+const CALLEE_LIMITS: [&str; 3] = ["dynamicDispatch", "implicitCalls", "procMacros"];
+
+impl Sites<'_> {
+    pub fn complete(&self) -> bool {
+        self.more == More::None && self.unproven == 0 && self.unmeasured.documents == 0
+    }
+
+    /// The closed `completeness` object, a few hundred bytes whatever the answer's size.
+    pub fn value(&self) -> Value {
+        let (limits, unseen): (&[&str], &str) = match self.relation {
+            Relation::Callers => (
+                &CALLER_LIMITS,
+                "Not seen by a name match: aliases, function values, re-exports, dynamic dispatch, implicit calls, procedural macros.",
+            ),
+            Relation::Callees => (
+                &CALLEE_LIMITS,
+                "Not seen: dynamic dispatch targets, implicit calls, procedural macro output.",
+            ),
+        };
+        let sites = |n: u64| if n == 1 { "site" } else { "sites" };
+        let mut clauses = Vec::new();
+        if self.complete() {
+            clauses.push(match self.relation {
+                Relation::Callers => format!(
+                    "All {} name-matched call {} are bound, and no unmeasured source mentions the name",
+                    self.bound,
+                    sites(self.bound)
+                ),
+                Relation::Callees => format!(
+                    "All {} {} are bound, and no unmeasured source could hold another call",
+                    self.bound,
+                    if self.bound == 1 { "call" } else { "calls" }
+                ),
+            });
+        } else {
+            if self.unproven > 0 {
+                clauses.push(format!(
+                    "{} unproven {}",
+                    self.unproven,
+                    sites(self.unproven)
+                ));
+            }
+            if self.unmeasured.documents > 0 {
+                clauses.push(format!(
+                    "unmeasured source in {} {} could hold a site (see gaps)",
+                    self.unmeasured.documents,
+                    if self.unmeasured.documents == 1 {
+                        "document"
+                    } else {
+                        "documents"
+                    }
+                ));
+            }
+            match self.more {
+                More::None => {}
+                More::Limit => clauses.push("more sites past the limit: raise `limit`".into()),
+                More::Bytes => clauses.push(
+                    "more sites than fit in one response: ask with `compact:true` or a smaller `limit`"
+                        .into(),
+                ),
+                More::Offset(offset) => {
+                    clauses.push(format!("more sites: page with offset {offset}"))
+                }
+                More::Bounds => clauses.push(
+                    "the graph's depth, node, call or filter bounds cut it (see frontier)".into(),
+                ),
+            }
+        }
+        let mut note = clauses.join("; ");
+        if let Some(first) = note.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        json!({
+            "status":if self.complete() {"complete"} else {"partial"},
+            "truncated":self.more != More::None,
+            "boundSites":self.bound,
+            "unprovenSites":self.unproven,
+            "gapDocuments":self.unmeasured.documents,
+            "gaps":self.unmeasured.samples.iter()
+                .map(|place| json!({"path":place.path,"line":place.line}))
+                .collect::<Vec<_>>(),
+            "limits":limits,
+            "note":format!("{note}. {unseen}"),
+        })
+    }
+
+    /// The scoped `coverageIncomplete` warning (warnings-v1): present only when unmeasured
+    /// source could hold a site of this answer.
+    pub fn warning(&self) -> Option<Value> {
+        unmeasured_warning(self.unmeasured, "a site of this answer")
+    }
+}
+
+/// `coverageIncomplete`, scoped to the documents whose unmeasured source could hold `what`.
+pub fn unmeasured_warning(unmeasured: &Unmeasured, what: &str) -> Option<Value> {
+    let first = unmeasured.samples.first()?;
+    Some(json!({"code":"coverageIncomplete","message":format!(
+        "Unmeasured source in {} searched {} could hold {what}; first at {}:{}",
+        unmeasured.documents,
+        if unmeasured.documents == 1 { "document" } else { "documents" },
+        first.path, first.line),"provenanceId":null}))
+}

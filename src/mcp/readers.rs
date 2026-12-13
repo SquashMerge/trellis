@@ -226,7 +226,22 @@ pub(super) fn find_read<'a>(
         let projected = if lookup_key.is_some() {
             projection::find_lookup(id, found, &tiers, root, sampled, modern, compact)
         } else {
-            projection::find(id, found, &tiers, root, sampled, modern, compact)
+            // #1674: the searched documents whose unmeasured source could hold a match.
+            let unmeasured = response.mcp_find_unmeasured(
+                query.expect("validated query"),
+                files.as_deref(),
+                &mut check,
+            )?;
+            projection::find(
+                id,
+                found,
+                &unmeasured,
+                &tiers,
+                root,
+                sampled,
+                modern,
+                compact,
+            )
         };
         Ok(projected
             .map_err(|error| anyhow::anyhow!(error))?
@@ -538,9 +553,15 @@ pub(super) fn call_graph_read<'a>(
             )?,
             _ => Default::default(),
         };
+        // #1674: unmeasured source that could hold a site of an expanded node.
+        let unmeasured = match &answer.outcome {
+            Ok(result) => response.mcp_graph_unmeasured(result, answer.basis, &mut check)?,
+            Err(_) => Default::default(),
+        };
         Ok(projection::call_graph(
             id,
             &mut answer,
+            &unmeasured,
             stable_lookup_key.as_deref(),
             &node_keys,
             &response.mcp_language_tiers()?,

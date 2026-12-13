@@ -57,13 +57,14 @@ fn coverage_incomplete_names_each_tier_and_its_languages() {
         "Selected syntax coverage is incomplete for javascript; \
          selected semantic coverage is incomplete for rust"
     );
-    // A call answer's pending semantic documents are its semantic tier, never syntax.
+    // #1674: document coverage no longer reaches a call answer's warnings; only the
+    // answer's scoped `coverageIncomplete` does, ahead of the rest.
     let semantic = crate::store::McpSemantic::syntax_only("note", 0);
-    let warnings = call_warnings(&[], &["javascript"], &semantic, []);
-    assert_eq!(
-        warnings[0]["message"],
-        "Selected semantic coverage is incomplete for javascript"
-    );
+    let warnings = call_warnings(None, &semantic, []);
+    assert_eq!(warnings[0]["code"], "syntaxOnly");
+    let scoped = json!({"code":"coverageIncomplete","message":"m","provenanceId":null});
+    let warnings = call_warnings(Some(scoped.clone()), &semantic, []);
+    assert_eq!(warnings[0], scoped);
     assert_eq!(warnings[1]["code"], "syntaxOnly");
 }
 
@@ -139,7 +140,7 @@ fn describe_closed_ready_and_missing_head() {
     );
     assert_eq!(ready["evidenceBasis"], basis);
     assert_eq!(ready["data"]["watcherDegraded"], true);
-    assert_eq!(ready["data"]["toolVersion"], 62);
+    assert_eq!(ready["data"]["toolVersion"], 66);
     assert_eq!(
         ready["data"]["languages"][1]["coverage"],
         json!({
@@ -223,6 +224,7 @@ fn reimport_describe_and_find_outputs_satisfy_the_closed_catalog() {
     let found = find(
         &json!(2),
         super::test_support::fixture(&[], rows, false),
+        &Default::default(),
         &tiers,
         std::path::Path::new("/selected"),
         false,
@@ -330,6 +332,7 @@ fn find_variant_hit_satisfies_the_closed_catalog_kind() {
     let found = find(
         &json!(1),
         result,
+        &Default::default(),
         &Tiers::default(),
         std::path::Path::new("/selected"),
         false,

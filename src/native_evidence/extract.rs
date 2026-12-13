@@ -756,7 +756,7 @@ pub(super) fn extract_document(
             _ if state.module_only.is_some() => state.module_only.map(str::to_owned),
             (true, true, false) => Some("parser recovered from invalid source; opaque Rust macro/attribute token trees skipped".into()),
             (true, false, false) => Some("parser recovered from invalid source".into()),
-            (false, true, false) => Some("opaque Rust macro/attribute token trees skipped; calls and definitions inside were not measured".into()),
+            (false, true, false) => Some(OPAQUE_ONLY_DIAGNOSTIC.into()),
             (false, false, false) => None,
             (true, _, true) => Some(format!("parser recovered from invalid source; {BOUND_DIAGNOSTIC}")),
             (false, _, true) => Some(BOUND_DIAGNOSTIC.into()),
@@ -764,6 +764,12 @@ pub(super) fn extract_document(
     });
     Ok(())
 }
+/// The diagnostic of a document whose only unmeasured source is its recorded opaque Rust
+/// token-tree gaps (#1674): every other partial diagnostic may leave unrecorded source
+/// unmeasured (parser recovery, walk bounds, a kept file module), so readers treat it as
+/// covering the whole document.
+pub(crate) const OPAQUE_ONLY_DIAGNOSTIC: &str = "opaque Rust macro/attribute token trees skipped; calls and definitions inside were not measured";
+
 struct ParserState<'a> {
     search_nodes: BTreeMap<usize, String>,
     artifact: &'a mut Artifact,

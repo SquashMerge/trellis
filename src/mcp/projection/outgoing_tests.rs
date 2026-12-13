@@ -462,17 +462,49 @@ fn shown_candidate_uses_its_own_proof_not_another_valid_proof() {
 #[test]
 fn outgoing_empty_complete_vs_incomplete_coverage_and_unresolved_boundary() {
     let root = std::path::Path::new("/workspace");
-    let incomplete = outgoing_fixture(
-        &json!(1),
-        McpOutgoing {
+    let empty = || {
+        with_lines(McpOutgoing {
             owner: owner(),
             calls: vec![],
             has_more: false,
-        },
+        })
+    };
+    // #1674: the owner's partial tuple alone no longer labels the answer; only unmeasured
+    // source inside the owner that could hold a call does.
+    let unlabelled = outgoing(
+        &json!(1),
+        empty(),
+        &syntax_only(),
+        &Default::default(),
+        false,
         root,
         false,
         true,
     )
+    .unwrap()
+    .unwrap();
+    assert_eq!(unlabelled["data"]["coverage"][0]["state"], "partial");
+    assert_eq!(unlabelled["partial"], false);
+    assert_eq!(unlabelled["warnings"][0]["code"], "syntaxOnly");
+    let mut facts = empty();
+    facts.unmeasured = crate::store::unmeasured::Unmeasured {
+        documents: 1,
+        samples: vec![crate::store::unmeasured::UnmeasuredPlace {
+            path: owner().declaration.document.path.clone(),
+            line: 1,
+        }],
+    };
+    let incomplete = outgoing(
+        &json!(1),
+        facts,
+        &syntax_only(),
+        &Default::default(),
+        false,
+        root,
+        false,
+        true,
+    )
+    .unwrap()
     .unwrap();
     assert_eq!(incomplete["data"]["calls"], json!([]));
     assert_eq!(incomplete["data"]["documents"], json!([]));
@@ -484,10 +516,14 @@ fn outgoing_empty_complete_vs_incomplete_coverage_and_unresolved_boundary() {
     assert_eq!(incomplete["warnings"][0]["code"], "coverageIncomplete");
     assert_eq!(
         incomplete["warnings"][0]["message"],
-        "Selected syntax coverage is incomplete for javascript"
+        format!(
+            "Unmeasured source in 1 searched document could hold a site of this answer; first at {}:1",
+            owner().declaration.document.path
+        )
     );
     assert_eq!(incomplete["partial"], true);
     assert_eq!(incomplete["truncated"], false);
+    assert_eq!(incomplete["data"]["completeness"]["gapDocuments"], 1);
     let mut complete = owner();
     complete.coverage[0].state = "complete".into();
     complete.coverage[0].diagnostic = None;

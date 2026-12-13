@@ -735,7 +735,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 62
+                  "const": 66
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -4840,7 +4840,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "List the calls made inside one declaration, with semantic bindings and targets where a fresh imported producer covers the language, else syntax-only name hints. Default limit 6 (max 50). Each distinct semantic basis appears once in `semanticBases`, referenced by `semanticBasisRef` and provenance `basisRef`; `compact:true` omits bindings, name hints, site labels, coverage and provenance. With `compact:true`, calls bound to external symbols are left out and counted in `externalOmitted` unless `includeExternal:true`. Only a `fresh` binding proves its target; `possiblyStale` was right at import, and a `stale` one falls back to a syntax name hint.",
+    "description": "List the calls made inside one declaration, with semantic bindings and targets where a fresh imported producer covers the language, else syntax-only name hints. Default limit 6 (max 50). Each distinct semantic basis appears once in `semanticBases`, referenced by `semanticBasisRef` and provenance `basisRef`; `compact:true` omits bindings, name hints, site labels, coverage and provenance. With `compact:true`, calls bound to external symbols are left out and counted in `externalOmitted` unless `includeExternal:true`. Only a `fresh` binding proves its target; `possiblyStale` was right at import, and a `stale` one falls back to a syntax name hint. `data.completeness` is `complete` only when every call is bound, no unmeasured source in the body could hold another call and nothing was cut; `gaps` lists the few places to check.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -5725,6 +5725,79 @@
                   },
                   "type": "array"
                 },
+                "completeness": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "boundSites": {
+                      "$ref": "#/$defs/UInt"
+                    },
+                    "gapDocuments": {
+                      "$ref": "#/$defs/UInt"
+                    },
+                    "gaps": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "line": {
+                            "maximum": 9007199254740991,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "path": {
+                            "$ref": "#/$defs/Path"
+                          }
+                        },
+                        "required": [
+                          "path",
+                          "line"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 3,
+                      "type": "array"
+                    },
+                    "limits": {
+                      "items": {
+                        "enum": [
+                          "aliases",
+                          "functionValues",
+                          "reExports",
+                          "dynamicDispatch",
+                          "implicitCalls",
+                          "procMacros"
+                        ]
+                      },
+                      "type": "array",
+                      "uniqueItems": true
+                    },
+                    "note": {
+                      "$ref": "#/$defs/Text"
+                    },
+                    "status": {
+                      "enum": [
+                        "complete",
+                        "partial"
+                      ]
+                    },
+                    "truncated": {
+                      "type": "boolean"
+                    },
+                    "unprovenSites": {
+                      "$ref": "#/$defs/UInt"
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "truncated",
+                    "boundSites",
+                    "unprovenSites",
+                    "gapDocuments",
+                    "gaps",
+                    "limits",
+                    "note"
+                  ],
+                  "type": "object"
+                },
                 "coverage": {
                   "items": {
                     "$ref": "#/$defs/Coverage"
@@ -5948,7 +6021,8 @@
                 "calls",
                 "documents",
                 "stableLookupKey",
-                "semanticDocuments"
+                "semanticDocuments",
+                "completeness"
               ],
               "type": "object"
             },
@@ -6673,7 +6747,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Find call sites whose callee name matches one declaration (name match, not proof), each annotated with its semantic binding where one is selected. Callers whose fresh direct binding targets another same-name declaration are left out and counted in `boundElsewhereOmitted`. Each caller's `bindingMatch` says whether its binding is proven here (`boundHere`), names this declaration without proof (`pointsHere`) or names none (`noTarget`). Callers whose binding names another target without proof (`pointsElsewhere`) are left out by default and counted in `pointsElsewhereOmitted`; `includeElsewhere:true` lists them. `bindingMatches` counts the listed callers per tag, and by default its `pointsElsewhere` counts the omitted ones. Default limit 6 (max 50); production callers first. Each distinct semantic basis appears once in `semanticBases`; `compact:true` omits bindings, coverage, provenance and empty-language rows. A `pointsElsewhere` caller is not ruled out, and only `boundHere` is proof.",
+    "description": "Find call sites whose callee name matches one declaration (name match, not proof), each annotated with its semantic binding where one is selected. Callers whose fresh direct binding targets another same-name declaration are left out and counted in `boundElsewhereOmitted`. Each caller's `bindingMatch` says whether its binding is proven here (`boundHere`), names this declaration without proof (`pointsHere`) or names none (`noTarget`). Callers whose binding names another target without proof (`pointsElsewhere`) are left out by default and counted in `pointsElsewhereOmitted`; `includeElsewhere:true` lists them. `bindingMatches` counts the listed callers per tag, and by default its `pointsElsewhere` counts the omitted ones. Default limit 6 (max 50); production callers first. Each distinct semantic basis appears once in `semanticBases`; `compact:true` omits bindings, coverage, provenance and empty-language rows. A `pointsElsewhere` caller is not ruled out, and only `boundHere` is proof. `data.completeness` is `complete` only when every name-matched site is bound here, no unmeasured source in the searched scope mentions the name and nothing was cut; `gaps` lists the few places to check.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -7678,6 +7752,79 @@
                   },
                   "type": "array"
                 },
+                "completeness": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "boundSites": {
+                      "$ref": "#/$defs/UInt"
+                    },
+                    "gapDocuments": {
+                      "$ref": "#/$defs/UInt"
+                    },
+                    "gaps": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "line": {
+                            "maximum": 9007199254740991,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "path": {
+                            "$ref": "#/$defs/Path"
+                          }
+                        },
+                        "required": [
+                          "path",
+                          "line"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 3,
+                      "type": "array"
+                    },
+                    "limits": {
+                      "items": {
+                        "enum": [
+                          "aliases",
+                          "functionValues",
+                          "reExports",
+                          "dynamicDispatch",
+                          "implicitCalls",
+                          "procMacros"
+                        ]
+                      },
+                      "type": "array",
+                      "uniqueItems": true
+                    },
+                    "note": {
+                      "$ref": "#/$defs/Text"
+                    },
+                    "status": {
+                      "enum": [
+                        "complete",
+                        "partial"
+                      ]
+                    },
+                    "truncated": {
+                      "type": "boolean"
+                    },
+                    "unprovenSites": {
+                      "$ref": "#/$defs/UInt"
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "truncated",
+                    "boundSites",
+                    "unprovenSites",
+                    "gapDocuments",
+                    "gaps",
+                    "limits",
+                    "note"
+                  ],
+                  "type": "object"
+                },
                 "coverage": {
                   "items": {
                     "$ref": "#/$defs/Coverage"
@@ -7961,7 +8108,8 @@
                 "scopeCoverage",
                 "stableLookupKey",
                 "semanticDocuments",
-                "bindingMatches"
+                "bindingMatches",
+                "completeness"
               ],
               "type": "object"
             },
@@ -8985,7 +9133,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Build a bounded rooted call graph from one declaration, expanding only exact semantic bindings. Defaults to callees. Callers mode (direction:\"callers\") at depth N answers \"which functions reach X within N calls?\", the impact question, in one call, following fresh bindings and reporting unproven expansion in frontier and omitted.evidence. Defaults: depth 2, maxNodes 8, maxCalls 10 with full proofs; compact:true keeps node and stable lookup keys, names, paths, edge kinds and resolutions, drops bindings, coverage and provenance, and defaults to maxNodes 50, maxCalls 60. Each distinct semantic basis appears once in semanticBases; responseOmitted counts nodes and edges cut to fit the response. For syntax-only calls use trellis_outgoing_calls or trellis_incoming_calls. In callees mode, unexpanded calls whose callee is named like a project declaration rank first. omitted.callLimit counts sites cut by maxCalls. app filters the reached files (omitted.filtered); includeTests includes test declarations. With app, building means the revision's architecture is still being computed: retry after error.retryAfterMs.",
+    "description": "Build a bounded rooted call graph from one declaration, expanding only exact semantic bindings. Defaults to callees. Callers mode (direction:\"callers\") at depth N answers \"which functions reach X within N calls?\", the impact question, in one call, following fresh bindings and reporting unproven expansion in frontier and omitted.evidence. Defaults: depth 2, maxNodes 8, maxCalls 10 with full proofs; compact:true keeps node and stable lookup keys, names, paths, edge kinds and resolutions, drops bindings, coverage and provenance, and defaults to maxNodes 50, maxCalls 60. Each distinct semantic basis appears once in semanticBases; responseOmitted counts nodes and edges cut to fit the response. For syntax-only calls use trellis_outgoing_calls or trellis_incoming_calls. In callees mode, unexpanded calls whose callee is named like a project declaration rank first. omitted.callLimit counts sites cut by maxCalls. app filters the reached files (omitted.filtered); includeTests includes test declarations. With app, building means the revision's architecture is still being computed: retry after error.retryAfterMs. `data.completeness` summarizes the bound and unproven sites and the unmeasured source of the expanded nodes; the envelope `partial` follows it.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -9728,6 +9876,79 @@
             "data": {
               "additionalProperties": false,
               "properties": {
+                "completeness": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "boundSites": {
+                      "$ref": "#/$defs/UInt"
+                    },
+                    "gapDocuments": {
+                      "$ref": "#/$defs/UInt"
+                    },
+                    "gaps": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "line": {
+                            "maximum": 9007199254740991,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "path": {
+                            "$ref": "#/$defs/Path"
+                          }
+                        },
+                        "required": [
+                          "path",
+                          "line"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 3,
+                      "type": "array"
+                    },
+                    "limits": {
+                      "items": {
+                        "enum": [
+                          "aliases",
+                          "functionValues",
+                          "reExports",
+                          "dynamicDispatch",
+                          "implicitCalls",
+                          "procMacros"
+                        ]
+                      },
+                      "type": "array",
+                      "uniqueItems": true
+                    },
+                    "note": {
+                      "$ref": "#/$defs/Text"
+                    },
+                    "status": {
+                      "enum": [
+                        "complete",
+                        "partial"
+                      ]
+                    },
+                    "truncated": {
+                      "type": "boolean"
+                    },
+                    "unprovenSites": {
+                      "$ref": "#/$defs/UInt"
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "truncated",
+                    "boundSites",
+                    "unprovenSites",
+                    "gapDocuments",
+                    "gaps",
+                    "limits",
+                    "note"
+                  ],
+                  "type": "object"
+                },
                 "requested": {
                   "$ref": "#/$defs/GraphRequest"
                 },
@@ -10575,7 +10796,8 @@
                 "requested",
                 "result",
                 "stableLookupKey",
-                "responseOmitted"
+                "responseOmitted",
+                "completeness"
               ],
               "type": "object"
             },

@@ -1,0 +1,160 @@
+# Amendment (#1674): completeness per answer, not per document
+
+- **Issue:** [#1674](https://github.com/SquashMerge/trellis/issues/1674)
+- **Owner ruling:** the owner approved [#1674](https://github.com/SquashMerge/trellis/issues/1674) on 2026-12-13: report completeness per answer, scoped to the sites the answer covers, and keep document-level `partial` and `coverageIncomplete` only where a gap affects those sites
+- **Date:** 2026-12-13
+- **Ratification:** proposed, for ratification under the supervisor's delegation (2026-11-08)
+- **Amends:** [Incoming calls (syntax tier)](../../mcp-readonly-pilot-contract.md#incoming-calls-syntax-tier), [`trellis_find_symbols` (W2)](../../mcp-readonly-pilot-contract.md#trellis_find_symbols-w2), [`trellis_call_graph` (#40)](../../mcp-readonly-pilot-contract.md#trellis_call_graph-40), [Result completeness, bounds and failure precedence](../../mcp-readonly-pilot-contract.md#result-completeness-bounds-and-failure-precedence), [#1584 metadata](1584-explore.md#exact-metadata-and-closure), [#1637 What `partial` means](1637-site-coverage.md#what-partial-means)
+
+`toolVersion` is **66** (previously 62; #1676, #1672 and #1673 take 63 to 65, and
+whichever of these lands later takes main + 1).
+
+In the 2026-12-13 benchmark, 693 of this repository's 740 Rust documents had a `partial`
+native tuple, nearly all because of opaque macro or attribute token trees, and 667 had a
+`partial` semantic tuple (#1637). Every callers and references answer therefore carried
+`partial:true` and `coverageIncomplete`, even when every name-matched site was bound, and
+agents re-checked the answers with grep. This amendment scopes those labels to what could
+change the answer.
+
+## What could hide a site
+
+A call list's sites are measured native calls. A true site is missing from an answer only
+when:
+
+- it lies in **unmeasured source** of a selected `partial` or `failed` native tuple in the
+  searched scope;
+- the answer was cut (limit, page, response bytes or graph bounds); or
+- it is outside the name and call model: aliases, function values, re-exports, dynamic
+  dispatch, implicit calls (operators, `Drop`, `Deref`) and procedural macro output. These
+  are the answer's `limits`.
+
+A listed site is wrong only when its binding is unproven. A `partial` semantic tuple never
+hides a native site: its opaque skips are the same native gaps, a capped or invalid-range
+document publishes no claims, so its calls are unbound, and an omitted dependent fact leaves
+that call unbound. Unbound sites are counted as unproven, so the semantic tuple's state adds
+nothing and no longer raises `partial` or `coverageIncomplete`. Unselected tuples stay
+outside the searched scope, as before.
+
+## Unmeasured source
+
+From the admitted snapshot only, for a selected tuple:
+
+- `complete`: none.
+- `partial` whose diagnostic is exactly the opaque-token-tree diagnostic (`opaque Rust
+  macro/attribute token trees skipped; calls and definitions inside were not measured`):
+  its recorded gap ranges.
+- any other `partial` (parser recovery, walk bounds, a kept file module) and `failed`: the
+  whole document, since those can leave unrecorded source unmeasured.
+
+The reader takes the documents and their recorded gaps in two grouped reads per call, then
+reads only the regions' bytes of `partial` and `failed` documents from the captured source
+in the index. There is no re-measurement and no index change. The reads are charged to the
+call's deadline, checked before them and every 64 documents, so a slow scope fails
+`deadline_exceeded` (retryable), never a partial answer.
+
+## Probes
+
+Whether unmeasured source could hold a site is conservative:
+
+- **A call of a name** (incoming calls, caller graphs): the region holds the declaration's
+  decoded name with no identifier byte (`[A-Za-z0-9_]` or any non-ASCII byte) on either
+  side. Other spellings match too: a backslash in Java, JavaScript or TypeScript (`\u`
+  escapes), a non-ASCII byte in Python (NFKC folding), and a non-ASCII byte in any language
+  when the name itself is not ASCII. Rust (NFC) and the code-point comparisons give an ASCII
+  name no other spelling.
+- **A call inside a declaration** (outgoing calls, callee graphs): an opaque Rust region
+  that overlaps the declaration and holds a `(`, since a Rust call always has one. Any other
+  unmeasured region that overlaps it matches.
+- **A declaration name** (find): the region holds the query, ignoring ASCII case, with the
+  same other-spelling rule.
+
+## The summary
+
+`trellis_incoming_calls`, `trellis_outgoing_calls` and `trellis_call_graph` add a required
+`data.completeness`. Explore's `callers` and `callees` sections add it to
+`meta.native.incoming` and `meta.native.outgoing`, in both detail modes. It is closed, the
+same in compact and full answers, and a few hundred bytes:
+
+```
+completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
+  unprovenSites:UInt, gapDocuments:UInt, gaps:[{path:Path,line:UInt}] (at most 3),
+  limits:[code], note:Text}
+```
+
+- **`status`** is `complete` exactly when `truncated` is false, `unprovenSites` is 0 and
+  `gapDocuments` is 0. It means the answer is the whole relation and every site in it is
+  proven.
+- **`truncated`**: the answer holds less than the relation. The `note` says how to get the
+  rest: raise `limit`, ask with `compact:true` (response bytes), page an Explore section from
+  its `nextOffset`, or see a graph's `frontier`.
+- **Incoming calls.** `boundSites` counts the listed `boundHere` callers. `unprovenSites`
+  counts the listed `pointsHere` and `noTarget` callers, plus the `pointsElsewhere` callers,
+  listed or left out by #1638, whose binding does not prove another target: a dispatch or
+  ambiguous boundary, or evidence that is not fresh, which could still reach this
+  declaration. A fresh direct or external binding elsewhere, and the #724 exclusion, prove
+  the caller is not a site. The #1638 scan counts those callers in the same window as
+  `pointsElsewhereOmitted`. `gapDocuments` counts the searched scope's documents whose
+  unmeasured source could hold a call spelled with the declaration's name, whatever the page
+  emits (Explore's source filter applies).
+- **Outgoing calls.** `boundSites` counts the listed calls with a fresh binding to a direct,
+  external or dispatch target (a dispatch call names its trait method; which impl runs is the
+  `dynamicDispatch` limit). Every other listed call is unproven. `gapDocuments` is 1 when the
+  owner's unmeasured source could hold a call. `externalOmitted` calls are proven and count
+  in neither. A clipped `calleeText` still sets the envelope's `truncated` and `partial`, but
+  cuts no site.
+- **Call graphs.** `boundSites` sums the call sites of the edges the graph traversed or ended
+  at an external target. `unprovenSites` sums the edges cut by missing, unresolved,
+  ambiguous, dispatch, stale or pending evidence, plus `omitted.evidence`. `gapDocuments`
+  counts the documents whose unmeasured source could hold a site of a node the graph
+  expanded: every returned node but those cut at the requested depth. Callee mode probes each
+  node's own range; caller mode probes the node's searched scope for its name. `truncated` is
+  set by the graph's bounds as its envelope reports them (depth, nodes, calls, response
+  bytes), and by filtered sites. A depth cut makes the answer `partial` only through
+  `truncated`, and its `frontier` says where to continue.
+- **`limits`** are fixed per relation. Callers: `aliases`, `functionValues`, `reExports`,
+  `dynamicDispatch`, `implicitCalls`, `procMacros`. Callees: `dynamicDispatch`,
+  `implicitCalls`, `procMacros`. The note ends with one fixed sentence that names them.
+  `match.limitations` on incoming calls is unchanged. Opaque macros are no longer a blind
+  limit: their token trees are probed.
+
+## Labels
+
+- **Incoming and outgoing calls**, including Explore's sections: `partial` is `status ==
+  "partial"`, or, for outgoing calls, a clipped `calleeText`. This replaces the previous
+  causes: any selected `partial` or `failed` native tuple in the searched scope, an emitted
+  call's partial semantic tuple, and pending semantic documents (their calls are unbound, so
+  they count as unproven). `coverageIncomplete` is present exactly when `gapDocuments > 0`,
+  with null provenance, before the other warnings-v1 codes. Its message gives the count and
+  the first `path:line`.
+- **Call graph:** the MCP envelope's `partial` is `status == "partial"` or a historical
+  semantic overlay (`semanticProjections`). Its `warnings` are the result's, with
+  `coverageIncomplete` replaced by the scoped warning above. `data.result` keeps the
+  contract-v1 `GraphResult` unchanged, its own `partial` and warnings included, and so does
+  the browser. This changes the #40 rule that the envelope's `warnings` and `partial` repeat
+  the result's.
+- **Find** (`trellis_find_symbols` by query): `partial` and the aggregate
+  `coverageIncomplete` come from the searched documents whose unmeasured source could hold a
+  matching name, not from every selected `partial` or `failed` tuple. Truncation still sets
+  `partial`. Find by `lookupKey`, lookup alternatives and `trellis_search_symbols` keep the
+  whole-scope rule.
+- **Declaration** (`trellis_declaration`, and Explore declaration rows): the record is
+  measured from the declaration's own syntax, and a recorded opaque token tree removes none of
+  its facts. So `partial` and `coverageIncomplete` come only from the declaration's own
+  document when its tuple is `failed` or `partial` for another reason. A declaration listing
+  (Explore file, directory and members sections) keeps its searched scope's coverage.
+- **Unchanged:** every `scopeCoverage` row and its #1637 `sites`, describe, the full-mode
+  `coverage` tables, architecture answers (`trellis_references`, rules and endpoints, which
+  stay `partial:true` by their own contract), and every bound and budget.
+
+## What `partial` means, now
+
+The #1637 section says a `partial` tuple's envelope `partial:true` and `coverageIncomplete`
+are unchanged. For the answers above, a tuple's state now reaches the labels only through
+the unmeasured source it could hide a site in.
+
+## Catalog
+
+The three tools' full output schemas add the closed `Completeness` definition and the
+required `data.completeness`. Their descriptions add one sentence each. The default
+envelopes gain `completeness` as an object-typed `data` key. Explore's sections are open
+objects, so its schema is unchanged.

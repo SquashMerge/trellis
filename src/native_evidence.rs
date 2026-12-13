@@ -43,6 +43,7 @@ use crate::native_records::{hash, native_extraction_context, valid_hash};
 mod extract;
 mod validate;
 
+pub(crate) use extract::OPAQUE_ONLY_DIAGNOSTIC;
 use extract::extract_document;
 
 /// The build-time producer hash of this executable's extraction inputs: the

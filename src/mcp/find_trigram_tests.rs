@@ -146,6 +146,7 @@ fn w2_output_is_byte_identical_through_the_prefilter_and_the_literal_scan() {
                     &id,
                     found,
                     &Default::default(),
+                    &Default::default(),
                     workspace.path(),
                     false,
                     true,
@@ -332,6 +333,7 @@ fn id_shaped_queries_are_identical_with_and_without_the_shortcut() {
                 &id,
                 found,
                 &Default::default(),
+                &Default::default(),
                 workspace.path(),
                 false,
                 true,
@@ -354,6 +356,7 @@ fn id_shaped_queries_are_identical_with_and_without_the_shortcut() {
                 let envelope = super::projection::find(
                     &id,
                     found,
+                    &Default::default(),
                     &Default::default(),
                     workspace.path(),
                     false,

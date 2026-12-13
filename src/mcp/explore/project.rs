@@ -156,6 +156,8 @@ fn native_meta(data: &Value, incoming: bool) -> Value {
     } else {
         json!({})
     };
+    // #1674: the section's completeness summary sits with its direction's metadata.
+    direction["completeness"] = data["completeness"].clone();
     let optional: &[&str] = if incoming {
         &["boundElsewhereOmitted", "pointsElsewhereOmitted"]
     } else {
@@ -277,6 +279,8 @@ impl Section {
                     projection::native::IncomingOmitted {
                         bound_elsewhere: facts.bound_elsewhere_omitted(range.start, self.limit),
                         points_elsewhere: facts.points_elsewhere_omitted(range.start, self.limit),
+                        points_elsewhere_unproven: facts
+                            .points_elsewhere_unproven(range.start, self.limit),
                     },
                 )
                 .map_err(anyhow::Error::msg)?;
@@ -750,5 +754,70 @@ mod tests {
             "{page}"
         );
         assert_eq!(page["meta"]["native"]["documents"], json!([]), "{page}");
+    }
+
+    /// #1674: a callers page that holds less than the relation is partial, and its summary
+    /// says which offset continues it; the last page completes the relation.
+    #[test]
+    fn explore_callers_page_summary_names_the_next_offset() {
+        let fixture = PublishedFixture::new(
+            &[
+                ("defs/target.rs", "fn Target() {}\n"),
+                ("src/a.rs", "fn A() { Target(); }\n"),
+                ("src/b.rs", "fn B() { Target(); }\n"),
+            ],
+            &[
+                ("src/a.rs", "defs/target.rs"),
+                ("src/b.rs", "defs/target.rs"),
+            ],
+        );
+        let read = fixture.store.evidence_response().unwrap();
+        let root = fixture.declaration("defs/target.rs", "Target");
+        let producer = Some(crate::store::mcp_read::explore_semantic_tests::PRODUCER);
+        for (offset, status, note) in [
+            (0, "partial", "More sites: page with offset 1"),
+            (1, "complete", "All 2 name-matched call sites are bound"),
+        ] {
+            let facts = read
+                .mcp_native_incoming(
+                    &root.syntax_id,
+                    Some(fixture.pin),
+                    producer,
+                    None,
+                    &mut || Ok(()),
+                )
+                .unwrap()
+                .unwrap();
+            let semantic = read
+                .mcp_native_call_semantics(
+                    producer,
+                    &root.document,
+                    facts.relation.calls.iter().map(|call| &call.call),
+                    std::iter::empty(),
+                    &mut || Ok(()),
+                )
+                .unwrap();
+            let section = Section {
+                aspect: "callers",
+                rows: Rows::Incoming {
+                    facts: Box::new(facts),
+                    semantic,
+                },
+                meta: meta(),
+                compact: false,
+                offset,
+                limit: 1,
+                architecture: false,
+            };
+            let page = section.project(1, &Default::default(), 0).unwrap();
+            let completeness = &page["meta"]["native"]["incoming"]["completeness"];
+            assert_eq!(completeness["status"], status, "{page}");
+            assert_eq!(completeness["truncated"], offset == 0, "{page}");
+            assert!(
+                completeness["note"].as_str().unwrap().starts_with(note),
+                "{page}"
+            );
+            assert_eq!(page["meta"]["labels"]["partial"], offset == 0, "{page}");
+        }
     }
 }

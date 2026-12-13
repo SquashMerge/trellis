@@ -27,6 +27,7 @@ kinds of evidence:
 | `semanticStatus` state `catchingUp` | Semantic evidence for that language is being refreshed (retained input being finished, or an automatic re-run scheduled or running). | Retry later for fresh bindings. | That a missing binding means no target. |
 | `semanticStatus` state `needsReimport` | Nothing will refresh it until a producer runs again. | Evidence stays old until the user re-runs the producer. | That waiting will help. |
 | `partial:true` | Some evidence is known to be missing (cut-off lists, incomplete coverage, boundary calls). The rules tools always say `partial:true`. | The returned items are valid. | That an item missing from the answer does not exist. |
+| `completeness.status:"complete"` | Call answers only: every site found is bound, nothing was cut, and no unmeasured source in the searched scope could hold another site. | The relation is whole, apart from its `limits`. | Sites of the kinds in `limits` (aliases, function values, dynamic dispatch and so on). |
 | `truncated:true` | A limit or the response size cut the list (`truncationReason`). | There are more items. | That the shown items are all of them; raise `limit` or page with `offset`. |
 
 The per-language view in `trellis_workspace_describe` (`languages[].semantic`) reports

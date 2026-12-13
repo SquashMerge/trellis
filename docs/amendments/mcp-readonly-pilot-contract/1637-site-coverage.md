@@ -27,6 +27,8 @@ document's calls are unbound, or that the facts Trellis did publish for it are w
 per-document states, their counts, `partial:true` on the envelope and the
 `coverageIncomplete` warning are unchanged; `sites` below says how many calls are bound.
 
+*Amended by [#1674: completeness per answer, not per document](1674-answer-completeness.md).*
+
 ## The site summary
 
 Every `LanguageStatus.semantic` (describe `languages`, find and search `scopeCoverage`, and

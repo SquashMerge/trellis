@@ -172,6 +172,8 @@ incoming:IncomingMeta|null,outgoing:OutgoingMeta|null}`.
 boundElsewhereOmitted?:UInt}`; `OutgoingMeta={externalOmitted?:UInt}`, with inherited presence/count meaning.
 *Amended by [#1638: incoming calls leave out `pointsElsewhere` callers by default](1638-incoming-omits-points-elsewhere.md): `IncomingMeta` adds `pointsElsewhereOmitted?:UInt`, and `bindingMatches.pointsElsewhere` carries that count, also on an empty page.*
 
+*Amended by [#1674: completeness per answer, not per document](1674-answer-completeness.md).*
+
 ReferenceHeader is existing file-mode references.data minus modules/externalPackages/
 production/tests/unresolved/groups/page.
 `ReferenceMeta={out:ReferenceHeader|null,in:ReferenceHeader|null,users:ReferenceHeader|null}`.
