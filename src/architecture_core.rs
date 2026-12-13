@@ -457,6 +457,13 @@ impl ArchitectureCore {
             _ => anyhow::bail!("store_unavailable: architecture rules part"),
         }
     }
+    /// Set the rules evaluation's work allowance, for a budget-boundary test.
+    #[cfg(test)]
+    pub(crate) fn set_rules_limit_for_tests(&mut self, limit: usize) {
+        if let Some(RulesPart { base: Ok(base), .. }) = &mut self.rules {
+            base.set_limit_for_tests(limit);
+        }
+    }
     pub(crate) fn metrics(&self) -> Result<&ArchitectureMetrics> {
         match &self.metrics {
             Some(metrics) => metrics.as_ref().map_err(CoreFailure::error),

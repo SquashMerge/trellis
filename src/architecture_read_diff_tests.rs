@@ -280,19 +280,47 @@ fn a_scoped_diff_without_a_resource_rule_evaluates_its_sources_only() {
 /// #1536: the owner's app assignment evaluates the whole checkout at a rules diff's evidence
 /// bound, and the core keeps that evaluation as the diff's: it is exactly a diff side's fresh
 /// evaluation. The bound changes the samples only, never an assigned layer or module.
-#[test]
-fn the_app_assignment_keeps_the_diff_evaluation_and_its_bound_moves_no_assignment() {
-    const LAYERS: &str = "version = 1\n[layers.low]\norder = 2\npaths = [\"src/low.rs\"]\n\
-                          [layers.high]\norder = 1\npaths = [\"src/high.rs\"]\n";
+/// Two layers, and one upward edge of 8 sites: more than the app assignment's 5 samples.
+const LAYERS: &str = "version = 1\n[layers.low]\norder = 2\npaths = [\"src/low.rs\"]\n\
+                      [layers.high]\norder = 1\npaths = [\"src/high.rs\"]\n";
+
+fn layered() -> (tempfile::TempDir, tempfile::TempDir, Store) {
     let calls: String = (0..8)
         .map(|i| format!("fn f{i}() {{ crate::high::hook(); }}\n"))
         .collect();
-    let (_state, _root, store) = side(&[
+    side(&[
         ("Cargo.toml", "[package]\nname = \"one\"\n"),
         ("src/lib.rs", "mod high;\nmod low;\n"),
         ("src/high.rs", "pub fn hook() {}\n"),
         ("src/low.rs", &calls),
-    ]);
+    ])
+}
+
+/// The whole checkout's evaluation of `core` with `samples` per edge: each module's layer.
+fn evaluated(
+    config: &crate::rules::Config,
+    core: &ArchitectureCore,
+    samples: usize,
+) -> Result<BTreeMap<String, Option<String>>> {
+    let whole = core.references(&[], config.test_features(), samples, &mut || Ok(()))?;
+    let evaluation = crate::rules::evaluate_prepared(
+        config,
+        core.rules(config)?,
+        &whole,
+        core.rules_interfaces(config)?,
+        &[],
+        &mut || Ok(()),
+    )?;
+    Ok(evaluation
+        .layers
+        .iter()
+        .map(|(path, layer)| ((*path).to_owned(), layer.map(str::to_owned)))
+        .collect())
+}
+
+#[test]
+fn the_app_assignment_keeps_the_diff_evaluation_and_its_bound_moves_no_assignment() {
+    let (_state, _root, store) = layered();
     let config = crate::rules::parse(LAYERS).unwrap();
     let response = store.evidence_response().unwrap();
     let pin = response.selected_pin(None).unwrap();
@@ -361,5 +389,78 @@ fn the_app_assignment_keeps_the_diff_evaluation_and_its_bound_moves_no_assignmen
         part.layers.values().any(Option::is_some),
         "{:?}",
         part.layers
+    );
+}
+
+/// #1536 (review): the diff's bound of 50 samples charges more of the rules budget than the
+/// app assignment's 5. A checkout that fits at 5 but not at 50 keeps its app assignment
+/// exactly as before, and an app-filtered check still answers; nothing is kept for a diff,
+/// whose side then evaluates as before and fails as before.
+#[test]
+fn an_assignment_that_fits_only_at_five_samples_is_kept_as_before() {
+    let (_state, _root, store) = layered();
+    // An authored app, for an app-filtered read.
+    let config = crate::rules::parse(&format!("{LAYERS}[apps.one]\nroots = [\"src\"]\n")).unwrap();
+    let response = store.evidence_response().unwrap();
+    let pin = response.selected_pin(None).unwrap();
+    let mut core = response
+        .architecture_core_at(pin, Some(&config), false, &mut || Ok(()), &|_| {})
+        .unwrap();
+    // The smallest allowance at which five samples fit.
+    let (mut low, mut high) = (0, crate::references::work::rules_limit(1 << 20, 1 << 30));
+    core.set_rules_limit_for_tests(high);
+    assert!(evaluated(&config, &core, 5).is_ok());
+    while low + 1 < high {
+        let middle = low + (high - low) / 2;
+        core.set_rules_limit_for_tests(middle);
+        if evaluated(&config, &core, 5).is_ok() {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    core.set_rules_limit_for_tests(high);
+    let five = evaluated(&config, &core, 5).unwrap();
+    let fifty = evaluated(&config, &core, crate::rules::DIFF_EVIDENCE).unwrap_err();
+    assert!(fifty.to_string().starts_with("bounded_work"), "{fifty:#}");
+
+    let (_, part) =
+        EvidenceResponse::app_assignment_at(Some(&config), &core, &mut || Ok(())).unwrap();
+    assert_eq!(part.layers, five);
+    assert!(
+        part.layers.values().any(Option::is_some),
+        "{:?}",
+        part.layers
+    );
+    let arguments = serde_json::json!({ "app": part.apps[0].name });
+    let parsed = EvidenceResponse::architecture_arguments("check", &arguments).unwrap();
+    let filtered = response
+        .architecture_response_at(
+            "check",
+            &arguments,
+            &parsed,
+            Some(&config),
+            &core,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    assert_eq!(filtered["counts"]["deviates"], 1, "{filtered}");
+
+    let parsed =
+        EvidenceResponse::architecture_arguments("diff", &serde_json::json!({ "base": pin }))
+            .unwrap();
+    let diff_side = EvidenceResponse::rules_diff_side(&parsed, pin);
+    let diff = core.diff_check(&config.content_hash, &mut || Ok(()), |check| {
+        EvidenceResponse::rules_diff_check_at(&diff_side, &config, &core, check)
+    });
+    assert!(
+        diff.as_ref()
+            .is_err_and(|error| error.to_string().starts_with("bounded_work")),
+        "{diff:?}"
+    );
+    assert_eq!(
+        core.diff_check_evaluations_for_tests(),
+        1,
+        "nothing was kept"
     );
 }

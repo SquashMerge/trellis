@@ -890,6 +890,12 @@ pub(crate) struct DocumentRuleRows {
 }
 
 impl RulesBase {
+    /// Set the evaluation's work allowance, for a budget-boundary test.
+    #[cfg(test)]
+    pub(crate) fn set_limit_for_tests(&mut self, limit: usize) {
+        self.limit = limit;
+    }
+
     /// Every field, for comparing two results (#1301).
     pub(crate) fn canonical(&self) -> Value {
         // Exhaustive, so a new field fails to compile until it is compared.

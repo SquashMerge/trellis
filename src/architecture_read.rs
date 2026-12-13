@@ -1106,17 +1106,38 @@ impl EvidenceResponse {
     }
 
     /// The whole checkout's projection and evaluation behind [`Self::app_assignment_at`]. Under
-    /// a rules file that evaluation is also the core's `rules check` for a rules diff, at the
-    /// diff's evidence bound, which the core keeps (#1536): a diff then evaluates neither side
-    /// the owner built. The bound changes the samples only, never a file's layer or app.
+    /// a rules file that evaluation is also the core's `rules check` for a rules diff (#1536):
+    /// it first runs at the diff's evidence bound, and the core keeps its check payload, so a
+    /// diff evaluates neither side the owner built. The bound changes the samples only, never
+    /// a file's layer, app or module, but it charges more work: when that evaluation fails,
+    /// the assignment is the one at its own bound of 5 samples, exactly as before, and nothing
+    /// is kept for a diff, which then evaluates as before.
     fn app_part_at(
         config: Option<&crate::rules::Config>,
         core: &ArchitectureCore,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<architecture_core::AppPart> {
+        if let Some(config) = config
+            && let Ok((part, Some(payload))) =
+                Self::app_part_bounded(Some(config), core, crate::rules::DIFF_EVIDENCE, check)
+        {
+            core.keep_diff_check(&config.content_hash, payload);
+            return Ok(part);
+        }
+        Self::app_part_bounded(config, core, 5, check).map(|(part, _)| part)
+    }
+
+    /// [`Self::app_part_at`] with `limit` samples per edge, and under a rules file the
+    /// evaluation's check payload.
+    fn app_part_bounded(
+        config: Option<&crate::rules::Config>,
+        core: &ArchitectureCore,
+        limit: usize,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<(architecture_core::AppPart, Option<serde_json::Value>)> {
         let test_features = config.map_or(&[][..], crate::rules::Config::test_features);
-        let whole = core.references(&[], test_features, crate::rules::DIFF_EVIDENCE, check)?;
-        let (apps, layers) = match config {
+        let whole = core.references(&[], test_features, limit, check)?;
+        let (apps, layers, payload) = match config {
             Some(config) => {
                 let base = core.rules(config)?;
                 let evaluated = crate::rules::evaluate_prepared(
@@ -1134,13 +1155,12 @@ impl EvidenceResponse {
                     .collect();
                 let mut payload = evaluated.data;
                 Self::stamp_revision(&mut payload, core.pin);
-                check()?;
-                core.keep_diff_check(&config.content_hash, payload);
-                (base.apps().to_vec(), layers)
+                (base.apps().to_vec(), layers, Some(payload))
             }
             None => (
                 crate::rules::unruled_apps(core.app_candidates()?, check)?,
                 BTreeMap::new(),
+                None,
             ),
         };
         let mut modules = Vec::with_capacity(whole.modules.len());
@@ -1155,11 +1175,14 @@ impl EvidenceResponse {
                 .context("store_unavailable: module language")?;
             modules.push((path.to_owned(), language.to_owned()));
         }
-        Ok(architecture_core::AppPart {
-            apps,
-            layers,
-            modules,
-        })
+        Ok((
+            architecture_core::AppPart {
+                apps,
+                layers,
+                modules,
+            },
+            payload,
+        ))
     }
 
     /// The module paths of `part` whose app is one of `named` (#851).
