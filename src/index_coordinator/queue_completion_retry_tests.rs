@@ -1,13 +1,6 @@
 use super::*;
 use std::fs;
 
-/// A named pipe where a source belongs. A nonregular source still fails capture: #576 skips
-/// only unreadable text, and #1601 skips only symlinks.
-fn nonregular_source(path: &std::path::Path) {
-    let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
-}
-
 /// The daemon's stop command, never set here.
 fn running() -> CancelFlag {
     Arc::new(std::sync::atomic::AtomicBool::new(false))
@@ -433,7 +426,7 @@ fn failed_and_cached_failed_rows_keep_watcher_full_due() {
         work.disable_native_watcher_for_tests();
         work.force_periodic_inventory_for_tests();
         let watcher = std::sync::Mutex::new(Some((Arc::downgrade(&session), work)));
-        nonregular_source(&options.workspace_root.join("bad.js"));
+        std::os::unix::fs::symlink("a.js", options.workspace_root.join("package.json")).unwrap();
         let row = store.enqueue_request(&options, None).unwrap();
         if cached {
             store.inject_queue_finish_failure(false);
@@ -465,9 +458,11 @@ fn failed_and_cached_failed_rows_keep_watcher_full_due() {
             .unwrap(),
             1
         );
+        let terminal = store.request_by_id(&row.id).unwrap().unwrap();
+        assert_eq!(terminal.state, "failed");
         assert_eq!(
-            store.request_by_id(&row.id).unwrap().unwrap().state,
-            "failed"
+            terminal.error_code.as_deref(),
+            Some("index_failed: unsupported input type")
         );
         let guard = watcher.lock().unwrap();
         let work = &guard.as_ref().unwrap().1;

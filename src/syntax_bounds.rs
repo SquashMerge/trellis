@@ -111,7 +111,7 @@ pub struct PartialFile {
     pub language: String,
     pub path: String,
     /// `syntax_error`, `depth_limit`, `visit_limit`, `evidence_budget`, `oversized` or
-    /// `not_utf8`.
+    /// `not_utf8` or `non_regular`.
     pub reason: &'static str,
     pub range: Range,
     pub subtrees: usize,
@@ -120,7 +120,6 @@ pub struct PartialFile {
 /// The `partialFiles` reason of a document published with only its file module, from its
 /// stored coverage diagnostic.
 pub(crate) fn module_only_reason(diagnostic: Option<&str>) -> Option<&'static str> {
-    use crate::skipped_source::Skip;
     let diagnostic = diagnostic?;
     // A parse past measurement's parse-work budget (#1282) is one more per-file budget.
     if diagnostic == crate::evidence_limits::DIAGNOSTIC
@@ -128,7 +127,7 @@ pub(crate) fn module_only_reason(diagnostic: Option<&str>) -> Option<&'static st
     {
         return Some("evidence_budget");
     }
-    [Skip::Oversized, Skip::NotUtf8]
+    crate::skipped_source::SKIPS
         .into_iter()
         .find(|skip| skip.diagnostic() == diagnostic)
         .map(|skip| skip.reason())

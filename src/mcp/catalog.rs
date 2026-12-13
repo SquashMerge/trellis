@@ -277,6 +277,36 @@ mod tests {
     }
 
     #[test]
+    fn every_partial_file_schema_advertises_non_regular() {
+        let tools = entries();
+        for name in [
+            "trellis_metrics",
+            "trellis_references",
+            "trellis_rules_check",
+            "trellis_rules_explain",
+        ] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            let schema = &tool["outputSchema"];
+            let item = schema
+                .pointer("/oneOf/0/properties/data/properties/partialFiles/items")
+                .unwrap();
+            let item = match item["$ref"].as_str() {
+                Some(reference) => schema
+                    .pointer(reference.strip_prefix('#').unwrap())
+                    .unwrap(),
+                None => item,
+            };
+            assert!(
+                item["properties"]["reason"]["enum"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("non_regular")),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn exact_full_catalog_and_bounds() {
         let bless = std::env::var_os("TRELLIS_BLESS_MCP_CATALOG").is_some();
         let golden = |schemas, tools, file: &str, fixture: &str| -> Value {

@@ -6,7 +6,7 @@
 - **Ratification:** Ratified by the supervisor on 2026-12-13 under the owner's amendment-ratification delegation (2026-11-08); it extends the owner's rulings on #1639 (actionable lookup candidates), #1640 (compact Explore rows) and #1584 (exact literal lookup), as confirmed in Prime2's source review.
 - **Amends:** [Hand-reviewed contract checks](../../mcp-readonly-pilot-contract.md#hand-reviewed-contract-checks-not-executed-tests), [#1584 session selection and input](1584-explore.md#session-selection-and-input), [#1640 default compact rows](1640-explore-compact-sections.md#default-compact-rows-and-metadata)
 
-`toolVersion` is **63** (previously 61, #1640), because the Explore description
+`toolVersion` is **63** (previously 62, #1633), because the Explore description
 changes. The default and all tool sets, their entries and their order are unchanged.
 
 ## Failure text
