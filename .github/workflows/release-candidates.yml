@@ -53,16 +53,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # DIAGNOSTIC (#1675): arm only, unchanged and with added swap.
         include:
-          - os: macos-15
-            target: aarch64-apple-darwin
-            arch: arm64
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            arch: x86_64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             arch: aarch64
+            swap: 'no'
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: aarch64
+            swap: 'yes'
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -86,8 +86,41 @@ jobs:
           echo "TRELLIS_BUILD_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
           python3 -c 'import tomllib; print("RELEASE_VERSION=" + tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])' >> "$GITHUB_ENV"
+      - name: Add swap (diagnostic)
+        if: matrix.swap == 'yes'
+        shell: bash
+        run: |
+          swapon --show; free -m
+          sudo fallocate -l 16G /swapfile-1675
+          sudo chmod 600 /swapfile-1675
+          sudo mkswap /swapfile-1675
+          sudo swapon /swapfile-1675
+          swapon --show; free -m
       - name: Native suite
-        run: ./tools/verify
+        shell: bash
+        run: |
+          nproc; free -m; swapon --show; df -h / "$RUNNER_TEMP"; cat /proc/sys/vm/overcommit_memory
+          monitor() {
+            while :; do
+              echo "::group::resources $(date -u +%H:%M:%SZ)"
+              free -m
+              df -h / | tail -n 1
+              cat /proc/pressure/memory 2>/dev/null
+              for f in "${TMPDIR:-/tmp}"/trellis-verify.*/*; do
+                [ -f "$f" ] && echo "lane $(basename "$f"): $(tail -n 1 "$f" | cut -c1-160)"
+              done
+              ps -eo pid,rss,pcpu,etime,args --sort=-rss | head -n 12 | cut -c1-240
+              sudo dmesg 2>/dev/null | grep -iE 'oom|killed process|out of memory' | tail -n 5
+              echo "::endgroup::"
+              sleep 30
+            done
+          }
+          monitor &
+          monitor_pid=$!
+          status=0
+          ./tools/verify || status=$?
+          kill "$monitor_pid" 2>/dev/null || true
+          exit "$status"
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
           TRELLIS_BROWSER_SYSTEM_DEPS: ${{ runner.os == 'Linux' && '1' || '' }}
