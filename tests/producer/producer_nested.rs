@@ -317,9 +317,14 @@ fn resident_world() -> World {
 
 /// `resident_world` over the checkout `setup` writes.
 fn resident_world_of(setup: impl FnOnce(&Path)) -> World {
+    resident_world_with(&[], setup)
+}
+
+/// `resident_world_of` with `extra` in the daemon's environment.
+fn resident_world_with(extra: &[(&str, &str)], setup: impl FnOnce(&Path)) -> World {
     let (name, value) = support::auto_intervals(FAST.0, FAST.1, FAST.2);
     let driver = support::stub_path().display().to_string();
-    let env = [
+    let mut env = vec![
         NESTED,
         RUST,
         (trellis::testing::NATIVE_WATCHER_ENV, "on"),
@@ -327,6 +332,7 @@ fn resident_world_of(setup: impl FnOnce(&Path)) -> World {
         ("TRELLIS_TEST_RESIDENT_DRIVER", "rust"),
         ("TRELLIS_TEST_RA_DRIVER", driver.as_str()),
     ];
+    env.extend_from_slice(extra);
     World::with_setup(&[], &env, setup)
 }
 
@@ -423,6 +429,79 @@ fn an_edit_in_a_nested_root_reemits_only_that_root_through_its_session() {
     let states = coverage(&world);
     assert!(states.contains(&("src/main.rs".into(), "complete".into())));
     assert!(states.contains(&("ws/src/lib.rs".into(), "complete".into())));
+}
+
+/// A nested root's session that ran a build script without recording its output names it on
+/// that root's record (#1651), after the session asked for a reload and a new one started: the
+/// root package's server, which recorded every output, is not named.
+#[test]
+fn a_nested_sessions_build_script_without_output_is_named_on_its_root() {
+    let world = resident_world_with(&[("TRELLIS_TEST_PRODUCER_BUILD_DATA", "1")], checkout);
+    opted_in(&world);
+    let edited = ws_artifact(&world, 1);
+    let root = root_artifact(&world, 9);
+    world.mode(json!({
+        "emit": root,
+        "driver": {"log": root_log(&world), "full": {"emit": root}, "delta": {}},
+        "nested": {"src/lib.rs": {
+            "emit": edited,
+            "driver": {
+                "log": nested_log(&world),
+                "full": {"emit": edited},
+                "reloadOnce": world.stub_dir.path().join("nested-reloaded"),
+                "buildScripts": {"ws-0123456789abcdef": false, "dep-89abcdef01234567": true},
+            },
+        }},
+    }));
+    edit(
+        &world,
+        "ws/src/lib.rs",
+        "pub fn ws() { helper(); }\nfn helper() {}\n",
+    );
+    let records = ended(&world, 2);
+    let record = &records[1];
+    assert_eq!(record["outcome"], "imported", "{record}");
+    assert_eq!(record["resident"], "resident: delta (nested roots only)");
+    assert!(world.stub_dir.path().join("nested-reloaded").exists());
+    let ws = &record["nestedRoots"]["roots"][0];
+    assert_eq!((&ws["path"], &ws["via"]), (&json!("ws"), &json!("session")));
+    assert_eq!(ws["buildScriptsWithoutOutput"], json!(["ws"]), "{record}");
+    assert_eq!(record.get("buildScriptsWithoutOutput"), None, "{record}");
+}
+
+/// A nested root whose session ran a build script without output, and then failed, falls back
+/// to its one-shot run: no session served it, so its entry carries no note (#1651).
+#[test]
+fn a_nested_root_served_by_its_one_shot_run_carries_no_session_note() {
+    let world = resident_world_with(&[("TRELLIS_TEST_PRODUCER_BUILD_DATA", "1")], checkout);
+    opted_in(&world);
+    let edited = ws_artifact(&world, 1);
+    let root = root_artifact(&world, 9);
+    world.mode(json!({
+        "emit": root,
+        "driver": {"log": root_log(&world), "full": {"emit": root}, "delta": {}},
+        "nested": {"src/lib.rs": {
+            "emit": edited,
+            "driver": {
+                "log": nested_log(&world),
+                "error": "internal",
+                "buildScripts": {"ws-0123456789abcdef": false},
+            },
+        }},
+    }));
+    edit(
+        &world,
+        "ws/src/lib.rs",
+        "pub fn ws() { helper(); }\nfn helper() {}\n",
+    );
+    let records = ended(&world, 2);
+    let record = &records[1];
+    assert_eq!(record["outcome"], "imported", "{record}");
+    // The session was leased and asked: it scanned its target before it failed.
+    assert_eq!(nested_requests(&world).len(), 1);
+    let ws = &record["nestedRoots"]["roots"][0];
+    assert_eq!((&ws["path"], &ws["via"]), (&json!("ws"), &json!("oneShot")));
+    assert_eq!(ws.get("buildScriptsWithoutOutput"), None, "{record}");
 }
 
 #[test]
@@ -525,11 +604,24 @@ fn a_nested_edit_that_is_a_root_build_input_goes_through_the_root_server() {
 /// changed root's documents are `failed`.
 #[test]
 fn a_refused_nested_only_delta_keeps_the_root_evidence_and_fails_the_nested_documents() {
-    let world = resident_world();
+    let world = resident_world_with(&[("TRELLIS_TEST_PRODUCER_BUILD_DATA", "1")], checkout);
     opted_in(&world);
     let (base, _, _) = head_selection(&world);
     let bad = malformed_ws_artifact(&world);
-    resident_mode(&world, &root_artifact(&world, 9), json!({}), &bad);
+    let root = root_artifact(&world, 9);
+    // The session that emits the refused documents ran a build script without output (#1651).
+    world.mode(json!({
+        "emit": root,
+        "driver": {"log": root_log(&world), "full": {"emit": root}, "delta": {}},
+        "nested": {"src/lib.rs": {
+            "emit": bad,
+            "driver": {
+                "log": nested_log(&world),
+                "full": {"emit": bad},
+                "buildScripts": {"ws-0123456789abcdef": false},
+            },
+        }},
+    }));
     edit(
         &world,
         "ws/src/lib.rs",
@@ -548,6 +640,9 @@ fn a_refused_nested_only_delta_keeps_the_root_evidence_and_fails_the_nested_docu
             .starts_with("import_refused"),
         "{record}"
     );
+    // Demoted to `failed`, the root is no longer one its session served: no session note.
+    assert_eq!(root.get("via"), None, "{record}");
+    assert_eq!(root.get("buildScriptsWithoutOutput"), None, "{record}");
     let (_, delta_base, deltas) = head_selection(&world);
     assert_eq!((delta_base, deltas), (Some(base), 1));
     let states = coverage(&world);

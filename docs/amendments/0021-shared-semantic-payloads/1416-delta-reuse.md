@@ -16,6 +16,7 @@ D4 deferred cross-batch reuse to its own owner decision. This amendment rules on
 - An inherited document whose key misses is settled again from its base raw proofs against the
   effective batch, and keyed by the delta batch. A dependency term that differs at N is one way
   to miss. Every re-emitted document is also keyed by the delta batch.
+  *Amended by [#1656: a delta copies its unaffected inherited documents from the head](../contract-v1/1656-delta-copies-unaffected.md).*
 - No other payload crosses batches. A full batch reuses nothing from an earlier batch, and
   general cross-batch reuse for fresh full runs stays deferred to its own owner decision.
 

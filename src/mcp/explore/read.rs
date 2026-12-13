@@ -63,6 +63,13 @@ fn configured_meta(descriptor: Option<Value>) -> Value {
     json!({"rulesFile":descriptor,"check":null,"semanticBases":[]})
 }
 
+pub(super) fn in_directory(path: &str, directory: &str) -> bool {
+    directory == "."
+        || path
+            .strip_prefix(directory)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
 fn resolve(
     literal: &str,
     kind: Option<&str>,
@@ -118,13 +125,9 @@ fn resolve(
     }
     if wanted("directory")
         && !literal.ends_with('/')
-        && documents.iter().any(|document| {
-            literal == "."
-                || document
-                    .path
-                    .strip_prefix(literal)
-                    .is_some_and(|suffix| suffix.starts_with('/'))
-        })
+        && documents
+            .iter()
+            .any(|document| in_directory(&document.path, literal))
     {
         targets.push(Target {
             candidate: candidate("directory", literal, literal, json!({"path":literal})),
@@ -282,6 +285,7 @@ pub(super) fn attempt(
     #[cfg(feature = "test-support")] hook: Option<&super::TestHook>,
 ) -> Result<Value> {
     let kind = args.get("kind").and_then(Value::as_str);
+    let compact = args.get("detail").and_then(Value::as_str) != Some("full");
     let explicit = args.get("aspects").and_then(Value::as_array);
     let requested =
         |aspect| explicit.is_none_or(|aspects| aspects.iter().any(|value| value == aspect));
@@ -322,11 +326,6 @@ pub(super) fn attempt(
         hook(super::Stage::Captured);
     }
     let documents = response.mcp_native_documents(None, check)?;
-    let sources = source_set(&documents, args)?;
-    let source_paths: BTreeSet<_> = sources
-        .iter()
-        .map(|document| document.path.clone())
-        .collect();
     let endpoint_inventory = if kind.is_none()
         || kind == Some("endpoint")
         || (explicit.is_some() && requested("endpoints"))
@@ -352,6 +351,17 @@ pub(super) fn attempt(
         endpoint_inventory.as_ref(),
         check,
     )?;
+    if targets.is_empty() {
+        return super::lookup_failure::answer(
+            cx.id,
+            literal,
+            kind,
+            response,
+            &documents,
+            configuration,
+            check,
+        );
+    }
     let tiers = response.mcp_language_tiers()?;
     let frame = Frame {
         id: cx.id,
@@ -369,9 +379,6 @@ pub(super) fn attempt(
         .get("limit")
         .and_then(crate::mcp::wire::uint)
         .map(|value| value as usize);
-    if targets.is_empty() {
-        return Ok(crate::mcp::tools::failure(cx.id, "not_found"));
-    }
     if targets.len() > 1 {
         return frame.candidates(
             &targets
@@ -383,6 +390,11 @@ pub(super) fn attempt(
         );
     }
     let target = targets.pop().expect("one resolved target");
+    let sources = source_set(&documents, args)?;
+    let source_paths: BTreeSet<_> = sources
+        .iter()
+        .map(|document| document.path.clone())
+        .collect();
     #[cfg(feature = "test-support")]
     if let Some(hook) = hook {
         hook(super::Stage::Resolved);
@@ -426,13 +438,7 @@ pub(super) fn attempt(
         "symbol" | "file" => target.document.iter().cloned().collect(),
         "directory" => documents
             .iter()
-            .filter(|document| {
-                literal == "."
-                    || document
-                        .path
-                        .strip_prefix(literal)
-                        .is_some_and(|suffix| suffix.starts_with('/'))
-            })
+            .filter(|document| in_directory(&document.path, literal))
             .cloned()
             .collect(),
         "endpoint" => handler_document.iter().cloned().collect(),
@@ -891,6 +897,7 @@ pub(super) fn attempt(
             aspect,
             rows,
             meta,
+            compact,
             offset,
             limit: effective_limit,
             architecture: matches!(aspect, "references" | "rules" | "endpoints"),

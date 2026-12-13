@@ -153,6 +153,96 @@ pub fn take_closure_failure_lines() -> Vec<String> {
     CLOSURE_FAILURES.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
 }
 
+thread_local! {
+    static SETTLEMENTS: std::cell::RefCell<SettledDocuments> = std::cell::RefCell::new(SettledDocuments::default());
+}
+
+/// The documents staged joins on this thread settled, and those a delta copied instead
+/// (#1656), as `(language, path)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SettledDocuments {
+    pub settled: std::collections::BTreeSet<(String, String)>,
+    pub copied: std::collections::BTreeSet<(String, String)>,
+}
+
+pub(crate) fn note_settlement(document: &native::DocumentKey, copied: bool) {
+    SETTLEMENTS.with(|cell| {
+        let mut documents = cell.borrow_mut();
+        let key = (document.language.clone(), document.path.clone());
+        if copied {
+            documents.copied.insert(key);
+        } else {
+            documents.settled.insert(key);
+        }
+    });
+}
+
+thread_local! {
+    static BEFORE_DELTA_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `hook` once on this thread, before a delta join's copy walk decides its first
+/// candidate (#1656).
+pub fn before_delta_copy(hook: impl FnOnce() + 'static) {
+    BEFORE_DELTA_COPY.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn run_before_delta_copy() {
+    if let Some(hook) = BEFORE_DELTA_COPY.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+thread_local! {
+    static DELTA_SCAN_ALLOWANCE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets this thread's allowance for a delta's optional copy analysis (#1656); `None` restores
+/// the production allowance.
+pub fn set_delta_scan_allowance(bytes: Option<u64>) {
+    DELTA_SCAN_ALLOWANCE.with(|cell| cell.set(bytes));
+}
+
+pub(crate) fn delta_scan_allowance() -> Option<u64> {
+    DELTA_SCAN_ALLOWANCE.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    static SCAN_GIVE_UPS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    static SCRATCH_FULL: std::cell::RefCell<Vec<(i64, i64, i64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A scratch write hit the scratch's cap: its `(page_count, max_page_count, page_size)` right
+/// after the refused insert (#1656).
+pub(crate) fn note_scratch_full(pages: i64, cap: i64, size: i64) {
+    SCRATCH_FULL.with(|cell| cell.borrow_mut().push((pages, cap, size)));
+}
+
+/// The scratch's `(page_count, max_page_count, page_size)` after each refused write since the
+/// last call (#1656).
+pub fn take_scratch_full() -> Vec<(i64, i64, i64)> {
+    SCRATCH_FULL.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+/// The copy analysis gave up while staging candidates, after `staged` of them (#1656).
+pub(crate) fn note_scan_give_up(staged: usize) {
+    SCAN_GIVE_UPS.with(|cell| cell.borrow_mut().push(staged));
+}
+
+/// How many candidates each copy analysis that gave up while staging them had staged, since
+/// the last call (#1656).
+pub fn take_scan_give_ups() -> Vec<usize> {
+    SCAN_GIVE_UPS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+/// What staged joins on this thread settled and copied since the last call (#1656).
+pub fn take_settled_documents() -> SettledDocuments {
+    SETTLEMENTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
 /// The terminal error a semantic import request that failed with `error` records (#445).
 pub fn semantic_import_stored_failure(error: &anyhow::Error) -> String {
     crate::store::requests::stored_failure(

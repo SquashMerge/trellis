@@ -1097,11 +1097,11 @@ SELECT (SELECT length(content_hash)+20 FROM class_projections WHERE cid=x.cid)+(
 UNION ALL
 SELECT (SELECT length(content_hash)+20 FROM class_projections WHERE cid=x.cid)+COALESCE(length(CAST(x.id AS BLOB)),0)+39+(CASE WHEN x.target IS NULL THEN 0 ELSE 39 END)+COALESCE(length(CAST(x.payload AS BLOB)),0) AS row_bytes,1 AS class,0 AS read_a FROM class_relations x WHERE x.cid=?2
 )"#;
-const DATABASE_SCHEMA_VERSION: u32 = 53;
+const DATABASE_SCHEMA_VERSION: u32 = 54;
 const EXTRACTOR_VERSION: &str = "native-v6-delta-v1";
 const EVIDENCE_FORMAT: &str = "terminal-native-graph-v1";
-const CACHE_SCHEMA_V53: &str = r#"
-CREATE TABLE index_metadata(singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL CHECK(schema_version=53), extractor_version TEXT NOT NULL CHECK(extractor_version='native-v6-delta-v1'), root_spelling TEXT NOT NULL, root_device TEXT NOT NULL, root_inode TEXT NOT NULL, index_generation TEXT NOT NULL, index_revision INTEGER NOT NULL CHECK(index_revision BETWEEN 0 AND 9007199254740991), last_opened_at INTEGER NOT NULL CHECK(last_opened_at BETWEEN 0 AND 9007199254740991), indexed_at TEXT NOT NULL, stats TEXT NOT NULL, diagnostics TEXT NOT NULL, reconcile_options TEXT);
+const CACHE_SCHEMA_V54: &str = r#"
+CREATE TABLE index_metadata(singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL CHECK(schema_version=54), extractor_version TEXT NOT NULL CHECK(extractor_version='native-v6-delta-v1'), root_spelling TEXT NOT NULL, root_device TEXT NOT NULL, root_inode TEXT NOT NULL, index_generation TEXT NOT NULL, index_revision INTEGER NOT NULL CHECK(index_revision BETWEEN 0 AND 9007199254740991), last_opened_at INTEGER NOT NULL CHECK(last_opened_at BETWEEN 0 AND 9007199254740991), indexed_at TEXT NOT NULL, stats TEXT NOT NULL, diagnostics TEXT NOT NULL, reconcile_options TEXT);
 CREATE TABLE native_producers(id TEXT NOT NULL,version TEXT NOT NULL,executable_hash TEXT NOT NULL CHECK(length(executable_hash)=64),kind TEXT NOT NULL CHECK(kind='native'),position_encoding TEXT NOT NULL CHECK(position_encoding='utf8'),PRIMARY KEY(id,version));
 CREATE TABLE native_producer_languages(producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,inventory_authenticated INTEGER NOT NULL CHECK(inventory_authenticated IN (0,1)),ordinal INTEGER NOT NULL CHECK(ordinal>=0),PRIMARY KEY(producer_id,producer_version,language),UNIQUE(producer_id,producer_version,ordinal),FOREIGN KEY(producer_id,producer_version) REFERENCES native_producers(id,version) DEFERRABLE INITIALLY DEFERRED);
 CREATE TABLE native_producer_inputs(producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,component_name TEXT NOT NULL,ordinal INTEGER NOT NULL CHECK(ordinal>=0),PRIMARY KEY(producer_id,producer_version,language,component_name),UNIQUE(producer_id,producer_version,language,ordinal),FOREIGN KEY(producer_id,producer_version,language) REFERENCES native_producer_languages(producer_id,producer_version,language) DEFERRABLE INITIALLY DEFERRED);
@@ -1172,7 +1172,7 @@ CREATE TABLE semantic_producer_languages(id TEXT NOT NULL,version TEXT NOT NULL,
 CREATE TABLE semantic_revision_producers(revision_id TEXT NOT NULL REFERENCES native_revisions(id),id TEXT NOT NULL,version TEXT NOT NULL,context_mode TEXT NOT NULL CHECK(context_mode IN ('fullCaptured','controlledProfile')),context_trust TEXT,context_input_hash TEXT,CHECK((context_mode='fullCaptured' AND context_trust IS NULL AND context_input_hash IS NULL) OR (context_mode='controlledProfile' AND context_trust IS NOT NULL AND context_trust IN ('restricted','trusted') AND context_input_hash IS NOT NULL AND length(context_input_hash)=64)),PRIMARY KEY(revision_id,id),UNIQUE(revision_id,id,version),FOREIGN KEY(id,version) REFERENCES semantic_producers(id,version));
 CREATE TABLE semantic_requested_producers(revision_id TEXT NOT NULL REFERENCES native_revisions(id),id TEXT NOT NULL,version TEXT NOT NULL,executable_hash TEXT NOT NULL CHECK(length(executable_hash)=64),PRIMARY KEY(revision_id,id));
 CREATE TABLE semantic_requested_producer_languages(revision_id TEXT NOT NULL,id TEXT NOT NULL,language TEXT NOT NULL,ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 0 AND 9007199254740991),PRIMARY KEY(revision_id,id,language),UNIQUE(revision_id,id,ordinal),FOREIGN KEY(revision_id,id) REFERENCES semantic_requested_producers(revision_id,id));
-CREATE TABLE semantic_payloads(payload_id INTEGER PRIMARY KEY,payload_key TEXT UNIQUE CHECK(payload_key IS NULL OR length(payload_key)=64),producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,path TEXT NOT NULL,version_id TEXT NOT NULL,batch_id INTEGER REFERENCES semantic_raw_batches(batch_id),join_inputs TEXT,content_hash BLOB CHECK(content_hash IS NULL OR length(content_hash)=32),bound_calls INTEGER NOT NULL DEFAULT 0 CHECK(bound_calls BETWEEN 0 AND 9007199254740991),unresolved_calls INTEGER NOT NULL DEFAULT 0 CHECK(unresolved_calls BETWEEN 0 AND 9007199254740991),CHECK(payload_key IS NULL OR batch_id IS NOT NULL),FOREIGN KEY(producer_id,producer_version,language) REFERENCES semantic_producer_languages(id,version,language));
+CREATE TABLE semantic_payloads(payload_id INTEGER PRIMARY KEY,payload_key TEXT UNIQUE CHECK(payload_key IS NULL OR length(payload_key)=64),producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,path TEXT NOT NULL,version_id TEXT NOT NULL,batch_id INTEGER REFERENCES semantic_raw_batches(batch_id),join_inputs TEXT,content_hash BLOB CHECK(content_hash IS NULL OR length(content_hash)=32),bound_calls INTEGER NOT NULL DEFAULT 0 CHECK(bound_calls BETWEEN 0 AND 9007199254740991),unresolved_calls INTEGER NOT NULL DEFAULT 0 CHECK(unresolved_calls BETWEEN 0 AND 9007199254740991),tally TEXT CHECK(tally IS NULL OR json_valid(tally)),CHECK(payload_key IS NULL OR batch_id IS NOT NULL),FOREIGN KEY(producer_id,producer_version,language) REFERENCES semantic_producer_languages(id,version,language));
 CREATE INDEX semantic_payloads_reuse ON semantic_payloads(batch_id,language,path,version_id);
 CREATE TABLE semantic_coverage(tuple_id INTEGER PRIMARY KEY,revision_id TEXT NOT NULL,producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,path TEXT NOT NULL,requested INTEGER NOT NULL CHECK(requested IN (0,1)),selected INTEGER NOT NULL CHECK(selected IN (0,1)),state TEXT NOT NULL CHECK(state IN ('notRequested','omitted','unsupported','failed','partial','complete')),diagnostic TEXT,payload_id INTEGER REFERENCES semantic_payloads(payload_id),UNIQUE(revision_id,producer_id,language,path),UNIQUE(tuple_id,revision_id),FOREIGN KEY(revision_id) REFERENCES native_revisions(id),FOREIGN KEY(producer_id,producer_version,language) REFERENCES semantic_producer_languages(id,version,language),FOREIGN KEY(revision_id,producer_id,producer_version) REFERENCES semantic_revision_producers(revision_id,id,version),FOREIGN KEY(revision_id,language,path) REFERENCES revision_documents(revision_id,language,path));
 CREATE INDEX semantic_coverage_history ON semantic_coverage(producer_id,language,path,revision_id);
@@ -1194,7 +1194,7 @@ CREATE INDEX semantic_raw_captures_batch ON semantic_raw_captures(batch_id);
 CREATE TABLE semantic_batch_witnesses(batch_id INTEGER PRIMARY KEY REFERENCES semantic_raw_batches(batch_id));
 CREATE TABLE semantic_batch_witness_documents(batch_id INTEGER NOT NULL REFERENCES semantic_raw_batches(batch_id),language TEXT NOT NULL,path TEXT NOT NULL,snapshot_json TEXT NOT NULL CHECK(json_valid(snapshot_json)),PRIMARY KEY(batch_id,language,path));
 CREATE TABLE semantic_raw_exclusions(batch_id INTEGER NOT NULL REFERENCES semantic_raw_batches(batch_id),language TEXT NOT NULL,path TEXT NOT NULL,reason TEXT NOT NULL CHECK(reason IN ('notRequested','unsupported','failed')),PRIMARY KEY(batch_id,language,path));
-CREATE TABLE semantic_raw_inherited(batch_id INTEGER NOT NULL REFERENCES semantic_raw_batches(batch_id),language TEXT NOT NULL,path TEXT NOT NULL,PRIMARY KEY(batch_id,language,path));
+CREATE TABLE semantic_raw_inherited(batch_id INTEGER NOT NULL REFERENCES semantic_raw_batches(batch_id),language TEXT NOT NULL,path TEXT NOT NULL,affected INTEGER NOT NULL DEFAULT 0 CHECK(affected IN (0,1)),PRIMARY KEY(batch_id,language,path));
 CREATE TABLE semantic_revision_raw_selections(revision_id TEXT NOT NULL REFERENCES native_revisions(id),producer_id TEXT NOT NULL,batch_id INTEGER NOT NULL REFERENCES semantic_raw_batches(batch_id),captured_pin TEXT NOT NULL REFERENCES native_revisions(id),base_batch_id INTEGER REFERENCES semantic_raw_batches(batch_id),base_captured_pin TEXT REFERENCES native_revisions(id),deltas_on_base INTEGER NOT NULL CHECK(deltas_on_base BETWEEN 0 AND 9007199254740991),CHECK((base_batch_id IS NULL)=(base_captured_pin IS NULL) AND (base_batch_id IS NULL)=(deltas_on_base=0)),PRIMARY KEY(revision_id,producer_id));
 CREATE INDEX semantic_raw_selections_batch ON semantic_revision_raw_selections(batch_id);
 CREATE INDEX semantic_raw_selections_captured_pin ON semantic_revision_raw_selections(captured_pin);
@@ -3520,7 +3520,7 @@ fn expected_cache_objects() -> Result<&'static Vec<CacheObject>> {
     #[cfg(test)]
     EXPECTED_CACHE_SHAPE_BUILDS.with(|count| count.set(count.get() + 1));
     let expected = Connection::open_in_memory()?;
-    expected.execute_batch(CACHE_SCHEMA_V53)?;
+    expected.execute_batch(CACHE_SCHEMA_V54)?;
     let built = cache_objects(&expected)?;
     Ok(EXPECTED.get_or_init(|| built))
 }
@@ -3544,7 +3544,7 @@ mod cache_shape_once_tests {
 
     fn current_schema_db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V53).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V54).unwrap();
         db.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)
             .unwrap();
         db
@@ -7645,7 +7645,7 @@ fn write_import_coverage(
     inputs: &semantic_payload::KeyInputs,
 ) -> Result<()> {
     for coverage in &publication.coverage {
-        let plan = prewrite_coverage(db, key, coverage, publication, batch, inputs)?;
+        let plan = prewrite_coverage(db, key, coverage, publication, batch, inputs, None)?;
         write_coverage_manifest(db, key, &plan)?;
     }
     Ok(())
@@ -7674,17 +7674,16 @@ impl<'a> PayloadBatch<'a> {
         let Some(base) = self.base else {
             return Ok(vec![own]);
         };
-        let inherited: bool = query_row_cached(
+        // An inherited document the delta may affect through a changed symbol's presence is
+        // keyed by the delta only: its base key does not capture that change (#1656). The
+        // marking is the delta's, so every settlement of its effective batch withholds it.
+        let reusable: bool = query_row_cached(
             db,
-            "SELECT EXISTS(SELECT 1 FROM semantic_raw_inherited WHERE batch_id=?1 AND language=?2 AND path=?3)",
+            "SELECT EXISTS(SELECT 1 FROM semantic_raw_inherited WHERE batch_id=?1 AND language=?2 AND path=?3 AND affected=0)",
             params![self.batch, language, path],
             |r| r.get(0),
         )?;
-        Ok(if inherited {
-            vec![base, own]
-        } else {
-            vec![own]
-        })
+        Ok(if reusable { vec![base, own] } else { vec![own] })
     }
 }
 
@@ -7702,6 +7701,40 @@ struct CoveragePlan {
     oracle: Option<(String, crate::semantic_records::SemanticPublication)>,
 }
 
+/// Names each head tuple a delta copied (#1656) from a manifest row of revision `key`, with the
+/// freshness the join gave each of its payload's bases. The publication's compare-and-swap
+/// holds the head the join read, which still names every copied tuple.
+fn publish_delta_copies(db: &Connection, key: &str, producer: &str) -> Result<()> {
+    let mut statement = db.prepare(
+        "SELECT s.language,s.path,d.tuple_id,d.payload_id,d.freshness FROM stage.delta_copies d \
+         JOIN stage.sources s ON s.ord=d.source_ord WHERE d.freshness IS NOT NULL ORDER BY d.source_ord",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let (language, path, tuple, payload): (String, String, i64, i64) =
+            (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
+        let freshness: Vec<(i64, crate::semantic_records::Freshness)> =
+            serde_json::from_str(row.get_ref(4)?.as_str()?).context("delta copy freshness")?;
+        let copied = execute_cached(
+            db,
+            "INSERT INTO semantic_coverage(revision_id,producer_id,producer_version,language,path,requested,selected,state,diagnostic,payload_id) \
+             SELECT ?1,producer_id,producer_version,language,path,requested,selected,state,diagnostic,payload_id FROM semantic_coverage \
+             WHERE tuple_id=?2 AND producer_id=?3 AND language=?4 AND path=?5 AND payload_id=?6",
+            params![key, tuple, producer, language, path, payload],
+        )?;
+        ensure!(copied == 1, "revision conflict: delta copy source changed");
+        let tuple = db.last_insert_rowid();
+        for (basis, fresh) in freshness {
+            execute_cached(
+                db,
+                "INSERT INTO semantic_coverage_freshness(revision_id,tuple_id,basis_id,freshness) VALUES(?1,?2,?3,?4)",
+                params![key, tuple, basis, semantic_variant(&fresh)?],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Writes `coverage`'s payload, or finds the stored one its input key names, and returns what
 /// its manifest row needs. Nothing it writes is part of any revision until a manifest row
 /// names the payload (Decision 0021 item 1), so it may commit before the publication that
@@ -7715,6 +7748,7 @@ fn prewrite_coverage(
     publication: &crate::semantic_records::SemanticPublication,
     batch: Option<PayloadBatch<'_>>,
     inputs: &semantic_payload::KeyInputs,
+    settlement: Option<&str>,
 ) -> Result<CoveragePlan> {
     use crate::semantic_records as sem;
     let key = documents_at;
@@ -7979,11 +8013,20 @@ fn prewrite_coverage(
                 );
                 ids.insert(encoded.clone(), found.map_or(0, |(id, _)| *id));
             }
+            // A payload written before its settlement was recorded takes this one's: equal
+            // keys settle equally (#1656).
+            if let Some(settlement) = settlement {
+                execute_cached(
+                    db,
+                    "UPDATE semantic_payloads SET tally=?2 WHERE payload_id=?1 AND tally IS NULL",
+                    params![payload, settlement],
+                )?;
+            }
             (payload, ids)
         } else {
             execute_cached(
                 db,
-                "INSERT INTO semantic_payloads(payload_key,producer_id,producer_version,language,path,version_id,batch_id,join_inputs) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                "INSERT INTO semantic_payloads(payload_key,producer_id,producer_version,language,path,version_id,batch_id,join_inputs,tally) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![
                     payload_key,
                     coverage.producer_id,
@@ -7992,7 +8035,8 @@ fn prewrite_coverage(
                     coverage.document_path,
                     own_version,
                     payload_batch,
-                    payload_key.as_ref().map(|_| inputs.join_inputs())
+                    payload_key.as_ref().map(|_| inputs.join_inputs()),
+                    payload_key.as_ref().and(settlement)
                 ],
             )?;
             let payload = db.last_insert_rowid();
@@ -8186,8 +8230,10 @@ const RAW_PROOF_DOCUMENTS_SQL: &str = "INSERT OR IGNORE INTO semantic_raw_proof_
 /// two keyed reads.
 const RAW_SHARED_KEYS_SQL: &str = "INSERT INTO semantic_raw_shared_keys SELECT m.capture_id,c.symbol,CASE WHEN substr(c.symbol,1,6)='local ' THEN '' ELSE COALESCE(r.path,'') END,s.language,s.path,c.fact_digest FROM stage.claims c CROSS JOIN stage.sources s ON s.ord=c.source_ord CROSS JOIN capture_ids m ON m.ordinal=c.artifact LEFT JOIN stage.sources r ON r.ord=c.target_root WHERE c.claim_id>?1 AND c.claim_id<=?2 AND c.symbol IS NOT NULL AND c.presence=2 AND (EXISTS(SELECT 1 FROM stage.info_keys k WHERE k.artifact=c.artifact AND k.symbol=c.symbol AND k.scope=CASE WHEN substr(c.symbol,1,6)='local ' THEN c.source_ord ELSE COALESCE(c.target_root,-1) END AND k.claims>1) OR EXISTS(SELECT 1 FROM stage.info_symbols i WHERE i.artifact=c.artifact AND i.symbol=c.symbol AND i.global>0 AND i.total>1)) ON CONFLICT DO NOTHING";
 const RAW_EXCLUSIONS_SQL: &str = "INSERT OR IGNORE INTO semantic_raw_exclusions SELECT ?1,s.language,s.path,c.exclusion FROM stage.coverage c JOIN stage.sources s ON s.ord=c.source_ord WHERE c.exclusion IS NOT NULL AND c.inherited=0 ORDER BY c.source_ord";
-/// A delta's inherited documents (#1416), which keep their base dispositions.
-const RAW_INHERITED_SQL: &str = "INSERT OR IGNORE INTO semantic_raw_inherited SELECT ?1,s.language,s.path FROM stage.coverage c JOIN stage.sources s ON s.ord=c.source_ord WHERE c.inherited=1 ORDER BY c.source_ord";
+/// A delta's inherited documents (#1416), which keep their base dispositions, each marked when
+/// the delta may affect it (#1656): such a document is never reused by its base key, by the
+/// import or by any later settlement of the delta's effective batch.
+const RAW_INHERITED_SQL: &str = "INSERT OR IGNORE INTO semantic_raw_inherited SELECT ?1,s.language,s.path,EXISTS(SELECT 1 FROM stage.delta_affected a WHERE a.source_ord=c.source_ord) FROM stage.coverage c JOIN stage.sources s ON s.ord=c.source_ord WHERE c.inherited=1 ORDER BY c.source_ord";
 /// A proof's ID and fact digest are stored as their 32 bytes. `unhex` takes only hex digits,
 /// and lowercase ones only once the text equals its `lower`; any other staged text becomes
 /// NULL or the wrong length and fails the columns' NOT NULL and CHECK constraints. Unlike
@@ -8497,6 +8543,16 @@ fn prewrite_staged_semantic(
     let mut index = 0u64;
     staging::publication::read_documents(db, "stage.", producer, &mut |publication| {
         for coverage in &publication.coverage {
+            let settlement: Option<String> = query_row_cached(
+                db,
+                "SELECT record FROM stage.out_settlements WHERE language=?1 AND path=?2",
+                params![
+                    semantic_variant(&coverage.language)?,
+                    coverage.document_path
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
             plans.push(prewrite_coverage(
                 db,
                 documents_at,
@@ -8504,6 +8560,7 @@ fn prewrite_staged_semantic(
                 &publication,
                 Some(batch),
                 inputs,
+                settlement.as_deref(),
             )?);
         }
         if index % 1000 == 999 {
@@ -10074,7 +10131,7 @@ fn validate_v8_bootstrap(db: &Connection) -> Result<()> {
         indexed_at.is_empty() && options.is_none(),
         "incompatible_index: invalid v8 bootstrap metadata"
     );
-    // Fixed identifiers from CACHE_SCHEMA_V53 only. Do not read table names from
+    // Fixed identifiers from CACHE_SCHEMA_V54 only. Do not read table names from
     // sqlite_master or treat a partial publication as a valid empty bootstrap.
     for name in [
         "class_projections",
@@ -13055,7 +13112,7 @@ impl Store {
             db.pragma_update(None, "synchronous", "FULL")?;
             db.execute_batch("BEGIN IMMEDIATE")?;
             let result = (|| -> Result<()> {
-                db.execute_batch(CACHE_SCHEMA_V53)?;
+                db.execute_batch(CACHE_SCHEMA_V54)?;
                 let age = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
                 ensure!(age <= 9_007_199_254_740_991, "invalid_open_age");
                 db.execute(
@@ -15159,6 +15216,7 @@ impl Store {
             stage.budget(&batch_limits).check()?;
             Ok(())
         };
+        let mut timer = crate::diagnostic_markers::PhaseTimer::new("publish");
         // #995: everything no revision names yet, the raw batch and the documents' payloads,
         // commits first in short transactions, so readers of the prior head wait out only
         // those COMMITs. The publishing transaction below names them.
@@ -15185,6 +15243,7 @@ impl Store {
                 admitted.delta.as_ref().map(|delta| delta.base_batch_id),
                 &gate,
             )?;
+            timer.mark("raw_rows");
             gate()?;
             let plans = prewrite_staged_semantic(
                 &prewrite,
@@ -15202,6 +15261,7 @@ impl Store {
                 &gate,
             )?;
             prewrite.commit()?;
+            timer.mark("staged_semantic");
             (batch_id, plans)
         };
         let (batch_id, plans) = plans;
@@ -15272,9 +15332,12 @@ impl Store {
             )?;
         }
         gate()?;
+        timer.mark("revision_copy");
         for plan in &plans {
             write_coverage_manifest(&tx, &next_key, plan)?;
         }
+        publish_delta_copies(&tx, &next_key, &producer.id)?;
+        timer.mark("coverage_manifest");
         blocked.check(&tx);
         tx.execute(
             "INSERT INTO semantic_revision_raw_selections VALUES(?1,?2,?3,?4,?5,?6,?7)",
@@ -15291,8 +15354,11 @@ impl Store {
         tx.execute("INSERT INTO semantic_import_reports(revision_id,producer_id,report_json) VALUES(?1,?2,?3)",params![next_key,producer.id,report_json])?;
         tx.execute("INSERT INTO semantic_import_reports SELECT ?1,producer_id,report_json FROM semantic_import_reports WHERE revision_id=?2 AND producer_id<>?3",params![next_key,old_key,producer.id])?;
         native_first::copy_projection_except(&tx, &old_key, &next_key, &producer.id)?;
+        timer.mark("projection_copy");
         native_first::context::publish(self, &tx, &next_key, &producer.id, &descriptor, cancel)?;
+        timer.mark("context_publish");
         native_first::context::validate(&tx, &next_key)?;
+        timer.mark("context_validate");
         semantic_retention::copy(&tx, &old_key, &next_key, Some(&producer.id))?;
         for language in &descriptor.producer.languages {
             tx.execute("DELETE FROM semantic_reimport WHERE revision_id=?1 AND producer='' AND language=?2",params![next_key,language])?;
@@ -15373,6 +15439,7 @@ impl Store {
                 }
             }
         };
+        timer.mark("retention_and_commit");
         match committed {
             Ok(()) => Ok(next),
             Err(commit_error) => {
@@ -21831,7 +21898,7 @@ impl Store {
 #[test]
 fn selected_ancillary_budget_matches_main_text_key_bytes() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V53).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V54).unwrap();
     // The aggregate needs only synthetic child rows; FK behavior is covered by
     // publication/retention tests, not this isolated budget-SQL fixture.
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
@@ -21974,7 +22041,7 @@ fn selected_ancillary_budget_matches_main_text_key_bytes() {
 #[test]
 fn immutable_reference_slot_rejects_changed_payload() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V53).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V54).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     let owner = [0x11u8; 16];
     let original = [0x22u8; 16];
@@ -22032,7 +22099,7 @@ fn immutable_rows(db: &Connection, table: &str) -> Vec<(Option<i64>, Option<i64>
 #[test]
 fn immutable_append_inserts_skips_identical_and_rejects_changed_rows() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V53).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V54).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     let sql = "INSERT INTO native_version_macro_expansions VALUES(?1,?2,?3,?4)";
     let mut append = ImmutableAppend::default();

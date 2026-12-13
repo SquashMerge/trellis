@@ -84,14 +84,7 @@ fn discovery_ignores_secrets_builds_and_symlinks() {
     ] {
         write(p, name, "f()");
     }
-    for name in [
-        "node_modules",
-        "dist",
-        "build",
-        "target",
-        ".trellis",
-        "ignored",
-    ] {
+    for name in ["node_modules", "dist", "target", ".trellis", "ignored"] {
         fs::create_dir(p.join(name)).unwrap();
         write(p, &format!("{name}/hidden.js"), "f()");
     }
@@ -106,6 +99,49 @@ fn discovery_ignores_secrets_builds_and_symlinks() {
         ["keep.cjs", "keep.js", "keep.mjs"]
     );
 }
+/// A `build/` directory is captured like any other (#1651, #1653): a project may keep sources
+/// there, such as the files a Cargo build script `include!`s.
+#[test]
+fn discovery_captures_a_build_directory() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    write(
+        p,
+        "build.rs",
+        "include!(\"build/inputs.rs\");\nfn main() {}\n",
+    );
+    fs::create_dir(p.join("build")).unwrap();
+    write(
+        p,
+        "build/inputs.rs",
+        "const INPUTS: &[&str] = &[\"src/lib.rs\"];\n",
+    );
+    let g = run(&IndexOptions::new(p.to_owned()));
+    assert_eq!(
+        g.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+        ["build/inputs.rs", "build.rs"]
+    );
+}
+
+/// A `build/` directory an ignore rule names is still excluded, as generated output usually is.
+#[test]
+fn discovery_skips_an_ignored_build_directory() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    write(p, ".gitignore", "/build/\n");
+    write(p, "keep.js", "f()");
+    fs::create_dir(p.join("build")).unwrap();
+    write(p, "build/bundle.js", "f()");
+    fs::create_dir_all(p.join("web/build")).unwrap();
+    write(p, "web/.ignore", "build/\n");
+    write(p, "web/build/app.js", "f()");
+    let g = run(&IndexOptions::new(p.to_owned()));
+    assert_eq!(
+        g.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+        ["keep.js"]
+    );
+}
+
 #[test]
 fn measured_callees_are_terminal_not_targets() {
     let d = tempfile::tempdir().unwrap();
@@ -512,7 +548,8 @@ fn direct_symlink_artifacts_and_config_are_never_read() {
 fn java_python_discovery_respects_ignored_environments_and_source_symlinks() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path();
-    write(p, ".gitignore", "venv/\ngenerated/\n");
+    // `build/` is excluded only by an ignore rule (#1651), as a Gradle project ignores it.
+    write(p, ".gitignore", "venv/\ngenerated/\nbuild/\n");
     write(
         p,
         "Example.java",
@@ -598,6 +635,9 @@ fn source_symlinks_are_skipped_and_the_rest_of_the_checkout_indexes() {
 #[test]
 fn conventional_java_source_packages_are_not_confused_with_build_outputs() {
     let d = tempfile::tempdir().unwrap();
+    // Gradle's output directories, ignored as a Gradle project ignores them: `build/` is
+    // excluded only by an ignore rule (#1651), while a Java package named `build` is not.
+    fs::write(d.path().join(".gitignore"), "/build/\n/module/build/\n").unwrap();
     for path in [
         "buildSrc/src/main/java/com/example/build/BuildPlugin.java",
         "src/test/java/com/example/target/TargetTest.java",

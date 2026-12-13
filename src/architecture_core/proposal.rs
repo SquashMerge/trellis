@@ -129,8 +129,8 @@ enum Kind<'a> {
 }
 
 /// Whether the walk's fixed exclusions admit `path`: no hidden segment, no `.git`,
-/// `node_modules`, `.venv` or `.trellis` directory, and no `target`, `dist` or `build`
-/// directory outside a Java source layout. Ignore files are not read (a limitation).
+/// `node_modules`, `.venv` or `.trellis` directory, and no `target` or `dist` directory
+/// outside a Java source layout. Ignore files are not read (a limitation).
 fn admitted(path: &str) -> bool {
     let segments: Vec<&str> = path.split('/').collect();
     let directories = &segments[..segments.len() - 1];
@@ -142,7 +142,7 @@ fn admitted(path: &str) -> bool {
         .enumerate()
         .all(|(i, segment)| match *segment {
             "node_modules" => false,
-            "target" | "dist" | "build" => directories[..=i].windows(3).any(|w| {
+            "target" | "dist" => directories[..=i].windows(3).any(|w| {
                 w[0] == "src" && matches!(w[1], "main" | "test" | "testFixtures") && w[2] == "java"
             }),
             _ => true,

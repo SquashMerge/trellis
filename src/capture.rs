@@ -455,11 +455,14 @@ impl IgnoreRules {
 
 /// Layout exclusions shared with watcher classification. Ignore-file negations
 /// cannot override these; Java source trees may contain directories with build
-/// output names. `relative` must be a normal path relative to the checkout.
+/// output names. `build/` is not one (#1651, #1653): a project may keep sources there,
+/// such as a Cargo build script's `include!` files, so it is captured subject to the
+/// ignore rules and the capture bounds, like any other directory. `relative` must be a
+/// normal path relative to the checkout.
 pub(crate) fn excluded_directory(relative: &Path) -> bool {
     match relative.file_name().and_then(|name| name.to_str()) {
         Some(".git" | "node_modules" | ".venv" | ".trellis") => true,
-        Some("target" | "dist" | "build") => {
+        Some("target" | "dist") => {
             let parts: Vec<_> = relative.components().collect();
             !parts.windows(3).any(|p| {
                 p[0].as_os_str() == "src"

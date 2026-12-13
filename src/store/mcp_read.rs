@@ -995,6 +995,44 @@ impl EvidenceResponse {
         Ok(documents)
     }
 
+    /// The standalone find index's bounded hits, with only names and exact symbol IDs.
+    /// Suggestions do not need hydrated declarations, provenance or source lines.
+    pub(crate) fn mcp_indexed_symbol_names(
+        &self,
+        probes: &[&str],
+        max_name_bytes: usize,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Vec<(String, String)>> {
+        const PROBE_HITS: i64 = 32;
+        let max_name_bytes = i64::try_from(max_name_bytes)?;
+        let selected = self.selected(None)?;
+        let mut hits = BTreeSet::new();
+        for probe in probes {
+            // LIMIT bounds hits, not the retained-history scan needed to find them.
+            hits.extend(self.search_read(check, |_| {
+                super::symbol_trigrams::w2_name_hits(&self.db, &selected.key, probe, PROBE_HITS)
+            })?);
+        }
+        let mut statement = self.db.prepare_cached(
+            "SELECT CASE WHEN length(CAST(d.name AS BLOB)) <= ?3 THEN d.name END
+             FROM document_versions v
+             JOIN native_version_declarations d ON d.vid=v.vid
+             WHERE v.id=?1 AND d.syntax_id=?2",
+        )?;
+        let mut names = Vec::with_capacity(hits.len());
+        for (version, id) in hits {
+            check()?;
+            let name: Option<String> = statement.query_row(
+                params![version, id_codec::encode_sid(&id), max_name_bytes],
+                |row| row.get(0),
+            )?;
+            if let Some(name) = name {
+                names.push((name, id));
+            }
+        }
+        Ok(names)
+    }
+
     /// Exhaustive literal matching, never a ranked search or a first-page uniqueness test.
     pub fn mcp_resolve_native(
         &self,
@@ -4015,6 +4053,56 @@ mod enriched_read_tests {
         )
         .unwrap();
         (state, workspace, store, pin)
+    }
+
+    #[test]
+    fn explore_symbol_probe_deadline_interrupts_ordered_query() {
+        use super::super::symbol_trigrams::{ordered_searches, with_ordered_search};
+
+        // The exact hit is found first, but later ordered passes still have to
+        // walk past unrelated declarations to look for more matches.
+        let mut source = String::from("function Target() {}\n");
+        for i in 0..512 {
+            use std::fmt::Write as _;
+            writeln!(source, "function Unrelated{i}() {{}}").unwrap();
+        }
+        let (_state, _workspace, store, _pin) = explore_fixture(&[("src/a.js", &source)]);
+        let read = store.evidence_response().unwrap();
+        with_ordered_search(|| {
+            let before = ordered_searches();
+            let error = read
+                .mcp_indexed_symbol_names(&["Target"], 256, &mut || {
+                    if ordered_searches() > before {
+                        // Only expire while SQLite is stepping a statement in
+                        // the ordered branch, never in a pre/post Rust check.
+                        // SAFETY: the admitted connection and its statements
+                        // are live; these calls only inspect statement state.
+                        unsafe {
+                            let db = read.db.handle();
+                            let mut stmt = std::ptr::null_mut();
+                            loop {
+                                stmt = rusqlite::ffi::sqlite3_next_stmt(db, stmt);
+                                if stmt.is_null() {
+                                    break;
+                                }
+                                if rusqlite::ffi::sqlite3_stmt_busy(stmt) != 0 {
+                                    anyhow::bail!("deadline_exceeded: explore read");
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(ordered_searches(), before + 1);
+            assert_eq!(error.to_string(), "deadline_exceeded: explore read");
+
+            let hits = read
+                .mcp_indexed_symbol_names(&["Target"], 256, &mut || Ok(()))
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, "Target");
+        });
     }
 
     #[test]

@@ -1,0 +1,5 @@
+# Gradle's output, as a Gradle project ignores it: Trellis captures `build/` unless ignored (#1651).
+/build/
+/lib/build/
+/buildSrc/build/
+.gradle/

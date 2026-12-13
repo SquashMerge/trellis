@@ -193,7 +193,7 @@ pub(crate) fn classify(
             .map(|typed| (typed.code, typed.detail.as_str()))
             .or_else(|| {
                 cause
-                    .downcast_ref::<crate::semantic_import::ClosureFailure>()
+                    .downcast_ref::<crate::semantic_records::ClosureFailure>()
                     .map(|closure| ("index_failed", closure.0))
             })
     }) {
@@ -320,7 +320,7 @@ mod tests {
     /// reason, never `internal error`; the document it names stays out of the row.
     #[test]
     fn closure_check_failure_keeps_its_check() {
-        let error = anyhow::Error::from(crate::semantic_import::ClosureFailure(
+        let error = anyhow::Error::from(crate::semantic_records::ClosureFailure(
             "duplicate relationship fact",
         ))
         .context("staged closure");

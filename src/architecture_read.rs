@@ -69,6 +69,19 @@ impl ArchitectureConfiguration {
     pub fn text(&self) -> Option<&str> {
         self.config.as_ref().map(|config| config.text.as_str())
     }
+
+    pub(crate) fn has_rule_name(&self, name: &str) -> bool {
+        self.config
+            .as_ref()
+            .is_some_and(|config| config.has_rule_name(name))
+    }
+
+    /// The same authored names used by the effective checker layer inventory.
+    pub(crate) fn layer_names(&self) -> impl Iterator<Item = &str> {
+        self.config
+            .iter()
+            .flat_map(crate::rules::Config::layer_names)
+    }
 }
 
 /// An ordinal in the complete effective checker inventory, not a durable identifier.
@@ -393,10 +406,10 @@ impl ArchitectureContext {
     }
 
     pub(crate) fn building(pin: IndexPin, config: Option<&crate::rules::Config>) -> anyhow::Error {
-        crate::http::architecture::ArchitectureBuilding {
+        crate::architecture_core::ArchitectureBuilding {
             pin,
             progress: None,
-            rules: crate::http::architecture::CoreRules::Exactly(
+            rules: crate::architecture_core::CoreRules::Exactly(
                 config.map(|config| config.content_hash.as_str()),
             )
             .into(),
@@ -1375,7 +1388,7 @@ impl EvidenceResponse {
         )?;
         if kind == "explain" && arguments["groupBy"] == "declaration" {
             let offset = arguments.get("offset").map_or(Ok(0), |value| {
-                crate::mcp::wire::uint(value).context("invalid_request: offset")
+                crate::json_integer::uint(value).context("invalid_request: offset")
             })?;
             crate::rules::group_declarations(
                 &mut payload,

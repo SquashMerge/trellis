@@ -3087,6 +3087,7 @@ fn streaming_join_charges_only_its_retained_owners_and_each_output_row_once() {
             "g_methods",
             "w_docs",
             "out_coverage",
+            "out_settlements",
             "out_provenance",
             "out_symbols",
             "out_declaration_bindings",
@@ -8971,7 +8972,7 @@ async fn real_typescript_bindings_show_in_query_mcp_status_and_methods() {
     // #528: describe and scopeCoverage report the imported JavaScript evidence beside the
     // native coverage, which keeps its syntax tier; other languages have no producer.
     let describe = mcp.call("trellis_workspace_describe", json!({"schemaVersion":1}));
-    assert_eq!(describe["data"]["toolVersion"], 58);
+    assert_eq!(describe["data"]["toolVersion"], 61);
     for (scope, rows) in [
         ("describe", &describe["data"]["languages"]),
         ("incoming", &incoming["data"]["scopeCoverage"]),

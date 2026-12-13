@@ -462,6 +462,144 @@ pub fn pyrefly_check_args(batch: &[String]) -> Result<Vec<String>> {
 /// The placeholder that stands for a server's directory when its key is computed.
 pub const SERVER_PLACEHOLDER: &str = "{serverDir}";
 
+/// What a scan of a server's build scripts found (#1651).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BuildScriptScan {
+    /// Every build script run directory was read: the packages none of whose runs recorded
+    /// their output, sorted, at most [`BUILD_SCAN_MAX_NAMES`] (empty when every one did).
+    Complete(Vec<String>),
+    /// The scan could not say: a directory could not be read, the target is not a real
+    /// directory, the scan met [`BUILD_SCAN_MAX_ENTRIES`], or more packages than
+    /// [`BUILD_SCAN_MAX_NAMES`] recorded no output.
+    Incomplete,
+}
+
+impl BuildScriptScan {
+    /// The run record's fields: `buildScriptsWithoutOutput` for a complete scan that named a
+    /// package, or `buildScriptsScan: "incomplete"`.
+    pub fn fields(self) -> (Option<Vec<String>>, Option<String>) {
+        match self {
+            Self::Complete(names) => ((!names.is_empty()).then_some(names), None),
+            Self::Incomplete => (None, Some("incomplete".to_owned())),
+        }
+    }
+}
+
+/// The directory entries one scan reads at most: far above a real target's top levels and
+/// build directories (a few thousand entries for a large workspace).
+pub const BUILD_SCAN_MAX_ENTRIES: usize = 100_000;
+/// The package names one note holds at most.
+pub const BUILD_SCAN_MAX_NAMES: usize = 256;
+
+/// The packages whose build script ran under `target`, a server's `CARGO_TARGET_DIR`, without
+/// recording its output (#1651). Cargo writes a run's `output`, the lines the driver reads
+/// `rerun-if-changed` paths from, only when the script succeeds; a run directory
+/// (`<target>/[<triple>/]<profile>/build/<name>-<hash>/`, holding `out/` or
+/// `invoked.timestamp`) without one is a script that failed. A package counts when none of its
+/// run directories holds an output, as the driver reads them: the driver then takes every file
+/// of the package for a build input.
+///
+/// Build scripts are the repository's code and may write anything under the target, so the
+/// scan never follows a symbolic link it observes (a linked directory is not descended, a linked
+/// `output` is not one), reads at most [`BUILD_SCAN_MAX_ENTRIES`] entries, and reports any
+/// directory it could not read as [`BuildScriptScan::Incomplete`]. A target or `build`
+/// directory that does not exist is empty. The scan is not atomic: a tree changed while it runs
+/// can only make this diagnostic inaccurate or incomplete, never index data. Concurrent hostile
+/// changes by a same-user process are outside T00.
+pub fn build_scripts_without_output(target: &Path) -> BuildScriptScan {
+    build_scripts_scan(target, BUILD_SCAN_MAX_ENTRIES)
+}
+
+/// [`build_scripts_without_output`] with an entry bound.
+pub(crate) fn build_scripts_scan(target: &Path, max_entries: usize) -> BuildScriptScan {
+    use std::io::ErrorKind::NotFound;
+    /// Why the scan stopped short.
+    struct Short;
+    let real_dir = |path: &Path| -> Result<bool, Short> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => Ok(meta.file_type().is_dir()),
+            Err(error) if error.kind() == NotFound => Ok(false),
+            Err(_) => Err(Short),
+        }
+    };
+    let real_file = |path: &Path| -> Result<bool, Short> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => Ok(meta.file_type().is_file()),
+            Err(error) if error.kind() == NotFound => Ok(false),
+            Err(_) => Err(Short),
+        }
+    };
+    let mut left = max_entries;
+    // The real subdirectories of `dir`, a real directory, by name.
+    let mut dirs = |dir: &Path| -> Result<Vec<PathBuf>, Short> {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == NotFound => return Ok(Vec::new()),
+            Err(_) => return Err(Short),
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|_| Short)?;
+            left = left.checked_sub(1).ok_or(Short)?;
+            // `DirEntry::file_type` does not follow a symbolic link.
+            if entry.file_type().map_err(|_| Short)?.is_dir() {
+                found.push(entry.path());
+            }
+        }
+        Ok(found)
+    };
+    let mut scan = || -> Result<Vec<String>, Short> {
+        match fs::symlink_metadata(target) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Err(error) if error.kind() == NotFound => return Ok(Vec::new()),
+            _ => return Err(Short),
+        }
+        let mut builds = Vec::new();
+        for first in dirs(target)? {
+            let build = first.join("build");
+            if real_dir(&build)? {
+                builds.push(build);
+            }
+            for second in dirs(&first)? {
+                let build = second.join("build");
+                if real_dir(&build)? {
+                    builds.push(build);
+                }
+            }
+        }
+        let mut ran = BTreeSet::new();
+        let mut recorded = BTreeSet::new();
+        for build in builds {
+            for dir in dirs(&build)? {
+                let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                let Some((package, hash)) = name.rsplit_once('-') else {
+                    continue;
+                };
+                if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    continue;
+                }
+                if real_file(&dir.join("output"))? {
+                    recorded.insert(package.to_owned());
+                } else if real_dir(&dir.join("out"))? || real_file(&dir.join("invoked.timestamp"))?
+                {
+                    ran.insert(package.to_owned());
+                }
+            }
+        }
+        let missing: Vec<String> = ran.difference(&recorded).cloned().collect();
+        if missing.len() > BUILD_SCAN_MAX_NAMES {
+            return Err(Short);
+        }
+        Ok(missing)
+    };
+    match scan() {
+        Ok(missing) => BuildScriptScan::Complete(missing),
+        Err(Short) => BuildScriptScan::Incomplete,
+    }
+}
+
 /// Write the driver into a new server's directory, with the server's private `home/`, `tmp/`,
 /// `out/` and `logs/`. Trellis writes these; nothing comes from the checkout. rust-analyzer's
 /// driver is copied from its installed binary, and the copy must have the qualified hash, so

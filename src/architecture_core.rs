@@ -18,8 +18,12 @@ use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+mod building;
 pub(crate) mod dependencies;
 mod proposal;
+
+pub use building::ArchitectureBuilding;
+pub(crate) use building::{CoreRules, RETRY_AFTER_MS, WantedRules};
 
 pub(crate) use proposal::{
     ProposalInputs, ProposedCore, check_supported, inert, proposal_value, propose,
