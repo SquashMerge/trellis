@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 
 mod building;
 pub(crate) mod dependencies;
+mod diff_check;
 mod proposal;
 
 pub use building::ArchitectureBuilding;
@@ -306,6 +307,8 @@ pub(crate) struct ArchitectureCore {
     /// computed. The owner computes it before it publishes the core, so a read never
     /// repeats the whole checkout's projection and evaluation inside its deadline.
     app_part: KeptAppPart,
+    /// A rules diff's evaluation of this core, once one ran (#1536).
+    diff_check: diff_check::KeptDiffCheck,
 }
 
 #[derive(Default)]
@@ -992,6 +995,7 @@ impl ArchitectureCore {
             specifiers: snapshot.specifiers.clone(),
             semantic_standing,
             app_part: KeptAppPart::default(),
+            diff_check: Default::default(),
         })
     }
 }
@@ -1472,6 +1476,11 @@ mod engine {
                 .whole_projections
                 .load(std::sync::atomic::Ordering::Acquire)
         }
+        /// How often a rules diff evaluated this core rather than take the evaluation it
+        /// keeps (#1536).
+        pub fn diff_check_evaluations(&self) -> usize {
+            self.0.diff_check_evaluations_for_tests()
+        }
         pub fn sharing(&self, other: &Self) -> BTreeMap<DocumentKey, super::ArchitectureSharing> {
             let old = &other.0;
             self.0
@@ -1751,8 +1760,9 @@ mod engine {
 
 impl ArchitectureCore {
     /// Every part of this core in one canonical value (#1301): two cores are equal when every
-    /// read answers the same from them. The summary cache is left out; reads fill it. So is
-    /// the app assignment, which is computed from the compared parts.
+    /// read answers the same from them. The summary cache is left out; reads fill it. So are
+    /// the app assignment and the rules diff's evaluation, which are computed from the
+    /// compared parts.
     pub(crate) fn canonical(&self) -> Result<serde_json::Value> {
         use serde_json::json;
         // Exhaustive, so a new field fails to compile until it is compared.
@@ -1768,6 +1778,7 @@ impl ArchitectureCore {
             specifiers,
             semantic_standing,
             app_part: _,
+            diff_check: _,
         } = self;
         let failure = |failure: &CoreFailure| {
             let CoreFailure {

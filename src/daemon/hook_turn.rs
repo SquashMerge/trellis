@@ -559,6 +559,15 @@ impl TurnBaselines {
         self.borrowed().len()
     }
 
+    /// How often each borrowed result was evaluated for a rules diff (#1536).
+    #[cfg(feature = "test-support")]
+    pub fn borrowed_evaluations(&self) -> Vec<usize> {
+        self.borrowed()
+            .iter()
+            .map(|borrowed| borrowed.0.diff_check_evaluations_for_tests())
+            .collect()
+    }
+
     /// `key`'s baseline when it was recorded for `turn`, which marks it used and graded at
     /// `now`: only grade asks for a baseline.
     pub fn baseline(

@@ -796,6 +796,42 @@ impl EvidenceResponse {
         Self::rules_diff_of(parsed, side(base), side(head), check)
     }
 
+    /// The arguments a rules diff evaluates the side at `pin` with: `parsed`'s, at that pin,
+    /// with the diff's evidence bound.
+    fn rules_diff_side(parsed: &ArchitectureArguments, pin: IndexPin) -> ArchitectureArguments {
+        let mut side = parsed.clone();
+        side.pin = Some(pin);
+        side.base = None;
+        side.sample_limit = crate::rules::DIFF_EVIDENCE;
+        side
+    }
+
+    /// Whether a diff side evaluates the whole checkout with nothing but the rules file, the
+    /// evaluation a core keeps (#1536).
+    fn rules_diff_whole(side: &ArchitectureArguments) -> bool {
+        side.paths.is_empty() && side.prefix.is_none() && side.app.is_none() && !side.apps
+    }
+
+    /// The whole checkout's `rules check` of `core` under `config` for a rules diff side, as
+    /// [`Self::architecture_response_at`] evaluates it. It reads no index (#1536).
+    fn rules_diff_check_at(
+        side: &ArchitectureArguments,
+        config: &crate::rules::Config,
+        core: &ArchitectureCore,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<serde_json::Value> {
+        debug_assert!(Self::rules_diff_whole(side));
+        Self::architecture_response_with(
+            "check",
+            &serde_json::Value::Null,
+            side,
+            Some(config),
+            core,
+            config.test_features(),
+            check,
+        )
+    }
+
     /// A rules diff of two sides, each evaluated as `rules check` evaluates it in its own
     /// read, under its own rules file, then compared. Across two worktrees (#1459) each side
     /// is its worktree's read.
@@ -814,10 +850,17 @@ impl EvidenceResponse {
         let mut evaluated = Vec::with_capacity(2);
         let mut wide = Vec::with_capacity(2);
         for input in [&base, &head] {
-            let mut side = parsed.clone();
-            side.pin = Some(input.core.pin);
-            side.base = None;
-            side.sample_limit = crate::rules::DIFF_EVIDENCE;
+            let side = Self::rules_diff_side(parsed, input.core.pin);
+            // #1536: the whole checkout's evaluation is the core's, kept with it. The owner
+            // kept it with its app assignment when it built the core.
+            if Self::rules_diff_whole(&side) {
+                evaluated.push(input.core.diff_check(
+                    &input.config.content_hash,
+                    &mut *check,
+                    |check| Self::rules_diff_check_at(&side, input.config, input.core, check),
+                )?);
+                continue;
+            }
             let mut evaluate = |side: &ArchitectureArguments| {
                 input.response.architecture_response_at(
                     "check",
@@ -828,7 +871,8 @@ impl EvidenceResponse {
                     &mut *check,
                 )
             };
-            evaluated.push(evaluate(&side)?);
+            evaluated.push(Arc::new(evaluate(&side)?));
+            let mut side = side;
             if scoped {
                 side.paths = Vec::new();
                 side.app = None;
@@ -837,7 +881,7 @@ impl EvidenceResponse {
                 wide.push(evaluate(&side)?);
             }
         }
-        let [before, after] = <[serde_json::Value; 2]>::try_from(evaluated)
+        let [before, after] = <[Arc<serde_json::Value>; 2]>::try_from(evaluated)
             .map_err(|_| anyhow::anyhow!("rules diff evaluates two revisions"))?;
         crate::rules::diff(
             crate::rules::DiffSide {
@@ -894,6 +938,39 @@ impl EvidenceResponse {
         if kind == "endpoints" {
             return Self::endpoints_at(parsed, config, core, check);
         }
+        let test_features = self.test_features(config);
+        let mut payload = Self::architecture_response_with(
+            kind,
+            arguments,
+            parsed,
+            config,
+            core,
+            &test_features,
+            check,
+        )?;
+        if grouped {
+            // Keep the default explain authoritative for every non-group field. The
+            // target-only replay cannot, for example, see all package manifest witnesses.
+            let mut pinned = parsed.clone();
+            pinned.pin = Some(core.pin);
+            let mut replay =
+                self.architecture_response_scoped(kind, arguments, &pinned, config, check)?;
+            crate::rules::attach_declaration_groups(&mut payload, &mut replay, check)?;
+        }
+        Ok(payload)
+    }
+
+    /// [`Self::architecture_response_at`] with the read's test features, apart from endpoints
+    /// and a grouped explanation's replay. It reads no index.
+    fn architecture_response_with(
+        kind: &str,
+        arguments: &serde_json::Value,
+        parsed: &ArchitectureArguments,
+        config: Option<&crate::rules::Config>,
+        core: &ArchitectureCore,
+        test_features: &[String],
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<serde_json::Value> {
         // #851: an `app` filter assigns files as an unfiltered check does.
         let assigned = match &parsed.app {
             Some(app) => {
@@ -909,8 +986,7 @@ impl EvidenceResponse {
             }
             _ => None,
         };
-        let test_features = self.test_features(config);
-        let references = core.references_in(parsed, app_files.as_ref(), &test_features, check)?;
+        let references = core.references_in(parsed, app_files.as_ref(), test_features, check)?;
         let apps = if kind == "prompt" {
             Some(crate::rules::prompt_apps(
                 config,
@@ -986,15 +1062,6 @@ impl EvidenceResponse {
         {
             Self::check_rows_in(&mut payload, assignment, named, check)?;
         }
-        if grouped {
-            // Keep the default explain authoritative for every non-group field. The
-            // target-only replay cannot, for example, see all package manifest witnesses.
-            let mut pinned = parsed.clone();
-            pinned.pin = Some(core.pin);
-            let mut replay =
-                self.architecture_response_scoped(kind, arguments, &pinned, config, check)?;
-            crate::rules::attach_declaration_groups(&mut payload, &mut replay, check)?;
-        }
         Ok(payload)
     }
 
@@ -1038,14 +1105,17 @@ impl EvidenceResponse {
         Ok((assignment, part))
     }
 
-    /// The whole checkout's projection and evaluation behind [`Self::app_assignment_at`].
+    /// The whole checkout's projection and evaluation behind [`Self::app_assignment_at`]. Under
+    /// a rules file that evaluation is also the core's `rules check` for a rules diff, at the
+    /// diff's evidence bound, which the core keeps (#1536): a diff then evaluates neither side
+    /// the owner built. The bound changes the samples only, never a file's layer or app.
     fn app_part_at(
         config: Option<&crate::rules::Config>,
         core: &ArchitectureCore,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<architecture_core::AppPart> {
         let test_features = config.map_or(&[][..], crate::rules::Config::test_features);
-        let whole = core.references(&[], test_features, 5, check)?;
+        let whole = core.references(&[], test_features, crate::rules::DIFF_EVIDENCE, check)?;
         let (apps, layers) = match config {
             Some(config) => {
                 let base = core.rules(config)?;
@@ -1062,6 +1132,10 @@ impl EvidenceResponse {
                     .iter()
                     .map(|(path, layer)| ((*path).to_owned(), layer.map(str::to_owned)))
                     .collect();
+                let mut payload = evaluated.data;
+                Self::stamp_revision(&mut payload, core.pin);
+                check()?;
+                core.keep_diff_check(&config.content_hash, payload);
                 (base.apps().to_vec(), layers)
             }
             None => (
@@ -1448,10 +1522,15 @@ impl EvidenceResponse {
             }
             _ => unreachable!(),
         };
-        payload["indexGeneration"] = serde_json::json!(pin.index_generation.to_string());
-        payload["indexRevision"] = serde_json::json!(pin.index_revision);
+        Self::stamp_revision(&mut payload, pin);
         check()?;
         Ok(payload)
+    }
+
+    /// The revision an architecture payload answers.
+    fn stamp_revision(payload: &mut serde_json::Value, pin: IndexPin) {
+        payload["indexGeneration"] = serde_json::json!(pin.index_generation.to_string());
+        payload["indexRevision"] = serde_json::json!(pin.index_revision);
     }
 
     /// Browser-only layer summary, references and metrics from this admitted read.

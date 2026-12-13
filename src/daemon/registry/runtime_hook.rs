@@ -95,6 +95,13 @@ impl CheckoutRegistry {
     pub fn borrowed_results_for_tests(&self) -> usize {
         self.turn_baselines.borrowed_results()
     }
+
+    /// How often each borrowed turn-start result was evaluated for a rules diff (#1536).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn borrowed_evaluations_for_tests(&self) -> Vec<usize> {
+        self.turn_baselines.borrowed_evaluations()
+    }
 }
 
 impl CheckoutRuntime {

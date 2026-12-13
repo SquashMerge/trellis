@@ -276,3 +276,90 @@ fn a_scoped_diff_without_a_resource_rule_evaluates_its_sources_only() {
     scoped_diff(&base, &head, &["web/a.js"]);
     assert_eq!(wide(), before + 2);
 }
+
+/// #1536: the owner's app assignment evaluates the whole checkout at a rules diff's evidence
+/// bound, and the core keeps that evaluation as the diff's: it is exactly a diff side's fresh
+/// evaluation. The bound changes the samples only, never an assigned layer or module.
+#[test]
+fn the_app_assignment_keeps_the_diff_evaluation_and_its_bound_moves_no_assignment() {
+    const LAYERS: &str = "version = 1\n[layers.low]\norder = 2\npaths = [\"src/low.rs\"]\n\
+                          [layers.high]\norder = 1\npaths = [\"src/high.rs\"]\n";
+    let calls: String = (0..8)
+        .map(|i| format!("fn f{i}() {{ crate::high::hook(); }}\n"))
+        .collect();
+    let (_state, _root, store) = side(&[
+        ("Cargo.toml", "[package]\nname = \"one\"\n"),
+        ("src/lib.rs", "mod high;\nmod low;\n"),
+        ("src/high.rs", "pub fn hook() {}\n"),
+        ("src/low.rs", &calls),
+    ]);
+    let config = crate::rules::parse(LAYERS).unwrap();
+    let response = store.evidence_response().unwrap();
+    let pin = response.selected_pin(None).unwrap();
+    let core = response
+        .architecture_core_at(pin, Some(&config), false, &mut || Ok(()), &|_| {})
+        .unwrap();
+    let parsed =
+        EvidenceResponse::architecture_arguments("diff", &serde_json::json!({ "base": pin }))
+            .unwrap();
+    let diff_side = EvidenceResponse::rules_diff_side(&parsed, pin);
+    let fresh =
+        EvidenceResponse::rules_diff_check_at(&diff_side, &config, &core, &mut || Ok(())).unwrap();
+    assert_eq!(fresh["counts"]["deviates"], 1, "{fresh}");
+
+    let (_, part) =
+        EvidenceResponse::app_assignment_at(Some(&config), &core, &mut || Ok(())).unwrap();
+    let kept = core
+        .diff_check(&config.content_hash, &mut || Ok(()), |_| {
+            unreachable!("the app assignment kept it")
+        })
+        .unwrap();
+    assert_eq!(*kept, fresh);
+    assert_eq!(core.diff_check_evaluations_for_tests(), 0);
+
+    // The assignment at the earlier bound of 5 samples is the same.
+    let assigned = |limit: usize| {
+        let whole = core
+            .references(&[], config.test_features(), limit, &mut || Ok(()))
+            .unwrap();
+        let data = whole.data.clone();
+        let evaluated = crate::rules::evaluate_prepared(
+            &config,
+            core.rules(&config).unwrap(),
+            &whole,
+            core.rules_interfaces(&config).unwrap(),
+            &[],
+            &mut || Ok(()),
+        )
+        .unwrap();
+        let layers: BTreeMap<String, Option<String>> = evaluated
+            .layers
+            .iter()
+            .map(|(path, layer)| ((*path).to_owned(), layer.map(str::to_owned)))
+            .collect();
+        let modules: Vec<(String, String)> = whole
+            .modules
+            .iter()
+            .map(|module| {
+                let identity = &module["identity"];
+                (
+                    identity["path"].as_str().unwrap().to_owned(),
+                    identity["language"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        (layers, modules, data)
+    };
+    let (five_layers, five_modules, five) = assigned(5);
+    let (layers, modules, fifty) = assigned(crate::rules::DIFF_EVIDENCE);
+    assert_ne!(five, fifty, "the bound keeps fewer samples");
+    assert_eq!(five_layers, layers);
+    assert_eq!(five_modules, modules);
+    assert_eq!(part.layers, layers);
+    assert_eq!(part.modules, modules);
+    assert!(
+        part.layers.values().any(Option::is_some),
+        "{:?}",
+        part.layers
+    );
+}
