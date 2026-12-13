@@ -21,21 +21,6 @@ impl std::fmt::Display for TypedFailure {
 
 impl std::error::Error for TypedFailure {}
 
-/// A failed publication closure check (#1603): the semantic join's typed error, holding only
-/// the closed check. The join raises it (`semantic_import/staged.rs`) and [`classify`] records
-/// it as `index_failed: <check>`; its `Display` is that same text, which a catch-up stores as
-/// its unavailable coverage diagnostic.
-#[derive(Debug)]
-pub(crate) struct ClosureFailure(pub(crate) &'static str);
-
-impl std::fmt::Display for ClosureFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "index_failed: {}", self.0)
-    }
-}
-
-impl std::error::Error for ClosureFailure {}
-
 /// The reason for a failure that has no typed cause.
 pub(crate) const INTERNAL_REASON: &str = "internal error";
 /// The reason for a typed failure whose detail is not in [`REASONS`].
@@ -200,14 +185,15 @@ pub(crate) fn classify(
     error: &anyhow::Error,
 ) -> (&'static str, &'static str) {
     use crate::store::StorageFull;
-    // The join's closure failure (#1603) is `index_failed` with its check.
+    // The join's own closure failure (#1603) is `index_failed` with its check; the join
+    // spells it without reaching this module.
     if let Some((code, detail)) = error.chain().find_map(|cause| {
         cause
             .downcast_ref::<TypedFailure>()
             .map(|typed| (typed.code, typed.detail.as_str()))
             .or_else(|| {
                 cause
-                    .downcast_ref::<ClosureFailure>()
+                    .downcast_ref::<crate::semantic_records::ClosureFailure>()
                     .map(|closure| ("index_failed", closure.0))
             })
     }) {
@@ -334,8 +320,10 @@ mod tests {
     /// reason, never `internal error`; the document it names stays out of the row.
     #[test]
     fn closure_check_failure_keeps_its_check() {
-        let error = anyhow::Error::from(ClosureFailure("duplicate relationship fact"))
-            .context("staged closure");
+        let error = anyhow::Error::from(crate::semantic_records::ClosureFailure(
+            "duplicate relationship fact",
+        ))
+        .context("staged closure");
         assert_eq!(
             classify(RequestKind::SemanticImport, &error),
             ("index_failed", "duplicate relationship fact")

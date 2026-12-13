@@ -364,7 +364,7 @@ pub(super) fn closure_failure(check: &'static str, at: Option<String>) -> anyhow
     }
     #[cfg(feature = "test-support")]
     crate::semantic_batch::testing::note_closure_failure(line);
-    crate::store::requests::ClosureFailure(check).into()
+    crate::semantic_records::ClosureFailure(check).into()
 }
 
 /// The offending fact a closure failure names, cut to a bounded length for the log line.

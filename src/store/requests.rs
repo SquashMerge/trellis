@@ -20,7 +20,6 @@ use std::{
 use uuid::Uuid;
 
 mod failure;
-pub(crate) use failure::ClosureFailure;
 pub(crate) use failure::TypedFailure;
 pub(crate) use failure::recovery_blocked_reason;
 pub use failure::split_error;
