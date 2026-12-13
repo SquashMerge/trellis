@@ -21,10 +21,14 @@ A client can surface only the text of a failed call: code mode throws it and dro
   selector can need more than the room once JSON-escaped), the text instead says
   `; N candidates omitted (see structuredContent)` (`1 candidate` for one). A selector
   is never cut.
-- `; alternative (kind, target): ` and `error.alternative` as its compact JSON object.
+- `; alternative (kind, target): ` and `error.alternative` as its compact JSON object,
+  whole and only if it fits the text room. An alternative that doesn't fit is left out
+  of the text and stays in `structuredContent`. For example, a directory of 246 quotes
+  gives a 524-byte alternative, which a 110-byte text leaves out. The candidate
+  omission notice above counts candidates only.
 
-The text stays within the 512-byte summary bound: the alternative is reserved first,
-and candidates are added only while they fit, whole. No other failure field is copied, and an
+The text stays within the 512-byte summary bound: an alternative that fits is reserved
+first, and candidates are added only while they fit, whole. No other failure field is copied, and an
 empty candidate list adds nothing. This applies to every tool whose failure carries
 these fields; at this writing only `trellis_explore` does. `structuredContent` is
 unchanged, and the text is still not a result to decode.
