@@ -318,6 +318,24 @@ fn evaluated(
         .collect())
 }
 
+/// Set `core`'s rules allowance to the smallest at which the whole checkout's evaluation fits
+/// at 5 samples per edge.
+fn only_five_fit(config: &crate::rules::Config, core: &mut ArchitectureCore) {
+    let (mut low, mut high) = (0, crate::references::work::rules_limit(1 << 20, 1 << 30));
+    core.set_rules_limit_for_tests(high);
+    assert!(evaluated(config, core, 5).is_ok());
+    while low + 1 < high {
+        let middle = low + (high - low) / 2;
+        core.set_rules_limit_for_tests(middle);
+        if evaluated(config, core, 5).is_ok() {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    core.set_rules_limit_for_tests(high);
+}
+
 #[test]
 fn the_app_assignment_keeps_the_diff_evaluation_and_its_bound_moves_no_assignment() {
     let (_state, _root, store) = layered();
@@ -409,20 +427,7 @@ fn an_assignment_that_fits_only_at_five_samples_is_kept_as_before() {
     let mut core = response
         .architecture_core_at(pin, Some(&config), false, &mut || Ok(()), &|_| {})
         .unwrap();
-    // The smallest allowance at which five samples fit.
-    let (mut low, mut high) = (0, crate::references::work::rules_limit(1 << 20, 1 << 30));
-    core.set_rules_limit_for_tests(high);
-    assert!(evaluated(&config, &core, 5).is_ok());
-    while low + 1 < high {
-        let middle = low + (high - low) / 2;
-        core.set_rules_limit_for_tests(middle);
-        if evaluated(&config, &core, 5).is_ok() {
-            high = middle;
-        } else {
-            low = middle;
-        }
-    }
-    core.set_rules_limit_for_tests(high);
+    only_five_fit(&config, &mut core);
     let five = evaluated(&config, &core, 5).unwrap();
     let fifty = evaluated(&config, &core, crate::rules::DIFF_EVIDENCE).unwrap_err();
     assert!(fifty.to_string().starts_with("bounded_work"), "{fifty:#}");
@@ -467,4 +472,58 @@ fn an_assignment_that_fits_only_at_five_samples_is_kept_as_before() {
         1,
         "nothing was kept"
     );
+}
+
+/// #1536 (review): a failure of the caller's check is returned unchanged by the app
+/// assignment, never taken for the diff evaluation's own failure: during the evaluation at 50
+/// samples and its digest, and during the fallback at 5 where only 5 fit. A one-shot stop at
+/// each of the check's calls in turn, as a yield to a publication whose intent then clears,
+/// keeps nothing; the assignment then computes, and keeps the digest only where 50 fit.
+#[test]
+fn a_stop_during_the_diff_evaluation_is_returned_unchanged() {
+    let (_state, _root, store) = layered();
+    let config = crate::rules::parse(LAYERS).unwrap();
+    let response = store.evidence_response().unwrap();
+    let pin = response.selected_pin(None).unwrap();
+    let build = || {
+        response
+            .architecture_core_at(pin, Some(&config), false, &mut || Ok(()), &|_| {})
+            .unwrap()
+    };
+    for bounded in [false, true] {
+        let mut counted = build();
+        let mut core = build();
+        if bounded {
+            only_five_fit(&config, &mut counted);
+            only_five_fit(&config, &mut core);
+        }
+        let mut calls = 0;
+        EvidenceResponse::app_assignment_at(Some(&config), &counted, &mut || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(calls > 0);
+        for stop in 1..=calls {
+            let mut call = 0;
+            let outcome = EvidenceResponse::app_assignment_at(Some(&config), &core, &mut || {
+                call += 1;
+                anyhow::ensure!(call != stop, "cancelled: injected yield");
+                Ok(())
+            });
+            let error = outcome
+                .err()
+                .unwrap_or_else(|| panic!("stop {stop} of {calls} (bounded {bounded}) swallowed"));
+            assert!(
+                format!("{error:#}").contains("cancelled: injected yield"),
+                "stop {stop} (bounded {bounded}): {error:#}"
+            );
+            assert!(core.app_part(Some(&config)).is_none(), "stop {stop}");
+        }
+        EvidenceResponse::app_assignment_at(Some(&config), &core, &mut || Ok(())).unwrap();
+        let kept = core.diff_check(&config.content_hash, &mut || Ok(()), |_| {
+            anyhow::bail!("nothing kept")
+        });
+        assert_eq!(kept.is_ok(), !bounded, "{kept:?}");
+    }
 }

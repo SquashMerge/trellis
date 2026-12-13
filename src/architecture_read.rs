@@ -1116,25 +1116,48 @@ impl EvidenceResponse {
     /// The whole checkout's projection and evaluation behind [`Self::app_assignment_at`]. Under
     /// a rules file that evaluation is also the core's `rules check` for a rules diff (#1536):
     /// it first runs at the diff's evidence bound, and the core keeps what a diff reads of its
-    /// check payload, so a diff evaluates neither side the owner built. The bound changes the samples only, never
-    /// a file's layer, app or module, but it charges more work: when that evaluation fails,
-    /// the assignment is the one at its own bound of 5 samples, exactly as before, and nothing
-    /// is kept for a diff, which then evaluates as before.
+    /// check payload, so a diff evaluates neither side the owner built. The bound changes the
+    /// samples only, never a file's layer, app or module, but it charges more work: when that
+    /// evaluation fails on its own, a work bound or the payload's data, the assignment is the
+    /// one at its own bound of 5 samples, exactly as before, and nothing is kept for a diff,
+    /// which then evaluates as before. A failure of the caller's `check` (a stop, a yield to a
+    /// publication, a deadline) is never a fallback: it is returned unchanged.
     fn app_part_at(
         config: Option<&crate::rules::Config>,
         core: &ArchitectureCore,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<architecture_core::AppPart> {
-        if let Some(config) = config
-            && let Ok((part, Some(payload))) =
-                Self::app_part_bounded(Some(config), core, crate::rules::DIFF_EVIDENCE, check)
-        {
-            // Digested as a diff reads it: the payload itself is not kept. A digest that
-            // fails keeps nothing, and the diff evaluates as before.
-            if let Ok(facts) = crate::rules::DiffFacts::of(&payload, check) {
-                core.keep_diff_check(&config.content_hash, facts);
+        if let Some(config) = config {
+            let mut stopped = false;
+            let mut tracked = || {
+                let outcome = check();
+                stopped |= outcome.is_err();
+                outcome
+            };
+            let bounded = Self::app_part_bounded(
+                Some(config),
+                core,
+                crate::rules::DIFF_EVIDENCE,
+                &mut tracked,
+            )
+            .and_then(|(part, payload)| {
+                // Digested as a diff reads it: the payload itself is not kept.
+                let payload = payload.context("rules check payload absent")?;
+                let facts = crate::rules::DiffFacts::of(&payload, &mut tracked);
+                Ok((part, facts))
+            });
+            match bounded {
+                Err(error) if stopped => return Err(error),
+                Ok((_, Err(error))) if stopped => return Err(error),
+                Ok((part, facts)) => {
+                    // A digest of data a diff cannot read keeps nothing: the diff evaluates.
+                    if let Ok(facts) = facts {
+                        core.keep_diff_check(&config.content_hash, facts);
+                    }
+                    return Ok(part);
+                }
+                Err(_) => {}
             }
-            return Ok(part);
         }
         Self::app_part_bounded(config, core, 5, check).map(|(part, _)| part)
     }
