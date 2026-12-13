@@ -2,6 +2,7 @@
 use super::{IdentityError, OpenedWorkspace, wire};
 use crate::daemon::registry::SelectionError;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 const TOOLS: [&str; 16] = super::catalog::NAMES;
 #[derive(Debug)]
@@ -114,14 +115,37 @@ fn valid_path(s: &str) -> bool {
         && s.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 /// A failed argument validation (#769): its typed code and, for `invalid_request`, the
-/// static server-authored message that names the failing field and the shape it expects.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// server-authored message that names the failing field and the shape it expects.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rejection {
     pub code: &'static str,
-    pub message: Option<&'static str>,
+    pub message: Option<Cow<'static, str>>,
 }
-/// The message of an argument naming no field this tool accepts.
+/// The message of an argument naming no field this tool accepts, before the field (#1673).
 const UNKNOWN_FIELD: &str = "Invalid tool arguments: a field is not in this tool's inputSchema";
+/// At most this many bytes of an unknown field's name, JSON-escaped, are quoted back (#1673).
+const UNKNOWN_FIELD_NAME_BYTES: usize = 64;
+/// An unknown field's message names it and lists the fields the tool accepts (#1673), so a
+/// caller that guessed a field can correct the call. The name is caller text: it is quoted as
+/// JSON, so it carries no control characters, and cut to [`UNKNOWN_FIELD_NAME_BYTES`].
+fn unknown_field(field: &str, accepted: &[&str]) -> String {
+    let mut quoted = String::new();
+    let mut cut = false;
+    for c in field.chars() {
+        let escaped = serde_json::to_string(&c.to_string()).expect("a string serializes");
+        let escaped = &escaped[1..escaped.len() - 1];
+        if quoted.len() + escaped.len() > UNKNOWN_FIELD_NAME_BYTES {
+            cut = true;
+            break;
+        }
+        quoted.push_str(escaped);
+    }
+    let ellipsis = if cut { "…" } else { "" };
+    format!(
+        "Invalid tool arguments: field \"{quoted}{ellipsis}\" is not in this tool's inputSchema; accepted: {}",
+        accepted.join(", ")
+    )
+}
 type Args = serde_json::Map<String, Value>;
 /// How a successful result is counted in its text summary: the count and its plural noun.
 enum Summary {
@@ -722,7 +746,7 @@ impl Reject<'_> {
     fn bad(&self, field: &str) -> Rejection {
         Rejection {
             code: "invalid_request",
-            message: Some(field_message(self.name, field)),
+            message: Some(Cow::Borrowed(field_message(self.name, field))),
         }
     }
     /// An object field that arrived as a string says so (#769).
@@ -759,8 +783,11 @@ pub fn check(name: &str, args: Option<&Value>) -> Result<(), Rejection> {
         return Err(r.bad("arguments"));
     };
     // An unknown field fails even once a missing one is added, so it is named first.
-    if !o.keys().all(|key| spec.fields.contains(&key.as_str())) {
-        return Err(r.bad(""));
+    if let Some(unknown) = o.keys().find(|key| !spec.fields.contains(&key.as_str())) {
+        return Err(Rejection {
+            code: "invalid_request",
+            message: Some(Cow::Owned(unknown_field(unknown, spec.fields))),
+        });
     }
     if let Some(missing) = spec.required.iter().find(|field| !o.contains_key(**field)) {
         return Err(r.bad(missing));
@@ -853,7 +880,7 @@ fn metrics_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
             message if message.starts_with("invalid continuation:") => {
                 return Rejection {
                     code: "invalid_request",
-                    message: Some("A nonzero `offset` needs `expectedBasis`: pass the first page's `evidenceBasis`."),
+                    message: Some(Cow::Borrowed("A nonzero `offset` needs `expectedBasis`: pass the first page's `evidenceBasis`.")),
                 };
             }
             _ => "scope",

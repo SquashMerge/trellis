@@ -30,6 +30,7 @@ unchanged.
     JSON types the full schema allows there, as `type`, with `items:{type}` for an array.
     Where the full schema doesn't say (no `type`, `const`, `enum`, local `$ref`, `oneOf` or
     `anyOf` to read, or `prefixItems`), the field accepts any value.
+    *Amended by [#1673: short descriptions, visible selectors and a flat `data` envelope](1673-short-descriptions.md): `data` is typed like the other named fields; its keys are no longer described (owner, 2026-12-13).*
   - No `$defs`, `$ref`, `oneOf`, `anyOf`, `allOf`, `if`, `const`, `required` or
     `additionalProperties:false`. Every object is open.
 

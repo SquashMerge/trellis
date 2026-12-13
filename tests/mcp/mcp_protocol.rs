@@ -2693,13 +2693,14 @@ async fn warm_relay_serves_both_new_tools_and_rejects_closed_inputs() {
                 json!({"schemaVersion":1,"unexpected":true}),
             ));
             tool(&failed, Some("invalid_request"), !legacy);
-            assert_eq!(
-                failed["result"]["content"][0]["text"],
-                format!(
-                    "{name} failed: invalid_request: Invalid tool arguments: a field is not \
-                     in this tool's inputSchema"
-                ),
-                "failure summary must identify the called tool"
+            // #1673: the summary names the tool and the unknown field.
+            let text = failed["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.starts_with(&format!(
+                    "{name} failed: invalid_request: Invalid tool arguments: field \
+                     \"unexpected\" is not in this tool's inputSchema; accepted: schemaVersion, "
+                )),
+                "failure summary must identify the called tool: {text}"
             );
             schema_pairs.push(json!({"name":name,
                 "structuredContent":failed["result"]["structuredContent"]}));
@@ -2757,7 +2758,26 @@ async fn golden_tool_envelopes_and_maximum_ids_both_modes() {
             for (index, name) in names.iter().enumerate() {
                 let name = name.as_str().unwrap();
                 let bad = json!({"schemaVersion":1,"unknown":"rejected"});
-                let invalid = peer.ask(call(legacy, id.clone(), name, bad));
+                let mut invalid = peer.ask(call(legacy, id.clone(), name, bad));
+                // #1673: the unknown field is named, with the fields the tool accepts; the
+                // rest is the golden envelope.
+                let golden = fixture()["expected"]["failures"]["invalid_request"][0].clone();
+                let error = &mut invalid["result"]["structuredContent"]["error"]["message"];
+                let message = error.as_str().unwrap().to_owned();
+                assert!(
+                    message.starts_with(
+                        "Invalid tool arguments: field \"unknown\" is not in this tool's \
+                         inputSchema; accepted: schemaVersion, "
+                    ),
+                    "{message}"
+                );
+                *error = golden.clone();
+                let text = &mut invalid["result"]["content"][0]["text"];
+                assert_eq!(*text, format!("{name} failed: invalid_request: {message}"));
+                *text = json!(format!(
+                    "{name} failed: invalid_request: {}",
+                    golden.as_str().unwrap()
+                ));
                 exact_tool_for_id(
                     &invalid,
                     &id,
@@ -7247,7 +7267,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 62,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 65,
             "{reply}"
         );
     }
