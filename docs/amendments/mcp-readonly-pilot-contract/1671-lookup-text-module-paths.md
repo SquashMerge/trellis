@@ -83,6 +83,8 @@ display key's, with no guarantee: the two spell Rust impl containers differently
 the syntax ID fallback has its own length. Keys are derived as `stableLookupKey` is, under the same input
 bounds and typed failures, for the callers in the requested page window only.
 
+*Proposed amendment [#1672: compact rows](1672-slim-compact-rows.md#compact-rows) makes `callerLookupKey` the only caller handle in a compact row, without `ownerSyntaxId`.*
+
 Full-detail rows are unchanged: `detail:"full"` is the opt-in, inherited
 `IncomingItem` DTO that [#1640](1640-explore-compact-sections.md#input-and-compatibility)
 keeps on the pre-compaction path. Its rows keep `callerDisplayKey` and gain no

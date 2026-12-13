@@ -34,6 +34,8 @@ underlying relation. Compact sections retain:
 
 *Proposed amendment [#1671: caller lookup keys](1671-lookup-text-module-paths.md#caller-lookup-keys) replaces `callerDisplayKey` with `callerLookupKey` in compact incoming calls.*
 
+*Proposed amendment [#1672: slim compact rows](1672-slim-compact-rows.md) replaces the Declaration, Calls, Membership and References rows and adds section `meta.defaults`.*
+
 Structural locations are `fresh` at the admitted index, not necessarily in the
 working tree, and do not imply semantic proof. Calls retain their effective
 freshness unchanged. Reference and checker rows that aggregate evidence retain
@@ -48,6 +50,8 @@ keep `partialFileCount`. Warnings keep codes and messages without provenance
 references; `semanticStatus` retains pending-language status. Detailed proofs,
 bindings, coverage and provenance tables, document tables and semantic bases
 are full-only.
+
+*Proposed amendment [#1672: compact metadata](1672-slim-compact-rows.md#compact-metadata) gives compact reference limitations as codes.*
 
 ## Failures, partial results, paging and bounds
 

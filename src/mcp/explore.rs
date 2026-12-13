@@ -206,7 +206,7 @@ pub fn entry() -> Value {
     error["alternative"] = selector(&["directory"]);
     error["tool"] = json!({"enum":["trellis_rules_check","trellis_rules_explain"]});
     json!({"name":NAME,
-        "description":"Resolve one literal indexed target and read sections. A Rust symbol also resolves by crate-relative module path (`a::b::f` or `crate::a::b::f`). Default aspects depend on kind. Sections are compact by default, with navigation keys, locations, freshness and resolution status; pass `detail:\"full\"` for proofs, provenance, coverage and bindings. Sections page independently; offset requires one explicit aspect. Ambiguity returns candidates only. Lookup misses may suggest exact targets; unsupported targets get guidance. Compact caller rows' `callerLookupKey` is a symbol target.",
+        "description":"Resolve one literal indexed target and read sections. A Rust symbol also resolves by crate-relative module path (`a::b::f` or `crate::a::b::f`). Default aspects depend on kind. Sections are compact by default, with navigation keys, locations, freshness and resolution status; a field a row leaves out has its section's `meta.defaults` value. Pass `detail:\"full\"` for IDs, ranges, proofs, provenance, coverage, bindings and app or layer identities. Sections page independently; offset requires one explicit aspect. Ambiguity returns candidates only. Lookup misses may suggest exact targets; unsupported targets get guidance. Compact caller rows' `callerLookupKey` is a symbol target.",
         "inputSchema":input,"outputSchema":{"type":"object","$defs":closure,
             "oneOf":[success,{"$ref":"#/$defs/Failure"}]},
         "annotations":{"destructiveHint":false,"idempotentHint":true,

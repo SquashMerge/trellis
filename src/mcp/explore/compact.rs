@@ -2,7 +2,7 @@
 //! status inline when dropping the evidence tables that full rows refer to.
 use crate::semantic_records::Freshness;
 use anyhow::{Context, Result};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 const PROOF_FIELDS: &[&str] = &[
     "basis",
@@ -27,13 +27,79 @@ const PROOF_FIELDS: &[&str] = &[
     "staleBecause",
 ];
 
+/// Call row fields a page writes once in `meta.defaults` (#1672). The binding outcome
+/// (`bindingMatch`, or an outgoing call's `disposition`) and the location stay on each row.
+const INCOMING_DEFAULTS: &[&str] = &[
+    "callerRole",
+    "calleeText",
+    "disposition",
+    "boundaryReason",
+    "evidenceTier",
+    "freshness",
+];
+/// An outgoing call's `path` is its owner's, the section root's file, on every row.
+const OUTGOING_DEFAULTS: &[&str] = &["path", "boundaryReason", "evidenceTier", "freshness"];
+/// Declaration and reference fields hoisted the same way, at their row's value.
+const DECLARATION_DEFAULTS: &[&str] = &["evidenceTier", "freshness"];
+const EDGE_DEFAULTS: &[&str] = &["evidenceTier", "freshness"];
+
 pub(super) fn page(rows: &mut [Value], meta: &mut Value) -> Result<()> {
     let documents = meta["native"]
         .as_object_mut()
         .and_then(|native| native.remove("documents"))
         .unwrap_or(Value::Null);
-    for row in rows {
-        project_row(row, &documents, &mut meta["rules"])?;
+    let root = meta["native"]["root"]["symbolId"].clone();
+    for row in rows.iter_mut() {
+        project_row(row, &documents, &root, &mut meta["rules"])?;
+    }
+    // #1672: values the page's rows share are written once.
+    let mut defaults = Map::new();
+    hoist(
+        rows,
+        "incoming_call",
+        "/row",
+        INCOMING_DEFAULTS,
+        &mut defaults,
+    );
+    hoist(
+        rows,
+        "outgoing_call",
+        "/row",
+        OUTGOING_DEFAULTS,
+        &mut defaults,
+    );
+    hoist(
+        rows,
+        "declaration",
+        "/row/value",
+        DECLARATION_DEFAULTS,
+        &mut defaults,
+    );
+    hoist(
+        rows,
+        "declaration",
+        "/row/value/declaration",
+        &["kind", "role"],
+        &mut defaults,
+    );
+    for tag in [
+        "reference_production",
+        "reference_test",
+        "reference_unresolved",
+        "observed_user",
+    ] {
+        hoist(rows, tag, "/row/value", EDGE_DEFAULTS, &mut defaults);
+    }
+    hoist(
+        rows,
+        "membership",
+        "/row",
+        &["app", "layer", "freshness"],
+        &mut defaults,
+    );
+    identity_defaults(rows, &mut defaults);
+    if !defaults.is_empty() {
+        meta["defaults"] = Value::Object(defaults);
     }
     omit(
         &mut meta["native"],
@@ -54,6 +120,7 @@ pub(super) fn page(rows: &mut [Value], meta: &mut Value) -> Result<()> {
     if let Some(headers) = meta["references"].as_object_mut() {
         for header in headers.values_mut() {
             summarize_partial_files(header);
+            limitation_codes(header);
         }
     }
     for warning in items(&mut meta["labels"]["warnings"]) {
@@ -65,22 +132,38 @@ pub(super) fn page(rows: &mut [Value], meta: &mut Value) -> Result<()> {
     Ok(())
 }
 
-fn project_row(tagged: &mut Value, documents: &Value, rules: &mut Value) -> Result<()> {
+fn project_row(
+    tagged: &mut Value,
+    documents: &Value,
+    root: &Value,
+    rules: &mut Value,
+) -> Result<()> {
     let tag = tagged["type"].as_str().unwrap_or_default().to_owned();
     let row = &mut tagged["row"];
     match tag.as_str() {
         "declaration" => {
+            flatten_document(row, documents)?;
             let value = &mut row["value"];
             retain_evidence_status(value);
-            omit(value, &["doc"]);
+            omit(value, &["doc", "displayKey"]);
             omit(
                 &mut value["declaration"],
-                &["ancestors", "header", "key", "nameRange"],
+                &[
+                    "ancestors",
+                    "header",
+                    "key",
+                    "lookupKey",
+                    "nameRange",
+                    "range",
+                ],
             );
         }
-        "incoming_call" | "outgoing_call" => call(row, documents)?,
+        "incoming_call" | "outgoing_call" => call(row, documents, root)?,
+        // #1672: a member names its app and layer; their identities are full-only.
         "membership" => {
-            compact_app(&mut row["app"]);
+            flatten_document(row, documents)?;
+            row["app"] = row["app"]["app"]["name"].clone();
+            row["layer"] = row["layer"]["name"].clone();
             mark_fresh(row);
         }
         "reference_module" => {
@@ -90,23 +173,43 @@ fn project_row(tagged: &mut Value, documents: &Value, rules: &mut Value) -> Resu
         "reference_external_package" => package(&mut row["value"]),
         "rule_external_package" => package(row),
         "reference_production" | "reference_test" | "observed_user" => {
-            if let Some(app) = row
-                .get_mut("target")
-                .and_then(|target| target.get_mut("app"))
-            {
-                compact_app(app);
+            // #1672: the edge's source and target name the file; a member target its name.
+            omit(row, &["file"]);
+            if let Some(target) = row.get_mut("target") {
+                member(target);
             }
             let edge = &mut row["value"];
             let mut freshness = aggregate_freshness(edge);
-            for site in items(&mut edge["sites"]) {
-                freshness = freshness.max(location(site));
+            let mut sites: Vec<Value> = edge["sites"].as_array().cloned().unwrap_or_default();
+            for site in &mut sites {
+                freshness = freshness.max(reference_site(site, &edge["target"]));
+            }
+            for site in &mut sites {
+                if site["freshness"] == json!(freshness) {
+                    omit(site, &["freshness"]);
+                }
+            }
+            if edge.get("sites").is_some() {
+                edge["sites"] = Value::Array(sites);
+            }
+            // A module end is named by its path; its syntax ID is full-only. Zero relation
+            // kind counts are left out.
+            for end in ["source", "target"] {
+                if edge[end]["path"].is_string() {
+                    omit(&mut edge[end], &["sid"]);
+                }
+            }
+            if let Some(counts) = edge.get_mut("kindCounts").and_then(Value::as_object_mut) {
+                counts.retain(|_, count| count != &json!(0));
             }
             omit(edge, &["projection"]);
             edge["freshness"] = json!(freshness);
         }
         "reference_unresolved" => {
+            omit(row, &["file"]);
             let value = &mut row["value"];
-            let freshness = location(&mut value["site"]);
+            let freshness = reference_site(&mut value["site"], &Value::Null);
+            omit(&mut value["site"], &["freshness"]);
             value["freshness"] = json!(freshness);
             value["disposition"] = json!("unresolved");
         }
@@ -132,41 +235,258 @@ fn project_row(tagged: &mut Value, documents: &Value, rules: &mut Value) -> Resu
     Ok(())
 }
 
-fn call(row: &mut Value, documents: &Value) -> Result<()> {
-    inline_document(row, documents)?;
-    let target = &row["binding"]["declaredTarget"];
+/// #1672: a compact call row keeps what an agent acts on, its location, the caller's key and
+/// the binding outcome. IDs and byte ranges are full-only, and the values every row of a page
+/// shares are written once in `meta.defaults` by [`hoist`].
+fn call(row: &mut Value, documents: &Value, root: &Value) -> Result<()> {
+    let source = row.take();
+    let document = document_at(&source["doc"], documents)?;
+    let declared = &source["binding"]["declaredTarget"];
     // Only expose an internal document for a target the reader could locate.
     // The call's disposition, boundary and freshness still qualify that target.
-    let target = match target["kind"].as_str() {
-        Some("internal") if row["targetId"].is_string() => Some(
-            json!({"kind":"internal","syntaxId":row["targetId"],"document":target["document"]}),
-        ),
-        Some("external") if row["disposition"] == "external" => Some(target.clone()),
+    let target = match declared["kind"].as_str() {
+        Some("internal") if source["targetId"].is_string() => Some(json!({"kind":"internal",
+            "syntaxId":source["targetId"],"document":declared["document"]})),
+        Some("external") if source["disposition"] == "external" => Some(declared.clone()),
         _ => None,
     };
-    omit(row, PROOF_FIELDS);
-    omit(row, &["displayKey"]);
-    if let Some(target) = target {
-        row["target"] = target;
-    }
-    if let Some(hints) = row.get_mut("nativeCandidates") {
-        for hint in items(&mut hints["items"]) {
-            inline_document(hint, documents)?;
+    let mut slim = located(document, source["lines"]["start"].clone());
+    for field in [
+        "callerLookupKey",
+        "callerRole",
+        "calleeText",
+        "bindingMatch",
+        "disposition",
+        "boundaryReason",
+        "evidenceTier",
+        "freshness",
+    ] {
+        if let Some(value) = source.get(field) {
+            slim.insert(field.to_owned(), value.clone());
         }
+    }
+    if source["calleeTextTruncated"] == true {
+        slim.insert("calleeTextTruncated".to_owned(), json!(true));
+    }
+    let identified = target.is_some();
+    // A target that is the section's root is the root: `meta.native.root` names it.
+    match target {
+        Some(target) if target["syntaxId"] == *root => {}
+        Some(mut target) => {
+            flatten_document(&mut target, documents)?;
+            slim.insert("target".to_owned(), target);
+        }
+        None if source["targetId"].is_string() && source["targetId"] != *root => {
+            slim.insert("targetId".to_owned(), source["targetId"].clone());
+        }
+        None => {}
+    }
+    // Name hints help locate a call the reader could not bind; a bound target needs none.
+    if let Some(hints) = source.get("nativeCandidates")
+        && !identified
+    {
+        let mut items = Vec::new();
+        for hint in hints["items"].as_array().into_iter().flatten() {
+            let mut slim = located(document_at(&hint["doc"], documents)?, Value::Null);
+            slim.remove("line");
+            slim.insert("syntaxId".to_owned(), hint["syntaxId"].clone());
+            slim.insert("name".to_owned(), hint["name"].clone());
+            items.push(Value::Object(slim));
+        }
+        slim.insert(
+            "nativeCandidates".to_owned(),
+            json!({"items":items,"omitted":hints["omitted"],"complete":hints["complete"]}),
+        );
+    }
+    *row = Value::Object(slim);
+    Ok(())
+}
+
+/// A compact row's location: its path and line, with the document's source set and
+/// language for [`identity_defaults`] to share.
+fn located(document: &Value, line: Value) -> Map<String, Value> {
+    let mut row = Map::new();
+    row.insert("path".to_owned(), document["path"].clone());
+    row.insert("line".to_owned(), line);
+    row.insert("sourceSetId".to_owned(), document["sourceSetId"].clone());
+    row.insert("language".to_owned(), document["language"].clone());
+    row
+}
+
+/// Replace a nested `document` key with its path, keeping its source set and language
+/// until [`identity_defaults`] leaves out the shared ones.
+fn flatten_document(value: &mut Value, documents: &Value) -> Result<()> {
+    let Some(fields) = value.as_object_mut() else {
+        return Ok(());
+    };
+    let document = match fields.remove("document") {
+        Some(document) if document.is_object() => document,
+        Some(_) | None => match fields.remove("doc") {
+            Some(doc) => document_at(&doc, documents)?.clone(),
+            None => return Ok(()),
+        },
+    };
+    for field in ["path", "sourceSetId", "language"] {
+        fields.insert(field.to_owned(), document[field].clone());
     }
     Ok(())
 }
 
-fn inline_document(row: &mut Value, documents: &Value) -> Result<()> {
-    let doc = row["doc"]
-        .as_u64()
+fn document_at<'a>(doc: &Value, documents: &'a Value) -> Result<&'a Value> {
+    doc.as_u64()
         .and_then(|index| usize::try_from(index).ok())
         .and_then(|index| documents.get(index))
         .and_then(|entry| entry.get("document"))
-        .context("store_unavailable: Explore document reference absent")?;
-    omit(row, &["doc"]);
-    row["document"] = doc.clone();
-    Ok(())
+        .context("store_unavailable: Explore document reference absent")
+}
+
+/// #1672: hoist the `tag` rows' listed fields (at `at` inside the tagged row) into
+/// `defaults`, as [`super::super::projection::hoist_defaults`] does.
+fn hoist(
+    rows: &mut [Value],
+    tag: &str,
+    at: &str,
+    fields: &[&str],
+    defaults: &mut Map<String, Value>,
+) {
+    let objects = rows
+        .iter_mut()
+        .filter(|row| row["type"] == tag)
+        .filter_map(|row| row.pointer_mut(at).and_then(Value::as_object_mut))
+        .collect();
+    super::super::projection::hoist_defaults(objects, fields, defaults);
+}
+
+/// #1672: a compact reference site keeps its line, relation, spelling, mapping and owner
+/// key (stable key, or syntax ID without one), and its target's syntax ID and line, with
+/// the target's path only when it is not the edge's target. Returns its freshness.
+fn reference_site(site: &mut Value, edge_target: &Value) -> Freshness {
+    let freshness = aggregate_freshness(site);
+    let source = site.take();
+    let mut slim = Map::new();
+    slim.insert("line".to_owned(), source["lines"]["start"].clone());
+    for field in ["relationKind", "spelling", "mapping"] {
+        slim.insert(field.to_owned(), source[field].clone());
+    }
+    let owner = &source["owner"];
+    let key = if owner["stableLookupKey"].is_string() {
+        &owner["stableLookupKey"]
+    } else if owner["syntaxId"].is_string() {
+        &owner["syntaxId"]
+    } else {
+        &source["ownerSyntaxId"]
+    };
+    slim.insert("ownerLookupKey".to_owned(), key.clone());
+    let target = &source["target"];
+    if target.is_object() {
+        let mut slim_target = Map::new();
+        slim_target.insert("syntaxId".to_owned(), target["syntaxId"].clone());
+        slim_target.insert("line".to_owned(), target["lines"]["start"].clone());
+        if target["document"]["path"] != edge_target["path"] {
+            for field in ["path", "sourceSetId", "language"] {
+                slim_target.insert(field.to_owned(), target["document"][field].clone());
+            }
+        }
+        slim.insert("target".to_owned(), Value::Object(slim_target));
+    }
+    if !source["targetReason"].is_null() {
+        slim.insert("targetReason".to_owned(), source["targetReason"].clone());
+    }
+    slim.insert("freshness".to_owned(), json!(freshness));
+    *site = Value::Object(slim);
+    freshness
+}
+
+/// A compact member reference: its kind and name (#1672).
+fn member(target: &mut Value) {
+    let name = match target["kind"].as_str() {
+        Some("layer") => target["layer"]["name"].clone(),
+        Some("app") => target["app"]["app"]["name"].clone(),
+        _ => return,
+    };
+    *target = json!({"kind":target["kind"],"name":name});
+}
+
+/// #1672: the most common `sourceSetId` and `language` of the page's document and identity
+/// keys (each object in a row that has a `sourceSetId`) go once in `defaults` (the first
+/// such value on a tie) when two or more keys share it, and the keys that have them leave
+/// them out.
+fn identity_defaults(rows: &mut [Value], defaults: &mut Map<String, Value>) {
+    fn count<'a>(value: &'a Value, field: &str, counts: &mut Vec<(&'a Value, usize)>) {
+        match value {
+            Value::Object(fields) => {
+                if fields.contains_key("sourceSetId")
+                    && let Some(value) = fields.get(field)
+                {
+                    match counts.iter_mut().find(|(seen, _)| *seen == value) {
+                        Some((_, count)) => *count += 1,
+                        None => counts.push((value, 1)),
+                    }
+                }
+                fields
+                    .values()
+                    .for_each(|value| count(value, field, counts));
+            }
+            Value::Array(values) => values.iter().for_each(|value| count(value, field, counts)),
+            _ => {}
+        }
+    }
+    fn strip(value: &mut Value, field: &str, default: &Value) {
+        match value {
+            Value::Object(fields) => {
+                if fields.contains_key("sourceSetId") && fields.get(field) == Some(default) {
+                    fields.remove(field);
+                }
+                fields
+                    .values_mut()
+                    .for_each(|value| strip(value, field, default));
+            }
+            Value::Array(values) => values
+                .iter_mut()
+                .for_each(|value| strip(value, field, default)),
+            _ => {}
+        }
+    }
+    // `language` first: stripping `sourceSetId` first would hide which objects are keys.
+    for field in ["language", "sourceSetId"] {
+        let mut counts = Vec::new();
+        rows.iter()
+            .for_each(|row| count(&row["row"], field, &mut counts));
+        let Some(most) = counts.iter().map(|(_, count)| *count).max() else {
+            continue;
+        };
+        if most < 2 {
+            continue;
+        }
+        let Some(default) = counts
+            .into_iter()
+            .find(|(_, count)| *count == most)
+            .map(|(value, _)| value.clone())
+        else {
+            continue;
+        };
+        rows.iter_mut()
+            .for_each(|row| strip(&mut row["row"], field, &default));
+        defaults.insert(field.to_owned(), default);
+    }
+}
+
+/// #1672: compact reference headers give each limitation as a short code.
+fn limitation_codes(header: &mut Value) {
+    let Some(fields) = header.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Array(texts)) = fields.remove("limitations") {
+        let codes: Vec<Value> = texts
+            .into_iter()
+            .map(|text| {
+                text.as_str()
+                    .and_then(crate::references::limitation_code)
+                    .map_or(text.clone(), |code| json!(code))
+            })
+            .collect();
+        fields.insert("limitationCodes".to_owned(), Value::Array(codes));
+    }
 }
 
 fn package(row: &mut Value) {
@@ -192,12 +512,6 @@ fn rule_instance(row: &mut Value) {
     }
     omit(row, &["projection"]);
     row["freshness"] = json!(freshness);
-}
-
-fn compact_app(reference: &mut Value) {
-    if let Some(app) = reference.get_mut("app") {
-        omit(app, &["fileCount", "languages", "source"]);
-    }
 }
 
 fn endpoint(value: &mut Value) {

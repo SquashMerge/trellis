@@ -735,7 +735,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 63
+                  "const": 64
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -8985,7 +8985,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Build a bounded rooted call graph from one declaration, expanding only exact semantic bindings. Defaults to callees. Callers mode (direction:\"callers\") at depth N answers \"which functions reach X within N calls?\", the impact question, in one call, following fresh bindings and reporting unproven expansion in frontier and omitted.evidence. Defaults: depth 2, maxNodes 8, maxCalls 10 with full proofs; compact:true keeps node and stable lookup keys, names, paths, edge kinds and resolutions, drops bindings, coverage and provenance, and defaults to maxNodes 50, maxCalls 60. Each distinct semantic basis appears once in semanticBases; responseOmitted counts nodes and edges cut to fit the response. For syntax-only calls use trellis_outgoing_calls or trellis_incoming_calls. In callees mode, unexpanded calls whose callee is named like a project declaration rank first. omitted.callLimit counts sites cut by maxCalls. app filters the reached files (omitted.filtered); includeTests includes test declarations. With app, building means the revision's architecture is still being computed: retry after error.retryAfterMs.",
+    "description": "Build a bounded rooted call graph from one declaration, expanding only exact semantic bindings. Defaults to callees. Callers mode (direction:\"callers\") at depth N answers \"which functions reach X within N calls?\", the impact question, in one call, following fresh bindings and reporting unproven expansion in frontier and omitted.evidence. Defaults: depth 2, maxNodes 8, maxCalls 10 with full proofs; compact:true keeps node and stable lookup keys, names, paths, edge kinds, resolutions and call spellings, drops bindings, coverage, provenance, call IDs and ranges, moves the most common node and edge values to result.defaults (rows omit them), and defaults to maxNodes 50, maxCalls 60. Each distinct semantic basis appears once in semanticBases; responseOmitted counts nodes and edges cut to fit the response. For syntax-only calls use trellis_outgoing_calls or trellis_incoming_calls. In callees mode, unexpanded calls whose callee is named like a project declaration rank first. omitted.callLimit counts sites cut by maxCalls. app filters the reached files (omitted.filtered); includeTests includes test declarations. With app, building means the revision's architecture is still being computed: retry after error.retryAfterMs.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -9526,16 +9526,6 @@
           ],
           "type": "object"
         },
-        "RangeOrNull": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Range"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "RequestId": {
           "oneOf": [
             {
@@ -9756,9 +9746,75 @@
                       },
                       "type": "array"
                     },
+                    "defaults": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "boundaryReason": {
+                          "enum": [
+                            "none",
+                            "external",
+                            "unresolved",
+                            "ambiguous",
+                            "dispatch",
+                            "stale",
+                            "nodeLimit",
+                            "missingEvidence",
+                            "catchingUp",
+                            "needsReimport"
+                          ]
+                        },
+                        "callSiteCount": {
+                          "maximum": 9007199254740991,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "effectiveFreshness": {
+                          "enum": [
+                            "fresh",
+                            "possiblyStale",
+                            "stale",
+                            null
+                          ]
+                        },
+                        "historicalFreshness": {
+                          "enum": [
+                            "fresh",
+                            "possiblyStale",
+                            "stale",
+                            null
+                          ]
+                        },
+                        "kind": {
+                          "$ref": "#/$defs/Kind"
+                        },
+                        "language": {
+                          "$ref": "#/$defs/Language"
+                        },
+                        "role": {
+                          "enum": [
+                            "test",
+                            "production"
+                          ]
+                        },
+                        "sourceSetId": {
+                          "$ref": "#/$defs/Text"
+                        }
+                      },
+                      "required": [],
+                      "type": "object"
+                    },
                     "edges": {
                       "items": {
                         "additionalProperties": false,
+                        "if": {
+                          "properties": {
+                            "call": {
+                              "required": [
+                                "id"
+                              ]
+                            }
+                          }
+                        },
                         "properties": {
                           "binding": {
                             "anyOf": [
@@ -9940,7 +9996,14 @@
                                 "additionalProperties": false,
                                 "properties": {
                                   "calleeRange": {
-                                    "$ref": "#/$defs/RangeOrNull"
+                                    "anyOf": [
+                                      {
+                                        "$ref": "#/$defs/Range"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
                                   },
                                   "document": {
                                     "$ref": "#/$defs/DocumentKey"
@@ -9990,21 +10053,6 @@
                               {
                                 "additionalProperties": false,
                                 "properties": {
-                                  "calleeRange": {
-                                    "$ref": "#/$defs/RangeOrNull"
-                                  },
-                                  "id": {
-                                    "$ref": "#/$defs/OccurrenceId"
-                                  },
-                                  "ordinal": {
-                                    "$ref": "#/$defs/UInt"
-                                  },
-                                  "ownerSyntaxId": {
-                                    "$ref": "#/$defs/SyntaxId"
-                                  },
-                                  "range": {
-                                    "$ref": "#/$defs/Range"
-                                  },
                                   "spelling": {
                                     "$ref": "#/$defs/TextOrNull"
                                   },
@@ -10013,11 +10061,6 @@
                                   }
                                 },
                                 "required": [
-                                  "id",
-                                  "ownerSyntaxId",
-                                  "ordinal",
-                                  "range",
-                                  "calleeRange",
                                   "spelling"
                                 ],
                                 "type": "object"
@@ -10089,10 +10132,14 @@
                           "call",
                           "from",
                           "to",
-                          "visit",
-                          "boundaryReason",
-                          "callSiteCount"
+                          "visit"
                         ],
+                        "then": {
+                          "required": [
+                            "boundaryReason",
+                            "callSiteCount"
+                          ]
+                        },
                         "type": "object"
                       },
                       "type": "array"
@@ -10274,7 +10321,14 @@
                                     "$ref": "#/$defs/TextOrNull"
                                   },
                                   "nameRange": {
-                                    "$ref": "#/$defs/RangeOrNull"
+                                    "anyOf": [
+                                      {
+                                        "$ref": "#/$defs/Range"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
                                   },
                                   "provenanceId": {
                                     "$ref": "#/$defs/Text"
@@ -10315,26 +10369,26 @@
                               {
                                 "additionalProperties": false,
                                 "properties": {
-                                  "document": {
-                                    "$ref": "#/$defs/DocumentKey"
-                                  },
                                   "kind": {
                                     "$ref": "#/$defs/Kind"
                                   },
-                                  "lookupKey": {
-                                    "$ref": "#/$defs/TextOrNull"
+                                  "language": {
+                                    "$ref": "#/$defs/Language"
                                   },
                                   "name": {
                                     "$ref": "#/$defs/TextOrNull"
                                   },
-                                  "range": {
-                                    "$ref": "#/$defs/Range"
+                                  "path": {
+                                    "$ref": "#/$defs/Path"
                                   },
                                   "role": {
                                     "enum": [
                                       "test",
                                       "production"
                                     ]
+                                  },
+                                  "sourceSetId": {
+                                    "$ref": "#/$defs/Text"
                                   },
                                   "stableLookupKey": {
                                     "minLength": 1,
@@ -10348,13 +10402,9 @@
                                   }
                                 },
                                 "required": [
-                                  "role",
                                   "syntaxId",
-                                  "document",
-                                  "kind",
+                                  "path",
                                   "name",
-                                  "lookupKey",
-                                  "range",
                                   "stableLookupKey"
                                 ],
                                 "type": "object"
@@ -10700,7 +10750,14 @@
                         "$ref": "#/$defs/TextOrNull"
                       },
                       "nameRange": {
-                        "$ref": "#/$defs/RangeOrNull"
+                        "anyOf": [
+                          {
+                            "$ref": "#/$defs/Range"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
                       },
                       "range": {
                         "$ref": "#/$defs/Range"

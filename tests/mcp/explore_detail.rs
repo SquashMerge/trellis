@@ -20,7 +20,7 @@ async fn explore_detail_default_keeps_navigation_and_unresolved_status() {
     assert_eq!(default["partial"], true, "{default}");
     assert_eq!(default["truncated"], false, "{default}");
     let declaration = &rows(section(&default, "declaration"), "declaration")[0];
-    assert_eq!(declaration["document"]["path"], "src/lib.rs");
+    assert_eq!(declaration["path"], "src/lib.rs");
     assert_eq!(
         declaration["value"]["stableLookupKey"],
         "src/lib.rs::target"
@@ -28,21 +28,30 @@ async fn explore_detail_default_keeps_navigation_and_unresolved_status() {
     assert_eq!(declaration["value"]["declaration"]["name"], "target");
     assert_eq!(declaration["value"]["declaration"]["kind"], "function");
     assert_eq!(declaration["value"]["lines"], json!({"start":2,"end":2}));
-    assert_eq!(declaration["value"]["freshness"], "fresh");
-    assert_eq!(declaration["value"]["evidenceTier"], "syntax");
+    let declarations = section(&default, "declaration");
+    assert_eq!(
+        value(declarations, &declaration["value"], "freshness"),
+        "fresh"
+    );
+    assert_eq!(
+        value(declarations, &declaration["value"], "evidenceTier"),
+        "syntax"
+    );
     assert!(declaration["value"]["declaration"].get("header").is_none());
 
     let callers = section(&default, "callers");
     let incoming = rows(callers, "incoming_call");
     assert_eq!(incoming.len(), 5);
     for row in &incoming {
-        assert_eq!(row["freshness"], "fresh");
+        assert_eq!(value(callers, row, "freshness"), "fresh");
         assert_eq!(row["bindingMatch"], "noTarget");
-        assert_eq!(row["disposition"], "unresolved");
-        assert_eq!(row["boundaryReason"], "missingEvidence");
-        assert!(row["callId"].is_string() && row["ownerSyntaxId"].is_string());
-        assert!(row["document"]["path"].is_string() && row["lines"]["start"].is_number());
-        assert!(row.get("doc").is_none());
+        assert_eq!(value(callers, row, "disposition"), "unresolved");
+        assert_eq!(value(callers, row, "boundaryReason"), "missingEvidence");
+        // #1672: the caller's key is its handle; IDs and ranges are full-only.
+        assert!(row["callerLookupKey"].is_string());
+        assert!(row.get("callId").is_none() && row.get("ownerSyntaxId").is_none());
+        assert!(row["path"].is_string() && row["line"].is_number());
+        assert!(row.get("doc").is_none() && row.get("document").is_none());
     }
     assert_eq!(
         callers["meta"]["native"]["incoming"]["bindingMatches"]["noTarget"],
@@ -62,13 +71,15 @@ async fn explore_detail_keeps_current_target_selectors() {
     let mut session = checkout.session(ToolSet::Explore);
     let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
         "target":"a.rs::run","aspects":["callees"]}));
-    let calls = rows(section(&answer, "callees"), "outgoing_call");
+    let callees = section(&answer, "callees");
+    let calls = rows(callees, "outgoing_call");
     assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0]["freshness"], "fresh");
+    assert_eq!(value(callees, &calls[0], "freshness"), "fresh");
     assert_eq!(calls[0]["disposition"], "resolved");
     assert_eq!(calls[0]["target"]["kind"], "internal");
-    assert_eq!(calls[0]["target"]["syntaxId"], calls[0]["targetId"]);
-    assert_eq!(calls[0]["target"]["document"]["path"], "a.rs");
+    assert!(calls[0]["target"]["syntaxId"].is_string());
+    assert!(calls[0].get("targetId").is_none());
+    assert_eq!(calls[0]["target"]["path"], "a.rs");
     assert_eq!(calls[1]["disposition"], "external");
     assert_eq!(calls[1]["target"]["kind"], "external");
     assert!(calls[1]["target"]["symbol"]["symbol"].is_string());
@@ -162,12 +173,17 @@ async fn explore_detail_keeps_effective_stale_status_without_a_target_claim() {
             success(answer);
             assert_eq!(answer["partial"], true, "{answer}");
             assert_eq!(answer["truncated"], false, "{answer}");
-            let calls = rows(section(answer, aspect), tag);
+            let calls_section = section(answer, aspect);
+            let calls = rows(calls_section, tag);
             assert_eq!(calls.len(), count);
             for call in calls {
-                assert_eq!(call["freshness"], "possiblyStale", "{call}");
-                assert_eq!(call["disposition"], "staleTarget");
-                assert_eq!(call["boundaryReason"], "stale");
+                assert_eq!(
+                    value(calls_section, &call, "freshness"),
+                    "possiblyStale",
+                    "{call}"
+                );
+                assert_eq!(value(calls_section, &call, "disposition"), "staleTarget");
+                assert_eq!(value(calls_section, &call, "boundaryReason"), "stale");
                 assert!(call["targetId"].is_null());
             }
         }
@@ -255,9 +271,10 @@ async fn explore_detail_compacts_architecture_and_source_rows() {
     assert_no_proofs(&file);
 
     let membership = &rows(section(&file, "declaration"), "membership")[0];
-    assert_eq!(membership["document"]["path"], "web/app.js");
-    assert_eq!(membership["app"]["app"]["name"], "web");
-    assert_eq!(membership["layer"]["name"], "web");
+    let declarations = section(&file, "declaration");
+    assert_eq!(membership["path"], "web/app.js");
+    assert_eq!(value(declarations, membership, "app"), "web");
+    assert_eq!(value(declarations, membership, "layer"), "web");
     let references = section(&file, "references");
     let modules = rows(references, "reference_module");
     assert!(
@@ -273,9 +290,10 @@ async fn explore_detail_compacts_architecture_and_source_rows() {
         .iter()
         .find(|row| row["value"]["target"]["path"] == "web/util.js")
         .unwrap();
-    assert_eq!(edge["value"]["freshness"], "fresh");
-    assert_eq!(edge["value"]["sites"][0]["freshness"], "fresh");
-    assert!(edge["value"]["sites"][0]["lines"]["start"].is_number());
+    assert_eq!(value(references, &edge["value"], "freshness"), "fresh");
+    // A site states its freshness only when it differs from its edge's.
+    assert!(edge["value"]["sites"][0].get("freshness").is_none());
+    assert!(edge["value"]["sites"][0]["line"].is_number());
     let unresolved = &rows(references, "reference_unresolved")[0]["value"];
     assert_eq!(unresolved["site"]["spelling"], "'./missing.js'");
     assert_eq!(unresolved["disposition"], "unresolved");
@@ -350,6 +368,13 @@ async fn explore_detail_failed_governance_is_not_a_partial_read() {
         assert!(failure.get("data").is_none());
         assert!(failure.get("partial").is_none());
     }
+}
+
+/// A compact row's field, or its section's default when the row leaves it out (#1672).
+fn value(section: &Value, row: &Value, field: &str) -> Value {
+    row.get(field)
+        .unwrap_or(&section["meta"]["defaults"][field])
+        .clone()
 }
 
 fn assert_no_proofs(value: &Value) {
