@@ -16,7 +16,7 @@ on:
       - 'tests/daemon/build_identity.rs'
 permissions:
   contents: read
-# A new push to a pull request cancels that pull request's older run; those
+# A new push to a pull request cancels that pull request's older run (#1691); those
 # runs only build and smoke candidates. Tag and dispatch runs each get a group
 # of their own, their run id, so no run is cancelled midway through its
 # draft/upload/publish sequence or replaced while pending by a newer run.
