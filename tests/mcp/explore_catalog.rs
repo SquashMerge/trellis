@@ -5,7 +5,7 @@ use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use trellis::daemon::registry::CheckoutRegistry;
-use trellis::mcp::catalog::ToolSet;
+use trellis::{mcp::catalog::ToolSet, store::topology::TopologyRoots};
 
 pub(super) const RULES: &str = "version = 1\n\
 [layers.server]\napp = \"srv\"\norder = 1\npaths = [\"src/**\"]\n\
@@ -54,6 +54,14 @@ impl Checkout {
     pub async fn with_files(files: &[(&str, &str)]) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let (identity, topology) = published_inactive_checkout(temp.path(), files);
+        Self::published(temp, identity, topology).await
+    }
+
+    pub async fn published(
+        temp: tempfile::TempDir,
+        identity: trellis::store::topology::WorkspaceIdentity,
+        topology: TopologyRoots,
+    ) -> Self {
         let mut registry = CheckoutRegistry::with_roots(topology);
         registry.attach_launch(1584, &identity).unwrap();
         let runtime = registry.activate(&identity.root_key).unwrap();
@@ -191,6 +199,13 @@ async fn explore_catalog_lists_and_accepts_only_explore() {
     );
     assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 1);
     assert_eq!(listed["result"]["tools"][0]["name"], "trellis_explore");
+    let detail_schema = json!({"type":"string","enum":["compact","full"],"default":"compact"});
+    for schemas in [OutputSchemas::Envelope, OutputSchemas::Full] {
+        assert_eq!(
+            advertised(schemas, ToolSet::Explore)[0]["inputSchema"]["properties"]["detail"],
+            detail_schema
+        );
+    }
     for name in ["trellis_incoming_calls", "trellis_workspace_describe"] {
         let refused = explore.request(
             "tools/call",
@@ -273,47 +288,78 @@ async fn explore_catalog_answers_and_failures_validate_against_both_schemas() {
     let checkout = Checkout::new().await;
     let mut session = checkout.session(ToolSet::Explore);
     let mut pairs = Vec::new();
-    let mut codes = Vec::new();
-    for arguments in [
+    for (arguments, code) in [
         // Rejected before admission.
-        json!({"schemaVersion":1,"target":""}),
-        json!({"schemaVersion":1,"target":"target","offset":0}),
+        (
+            json!({"schemaVersion":1,"target":""}),
+            Some("invalid_request"),
+        ),
+        (
+            json!({"schemaVersion":1,"target":"target","offset":0}),
+            Some("invalid_request"),
+        ),
         // Failed after admission.
-        json!({"schemaVersion":1,"target":"no_such_thing"}),
-        json!({"schemaVersion":1,"target":"targte","kind":"symbol"}),
-        json!({"schemaVersion":1,"target":"$layers"}),
-        json!({"schemaVersion":1,"target":"src/"}),
-        json!({"schemaVersion":1,"target":"target","aspects":["callers"],"offset":99}),
-        json!({"schemaVersion":1,"target":"target","expectedBasis":
+        (
+            json!({"schemaVersion":1,"target":"targte","kind":"symbol"}),
+            Some("not_found"),
+        ),
+        (
+            json!({"schemaVersion":1,"target":"$layers"}),
+            Some("unsupported_target"),
+        ),
+        (
+            json!({"schemaVersion":1,"target":"src/"}),
+            Some("unsupported_target"),
+        ),
+        (
+            json!({"schemaVersion":1,"target":"target","aspects":["callers"],"offset":99}),
+            Some("range_too_large"),
+        ),
+        (
+            json!({"schemaVersion":1,"target":"target","expectedBasis":
             {"indexGeneration":"00000000-0000-4000-8000-000000000001","indexRevision":1}}),
+            Some("revision_conflict"),
+        ),
         // Answers.
-        json!({"schemaVersion":1,"target":"web"}),
-        json!({"schemaVersion":1,"target":"src/lib.rs::target"}),
-        json!({"schemaVersion":1,"target":"srv","aspects":["rules","references"]}),
+        (json!({"schemaVersion":1,"target":"web","limit":1}), None),
+        (
+            json!({"schemaVersion":1,"target":"src/lib.rs::target"}),
+            None,
+        ),
+        (
+            json!({"schemaVersion":1,"target":"srv","aspects":["rules","references"]}),
+            None,
+        ),
     ] {
-        let answer = session.explore(arguments);
-        codes.push(answer["error"]["code"].clone());
-        pairs.push(json!({"name":"trellis_explore","structuredContent":answer,
-            "fullSchema":full,"advertisedSchema":envelope}));
+        let mut full_arguments = arguments.clone();
+        full_arguments["detail"] = json!("full");
+        let compact = session.explore(arguments.clone());
+        let mut detailed = session.explore(full_arguments);
+        if let Some(code) = code {
+            assert_eq!(compact["error"]["code"], code, "{arguments}: {compact}");
+            assert!(compact.get("data").is_none());
+            detailed["requestId"] = compact["requestId"].clone();
+            assert_eq!(detailed, compact, "{arguments}");
+        } else {
+            success(&compact);
+            success(&detailed);
+        }
+        for answer in [compact, detailed] {
+            pairs.push(json!({"name":"trellis_explore","structuredContent":answer,
+                "fullSchema":full,"advertisedSchema":envelope}));
+        }
     }
-    assert_eq!(
-        codes,
-        [
-            json!("invalid_request"),
-            json!("invalid_request"),
-            json!("not_found"),
-            json!("not_found"),
-            json!("unsupported_target"),
-            json!("unsupported_target"),
-            json!("range_too_large"),
-            json!("revision_conflict"),
-            Value::Null,
-            Value::Null,
-            Value::Null,
-        ]
-    );
+    for detail in [Value::Null, json!(true), json!("FULL"), json!("")] {
+        let answer = session.explore(json!({"schemaVersion":1,"target":"target","detail":detail}));
+        assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+        assert_eq!(
+            answer["error"]["message"],
+            "`detail` must be \"compact\" or \"full\""
+        );
+        assert!(answer.get("data").is_none(), "{answer}");
+    }
     // Both null and present basis fields occur among these failures.
-    let bases: Vec<_> = pairs[..8]
+    let bases: Vec<_> = pairs[..14]
         .iter()
         .map(|pair| pair["structuredContent"]["error"]["currentBasis"].is_null())
         .collect();

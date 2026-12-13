@@ -1,4 +1,5 @@
 //! Literal resolution and attempt-local composition of published evidence.
+mod compact;
 mod lookup_failure;
 mod project;
 mod read;
@@ -7,6 +8,7 @@ use serde_json::{Value, json};
 
 pub const NAME: &str = "trellis_explore";
 pub const KINDS: [&str; 6] = ["symbol", "file", "directory", "endpoint", "layer", "app"];
+pub(super) const DETAILS: [&str; 2] = ["compact", "full"];
 /// Configured dependency rows one rules section may enumerate before it fails
 /// `bounded_work`. Each layer with apps contributes one context per app, so a pair of
 /// shared layers yields a product.
@@ -130,6 +132,7 @@ pub fn entry() -> Value {
             "workspace":{"type":"string"},"kind":{"enum":KINDS},
             "aspects":{"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":ASPECTS}},
             "paths":{"type":"array","items":{"type":"string"}},
+            "detail":{"type":"string","enum":DETAILS,"default":"compact"},
             "limit":{"type":"integer","minimum":1,"maximum":50},
             "offset":uint,"expectedBasis":basis}),
         &["schemaVersion", "target"],
@@ -203,7 +206,7 @@ pub fn entry() -> Value {
     error["alternative"] = selector(&["directory"]);
     error["tool"] = json!({"enum":["trellis_rules_check","trellis_rules_explain"]});
     json!({"name":NAME,
-        "description":"Resolve one literal indexed target, then read sections without lookup chaining. Resolution is unranked. Defaults depend on kind. Section rows reuse declaration/call/reference/rule/endpoint/source DTOs with evidence metadata. Sections page independently; offset requires one explicit aspect. Ambiguity returns candidates only. Lookup misses report accepted kinds and may suggest exact targets; unsupported targets get guidance. See the Explore wire contract.",
+        "description":"Resolve one literal indexed target and read sections. Default aspects depend on kind. Sections are compact by default, with navigation keys, locations, freshness and resolution status; pass `detail:\"full\"` for proofs, provenance, coverage and bindings. Sections page independently; offset requires one explicit aspect. Ambiguity returns candidates only. Lookup misses may suggest exact targets; unsupported targets get guidance.",
         "inputSchema":input,"outputSchema":{"type":"object","$defs":closure,
             "oneOf":[success,{"$ref":"#/$defs/Failure"}]},
         "annotations":{"destructiveHint":false,"idempotentHint":true,
