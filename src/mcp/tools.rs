@@ -1370,6 +1370,55 @@ pub fn resolved_root_changed(
         modern,
     )
 }
+/// The text summary bound, in UTF-8 bytes.
+pub(crate) const SUMMARY_BYTES: usize = 512;
+
+/// A failure's text summary. A client that surfaces only the text of a failed call (code
+/// mode drops its `structuredContent`, #1671) still gets the lookup guidance: as many
+/// leading `error.candidates` as fit, then `error.alternative`, each as the
+/// `{"kind","target"}` object the envelope carries, within [`SUMMARY_BYTES`].
+fn failure_text(name: &str, error: &Value) -> String {
+    let mut text = format!(
+        "{name} failed: {}: {}",
+        error["code"].as_str().expect("typed failure code"),
+        error["message"]
+            .as_str()
+            .expect("sanitized failure message")
+    );
+    let alternative = error
+        .get("alternative")
+        .map(|alternative| format!("; alternative (kind, target): {alternative}"))
+        .filter(|alternative| text.len() + alternative.len() <= SUMMARY_BYTES)
+        .unwrap_or_default();
+    let candidates: Vec<String> = error["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(Value::to_string)
+        .collect();
+    let line = |shown: usize| {
+        let more = candidates.len() - shown;
+        let more = if more == 0 {
+            String::new()
+        } else {
+            format!(" (+{more} more in structuredContent)")
+        };
+        format!(
+            "; candidates (kind, target): {}{more}",
+            candidates[..shown].join(", ")
+        )
+    };
+    // Candidates are ranked, so keep the longest prefix that fits.
+    if let Some(shown) = (1..=candidates.len())
+        .rev()
+        .find(|&shown| text.len() + line(shown).len() + alternative.len() <= SUMMARY_BYTES)
+    {
+        text.push_str(&line(shown));
+    }
+    text.push_str(&alternative);
+    text
+}
+
 /// Keep the full, schema-valid envelope in structuredContent. Text is only a
 /// bounded display summary, not a second JSON representation of the evidence.
 pub fn result(name: &str, envelope: Value, modern: bool) -> Value {
@@ -1378,15 +1427,7 @@ pub fn result(name: &str, envelope: Value, modern: bool) -> Value {
     }
     let error = envelope.get("error").is_some();
     let text = if error {
-        format!(
-            "{name} failed: {}: {}",
-            envelope["error"]["code"]
-                .as_str()
-                .expect("typed failure code"),
-            envelope["error"]["message"]
-                .as_str()
-                .expect("sanitized failure message")
-        )
+        failure_text(name, &envelope["error"])
     } else {
         let (count, items) = if let Some(candidates) = envelope["data"]["candidates"]
             .as_array()
@@ -1432,7 +1473,10 @@ pub fn result(name: &str, envelope: Value, modern: bool) -> Value {
     } else {
         text
     };
-    assert!(text.len() <= 512, "tool summary exceeds 512 UTF-8 bytes");
+    assert!(
+        text.len() <= SUMMARY_BYTES,
+        "tool summary exceeds 512 UTF-8 bytes"
+    );
     let mut value = json!({"isError":error,"structuredContent":envelope,
         "content":[{"type":"text","text":text}]});
     if modern {

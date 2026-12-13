@@ -1040,6 +1040,18 @@ impl EvidenceResponse {
         expected: Option<IndexPin>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<McpFindWithLines> {
+        self.mcp_resolve_native_with(literal, &BTreeSet::new(), expected, check)
+    }
+
+    /// [`Self::mcp_resolve_native`], also matching each of `keys` exactly as a complete
+    /// stable lookup key (#1671: the keys a Rust module path spells).
+    pub fn mcp_resolve_native_with(
+        &self,
+        literal: &str,
+        keys: &BTreeSet<String>,
+        expected: Option<IndexPin>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<McpFindWithLines> {
         let selected = self.selected(None)?;
         ensure!(
             expected.is_none_or(|pin| pin == selected.pin),
@@ -1071,18 +1083,22 @@ impl EvidenceResponse {
                 id_codec::decode_sid(&row.get::<_, Vec<u8>>(1)?)?,
             ));
         }
+        let wanted: Vec<&str> = std::iter::once(literal)
+            .chain(keys.iter().map(String::as_str))
+            .collect();
         for (version, document) in &scope.scopes {
             check()?;
-            if !literal
-                .strip_prefix(&document.key.path)
-                .is_some_and(|suffix| suffix.starts_with("::"))
-            {
+            if !wanted.iter().any(|wanted| {
+                wanted
+                    .strip_prefix(&document.key.path)
+                    .is_some_and(|suffix| suffix.starts_with("::"))
+            }) {
                 continue;
             }
-            let keys = self.mcp_document_lookup_keys(&selected, document, None)?;
-            for (id, key) in keys.iter() {
+            let document_keys = self.mcp_document_lookup_keys(&selected, document, None)?;
+            for (id, key) in document_keys.iter() {
                 check()?;
-                if key == literal {
+                if key == literal || keys.contains(key) {
                     hits.insert((version.clone(), id.clone()));
                 }
             }

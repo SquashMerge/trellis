@@ -1,0 +1,63 @@
+# Amendment (#1671): lookup guidance in failure text, Rust module paths, caller keys
+
+- **Issue:** [#1671](https://github.com/SquashMerge/trellis/issues/1671)
+- **Owner ruling:** [#1671](https://github.com/SquashMerge/trellis/issues/1671) requests lookup candidates in the failure text, Rust module path resolution in Explore with exact literal semantics, and caller rows that carry a key Explore accepts.
+- **Date:** 2026-12-13
+- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Amends:** [Hand-reviewed contract checks](../../mcp-readonly-pilot-contract.md#hand-reviewed-contract-checks-not-executed-tests), [#1584 session selection and input](1584-explore.md#session-selection-and-input), [#1640 default compact rows](1640-explore-compact-sections.md#default-compact-rows-and-metadata)
+
+`toolVersion` is **63** (previously 61, #1640), because the Explore description
+changes. The default and all tool sets, their entries and their order are unchanged.
+
+## Failure text
+
+A client can surface only the text of a failed call: code mode throws it and drops
+`structuredContent`. So a failure's text summary, `<tool> failed: <code>: <message>`
+(W7), continues with the lookup guidance its envelope carries:
+
+- `; candidates (kind, target): ` and the longest leading run of `error.candidates`
+  that fits, each as its compact JSON object, joined by `, `. When some are left out it
+  ends ` (+N more in structuredContent)`.
+- `; alternative (kind, target): ` and `error.alternative` as its compact JSON object.
+
+The text stays within the 512-byte summary bound: the alternative is reserved first,
+and candidates are added only while they fit. No other failure field is copied, and an
+empty candidate list adds nothing. This applies to every tool whose failure carries
+these fields; at this writing only `trellis_explore` does. `structuredContent` is
+unchanged, and the text is still not a result to decode.
+
+## Rust module paths
+
+A symbol target that is a crate-relative Rust module path also names the stable lookup
+keys that path spells. Such a literal has two or more `::`-separated ASCII Rust
+identifiers, optionally starting with `crate`; `self`, `super`, `Self` or a later
+`crate` make it no module path. The segments after an optional leading `crate` are the
+path below the crate root.
+
+The path is mapped through the proved module tree of the owner-published architecture
+core: each Rust document that a unique, witnessed `mod` chain reaches from one crate
+root ([#1274](https://github.com/SquashMerge/trellis/issues/1274)). Such a chain follows
+only `mod` items without a custom path, so a document's module path is its path below
+the root's directory, without `.rs` or `/mod.rs`; a root's own module path is empty.
+For each such document whose module path is a proper prefix of the segments, the
+document path, `::` and the remaining segments form a candidate key. Inline modules
+need no special case, because stable keys spell named modules as segments. Every crate
+whose tree matches contributes; there is no crate precedence.
+
+Each candidate key matches only an exact complete stable key, as a literal stable key
+would. The matches join the literal's own exhaustive symbol matches before cardinality:
+one target resolves, several return candidates only, and none is `not_found` with
+#1639's suggestions. A document no proved chain reaches, a re-export, an `extern` crate
+name or a package name as the first segment is not followed. Resolving a module path
+needs the core, so an explicit `kind:"symbol"` with a module-path literal captures the
+configuration strictly and waits for the core as an unrestricted lookup does.
+
+## Caller lookup keys
+
+A compact `incoming_call` row adds `callerLookupKey`: the stable lookup key of the
+caller (the row's `ownerSyntaxId` declaration), or that syntax ID when the caller has no
+stable key. Either is an Explore symbol target, as `Candidate.lookupKey` is. A
+duplicate stable key resolves to candidates, among them the caller; its syntax ID always
+resolves to the caller. Keys are derived as `stableLookupKey` is, under the same input
+bounds and typed failures, for the callers in the requested page window only.
+`detail:"full"` rows are unchanged.

@@ -135,6 +135,42 @@ impl RustCrates {
             .map(|(root, modern)| (root.as_str(), *modern))
     }
 
+    /// The stable lookup keys a crate-relative Rust module path could spell (#1671): for each
+    /// document a proved module chain reaches, whose module path below its crate root is a
+    /// proper prefix of `segments`, that document's path, `::`, and the rest of `segments`.
+    /// A proved chain follows only `mod` items without a custom path, so a module's path is
+    /// its file's path below the root's directory, without `.rs` or `/mod.rs`. Every crate
+    /// whose module tree matches contributes; the keys are compared exactly afterwards.
+    pub(crate) fn module_path_keys(&self, segments: &[&str]) -> BTreeSet<String> {
+        let mut keys = BTreeSet::new();
+        for (document, (root, _)) in &self.roots {
+            let path = document.path.as_str();
+            let module: Vec<&str> = if path == root {
+                Vec::new()
+            } else {
+                let directory = root.rsplit_once('/').map_or("", |(directory, _)| directory);
+                let below = if directory.is_empty() {
+                    Some(path)
+                } else {
+                    path.strip_prefix(directory)
+                        .and_then(|rest| rest.strip_prefix('/'))
+                };
+                let Some(module) = below.and_then(|below| {
+                    below
+                        .strip_suffix("/mod.rs")
+                        .or_else(|| below.strip_suffix(".rs"))
+                }) else {
+                    continue;
+                };
+                module.split('/').collect()
+            };
+            if module.len() < segments.len() && segments.starts_with(&module) {
+                keys.insert(format!("{path}::{}", segments[module.len()..].join("::")));
+            }
+        }
+        keys
+    }
+
     /// Each document's crate root and edition proof, for a canonical comparison.
     fn canonical(&self) -> Value {
         json!(
