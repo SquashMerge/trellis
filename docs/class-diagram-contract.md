@@ -122,7 +122,7 @@ terminal. Edges owner->target; for hint target use placeholder node.id in DIAGRA
 stored relation certainty. Requests from class or method ID resolve nearest enclosing class, else readable400.
 Seed plus ONE-HOP incoming/outgoing declared references; expanded is additional class seeds (max12), retain
 all earlier expansions; max24nodes/64edges. Actual linked classes before unmatched hints. Explicit truncation.
-*Amended by [#1585: declarations-only class diagrams](amendments/class-diagram-contract/1585-declarations-only.md): the API returns declaration nodes only and an empty edge list.*
+*Amended by [#1585: declarations-only class diagrams](amendments/class-diagram-contract/1585-declarations-only.md): the GET pin is `indexGeneration` and `indexRevision` together or neither, not `revision`; the diagram returns declaration nodes only and an empty edge list.*
 Revision read transaction guard, seed/session/workspace safety, bounded search (literal LIKE escapes), strict
 request validation/auth/routes/error mapping. Serve /classes.js and /classes.css (root wires final assets).
 Coordinate on core DTOs. No opaque snapshots outside cache or graph export changes.

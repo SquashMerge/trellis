@@ -95,8 +95,10 @@ are unchanged. Class layout itself is not saved as a durable view in this slice.
 
 ## API
 
-- `GET /api/classes?revision=N&q=NAME&path=RELATIVE_PATH&offset=0&limit=100`
-  lists indexed declarations; omit `path` for workspace search.
+- `GET /api/classes?indexGeneration=GENERATION&indexRevision=N&q=NAME&path=RELATIVE_PATH&offset=0&limit=100`
+  lists indexed declarations; omit `path` for workspace search. Supply both index pin fields
+  together, using the values from the snapshot, or omit both. The legacy `revision` query
+  parameter is not accepted.
 - `POST /api/class-diagram` with `{seed, expectedRevision, expanded: []}` returns the focused
   declaration and up to 12 explicitly requested additional declarations. `expectedRevision` is
   the index pin (`indexGeneration` and `indexRevision`).
