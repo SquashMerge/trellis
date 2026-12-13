@@ -86,6 +86,19 @@ jobs:
           echo "TRELLIS_BUILD_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
           python3 -c 'import tomllib; print("RELEASE_VERSION=" + tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])' >> "$GITHUB_ENV"
+      # The native suite builds its tests and rust lanes at once, and their compiles of the
+      # trellis crate alone peak at or above the Linux runners' 16 GB memory and built-in swap;
+      # the runner is then shut down mid-step (#1675), on arm every time and on x86_64 at
+      # times. Extra swap carries the peak.
+      - name: Add swap for the native suite
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo fallocate -l 16G /swapfile-native-suite || sudo dd if=/dev/zero of=/swapfile-native-suite bs=1M count=16384 status=none
+          sudo chmod 600 /swapfile-native-suite
+          sudo mkswap /swapfile-native-suite
+          sudo swapon /swapfile-native-suite
+          free -m
       - name: Native suite
         run: ./tools/verify
         env:
