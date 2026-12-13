@@ -74,7 +74,7 @@ function palette(t) {
   };
 }
 /** The fill of heat band 0–3, as the browser draws it (band 0 is the theme's line colour). */
-export const heatFill = (t, band) => (band > 0 ? [TOKENS["sm-gold"], TOKENS["sm-amber"], TOKENS["sm-orange"]][band - 1] : t.border);
+export const heatFill = (t, band) => (band > 0 ? TOKENS[`heat-${band}`] : t.border);
 export const HEAT_INK = TOKENS["sm-ink"], ERROR = TOKENS["sm-error"], WARNING = TOKENS["sm-gold"];
 
 // Pressing a control in the image is hit-tested (see DESIGN-NOTES); the adapter only needs
@@ -90,7 +90,7 @@ async function renderPart(view, options) {
   const container = document.createElement("div");
   // `pause` yields to the host between heavy phases: the Herdr runtime silently ends a task
   // whose one synchronous run is too long (see DESIGN-NOTES, "The synchronous-run cap").
-  const outcome = await adapter.render(container, view, { ...options, ...HANDLERS });
+  const outcome = await adapter.render(container, view, { ...options, ...HANDLERS, readColor: token => TOKENS[token.slice(2)] });
   if (outcome?.status !== "ready") {
     const error = new Error(outcome?.error?.message || outcome?.reason || "Architecture mapping failed. Nothing displayed.");
     error.code = outcome?.error?.code || "render_failed";
