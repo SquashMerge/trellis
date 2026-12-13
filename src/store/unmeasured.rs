@@ -50,6 +50,16 @@ fn recorded_only(state: &str, diagnostic: Option<&str>) -> bool {
     state == "partial" && diagnostic == Some(OPAQUE_ONLY_DIAGNOSTIC)
 }
 
+/// Whether a tuple's diagnostic says capture admitted the source without reading its text
+/// (oversized, not UTF-8, or not a regular file, #576).
+fn unread(diagnostic: Option<&str>) -> bool {
+    diagnostic.is_some_and(|diagnostic| {
+        crate::skipped_source::SKIPS
+            .iter()
+            .any(|skip| skip.diagnostic() == diagnostic)
+    })
+}
+
 /// A document's unmeasured byte ranges: its merged recorded gaps when they are its only
 /// unmeasured source, else the whole document. `gaps` are sorted by start.
 fn ranges(recorded: bool, length: usize, gaps: &[(i64, i64)]) -> Result<Vec<(usize, usize)>> {
@@ -91,20 +101,24 @@ const KELVIN: &[u8] = "\u{212A}".as_bytes();
 /// (`\u` escapes); in Rust (NFC) the Kelvin sign for a name with a `K`. `fold` also lets a
 /// lowercase `k` count, for the case-insensitive find probe.
 fn other_spelling(text: &[u8], language: &str, name: &str, fold: bool) -> Option<usize> {
-    let any_non_ascii = || text.iter().position(|&byte| byte >= 0x80);
-    if !name.is_ascii() {
-        return any_non_ascii();
-    }
-    match language {
-        "python" => any_non_ascii(),
-        "java" | "javascript" | "typescript" => text.iter().position(|&byte| byte == b'\\'),
-        "rust" => name
+    let known = matches!(
+        language,
+        "python" | "java" | "javascript" | "typescript" | "rust"
+    );
+    // Each rule that applies is a possible spelling; the earliest place wins.
+    let non_ascii = !name.is_ascii() || language == "python" || !known;
+    let escape = matches!(language, "java" | "javascript" | "typescript") || !known;
+    let kelvin = language == "rust"
+        && name
             .bytes()
-            .any(|byte| byte == b'K' || (fold && byte == b'k'))
-            .then(|| occurrences(text, KELVIN).next())
-            .flatten(),
-        _ => text.iter().position(|&byte| byte >= 0x80 || byte == b'\\'),
-    }
+            .any(|byte| byte == b'K' || (fold && byte == b'k'));
+    let byte = text
+        .iter()
+        .position(|&byte| (non_ascii && byte >= 0x80) || (escape && byte == b'\\'));
+    min(
+        byte,
+        kelvin.then(|| occurrences(text, KELVIN).next()).flatten(),
+    )
 }
 
 /// The first offset in `text` where `probe` could match, conservatively.
@@ -161,6 +175,9 @@ fn min(a: Option<usize>, b: Option<usize>) -> Option<usize> {
 /// of answers (a caller graph probes every expanded node's name).
 pub(crate) struct DocumentRegions {
     vid: i64,
+    /// Admitted without its text (#576): the stored placeholder stands for source that could
+    /// hold anything, so every probe matches at its start.
+    unread: bool,
     path: String,
     language: String,
     rust_opaque: bool,
@@ -171,6 +188,9 @@ pub(crate) struct DocumentRegions {
 impl DocumentRegions {
     /// The first byte offset where `probe` could match, conservatively.
     fn first(&self, probe: Probe<'_>) -> Option<usize> {
+        if self.unread {
+            return Some(0);
+        }
         self.regions.iter().find_map(|(start, bytes)| {
             let (from, to) = match probe {
                 Probe::CallWithin(a, b) | Probe::Within(a, b) => {
@@ -216,7 +236,7 @@ impl EvidenceResponse {
             Vec::new()
         };
         let mut blob = None;
-        Ok(Some(self.read_regions(
+        let mut regions = self.read_regions(
             &mut blob,
             vid,
             usize::try_from(length)?,
@@ -224,7 +244,9 @@ impl EvidenceResponse {
             &coverage.language,
             recorded,
             &gaps,
-        )?))
+        )?;
+        regions.unread = unread(coverage.diagnostic.as_deref());
+        Ok(Some(regions))
     }
 
     /// Read one document's regions through `blob`, reopened on its row: the regions' own bytes.
@@ -267,6 +289,7 @@ impl EvidenceResponse {
             .collect::<Result<Vec<_>>>()?;
         Ok(DocumentRegions {
             vid,
+            unread: false,
             path: path.to_owned(),
             language: language.to_owned(),
             rust_opaque: language == "rust" && recorded,
@@ -381,7 +404,8 @@ impl EvidenceResponse {
                 if recorded {
                     recorded_vids.insert(vid);
                 }
-                documents.push((key, vid, usize::try_from(length)?, recorded));
+                let unread = unread(diagnostic.as_deref());
+                documents.push((key, vid, usize::try_from(length)?, recorded, unread));
             }
         }
         // Native extraction records the same gaps under every measurement family, so the
@@ -410,11 +434,11 @@ impl EvidenceResponse {
             }
         }
         let mut blob = None;
-        for (key, vid, length, recorded) in documents {
+        for (key, vid, length, recorded, unread) in documents {
             check()?;
             let mut document_gaps = gaps.remove(&vid).unwrap_or_default();
             document_gaps.sort_unstable();
-            let regions = self.read_regions(
+            let mut regions = self.read_regions(
                 &mut blob,
                 vid,
                 length,
@@ -423,6 +447,7 @@ impl EvidenceResponse {
                 recorded,
                 &document_gaps,
             )?;
+            regions.unread = unread;
             visit(&key, &regions)?;
         }
         Ok(())
@@ -476,9 +501,17 @@ impl EvidenceResponse {
         let keep = |key: &crate::native_records::DocumentKey| {
             files.is_none_or(|files| files.contains(&key.path))
         };
+        // W2 also matches literal substrings of syntax IDs, which hidden declarations have
+        // too but source never spells: an ID-shaped query could match any unmeasured
+        // declaration, so every unmeasured region counts.
+        let probe = if super::symbol_trigrams::can_match_an_id(query) {
+            Probe::Within(0, usize::MAX)
+        } else {
+            Probe::Contains(query)
+        };
         let mut unmeasured = Unmeasured::default();
         self.mcp_scope_each(&selected, &keep, check, &mut |_, document| {
-            self.mcp_probe_unmeasured(document, Probe::Contains(query), &mut unmeasured)
+            self.mcp_probe_unmeasured(document, probe, &mut unmeasured)
         })?;
         Ok(unmeasured)
     }
@@ -594,6 +627,11 @@ mod tests {
         assert_eq!(
             first_match(b"KK() Kx()", "rust", true, Probe::Name("K")),
             None
+        );
+        // An escaped call to a non-ASCII name is all ASCII: the escape rule still applies.
+        assert_eq!(
+            first_match(b"x \\u00E9()", "javascript", false, Probe::Name("\u{e9}")),
+            Some(2)
         );
         // A non-ASCII separator never hides a match: U+00A0 before a JavaScript call.
         assert_eq!(

@@ -606,3 +606,169 @@ fn the_unmeasured_scope_read_stops_at_the_deadline() {
         .unwrap();
     assert_eq!(complete.documents, 2);
 }
+
+/// A native-only publication of `files`, with sources over `max_file_bytes` (when given)
+/// and `fifos` admitted unread by capture (#576).
+fn native_store(
+    files: &[(&str, &[u8])],
+    max_file_bytes: Option<u64>,
+    fifos: &[&str],
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    crate::store::Store,
+    crate::model::IndexPin,
+) {
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    for (path, bytes) in files {
+        let path = workspace.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    for path in fifos {
+        let path = workspace.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    }
+    let store = crate::store::Store::open_for_tests(state.path(), workspace.path()).unwrap();
+    let mut options = crate::indexer::IndexOptions::new(workspace.path().to_owned());
+    if let Some(max) = max_file_bytes {
+        options.max_file_bytes = max;
+    }
+    let (pin, _owner) = crate::index_coordinator::reconcile_workspace(
+        &store,
+        &options,
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        |_| {},
+    )
+    .unwrap();
+    (state, workspace, store, pin)
+}
+
+/// The standalone incoming answer for the declaration `name` in `path`, without a producer.
+fn native_incoming(
+    store: &crate::store::Store,
+    pin: crate::model::IndexPin,
+    path: &str,
+    name: &str,
+) -> Value {
+    let read = store.evidence_response().unwrap();
+    let found = read
+        .mcp_find_with_lines_in(name, 20, Some(pin), None)
+        .unwrap();
+    let root = found
+        .symbols
+        .iter()
+        .map(|symbol| &symbol.symbol.declaration)
+        .find(|declaration| declaration.document.path == path)
+        .unwrap()
+        .clone();
+    let found = read
+        .mcp_incoming_excluding_bound_elsewhere(
+            &root.syntax_id,
+            50,
+            Some(pin),
+            None,
+            false,
+            &mut || Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+    let semantic = read
+        .mcp_call_semantics(
+            None,
+            &root.document,
+            found.calls.iter().map(|call| &call.call),
+        )
+        .unwrap();
+    let page = incoming(
+        &json!(1),
+        found,
+        &semantic,
+        &Default::default(),
+        false,
+        std::path::Path::new("/workspace"),
+        false,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    super::size_tests::assert_catalog_valid("trellis_incoming_calls", &[&page]);
+    page
+}
+
+/// An escaped call to a non-ASCII JavaScript name is all ASCII, yet it calls the name: a
+/// parse-recovered document holding one counts; a plain broken one does not.
+#[test]
+fn an_escaped_call_to_a_non_ascii_javascript_name_counts() {
+    let (_state, _workspace, store, pin) = native_store(
+        &[
+            ("defs/e.js", "function \u{e9}() {}\n".as_bytes()),
+            (
+                "src/escaped.js",
+                b"function E() { \\u00E9(); }\nfunction (\n",
+            ),
+            ("src/plain.js", b"function F() { other(); }\nfunction (\n"),
+        ],
+        None,
+        &[],
+    );
+    let page = native_incoming(&store, pin, "defs/e.js", "\u{e9}");
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(
+        completeness["gaps"],
+        json!([{"path":"src/escaped.js","line":1}]),
+        "{page}"
+    );
+    assert_eq!(completeness["gapDocuments"], 1, "{page}");
+}
+
+/// Capture admits oversized, non-UTF-8 and non-regular sources without their text (#576):
+/// any of them could hold a call, so each is a gap at line 1, for incoming calls and find.
+#[test]
+fn unread_sources_could_hold_any_site() {
+    let (_state, _workspace, store, pin) = native_store(
+        &[
+            ("defs/target.rs", b"fn Target() {}\n"),
+            ("src/a.rs", b"fn A() { Target(); }\n"),
+            ("src/big.rs", &[b'/'; 200]),
+            ("src/bad.rs", &[0xff, 0xfe, b'\n']),
+        ],
+        Some(100),
+        &["src/pipe.rs"],
+    );
+    let page = native_incoming(&store, pin, "defs/target.rs", "Target");
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(
+        completeness["gaps"],
+        json!([
+            {"path":"src/bad.rs","line":1},
+            {"path":"src/big.rs","line":1},
+            {"path":"src/pipe.rs","line":1}
+        ]),
+        "{page}"
+    );
+    assert_eq!(completeness["gapDocuments"], 3, "{page}");
+    assert_eq!(page["partial"], true, "{page}");
+    let read = store.evidence_response().unwrap();
+    let found = read
+        .mcp_find_unmeasured("Target", None, &mut || Ok(()))
+        .unwrap();
+    assert_eq!(found.documents, 3);
+}
+
+/// Find also matches literal substrings of syntax IDs, which a declaration hidden in a gap
+/// would have but no source spells: an ID-shaped query counts every unmeasured region.
+#[test]
+fn an_id_shaped_find_query_counts_every_unmeasured_region() {
+    let fixture = PublishedFixture::new(&[("src/a.rs", "fn A() { quiet!(1); }\n")], &[]);
+    let read = fixture.store.evidence_response().unwrap();
+    for (query, documents) in [("sid:v1:", 1), ("v1:0a", 1), ("nothing_here", 0)] {
+        let found = read
+            .mcp_find_unmeasured(query, None, &mut || Ok(()))
+            .unwrap();
+        assert_eq!(found.documents, documents, "{query}");
+    }
+}

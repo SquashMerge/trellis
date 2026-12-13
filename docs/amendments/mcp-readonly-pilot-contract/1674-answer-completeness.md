@@ -45,6 +45,9 @@ From the admitted snapshot only, for a selected tuple:
   its recorded gap ranges.
 - any other `partial` (parser recovery, walk bounds, a kept file module) and `failed`: the
   whole document, since those can leave unrecorded source unmeasured.
+- a source capture admitted without its text (oversized, not UTF-8, or not a regular file,
+  #576): the whole document, and it matches every probe at line 1. The stored placeholder is
+  not the file, which could hold anything.
 
 The reader takes the documents and the kept documents' recorded gaps in two grouped reads
 per call. Then, one document at a time, it reads only that document's region bytes from the
@@ -61,7 +64,7 @@ Whether unmeasured source could hold a site is conservative:
 - **A call of a name** (incoming calls, caller graphs): the region holds the declaration's
   decoded name with no ASCII identifier byte (`[A-Za-z0-9_]`) on either side. A non-ASCII
   byte never blocks a match, since it may be a separator such as U+00A0. Other spellings
-  under the language's name comparison also match:
+  under the language's name comparison also match, each rule wherever it applies:
   - any non-ASCII byte, for a non-ASCII name in any language;
   - any non-ASCII byte in Python, whose NFKC folding maps many characters to ASCII;
   - a backslash in Java, JavaScript and TypeScript (`\u` escapes);
@@ -71,7 +74,10 @@ Whether unmeasured source could hold a site is conservative:
   that overlaps the declaration and holds a `(`, since a Rust call always has one. Any other
   unmeasured region that overlaps it matches.
 - **A declaration name** (find): the region holds the query, ignoring ASCII case, with the
-  same other-spelling rule.
+  same other-spelling rule. W2 also matches literal substrings of syntax IDs, which a
+  declaration hidden in unmeasured source would have but no source spells. So a query that
+  could occur in a syntax ID (a substring of `sid:v1:`, or a suffix of it followed by 1-32 hex
+  digits) counts every unmeasured region in the searched scope.
 
 ## The summary
 
