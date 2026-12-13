@@ -12,6 +12,12 @@ on:
   pull_request:
 permissions:
   contents: read
+# A new push to a pull request cancels that pull request's older run. Every
+# other run (main, feature-*, qualify/**) gets a group of its own, its run id,
+# so it is never cancelled, and never replaced while pending by a newer run.
+concurrency:
+  group: rust-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   # verify's lanes run as separate jobs, so the slowest lane, not their sum on
   # one runner, sets the wall time. Every lane runs on both platforms; locally,
