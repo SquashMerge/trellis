@@ -285,6 +285,7 @@ pub(super) fn attempt(
     #[cfg(feature = "test-support")] hook: Option<&super::TestHook>,
 ) -> Result<Value> {
     let kind = args.get("kind").and_then(Value::as_str);
+    let compact = args.get("detail").and_then(Value::as_str) != Some("full");
     let explicit = args.get("aspects").and_then(Value::as_array);
     let requested =
         |aspect| explicit.is_none_or(|aspects| aspects.iter().any(|value| value == aspect));
@@ -896,6 +897,7 @@ pub(super) fn attempt(
             aspect,
             rows,
             meta,
+            compact,
             offset,
             limit: effective_limit,
             architecture: matches!(aspect, "references" | "rules" | "endpoints"),

@@ -479,6 +479,20 @@ mod tests {
         }
         assert_eq!(CATALOG_BYTES, 262_144);
     }
+
+    #[test]
+    fn explore_catalog_keeps_both_entry_budgets() {
+        let default = advertised(OutputSchemas::Envelope, ToolSet::Default);
+        let size = |value: &Value| serde_json::to_vec(value).unwrap().len();
+        let default_bytes = size(&json!(default));
+        let compact = advertised(OutputSchemas::Envelope, ToolSet::Explore);
+        let full = advertised(OutputSchemas::Full, ToolSet::Explore);
+        let compact_bytes = size(&compact[0]);
+        let full_bytes = size(&full[0]);
+        assert!(compact_bytes <= 3_072 && compact_bytes * 10 <= default_bytes);
+        assert!(full_bytes <= 8_192);
+    }
+
     /// Full schemas are opt-in, stay self-contained, and remain transport-bounded.
     #[test]
     fn catalog_schemas_stay_self_contained() {
@@ -1179,7 +1193,7 @@ mod tests {
         assert_eq!(
             entries[0]["outputSchema"]["oneOf"][0]["properties"]["data"]["properties"]["toolVersion"]
                 ["const"],
-            61
+            TOOL_VERSION
         );
     }
 

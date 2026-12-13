@@ -464,6 +464,7 @@ const EXPLORE_SPEC: ToolSpec = ToolSpec {
         "kind",
         "aspects",
         "paths",
+        "detail",
         "limit",
         "offset",
         "expectedBasis",
@@ -506,6 +507,13 @@ fn explore_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
         })
     }) {
         return Err(r.bad("aspects"));
+    }
+    if !o.get("detail").is_none_or(|detail| {
+        detail
+            .as_str()
+            .is_some_and(|detail| super::explore::DETAILS.contains(&detail))
+    }) {
+        return Err(r.bad("detail"));
     }
     if o.contains_key("offset")
         && o.get("aspects").and_then(Value::as_array).map(Vec::len) != Some(1)
@@ -559,6 +567,7 @@ fn field_message(name: &str, field: &str) -> &'static str {
         ("trellis_explore", "aspects") => {
             "`aspects` must be a nonempty array of distinct exploration aspects"
         }
+        ("trellis_explore", "detail") => "`detail` must be \"compact\" or \"full\"",
         ("trellis_rules_for", "paths") => {
             "`paths` must be 1 to 20 distinct checkout-relative file paths, not globs: no `*` \
              or `?`, no empty, `.` or `..` segment, each at most 4096 bytes"

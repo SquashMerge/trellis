@@ -114,6 +114,16 @@ const ajv = new Ajv2020({ strict: false });
 const compileAt = (schema, pointer) => ajv.compile({ ...at(schema, pointer), $defs: schema.$defs });
 const search = tools.find(tool => tool.name === "trellis_search_symbols");
 
+test("Explore input defaults to compact and accepts only compact or full detail", () => {
+  const schema = explore[0].inputSchema;
+  assert.deepEqual(schema.properties.detail, { type: "string", enum: ["compact", "full"], default: "compact" });
+  const validate = ajv.compile(schema);
+  const args = { schemaVersion: 1, target: "src/lib.rs" };
+  assert.ok(validate(args));
+  for (const detail of ["compact", "full"]) assert.ok(validate({ ...args, detail }));
+  for (const detail of ["FULL", "", null, false, {}]) assert.ok(!validate({ ...args, detail }));
+});
+
 test("the opt-in sixteen-tool order and describe version are explicit", () => {
   assert.deepEqual(tools.map(tool => tool.name), [
     "trellis_workspace_describe", "trellis_find_symbols", "trellis_search_symbols",

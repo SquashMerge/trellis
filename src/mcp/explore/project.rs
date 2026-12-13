@@ -133,6 +133,7 @@ pub(super) struct Section {
     pub aspect: &'static str,
     pub rows: Rows,
     pub meta: Value,
+    pub compact: bool,
     pub offset: usize,
     pub limit: usize,
     pub architecture: bool,
@@ -194,7 +195,7 @@ impl Section {
             "range_too_large: explore section offset"
         );
         let mut meta = self.meta.clone();
-        let rows = match &self.rows {
+        let mut rows = match &self.rows {
             Rows::Values(rows) => rows[range.clone()].to_vec(),
             Rows::References(rows) => {
                 let rows = rows[range.clone()].to_vec();
@@ -375,6 +376,9 @@ impl Section {
             meta["labels"]["partial"] = json!(true);
             meta["labels"]["truncated"] = json!(true);
             meta["labels"]["truncationReason"] = json!("limit");
+        }
+        if self.compact {
+            super::compact::page(&mut rows, &mut meta)?;
         }
         Ok(json!({"aspect":self.aspect,"rows":rows,"meta":meta,
             "page":{"offset":range.start,"nextOffset":next,"total":self.total()}}))
@@ -730,6 +734,7 @@ mod tests {
                 semantic,
             },
             meta: meta(),
+            compact: false,
             offset: 0,
             limit: 6,
             architecture: false,
