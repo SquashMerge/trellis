@@ -324,21 +324,35 @@ fn unknown_field_names_are_escaped_and_bounded() {
         "{text}"
     );
     assert!(text.contains("includeElsewhere"), "{text}");
-    let mut args = good(name);
-    args["\u{0}\n".repeat(100)] = json!(1);
-    let text = message(args);
-    let quoted = "\\u0000\\n".repeat(8);
-    assert!(
-        text.starts_with(&format!(
-            "Invalid tool arguments: field \"{quoted}…\" is not"
-        )),
-        "{text}"
+    // The quoted name, between `field "` and `" is not`.
+    let quoted = |field: String| {
+        let mut args = good(name);
+        args[field] = json!(1);
+        let text = message(args);
+        assert!(!text.chars().any(char::is_control), "{text}");
+        let start = text.find("field \"").unwrap() + "field \"".len();
+        let end = text.find("\" is not in").unwrap();
+        text[start..end].to_owned()
+    };
+    // JSON escapes C0 controls; DEL and the C1 range, which it leaves literal, are escaped too.
+    assert_eq!(
+        quoted("a\u{0}\n\u{7f}\u{80}\u{85}\u{9f}\"\\".to_owned()),
+        "a\\u0000\\n\\u007f\\u0080\\u0085\\u009f\\\"\\\\"
     );
-    assert!(!text.chars().any(char::is_control), "{text}");
-    let mut args = good(name);
-    args["é".repeat(40)] = json!(1);
-    let text = message(args);
-    assert!(text.contains(&format!("\"{}…\"", "é".repeat(32))), "{text}");
+    // At most 64 bytes, the cut marker included, cut between escaped characters.
+    assert_eq!(quoted("a".repeat(64)), "a".repeat(64));
+    assert_eq!(quoted("a".repeat(65)), "a".repeat(61) + "…");
+    assert_eq!(quoted("\u{0}\n".repeat(100)), "\\u0000\\n".repeat(7) + "…");
+    assert_eq!(quoted("é".repeat(40)), "é".repeat(30) + "…");
+    assert_eq!(quoted("\u{85}".repeat(11)), "\\u0085".repeat(10) + "…");
+    for field in [
+        "a".repeat(65),
+        "é".repeat(40),
+        "\u{85}".repeat(11),
+        "x\u{0}".repeat(40),
+    ] {
+        assert!(quoted(field.clone()).len() <= 64, "{field:?}");
+    }
 }
 /// #1376: `trellis_rules_for` takes 1 to 20 distinct file paths that are not globs, and no
 /// pin or other field; a bad list names `paths`.

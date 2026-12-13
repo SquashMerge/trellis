@@ -123,26 +123,40 @@ pub struct Rejection {
 }
 /// The message of an argument naming no field this tool accepts, before the field (#1673).
 const UNKNOWN_FIELD: &str = "Invalid tool arguments: a field is not in this tool's inputSchema";
-/// At most this many bytes of an unknown field's name, JSON-escaped, are quoted back (#1673).
+/// At most this many bytes of an unknown field's name, escaped and with any `…`, are quoted
+/// back (#1673).
 const UNKNOWN_FIELD_NAME_BYTES: usize = 64;
-/// An unknown field's message names it and lists the fields the tool accepts (#1673), so a
-/// caller that guessed a field can correct the call. The name is caller text: it is quoted as
-/// JSON, so it carries no control characters, and cut to [`UNKNOWN_FIELD_NAME_BYTES`].
-fn unknown_field(field: &str, accepted: &[&str]) -> String {
-    let mut quoted = String::new();
-    let mut cut = false;
-    for c in field.chars() {
-        let escaped = serde_json::to_string(&c.to_string()).expect("a string serializes");
-        let escaped = &escaped[1..escaped.len() - 1];
-        if quoted.len() + escaped.len() > UNKNOWN_FIELD_NAME_BYTES {
-            cut = true;
-            break;
-        }
-        quoted.push_str(escaped);
+/// One character of an unknown field's name as it is quoted: JSON's escapes, and `\uXXXX`
+/// for the controls JSON leaves literal (DEL and the C1 range), so no control character
+/// reaches the message.
+fn quoted_char(c: char) -> String {
+    if matches!(c, '\u{7f}'..='\u{9f}') {
+        return format!("\\u{:04x}", u32::from(c));
     }
-    let ellipsis = if cut { "…" } else { "" };
+    let escaped = serde_json::to_string(&c.to_string()).expect("a string serializes");
+    escaped[1..escaped.len() - 1].to_owned()
+}
+/// An unknown field's message names it and lists the fields the tool accepts (#1673), so a
+/// caller that guessed a field can correct the call. The name is caller text: it is escaped
+/// by [`quoted_char`] and, with the `…` that marks a cut, kept within
+/// [`UNKNOWN_FIELD_NAME_BYTES`], cut between characters.
+fn unknown_field(field: &str, accepted: &[&str]) -> String {
+    const MARK: &str = "…";
+    let pieces: Vec<String> = field.chars().map(quoted_char).collect();
+    let mut quoted = String::new();
+    if pieces.iter().map(String::len).sum::<usize>() <= UNKNOWN_FIELD_NAME_BYTES {
+        quoted = pieces.concat();
+    } else {
+        for piece in &pieces {
+            if quoted.len() + piece.len() + MARK.len() > UNKNOWN_FIELD_NAME_BYTES {
+                break;
+            }
+            quoted.push_str(piece);
+        }
+        quoted.push_str(MARK);
+    }
     format!(
-        "Invalid tool arguments: field \"{quoted}{ellipsis}\" is not in this tool's inputSchema; accepted: {}",
+        "Invalid tool arguments: field \"{quoted}\" is not in this tool's inputSchema; accepted: {}",
         accepted.join(", ")
     )
 }

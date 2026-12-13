@@ -53,8 +53,10 @@ answer is the unknown-field message below.
   now says which one and lists the accepted fields: `Invalid tool arguments: field
   "includeTests" is not in this tool's inputSchema; accepted: schemaVersion, workspace, …`.
   The named field is the first unknown key in key order. It is caller text, so it is
-  written as a JSON string (no control characters reach the message) and cut to 64
-  escaped bytes, with `…` when cut. The accepted names are server text. Every such message
+  escaped as a JSON string, with DEL and the C1 controls (U+007F–U+009F), which JSON leaves
+  literal, also written as `\uXXXX`: no control character reaches the message. The quoted
+  name is at most 64 bytes, including the `…` that marks a cut, and is cut between
+  characters. The accepted names are server text. Every such message
   fits the 512-byte summary. This is the one exception to "never echoes the caller's
   arguments"; validation order, codes and retryability are unchanged.
 - **Measurements.** Discovery as OpenCode code mode renders it (`search({namespace:"trellis"})`,

@@ -830,4 +830,3 @@ test("code-mode discovery of the default and explore catalogs stays small", () =
     assert.ok(Buffer.byteLength(tool.description) <= budget, tool.name);
   }
 });
-
