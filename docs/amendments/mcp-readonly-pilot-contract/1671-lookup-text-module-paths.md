@@ -37,15 +37,16 @@ unchanged, and the text is still not a result to decode.
 
 A symbol target that is a crate-relative Rust module path also names the stable lookup
 keys that path spells. Such a literal has two or more `::`-separated ASCII Rust
-identifiers, optionally starting with `crate`; `self`, `super`, `Self` or a later
-`crate` make it no module path. The segments after an optional leading `crate` are the
+identifiers, optionally starting with `crate`; `self`, `super`, `Self`, the keyword
+`mod` or a later `crate` make it no module path. The segments after an optional leading `crate` are the
 path below the crate root.
 
 The path is mapped through the proved module tree of the owner-published architecture
 core: each Rust document that a unique, witnessed `mod` chain reaches from one crate
 root ([#1274](https://github.com/SquashMerge/trellis/issues/1274)). Such a chain follows
 only `mod` items without a custom path, so a document's module path is its path below
-the root's directory, without `.rs` or `/mod.rs`; a root's own module path is empty.
+the root's directory, without `.rs` or `/mod.rs`, so a `mod.rs` is only its
+directory's module; a root's own module path is empty.
 For each such document whose module path is a proper prefix of the segments, the
 document path, `::` and the remaining segments form a candidate key. Every crate whose
 tree matches contributes; there is no crate precedence.

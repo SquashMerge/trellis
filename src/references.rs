@@ -156,46 +156,66 @@ impl RustCrates {
             .map(|(root, modern)| (root.as_str(), *modern))
     }
 
-    /// The stable lookup keys a crate-relative Rust module path could spell (#1671): for each
-    /// document a proved module chain reaches, whose module path below its crate root is a
-    /// proper prefix of `segments`, that document's path, `::`, and the rest of `segments`.
-    /// A proved chain follows only `mod` items without a custom path, so the document of a
-    /// module path is its root itself, or `<root directory>/<path>.rs` or `/mod.rs`. Each
-    /// crate is probed only at those paths, one prefix at a time, with `check` per probe:
-    /// the work is crates times segments, never every reached document. Every crate whose
-    /// module tree matches contributes; the keys are compared exactly afterwards.
+    /// The stable lookup keys a crate-relative Rust module path could spell (#1671). `path`
+    /// is the `::`-joined path below the crate root (`a::b::f`). For each document a proved
+    /// module chain reaches, whose module path below its crate root is a proper prefix of
+    /// `path`, the key is that document's path, `::`, and the rest of `path`. A proved chain
+    /// follows only `mod` items without a custom path, so the document of module `a::b` is
+    /// `<root directory>/a/b.rs` or `/a/b/mod.rs`, and the root itself is the empty module;
+    /// `mod` is never a segment, so `mod.rs` is only its directory's module.
+    ///
+    /// Each crate is probed one prefix at a time, from its root down, and stops at the first
+    /// prefix that names no reached file or directory, with `check` before each probe and
+    /// before anything proportional to `path`: the work is bounded by crates and the depth
+    /// of their module trees, never every reached document. Each rest of `path` is
+    /// borrowed, and a key is formatted only on a hit. Every crate whose module tree matches
+    /// contributes; the keys are compared exactly afterwards.
     pub(crate) fn module_path_keys(
         &self,
-        segments: &[&str],
+        path: &str,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<BTreeSet<String>> {
+        check()?;
         let mut keys = BTreeSet::new();
-        // The rest of the path after each module prefix, joined once.
-        let rests: Vec<String> = (0..segments.len())
-            .map(|start| segments[start..].join("::"))
-            .collect();
         for (root, reached) in &self.crates {
             check()?;
-            if let Some(rest) = rests.first()
-                && reached.contains(root)
-            {
-                keys.insert(format!("{root}::{rest}"));
+            if reached.contains(root) {
+                keys.insert(format!("{root}::{path}"));
             }
             let mut module = root
                 .rsplit_once('/')
                 .map_or(String::new(), |(directory, _)| directory.to_owned());
-            for (length, rest) in rests.iter().enumerate().skip(1) {
+            let mut rest = path;
+            // Each module prefix, while a segment remains after it.
+            while let Some((segment, after)) = rest.split_once("::") {
                 check()?;
+                if segment == "mod" {
+                    break;
+                }
                 if !module.is_empty() {
                     module.push('/');
                 }
-                module.push_str(segments[length - 1]);
-                for path in [format!("{module}.rs"), format!("{module}/mod.rs")] {
+                module.push_str(segment);
+                for file in [format!("{module}.rs"), format!("{module}/mod.rs")] {
                     // The root's own file is its crate's empty module path, never a module.
-                    if path != *root && reached.contains(&path) {
-                        keys.insert(format!("{path}::{rest}"));
+                    if file != *root && reached.contains(&file) {
+                        keys.insert(format!("{file}::{after}"));
                     }
                 }
+                // A deeper module's file is under this prefix's directory; with no reached
+                // file there, no deeper prefix can match.
+                let below = format!("{module}/");
+                if !reached
+                    .range::<str, _>((
+                        std::ops::Bound::Included(below.as_str()),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .next()
+                    .is_some_and(|next| next.starts_with(&below))
+                {
+                    break;
+                }
+                rest = after;
             }
         }
         Ok(keys)
