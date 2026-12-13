@@ -213,6 +213,56 @@ fn a_begin_hands_back_the_baselines_it_drops() {
     assert_eq!(baselines.len(), 1);
 }
 
+/// A value whose drop waits at a gate, and counts drops.
+struct Held {
+    gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    dropped: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some((reached, gate)) = self.gate.take() {
+            let _ = reached.send(());
+            let _ = gate.recv_timeout(crate::testing::HANG_BACKSTOP);
+        }
+        self.dropped
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// #1536 (review): while the releasing thread is stalled on one value, at most
+/// [`RELEASE_QUEUE`] more wait for it; every later release is dropped by its caller at once.
+/// Once the thread resumes, it drops what waited.
+#[test]
+fn releases_past_the_queue_are_dropped_by_their_caller() {
+    use std::sync::atomic::Ordering;
+    let releaser = Releaser::new(RELEASE_QUEUE);
+    let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let held = |gate| Held {
+        gate,
+        dropped: dropped.clone(),
+    };
+    let (reached_tx, reached) = std::sync::mpsc::channel();
+    let (open, gate) = std::sync::mpsc::channel();
+    releaser.release(held(Some((reached_tx, gate))));
+    reached
+        .recv_timeout(crate::testing::HANG_BACKSTOP)
+        .expect("the thread drops the first value");
+    for _ in 0..10 {
+        releaser.release(held(None));
+        assert!(releaser.outstanding() <= RELEASE_QUEUE + 1);
+    }
+    assert_eq!(releaser.outstanding(), RELEASE_QUEUE + 1);
+    assert_eq!(dropped.load(Ordering::Acquire), 10 - RELEASE_QUEUE);
+    open.send(()).unwrap();
+    let deadline = Instant::now() + crate::testing::HANG_BACKSTOP;
+    while releaser.outstanding() > 0 {
+        assert!(Instant::now() < deadline, "the thread drops what waited");
+        std::thread::yield_now();
+    }
+    assert_eq!(dropped.load(Ordering::Acquire), 11);
+}
+
 /// A baseline is found only for its own turn ID; it expires an hour after it was last used;
 /// and the 33rd key evicts the one used least recently.
 #[test]

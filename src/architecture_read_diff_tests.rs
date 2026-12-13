@@ -354,7 +354,7 @@ fn the_app_assignment_keeps_the_diff_evaluation_and_its_bound_moves_no_assignmen
     assert_eq!(fresh["counts"]["deviates"], 1, "{fresh}");
 
     let (_, part) =
-        EvidenceResponse::app_assignment_at(Some(&config), &core, &mut || Ok(())).unwrap();
+        EvidenceResponse::owner_app_assignment_at(Some(&config), &core, &mut || Ok(())).unwrap();
     let kept = core
         .diff_check(&config.content_hash, &mut || Ok(()), |_| {
             unreachable!("the app assignment kept it")
@@ -433,7 +433,7 @@ fn an_assignment_that_fits_only_at_five_samples_is_kept_as_before() {
     assert!(fifty.to_string().starts_with("bounded_work"), "{fifty:#}");
 
     let (_, part) =
-        EvidenceResponse::app_assignment_at(Some(&config), &core, &mut || Ok(())).unwrap();
+        EvidenceResponse::owner_app_assignment_at(Some(&config), &core, &mut || Ok(())).unwrap();
     assert_eq!(part.layers, five);
     assert!(
         part.layers.values().any(Option::is_some),
@@ -498,7 +498,7 @@ fn a_stop_during_the_diff_evaluation_is_returned_unchanged() {
             only_five_fit(&config, &mut core);
         }
         let mut calls = 0;
-        EvidenceResponse::app_assignment_at(Some(&config), &counted, &mut || {
+        EvidenceResponse::owner_app_assignment_at(Some(&config), &counted, &mut || {
             calls += 1;
             Ok(())
         })
@@ -506,11 +506,12 @@ fn a_stop_during_the_diff_evaluation_is_returned_unchanged() {
         assert!(calls > 0);
         for stop in 1..=calls {
             let mut call = 0;
-            let outcome = EvidenceResponse::app_assignment_at(Some(&config), &core, &mut || {
-                call += 1;
-                anyhow::ensure!(call != stop, "cancelled: injected yield");
-                Ok(())
-            });
+            let outcome =
+                EvidenceResponse::owner_app_assignment_at(Some(&config), &core, &mut || {
+                    call += 1;
+                    anyhow::ensure!(call != stop, "cancelled: injected yield");
+                    Ok(())
+                });
             let error = outcome
                 .err()
                 .unwrap_or_else(|| panic!("stop {stop} of {calls} (bounded {bounded}) swallowed"));
@@ -520,10 +521,57 @@ fn a_stop_during_the_diff_evaluation_is_returned_unchanged() {
             );
             assert!(core.app_part(Some(&config)).is_none(), "stop {stop}");
         }
-        EvidenceResponse::app_assignment_at(Some(&config), &core, &mut || Ok(())).unwrap();
+        EvidenceResponse::owner_app_assignment_at(Some(&config), &core, &mut || Ok(())).unwrap();
         let kept = core.diff_check(&config.content_hash, &mut || Ok(()), |_| {
             anyhow::bail!("nothing kept")
         });
         assert_eq!(kept.is_ok(), !bounded, "{kept:?}");
     }
+}
+
+/// #1536 (review): only the owner keeps a rules diff's evaluation. A read whose core has no
+/// app assignment yet computes it at 5 samples, exactly as before, inside its own check: a
+/// read with only the checks that evaluation takes succeeds, and keeps no diff evaluation,
+/// where the owner's assignment, which also evaluates at 50, would run out of them.
+#[test]
+fn a_cold_read_assigns_apps_at_five_samples_only() {
+    let (_state, _root, store) = layered();
+    let config = crate::rules::parse(LAYERS).unwrap();
+    let response = store.evidence_response().unwrap();
+    let pin = response.selected_pin(None).unwrap();
+    let build = || {
+        response
+            .architecture_core_at(pin, Some(&config), false, &mut || Ok(()), &|_| {})
+            .unwrap()
+    };
+    let counted = build();
+    let mut five = 0;
+    let (_, expected) = EvidenceResponse::app_assignment_at(Some(&config), &counted, &mut || {
+        five += 1;
+        Ok(())
+    })
+    .unwrap();
+    let budget = |calls: &mut usize| {
+        *calls += 1;
+        anyhow::ensure!(*calls <= five, "deadline_exceeded: injected read budget");
+        Ok(())
+    };
+    let read = build();
+    let mut calls = 0;
+    let (_, part) =
+        EvidenceResponse::app_assignment_at(Some(&config), &read, &mut || budget(&mut calls))
+            .unwrap();
+    assert_eq!(part.layers, expected.layers);
+    assert_eq!(part.modules, expected.modules);
+    let kept = read.diff_check(&config.content_hash, &mut || Ok(()), |_| {
+        anyhow::bail!("nothing kept")
+    });
+    assert!(kept.is_err(), "a read keeps no diff evaluation");
+
+    let owner = build();
+    let mut calls = 0;
+    let outcome = EvidenceResponse::owner_app_assignment_at(Some(&config), &owner, &mut || {
+        budget(&mut calls)
+    });
+    assert!(outcome.is_err(), "the owner's assignment takes more checks");
 }

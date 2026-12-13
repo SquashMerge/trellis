@@ -258,15 +258,16 @@ impl std::fmt::Display for TurnGenerationReplaced {
 
 impl std::error::Error for TurnGenerationReplaced {}
 
-/// Drop baselines a begin replaced, off the request path and outside the registry's lock
-/// (#1536): the last borrow of a large result takes a while to free. When no thread can be
-/// started, the refused closure, and the baselines with it, is dropped here, still outside the
-/// lock; nothing panics.
+/// Drop baselines a begin replaced off the request path, and always outside the registry's
+/// lock (#1536): the last borrow of a large result takes a while to free. One releasing thread
+/// takes at most [`turn::RELEASE_QUEUE`] at a time; past them, the begin drops its own here.
 fn release_baselines(released: Vec<turn::Baseline>) {
+    static RELEASER: std::sync::OnceLock<turn::Releaser<Vec<turn::Baseline>>> =
+        std::sync::OnceLock::new();
     if released.iter().any(|baseline| baseline.borrowed.is_some()) {
-        let _ = std::thread::Builder::new()
-            .name("trellis-turn-release".into())
-            .spawn(move || drop(released));
+        RELEASER
+            .get_or_init(|| turn::Releaser::new(turn::RELEASE_QUEUE))
+            .release(released);
     }
 }
 

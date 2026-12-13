@@ -50,6 +50,9 @@ pub const DIFF_RESERVE: Duration = Duration::from_secs(1);
 pub const MAX_BASELINES: usize = 32;
 /// Distinct turn-start results the baselines borrow, across all checkouts (#1375 Q4).
 pub const MAX_BORROWED: usize = 4;
+/// Released baselines waiting for the releasing thread (#1536); past them a begin drops its
+/// own, outside the registry's lock. With the one being dropped, at most this plus one.
+pub const RELEASE_QUEUE: usize = 2;
 /// Of begin's bound, what the daemon keeps for recording the baseline once it stops waiting for
 /// the Architecture owner's result.
 pub const BORROW_RESERVE: Duration = Duration::from_millis(250);
@@ -435,6 +438,60 @@ impl PartialEq for Borrowed {
 }
 
 impl Eq for Borrowed {}
+
+/// Drops values on one long-lived thread, fed through a queue of a fixed capacity (#1536): a
+/// begin's released baselines, whose last borrowed result takes a while to free. A value the
+/// queue has no room for, or that no thread could be started for, is dropped by the caller.
+/// Nothing blocks and nothing panics.
+pub(crate) struct Releaser<T> {
+    queue: Option<std::sync::mpsc::SyncSender<T>>,
+    /// Values handed to the thread and not yet dropped by it.
+    outstanding: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<T: Send + 'static> Releaser<T> {
+    pub(crate) fn new(capacity: usize) -> Self {
+        use std::sync::atomic::Ordering;
+        let outstanding = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (queue, values) = std::sync::mpsc::sync_channel::<T>(capacity);
+        let dropped = outstanding.clone();
+        let started = std::thread::Builder::new()
+            .name("trellis-turn-release".into())
+            .spawn(move || {
+                for value in values {
+                    drop(value);
+                    dropped.fetch_sub(1, Ordering::AcqRel);
+                }
+            });
+        Self {
+            queue: started.is_ok().then_some(queue),
+            outstanding,
+        }
+    }
+
+    /// Hand `value` to the thread, or drop it here when the queue is full or has no thread.
+    pub(crate) fn release(&self, value: T) {
+        use std::sync::atomic::Ordering;
+        let Some(queue) = &self.queue else {
+            return drop(value);
+        };
+        self.outstanding.fetch_add(1, Ordering::AcqRel);
+        if let Err(
+            std::sync::mpsc::TrySendError::Full(refused)
+            | std::sync::mpsc::TrySendError::Disconnected(refused),
+        ) = queue.try_send(value)
+        {
+            self.outstanding.fetch_sub(1, Ordering::AcqRel);
+            drop(refused);
+        }
+    }
+
+    /// Values handed to the thread and not yet dropped.
+    #[cfg(test)]
+    pub(crate) fn outstanding(&self) -> usize {
+        self.outstanding.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
 
 /// One turn's baseline.
 #[derive(Clone, Debug, PartialEq, Eq)]

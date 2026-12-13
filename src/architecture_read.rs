@@ -1080,7 +1080,8 @@ impl EvidenceResponse {
     /// #1562: the core keeps the outcome, a failure the revision and rules file repeat
     /// included. The owner computes it before it publishes a core, so a read of a published
     /// core takes it and never projects the whole checkout inside its own deadline. A core
-    /// built for one read computes it at first use.
+    /// built for one read computes it at first use, at 5 samples as ever: only the owner also
+    /// keeps a rules diff's evaluation ([`Self::owner_app_assignment_at`]).
     pub(crate) fn app_assignment_at<'c>(
         config: Option<&'c crate::rules::Config>,
         core: &ArchitectureCore,
@@ -1089,9 +1090,41 @@ impl EvidenceResponse {
         crate::rules::AppAssignment<'c>,
         Arc<architecture_core::AppPart>,
     )> {
+        Self::app_assignment_kept(config, core, false, check)
+    }
+
+    /// [`Self::app_assignment_at`] for the Architecture owner before it publishes `core`
+    /// (#1536): a computed assignment also keeps the core's rules diff evaluation, at the
+    /// owner's cost and never inside a read's deadline.
+    pub(crate) fn owner_app_assignment_at<'c>(
+        config: Option<&'c crate::rules::Config>,
+        core: &ArchitectureCore,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<(
+        crate::rules::AppAssignment<'c>,
+        Arc<architecture_core::AppPart>,
+    )> {
+        Self::app_assignment_kept(config, core, true, check)
+    }
+
+    /// The kept assignment, or one computed and kept; `diff` also keeps the rules diff's
+    /// evaluation when it computes.
+    fn app_assignment_kept<'c>(
+        config: Option<&'c crate::rules::Config>,
+        core: &ArchitectureCore,
+        diff: bool,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<(
+        crate::rules::AppAssignment<'c>,
+        Arc<architecture_core::AppPart>,
+    )> {
         let part = match core.app_part(config) {
             Some(part) => part?,
-            None => match Self::app_part_at(config, core, check) {
+            None => match if diff {
+                Self::app_part_at(config, core, check)
+            } else {
+                Self::app_part_bounded(config, core, 5, check).map(|(part, _)| part)
+            } {
                 Ok(part) => {
                     let part = Arc::new(part);
                     core.remember_app_part(config, Ok(part.clone()));
@@ -1113,9 +1146,9 @@ impl EvidenceResponse {
         Ok((assignment, part))
     }
 
-    /// The whole checkout's projection and evaluation behind [`Self::app_assignment_at`]. Under
-    /// a rules file that evaluation is also the core's `rules check` for a rules diff (#1536):
-    /// it first runs at the diff's evidence bound, and the core keeps what a diff reads of its
+    /// The whole checkout's projection and evaluation behind [`Self::owner_app_assignment_at`].
+    /// Under a rules file that evaluation is also the core's `rules check` for a rules diff
+    /// (#1536): it first runs at the diff's evidence bound, and the core keeps what a diff reads of its
     /// check payload, so a diff evaluates neither side the owner built. The bound changes the
     /// samples only, never a file's layer, app or module, but it charges more work: when that
     /// evaluation fails on its own, a work bound or the payload's data, the assignment is the
