@@ -54,10 +54,16 @@ configuration strictly and waits for the core as an unrestricted lookup does.
 
 ## Caller lookup keys
 
-A compact `incoming_call` row adds `callerLookupKey`: the stable lookup key of the
-caller (the row's `ownerSyntaxId` declaration), or that syntax ID when the caller has no
-stable key. Either is an Explore symbol target, as `Candidate.lookupKey` is. A
-duplicate stable key resolves to candidates, among them the caller; its syntax ID always
-resolves to the caller. Keys are derived as `stableLookupKey` is, under the same input
+In a compact `incoming_call` row, `callerLookupKey` replaces `callerDisplayKey`. It is
+the stable lookup key of the caller (the row's `ownerSyntaxId` declaration), or that
+syntax ID when the caller has no stable key. Either is an Explore symbol target, as
+`Candidate.lookupKey` is. A duplicate stable key resolves to candidates, among them the
+caller; its syntax ID always resolves to the caller. The two keys spell the same path
+and names, so a compact caller row stays about the same size, and a compact page still
+fits at least as many callers as a full-detail page. Keys are derived as `stableLookupKey` is, under the same input
 bounds and typed failures, for the callers in the requested page window only.
-`detail:"full"` rows are unchanged.
+
+Full-detail rows are unchanged: `detail:"full"` is the opt-in, inherited
+`IncomingItem` DTO that [#1640](1640-explore-compact-sections.md#input-and-compatibility)
+keeps on the pre-compaction path. Its rows keep `callerDisplayKey` and gain no
+`callerLookupKey`.

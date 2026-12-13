@@ -167,10 +167,15 @@ async fn explore_caller_rows_carry_keys_that_round_trip() {
     let paged = rows(section(&page, "callers"), "incoming_call");
     assert_eq!(paged.len(), 1);
     assert_eq!(paged[0]["callerLookupKey"], callers[3]["callerLookupKey"]);
-    // Full detail keeps the inherited incoming-call row.
+    // The key replaces the display key in compact rows; full detail keeps the inherited
+    // incoming-call row.
+    for row in &callers {
+        assert!(row.get("callerDisplayKey").is_none(), "{row}");
+    }
     let full = session.explore(json!({"schemaVersion":1,"target":"src/lib.rs::target",
         "aspects":["callers"],"detail":"full"}));
     for row in rows(section(&full, "callers"), "incoming_call") {
         assert!(row.get("callerLookupKey").is_none(), "{row}");
+        assert!(row["callerDisplayKey"].is_string(), "{row}");
     }
 }

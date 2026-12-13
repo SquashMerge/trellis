@@ -126,10 +126,7 @@ async fn explore_paging_over_budget_cut_is_disclosed_and_resumable() {
     let compact = assert_over_budget_is_resumable(&mut session, arguments.clone());
     arguments["detail"] = json!("full");
     let full = assert_over_budget_is_resumable(&mut session, arguments);
-    // Both projections cut and resume under the same bounds; neither promises the longer
-    // prefix. Compact rows also carry the caller's stable key (#1671), which repeats these
-    // padded 1,450-byte names, so here compact fits fewer rows than full.
-    assert!(compact > 0 && full > 0, "compact {compact}, full {full}");
+    assert!(compact >= full, "compact {compact}, full {full}");
 }
 
 fn bounded_explore(session: &mut Session, arguments: Value) -> Value {

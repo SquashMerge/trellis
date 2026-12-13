@@ -5,11 +5,13 @@ use crate::explore_catalog::{Checkout, rows, section, success};
 use serde_json::{Value, json};
 use trellis::mcp::catalog::ToolSet;
 
-/// `data.callers[].{callerDisplayKey,bindingMatch}`, as the callers and impact checks collect.
+/// `data.callers[].{ownerSyntaxId,bindingMatch}`, the callers and impact checks' facts. Compact
+/// Explore rows name a caller by `callerLookupKey` rather than its display key (#1671); the
+/// caller's syntax ID is in both.
 fn callers(rows: &[Value]) -> Vec<(Value, Value)> {
     let mut found: Vec<_> = rows
         .iter()
-        .map(|row| (row["callerDisplayKey"].clone(), row["bindingMatch"].clone()))
+        .map(|row| (row["ownerSyntaxId"].clone(), row["bindingMatch"].clone()))
         .collect();
     found.sort_by_key(|pair| pair.0.to_string());
     found

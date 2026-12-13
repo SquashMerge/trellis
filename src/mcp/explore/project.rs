@@ -299,10 +299,14 @@ impl Section {
                     .map(|mut row| {
                         if self.compact {
                             // The caller's stable key, or its syntax ID without one: either
-                            // is an Explore symbol target (#1671).
+                            // is an Explore symbol target (#1671). It replaces the display
+                            // key, so a compact row stays no larger than before.
                             let owner = row["ownerSyntaxId"].as_str().unwrap_or_default();
-                            row["callerLookupKey"] =
-                                json!(keys.get(owner).map_or(owner, String::as_str));
+                            let key = json!(keys.get(owner).map_or(owner, String::as_str));
+                            if let Some(fields) = row.as_object_mut() {
+                                fields.remove("callerDisplayKey");
+                                fields.insert("callerLookupKey".to_owned(), key);
+                            }
                         }
                         tagged("incoming_call", row)
                     })

@@ -32,7 +32,7 @@ underlying relation. Compact sections retain:
 | Endpoints, handlers and endpoint sites | The structural DTO fields, including method and template, handler and caller locations and keys, client confidence (including `unresolved`), site samples and original totals. |
 | Source | Path, line numbers, byte range, text, evidence tier and freshness; `meta.source` retains the content hash and line bounds. |
 
-*Proposed amendment [#1671: caller lookup keys](1671-lookup-text-module-paths.md#caller-lookup-keys) adds `callerLookupKey` to compact incoming calls.*
+*Proposed amendment [#1671: caller lookup keys](1671-lookup-text-module-paths.md#caller-lookup-keys) replaces `callerDisplayKey` with `callerLookupKey` in compact incoming calls.*
 
 Structural locations are `fresh` at the admitted index, not necessarily in the
 working tree, and do not imply semantic proof. Calls retain their effective
