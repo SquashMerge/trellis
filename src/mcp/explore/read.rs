@@ -70,6 +70,34 @@ pub(super) fn in_directory(path: &str, directory: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
+/// The segments below the crate root of a crate-relative Rust module path (#1671):
+/// `a::b::f` or `crate::a::b::f`, every segment an ASCII Rust identifier. `self::` and
+/// `super::` paths are relative to a module the literal does not name, so they are none.
+pub(super) fn rust_module_path(literal: &str) -> Option<Vec<&str>> {
+    let identifier = |segment: &str| {
+        let mut chars = segment.chars();
+        chars
+            .next()
+            .is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
+            && chars.all(|next| next == '_' || next.is_ascii_alphanumeric())
+            && segment != "_"
+    };
+    let mut segments: Vec<&str> = literal.split("::").collect();
+    if segments.len() < 2 || !segments.iter().all(|segment| identifier(segment)) {
+        return None;
+    }
+    if segments[0] == "crate" {
+        segments.remove(0);
+    }
+    if segments
+        .iter()
+        .any(|segment| matches!(*segment, "crate" | "self" | "super" | "Self"))
+    {
+        return None;
+    }
+    Some(segments)
+}
+
 fn resolve(
     literal: &str,
     kind: Option<&str>,
@@ -82,7 +110,15 @@ fn resolve(
     let mut targets = Vec::new();
     let wanted = |name| kind.is_none_or(|kind| kind == name);
     if wanted("symbol") {
-        let found = response.mcp_resolve_native(literal, None, check)?;
+        // A Rust module path also names the stable keys it spells through the proved
+        // module tree (#1671); those keys still match only exactly.
+        let keys = match rust_module_path(literal) {
+            Some(segments) => context
+                .context("store_unavailable: architecture context absent")?
+                .rust_module_path_keys(&segments),
+            None => BTreeSet::new(),
+        };
+        let found = response.mcp_resolve_native_with(literal, &keys, None, check)?;
         let mut seen = BTreeSet::new();
         for found in found.symbols {
             check()?;
@@ -290,9 +326,16 @@ pub(super) fn attempt(
     let requested =
         |aspect| explicit.is_none_or(|aspects| aspects.iter().any(|value| value == aspect));
     let native = kind.is_some_and(|kind| matches!(kind, "symbol" | "file" | "directory"));
+    let literal = args["target"]
+        .as_str()
+        .context("invalid_request: literal target")?;
     let core_needed = !native
         || match kind {
-            Some("symbol") => explicit.is_some() && requested("endpoints"),
+            // A Rust module path resolves through the core's proved module tree (#1671).
+            Some("symbol") => {
+                (explicit.is_some() && requested("endpoints"))
+                    || rust_module_path(literal).is_some()
+            }
             Some("file" | "directory") => {
                 explicit.is_none()
                     || requested("declaration")
@@ -339,9 +382,6 @@ pub(super) fn attempt(
     } else {
         None
     };
-    let literal = args["target"]
-        .as_str()
-        .context("invalid_request: literal target")?;
     let mut targets = resolve(
         literal,
         kind,
@@ -606,9 +646,23 @@ pub(super) fn attempt(
                         .map(|call| call.call.document.as_ref()),
                     check,
                 )?;
+                // #1671: a compact caller row names its caller by the key Explore accepts.
+                // A page never extends past the requested window, so only its callers need one.
+                let keys = if compact {
+                    let window = facts
+                        .relation
+                        .calls
+                        .iter()
+                        .skip(offset)
+                        .take(effective_limit);
+                    response.mcp_stable_lookup_keys(window.map(|call| &call.caller), pin)?
+                } else {
+                    BTreeMap::new()
+                };
                 Rows::Incoming {
                     facts: Box::new(facts),
                     semantic,
+                    keys,
                 }
             }
             "callees" => {

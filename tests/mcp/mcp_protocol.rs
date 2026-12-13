@@ -1510,7 +1510,8 @@ fn explore_tool_set_answers_a_callers_question_in_one_call() {
     let section = &answer["data"]["sections"][0];
     assert_eq!(section["aspect"], "callers");
     assert_eq!(section["rows"][0]["type"], "incoming_call");
-    assert_eq!(section["rows"][0]["row"]["callerDisplayKey"], "a.js#Owner");
+    assert_eq!(section["rows"][0]["row"]["callerLookupKey"], "a.js::Owner");
+    assert!(section["rows"][0]["row"].get("callerDisplayKey").is_none());
     assert_eq!(section["page"]["total"], 1);
     peer.assert_success("trellis mcp");
 }
@@ -7247,7 +7248,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 62,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 63,
             "{reply}"
         );
     }

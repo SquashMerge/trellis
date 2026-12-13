@@ -252,17 +252,17 @@ async fn explore_catalog_one_call_answers_a_callers_question() {
     let callers = section(answer, "callers");
     let mut names: Vec<_> = rows(callers, "incoming_call")
         .iter()
-        .map(|row| row["callerDisplayKey"].as_str().unwrap().to_owned())
+        .map(|row| row["callerLookupKey"].as_str().unwrap().to_owned())
         .collect();
     names.sort();
     assert_eq!(
         names,
         [
-            "src/lib.rs#caller",
-            "src/lib.rs#caller",
-            "src/lib.rs#test_caller",
-            "src/outside.rs#outside",
-            "tests/it.rs#integration_caller",
+            "src/lib.rs::caller",
+            "src/lib.rs::caller",
+            "src/lib.rs::test_caller",
+            "src/outside.rs::outside",
+            "tests/it.rs::integration_caller",
         ]
     );
     assert_eq!(
