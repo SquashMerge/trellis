@@ -3,11 +3,11 @@
 - **Issue:** [#1673](https://github.com/SquashMerge/trellis/issues/1673)
 - **Owner ruling:** shorten the full-catalog tool descriptions so code-mode discovery is much smaller, keeping the exact contracts in the docs and output schemas (#1673, owner-approved 2026-12-13); and the advertised default output envelope names only the top-level fields and does not describe `data`'s keys, with `--full-output-schemas`, server-side validation and the full-schema tests unchanged (owner, 2026-12-13)
 - **Date:** 2026-12-13
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-13 under the owner's amendment-ratification delegation (2026-11-08); it records the owner's 2026-12-13 #1673 rulings (short descriptions; the selector-visible input wrap; option B, the top-level-only advertised output envelope amending #1590; unknown-field names in invalid_request), as confirmed in Prime's and Prime2's source reviews.
 - **Amends:** [Amendment (#528): imported evidence and agent-sized responses](../../mcp-readonly-pilot-contract.md#amendment-528-imported-evidence-and-agent-sized-responses), [Amendment (#769): rules tools point to the next call](../../mcp-readonly-pilot-contract.md#amendment-769-rules-tools-point-to-the-next-call), [`trellis_search_symbols` (#211)](../../mcp-readonly-pilot-contract.md#trellis_search_symbols-211), [Amendment (#1590): small advertised output schemas](1590-small-output-schemas.md#amendment-1590-small-advertised-output-schemas), [Amendment (#1455): the catalog budget is the named headroom](1455-catalog-budget.md#amendment-1455-the-catalog-budget-is-the-named-headroom)
 
-`toolVersion` is **65** (previously 62), because the catalog text changes. That is the one
-change to what a successful call returns: describe's `toolVersion` is the constant 65. No
+`toolVersion` is **63** (previously 62), because the catalog text changes. That is the one
+change to what a successful call returns: describe's `toolVersion` is the constant 63. No
 tool accepts or returns anything different, and the full output schemas
 (`--full-output-schemas`) are unchanged apart from that constant. The one other change to an
 answer is the unknown-field message below.
