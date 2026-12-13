@@ -53,16 +53,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # DIAGNOSTIC (#1675): arm only, unchanged and with added swap.
         include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            arch: arm64
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            arch: x86_64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             arch: aarch64
-            swap: 'no'
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            arch: aarch64
-            swap: 'yes'
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -86,42 +86,20 @@ jobs:
           echo "TRELLIS_BUILD_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
           python3 -c 'import tomllib; print("RELEASE_VERSION=" + tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])' >> "$GITHUB_ENV"
-      - name: Add swap (diagnostic)
-        if: matrix.swap == 'yes'
+      # The native suite builds its tests and rust lanes at once, and their compiles of the
+      # trellis crate alone peak above the arm runner's 16 GB memory and 3 GB swap; the runner
+      # is then shut down mid-step (#1675). Extra swap carries the peak.
+      - name: Add swap for the native suite
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
         shell: bash
         run: |
-          swapon --show; free -m
-          sudo fallocate -l 16G /swapfile-1675
-          sudo chmod 600 /swapfile-1675
-          sudo mkswap /swapfile-1675
-          sudo swapon /swapfile-1675
-          swapon --show; free -m
+          sudo fallocate -l 16G /swapfile-native-suite || sudo dd if=/dev/zero of=/swapfile-native-suite bs=1M count=16384 status=none
+          sudo chmod 600 /swapfile-native-suite
+          sudo mkswap /swapfile-native-suite
+          sudo swapon /swapfile-native-suite
+          free -m
       - name: Native suite
-        shell: bash
-        run: |
-          nproc; free -m; swapon --show; df -h / "$RUNNER_TEMP"; cat /proc/sys/vm/overcommit_memory; cc -Wl,--version 2>/dev/null | head -n 1 || true; rustc -vV
-          monitor() {
-            set +e +o pipefail
-            while :; do
-              echo "::group::resources $(date -u +%H:%M:%SZ)"
-              free -m
-              df -h / | tail -n 1
-              cat /proc/pressure/memory 2>/dev/null
-              for f in "${TMPDIR:-/tmp}"/trellis-verify.*/*; do
-                if [ -f "$f" ]; then echo "lane $(basename "$f"): $(tail -n 1 "$f" | cut -c1-160)"; fi
-              done
-              ps -eo pid,rss,pcpu,etime,args --sort=-rss | head -n 14 | cut -c1-240 || true
-              sudo dmesg 2>/dev/null | grep -iE 'oom|killed process|out of memory' | tail -n 5 || true
-              echo "::endgroup::"
-              sleep 30
-            done
-          }
-          monitor &
-          monitor_pid=$!
-          status=0
-          ./tools/verify || status=$?
-          kill "$monitor_pid" 2>/dev/null || true
-          exit "$status"
+        run: ./tools/verify
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
           TRELLIS_BROWSER_SYSTEM_DEPS: ${{ runner.os == 'Linux' && '1' || '' }}
