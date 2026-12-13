@@ -6,7 +6,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Resolve one literal indexed target and read sections. A Rust symbol also resolves by crate-relative module path (`a::b::f` or `crate::a::b::f`). Default aspects depend on kind. Sections are compact by default, with navigation keys, locations, freshness and resolution status; pass `detail:\"full\"` for proofs, provenance, coverage and bindings. Sections page independently; offset requires one explicit aspect. Ambiguity returns candidates only. Lookup misses may suggest exact targets; unsupported targets get guidance. Compact caller rows' `callerLookupKey` is a symbol target.",
+    "description": "Resolve one literal indexed `target` (or Rust path `a::b::f`) and read its sections. Compact by default; `detail:\"full\"` adds proofs. An ambiguous target returns candidates; `offset` needs one explicit aspect. Caller rows' `callerLookupKey` is a target.",
     "inputSchema": {
       "additionalProperties": false,
       "if": {
@@ -120,35 +120,6 @@
           "type": "boolean"
         },
         "data": {
-          "properties": {
-            "candidates": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
-            "omitted": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
-            "page": {
-              "type": "object"
-            },
-            "resolved": {
-              "type": [
-                "null",
-                "object"
-              ]
-            },
-            "sections": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            }
-          },
           "type": "object"
         },
         "error": {

@@ -16,10 +16,13 @@ on:
       - 'tests/daemon/build_identity.rs'
 permissions:
   contents: read
-# Never cancel publication midway through its draft/upload/publish sequence.
+# A new push to a pull request cancels that pull request's older run (#1691); those
+# runs only build and smoke candidates. Tag and dispatch runs each get a group
+# of their own, their run id, so no run is cancelled midway through its
+# draft/upload/publish sequence or replaced while pending by a newer run.
 concurrency:
-  group: release-candidates-${{ github.ref }}
-  cancel-in-progress: false
+  group: release-candidates-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   validate:
     runs-on: ubuntu-24.04
@@ -86,6 +89,19 @@ jobs:
           echo "TRELLIS_BUILD_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
           python3 -c 'import tomllib; print("RELEASE_VERSION=" + tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])' >> "$GITHUB_ENV"
+      # The native suite builds its tests and rust lanes at once, and their compiles of the
+      # trellis crate alone peak at or above the Linux runners' 16 GB memory and built-in swap;
+      # the runner is then shut down mid-step (#1675), on arm every time and on x86_64 at
+      # times. Extra swap carries the peak.
+      - name: Add swap for the native suite
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo fallocate -l 16G /swapfile-native-suite || sudo dd if=/dev/zero of=/swapfile-native-suite bs=1M count=16384 status=none
+          sudo chmod 600 /swapfile-native-suite
+          sudo mkswap /swapfile-native-suite
+          sudo swapon /swapfile-native-suite
+          free -m
       - name: Native suite
         run: ./tools/verify
         env:

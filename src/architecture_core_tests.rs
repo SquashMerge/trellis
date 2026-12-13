@@ -382,6 +382,7 @@ fn a_kept_failure_is_part_of_the_canonical_core() {
         specifiers,
         semantic_standing,
         app_part,
+        diff_check,
     } = core;
     let rules = rules.map(|part| RulesPart {
         content_hash: part.content_hash,
@@ -399,6 +400,7 @@ fn a_kept_failure_is_part_of_the_canonical_core() {
         specifiers,
         semantic_standing,
         app_part,
+        diff_check,
     }
     .canonical()
     .unwrap();
@@ -2320,4 +2322,113 @@ fn architecture_kept_read_a_that_stops_late_keeps_every_document() {
         );
         assert_same_read_a(&delta, &native_input(&store));
     }
+}
+
+/// Diff facts that tell themselves apart by their revision.
+fn facts(revision: u64) -> crate::rules::DiffFacts {
+    crate::rules::DiffFacts::of(
+        &json!({"instances": [], "indexGeneration": "g", "indexRevision": revision}),
+        &mut || Ok(()),
+    )
+    .unwrap()
+}
+
+/// #1536: a core's rules diff evaluation is kept per rules file and taken again; a failed or
+/// panicked one keeps nothing; another file's evaluation replaces it.
+#[test]
+fn a_rules_diff_evaluation_is_kept_with_the_core() {
+    let (_state, _root, store) = checkout();
+    let core = core(&store);
+    let mut check = || Ok(());
+    let failed = core.diff_check("a", &mut check, |_| anyhow::bail!("injected"));
+    assert_eq!(failed.unwrap_err().to_string(), "injected");
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        core.diff_check("a", &mut || Ok(()), |_| panic!("injected"))
+    }));
+    assert!(panicked.is_err());
+    let first = core.diff_check("a", &mut check, |_| Ok(facts(1))).unwrap();
+    let again = core
+        .diff_check("a", &mut check, |_| unreachable!("kept"))
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &again));
+    assert_eq!(
+        core.diff_check("b", &mut check, |_| Ok(facts(2)))
+            .unwrap()
+            .pin()["indexRevision"],
+        2
+    );
+    assert_eq!(
+        core.diff_check("b", &mut check, |_| unreachable!("kept"))
+            .unwrap()
+            .pin()["indexRevision"],
+        2
+    );
+    assert_eq!(
+        core.diff_check("a", &mut check, |_| Ok(facts(3)))
+            .unwrap()
+            .pin()["indexRevision"],
+        3
+    );
+    assert_eq!(core.diff_check_evaluations_for_tests(), 5);
+}
+
+/// #1536: a reader that finds the evaluation running waits for it on its signal and takes its
+/// result, running its own check while it waits; it evaluates nothing itself.
+#[test]
+fn a_second_reader_waits_for_the_running_rules_diff_evaluation() {
+    let (_state, _root, store) = checkout();
+    let core = &core(&store);
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let (waiting_tx, waiting) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(move || {
+            core.diff_check("a", &mut || Ok(()), |_| {
+                started_tx.send(()).unwrap();
+                release_rx
+                    .recv_timeout(crate::testing::HANG_BACKSTOP)
+                    .unwrap();
+                Ok(facts(10))
+            })
+        });
+        started.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
+        let second = scope.spawn(move || {
+            let mut told = false;
+            let mut check = || {
+                if !std::mem::replace(&mut told, true) {
+                    waiting_tx.send(()).unwrap();
+                }
+                Ok(())
+            };
+            core.diff_check("a", &mut check, |_| unreachable!("waits for the first"))
+        });
+        waiting.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
+        release.send(()).unwrap();
+        let first = first.join().unwrap().unwrap();
+        let second = second.join().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+    });
+    assert_eq!(core.diff_check_evaluations_for_tests(), 1);
+
+    // A waiting reader's failed check ends its wait with that failure.
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(move || {
+            core.diff_check("b", &mut || Ok(()), |_| {
+                started_tx.send(()).unwrap();
+                release_rx
+                    .recv_timeout(crate::testing::HANG_BACKSTOP)
+                    .unwrap();
+                Ok(facts(20))
+            })
+        });
+        started.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
+        let stopped = core.diff_check("b", &mut || anyhow::bail!("deadline_exceeded"), |_| {
+            unreachable!("waits for the first")
+        });
+        assert_eq!(stopped.unwrap_err().to_string(), "deadline_exceeded");
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap().unwrap().pin()["indexRevision"], 20);
+    });
 }

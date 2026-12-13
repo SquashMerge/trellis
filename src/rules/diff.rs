@@ -42,8 +42,9 @@ pub(crate) enum SemanticStanding {
 /// A document's `(language, path)`.
 pub(crate) type DocumentPath = (String, String);
 
-/// One revision's side of a diff: its `rules check` payload (production `instances`, with
+/// One revision's side of a diff, for tests: its `rules check` payload (production `instances`, with
 /// up to [`DIFF_EVIDENCE`] evidence entries each) and the semantic standing of every document.
+#[cfg(test)]
 pub(crate) struct DiffSide<'a> {
     pub(crate) check: &'a Value,
     pub(crate) standing: &'a BTreeMap<DocumentPath, SemanticStanding>,
@@ -53,6 +54,23 @@ pub(crate) struct DiffSide<'a> {
     /// #1273: this side's checkout-wide check when the read is scoped (`paths` or `app`):
     /// the source of every guard, since a resource's co-owners may lie outside the scope.
     /// `None` when `check` is already checkout-wide.
+    pub(crate) guards: Option<&'a Value>,
+    /// Whether `trellis_rules_explain` can show this side's instances: false for a proposed
+    /// change (#1376 part 2), which no index holds.
+    pub(crate) explain: bool,
+}
+
+/// One revision's side of a diff (#1536): its checkout-wide `rules check`, digested into the
+/// [`DiffFacts`] a core keeps, and the semantic standing of every document.
+pub(crate) struct FactsSide<'a> {
+    pub(crate) facts: &'a DiffFacts,
+    pub(crate) standing: &'a BTreeMap<DocumentPath, SemanticStanding>,
+    /// #1459: the worktree root of this side, in a diff across two worktrees; `None` when both
+    /// sides are revisions of one checkout. Its explain hints name it.
+    pub(crate) workspace: Option<&'a str>,
+    /// #1273: this side's checkout-wide check when the read is scoped (`paths` or `app`):
+    /// the source of every guard, since a resource's co-owners may lie outside the scope.
+    /// `None` when the facts are already checkout-wide.
     pub(crate) guards: Option<&'a Value>,
     /// Whether `trellis_rules_explain` can show this side's instances: false for a proposed
     /// change (#1376 part 2), which no index holds.
@@ -71,12 +89,14 @@ struct Key {
 }
 
 /// One identity's instances on one side, merged.
-struct Entry<'a> {
+#[derive(Debug, PartialEq)]
+struct Entry {
     status: &'static str,
     excepted: bool,
     references: u64,
-    /// The first instance, which supplies identities, layers and the sample.
-    instance: &'a Value,
+    /// The first instance, which supplies identities, layers and the sample: only the fields
+    /// a change prints, with only the evidence entry its sample names (#1536).
+    instance: Value,
     /// Any of its listed evidence is semantic, or some of its sites are not listed.
     may_be_semantic: bool,
     /// A Cargo dependency declaration (#1269): a package destination with no references and
@@ -84,9 +104,12 @@ struct Entry<'a> {
     definite: bool,
 }
 
-/// What one side knows about the sources and destinations its instances name.
-struct SideView<'a> {
-    entries: BTreeMap<Key, Entry<'a>>,
+/// What one side's `rules check` says for a diff (#1373), digested from its payload: owned
+/// and compact, so a core can keep it (#1536). The payload's test-only rows, unassigned
+/// files and evidence beyond each instance's sample are not part of it; no diff reads them.
+#[derive(Debug, PartialEq)]
+pub(crate) struct DiffFacts {
+    entries: BTreeMap<Key, Entry>,
     /// First-party unknown references from each source file.
     unknown: BTreeMap<DocumentPath, u64>,
     unknown_all: u64,
@@ -104,22 +127,37 @@ struct SideView<'a> {
     member_roots: BTreeMap<String, BTreeSet<String>>,
     /// #1569: the paths of the retained nested manifests that are no proved root on this side.
     nested_unproved: BTreeSet<String>,
+    semantic: bool,
+    /// What the change guards compare, from this check itself.
+    guards: Guards,
+    /// This side's pin, at which its hints explain.
+    pin: Value,
+    rules_file: Value,
+}
+
+/// One side of one diff: its facts, and what this diff adds to them.
+struct SideView<'a> {
+    facts: &'a DiffFacts,
+    /// #1273: the guards of the side's checkout-wide check, when the read is scoped.
+    wide: Option<Guards>,
     /// #1269: as the lacking side, whether each package's declarations lost a prerequisite
     /// here, by the package's identity as JSON: computed once a package.
     lost_prerequisites: std::cell::RefCell<BTreeMap<String, bool>>,
     standing: &'a BTreeMap<DocumentPath, SemanticStanding>,
-    semantic: bool,
     workspace: Option<&'a str>,
-    /// What the change guards compare, checkout-wide (#1273).
-    guards: Guards,
-    /// This side's pin, at which its hints explain.
-    pin: Value,
     explain: bool,
+}
+
+impl std::ops::Deref for SideView<'_> {
+    type Target = DiffFacts;
+    fn deref(&self) -> &DiffFacts {
+        self.facts
+    }
 }
 
 /// What a side's guards compare (#1273), from its checkout-wide check: each source file's
 /// unknown evidence, its partial files and each resource identity's co-owners.
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq)]
 struct Guards {
     /// First-party unknown references from each source file, and (#1273) the production
     /// client calls an endpoint access rule could not resolve from it.
@@ -249,13 +287,20 @@ fn worse(a: &'static str, b: &'static str) -> &'static str {
     if rank(b) > rank(a) { b } else { a }
 }
 
-impl<'a> SideView<'a> {
-    fn of(side: &DiffSide<'a>, check: &mut impl FnMut() -> Result<()>) -> Result<Self> {
-        let mut entries: BTreeMap<Key, Entry<'a>> = BTreeMap::new();
+impl DiffFacts {
+    /// The pin of the check these facts digest.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn pin(&self) -> &Value {
+        &self.pin
+    }
+
+    /// Digest one side's checkout-wide `rules check` payload.
+    pub(crate) fn of(checked: &Value, check: &mut impl FnMut() -> Result<()>) -> Result<Self> {
+        let mut entries: BTreeMap<Key, Entry> = BTreeMap::new();
         let mut unknown = BTreeMap::new();
         let (mut unknown_all, mut unknown_first_party) = (0u64, 0u64);
         let mut semantic = false;
-        let instances = side.check["instances"]
+        let instances = checked["instances"]
             .as_array()
             .context("store_unavailable: rules diff: instances absent")?;
         for instance in instances {
@@ -316,29 +361,29 @@ impl<'a> SideView<'a> {
                     entry.may_be_semantic |= may_be_semantic;
                     entry.definite &= definite;
                 })
-                .or_insert(Entry {
+                .or_insert_with(|| Entry {
                     status,
                     excepted,
                     references,
-                    instance,
+                    instance: shown(instance),
                     may_be_semantic,
                     definite,
                 });
         }
-        let partial = side.check["partialFiles"]
+        let partial = checked["partialFiles"]
             .as_array()
             .into_iter()
             .flatten()
             .map(path_of)
             .collect::<Result<_>>()?;
         let manifest_of = |item: &Value| -> Result<String> { Ok(text(item, "path")?.to_owned()) };
-        let unproved_manifests = side.check[super::UNPROVED_MANIFESTS]
+        let unproved_manifests = checked[super::UNPROVED_MANIFESTS]
             .as_array()
             .into_iter()
             .flatten()
             .map(manifest_of)
             .collect::<Result<_>>()?;
-        let nested = &side.check[super::NESTED_WORKSPACE_ROOTS];
+        let nested = &checked[super::NESTED_WORKSPACE_ROOTS];
         let nested_unproved = nested["unproved"]
             .as_array()
             .into_iter()
@@ -362,11 +407,7 @@ impl<'a> SideView<'a> {
                         .insert(path.clone());
                 }
             }
-            for package in side.check["externalPackages"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
+            for package in checked["externalPackages"].as_array().into_iter().flatten() {
                 check()?;
                 let manifests = package_manifests
                     .entry(package["identity"].to_string())
@@ -388,14 +429,51 @@ impl<'a> SideView<'a> {
             package_manifests,
             member_roots,
             nested_unproved,
+            semantic,
+            guards: Guards::of(checked, check)?,
+            pin: pin_of(checked),
+            rules_file: checked["rulesFile"].clone(),
+        })
+    }
+}
+
+/// The fields of an instance a change prints, and only the evidence entry its sample names.
+fn shown(instance: &Value) -> Value {
+    let evidence: Vec<Value> = instance["evidence"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["document"]["path"].as_str().is_some())
+        .map(|item| {
+            json!({"document": {"path": item["document"]["path"]},
+                "lines": item.get("lines").cloned().unwrap_or(Value::Null),
+                "spelling": item.get("spelling").cloned().unwrap_or(Value::Null)})
+        })
+        .into_iter()
+        .collect();
+    json!({"rule": instance["rule"], "target": instance["target"],
+        "destination": instance["destination"], "sourceLayer": instance["sourceLayer"],
+        "destinationLayer": instance["destinationLayer"], "evidence": evidence})
+}
+
+impl<'a> SideView<'a> {
+    fn of(side: &FactsSide<'a>, check: &mut impl FnMut() -> Result<()>) -> Result<Self> {
+        Ok(Self {
+            facts: side.facts,
+            wide: side
+                .guards
+                .map(|wide| Guards::of(wide, check))
+                .transpose()?,
             lost_prerequisites: Default::default(),
             standing: side.standing,
-            semantic,
             workspace: side.workspace,
-            guards: Guards::of(side.guards.unwrap_or(side.check), check)?,
-            pin: pin_of(side.check),
             explain: side.explain,
         })
+    }
+
+    /// What the change guards compare, checkout-wide (#1273).
+    fn guards(&self) -> &Guards {
+        self.wide.as_ref().unwrap_or(&self.facts.guards)
     }
 
     /// An unexcepted production deviation.
@@ -500,13 +578,13 @@ fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static 
     let destination = &entry.instance["destination"];
     let destination_partial = !destination.is_null()
         && !external(destination)
-        && path_of(destination).is_ok_and(|path| lacks.guards.partial.contains(&path));
+        && path_of(destination).is_ok_and(|path| lacks.guards().partial.contains(&path));
     // #1273: a resource change is judged on its source and on every co-owner: each file with
     // a counted site of the identity on the side that has the instance, across the checkout
     // whatever the read's scope. A partner whose call became unresolved, or a route that
     // went away, cannot make a deviation look fixed.
     let owners: Vec<&DocumentPath> = has
-        .guards
+        .guards()
         .resources
         .get(&(key.rule.clone(), key.destination.clone()))
         .into_iter()
@@ -515,14 +593,14 @@ fn reasons(key: &Key, has: &SideView<'_>, lacks: &SideView<'_>) -> Vec<&'static 
         .collect();
     if owners
         .iter()
-        .any(|file| lacks.guards.partial.contains(*file))
+        .any(|file| lacks.guards().partial.contains(*file))
         || destination_partial
     {
         reasons.push("partialFile");
     }
     if owners
         .iter()
-        .any(|file| lacks.guards.unknown_from(file) > has.guards.unknown_from(file))
+        .any(|file| lacks.guards().unknown_from(file) > has.guards().unknown_from(file))
     {
         reasons.push("unknownRise");
     }
@@ -586,7 +664,7 @@ fn change(
     extra: Option<(&str, Vec<&'static str>)>,
 ) -> Result<Value> {
     let entry = &from.entries[key];
-    let instance = entry.instance;
+    let instance = &entry.instance;
     let mut value = json!({
         "rule": key.rule,
         "source": {"language": key.source_language, "path": key.source_path},
@@ -609,7 +687,7 @@ fn change(
         base.entries
             .get(key)
             .filter(|_| base.explain)
-            .map(|entry| (base, entry.instance))
+            .map(|entry| (base, &entry.instance))
     };
     if let Some((side, instance)) = hint {
         value["nextCall"] = next_call(instance, &side.pin);
@@ -625,19 +703,49 @@ fn pin_of(check: &Value) -> Value {
     json!({"indexGeneration":check["indexGeneration"],"indexRevision":check["indexRevision"]})
 }
 
-/// The diff of two `rules check` evaluations: `head`'s pin is the answer's. Across two
-/// worktrees (#1459) each side has its own rules file, and the answer names the base's.
+/// [`diff_facts`] of two payloads, for tests.
+#[cfg(test)]
 pub(crate) fn diff(
     base: DiffSide<'_>,
     head: DiffSide<'_>,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Value> {
-    let base_pin = pin_of(base.check);
-    let head_pin = pin_of(head.check);
-    let rules_file = head.check["rulesFile"].clone();
+    let base_facts = DiffFacts::of(base.check, &mut *check)?;
+    let head_facts = DiffFacts::of(head.check, &mut *check)?;
+    diff_facts(
+        base.with_facts(&base_facts),
+        head.with_facts(&head_facts),
+        check,
+    )
+}
+
+#[cfg(test)]
+impl<'a> DiffSide<'a> {
+    fn with_facts(self, facts: &'a DiffFacts) -> FactsSide<'a> {
+        FactsSide {
+            facts,
+            standing: self.standing,
+            workspace: self.workspace,
+            guards: self.guards,
+            explain: self.explain,
+        }
+    }
+}
+
+/// The diff of two `rules check` evaluations, each digested into its [`DiffFacts`] (#1536):
+/// `head`'s pin is the answer's. Across two worktrees (#1459) each side has its own rules
+/// file, and the answer names the base's.
+pub(crate) fn diff_facts(
+    base: FactsSide<'_>,
+    head: FactsSide<'_>,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Value> {
+    let base_pin = base.facts.pin.clone();
+    let head_pin = head.facts.pin.clone();
+    let rules_file = head.facts.rules_file.clone();
     let base_workspace = base
         .workspace
-        .map(|root| json!({"root": root, "rulesFile": base.check["rulesFile"]}));
+        .map(|root| json!({"root": root, "rulesFile": base.facts.rules_file}));
     let base = SideView::of(&base, check)?;
     let head = SideView::of(&head, check)?;
     let keys: BTreeSet<&Key> = base.entries.keys().chain(head.entries.keys()).collect();

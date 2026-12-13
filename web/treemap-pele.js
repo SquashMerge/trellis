@@ -2,7 +2,7 @@
 // Exact vendored Pele .2 owns layout. Indexed records own identity and evidence.
 (() => {
   const NS = "http://www.w3.org/2000/svg";
-  const {unsupported, bytes, rootStyle, asButton, textMeasurer} = window.TrellisPeleSvg;
+  const {unsupported, bytes, rootStyle, asButton, colorReader, heatColors, textMeasurer} = window.TrellisPeleSvg;
   // Pele writes the radius and heading-weight variables only for the treemaps that use them.
   const THEMES = [rootStyle(14,{radius:false}), rootStyle(14), rootStyle(14,{heading:true})];
   // The first style attribute must be one of those themes; a second one fails the inline-style check.
@@ -12,8 +12,6 @@
     attrs:new Set(["xmlns","class","viewBox","width","height","fill","fill-opacity","role","aria-roledescription","stroke","font-size","data-id","x","y","rx","text-anchor","font-weight"]),
     words:{large:"Treemap SVG too large", root:"Changed Pele Treemap root", theme:"Changed Pele Treemap theme", style:"Unexpected Treemap SVG markup", active:"Unexpected Treemap SVG markup",
       invalid:"Invalid Treemap SVG", element:"Unexpected Treemap SVG element", attribute:"Unexpected Treemap SVG attribute"}};
-  const colors = ["#343644","#FFC20A","#FFAA10","#FF7A00"];
-  const classifications = {production:"#ABA5FF",mixed:"#FFAA10",test:"#85C7FF",none:"#343644"};
   const selections = new WeakMap();
   const MIN_WIDTH = 640, MIN_HEIGHT = 360;
   const identity = file => JSON.stringify([file.sourceSetId,file.language,file.path]);
@@ -193,6 +191,10 @@
       const result = await window.pele.render(projection.source,{config:projection.config,fontSize:14,padding:8,responsive:false,links:false,images:false});
       if (!current()) return {status:"stale"};
       const {root,controls} = validatedSvg(result.svg,projection);
+      const color = colorReader(), heat = heatColors(color);
+      const ink = color("--sm-ink"), text = color("--sm-white"), muted = color("--sm-muted");
+      const sectionFill = color("--sm-raised"), sectionStroke = color("--sm-control"), neutral = color("--sm-line");
+      const classifications = {__proto__:null, production:color("--sm-lavender"), mixed:color("--sm-amber"), test:color("--sm-info"), none:neutral};
       root.classList.add("trellis-treemap-svg"); root.setAttribute("font-family","Inter, sans-serif"); root.setAttribute("font-size","14");
       for (const {node,rect,label,title,item,geometry} of controls.values()) {
         const section = item.kind === "directory";
@@ -203,15 +205,15 @@
           const width = section ? geometry.x+geometry.width-8-x : 2*Math.max(0,Math.min(x-geometry.x-4,geometry.x+geometry.width-4-x));
           label.textContent = fit(item.label,Math.max(0,width),measure);
           if (section) label.setAttribute("font-weight","bold");
-          label.setAttribute("fill",section || item.band === 0 || item.band == null || item.band === "none" ? "#F7F7FB" : "#0B0C10");
+          label.setAttribute("fill",section || item.band === 0 || item.band == null || item.band === "none" ? text : ink);
         }
         const tooltip = title || document.createElementNS(NS,"title");
         tooltip.textContent = item.full; if (!title) node.insertBefore(tooltip,rect);
         rect.setAttribute("rx","2");
-        rect.setAttribute("fill",section ? "#1D1E2A" : (colors[item.band] || classifications[item.band] || "#343644"));
-        if (section) { rect.setAttribute("fill-opacity","1"); rect.setAttribute("stroke","#777A8E"); }
+        rect.setAttribute("fill",section ? sectionFill : (heat[item.band] || classifications[item.band] || neutral));
+        if (section) { rect.setAttribute("fill-opacity","1"); rect.setAttribute("stroke",sectionStroke); }
         const testOnly = !section && (item.record.fileRole === "test" || (item.record.roleCounts?.production === 0 && item.record.roleCounts?.test > 0));
-        if (testOnly) { rect.setAttribute("stroke-dasharray","4 3"); rect.setAttribute("stroke","#B8BAC8"); }
+        if (testOnly) { rect.setAttribute("stroke-dasharray","4 3"); rect.setAttribute("stroke",muted); }
         asButton(node,item.full,event => {
           event.stopPropagation(); if (!current()) return;
           for (const control of controls.values()) control.node.setAttribute("aria-pressed",String(control.node === node));
