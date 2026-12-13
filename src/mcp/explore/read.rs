@@ -115,7 +115,7 @@ fn resolve(
         let keys = match rust_module_path(literal) {
             Some(segments) => context
                 .context("store_unavailable: architecture context absent")?
-                .rust_module_path_keys(&segments),
+                .rust_module_path_keys(&segments, &mut *check)?,
             None => BTreeSet::new(),
         };
         let found = response.mcp_resolve_native_with(literal, &keys, None, check)?;

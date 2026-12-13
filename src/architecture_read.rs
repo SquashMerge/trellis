@@ -436,8 +436,12 @@ impl ArchitectureContext {
 
     /// The stable lookup keys a crate-relative Rust module path could spell through the
     /// published core's proved module tree (#1671).
-    pub(crate) fn rust_module_path_keys(&self, segments: &[&str]) -> BTreeSet<String> {
-        self.core.rust_crates().module_path_keys(segments)
+    pub(crate) fn rust_module_path_keys(
+        &self,
+        segments: &[&str],
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<BTreeSet<String>> {
+        self.core.rust_crates().module_path_keys(segments, check)
     }
 
     /// Complete outgoing M∩S and incoming S→M projections. Exact native source membership

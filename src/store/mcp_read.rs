@@ -1084,16 +1084,22 @@ impl EvidenceResponse {
                 id_codec::decode_sid(&row.get::<_, Vec<u8>>(1)?)?,
             ));
         }
-        let wanted: Vec<&str> = std::iter::once(literal)
-            .chain(keys.iter().map(String::as_str))
-            .collect();
+        // Every document path a wanted key could start with: each prefix before a `::`,
+        // since a stored path may itself contain `::`. Each document is then one lookup,
+        // rather than a scan of every wanted key.
+        let mut paths = BTreeSet::new();
+        for wanted in std::iter::once(literal).chain(keys.iter().map(String::as_str)) {
+            check()?;
+            paths.extend(
+                wanted
+                    .char_indices()
+                    .filter(|(at, _)| wanted[*at..].starts_with("::"))
+                    .map(|(at, _)| &wanted[..at]),
+            );
+        }
         for (version, document) in &scope.scopes {
             check()?;
-            if !wanted.iter().any(|wanted| {
-                wanted
-                    .strip_prefix(&document.key.path)
-                    .is_some_and(|suffix| suffix.starts_with("::"))
-            }) {
+            if !paths.contains(document.key.path.as_str()) {
                 continue;
             }
             let document_keys = self.mcp_document_lookup_keys(&selected, document, None)?;
@@ -4234,6 +4240,45 @@ mod enriched_read_tests {
                 .to_string()
                 .contains("revision conflict")
         );
+    }
+
+    /// #1671: derived keys select documents by exact path, including paths with `::`, at
+    /// one charge per key rather than a scan of every key per document; a derived key names
+    /// only a declaration enclosed by modules alone.
+    #[test]
+    fn explore_derived_keys_select_documents_by_exact_path() {
+        let (_state, _workspace, store, pin) = explore_fixture(&[
+            ("src::part/a.js", "function Target() {}\n"),
+            ("src::part/b.js", "class Box { Target() {} }\n"),
+            ("other.js", "function Target() {}\n"),
+        ]);
+        let read = store.evidence_response().unwrap();
+        let resolve = |keys: &[String]| {
+            let keys: BTreeSet<String> = keys.iter().cloned().collect();
+            let mut checks = 0;
+            let found = read
+                .mcp_resolve_native_with("absent", &keys, Some(pin), &mut || {
+                    checks += 1;
+                    Ok(())
+                })
+                .unwrap();
+            let paths: Vec<String> = found
+                .symbols
+                .iter()
+                .map(|found| found.symbol.declaration.document.path.clone())
+                .collect();
+            (paths, checks)
+        };
+        let (paths, base) = resolve(&["src::part/a.js::Target".to_owned()]);
+        assert_eq!(paths, ["src::part/a.js"]);
+        // A class member shares the lexical key spelling but is not reached through modules.
+        let (paths, _) = resolve(&["src::part/b.js::Box::Target".to_owned()]);
+        assert!(paths.is_empty(), "{paths:?}");
+        let mut many = vec!["src::part/a.js::Target".to_owned()];
+        many.extend((0..500).map(|i| format!("missing{i}.js::Target")));
+        let (paths, checks) = resolve(&many);
+        assert_eq!(paths, ["src::part/a.js"]);
+        assert_eq!(checks, base + 500);
     }
 
     #[test]

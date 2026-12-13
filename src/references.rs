@@ -93,13 +93,16 @@ pub(crate) struct RustCrates {
     /// Each Rust document a unique, witnessed module chain reaches from one crate root, by
     /// key: that root's path, and whether that crate is proved to be of edition 2018 or later.
     roots: BTreeMap<DocumentKey, (String, bool)>,
+    /// The same chains by crate root path: the paths of the documents each root reaches,
+    /// so a module path is looked up per crate rather than scanned per document (#1671).
+    crates: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl RustCrates {
     fn new(catalogs: &Catalogs, docs: &[&DocumentInput]) -> Self {
-        Self {
-            packages: catalogs.packages.clone(),
-            roots: catalogs
+        Self::from_roots(
+            catalogs.packages.clone(),
+            catalogs
                 .rust
                 .crate_roots()
                 .into_iter()
@@ -110,6 +113,24 @@ impl RustCrates {
                     )
                 })
                 .collect(),
+        )
+    }
+
+    fn from_roots(
+        packages: external::RustPackages,
+        roots: BTreeMap<DocumentKey, (String, bool)>,
+    ) -> Self {
+        let mut crates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (document, (root, _)) in &roots {
+            crates
+                .entry(root.clone())
+                .or_default()
+                .insert(document.path.clone());
+        }
+        Self {
+            packages,
+            roots,
+            crates,
         }
     }
 
@@ -138,37 +159,46 @@ impl RustCrates {
     /// The stable lookup keys a crate-relative Rust module path could spell (#1671): for each
     /// document a proved module chain reaches, whose module path below its crate root is a
     /// proper prefix of `segments`, that document's path, `::`, and the rest of `segments`.
-    /// A proved chain follows only `mod` items without a custom path, so a module's path is
-    /// its file's path below the root's directory, without `.rs` or `/mod.rs`. Every crate
-    /// whose module tree matches contributes; the keys are compared exactly afterwards.
-    pub(crate) fn module_path_keys(&self, segments: &[&str]) -> BTreeSet<String> {
+    /// A proved chain follows only `mod` items without a custom path, so the document of a
+    /// module path is its root itself, or `<root directory>/<path>.rs` or `/mod.rs`. Each
+    /// crate is probed only at those paths, one prefix at a time, with `check` per probe:
+    /// the work is crates times segments, never every reached document. Every crate whose
+    /// module tree matches contributes; the keys are compared exactly afterwards.
+    pub(crate) fn module_path_keys(
+        &self,
+        segments: &[&str],
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<BTreeSet<String>> {
         let mut keys = BTreeSet::new();
-        for (document, (root, _)) in &self.roots {
-            let path = document.path.as_str();
-            let module: Vec<&str> = if path == root {
-                Vec::new()
-            } else {
-                let directory = root.rsplit_once('/').map_or("", |(directory, _)| directory);
-                let below = if directory.is_empty() {
-                    Some(path)
-                } else {
-                    path.strip_prefix(directory)
-                        .and_then(|rest| rest.strip_prefix('/'))
-                };
-                let Some(module) = below.and_then(|below| {
-                    below
-                        .strip_suffix("/mod.rs")
-                        .or_else(|| below.strip_suffix(".rs"))
-                }) else {
-                    continue;
-                };
-                module.split('/').collect()
-            };
-            if module.len() < segments.len() && segments.starts_with(&module) {
-                keys.insert(format!("{path}::{}", segments[module.len()..].join("::")));
+        // The rest of the path after each module prefix, joined once.
+        let rests: Vec<String> = (0..segments.len())
+            .map(|start| segments[start..].join("::"))
+            .collect();
+        for (root, reached) in &self.crates {
+            check()?;
+            if let Some(rest) = rests.first()
+                && reached.contains(root)
+            {
+                keys.insert(format!("{root}::{rest}"));
+            }
+            let mut module = root
+                .rsplit_once('/')
+                .map_or(String::new(), |(directory, _)| directory.to_owned());
+            for (length, rest) in rests.iter().enumerate().skip(1) {
+                check()?;
+                if !module.is_empty() {
+                    module.push('/');
+                }
+                module.push_str(segments[length - 1]);
+                for path in [format!("{module}.rs"), format!("{module}/mod.rs")] {
+                    // The root's own file is its crate's empty module path, never a module.
+                    if path != *root && reached.contains(&path) {
+                        keys.insert(format!("{path}::{rest}"));
+                    }
+                }
             }
         }
-        keys
+        Ok(keys)
     }
 
     /// Each document's crate root and edition proof, for a canonical comparison.
@@ -3475,6 +3505,9 @@ mod historical_projection_tests;
 
 #[cfg(test)]
 mod range_index_tests;
+
+#[cfg(test)]
+mod module_path_tests;
 
 #[cfg(test)]
 mod lanes_tests;
