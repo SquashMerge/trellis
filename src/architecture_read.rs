@@ -857,7 +857,11 @@ impl EvidenceResponse {
                 evaluated.push(input.core.diff_check(
                     &input.config.content_hash,
                     &mut *check,
-                    |check| Self::rules_diff_check_at(&side, input.config, input.core, check),
+                    |check| {
+                        let checked =
+                            Self::rules_diff_check_at(&side, input.config, input.core, check)?;
+                        crate::rules::DiffFacts::of(&checked, check)
+                    },
                 )?);
                 continue;
             }
@@ -871,7 +875,7 @@ impl EvidenceResponse {
                     &mut *check,
                 )
             };
-            evaluated.push(Arc::new(evaluate(&side)?));
+            let checked = evaluate(&side)?;
             let mut side = side;
             if scoped {
                 side.paths = Vec::new();
@@ -880,19 +884,23 @@ impl EvidenceResponse {
                 WIDE_DIFF_CHECKS.with(|count| count.set(count.get() + 1));
                 wide.push(evaluate(&side)?);
             }
+            evaluated.push(Arc::new(crate::rules::DiffFacts::of(
+                &checked,
+                &mut *check,
+            )?));
         }
-        let [before, after] = <[Arc<serde_json::Value>; 2]>::try_from(evaluated)
+        let [before, after] = <[Arc<crate::rules::DiffFacts>; 2]>::try_from(evaluated)
             .map_err(|_| anyhow::anyhow!("rules diff evaluates two revisions"))?;
-        crate::rules::diff(
-            crate::rules::DiffSide {
-                check: &before,
+        crate::rules::diff_facts(
+            crate::rules::FactsSide {
+                facts: &before,
                 standing: base.core.semantic_standing(),
                 workspace: base.workspace,
                 guards: wide.first(),
                 explain: base.explain,
             },
-            crate::rules::DiffSide {
-                check: &after,
+            crate::rules::FactsSide {
+                facts: &after,
                 standing: head.core.semantic_standing(),
                 workspace: head.workspace,
                 guards: wide.get(1),
@@ -1107,8 +1115,8 @@ impl EvidenceResponse {
 
     /// The whole checkout's projection and evaluation behind [`Self::app_assignment_at`]. Under
     /// a rules file that evaluation is also the core's `rules check` for a rules diff (#1536):
-    /// it first runs at the diff's evidence bound, and the core keeps its check payload, so a
-    /// diff evaluates neither side the owner built. The bound changes the samples only, never
+    /// it first runs at the diff's evidence bound, and the core keeps what a diff reads of its
+    /// check payload, so a diff evaluates neither side the owner built. The bound changes the samples only, never
     /// a file's layer, app or module, but it charges more work: when that evaluation fails,
     /// the assignment is the one at its own bound of 5 samples, exactly as before, and nothing
     /// is kept for a diff, which then evaluates as before.
@@ -1121,7 +1129,11 @@ impl EvidenceResponse {
             && let Ok((part, Some(payload))) =
                 Self::app_part_bounded(Some(config), core, crate::rules::DIFF_EVIDENCE, check)
         {
-            core.keep_diff_check(&config.content_hash, payload);
+            // Digested as a diff reads it: the payload itself is not kept. A digest that
+            // fails keeps nothing, and the diff evaluates as before.
+            if let Ok(facts) = crate::rules::DiffFacts::of(&payload, check) {
+                core.keep_diff_check(&config.content_hash, facts);
+            }
             return Ok(part);
         }
         Self::app_part_bounded(config, core, 5, check).map(|(part, _)| part)

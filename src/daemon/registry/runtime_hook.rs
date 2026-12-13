@@ -13,13 +13,14 @@ impl CheckoutRegistry {
     }
 
     /// A begin for `key` starts: its baseline is dropped, and the ticket returned lets only
-    /// this begin record the next one.
-    pub fn turn_start(&mut self, key: TurnKey) -> u64 {
+    /// this begin record the next one. The baselines dropped are returned, for the caller to
+    /// release outside the registry's lock.
+    pub fn turn_start(&mut self, key: TurnKey) -> (u64, Vec<turn::Baseline>) {
         let now = self.turn_now();
-        let ticket = self.turn_baselines.start(key, now);
+        let started = self.turn_baselines.start(key, now);
         // A new expiry deadline for the lifecycle owner.
         self.lifecycle.notify_one();
-        ticket
+        started
     }
 
     /// Record `key`'s baseline for `turn`, for the begin that took `ticket`, with the turn
@@ -257,6 +258,14 @@ impl std::fmt::Display for TurnGenerationReplaced {
 
 impl std::error::Error for TurnGenerationReplaced {}
 
+/// Drop baselines a begin replaced, off the request path and outside the registry's lock
+/// (#1536): the last borrow of a large result can take tens of milliseconds to free.
+fn release_baselines(released: Vec<turn::Baseline>) {
+    if released.iter().any(|baseline| baseline.borrowed.is_some()) {
+        std::thread::spawn(move || drop(released));
+    }
+}
+
 /// Run the test hook, if one is set, at `point`.
 fn reached(
     _registry: &Arc<tokio::sync::Mutex<CheckoutRegistry>>,
@@ -321,7 +330,9 @@ pub fn hook_turn(
         turn::Phase::Begin => {
             // First: a begin that reaches the daemon and then does not record leaves no
             // baseline.
-            let ticket = handle.block_on(async { registry.lock().await.turn_start(key.clone()) });
+            let (ticket, released) =
+                handle.block_on(async { registry.lock().await.turn_start(key.clone()) });
+            release_baselines(released);
             let head = match checkout.settle_until(deadline) {
                 Ok(head) => head,
                 Err(error) => return Ok(not_settled(error)),

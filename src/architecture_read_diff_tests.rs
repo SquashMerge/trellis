@@ -342,7 +342,10 @@ fn the_app_assignment_keeps_the_diff_evaluation_and_its_bound_moves_no_assignmen
             unreachable!("the app assignment kept it")
         })
         .unwrap();
-    assert_eq!(*kept, fresh);
+    assert_eq!(
+        *kept,
+        crate::rules::DiffFacts::of(&fresh, &mut || Ok(())).unwrap()
+    );
     assert_eq!(core.diff_check_evaluations_for_tests(), 0);
 
     // The assignment at the earlier bound of 5 samples is the same.
@@ -451,7 +454,8 @@ fn an_assignment_that_fits_only_at_five_samples_is_kept_as_before() {
             .unwrap();
     let diff_side = EvidenceResponse::rules_diff_side(&parsed, pin);
     let diff = core.diff_check(&config.content_hash, &mut || Ok(()), |check| {
-        EvidenceResponse::rules_diff_check_at(&diff_side, &config, &core, check)
+        let checked = EvidenceResponse::rules_diff_check_at(&diff_side, &config, &core, check)?;
+        crate::rules::DiffFacts::of(&checked, check)
     });
     assert!(
         diff.as_ref()

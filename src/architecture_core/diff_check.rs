@@ -1,4 +1,5 @@
-//! A core's whole-checkout `rules check` for a rules diff, kept with the core (#1536).
+//! A core's whole-checkout `rules check` for a rules diff, kept with the core (#1536) as the
+//! compact [`DiffFacts`] a diff reads, not the payload.
 //!
 //! A rules diff evaluates each side as `rules check` does (#1373). Evaluating a core reads no
 //! index, so one core's evaluation under one rules file is the same whenever it runs. The
@@ -7,8 +8,8 @@
 //! hook's, evaluates neither. Any other core is evaluated once, by its first diff: a second
 //! reader waits for it on its signal and takes its result.
 use super::ArchitectureCore;
+use crate::rules::DiffFacts;
 use anyhow::Result;
-use serde_json::Value;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -34,14 +35,14 @@ enum State {
     /// One reader is evaluating; the others wait for it.
     Running,
     /// The evaluation under the rules file whose content hash is the first field.
-    Kept(String, Arc<Value>),
+    Kept(String, Arc<DiffFacts>),
 }
 
 /// Ends a running evaluation on every exit, a failure or a panic included, so a waiting reader
 /// evaluates on its own rather than waits for a result that will not come.
 struct Running<'a> {
     kept: &'a KeptDiffCheck,
-    result: Option<(String, Arc<Value>)>,
+    result: Option<(String, Arc<DiffFacts>)>,
 }
 
 impl Drop for Running<'_> {
@@ -58,15 +59,15 @@ impl Drop for Running<'_> {
 
 impl ArchitectureCore {
     /// This core's whole-checkout `rules check` for a rules diff under the rules file whose
-    /// content hash is `rules_hash`: the kept one, the one another reader is running, waited for
+    /// content hash is `rules_hash`, digested into the facts a diff reads: the kept one, the one another reader is running, waited for
     /// on its signal with `check` run between waits, or `evaluate`'s, which is kept. A failed
     /// evaluation keeps nothing. Only the newest rules file's evaluation is kept.
     pub(crate) fn diff_check<C: FnMut() -> Result<()> + Send>(
         &self,
         rules_hash: &str,
         check: &mut C,
-        evaluate: impl FnOnce(&mut C) -> Result<Value>,
-    ) -> Result<Arc<Value>> {
+        evaluate: impl FnOnce(&mut C) -> Result<DiffFacts>,
+    ) -> Result<Arc<DiffFacts>> {
         let kept = &self.diff_check;
         let mut state = kept.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -99,9 +100,10 @@ impl ArchitectureCore {
     }
 
     /// Keep `value`, this core's whole-checkout `rules check` for a rules diff under the rules
-    /// file whose content hash is `rules_hash`, computed with its app assignment (#1562). While
+    /// file whose content hash is `rules_hash`, digested, computed with its app assignment
+    /// (#1562). While
     /// a diff is evaluating the core, its own result is kept when it ends instead.
-    pub(crate) fn keep_diff_check(&self, rules_hash: &str, value: Value) {
+    pub(crate) fn keep_diff_check(&self, rules_hash: &str, value: DiffFacts) {
         let mut state = self
             .diff_check
             .state

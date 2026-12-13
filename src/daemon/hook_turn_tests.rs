@@ -177,7 +177,7 @@ fn begin(
     at: u64,
     now: Instant,
 ) -> u64 {
-    let ticket = baselines.start(key(session), now);
+    let ticket = baselines.start(key(session), now).0;
     assert_eq!(
         baselines.begin(
             &key(session),
@@ -191,6 +191,26 @@ fn begin(
         Some(false)
     );
     ticket
+}
+
+/// #1536: a begin hands back the baseline it replaces, and those its expiry drops, for its
+/// caller to drop once it no longer holds the registry's lock.
+#[test]
+fn a_begin_hands_back_the_baselines_it_drops() {
+    let now = Instant::now();
+    let mut baselines = TurnBaselines::default();
+    begin(&mut baselines, "s", Some("p1"), 1, now);
+    let (_, released) = baselines.start(key("s"), now);
+    let pins = |released: Vec<Baseline>| released.iter().map(|b| b.pin).collect::<Vec<_>>();
+    assert_eq!(pins(released), [pin(1)]);
+    begin(&mut baselines, "e", Some("p"), 2, now);
+    let (_, released) = baselines.start(key("x"), now + BASELINE_IDLE);
+    assert_eq!(
+        pins(released),
+        [pin(2)],
+        "expired, and the replaced key had none"
+    );
+    assert_eq!(baselines.len(), 1);
 }
 
 /// A baseline is found only for its own turn ID; it expires an hour after it was last used;
@@ -249,10 +269,10 @@ fn status_counts_a_checkouts_live_baselines_and_its_newest_grade() {
     begin(&mut baselines, "a", Some("p1"), 3, start);
     begin(&mut baselines, "b", Some("p1"), 3, start);
     // A begin still in flight has recorded nothing, and another checkout's doesn't count.
-    let _in_flight = baselines.start(key("c"), start);
+    let _in_flight = baselines.start(key("c"), start).0;
     let mut elsewhere = key("d");
     elsewhere.checkout = "other".into();
-    let ticket = baselines.start(elsewhere.clone(), start);
+    let ticket = baselines.start(elsewhere.clone(), start).0;
     assert!(
         baselines
             .begin(&elsewhere, ticket, None, pin(3), None, None, start)
@@ -282,11 +302,11 @@ fn a_begin_that_does_not_record_leaves_no_baseline() {
     begin(&mut baselines, "s", None, 3, now);
     assert!(baselines.baseline(&key("s"), None, now).is_some());
     // The next turn's begin starts, then fails before it records.
-    let _failed = baselines.start(key("s"), now);
+    let _failed = baselines.start(key("s"), now).0;
     assert_eq!(baselines.baseline(&key("s"), None, now), None);
 
-    let earlier = baselines.start(key("s"), now);
-    let later = baselines.start(key("s"), now);
+    let earlier = baselines.start(key("s"), now).0;
+    let later = baselines.start(key("s"), now).0;
     assert_eq!(
         baselines.begin(&key("s"), earlier, None, pin(4), None, None, now),
         None

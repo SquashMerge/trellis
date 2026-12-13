@@ -2324,6 +2324,15 @@ fn architecture_kept_read_a_that_stops_late_keeps_every_document() {
     }
 }
 
+/// Diff facts that tell themselves apart by their revision.
+fn facts(revision: u64) -> crate::rules::DiffFacts {
+    crate::rules::DiffFacts::of(
+        &json!({"instances": [], "indexGeneration": "g", "indexRevision": revision}),
+        &mut || Ok(()),
+    )
+    .unwrap()
+}
+
 /// #1536: a core's rules diff evaluation is kept per rules file and taken again; a failed or
 /// panicked one keeps nothing; another file's evaluation replaces it.
 #[test]
@@ -2337,24 +2346,28 @@ fn a_rules_diff_evaluation_is_kept_with_the_core() {
         core.diff_check("a", &mut || Ok(()), |_| panic!("injected"))
     }));
     assert!(panicked.is_err());
-    let first = core.diff_check("a", &mut check, |_| Ok(json!(1))).unwrap();
+    let first = core.diff_check("a", &mut check, |_| Ok(facts(1))).unwrap();
     let again = core
         .diff_check("a", &mut check, |_| unreachable!("kept"))
         .unwrap();
     assert!(Arc::ptr_eq(&first, &again));
     assert_eq!(
-        *core.diff_check("b", &mut check, |_| Ok(json!(2))).unwrap(),
-        json!(2)
+        core.diff_check("b", &mut check, |_| Ok(facts(2)))
+            .unwrap()
+            .pin()["indexRevision"],
+        2
     );
     assert_eq!(
-        *core
-            .diff_check("b", &mut check, |_| unreachable!("kept"))
-            .unwrap(),
-        json!(2)
+        core.diff_check("b", &mut check, |_| unreachable!("kept"))
+            .unwrap()
+            .pin()["indexRevision"],
+        2
     );
     assert_eq!(
-        *core.diff_check("a", &mut check, |_| Ok(json!(3))).unwrap(),
-        json!(3)
+        core.diff_check("a", &mut check, |_| Ok(facts(3)))
+            .unwrap()
+            .pin()["indexRevision"],
+        3
     );
     assert_eq!(core.diff_check_evaluations_for_tests(), 5);
 }
@@ -2375,7 +2388,7 @@ fn a_second_reader_waits_for_the_running_rules_diff_evaluation() {
                 release_rx
                     .recv_timeout(crate::testing::HANG_BACKSTOP)
                     .unwrap();
-                Ok(json!("first"))
+                Ok(facts(10))
             })
         });
         started.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
@@ -2407,7 +2420,7 @@ fn a_second_reader_waits_for_the_running_rules_diff_evaluation() {
                 release_rx
                     .recv_timeout(crate::testing::HANG_BACKSTOP)
                     .unwrap();
-                Ok(json!("b"))
+                Ok(facts(20))
             })
         });
         started.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
@@ -2416,6 +2429,6 @@ fn a_second_reader_waits_for_the_running_rules_diff_evaluation() {
         });
         assert_eq!(stopped.unwrap_err().to_string(), "deadline_exceeded");
         release.send(()).unwrap();
-        assert_eq!(*first.join().unwrap().unwrap(), json!("b"));
+        assert_eq!(first.join().unwrap().unwrap().pin()["indexRevision"], 20);
     });
 }
