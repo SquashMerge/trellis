@@ -1413,11 +1413,12 @@ impl<'a> JoinStore for StagedSide<'a> {
             return Ok(unread);
         }
         self.charge(1)?;
-        let [oversized, not_utf8] = crate::skipped_source::placeholder_hashes(language);
+        let [oversized, not_utf8, non_regular] =
+            crate::skipped_source::placeholder_hashes(language);
         let unread = exists(
             self.ctx.conn,
-            "SELECT 1 FROM nat_docs WHERE rev=?1 AND language=?2 AND content_hash IN (?3,?4) LIMIT 1",
-            &[&self.rev, &language, &oversized, &not_utf8],
+            "SELECT 1 FROM nat_docs WHERE rev=?1 AND language=?2 AND content_hash IN (?3,?4,?5) LIMIT 1",
+            &[&self.rev, &language, &oversized, &not_utf8, &non_regular],
         )? || exists(
             self.ctx.conn,
             "SELECT 1 FROM documents d JOIN sources s ON s.ord=d.source_ord WHERE d.capped IN (?1,?2) AND s.language=?3 LIMIT 1",
@@ -2191,16 +2192,17 @@ impl StagedJoin<'_> {
         }
         for language in &self.producer.languages {
             let language = language.as_str();
-            let [oversized, not_utf8] = crate::skipped_source::placeholder_hashes(language);
+            let [oversized, not_utf8, non_regular] =
+                crate::skipped_source::placeholder_hashes(language);
             if exists(
                 conn,
                 "SELECT 1 FROM sources s LEFT JOIN coverage v ON v.source_ord=s.ord \
-                 WHERE s.language=?1 AND s.content_hash IN (?2,?3) AND COALESCE(v.inherited,0)=0 LIMIT 1",
-                &[&language, &oversized, &not_utf8],
+                 WHERE s.language=?1 AND s.content_hash IN (?2,?3,?4) AND COALESCE(v.inherited,0)=0 LIMIT 1",
+                &[&language, &oversized, &not_utf8, &non_regular],
             )? || exists(
                 conn,
-                "SELECT 1 FROM base_documents b WHERE b.language=?1 AND b.content_hash IN (?2,?3) LIMIT 1",
-                &[&language, &oversized, &not_utf8],
+                "SELECT 1 FROM base_documents b WHERE b.language=?1 AND b.content_hash IN (?2,?3,?4) LIMIT 1",
+                &[&language, &oversized, &not_utf8, &non_regular],
             )? {
                 return Ok(true);
             }

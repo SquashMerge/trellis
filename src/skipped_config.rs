@@ -36,6 +36,17 @@ pub const CONFIG_INPUT_MAX_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const PLACEHOLDER: &[u8] =
     b"\x01 Trellis did not read this file: it is larger than the config input cap.\n";
 
+/// The bytes recorded for a non-regular ignore entry. They are never parsed as rules.
+pub(crate) const NON_REGULAR_IGNORE_PLACEHOLDER: &[u8] =
+    b"\x01 Trellis did not read this ignore file: it is not a regular file.\n";
+
+pub(crate) const NON_REGULAR_IGNORE_DIAGNOSTIC_CODE: &str = "ignore-file-not-regular";
+
+pub(crate) fn non_regular_ignore_placeholder_hash() -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(NON_REGULAR_IGNORE_PLACEHOLDER))
+}
+
 /// The status diagnostic code of a skipped config input.
 pub const DIAGNOSTIC_CODE: &str = "config-input-oversized";
 

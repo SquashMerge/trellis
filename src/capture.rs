@@ -86,6 +86,8 @@ fn stamp(meta: &fs::Metadata) -> Stamp {
             1
         } else if meta.is_file() {
             2
+        } else if meta.is_symlink() {
+            4
         } else {
             3
         },
@@ -156,11 +158,10 @@ fn regular_read(
     cancel: &CancelFlag,
     operations: Option<&mut SourceOperations>,
 ) -> Result<Vec<u8>> {
-    ensure!(
-        expected.kind == 2 && expected.len <= cap,
-        "unsafe or oversized input: {}",
-        path.display()
-    );
+    if expected.kind != 2 {
+        return Err(unsupported_input(path));
+    }
+    ensure!(expected.len <= cap, "oversized input: {}", path.display());
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -246,15 +247,45 @@ fn input_over_cap(path: &Path) -> anyhow::Error {
     .context(format!("oversized input: {}", path.display()))
 }
 
+fn unsupported_input(path: &Path) -> anyhow::Error {
+    anyhow::Error::from(crate::store::requests::TypedFailure {
+        code: "index_failed",
+        detail: "unsupported input type".to_owned(),
+    })
+    .context(format!("expected a regular file at {path:?}"))
+}
+
+/// Rules contents are read by rules queries, not fingerprinted as a native build input.
+/// Still refuse an unsupported rules entry during capture, without reading through it.
+fn check_rules_input_type(root: &Path) -> Result<()> {
+    let path = root.join(crate::rules::RULES_PATH);
+    let parent = path.parent().context("missing rules directory")?;
+    if let Some(item) = metadata(parent)? {
+        if item.kind != 1 {
+            return Err(unsupported_input(parent));
+        }
+        if metadata(&path)?.is_some_and(|item| item.kind != 2) {
+            return Err(unsupported_input(&path));
+        }
+    }
+    Ok(())
+}
+
 /// Where an input over its cap goes: `None` fails the capture; a config input is instead
 /// admitted unread, with the placeholder as its bytes, and recorded here (#581).
 type SkippedInputs<'a> = Option<&'a mut BTreeSet<PathBuf>>;
+
+enum NonRegularInput {
+    Refuse,
+    IgnoreDrift,
+}
 
 #[allow(clippy::too_many_arguments)] // The capture's admission maps, threaded through.
 fn admit_input(
     path: PathBuf,
     cap: u64,
     skipped: SkippedInputs<'_>,
+    non_regular: NonRegularInput,
     cancel: &CancelFlag,
     source_identities: &BTreeSet<(u64, u64)>,
     identities: &mut BTreeMap<(u64, u64), PathBuf>,
@@ -265,7 +296,12 @@ fn admit_input(
     let bytes = match &state {
         None => None,
         Some(item) => {
-            ensure!(item.kind == 2, "unsafe input: {}", path.display());
+            if item.kind != 2 {
+                return Err(match non_regular {
+                    NonRegularInput::Refuse => unsupported_input(&path),
+                    NonRegularInput::IgnoreDrift => SourceInputDrift("ignore input drift").into(),
+                });
+            }
             let unread = item.len > cap && skipped.is_some();
             if item.len > cap && !unread {
                 return Err(input_over_cap(&path));
@@ -364,12 +400,12 @@ pub(crate) fn project_config_input(root: &Path, path: &Path) -> bool {
         .is_some_and(is_project_config_name)
         && path.starts_with(root)
 }
-/// The workspace inventory and its sources, the ignore files the walk left unread because
-/// they are over their cap, and the `tsconfig.<name>.json` files it met (#1511).
+/// The workspace inventory and its sources, the stamps of ignore files left unread,
+/// and the `tsconfig.<name>.json` files the walk met (#1511).
 type Walked = (
     BTreeMap<PathBuf, Stamp>,
     Vec<PathBuf>,
-    BTreeSet<PathBuf>,
+    BTreeMap<PathBuf, Stamp>,
     Vec<PathBuf>,
 );
 
@@ -378,7 +414,8 @@ type Walked = (
 /// - a regular file within the cap is read through the bounded no-follow reader;
 /// - a regular file over the cap is never read, and matches nothing (owner ruling
 ///   2026-11-07): the directory is still walked under the remaining rules;
-/// - a non-regular file (a symlink or a FIFO) is never opened, and admission refuses it.
+/// - a non-regular entry (including a symlink or FIFO) is never opened and also matches
+///   nothing (#1607).
 ///
 /// As in the walker, a line that is not a valid glob is dropped, a non-UTF-8 line ends its
 /// file, and an unreadable file has no rules; admission reports the read failure. Matching
@@ -391,7 +428,7 @@ struct IgnoreRules {
     cancel: CancelFlag,
     /// Per directory, its `.ignore` then its `.gitignore` matcher.
     dirs: HashMap<PathBuf, [ignore::gitignore::Gitignore; 2]>,
-    oversized: BTreeSet<PathBuf>,
+    unread: BTreeMap<PathBuf, Stamp>,
 }
 
 impl IgnoreRules {
@@ -403,10 +440,10 @@ impl IgnoreRules {
             let path = dir.join(name);
             let mut builder = ignore::gitignore::GitignoreBuilder::new(dir);
             match metadata(&path) {
-                Ok(Some(item)) if item.kind == 2 && item.len > self.cap => {
-                    self.oversized.insert(path);
+                Ok(Some(item)) if item.kind != 2 || item.len > self.cap => {
+                    self.unread.insert(path, item);
                 }
-                Ok(Some(item)) if item.kind == 2 => {
+                Ok(Some(item)) => {
                     if let Ok(bytes) = regular_read(&path, self.cap, &item, &self.cancel, None) {
                         use std::io::BufRead;
                         for (index, line) in std::io::Cursor::new(bytes).lines().enumerate() {
@@ -484,7 +521,7 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
         cap: ignore_cap,
         cancel: cancel.clone(),
         dirs: HashMap::new(),
-        oversized: BTreeSet::new(),
+        unread: BTreeMap::new(),
     }));
     let filter_rules = rules.clone();
     let mut builder = ignore::WalkBuilder::new(root);
@@ -527,11 +564,20 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
             continue;
         }
         if kind.is_dir() || source(path) {
+            #[cfg(test)]
+            if !kind.is_dir() {
+                source_read_hook(path, "walk");
+            }
             let item = metadata(path)?.context("walk entry disappeared")?;
             if kind.is_dir() {
                 ensure!(item.kind == 1, "directory changed: {}", path.display());
             } else {
-                ensure!(item.kind == 2, "unsafe source: {}", path.display());
+                // A changed entry must be walked again to apply the type policy
+                // to a consistent snapshot. In particular a replacement symlink
+                // must not enter the inventory as an unread source.
+                if item.kind == 4 || item.kind == 1 || (item.kind == 2) != kind.is_file() {
+                    return Err(SourceInputDrift("source type drift during walk").into());
+                }
                 sources.push(path.to_owned());
             }
             inventory.insert(path.to_owned(), item);
@@ -550,7 +596,7 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
     }
     sources.sort();
     // A directory with no admitted entry was never asked about; its ignore files are
-    // stat-checked here so an oversized one is still reported.
+    // stat-checked here so an unread one is still reported.
     let mut rules = rules.lock().unwrap();
     for dir in inventory
         .iter()
@@ -559,9 +605,9 @@ fn walk(root: &Path, ignore_cap: u64, cancel: &CancelFlag) -> Result<Walked> {
     {
         rules.load(dir);
     }
-    let oversized = std::mem::take(&mut rules.oversized);
+    let unread = std::mem::take(&mut rules.unread);
     project_configs.sort();
-    Ok((inventory, sources, oversized, project_configs))
+    Ok((inventory, sources, unread, project_configs))
 }
 
 /// The languages of the sources an index capture of `root` would admit, by the same
@@ -748,7 +794,7 @@ pub struct Capture {
     executable_digest: String,
     running_executable: Option<Arc<RunningExecutable>>,
     input_bytes: BTreeMap<PathBuf, Option<Arc<[u8]>>>,
-    /// Config inputs over their cap, admitted unread with the placeholder as their bytes.
+    /// Oversized config inputs and non-regular ignore inputs admitted unread.
     skipped_inputs: BTreeSet<PathBuf>,
     /// The ignore-file cap the walk used; verification re-walks with it (#586).
     ignore_cap: u64,
@@ -792,6 +838,7 @@ impl Capture {
             "workspace root is not a real directory"
         );
         let root = fs::canonicalize(&options.workspace_root)?;
+        check_rules_input_type(&root)?;
         // Config and ignore inputs are read for facts and admission rules, not as source, so
         // they have their own cap, not --max-file-bytes (owner ruling 2026-11-01, #581; #586).
         let config_cap = options
@@ -809,7 +856,10 @@ impl Capture {
         let mut input_identities = BTreeMap::new();
         for path in &sources {
             let item = inventory.get(path).context("missing source inventory")?;
-            if let Some(key) = identity(item) {
+            // Unread special files have no captured bytes to alias.
+            if item.kind == 2
+                && let Some(key) = identity(item)
+            {
                 ensure!(
                     source_identities.insert(key),
                     "duplicate source identity: {}",
@@ -823,6 +873,7 @@ impl Capture {
                 root.join(name),
                 config_cap,
                 Some(&mut skipped_inputs),
+                NonRegularInput::Refuse,
                 cancel,
                 &source_identities,
                 &mut input_identities,
@@ -836,32 +887,43 @@ impl Capture {
             .map(|(p, _)| p)
         {
             for name in [".gitignore", ".ignore"] {
-                admit_input(
-                    dir.join(name),
-                    config_cap,
-                    Some(&mut skipped_inputs),
-                    cancel,
-                    &source_identities,
-                    &mut input_identities,
-                    &mut inputs,
-                    &mut input_bytes,
-                )?;
+                check(cancel)?;
+                let path = dir.join(name);
+                if let Some(observed) = unread_ignores.get(&path).filter(|item| item.kind != 2) {
+                    if metadata(&path)?.as_ref() != Some(observed) {
+                        return Err(SourceInputDrift("ignore input drift").into());
+                    }
+                    skipped_inputs.insert(path.clone());
+                    inputs.insert(path.clone(), Some(observed.clone()));
+                    input_bytes.insert(
+                        path,
+                        Some(Arc::from(
+                            crate::skipped_config::NON_REGULAR_IGNORE_PLACEHOLDER,
+                        )),
+                    );
+                } else {
+                    admit_input(
+                        path.clone(),
+                        config_cap,
+                        Some(&mut skipped_inputs),
+                        // A non-regular entry was not observed by the walk. Classify
+                        // the same stat that guards the open as drift, not refusal.
+                        NonRegularInput::IgnoreDrift,
+                        cancel,
+                        &source_identities,
+                        &mut input_identities,
+                        &mut inputs,
+                        &mut input_bytes,
+                    )?;
+                    if skipped_inputs.contains(&path) != unread_ignores.contains_key(&path)
+                        || unread_ignores
+                            .get(&path)
+                            .is_some_and(|item| inputs[&path].as_ref() != Some(item))
+                    {
+                        return Err(SourceInputDrift("ignore input drift").into());
+                    }
+                }
             }
-        }
-        // An ignore file is admitted unread exactly when the walk left it unread; otherwise it
-        // changed between the two stats.
-        let skipped_ignores: BTreeSet<_> = skipped_inputs
-            .iter()
-            .filter(|path| {
-                matches!(
-                    path.file_name().and_then(|name| name.to_str()),
-                    Some(".gitignore" | ".ignore")
-                )
-            })
-            .cloned()
-            .collect();
-        if skipped_ignores != unread_ignores {
-            return Err(SourceInputDrift("ignore input drift").into());
         }
         // scip-typescript names a module relative to the nearest package.json directory, so
         // nested package roots of JavaScript sources are admitted beside the root inputs
@@ -881,6 +943,7 @@ impl Capture {
                 path,
                 config_cap,
                 Some(&mut skipped_inputs),
+                NonRegularInput::Refuse,
                 cancel,
                 &source_identities,
                 &mut input_identities,
@@ -903,6 +966,7 @@ impl Capture {
                 path,
                 config_cap,
                 Some(&mut skipped_inputs),
+                NonRegularInput::Refuse,
                 cancel,
                 &source_identities,
                 &mut input_identities,
@@ -925,6 +989,7 @@ impl Capture {
                 exe.clone(),
                 EXECUTABLE_MAX_BYTES,
                 None,
+                NonRegularInput::Refuse,
                 cancel,
                 &source_identities,
                 &mut input_identities,
@@ -964,10 +1029,13 @@ impl Capture {
                 .context("source absent from inventory")?;
             let mut counts = SourceOperations::default();
             let language = language_of_path(path).context("unsupported source extension")?;
-            // One source past the per-file cap, or not UTF-8, is admitted unread rather than
-            // failing the capture (#576): its text is the placeholder that marks it skipped.
+            // Keep unsupported source entries as coverage gaps, like oversized or non-UTF-8
+            // sources (#576). Their absence from the evidence cannot prove a binding absent.
             let cap = options.max_file_bytes.min(256 * 1024 * 1024);
-            let text = if state.len > cap {
+            let non_regular = state.kind == 3;
+            let text = if non_regular {
+                skipped_source::placeholder(language, Skip::NonRegular)
+            } else if state.len > cap {
                 skipped_source::placeholder(language, Skip::Oversized)
             } else {
                 let bytes = regular_read(path, cap, state, cancel, Some(&mut counts))?;
@@ -979,11 +1047,16 @@ impl Capture {
                 String::from_utf8(bytes)
                     .unwrap_or_else(|_| skipped_source::placeholder(language, Skip::NotUtf8))
             };
-            let rel = path
-                .strip_prefix(&root)?
-                .to_str()
-                .context("non-UTF8 source path")?
-                .replace('\\', "/");
+            let relative = path.strip_prefix(&root)?.to_str();
+            let rel = if non_regular {
+                // A skipped candidate still needs a representable document path.
+                relative
+                    .filter(|path| !path.contains('\\'))
+                    .ok_or_else(|| unsupported_input(path))?
+            } else {
+                relative.context("non-UTF8 source path")?
+            }
+            .replace('\\', "/");
             let digest = hash(text.as_bytes());
             counts.hashes += 1;
             source_operations.insert(rel.clone(), counts);
@@ -1061,12 +1134,18 @@ impl Capture {
             metadata(&self.admission_root)?.as_ref() == Some(&self.root_stamp),
             "workspace root drift"
         );
-        let (inventory, _, _, _) = walk(&self.root, self.ignore_cap, cancel)?;
+        check_rules_input_type(&self.root)?;
+        let (inventory, _, unread_ignores, _) = walk(&self.root, self.ignore_cap, cancel)?;
         if inventory != self.inventory {
             return Err(WorkspaceInventoryDrift.into());
         }
         for (path, expected) in &self.inputs {
             check(cancel)?;
+            if unread_ignores.get(path).is_some_and(|item| {
+                !self.skipped_inputs.contains(path) || expected.as_ref() != Some(item)
+            }) {
+                return Err(SourceInputDrift("ignore input drift").into());
+            }
             if path == &self.executable_path
                 && let Some(image) = self.running_executable.as_ref()
             {
@@ -1188,9 +1267,8 @@ impl Capture {
                 }
                 (Some(stat), Some(bytes)) => {
                     ensure!(
-                        stat.kind == 2
-                            && (stat.len == bytes.len() as u64
-                                || self.skipped_inputs.contains(path)),
+                        (stat.kind == 2 && stat.len == bytes.len() as u64)
+                            || self.skipped_inputs.contains(path),
                         "malformed admitted native input"
                     );
                     Some(if path == &self.executable_path {
@@ -1591,10 +1669,133 @@ mod tests {
         capture.verify(&cancel).unwrap();
     }
 
-    /// #586: the walk reads ignore files itself, so it never opens a non-regular one. A FIFO
-    /// `.gitignore` used to block the walker's open; it is now refused at admission.
+    #[cfg(unix)]
     #[test]
-    fn a_fifo_ignore_file_is_refused_without_being_opened() {
+    fn an_ignore_file_linked_after_rules_load_is_typed_drift() {
+        for (relative, was_regular) in [(".gitignore", true), ("sub/.ignore", false)] {
+            let workspace = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(workspace.path()).unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let binary = outside.path().join("extractor");
+            let target = outside.path().join("target");
+            fs::write(&binary, b"binary").unwrap();
+            fs::write(&target, b"a.js\n").unwrap();
+            fs::create_dir(root.join("sub")).unwrap();
+            let ignore = root.join(relative);
+            let source = ignore.with_file_name("a.js");
+            fs::write(&source, "function a() {}\n").unwrap();
+            if was_regular {
+                fs::write(&ignore, "# no exclusions\n").unwrap();
+            }
+            let options = IndexOptions::new(root);
+            let cancel = CancelFlag::default();
+            let link = ignore.clone();
+            let error = with_source_read_hook(
+                move |input, phase| {
+                    if input == source && phase == "walk" {
+                        if was_regular {
+                            fs::remove_file(&link).unwrap();
+                        }
+                        std::os::unix::fs::symlink(&target, &link).unwrap();
+                    }
+                },
+                || Capture::admit_with_executable(&options, &cancel, &|_| {}, binary.clone()),
+            )
+            .err()
+            .expect("a newly non-regular ignore input must invalidate the capture");
+            assert_eq!(
+                error
+                    .downcast_ref::<SourceInputDrift>()
+                    .map(|drift| drift.0),
+                Some("ignore input drift"),
+                "{relative}: {error:#}"
+            );
+
+            let capture =
+                Capture::admit_with_executable(&options, &cancel, &|_| {}, binary).unwrap();
+            assert_eq!(capture.files.len(), 1, "linked rules must not apply");
+            assert_eq!(
+                capture.bytes(&ignore),
+                Some(crate::skipped_config::NON_REGULAR_IGNORE_PLACEHOLDER)
+            );
+            capture.verify(&cancel).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_root_config_inputs_are_typed_failures_before_open() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(workspace.path()).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let binary = outside.path().join("extractor");
+        let target = outside.path().join("target");
+        fs::write(&binary, b"binary").unwrap();
+        fs::write(&target, b"a.js\n").unwrap();
+        fs::write(root.join("a.js"), "function a() {}\n").unwrap();
+        let mut options = IndexOptions::new(root.clone());
+        let cancel = CancelFlag::default();
+        fs::create_dir(root.join(".trellis")).unwrap();
+        for relative in [crate::rules::RULES_PATH, "package.json"] {
+            let path = root.join(relative);
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            let link = path.clone();
+            with_source_read_hook(
+                move |input, phase| {
+                    assert!(input != link || phase != "open", "opened {input:?}");
+                },
+                || {
+                    // In particular, a long link must not be admitted through the
+                    // oversized-input path.
+                    for cap in [1, 1024] {
+                        options.max_config_bytes = cap;
+                        let error = Capture::admit_with_executable(
+                            &options,
+                            &cancel,
+                            &|_| {},
+                            binary.clone(),
+                        )
+                        .err()
+                        .expect("a symlink in an admission role must be refused");
+                        assert_unsupported_input(&error, &path);
+                    }
+                },
+            );
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_reader_refuses_nonregular_stamp_before_open() {
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("input");
+        std::os::unix::fs::symlink("target", &path).unwrap();
+        let stamp = metadata(&path).unwrap().unwrap();
+        let error = with_source_read_hook(
+            |input, phase| assert_ne!(phase, "open", "opened {input:?}"),
+            || regular_read(&path, 1024, &stamp, &CancelFlag::default(), None),
+        )
+        .unwrap_err();
+        assert_unsupported_input(&error, &path);
+    }
+
+    fn assert_unsupported_input(error: &anyhow::Error, path: &Path) {
+        use crate::store::requests::{RequestKind, stored_failure};
+        assert_eq!(
+            stored_failure(RequestKind::Index, error),
+            "index_failed: unsupported input type"
+        );
+        assert!(
+            format!("{error:#}").contains(&format!("{path:?}")),
+            "{error:#}"
+        );
+    }
+
+    /// #586: the walk reads ignore files itself, so it never opens a non-regular one. A FIFO
+    /// `.gitignore` must not block capture and must be kept as an unread observation.
+    #[test]
+    fn a_fifo_ignore_file_is_admitted_without_being_opened() {
         let workspace = tempfile::tempdir().unwrap();
         let exe = tempfile::tempdir().unwrap();
         let binary = exe.path().join("extractor");
@@ -1607,16 +1808,69 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let cancel = Arc::new(AtomicBool::new(false));
-            let refused = Capture::admit_with_executable(&options, &cancel, &|_| {}, binary)
-                .err()
-                .map(|error| format!("{error:#}"));
-            let _ = sender.send(refused);
+            let capture = Capture::admit_with_executable(&options, &cancel, &|_| {}, binary);
+            let _ = sender.send(capture);
         });
-        let refused = receiver
+        let capture = receiver
             .recv_timeout(std::time::Duration::from_secs(60))
             .expect("capture blocked on a FIFO ignore file")
-            .expect("a FIFO ignore file must be refused");
-        assert!(refused.contains("unsafe input"), "{refused}");
+            .expect("a FIFO ignore file must not block admission");
+        let fifo = fs::canonicalize(workspace.path())
+            .unwrap()
+            .join(".gitignore");
+        assert_eq!(
+            capture.bytes(&fifo),
+            Some(crate::skipped_config::NON_REGULAR_IGNORE_PLACEHOLDER)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_replaced_during_walk_is_typed_drift() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(workspace.path()).unwrap();
+        let path = root.join("a.js");
+        fs::write(&path, "function a() {}\n").unwrap();
+        let error = with_source_read_hook(
+            move |input, phase| {
+                if input == path && phase == "walk" {
+                    fs::remove_file(input).unwrap();
+                    std::os::unix::fs::symlink("missing", input).unwrap();
+                }
+            },
+            || walk(&root, 1024, &CancelFlag::default()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<SourceInputDrift>().unwrap().0,
+            "source type drift during walk"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonregular_source_with_backslash_path_is_refused_after_regular_one_indexes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let exe = tempfile::tempdir().unwrap();
+        let binary = exe.path().join("extractor");
+        fs::write(&binary, b"binary").unwrap();
+        let root = fs::canonicalize(workspace.path()).unwrap();
+        let path = root.join("a\\b.js");
+        let options = IndexOptions::new(root);
+        let admit = || {
+            Capture::admit_with_executable(
+                &options,
+                &CancelFlag::default(),
+                &|_| {},
+                binary.clone(),
+            )
+        };
+        fs::write(&path, "function a() {}\n").unwrap();
+        assert_eq!(admit().unwrap().files[0].path, "a/b.js");
+        fs::remove_file(&path).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert_unsupported_input(&admit().err().expect("unrepresentable FIFO"), &path);
     }
 
     /// #582: an input over its cap that is not admitted unread fails as the typed
@@ -1641,6 +1895,7 @@ mod tests {
                     path.clone(),
                     256,
                     None,
+                    NonRegularInput::Refuse,
                     &Arc::new(AtomicBool::new(false)),
                     &BTreeSet::new(),
                     &mut identities,

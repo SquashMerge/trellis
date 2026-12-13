@@ -290,7 +290,8 @@ Caps: 2 MiB per source by default (`--max-file-bytes`, up to 16 MiB through the 
 `--max-file-bytes`, or one that isn't UTF-8, is skipped with a diagnostic, and the rest of the
 checkout indexes (#576): it isn't read, its stored source is a short placeholder that says why,
 it publishes as below with a `native-coverage-partial` status diagnostic, and a reference or rules
-read names it in `partialFiles` with reason `oversized` or `not_utf8`. It could declare
+read names it in `partialFiles` with reason `oversized` or `not_utf8`. The [#1607 amendment](amendments/local-topology/1607-unsupported-index-inputs.md) adds `non_regular` for
+unsupported non-regular sources, with a located `source-input-not-regular` diagnostic. It could declare
 anything, so it proves no binding absent, as for a file with a syntax error; for Java that leaves
 every package of its source set unknown. A SCIP artifact that names it is admitted with no
 claims for it, and while a source of a language is unread, a symbol the artifact never defines
@@ -314,7 +315,9 @@ treated as absent: its directory, the root included, is indexed under the remain
 rules, and status shows an `ignore-file-oversized` diagnostic for it (owner ruling 2026-11-07).
 Its rules apply again once it shrinks back under the cap. Trellis reads ignore files itself,
 through the same bounded no-follow reader as sources; a symlinked or other non-regular ignore
-file is never opened and still fails the index. Syntax past 128
+entry is never opened or applied, and status names its relative path with `ignore-file-not-regular` (#1607).
+Linked or non-regular root configuration, including `.trellis/rules.toml`, still fails capture
+with `index_failed: unsupported input type`. Syntax past 128
 levels or 1,000,000 visits is a per-file coverage gap (#554). So is a file whose evidence exceeds a selected read's budgets: 16
 rows per source byte in a table, at most 1,000,000, and 64 bytes per source byte plus 256 KiB of
 native rows, the same of graph rows and the same of class rows (#564). So is a Rust source whose
@@ -331,6 +334,8 @@ whole-checkout read never spends on one file what indexing refused (#1300). It p
 and nothing that would make a read refuse it. A class row past its budget loses its last
 members and is marked truncated, and a file whose class extraction would pass 64 MiB keeps no
 classes. Aggregate limits fail without publishing. These are guardrails, not a proven hostile-input resource sandbox.
+
+*Proposed amendment: [typed outcomes for unsupported index inputs](amendments/local-topology/1607-unsupported-index-inputs.md).*
 
 | Method | Path | Response / behavior |
 | --- | --- | --- |

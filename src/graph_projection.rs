@@ -8,6 +8,23 @@ use crate::{model::*, native_records};
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, sync::atomic::Ordering};
 
+pub(crate) fn coverage_diagnostic(path: &str, message: Option<&str>) -> Diagnostic {
+    use crate::skipped_source::{NON_REGULAR_DIAGNOSTIC_CODE, Skip};
+    let message = message.unwrap_or("Native extraction is incomplete");
+    let code = if message == Skip::NonRegular.diagnostic() {
+        NON_REGULAR_DIAGNOSTIC_CODE
+    } else if message.contains("parser recovered") {
+        "parse-error"
+    } else {
+        "native-coverage-partial"
+    };
+    Diagnostic {
+        path: Some(path.to_owned()),
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
 /// Byte offsets where each line starts, built once per file so every range maps by binary
 /// search instead of rescanning the file prefix (#86).
 struct LineIndex(Vec<usize>);
@@ -360,26 +377,11 @@ pub(crate) fn validate_native_graph_records(
     let mut diagnostics = Vec::new();
     for c in &native.coverage {
         if c.state != "complete" {
-            let recovered = c
-                .diagnostic
-                .as_deref()
-                .is_some_and(|d| d.contains("parser recovered"));
-            if recovered {
+            let diagnostic = coverage_diagnostic(&c.document_path, c.diagnostic.as_deref());
+            if diagnostic.code == "parse-error" {
                 stats.parse_error_files += 1;
             }
-            diagnostics.push(Diagnostic {
-                path: Some(c.document_path.clone()),
-                code: if recovered {
-                    "parse-error"
-                } else {
-                    "native-coverage-partial"
-                }
-                .into(),
-                message: c
-                    .diagnostic
-                    .clone()
-                    .unwrap_or_else(|| "Native extraction is incomplete".into()),
-            });
+            diagnostics.push(diagnostic);
         }
     }
     ensure!(
