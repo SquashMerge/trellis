@@ -127,6 +127,56 @@ async fn explore_module_path_miss_fails_with_candidates_in_its_text() {
     }
 }
 
+/// A module path reaches an item only through modules. A function-local item, or one under
+/// an impl, shares a lexical stable key with that spelling but no path reaches it: rustc
+/// rejects `crate::outer::local` (E0433) and reads `crate::shared::item` as the module's
+/// item only. Their file-qualified stable keys still resolve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_module_path_reaches_items_only_through_modules() {
+    let checkout = Checkout::with_files(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"srv\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "mod shared { pub fn item() {} }\nfn shared() { fn item() {} item(); }\n\
+             fn outer() { fn local() {} local(); }\npub struct S;\nimpl S { pub fn measure() {} }\n",
+        ),
+    ])
+    .await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for target in ["crate::outer::local", "outer::local", "crate::S::measure"] {
+        let answer = session.explore(json!({"schemaVersion":1,"target":target}));
+        assert_eq!(answer["error"]["code"], "not_found", "{target}: {answer}");
+        assert_ne!(
+            answer["error"]["candidates"],
+            json!([]),
+            "{target}: {answer}"
+        );
+    }
+    for target in ["crate::shared::item", "shared::item"] {
+        let answer =
+            session.explore(json!({"schemaVersion":1,"target":target,"aspects":["declaration"]}));
+        success(&answer);
+        assert_eq!(
+            answer["data"]["resolved"]["lookupKey"], "src/lib.rs::shared::item",
+            "{target}: {answer}"
+        );
+        let declaration = &rows(section(&answer, "declaration"), "declaration")[0];
+        assert_eq!(declaration["value"]["lines"]["start"], 1, "{answer}");
+    }
+    for key in ["src/lib.rs::outer::local", "src/lib.rs::S::measure"] {
+        let answer = session.explore(json!({"schemaVersion":1,"target":key}));
+        success(&answer);
+        assert_eq!(answer["data"]["resolved"]["lookupKey"], key, "{answer}");
+    }
+    // The literal stable key is lexical: it names both `item`s.
+    let both = session.explore(json!({"schemaVersion":1,"target":"src/lib.rs::shared::item"}));
+    success(&both);
+    assert_eq!(lookup_keys(&both).len(), 2, "{both}");
+}
+
 /// Each compact caller row carries `callerLookupKey`: its caller's stable key, or the syntax
 /// ID when it has none. Passed back to Explore, it resolves that very caller.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1559,6 +1559,22 @@ fn failure_text_carries_lookup_candidates_within_the_summary_bound() {
         crowded.ends_with(" (+4 more in structuredContent)"),
         "{crowded}"
     );
+    // A valid 254-byte selector whose JSON escaping alone overflows the room is counted, not
+    // cut.
+    let quoted = format!("src/{}.rs", "\"".repeat(247));
+    assert_eq!(quoted.len(), 254);
+    for (count, notice) in [
+        (1, "; 1 candidate omitted (see structuredContent)"),
+        (2, "; 2 candidates omitted (see structuredContent)"),
+    ] {
+        let mut overflowing = plain.clone();
+        overflowing["error"]["candidates"] =
+            json!(vec![json!({"kind":"file","target":quoted}); count]);
+        assert_eq!(
+            text(&overflowing),
+            format!("{name} failed: not_found: Not found{notice}")
+        );
+    }
 
     let mut unsupported = failure(&id, "unsupported_target");
     unsupported["error"]["message"] =

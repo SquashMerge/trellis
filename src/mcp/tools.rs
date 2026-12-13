@@ -1408,12 +1408,21 @@ fn failure_text(name: &str, error: &Value) -> String {
             candidates[..shown].join(", ")
         )
     };
-    // Candidates are ranked, so keep the longest prefix that fits.
+    // Candidates are ranked, so keep the longest prefix that fits. When not even the first
+    // fits, still say how many there are rather than cutting a selector.
     if let Some(shown) = (1..=candidates.len())
         .rev()
         .find(|&shown| text.len() + line(shown).len() + alternative.len() <= SUMMARY_BYTES)
     {
         text.push_str(&line(shown));
+    } else if !candidates.is_empty() {
+        let count = match candidates.len() {
+            1 => "; 1 candidate omitted (see structuredContent)".to_owned(),
+            count => format!("; {count} candidates omitted (see structuredContent)"),
+        };
+        if text.len() + count.len() + alternative.len() <= SUMMARY_BYTES {
+            text.push_str(&count);
+        }
     }
     text.push_str(&alternative);
     text

@@ -17,11 +17,14 @@ A client can surface only the text of a failed call: code mode throws it and dro
 
 - `; candidates (kind, target): ` and the longest leading run of `error.candidates`
   that fits, each as its compact JSON object, joined by `, `. When some are left out it
-  ends ` (+N more in structuredContent)`.
+  ends ` (+N more in structuredContent)`. When not even the first fits (a valid
+  selector can need more than the room once JSON-escaped), the text instead says
+  `; N candidates omitted (see structuredContent)` (`1 candidate` for one). A selector
+  is never cut.
 - `; alternative (kind, target): ` and `error.alternative` as its compact JSON object.
 
 The text stays within the 512-byte summary bound: the alternative is reserved first,
-and candidates are added only while they fit. No other failure field is copied, and an
+and candidates are added only while they fit, whole. No other failure field is copied, and an
 empty candidate list adds nothing. This applies to every tool whose failure carries
 these fields; at this writing only `trellis_explore` does. `structuredContent` is
 unchanged, and the text is still not a result to decode.
@@ -40,12 +43,22 @@ root ([#1274](https://github.com/SquashMerge/trellis/issues/1274)). Such a chain
 only `mod` items without a custom path, so a document's module path is its path below
 the root's directory, without `.rs` or `/mod.rs`; a root's own module path is empty.
 For each such document whose module path is a proper prefix of the segments, the
-document path, `::` and the remaining segments form a candidate key. Inline modules
-need no special case, because stable keys spell named modules as segments. Every crate
-whose tree matches contributes; there is no crate precedence.
+document path, `::` and the remaining segments form a candidate key. Every crate whose
+tree matches contributes; there is no crate precedence.
 
-Each candidate key matches only an exact complete stable key, as a literal stable key
-would. The matches join the literal's own exhaustive symbol matches before cardinality:
+The remaining segments must also be a path through modules. A candidate key matches
+only an exact complete stable key of a declaration whose every enclosing declaration
+is a module: the file's own or an inline `mod`. So every intermediate segment names a
+proved module, file or inline, and only the final segment names an item, of any kind.
+An item inside a function, an impl, a trait, an enum or any other item scope is not
+reached by a path: `crate::outer::local` for `fn outer() { fn local() {} }` names
+nothing, and where `mod shared { fn item() {} }` and `fn shared() { fn item() {} }`
+share the stable key `src/lib.rs::shared::item`, `crate::shared::item` names only the
+module's item. Associated items such as `crate::S::method` are not followed either. Such
+a miss is `not_found` with #1639's suggestions, never a lexical guess. The literal stable
+key, which is lexical, and the syntax ID still name these declarations directly.
+
+The matches join the literal's own exhaustive symbol matches before cardinality:
 one target resolves, several return candidates only, and none is `not_found` with
 #1639's suggestions. A document no proved chain reaches, a re-export, an `extern` crate
 name or a package name as the first segment is not followed. Resolving a module path
@@ -58,9 +71,9 @@ In a compact `incoming_call` row, `callerLookupKey` replaces `callerDisplayKey`.
 the stable lookup key of the caller (the row's `ownerSyntaxId` declaration), or that
 syntax ID when the caller has no stable key. Either is an Explore symbol target, as
 `Candidate.lookupKey` is. A duplicate stable key resolves to candidates, among them the
-caller; its syntax ID always resolves to the caller. The two keys spell the same path
-and names, so a compact caller row stays about the same size, and a compact page still
-fits at least as many callers as a full-detail page. Keys are derived as `stableLookupKey` is, under the same input
+caller; its syntax ID always resolves to the caller. Its size is comparable to the
+display key's, with no guarantee: the two spell Rust impl containers differently, and
+the syntax ID fallback has its own length. Keys are derived as `stableLookupKey` is, under the same input
 bounds and typed failures, for the callers in the requested page window only.
 
 Full-detail rows are unchanged: `detail:"full"` is the opt-in, inherited

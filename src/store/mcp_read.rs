@@ -1044,7 +1044,8 @@ impl EvidenceResponse {
     }
 
     /// [`Self::mcp_resolve_native`], also matching each of `keys` exactly as a complete
-    /// stable lookup key (#1671: the keys a Rust module path spells).
+    /// stable lookup key of a declaration whose every ancestor is a module (#1671: the keys
+    /// a Rust module path spells through the proved module tree).
     pub fn mcp_resolve_native_with(
         &self,
         literal: &str,
@@ -1096,10 +1097,28 @@ impl EvidenceResponse {
                 continue;
             }
             let document_keys = self.mcp_document_lookup_keys(&selected, document, None)?;
+            let mut through_modules = BTreeSet::new();
             for (id, key) in document_keys.iter() {
                 check()?;
-                if key == literal || keys.contains(key) {
+                if key == literal {
                     hits.insert((version.clone(), id.clone()));
+                } else if keys.contains(key) {
+                    through_modules.insert(id.as_str());
+                }
+            }
+            // A module path names an item only through modules: every enclosing declaration
+            // must be the file's `module` or an inline `mod` (a Rust `namespace`), never a
+            // function, impl or other item scope, whose items no path reaches.
+            if !through_modules.is_empty() {
+                for declaration in read_native_declarations_v8(&self.db, document, None, true)? {
+                    check()?;
+                    if through_modules.contains(declaration.syntax_id.as_str())
+                        && declaration.ancestors.iter().all(|ancestor| {
+                            matches!(ancestor.kind.as_str(), "module" | "namespace")
+                        })
+                    {
+                        hits.insert((version.clone(), declaration.syntax_id));
+                    }
                 }
             }
         }
