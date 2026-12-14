@@ -153,6 +153,8 @@ Clients without their own file reader can add `--tools all` to enable `trellis_r
 symbol, file, directory, endpoint, layer or app) and returns its declaration, callers, callees,
 references, rules, endpoints or source in independently paged sections (#1584). Sections
 are compact by default; pass `detail: "full"` for proofs, provenance, coverage and bindings.
+A Rust symbol also resolves by crate-relative module path (`a::b::f` or `crate::a::b::f`), and
+each compact caller row's `callerLookupKey` can be passed back as a target (#1671).
 That set has no `trellis_workspace_describe`, which starts the first index of a cold checkout, so run
 `trellis index` once before using it on a checkout Trellis has not indexed.
 The flags can be used together. The daemon serves evidence from one selected, validated

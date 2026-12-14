@@ -360,6 +360,11 @@ impl ArchitectureCore {
         self.dependencies.order.to_vec()
     }
 
+    /// Every Rust document's proved crate root (#1274), for Rust module paths (#1671).
+    pub(crate) fn rust_crates(&self) -> &crate::references::RustCrates {
+        self.references.rust_crates()
+    }
+
     pub(crate) fn full_reference_trace(
         &self,
         limit: usize,

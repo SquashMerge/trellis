@@ -93,13 +93,16 @@ pub(crate) struct RustCrates {
     /// Each Rust document a unique, witnessed module chain reaches from one crate root, by
     /// key: that root's path, and whether that crate is proved to be of edition 2018 or later.
     roots: BTreeMap<DocumentKey, (String, bool)>,
+    /// The same chains by crate root path: the paths of the documents each root reaches,
+    /// so a module path is looked up per crate rather than scanned per document (#1671).
+    crates: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl RustCrates {
     fn new(catalogs: &Catalogs, docs: &[&DocumentInput]) -> Self {
-        Self {
-            packages: catalogs.packages.clone(),
-            roots: catalogs
+        Self::from_roots(
+            catalogs.packages.clone(),
+            catalogs
                 .rust
                 .crate_roots()
                 .into_iter()
@@ -110,6 +113,24 @@ impl RustCrates {
                     )
                 })
                 .collect(),
+        )
+    }
+
+    fn from_roots(
+        packages: external::RustPackages,
+        roots: BTreeMap<DocumentKey, (String, bool)>,
+    ) -> Self {
+        let mut crates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (document, (root, _)) in &roots {
+            crates
+                .entry(root.clone())
+                .or_default()
+                .insert(document.path.clone());
+        }
+        Self {
+            packages,
+            roots,
+            crates,
         }
     }
 
@@ -133,6 +154,75 @@ impl RustCrates {
         self.roots
             .get(document)
             .map(|(root, modern)| (root.as_str(), *modern))
+    }
+
+    /// The stable lookup keys a crate-relative Rust module path could spell (#1671). `path`
+    /// is the `::`-joined path below the crate root (`a::b::f`). For each document a proved
+    /// module chain reaches, whose module path below its crate root is a proper prefix of
+    /// `path`, the key is that document's path, `::`, and the rest of `path`. A proved chain
+    /// follows only `mod` items without a custom path, so the document of module `a::b` is
+    /// `<root directory>/a/b.rs` or `/a/b/mod.rs`, and the root itself is the empty module;
+    /// `mod` is never a segment, so `mod.rs` is only its directory's module.
+    ///
+    /// Each crate is probed one prefix at a time, from its root down, and stops at the first
+    /// prefix that names no reached file or directory, with `check` before each probe and
+    /// before anything proportional to `path`: the work is bounded by crates and the depth
+    /// of their module trees, never every reached document. Each rest of `path` is
+    /// borrowed, and a key is formatted only on a hit. Every crate whose module tree matches
+    /// contributes; the keys are compared exactly afterwards, each only in the document it
+    /// was derived for, so they come by that document's path.
+    pub(crate) fn module_path_keys(
+        &self,
+        path: &str,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<BTreeMap<String, BTreeSet<String>>> {
+        check()?;
+        let mut keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (root, reached) in &self.crates {
+            check()?;
+            if reached.contains(root) {
+                keys.entry(root.clone())
+                    .or_default()
+                    .insert(format!("{root}::{path}"));
+            }
+            let mut module = root
+                .rsplit_once('/')
+                .map_or(String::new(), |(directory, _)| directory.to_owned());
+            let mut rest = path;
+            // Each module prefix, while a segment remains after it.
+            while let Some((segment, after)) = rest.split_once("::") {
+                check()?;
+                if segment == "mod" {
+                    break;
+                }
+                if !module.is_empty() {
+                    module.push('/');
+                }
+                module.push_str(segment);
+                for file in [format!("{module}.rs"), format!("{module}/mod.rs")] {
+                    // The root's own file is its crate's empty module path, never a module.
+                    if file != *root && reached.contains(&file) {
+                        let key = format!("{file}::{after}");
+                        keys.entry(file).or_default().insert(key);
+                    }
+                }
+                // A deeper module's file is under this prefix's directory; with no reached
+                // file there, no deeper prefix can match.
+                let below = format!("{module}/");
+                if !reached
+                    .range::<str, _>((
+                        std::ops::Bound::Included(below.as_str()),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .next()
+                    .is_some_and(|next| next.starts_with(&below))
+                {
+                    break;
+                }
+                rest = after;
+            }
+        }
+        Ok(keys)
     }
 
     /// Each document's crate root and edition proof, for a canonical comparison.
@@ -3439,6 +3529,9 @@ mod historical_projection_tests;
 
 #[cfg(test)]
 mod range_index_tests;
+
+#[cfg(test)]
+mod module_path_tests;
 
 #[cfg(test)]
 mod lanes_tests;
