@@ -3,12 +3,12 @@
 - **Issue:** [#1672](https://github.com/SquashMerge/trellis/issues/1672)
 - **Owner ruling:** The owner approved building [#1672](https://github.com/SquashMerge/trellis/issues/1672) on 2026-12-13: hoist per-row constants to the section, drop IDs, ranges and fresh freshness fields from compact rows, and move reference limitations and app, layer and configuration identity to full detail, so that a `limit:50` section stays well under a host's tool-output cap.
 - **Date:** 2026-12-13
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-13 under the owner's amendment-ratification delegation (2026-11-08); it extends the owner's #1640 compact-row ruling and #1671's caller keys, and implements the owner-approved #1672 (2026-12-13), as confirmed in Prime's and Prime2's source reviews.
 - **Amends:** [#1640 default compact rows and metadata](1640-explore-compact-sections.md#default-compact-rows-and-metadata), [#1671 caller lookup keys](1671-lookup-text-module-paths.md#caller-lookup-keys), [Amendment (#665): agent-sized call graphs and call lists](../../mcp-readonly-pilot-contract.md#amendment-665-agent-sized-call-graphs-and-call-lists), [Amendment (#715): compact find and search, result-language scope rows](../../mcp-readonly-pilot-contract.md#amendment-715-compact-find-and-search-result-language-scope-rows)
 
-`toolVersion` is **64** (previously 63, [#1671](1671-lookup-text-module-paths.md)),
-because the Explore and call-graph descriptions and the call graph's output schema
-change. The tool sets, their entries and their order are unchanged.
+`toolVersion` is **65** (previously 64, [#1671](1671-lookup-text-module-paths.md)),
+because the Explore and call-graph output schemas change. Tool descriptions and
+code-mode discovery bytes are unchanged. The tool sets, their entries and their order are unchanged.
 
 In the 2026-12-13 benchmark trace a compact Explore caller row was about 980 bytes,
 mostly values every row repeated: the root target, source set, call and owner IDs,

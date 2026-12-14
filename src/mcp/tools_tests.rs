@@ -738,7 +738,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         json!(-9007199254740991_i64),
     ];
     let describe_expected = json!({"schemaVersion":1,"requestId":7,"evidenceBasis":null,"data":{
-        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":64,"schemaVersion":1,
+        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":65,"schemaVersion":1,
         "searchIndex":{"backend":null,"unavailableReason":null},
         "apps":{"state":"unavailable","items":[],"noApp":null},
         "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":4}},
@@ -1577,88 +1577,6 @@ fn explore_entry_stays_within_its_budget() {
     }
     // #1673: the advertised `data` is typed; its keys are left to the full schema.
     assert_eq!(output["properties"]["data"], json!({"type":"object"}));
-}
-
-/// #1671: a client that surfaces only a failure's text (code mode drops
-/// `structuredContent`) still gets the lookup candidates and alternative, in ranked
-/// order and within the summary bound; `structuredContent` is unchanged.
-#[test]
-fn failure_text_carries_lookup_candidates_within_the_summary_bound() {
-    let id = json!(1);
-    let name = crate::mcp::explore::NAME;
-    let text = |envelope: &Value| {
-        let tool = result(name, envelope.clone(), true);
-        assert_eq!(tool["structuredContent"], *envelope);
-        assert_eq!(tool["isError"], true);
-        let text = tool["content"][0]["text"].as_str().unwrap().to_owned();
-        assert!(text.len() <= SUMMARY_BYTES, "{} bytes: {text}", text.len());
-        text
-    };
-
-    let plain = failure(&id, "not_found");
-    assert_eq!(text(&plain), format!("{name} failed: not_found: Not found"));
-    let mut empty = plain.clone();
-    empty["error"]["candidates"] = json!([]);
-    assert_eq!(text(&empty), format!("{name} failed: not_found: Not found"));
-
-    let candidates: Vec<Value> = (0..4)
-        .map(|n| json!({"kind":"symbol","target":format!("sid:v1:{n:032x}")}))
-        .chain([json!({"kind":"file","target":"src/lib.rs"})])
-        .collect();
-    let mut found = plain.clone();
-    found["error"]["candidates"] = json!(candidates);
-    let shown = candidates
-        .iter()
-        .map(Value::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    assert_eq!(
-        text(&found),
-        format!("{name} failed: not_found: Not found; candidates (kind, target): {shown}")
-    );
-
-    // Long selectors keep the ranked prefix that fits and count the rest.
-    let long: Vec<Value> = (0..5)
-        .map(|n| json!({"kind":"file","target":format!("src/{n}/{}.rs", "p".repeat(240))}))
-        .collect();
-    let mut crowded = plain.clone();
-    crowded["error"]["candidates"] = json!(long);
-    let crowded = text(&crowded);
-    assert!(crowded.contains(&long[0].to_string()), "{crowded}");
-    assert!(!crowded.contains(&long[1].to_string()), "{crowded}");
-    assert!(
-        crowded.ends_with(" (+4 more in structuredContent)"),
-        "{crowded}"
-    );
-    // A valid 254-byte selector whose JSON escaping alone overflows the room is counted, not
-    // cut.
-    let quoted = format!("src/{}.rs", "\"".repeat(247));
-    assert_eq!(quoted.len(), 254);
-    for (count, notice) in [
-        (1, "; 1 candidate omitted (see structuredContent)"),
-        (2, "; 2 candidates omitted (see structuredContent)"),
-    ] {
-        let mut overflowing = plain.clone();
-        overflowing["error"]["candidates"] =
-            json!(vec![json!({"kind":"file","target":quoted}); count]);
-        assert_eq!(
-            text(&overflowing),
-            format!("{name} failed: not_found: Not found{notice}")
-        );
-    }
-
-    let mut unsupported = failure(&id, "unsupported_target");
-    unsupported["error"]["message"] =
-        json!("For an indexed directory, pass its path without the trailing slash");
-    unsupported["error"]["alternative"] = json!({"kind":"directory","target":"src"});
-    assert_eq!(
-        text(&unsupported),
-        format!(
-            "{name} failed: unsupported_target: For an indexed directory, pass its path \
-             without the trailing slash; alternative (kind, target): \
-             {{\"kind\":\"directory\",\"target\":\"src\"}}"
-        )
-    );
 }
 
 /// #1671: a client that surfaces only a failure's text (code mode drops
