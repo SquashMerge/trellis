@@ -79,6 +79,7 @@ impl RejoinResult {
         )
     }
 
+    #[cfg(feature = "test-support")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_covered_inventory(
         inventory: &CapturedScipInventory,
