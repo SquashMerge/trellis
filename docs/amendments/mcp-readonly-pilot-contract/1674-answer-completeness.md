@@ -165,7 +165,9 @@ the unmeasured source it could hide a site in.
 
 ## Catalog
 
-The three tools' full output schemas add the closed `Completeness` definition and the
-required `data.completeness`. Their descriptions add one sentence each. The default
-envelopes gain `completeness` as an object-typed `data` key. Explore's sections are open
-objects, so its schema is unchanged.
+Only the three tools' full output schemas change (`--full-output-schemas`). Each adds the
+closed `Completeness` definition and the required `data.completeness`, which refers to it
+and carries its explanation as the property's `description`. The tool descriptions and the
+default advertised envelopes, which name only top-level envelope fields (#1673), are
+unchanged, so code-mode discovery stays the same size. Explore's sections are open objects,
+so its schema is unchanged too.
