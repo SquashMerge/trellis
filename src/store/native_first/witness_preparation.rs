@@ -289,6 +289,18 @@ fn stage_targets(
                 target(value, count)?;
             }
         }
+        OriginalRow::ProducerReference(reference) => {
+            if let Some(owner) = reference.owner_syntax_id.as_deref() {
+                stage_target(conn, source, owner, limits, count)?;
+            }
+            stage_target(
+                conn,
+                &reference.target_document,
+                &reference.target_syntax_id,
+                limits,
+                count,
+            )?;
+        }
         OriginalRow::CallBinding(call) => {
             if let Some(value) = &call.declared_target {
                 target(value, count)?;

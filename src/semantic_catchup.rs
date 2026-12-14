@@ -88,7 +88,7 @@ struct ProducerContinuation {
     capture_join: Option<JoinContinuation>,
     /// The independent FULL rejoin the pre-commit oracle computed, for the post-commit check.
     #[cfg(feature = "test-support")]
-    oracle_full: Option<crate::semantic_records::SemanticPublication>,
+    oracle_full: Option<crate::semantic_import::RejoinResult>,
 }
 
 impl SemanticContinuation {

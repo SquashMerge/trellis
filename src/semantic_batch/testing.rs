@@ -766,6 +766,15 @@ pub fn stage_and_join_admitted(
 /// the publisher's per-document rows, with provenance and references in their global contract
 /// order (raw ID then evidence kind, and reference ID).
 pub fn staged_publication(batch: &mut AdmittedBatch) -> Result<semantic::SemanticPublication> {
+    Ok(staged_publication_with_references(batch)?.0)
+}
+
+pub fn staged_publication_with_references(
+    batch: &mut AdmittedBatch,
+) -> Result<(
+    semantic::SemanticPublication,
+    semantic::ProducerReferenceEvidence,
+)> {
     let producer = batch.producer().producer();
     let conn = batch.stage_mut().conn()?;
     let mut publication = semantic::SemanticPublication {
@@ -778,20 +787,28 @@ pub fn staged_publication(batch: &mut AdmittedBatch) -> Result<semantic::Semanti
         call_bindings: vec![],
         type_relationships: vec![],
     };
-    crate::store::staging::publication::read_documents(conn, "", &producer, &mut |document| {
-        publication.coverage.extend(document.coverage);
-        publication.provenance.extend(document.provenance);
-        publication.symbols.extend(document.symbols);
-        publication
-            .declaration_bindings
-            .extend(document.declaration_bindings);
-        publication.references.extend(document.references);
-        publication.call_bindings.extend(document.call_bindings);
-        publication
-            .type_relationships
-            .extend(document.type_relationships);
-        Ok(())
-    })?;
+    let mut references = semantic::ProducerReferenceEvidence::default();
+    crate::store::staging::publication::read_documents_with_references(
+        conn,
+        "",
+        &producer,
+        &mut |document, evidence| {
+            publication.coverage.extend(document.coverage);
+            publication.provenance.extend(document.provenance);
+            publication.symbols.extend(document.symbols);
+            publication
+                .declaration_bindings
+                .extend(document.declaration_bindings);
+            publication.references.extend(document.references);
+            publication.call_bindings.extend(document.call_bindings);
+            publication
+                .type_relationships
+                .extend(document.type_relationships);
+            references.references.extend(evidence.references);
+            references.regions.extend(evidence.regions);
+            Ok(())
+        },
+    )?;
     publication.provenance.sort_by(|a, b| {
         let raw = |row: &semantic::Provenance| {
             row.derived_from
@@ -801,7 +818,7 @@ pub fn staged_publication(batch: &mut AdmittedBatch) -> Result<semantic::Semanti
         (raw(a), a.evidence_kind).cmp(&(raw(b), b.evidence_kind))
     });
     publication.references.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(publication)
+    Ok((publication, references))
 }
 
 /// The ordered cursor queries of the staged join, for query-plan tests.

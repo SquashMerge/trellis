@@ -55,6 +55,21 @@ struct MeasuredAnchors<'a> {
 }
 
 impl<'a> MeasuredFacts<'a> {
+    pub(super) fn reference_gap(&self, anchor: &semantic::MeasuredAnchor) -> Result<ReferenceGap> {
+        let document = self
+            .documents
+            .get(&anchor.document)
+            .context("missing reference gap source")?;
+        reference_gap(
+            &self.native.revision.id,
+            document,
+            self.support
+                .get(&(anchor.document.clone(), semantic::JoinKind::Reference))
+                .copied(),
+            anchor,
+        )
+    }
+
     pub fn new(
         native: &'a native::Artifact,
         sources: &'a BTreeMap<native::DocumentKey, Vec<u8>>,
@@ -450,6 +465,47 @@ impl<'a> MeasuredFacts<'a> {
             .collect();
         (candidates, support)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReferenceGap {
+    None,
+    Contained,
+    Crossing,
+}
+
+pub(super) fn reference_gap(
+    revision: &str,
+    document: &native::Document,
+    family: Option<&native::MeasurementSupport>,
+    anchor: &semantic::MeasuredAnchor,
+) -> Result<ReferenceGap> {
+    ensure!(
+        anchor.kind == semantic::JoinKind::Reference
+            && anchor.document == document.key
+            && anchor.revision_id == revision
+            && anchor.content_hash == document.content_hash,
+        "reference gap anchor differs from the measured source version"
+    );
+    let family = family.context("missing native reference measurement family")?;
+    let span = &anchor.range;
+    if !family.available {
+        return Ok(ReferenceGap::None);
+    }
+    let mut relation = ReferenceGap::None;
+    for gap in &family.gaps {
+        if gap.range.start <= span.start && span.end <= gap.range.end {
+            return Ok(ReferenceGap::Contained);
+        }
+        if intersects(&gap.range, span) {
+            relation = ReferenceGap::Crossing;
+        }
+    }
+    Ok(relation)
+}
+
+pub(super) fn intersects(a: &native::Range, b: &native::Range) -> bool {
+    a.start < b.end && b.start < a.end
 }
 
 /// Classifies one anchor from its measured candidates. Shared by the in-memory facts and the

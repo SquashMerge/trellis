@@ -1226,6 +1226,22 @@ impl DocumentSink {
 }
 
 impl JoinSink for DocumentSink {
+    fn producer_reference(&mut self, row: super::super::join::ProducerUse) -> Result<()> {
+        use super::super::join::ProducerUse;
+        let proof = row.raw_proof();
+        anyhow::ensure!(
+            !self.facts.producer_uses.contains_key(proof),
+            "duplicate producer reference settlement"
+        );
+        self.retained.grow(sizes::sum(&[
+            sizes::map_entries::<String, ProducerUse>(1)?,
+            sizes::text(proof),
+            sizes::producer_use(&row)?,
+        ])?)?;
+        self.facts.producer_uses.insert(proof.to_owned(), row);
+        Ok(())
+    }
+
     fn symbol(&mut self, row: semantic::Symbol) -> Result<()> {
         let payload = sizes::symbol(&row)? - std::mem::size_of::<semantic::Symbol>() as u64;
         append_reserved(&mut self.facts.symbols, row, payload, &mut self.retained)

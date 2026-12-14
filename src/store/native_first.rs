@@ -158,7 +158,7 @@ pub(crate) struct PreparedSemantic {
     pub capture_witness: Option<i64>,
     /// The FULL rejoin the pre-commit oracle computed, kept for the post-commit head oracle.
     #[cfg(feature = "test-support")]
-    pub oracle_full: Option<crate::semantic_records::SemanticPublication>,
+    pub oracle_full: Option<crate::semantic_import::RejoinResult>,
 }
 
 pub(crate) enum PreparedOutput {

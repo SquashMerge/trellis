@@ -8,10 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 pub use crate::semantic_records::{
     CallBinding, CapturedComponents, Coverage, CoverageReasons, CoverageState, DeclarationBinding,
     DerivedFrom, Dispatch, EvidenceKind, Freshness, GAP_KINDS, Join, JoinKind, JoinStatus,
-    LANGUAGE_ORDER, Language, MeasuredAnchor, PositionEncoding, Producer, ProjectedEvidence,
-    Provenance, RecordKind, Reference, ReferenceSite, RelationshipKind, Resolution, Role,
-    SemanticBasis, SemanticHead, SemanticKind, SemanticPublication, SemanticSnapshot, Symbol,
-    SymbolKey, SymbolScheme, SymbolScope, Target, TypeRelationship, language_order,
+    LANGUAGE_ORDER, Language, MeasuredAnchor, PositionEncoding, Producer, ProducerReference,
+    ProducerReferenceEvidence, ProjectedEvidence, Provenance, RecordKind, Reference,
+    ReferenceRegionProof, ReferenceSite, RelationshipKind, Resolution, Role, SemanticBasis,
+    SemanticHead, SemanticKind, SemanticPublication, SemanticSnapshot, Symbol, SymbolKey,
+    SymbolScheme, SymbolScope, Target, TypeRelationship, language_order,
 };
 fn text(s: &str) -> Result<()> {
     ensure!(!s.is_empty(), "empty semantic text");
@@ -813,7 +814,7 @@ pub fn validate_evidence(
     native: &native::Artifact,
     captured: &CapturedComponents,
 ) -> Result<()> {
-    validate_evidence_inner(semantic, native, captured, None, None)
+    validate_evidence_inner(semantic, native, captured, None, None, &Default::default())
 }
 
 /// The whole-publication validator a profile-pinned batch runs, over an in-memory admission of
@@ -840,7 +841,14 @@ pub fn validate_evidence_profile_pinned_for_tests(
             .collect(),
         inventory: inventory.proof_identities(),
     };
-    validate_evidence_inner(semantic, native, captured, Some(raw), Some(&attested))
+    validate_evidence_inner(
+        semantic,
+        native,
+        captured,
+        Some(raw),
+        Some(&attested),
+        &Default::default(),
+    )
 }
 
 struct ValidatedRaw<'a> {
@@ -882,6 +890,7 @@ pub(crate) fn validate_evidence_with_attested_batch(
     raw: &crate::store::SelectedRawBatch,
     inventory: &crate::scip_raw::CapturedScipInventory,
     attested: &crate::store::AttestedProfileProducer,
+    reference_evidence: &ProducerReferenceEvidence,
 ) -> Result<()> {
     validate_evidence_inner(
         semantic,
@@ -889,6 +898,7 @@ pub(crate) fn validate_evidence_with_attested_batch(
         captured,
         Some(ValidatedRaw::from_batch(raw, inventory)),
         Some(attested),
+        reference_evidence,
     )
 }
 
@@ -1541,6 +1551,7 @@ fn validate_evidence_inner(
     captured: &CapturedComponents,
     raw: Option<ValidatedRaw<'_>>,
     attested: Option<&crate::store::AttestedProfileProducer>,
+    reference_evidence: &ProducerReferenceEvidence,
 ) -> Result<()> {
     ensure!(
         captured.native_extraction_components.is_empty(),
@@ -1785,7 +1796,7 @@ fn validate_evidence_inner(
         reference: &|id| native_references.get(id).copied(),
         known: &known,
     };
-    validate_fact_rows(semantic, &proof, &coverage, &env)
+    validate_fact_rows(semantic, &proof, &coverage, &env, reference_evidence)
 }
 
 /// Checks the captured manifest's order and revision identity and its component hashes, and
@@ -1970,6 +1981,7 @@ fn validate_fact_rows(
     proof: &BTreeMap<&str, &Provenance>,
     coverage: &CoverageIndex<'_>,
     env: &RowEnv<'_>,
+    reference_evidence: &ProducerReferenceEvidence,
 ) -> Result<()> {
     let revision = env.revision;
     let fact =
@@ -2065,6 +2077,59 @@ fn validate_fact_rows(
         }
     };
     for r in &semantic.references {
+        observe(&r.provenance_id, &r.roles);
+    }
+    let mut producer_sites = BTreeSet::new();
+    for r in &reference_evidence.references {
+        let p = fact(
+            &r.provenance_id,
+            Some(&r.document),
+            EvidenceKind::SemanticReference,
+        )?;
+        ensure!(
+            r.revision_id == p.revision_id
+                && r.content_hash == p.content_hash
+                && p.derived_from.as_ref() == Some(&r.derived_from)
+                && r.derived_from.record_kind == RecordKind::Occurrence
+                && r.range.start < r.range.end
+                && !r
+                    .roles
+                    .iter()
+                    .any(|role| matches!(role, Role::Call | Role::Definition))
+                && producer_sites.insert((
+                    &r.document,
+                    r.range.start,
+                    r.range.end,
+                    &r.target_document,
+                    &r.target_syntax_id
+                )),
+            "invalid producer reference association"
+        );
+        ordered(&r.roles)?;
+        ensure!(
+            env.native
+                .capability_reports
+                .iter()
+                .any(|report| report.document == r.document
+                    && report.revision_id == r.revision_id
+                    && report.families.iter().any(|family| family.available
+                        && family.kind == native::MeasurementKind::Reference
+                        && family
+                            .gaps
+                            .iter()
+                            .any(|gap| gap.range.start <= r.range.start
+                                && r.range.end <= gap.range.end))),
+            "producer reference outside a native reference region"
+        );
+        target(
+            &Target::Internal {
+                syntax_id: r.target_syntax_id.clone(),
+                document: r.target_document.clone(),
+                revision_id: r.revision_id.clone(),
+            },
+            revision,
+            env.known,
+        )?;
         observe(&r.provenance_id, &r.roles);
     }
     for b in &semantic.declaration_bindings {

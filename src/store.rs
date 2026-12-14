@@ -1098,11 +1098,11 @@ SELECT (SELECT length(content_hash)+20 FROM class_projections WHERE cid=x.cid)+(
 UNION ALL
 SELECT (SELECT length(content_hash)+20 FROM class_projections WHERE cid=x.cid)+COALESCE(length(CAST(x.id AS BLOB)),0)+39+(CASE WHEN x.target IS NULL THEN 0 ELSE 39 END)+COALESCE(length(CAST(x.payload AS BLOB)),0) AS row_bytes,1 AS class,0 AS read_a FROM class_relations x WHERE x.cid=?2
 )"#;
-const DATABASE_SCHEMA_VERSION: u32 = 54;
+const DATABASE_SCHEMA_VERSION: u32 = 55;
 const EXTRACTOR_VERSION: &str = "native-v6-delta-v1";
 const EVIDENCE_FORMAT: &str = "terminal-native-graph-v1";
-const CACHE_SCHEMA_V54: &str = r#"
-CREATE TABLE index_metadata(singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL CHECK(schema_version=54), extractor_version TEXT NOT NULL CHECK(extractor_version='native-v6-delta-v1'), root_spelling TEXT NOT NULL, root_device TEXT NOT NULL, root_inode TEXT NOT NULL, index_generation TEXT NOT NULL, index_revision INTEGER NOT NULL CHECK(index_revision BETWEEN 0 AND 9007199254740991), last_opened_at INTEGER NOT NULL CHECK(last_opened_at BETWEEN 0 AND 9007199254740991), indexed_at TEXT NOT NULL, stats TEXT NOT NULL, diagnostics TEXT NOT NULL, reconcile_options TEXT);
+const CACHE_SCHEMA_V55: &str = r#"
+CREATE TABLE index_metadata(singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL CHECK(schema_version=55), extractor_version TEXT NOT NULL CHECK(extractor_version='native-v6-delta-v1'), root_spelling TEXT NOT NULL, root_device TEXT NOT NULL, root_inode TEXT NOT NULL, index_generation TEXT NOT NULL, index_revision INTEGER NOT NULL CHECK(index_revision BETWEEN 0 AND 9007199254740991), last_opened_at INTEGER NOT NULL CHECK(last_opened_at BETWEEN 0 AND 9007199254740991), indexed_at TEXT NOT NULL, stats TEXT NOT NULL, diagnostics TEXT NOT NULL, reconcile_options TEXT);
 CREATE TABLE native_producers(id TEXT NOT NULL,version TEXT NOT NULL,executable_hash TEXT NOT NULL CHECK(length(executable_hash)=64),kind TEXT NOT NULL CHECK(kind='native'),position_encoding TEXT NOT NULL CHECK(position_encoding='utf8'),PRIMARY KEY(id,version));
 CREATE TABLE native_producer_languages(producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,inventory_authenticated INTEGER NOT NULL CHECK(inventory_authenticated IN (0,1)),ordinal INTEGER NOT NULL CHECK(ordinal>=0),PRIMARY KEY(producer_id,producer_version,language),UNIQUE(producer_id,producer_version,ordinal),FOREIGN KEY(producer_id,producer_version) REFERENCES native_producers(id,version) DEFERRABLE INITIALLY DEFERRED);
 CREATE TABLE native_producer_inputs(producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,component_name TEXT NOT NULL,ordinal INTEGER NOT NULL CHECK(ordinal>=0),PRIMARY KEY(producer_id,producer_version,language,component_name),UNIQUE(producer_id,producer_version,language,ordinal),FOREIGN KEY(producer_id,producer_version,language) REFERENCES native_producer_languages(producer_id,producer_version,language) DEFERRABLE INITIALLY DEFERRED);
@@ -1193,7 +1193,7 @@ CREATE INDEX semantic_raw_batches_base ON semantic_raw_batches(base_batch_id) WH
 CREATE TABLE semantic_raw_captures(capture_id INTEGER PRIMARY KEY,batch_id INTEGER NOT NULL REFERENCES semantic_raw_batches(batch_id),ordinal INTEGER NOT NULL,languages TEXT NOT NULL CHECK(json_valid(languages)),producer_id TEXT NOT NULL,artifact_hash TEXT NOT NULL CHECK(length(artifact_hash)=64),source_set_id TEXT NOT NULL,captured_revision TEXT NOT NULL,binary_bytes BLOB NOT NULL,decoder_version TEXT NOT NULL,UNIQUE(batch_id,ordinal),UNIQUE(producer_id,artifact_hash,source_set_id,captured_revision));
 CREATE INDEX semantic_raw_captures_batch ON semantic_raw_captures(batch_id);
 CREATE TABLE semantic_batch_witnesses(batch_id INTEGER PRIMARY KEY REFERENCES semantic_raw_batches(batch_id));
-CREATE TABLE semantic_batch_witness_documents(batch_id INTEGER NOT NULL REFERENCES semantic_raw_batches(batch_id),language TEXT NOT NULL,path TEXT NOT NULL,snapshot_json TEXT NOT NULL CHECK(json_valid(snapshot_json)),PRIMARY KEY(batch_id,language,path));
+CREATE TABLE semantic_batch_witness_documents(batch_id INTEGER NOT NULL REFERENCES semantic_raw_batches(batch_id),language TEXT NOT NULL,path TEXT NOT NULL,snapshot_json TEXT NOT NULL CHECK(json_valid(snapshot_json)),reference_evidence TEXT CHECK(reference_evidence IS NULL OR json_valid(reference_evidence)),PRIMARY KEY(batch_id,language,path));
 CREATE TABLE semantic_raw_exclusions(batch_id INTEGER NOT NULL REFERENCES semantic_raw_batches(batch_id),language TEXT NOT NULL,path TEXT NOT NULL,reason TEXT NOT NULL CHECK(reason IN ('notRequested','unsupported','failed')),PRIMARY KEY(batch_id,language,path));
 CREATE TABLE semantic_raw_inherited(batch_id INTEGER NOT NULL REFERENCES semantic_raw_batches(batch_id),language TEXT NOT NULL,path TEXT NOT NULL,affected INTEGER NOT NULL DEFAULT 0 CHECK(affected IN (0,1)),PRIMARY KEY(batch_id,language,path));
 CREATE TABLE semantic_revision_raw_selections(revision_id TEXT NOT NULL REFERENCES native_revisions(id),producer_id TEXT NOT NULL,batch_id INTEGER NOT NULL REFERENCES semantic_raw_batches(batch_id),captured_pin TEXT NOT NULL REFERENCES native_revisions(id),base_batch_id INTEGER REFERENCES semantic_raw_batches(batch_id),base_captured_pin TEXT REFERENCES native_revisions(id),deltas_on_base INTEGER NOT NULL CHECK(deltas_on_base BETWEEN 0 AND 9007199254740991),CHECK((base_batch_id IS NULL)=(base_captured_pin IS NULL) AND (base_batch_id IS NULL)=(deltas_on_base=0)),PRIMARY KEY(revision_id,producer_id));
@@ -1221,6 +1221,12 @@ CREATE TABLE semantic_declaration_binding_symbols(binding_id INTEGER NOT NULL RE
 CREATE TABLE semantic_declaration_join_candidates(binding_id INTEGER NOT NULL REFERENCES semantic_declaration_bindings(binding_id),ordinal INTEGER NOT NULL,candidate_id BLOB NOT NULL CHECK(length(candidate_id)=16),PRIMARY KEY(binding_id,ordinal),UNIQUE(binding_id,candidate_id)) WITHOUT ROWID;
 CREATE TABLE semantic_references(payload_id INTEGER NOT NULL,reference_id BLOB NOT NULL CHECK(length(reference_id)=16),ordinal INTEGER NOT NULL,owner_id BLOB NOT NULL CHECK(length(owner_id)=16),start_byte INTEGER NOT NULL,end_byte INTEGER NOT NULL,spelling TEXT NOT NULL,lookup_key TEXT NOT NULL,site TEXT NOT NULL CHECK(site IN ('declaration','use')),resolution TEXT NOT NULL CHECK(resolution IN ('resolved','external','ambiguous','unresolved')),declared_kind TEXT CHECK(declared_kind IS NULL OR declared_kind IN ('internal','external')),declared_internal_syntax_id BLOB,declared_internal_language TEXT,declared_internal_path TEXT,declared_internal_native_revision_id TEXT,declared_external_scheme TEXT,declared_external_symbol TEXT,declared_external_scope TEXT,declared_external_language TEXT,declared_external_path TEXT,provenance_ordinal INTEGER NOT NULL,CHECK((declared_kind IS NULL AND declared_internal_syntax_id IS NULL AND declared_internal_language IS NULL AND declared_internal_path IS NULL AND declared_internal_native_revision_id IS NULL AND declared_external_scheme IS NULL AND declared_external_symbol IS NULL AND declared_external_scope IS NULL AND declared_external_language IS NULL AND declared_external_path IS NULL) OR (declared_kind IS NOT NULL AND declared_kind='internal' AND length(declared_internal_syntax_id)=16 AND declared_internal_language IS NOT NULL AND declared_internal_path IS NOT NULL AND declared_external_scheme IS NULL AND declared_external_symbol IS NULL AND declared_external_scope IS NULL AND declared_external_language IS NULL AND declared_external_path IS NULL) OR (declared_kind IS NOT NULL AND declared_kind='external' AND declared_internal_syntax_id IS NULL AND declared_internal_language IS NULL AND declared_internal_path IS NULL AND declared_internal_native_revision_id IS NULL AND declared_external_scheme IS NOT NULL AND declared_external_symbol IS NOT NULL AND declared_external_scope IN ('global','document') AND ((declared_external_scope='global' AND declared_external_language IS NULL AND declared_external_path IS NULL) OR (declared_external_scope='document' AND declared_external_language IS NOT NULL AND declared_external_path IS NOT NULL)))),PRIMARY KEY(payload_id,reference_id),FOREIGN KEY(payload_id,provenance_ordinal) REFERENCES semantic_provenance(payload_id,ordinal));
 CREATE INDEX semantic_references_owner ON semantic_references(payload_id,owner_id);
+CREATE TABLE semantic_producer_references(payload_id INTEGER NOT NULL REFERENCES semantic_payloads(payload_id), start_byte INTEGER NOT NULL CHECK(start_byte>=0), end_byte INTEGER NOT NULL CHECK(end_byte>start_byte), target_language TEXT NOT NULL, target_path TEXT NOT NULL, target_id BLOB NOT NULL CHECK(length(target_id)=16), owner_id BLOB CHECK(owner_id IS NULL OR length(owner_id)=16), provenance_ordinal INTEGER NOT NULL, body TEXT NOT NULL, UNIQUE(payload_id,start_byte,end_byte,target_language,target_path,target_id), FOREIGN KEY(payload_id,provenance_ordinal) REFERENCES semantic_provenance(payload_id,ordinal));
+CREATE INDEX semantic_producer_references_target ON semantic_producer_references(target_id,target_language,target_path,payload_id);
+CREATE INDEX semantic_producer_references_owner ON semantic_producer_references(payload_id,owner_id,start_byte,end_byte);
+CREATE INDEX semantic_producer_references_payload ON semantic_producer_references(payload_id);
+CREATE TABLE semantic_reference_regions(payload_id INTEGER NOT NULL REFERENCES semantic_payloads(payload_id), start_byte INTEGER NOT NULL CHECK(start_byte>=0), end_byte INTEGER NOT NULL CHECK(end_byte>start_byte), body TEXT NOT NULL, UNIQUE(payload_id,start_byte,end_byte));
+CREATE INDEX semantic_reference_regions_payload ON semantic_reference_regions(payload_id);
 CREATE TABLE semantic_reference_roles(payload_id INTEGER NOT NULL,reference_id BLOB NOT NULL,ordinal INTEGER NOT NULL,role TEXT NOT NULL,PRIMARY KEY(payload_id,reference_id,ordinal),UNIQUE(payload_id,reference_id,role),FOREIGN KEY(payload_id,reference_id) REFERENCES semantic_references(payload_id,reference_id)) WITHOUT ROWID;
 CREATE TABLE semantic_reference_candidates(payload_id INTEGER NOT NULL,reference_id BLOB NOT NULL,ordinal INTEGER NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('internal','external')),internal_syntax_id BLOB,internal_language TEXT,internal_path TEXT,internal_native_revision_id TEXT,external_scheme TEXT,external_symbol TEXT,external_scope TEXT,external_language TEXT,external_path TEXT,CHECK((kind='internal' AND length(internal_syntax_id)=16 AND internal_language IS NOT NULL AND internal_path IS NOT NULL AND external_scheme IS NULL AND external_symbol IS NULL AND external_scope IS NULL AND external_language IS NULL AND external_path IS NULL) OR (kind='external' AND internal_syntax_id IS NULL AND internal_language IS NULL AND internal_path IS NULL AND internal_native_revision_id IS NULL AND external_scheme IS NOT NULL AND external_symbol IS NOT NULL AND external_scope IN ('global','document') AND ((external_scope='global' AND external_language IS NULL AND external_path IS NULL) OR (external_scope='document' AND external_language IS NOT NULL AND external_path IS NOT NULL)))),PRIMARY KEY(payload_id,reference_id,ordinal),FOREIGN KEY(payload_id,reference_id) REFERENCES semantic_references(payload_id,reference_id));
 CREATE TABLE semantic_call_bindings(binding_id INTEGER PRIMARY KEY,payload_id INTEGER NOT NULL,ordinal INTEGER NOT NULL,call_id BLOB CHECK(call_id IS NULL OR length(call_id)=16),join_document_language TEXT NOT NULL,join_document_path TEXT NOT NULL,join_native_revision_id TEXT,join_content_hash BLOB NOT NULL CHECK(length(join_content_hash)=32),join_start INTEGER NOT NULL,join_end INTEGER NOT NULL,join_kind TEXT NOT NULL CHECK(join_kind IN ('callee','invocation')),join_status TEXT NOT NULL,join_diagnostic TEXT,resolution TEXT NOT NULL,declared_kind TEXT CHECK(declared_kind IS NULL OR declared_kind IN ('internal','external')),declared_internal_syntax_id BLOB,declared_internal_language TEXT,declared_internal_path TEXT,declared_internal_native_revision_id TEXT,declared_external_scheme TEXT,declared_external_symbol TEXT,declared_external_scope TEXT,declared_external_language TEXT,declared_external_path TEXT,dispatch TEXT NOT NULL,possible_dispatch_complete INTEGER NOT NULL CHECK(possible_dispatch_complete=0),stale_target INTEGER CHECK(stale_target IS NULL OR stale_target=0),provenance_ordinal INTEGER NOT NULL,capture_bound INTEGER NOT NULL DEFAULT 0 CHECK(capture_bound=0 OR (capture_bound=1 AND dispatch='direct' AND declared_kind='internal')),CHECK((declared_kind IS NULL AND declared_internal_syntax_id IS NULL AND declared_internal_language IS NULL AND declared_internal_path IS NULL AND declared_internal_native_revision_id IS NULL AND declared_external_scheme IS NULL AND declared_external_symbol IS NULL AND declared_external_scope IS NULL AND declared_external_language IS NULL AND declared_external_path IS NULL) OR (declared_kind IS NOT NULL AND declared_kind='internal' AND length(declared_internal_syntax_id)=16 AND declared_internal_language IS NOT NULL AND declared_internal_path IS NOT NULL AND declared_external_scheme IS NULL AND declared_external_symbol IS NULL AND declared_external_scope IS NULL AND declared_external_language IS NULL AND declared_external_path IS NULL) OR (declared_kind IS NOT NULL AND declared_kind='external' AND declared_internal_syntax_id IS NULL AND declared_internal_language IS NULL AND declared_internal_path IS NULL AND declared_internal_native_revision_id IS NULL AND declared_external_scheme IS NOT NULL AND declared_external_symbol IS NOT NULL AND declared_external_scope IN ('global','document') AND ((declared_external_scope='global' AND declared_external_language IS NULL AND declared_external_path IS NULL) OR (declared_external_scope='document' AND declared_external_language IS NOT NULL AND declared_external_path IS NOT NULL)))),UNIQUE(payload_id,ordinal),FOREIGN KEY(payload_id,provenance_ordinal) REFERENCES semantic_provenance(payload_id,ordinal));
@@ -3521,7 +3527,7 @@ fn expected_cache_objects() -> Result<&'static Vec<CacheObject>> {
     #[cfg(test)]
     EXPECTED_CACHE_SHAPE_BUILDS.with(|count| count.set(count.get() + 1));
     let expected = Connection::open_in_memory()?;
-    expected.execute_batch(CACHE_SCHEMA_V54)?;
+    expected.execute_batch(CACHE_SCHEMA_V55)?;
     let built = cache_objects(&expected)?;
     Ok(EXPECTED.get_or_init(|| built))
 }
@@ -3545,7 +3551,7 @@ mod cache_shape_once_tests {
 
     fn current_schema_db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V54).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V55).unwrap();
         db.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)
             .unwrap();
         db
@@ -7646,7 +7652,16 @@ fn write_import_coverage(
     inputs: &semantic_payload::KeyInputs,
 ) -> Result<()> {
     for coverage in &publication.coverage {
-        let plan = prewrite_coverage(db, key, coverage, publication, batch, inputs, None)?;
+        let plan = prewrite_coverage(
+            db,
+            key,
+            coverage,
+            publication,
+            &Default::default(),
+            batch,
+            inputs,
+            None,
+        )?;
         write_coverage_manifest(db, key, &plan)?;
     }
     Ok(())
@@ -7742,11 +7757,13 @@ fn publish_delta_copies(db: &Connection, key: &str, producer: &str) -> Result<()
 /// names it (#995). Every revision row it reads is read at `documents_at`, which has the
 /// destination's documents and native revision: the destination itself, or the head whose
 /// documents the destination copies unchanged.
+#[allow(clippy::too_many_arguments)]
 fn prewrite_coverage(
     db: &Connection,
     documents_at: &str,
     coverage: &crate::semantic_records::Coverage,
     publication: &crate::semantic_records::SemanticPublication,
+    reference_evidence: &crate::semantic_records::ProducerReferenceEvidence,
     batch: Option<PayloadBatch<'_>>,
     inputs: &semantic_payload::KeyInputs,
     settlement: Option<&str>,
@@ -7829,7 +7846,18 @@ fn prewrite_coverage(
                 }
             }
         }
-        let projection = semantic_payload::projection_dependencies(&owns, publication);
+        let mut projection = semantic_payload::projection_dependencies(&owns, publication);
+        for reference in &reference_evidence.references {
+            projection
+                .entry((
+                    reference.target_document.language.clone(),
+                    reference.target_document.path.clone(),
+                ))
+                .or_default()
+                .entry(reference.target_syntax_id.clone())
+                .or_default();
+        }
+        let reference_term = semantic_payload::reference_term(reference_evidence)?;
         // Each candidate batch keys the document with its own capture (D4; #1416 R1). The
         // first whose key names a stored payload is reused; otherwise the last one keys the
         // new payload.
@@ -7950,6 +7978,7 @@ fn prewrite_coverage(
                 &own_version,
                 &terms,
                 &restored,
+                reference_term.as_deref(),
             );
             let hit: Option<i64> = match &payload_key {
                 Some(payload_key) => query_row_cached(
@@ -8047,6 +8076,7 @@ fn prewrite_coverage(
                 &native,
                 coverage,
                 publication,
+                reference_evidence,
                 &owns,
                 &dependencies,
                 &bound_calls,
@@ -8542,35 +8572,41 @@ fn prewrite_staged_semantic(
     db.set_prepared_statement_cache_capacity(64);
     let mut plans = Vec::new();
     let mut index = 0u64;
-    staging::publication::read_documents(db, "stage.", producer, &mut |publication| {
-        for coverage in &publication.coverage {
-            let settlement: Option<String> = query_row_cached(
-                db,
-                "SELECT record FROM stage.out_settlements WHERE language=?1 AND path=?2",
-                params![
-                    semantic_variant(&coverage.language)?,
-                    coverage.document_path
-                ],
-                |r| r.get(0),
-            )
-            .optional()?;
-            plans.push(prewrite_coverage(
-                db,
-                documents_at,
-                coverage,
-                &publication,
-                Some(batch),
-                inputs,
-                settlement.as_deref(),
-            )?);
-        }
-        if index % 1000 == 999 {
-            gate()?;
-        }
-        index += 1;
-        prewrite.check();
-        prewrite.next_if_full()
-    })?;
+    staging::publication::read_documents_with_references(
+        db,
+        "stage.",
+        producer,
+        &mut |publication, reference_evidence| {
+            for coverage in &publication.coverage {
+                let settlement: Option<String> = query_row_cached(
+                    db,
+                    "SELECT record FROM stage.out_settlements WHERE language=?1 AND path=?2",
+                    params![
+                        semantic_variant(&coverage.language)?,
+                        coverage.document_path
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()?;
+                plans.push(prewrite_coverage(
+                    db,
+                    documents_at,
+                    coverage,
+                    &publication,
+                    &reference_evidence,
+                    Some(batch),
+                    inputs,
+                    settlement.as_deref(),
+                )?);
+            }
+            if index % 1000 == 999 {
+                gate()?;
+            }
+            index += 1;
+            prewrite.check();
+            prewrite.next_if_full()
+        },
+    )?;
     Ok(plans)
 }
 
@@ -8821,6 +8857,7 @@ fn write_semantic_tuple(
     native: &str,
     coverage: &crate::semantic_records::Coverage,
     publication: &crate::semantic_records::SemanticPublication,
+    reference_evidence: &crate::semantic_records::ProducerReferenceEvidence,
     owns: &BTreeSet<&str>,
     dependencies: &[semantic_payload::DependencyRecord],
     bound_calls: &BTreeSet<usize>,
@@ -8975,6 +9012,15 @@ fn write_semantic_tuple(
         )?;
         provenance.insert(proof.id.as_str(), ordinal);
     }
+    semantic_payload::write_reference_evidence(
+        db,
+        payload,
+        native,
+        coverage,
+        publication,
+        &provenance,
+        reference_evidence,
+    )?;
     if let Some(hash) = content_hash {
         let changed = execute_cached(
             db,
@@ -10132,7 +10178,7 @@ fn validate_v8_bootstrap(db: &Connection) -> Result<()> {
         indexed_at.is_empty() && options.is_none(),
         "incompatible_index: invalid v8 bootstrap metadata"
     );
-    // Fixed identifiers from CACHE_SCHEMA_V54 only. Do not read table names from
+    // Fixed identifiers from CACHE_SCHEMA_V55 only. Do not read table names from
     // sqlite_master or treat a partial publication as a valid empty bootstrap.
     for name in [
         "class_projections",
@@ -10187,6 +10233,8 @@ fn validate_v8_bootstrap(db: &Connection) -> Result<()> {
         "semantic_declaration_binding_symbols",
         "semantic_declaration_join_candidates",
         "semantic_references",
+        "semantic_producer_references",
+        "semantic_reference_regions",
         "semantic_reference_roles",
         "semantic_reference_candidates",
         "semantic_call_bindings",
@@ -13139,7 +13187,7 @@ impl Store {
             db.pragma_update(None, "synchronous", "FULL")?;
             db.execute_batch("BEGIN IMMEDIATE")?;
             let result = (|| -> Result<()> {
-                db.execute_batch(CACHE_SCHEMA_V54)?;
+                db.execute_batch(CACHE_SCHEMA_V55)?;
                 let age = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
                 ensure!(age <= 9_007_199_254_740_991, "invalid_open_age");
                 db.execute(
@@ -15962,6 +16010,8 @@ impl Store {
                         "revision_documents",
                         "semantic_coverage",
                         "semantic_references",
+                        "semantic_producer_references",
+                        "semantic_reference_regions",
                     ] {
                         let count: i64 = staged.query_row(
                             &format!("SELECT count(*) FROM {table}"),
@@ -18583,6 +18633,7 @@ impl Store {
                 // An incompatible/corrupt generation is explicitly replaced, never served.
                 // Only compatible same-generation publication appends history.
                 native_first::clear(&tx)?;
+                tx.execute_batch("DELETE FROM semantic_producer_references; DELETE FROM semantic_reference_regions;")?;
                 tx.execute_batch("DELETE FROM semantic_release_candidate_payloads; DELETE FROM semantic_reference_roles; DELETE FROM semantic_reference_candidates; DELETE FROM semantic_symbol_targets; DELETE FROM semantic_declaration_binding_symbols; DELETE FROM semantic_declaration_join_candidates; DELETE FROM semantic_call_candidates; DELETE FROM semantic_call_possible_dispatch; DELETE FROM semantic_call_join_candidates; DELETE FROM semantic_type_relationships; DELETE FROM semantic_references; DELETE FROM semantic_symbols; DELETE FROM semantic_declaration_bindings; DELETE FROM semantic_call_bindings; DELETE FROM semantic_provenance; DELETE FROM semantic_coverage_freshness; DELETE FROM semantic_basis_lookup_dependencies; DELETE FROM semantic_basis; DELETE FROM semantic_coverage_roles; DELETE FROM semantic_coverage_reasons; DELETE FROM semantic_coverage; DELETE FROM semantic_payloads; DELETE FROM semantic_revision_raw_selections; DELETE FROM semantic_batch_witness_documents; DELETE FROM semantic_batch_witnesses; DELETE FROM semantic_raw_proofs; DELETE FROM semantic_raw_captures; DELETE FROM semantic_raw_exclusions; DELETE FROM semantic_raw_inherited; DELETE FROM semantic_raw_batches; DELETE FROM semantic_import_reports; DELETE FROM semantic_requested_producer_languages; DELETE FROM semantic_requested_producers; DELETE FROM semantic_revision_producers; DELETE FROM semantic_producer_languages; DELETE FROM semantic_producers; DELETE FROM revision_documents; DELETE FROM revision_capture_inputs;
                 DELETE FROM native_version_references; DELETE FROM native_version_capability_gaps; DELETE FROM native_version_macro_expansions;
                 DELETE FROM native_version_capability_families;
@@ -21925,7 +21976,7 @@ impl Store {
 #[test]
 fn selected_ancillary_budget_matches_main_text_key_bytes() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V54).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V55).unwrap();
     // The aggregate needs only synthetic child rows; FK behavior is covered by
     // publication/retention tests, not this isolated budget-SQL fixture.
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
@@ -22068,7 +22119,7 @@ fn selected_ancillary_budget_matches_main_text_key_bytes() {
 #[test]
 fn immutable_reference_slot_rejects_changed_payload() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V54).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V55).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     let owner = [0x11u8; 16];
     let original = [0x22u8; 16];
@@ -22126,7 +22177,7 @@ fn immutable_rows(db: &Connection, table: &str) -> Vec<(Option<i64>, Option<i64>
 #[test]
 fn immutable_append_inserts_skips_identical_and_rejects_changed_rows() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V54).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V55).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     let sql = "INSERT INTO native_version_macro_expansions VALUES(?1,?2,?3,?4)";
     let mut append = ImmutableAppend::default();

@@ -4,7 +4,7 @@
 //! these traits. A backend decides where claims, coordinate maps, measured native facts,
 //! role sites, global indexes and output rows live; the algorithm never touches those
 //! structures directly.
-use super::{RoleSites, ScopedKey, TargetCallable};
+use super::{RoleSites, ScopedKey, TargetCallable, measured::ReferenceGap};
 use crate::{
     native_evidence as native,
     scip_raw::{CapturedClaim, CapturedScipInventory},
@@ -68,6 +68,10 @@ pub(super) trait JoinFacts {
         range: native::Range,
         kind: semantic::JoinKind,
     ) -> Result<semantic::Join>;
+    /// A store that cannot attest a capability inventory cannot recover a gap.
+    fn reference_gap(&self, _anchor: &semantic::MeasuredAnchor) -> Result<ReferenceGap> {
+        Ok(ReferenceGap::None)
+    }
     /// Source bytes of one document.
     fn bytes_of(&self, document: &native::DocumentKey) -> Result<Option<Bytes<'_>>>;
     /// Documents of the revision that have source bytes, in key order.
@@ -385,6 +389,7 @@ pub(super) trait JoinSink {
     fn declaration_binding(&mut self, row: semantic::DeclarationBinding) -> Result<()>;
     fn join(&mut self, proof_id: &str, join: &semantic::Join) -> Result<()>;
     fn reference_claim(&mut self, proof_id: &str, row: semantic::Reference) -> Result<()>;
+    fn producer_reference(&mut self, row: super::join::ProducerUse) -> Result<()>;
     fn reference_slot(&self, reference_id: &str) -> Result<Option<usize>>;
     fn reference_count(&self) -> usize;
     /// Logical clone bytes; zero for the unmetered in-memory sink.

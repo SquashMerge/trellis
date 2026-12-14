@@ -2,6 +2,7 @@
 #![cfg(feature = "test-support")]
 
 use super::*;
+use crate::semantic_import::RejoinResult;
 use crate::{native_ids, semantic_records as sem, store::batch_input::AdmittedBatch};
 
 pub(in crate::store) fn enabled(store: &Store) -> bool {
@@ -16,16 +17,17 @@ pub(super) fn check(
     producer: &sem::Producer,
     admitted: &mut AdmittedBatch,
     cancel: &CancelFlag,
-) -> Result<sem::SemanticPublication> {
+) -> Result<RejoinResult> {
     let work_checkpoint = crate::semantic_import::publication_work_checkpoint();
-    let result = (|| -> Result<sem::SemanticPublication> {
+    let result = (|| -> Result<RejoinResult> {
         check_cancel(cancel)?;
         let mut actual = crate::semantic_import::empty_publication(producer);
-        crate::store::staging::publication::read_documents(
+        let mut references = sem::ProducerReferenceEvidence::default();
+        crate::store::staging::publication::read_documents_with_references(
             admitted.join_parts()?.conn,
             "",
             producer,
-            &mut |document| {
+            &mut |document, evidence| {
                 check_cancel(cancel)?;
                 actual.coverage.extend(document.coverage);
                 actual.provenance.extend(document.provenance);
@@ -38,6 +40,8 @@ pub(super) fn check(
                 actual
                     .type_relationships
                     .extend(document.type_relationships);
+                references.references.extend(evidence.references);
+                references.regions.extend(evidence.regions);
                 Ok(())
             },
         )?;
@@ -48,7 +52,7 @@ pub(super) fn check(
             let destination = super::copy::CopyDestination::read(db, target)?;
             let scope = destination.producer_scope(db, selection.captured_pin, producer)?;
             for document in &copied {
-                let copy = super::copy::copied_document(
+                let (copy, evidence) = super::copy::copied_document(
                     db,
                     target,
                     selection,
@@ -66,6 +70,8 @@ pub(super) fn check(
                 actual.references.extend(copy.references);
                 actual.call_bindings.extend(copy.call_bindings);
                 actual.type_relationships.extend(copy.type_relationships);
+                references.references.extend(evidence.references);
+                references.regions.extend(evidence.regions);
             }
         }
         let full = full_rejoin(store, db, target, selection, producer, cancel)?;
@@ -79,7 +85,9 @@ pub(super) fn check(
             &mut actual,
         )?;
         if TEST_REJOIN_ORACLE_MISMATCH.get()
-            || sorted_publication_rows(&actual)? != sorted_publication_rows(&full)?
+            || sorted_publication_rows(&actual)? != sorted_publication_rows(&full.publication)?
+            || sorted_reference_evidence(&references)?
+                != sorted_reference_evidence(&full.reference_evidence)?
         {
             return Err(RejoinOracleMismatch.into());
         }
@@ -95,7 +103,7 @@ pub(in crate::store) fn check_published(
     db: &Connection,
     published: IndexPin,
     producer: &sem::Producer,
-    full: &sem::SemanticPublication,
+    full: &RejoinResult,
 ) -> Result<()> {
     let snapshot = read_semantic_tuple(db, &semantic_pin_key(published), None, None, false)?;
     let provenance: Vec<_> = snapshot
@@ -138,10 +146,30 @@ pub(in crate::store) fn check_published(
             .collect(),
         provenance: provenance.clone(),
     };
-    if sorted_publication_rows(&actual)?[1..] != sorted_publication_rows(full)?[1..] {
+    let key = semantic_pin_key(published);
+    let references =
+        super::super::semantic_display::selected_reference_evidence(db, &key, &producer.id)?;
+    if sorted_publication_rows(&actual)?[1..] != sorted_publication_rows(&full.publication)?[1..]
+        || sorted_reference_evidence(&references)?
+            != sorted_reference_evidence(&full.reference_evidence)?
+    {
         return Err(RejoinOracleMismatch.into());
     }
     Ok(())
+}
+
+fn sorted_reference_evidence(
+    evidence: &sem::ProducerReferenceEvidence,
+) -> Result<[Vec<Vec<u8>>; 2]> {
+    fn rows<T: serde::Serialize>(values: &[T]) -> Result<Vec<Vec<u8>>> {
+        let mut rows = values
+            .iter()
+            .map(serde_json::to_vec)
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        rows.sort_unstable();
+        Ok(rows)
+    }
+    Ok([rows(&evidence.references)?, rows(&evidence.regions)?])
 }
 
 /// F3. A writer hit names a stored payload instead of writing rows; the rows the manifest
@@ -259,7 +287,7 @@ fn full_rejoin(
     selection: &PendingSemanticSelection,
     producer: &sem::Producer,
     cancel: &CancelFlag,
-) -> Result<sem::SemanticPublication> {
+) -> Result<RejoinResult> {
     let destination_read = ReadRevision::new(target.pin, semantic_pin_key(target.pin));
     let selected = store.selected_raw_input_results_from_db(
         db,
@@ -322,7 +350,21 @@ fn full_rejoin(
             );
         }
     }
-    let full = crate::semantic_import::rejoin_inventory(
+    let covered = if raw.descriptor.completion == crate::scip_raw::Completion::Complete {
+        captured_native
+            .revision
+            .documents
+            .iter()
+            .filter(|d| {
+                raw.documents
+                    .contains_key(&(d.key.language.clone(), d.key.path.clone()))
+            })
+            .map(|d| d.key.clone())
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let full = RejoinResult::from_covered_inventory(
         &inventory,
         &captured_native,
         &captured_sources,
@@ -335,6 +377,7 @@ fn full_rejoin(
             sem::PositionEncoding::Utf16 => 2,
             sem::PositionEncoding::UnicodeScalar => 3,
         },
+        &covered,
     )?;
     crate::semantic_evidence::validate_evidence_with_attested_batch(
         &full.publication,
@@ -343,8 +386,9 @@ fn full_rejoin(
         &raw,
         &inventory,
         &attested,
+        &full.reference_evidence,
     )?;
-    Ok(full.publication)
+    Ok(full)
 }
 
 /// A selected batch re-authenticated against its retained captured revision.

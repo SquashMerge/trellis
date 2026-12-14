@@ -6,6 +6,7 @@
 //! native revision, r's rejoined provenance IDs, r's freshness and, for a capture-bound call,
 //! r's dispatch (#1279, Decision 0021 D1 as amended 2026-11-21).
 use super::*;
+use crate::native_records::DocumentKey;
 use crate::semantic_records as sem;
 use std::cell::RefCell;
 
@@ -403,6 +404,7 @@ pub(in crate::store) fn payload_key(
     version: &str,
     terms: &[(String, String, String)],
     restored: &[String],
+    reference_term: Option<&str>,
 ) -> Option<String> {
     if !inputs.reuse {
         return None;
@@ -417,10 +419,148 @@ pub(in crate::store) fn payload_key(
     if !restored.is_empty() {
         key["restoredSharedKeys"] = serde_json::json!(restored);
     }
+    if let Some(term) = reference_term {
+        key["referenceEvidence"] = serde_json::json!(term);
+    }
     Some(crate::native_ids::digest(
         b"trellis.semantic-payload.v1\0",
         &crate::native_ids::canonical(&key),
     ))
+}
+
+/// Keep destination-relative proof IDs and revisions out of the payload key.
+pub(in crate::store) fn reference_term(
+    evidence: &sem::ProducerReferenceEvidence,
+) -> Result<Option<String>> {
+    if evidence.references.is_empty() && evidence.regions.is_empty() {
+        return Ok(None);
+    }
+    let references = evidence.references.iter().map(|row| {
+        (
+            &row.range,
+            &row.target_document,
+            &row.target_syntax_id,
+            &row.owner_syntax_id,
+            &row.roles,
+            &row.derived_from,
+            row.matched_claims,
+        )
+    });
+    let regions = evidence
+        .regions
+        .iter()
+        .map(|proof| (&proof.range, &proof.basis));
+    let bytes = serde_json::to_vec(&(references.collect::<Vec<_>>(), regions.collect::<Vec<_>>()))?;
+    Ok(Some(crate::native_ids::digest(
+        b"trellis.reference-evidence.v1\0",
+        &bytes,
+    )))
+}
+
+pub(super) fn write_reference_evidence(
+    db: &Connection,
+    payload: i64,
+    revision: &str,
+    coverage: &sem::Coverage,
+    publication: &sem::SemanticPublication,
+    ordinals: &BTreeMap<&str, i64>,
+    evidence: &sem::ProducerReferenceEvidence,
+) -> Result<()> {
+    if evidence.references.is_empty() && evidence.regions.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        coverage.selected
+            && matches!(
+                coverage.state,
+                sem::CoverageState::Complete | sem::CoverageState::Partial
+            ),
+        "producer reference evidence on an ineligible tuple"
+    );
+    let language = semantic_variant(&coverage.language)?;
+    let owns = |doc: &DocumentKey, at: &str| {
+        at == revision
+            && doc.path == coverage.document_path
+            && doc.language == language
+            && doc.source_set_id == coverage.source_set_id
+    };
+    let proofs: BTreeMap<_, _> = publication
+        .provenance
+        .iter()
+        .map(|proof| (proof.id.as_str(), proof))
+        .collect();
+    for row in &evidence.references {
+        let proof = proofs
+            .get(row.provenance_id.as_str())
+            .context("missing producer reference proof")?;
+        ensure!(
+            owns(&row.document, &row.revision_id)
+                && proof.document == row.document
+                && proof.revision_id == row.revision_id
+                && proof.content_hash == row.content_hash
+                && proof.evidence_kind == sem::EvidenceKind::SemanticReference
+                && proof.derived_from.as_ref() == Some(&row.derived_from)
+                && row.derived_from.record_kind == sem::RecordKind::Occurrence
+                && row.matched_claims != 0
+                && !row.roles.contains(&sem::Role::Call)
+                && !row.roles.contains(&sem::Role::Definition),
+            "producer reference provenance differs from its occurrence"
+        );
+        let ordinal = ordinals
+            .get(row.provenance_id.as_str())
+            .context("missing producer reference ordinal")?;
+        let target =
+            id_codec::encode_sid(&row.target_syntax_id).context("invalid reference target")?;
+        let owner = row
+            .owner_syntax_id
+            .as_deref()
+            .map(|id| id_codec::encode_sid(id).context("invalid reference owner"))
+            .transpose()?;
+        let mut stored = row.clone();
+        stored.revision_id.clear();
+        stored.provenance_id.clear();
+        execute_cached(
+            db,
+            "INSERT INTO semantic_producer_references VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                payload,
+                i64::try_from(row.range.start)?,
+                i64::try_from(row.range.end)?,
+                row.target_document.language,
+                row.target_document.path,
+                target,
+                owner,
+                ordinal,
+                serde_json::to_string(&stored)?
+            ],
+        )?;
+    }
+    for proof in &evidence.regions {
+        ensure!(
+            owns(&proof.document, &proof.revision_id)
+                && proof.basis.producer_id == coverage.producer_id
+                && proof.basis.language == coverage.language
+                && proof.basis.source_set_id == coverage.source_set_id
+                && !coverage
+                    .reasons
+                    .as_ref()
+                    .is_some_and(|reasons| reasons.capped),
+            "reference coverage proof differs from its selected tuple"
+        );
+        let mut stored = proof.clone();
+        stored.revision_id.clear();
+        execute_cached(
+            db,
+            "INSERT INTO semantic_reference_regions VALUES(?1,?2,?3,?4)",
+            params![
+                payload,
+                i64::try_from(proof.range.start)?,
+                i64::try_from(proof.range.end)?,
+                serde_json::to_string(&stored)?
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 /// The keys of `symbols`, a document's published symbol rows, that the batch's original
@@ -561,6 +701,63 @@ pub(crate) fn project_payload<'a>(
 }
 
 impl PayloadProjection<'_> {
+    pub(in crate::store) fn reference_evidence(
+        &self,
+        credit_regions: bool,
+    ) -> Result<sem::ProducerReferenceEvidence> {
+        let mut result = sem::ProducerReferenceEvidence::default();
+        let Some(payload) = self.payload_id else {
+            return Ok(result);
+        };
+        let corrupt =
+            || SelectedIntegrity("incompatible_index: corrupt producer reference evidence".into());
+        let mut statement = self.db.prepare_cached(
+            "SELECT r.body,p.basis_id,p.evidence_kind,raw.record_kind,lower(hex(raw.fact_digest)),\
+             lower(hex(raw.proof_id)) FROM semantic_producer_references r \
+             LEFT JOIN semantic_provenance p ON p.payload_id=r.payload_id AND p.ordinal=r.provenance_ordinal \
+             LEFT JOIN semantic_raw_proofs raw ON raw.capture_id=p.capture_id AND raw.proof_id=p.derived_from_provenance_id \
+             WHERE r.payload_id=?1 ORDER BY r.start_byte,r.end_byte,r.target_language,r.target_path,r.target_id",
+        )?;
+        let mut rows = statement.query([payload])?;
+        while let Some(row) = rows.next()? {
+            let mut fact: sem::ProducerReference =
+                serde_json::from_str(row.get_ref(0)?.as_str()?).map_err(|_| corrupt())?;
+            let kind: Option<String> = row.get(2)?;
+            let record: Option<String> = row.get(3)?;
+            let digest: Option<String> = row.get(4)?;
+            let raw: Option<String> = row.get(5)?;
+            if kind.as_deref() != Some("semanticReference")
+                || record.as_deref() != Some("occurrence")
+                || fact.derived_from.record_kind != sem::RecordKind::Occurrence
+                || digest.as_deref() != Some(fact.derived_from.fact_digest.as_str())
+                || raw.as_deref() != Some(fact.derived_from.provenance_id.as_str())
+            {
+                return Err(corrupt().into());
+            }
+            self.freshness(row.get::<_, Option<i64>>(1)?.ok_or_else(corrupt)?)?;
+            fact.revision_id.clone_from(&self.native);
+            fact.provenance_id = sem::rejoin_provenance_id(
+                &fact.derived_from.provenance_id,
+                &self.native,
+                sem::EvidenceKind::SemanticReference,
+            );
+            result.references.push(fact);
+        }
+        if credit_regions {
+            let mut statement = self.db.prepare_cached(
+                "SELECT body FROM semantic_reference_regions WHERE payload_id=?1 ORDER BY start_byte,end_byte",
+            )?;
+            let mut rows = statement.query([payload])?;
+            while let Some(row) = rows.next()? {
+                let mut proof: sem::ReferenceRegionProof =
+                    serde_json::from_str(row.get_ref(0)?.as_str()?).map_err(|_| corrupt())?;
+                proof.revision_id.clone_from(&self.native);
+                result.regions.push(proof);
+            }
+        }
+        Ok(result)
+    }
+
     /// Reads the payload as evidence of revision `revision`, whose native revision is `native`.
     pub(in crate::store) fn read_as(mut self, revision: &str, native: &str) -> Self {
         self.revision = revision.to_owned();
@@ -764,7 +961,9 @@ pub(in crate::store) fn cleanup_payload_candidates(
 /// child table, or the payload row itself once its children are gone. True while more of the
 /// payload remains, so the caller's unit continues with it; false once it is gone or named.
 pub(in crate::store) fn collect_payload_chunk(tx: &Connection, payload: i64) -> Result<bool> {
-    const CHILDREN: [(&str, &str); 13] = [
+    const CHILDREN: [(&str, &str); 15] = [
+        ("semantic_producer_references", "payload"),
+        ("semantic_reference_regions", "payload"),
         ("semantic_reference_roles", "payload"),
         ("semantic_reference_candidates", "payload"),
         ("semantic_references", "payload"),
@@ -904,6 +1103,7 @@ mod tests {
                 "v",
                 &[],
                 &[],
+                None,
             )
         };
         let current = KeyInputs::current(&crate::semantic_batch::limits::BatchLimits::PRODUCTION);
@@ -1061,7 +1261,7 @@ mod tests {
     #[test]
     fn writer_rejects_dependency_endpoint_missing_from_revision() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V54).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V55).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute("INSERT INTO native_revisions VALUES('key','set',?1,?1,?1,'native','[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',1)", ["a".repeat(64)]).unwrap();
         let (_, mut publication) = every_endpoint();
@@ -1096,7 +1296,7 @@ mod tests {
     #[test]
     fn unbatched_payload_records_null_terms_and_no_targets() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V54).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V55).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute("INSERT INTO native_revisions VALUES('key','set',?1,?1,?1,'native','[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',1)", ["a".repeat(64)]).unwrap();
         let (_, mut publication) = every_endpoint();
@@ -1141,7 +1341,7 @@ mod tests {
     }
 
     fn payload_with_children(db: &Connection, key: Option<&str>, symbols: usize) {
-        db.execute_batch(CACHE_SCHEMA_V54).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V55).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute(
             "INSERT INTO semantic_payloads(payload_id,payload_key,producer_id,producer_version,language,path,version_id,batch_id) VALUES(1,?1,'p','1','javascript','a.js','v',1)",
@@ -1283,7 +1483,7 @@ mod tests {
     /// hash `1…` at `same` and `2…` at `edited`.
     fn bound_call(bound: bool, captured: Option<&str>) -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V54).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V55).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for (tuple, revision) in [(1, "same"), (2, "edited")] {
             db.execute("INSERT INTO native_revisions VALUES(?1,'set',?2,?2,?2,?1,'[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',?3)", params![revision, "a".repeat(64), tuple]).unwrap();

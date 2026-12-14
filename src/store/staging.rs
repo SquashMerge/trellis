@@ -100,6 +100,10 @@ CREATE TABLE out_declaration_bindings(ord INTEGER PRIMARY KEY, doc INTEGER NOT N
 CREATE TABLE out_references(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, reference_id TEXT NOT NULL UNIQUE, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
 CREATE TABLE out_call_bindings(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
 CREATE TABLE out_type_relationships(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
+CREATE TABLE out_producer_references(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
+CREATE TABLE out_reference_regions(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, body TEXT NOT NULL);
+CREATE INDEX out_producer_references_doc ON out_producer_references(doc,ord);
+CREATE INDEX out_reference_regions_doc ON out_reference_regions(doc,ord);
 CREATE TABLE out_settlements(ord INTEGER PRIMARY KEY, language TEXT NOT NULL, path TEXT NOT NULL, record TEXT NOT NULL, UNIQUE(language,path));
 CREATE TABLE delta_affected(source_ord INTEGER PRIMARY KEY);
 CREATE TABLE delta_copies(source_ord INTEGER PRIMARY KEY, tuple_id INTEGER NOT NULL, payload_id INTEGER NOT NULL, freshness TEXT NOT NULL);
@@ -216,6 +220,8 @@ pub const JOIN_TABLES: &[&str] = &[
     "out_references",
     "out_call_bindings",
     "out_type_relationships",
+    "out_producer_references",
+    "out_reference_regions",
     "out_settlements",
     "delta_affected",
 ];

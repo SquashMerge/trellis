@@ -9897,6 +9897,72 @@ const RUST_ANALYZER_PARTIAL_CALLS: &str = concat!(
     "/tests/fixtures/scip-rust-analyzer-partial-calls"
 );
 
+const RUST_ANALYZER_REFERENCE_GAP: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/scip-rust-analyzer-reference-gap"
+);
+
+#[test]
+fn pinned_rust_reference_stage_and_selected_payload_agree() {
+    let world = world(|root| {
+        copy_tree(
+            &Path::new(RUST_ANALYZER_REFERENCE_GAP).join("workspace"),
+            root,
+        )
+    });
+    let mut fixture = world.fixture().reference("rust-analyzer");
+    let docs = fixture.paths("rust");
+    let ordinal = fixture.artifact("rust", docs);
+    fixture.override_artifact_raw(
+        ordinal,
+        rust_analyzer_artifact_of(&world, RUST_ANALYZER_REFERENCE_GAP),
+    );
+    let descriptor = world.write(&fixture);
+    let (pin, mut admitted, _) = world.publish(&descriptor).unwrap();
+    admitted.stage_mut().release_connection();
+    let (publication, staged) =
+        trellis::semantic_batch::testing::staged_publication_with_references(&mut admitted)
+            .unwrap();
+    assert_eq!(staged.references.len(), 1);
+    assert!(
+        !staged.regions.is_empty(),
+        "zero-use reference region must still supply proof"
+    );
+    assert_eq!(
+        world
+            .store
+            .producer_reference_evidence_for_tests(pin, "rust-analyzer")
+            .unwrap(),
+        staged
+    );
+    let reference = &staged.references[0];
+    let proof = publication
+        .provenance
+        .iter()
+        .find(|p| p.id == reference.provenance_id)
+        .unwrap();
+    assert_eq!(proof.derived_from.as_ref(), Some(&reference.derived_from));
+    assert_eq!(
+        proof.freshness,
+        trellis::semantic_evidence::Freshness::Fresh
+    );
+    assert_eq!(
+        publication
+            .call_bindings
+            .iter()
+            .filter(|row| row.call_id.is_some())
+            .count(),
+        1
+    );
+    let report = world
+        .store
+        .semantic_batch_report_at(pin, &descriptor.1)
+        .unwrap()
+        .unwrap();
+    assert!(report["languages"][0]["matched"].as_u64().unwrap() > 0);
+    assert!(report["languages"][0]["unsupported"].as_u64().unwrap() > 0);
+}
+
 fn partial_calls_mcp_world() -> World {
     let world = world_with(
         |root| {

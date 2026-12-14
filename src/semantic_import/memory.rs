@@ -141,6 +141,13 @@ impl JoinFacts for MemoryJoinStore<'_> {
             .map(|bytes| Bytes::Borrowed(bytes.as_slice())))
     }
 
+    fn reference_gap(
+        &self,
+        anchor: &semantic::MeasuredAnchor,
+    ) -> Result<super::measured::ReferenceGap> {
+        self.measured.reference_gap(anchor)
+    }
+
     fn documents(&self) -> Box<dyn Iterator<Item = Result<native::DocumentKey>> + '_> {
         Box::new(self.sources.keys().cloned().map(Ok))
     }
@@ -724,6 +731,13 @@ impl JoinSink for MemoryJoinSink {
 
     fn reference_claim(&mut self, proof_id: &str, row: semantic::Reference) -> Result<()> {
         self.facts.reference_claims.insert(proof_id.to_owned(), row);
+        Ok(())
+    }
+
+    fn producer_reference(&mut self, row: super::join::ProducerUse) -> Result<()> {
+        self.facts
+            .producer_uses
+            .insert(row.raw_proof().to_owned(), row);
         Ok(())
     }
 

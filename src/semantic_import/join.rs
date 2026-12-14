@@ -12,7 +12,7 @@ use super::{
         JoinStore, OccurrenceRow,
     },
     keys::{claim_target, defining_key, scoped_declaration_targets, scoped_symbol_key, using_key},
-    measured::{MeasuredFacts, ScopedKey},
+    measured::{MeasuredFacts, ReferenceGap, ScopedKey},
     memory::{MemoryJoinSink, MemoryJoinStore},
     relationships::join_type_relationships,
     role_sites::RoleSites,
@@ -32,6 +32,7 @@ pub struct JoinedFacts {
     pub declaration_bindings: Vec<semantic::DeclarationBinding>,
     pub references: Vec<semantic::Reference>,
     pub reference_claims: BTreeMap<String, semantic::Reference>,
+    pub(super) producer_uses: BTreeMap<String, ProducerUse>,
     pub call_bindings: Vec<semantic::CallBinding>,
     pub type_relationships: Vec<semantic::TypeRelationship>,
     pub joins: Vec<(String, semantic::Join)>,
@@ -41,6 +42,103 @@ pub struct JoinedFacts {
     pub fused_proofs: BTreeSet<String>,
     /// The proofs of a reference row that a fused call proof also claims.
     pub fused_calls: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ReferenceSkip {
+    CrossesReferenceGap,
+    MissingReferenceTarget,
+    AmbiguousReferenceTarget,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ProducerUse {
+    Reference(semantic::ProducerReference),
+    Skip {
+        anchor: semantic::MeasuredAnchor,
+        raw: String,
+        reason: ReferenceSkip,
+        owner: Option<String>,
+    },
+}
+
+impl ProducerUse {
+    pub(super) fn raw_proof(&self) -> &str {
+        match self {
+            Self::Reference(row) => &row.derived_from.provenance_id,
+            Self::Skip { raw, .. } => raw,
+        }
+    }
+
+    pub(super) fn site(&self) -> (&native::DocumentKey, &native::Range) {
+        match self {
+            Self::Reference(row) => (&row.document, &row.range),
+            Self::Skip { anchor, .. } => (&anchor.document, &anchor.range),
+        }
+    }
+}
+
+/// Eligibility only attests the source. The target is re-settled separately:
+/// a missing target cannot turn an existing source association into a failure
+/// for the entire document.
+pub(super) fn producer_source_rejoins<S: JoinStore>(
+    captured: Option<&ProducerUse>,
+    destination: &S,
+    reference: &semantic::Join,
+) -> Result<Option<bool>> {
+    if matches!(captured, Some(ProducerUse::Reference(_))) {
+        return Ok(Some(
+            destination.reference_gap(&reference.anchor)? == ReferenceGap::Contained,
+        ));
+    }
+    Ok(None)
+}
+
+pub(super) fn prefer_producer_proof(
+    candidate: &semantic::ProducerReference,
+    current: &semantic::ProducerReference,
+) -> bool {
+    (
+        &candidate.derived_from.fact_digest,
+        &candidate.derived_from.provenance_id,
+    ) < (
+        &current.derived_from.fact_digest,
+        &current.derived_from.provenance_id,
+    )
+}
+
+pub(super) fn destination_reference<'a>(
+    original: &semantic::ProducerReference,
+    occurrence: Option<&'a ProducerUse>,
+) -> Option<std::borrow::Cow<'a, semantic::ProducerReference>> {
+    match occurrence? {
+        ProducerUse::Reference(row)
+            if row.target_document == original.target_document
+                && row.target_syntax_id == original.target_syntax_id =>
+        {
+            Some(std::borrow::Cow::Borrowed(row))
+        }
+        ProducerUse::Skip {
+            anchor,
+            reason: ReferenceSkip::MissingReferenceTarget,
+            owner,
+            ..
+        } => {
+            // A filtered destination may not discover the producer definition
+            // when its source changed. The caller still has to retarget the
+            // captured internal declaration, never invent an external target.
+            let mut row = original.clone();
+            row.owner_syntax_id.clone_from(owner);
+            row.revision_id.clone_from(&anchor.revision_id);
+            row.provenance_id = super::rejoin_provenance_id(
+                &row.derived_from.provenance_id,
+                &row.revision_id,
+                semantic::EvidenceKind::SemanticReference,
+            );
+            Some(std::borrow::Cow::Owned(row))
+        }
+        _ => None,
+    }
 }
 
 /// Classify admitted occurrence claims against a measured native snapshot. The caller owns
@@ -470,9 +568,134 @@ pub(super) fn join_occurrence<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
         )?;
     }
     if roles & 1 == 0 {
+        if reference.status != semantic::JoinStatus::Exact {
+            let gap = store.reference_gap(&reference.anchor)?;
+            if gap != ReferenceGap::None {
+                out.producer_reference(classify_producer_use(
+                    store, index, occurrence, &targets, gap, role_sites, operation,
+                )?)?;
+            }
+        }
         join_call(store, index, out, occurrence, targets, operation)?;
     }
     Ok(())
+}
+
+fn classify_producer_use<S: JoinStore, I: DocumentJoinState>(
+    store: &S,
+    index: &I,
+    occurrence: Occurrence<'_>,
+    targets: &Targets,
+    gap: ReferenceGap,
+    role_sites: &mut Option<(native::DocumentKey, RoleSites, S::Operation)>,
+    operation: &mut S::Operation,
+) -> Result<ProducerUse> {
+    let Occurrence {
+        claim,
+        doc,
+        reference,
+        ..
+    } = occurrence;
+    let anchor = &reference.anchor;
+    let skip = if gap == ReferenceGap::Crossing {
+        Some(ReferenceSkip::CrossesReferenceGap)
+    } else if targets.resolution == semantic::Resolution::Ambiguous {
+        Some(ReferenceSkip::AmbiguousReferenceTarget)
+    } else if targets.resolution != semantic::Resolution::Resolved {
+        Some(ReferenceSkip::MissingReferenceTarget)
+    } else {
+        None
+    };
+    store.reserve_operation(operation, || {
+        staged::sizes::sum(&[
+            std::mem::size_of::<ProducerUse>() as u64,
+            staged::sizes::document(doc)?,
+            anchor.revision_id.len() as u64,
+            anchor.content_hash.len() as u64,
+            claim.captured_proof_id.len() as u64,
+        ])
+    })?;
+    let declarations = if gap == ReferenceGap::Contained
+        && !matches!(skip, Some(ReferenceSkip::AmbiguousReferenceTarget))
+    {
+        store.document_declarations(doc, operation)?
+    } else {
+        vec![]
+    };
+    let mut containers = declarations
+        .iter()
+        .filter(|d| contains(&d.range, &anchor.range));
+    let owner = containers
+        .clone()
+        .min_by_key(|d| d.range.end - d.range.start)
+        .filter(|inner| {
+            containers.all(|outer| {
+                std::ptr::eq(outer, *inner)
+                    || (contains(&outer.range, &inner.range) && outer.range != inner.range)
+            })
+        })
+        .map(|d| d.syntax_id.as_str());
+    store.reserve_operation(operation, || Ok(owner.map_or(0, staged::sizes::text)))?;
+    if let Some(skip) = skip {
+        return Ok(ProducerUse::Skip {
+            anchor: anchor.clone(),
+            raw: claim.captured_proof_id.clone(),
+            reason: skip,
+            owner: owner.map(str::to_owned),
+        });
+    }
+    let Some(semantic::Target::Internal {
+        document: target,
+        syntax_id,
+        ..
+    }) = &targets.resolved
+    else {
+        anyhow::bail!("resolved producer use without an internal declaration");
+    };
+    let roles = assign_roles(
+        store,
+        index,
+        occurrence,
+        &anchor.range,
+        false,
+        false,
+        role_sites,
+        operation,
+    )?;
+    store.reserve_operation(operation, || {
+        staged::sizes::sum(&[
+            staged::sizes::document(target)?,
+            staged::sizes::text(syntax_id),
+            staged::sizes::slots::<semantic::Role>(roles.len())?,
+            claim.fact_digest.len() as u64,
+            64,
+        ])
+    })?;
+    Ok(ProducerUse::Reference(semantic::ProducerReference {
+        document: doc.clone(),
+        revision_id: anchor.revision_id.clone(),
+        content_hash: anchor.content_hash.clone(),
+        range: anchor.range.clone(),
+        target_document: target.clone(),
+        target_syntax_id: syntax_id.clone(),
+        owner_syntax_id: owner.map(str::to_owned),
+        roles: roles.into_iter().collect(),
+        provenance_id: super::rejoin_provenance_id(
+            &claim.captured_proof_id,
+            &anchor.revision_id,
+            semantic::EvidenceKind::SemanticReference,
+        ),
+        derived_from: semantic::DerivedFrom {
+            provenance_id: claim.captured_proof_id.clone(),
+            record_kind: semantic::RecordKind::Occurrence,
+            fact_digest: claim.fact_digest.clone(),
+        },
+        matched_claims: 1,
+    }))
+}
+
+fn contains(outer: &native::Range, inner: &native::Range) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
 }
 
 /// The occurrence's symbol key and the targets it asserts.
@@ -642,12 +865,14 @@ fn join_reference<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
         .context("missing indexed native reference")?;
     let declaration_site = roles & 1 != 0
         && store.has_declaration_name(doc, r.range.start, r.range.end, &r.spelling)?;
+    let is_call = reference_is_call(store, doc, &r, occurrence.witness, operation)?;
     let mut assigned = assign_roles(
         store,
         index,
         occurrence,
-        &r,
+        &r.range,
         declaration_site,
+        is_call,
         role_sites,
         operation,
     )?;
@@ -751,12 +976,14 @@ fn cache_role_sites<S: JoinStore>(
 }
 
 /// The roles this occurrence gives the measured reference `r`.
+#[allow(clippy::too_many_arguments)]
 fn assign_roles<S: JoinStore, I: DocumentJoinState>(
     store: &S,
     index: &I,
     occurrence: Occurrence<'_>,
-    r: &native::Reference,
+    range: &native::Range,
     declaration_site: bool,
+    is_call: bool,
     role_sites: &mut Option<(native::DocumentKey, RoleSites, S::Operation)>,
     operation: &mut S::Operation,
 ) -> Result<BTreeSet<semantic::Role>> {
@@ -765,10 +992,8 @@ fn assign_roles<S: JoinStore, I: DocumentJoinState>(
         symbol,
         roles,
         binding,
-        witness,
         ..
     } = occurrence;
-    let is_call = reference_is_call(store, doc, r, witness, operation)?;
     store.reserve_operation(operation, || {
         staged::sizes::map_entries::<semantic::Role, ()>(7)
     })?;
@@ -776,7 +1001,7 @@ fn assign_roles<S: JoinStore, I: DocumentJoinState>(
     if declaration_site {
         assigned.insert(semantic::Role::Definition);
     }
-    let site = (r.range.start, r.range.end);
+    let site = (range.start, range.end);
     cache_role_sites(store, doc, role_sites)?;
     let sites = &role_sites.as_ref().expect("role sites just cached").1;
     if roles & 2 != 0 && sites.imports.contains(&site) {
@@ -816,7 +1041,7 @@ fn assign_roles<S: JoinStore, I: DocumentJoinState>(
                 d.syntax_id == binding.candidate_ids[0]
                     && *d.document == *doc
                     && d.kind == "alias"
-                    && d.name_range.as_ref() == Some(&r.range)
+                    && d.name_range.as_ref() == Some(range)
             })
     {
         assigned.insert(semantic::Role::Alias);

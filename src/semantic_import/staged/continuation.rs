@@ -44,7 +44,7 @@ pub(crate) struct JoinContinuation {
     stage_base: u64,
     rows: u64,
     ledger: BTreeMap<&'static str, u64>,
-    emitted: [i64; 7],
+    emitted: [i64; OUTPUT_TABLES.len()],
     identical_joins: bool,
     witnessed: bool,
     tallies: BTreeMap<semantic::Language, LanguageTally>,
@@ -77,7 +77,7 @@ impl JoinContinuation {
             stage_base: 0,
             rows: 0,
             ledger: BTreeMap::new(),
-            emitted: [0; 7],
+            emitted: [0; OUTPUT_TABLES.len()],
             identical_joins: false,
             witnessed: false,
             tallies: BTreeMap::new(),
@@ -777,6 +777,7 @@ impl JoinContinuation {
             params![document.language, document.path],
         )?;
         let state: semantic::Coverage = serde_json::from_str(&body)?;
+        join.reference_closure(Some(doc))?;
         if let Some(provenance) = provenance.as_deref() {
             let provenance: serde_json::Value = serde_json::from_str(provenance)?;
             closure_check(
@@ -795,7 +796,7 @@ impl JoinContinuation {
                 document,
             )?;
         }
-        for table in &OUTPUT_TABLES[2..] {
+        for table in &OUTPUT_TABLES[2..=PRODUCER_REFERENCES] {
             closure_check(
                 !exists(
                     conn,
