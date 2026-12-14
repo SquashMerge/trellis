@@ -50,7 +50,7 @@ fn incoming_page(
 fn outgoing_page(fixture: &PublishedFixture, path: &str, name: &str, compact: bool) -> Value {
     let read = fixture.store.evidence_response().unwrap();
     let root = fixture.declaration(path, name);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + crate::testing::HANG_BACKSTOP;
     let found = read
         .mcp_outgoing_with_lines_excluding(
             &root.syntax_id,
@@ -245,7 +245,9 @@ fn a_javascript_unicode_escape_could_spell_the_name() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
-    let store = crate::store::Store::open_for_tests(state.path(), workspace.path()).unwrap();
+    let store = crate::testing::retry_admission(|| {
+        crate::store::Store::open_for_tests(state.path(), workspace.path())
+    });
     let (pin, _owner) = crate::index_coordinator::reconcile_workspace(
         &store,
         &crate::indexer::IndexOptions::new(workspace.path().to_owned()),
@@ -632,7 +634,9 @@ fn native_store(
         let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
     }
-    let store = crate::store::Store::open_for_tests(state.path(), workspace.path()).unwrap();
+    let store = crate::testing::retry_admission(|| {
+        crate::store::Store::open_for_tests(state.path(), workspace.path())
+    });
     let mut options = crate::indexer::IndexOptions::new(workspace.path().to_owned());
     if let Some(max) = max_file_bytes {
         options.max_file_bytes = max;
