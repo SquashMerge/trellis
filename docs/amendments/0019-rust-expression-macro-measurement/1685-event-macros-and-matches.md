@@ -3,7 +3,7 @@
 - **Issue:** [#1685](https://github.com/SquashMerge/trellis/issues/1685)
 - **Owner ruling:** [#1685](https://github.com/SquashMerge/trellis/issues/1685) proposes extending native measurement to plain-format event macros and `matches!` scrutinees.
 - **Date:** 2026-12-13
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-13 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner-approved #1685 (2026-12-13), extending Decision 0019's allowlist to plain-format tracing/log event macros and matches! scrutinees, with field forms and patterns kept opaque, as confirmed in the supervisor's source review.
 - **Amends:** [Decision 0019, items 1–6](../../semantic-evidence/decisions/0019-rust-expression-macro-measurement.md#decision)
 
 - **Event macros.** Add `trace!`, `debug!`, `info!`, `warn!` and `error!` as bare names or
