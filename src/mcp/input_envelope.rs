@@ -7,14 +7,23 @@
 //! `anyOf`, below), `if`/`then`, defaults and descriptions. Bounds the model routinely needs, such as
 //! `limit`'s, are stated in the descriptions.
 //!
-//! Dropping an assertion widens what a schema accepts, with three exceptions, each handled:
+//! The guarantee below holds for the fragment of JSON Schema the catalog's inputs use, which
+//! [`supported`] checks: every `$ref` names a root definition (`#/$defs/<name>`), none sits under
+//! `not` or `if`, and no schema uses `contains`, `minContains`, `maxContains`, `propertyNames`,
+//! `dependentSchemas`, `unevaluatedItems`, `unevaluatedProperties`, `$id`, `$anchor` or the
+//! dynamic references. A full input schema outside it is refused when the envelope is built (a
+//! debug assertion, and a test over every catalog input), not rewritten.
+//!
+//! Within that fragment, dropping an assertion widens what a schema accepts, with three
+//! exceptions, each handled:
 //! - under `not` it narrows, so `not` subschemas are kept as written;
 //! - under `if` it changes which branch applies, so `if` subschemas are kept as written;
 //! - under `oneOf` it can make a second alternative match an instance only one matched, which
 //!   `oneOf` then refuses, so every `oneOf` becomes `anyOf`. An instance that matches exactly
 //!   one alternative matches at least one. Code-mode renderers draw `anyOf` and `oneOf` alike.
 //!
-//! The envelope therefore accepts every instance the full schema accepts. The server still
+//! Renaming a `oneOf` breaks no reference, since every reference names a root definition. The
+//! envelope therefore accepts every instance the full schema accepts. The server still
 //! validates every call against the full schema (`tools::check`), so it rejects exactly what it
 //! rejected before. The full schemas stay in `catalog::entries()` (`trellis mcp
 //! --full-output-schemas`).
@@ -35,10 +44,28 @@ pub const BOUNDS: [&str; 11] = [
     "uniqueItems",
 ];
 
+/// Keywords outside the supported fragment: dropping a bound under `contains` can add a match
+/// that `maxContains` refuses, the others carry subschemas or references the envelope does not
+/// follow.
+const UNSUPPORTED: [&str; 13] = [
+    "contains",
+    "minContains",
+    "maxContains",
+    "propertyNames",
+    "dependentSchemas",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+    "$id",
+    "$anchor",
+    "$dynamicRef",
+    "$dynamicAnchor",
+    "$recursiveRef",
+    "$recursiveAnchor",
+];
 /// Keywords whose value is a map from names to subschemas.
 const SCHEMA_MAPS: [&str; 3] = ["properties", "$defs", "patternProperties"];
 /// Keywords whose value is a subschema or an array of them.
-const SUBSCHEMAS: [&str; 8] = [
+const SUBSCHEMAS: [&str; 7] = [
     "items",
     "prefixItems",
     "additionalProperties",
@@ -46,14 +73,73 @@ const SUBSCHEMAS: [&str; 8] = [
     "anyOf",
     "then",
     "else",
-    "contains",
 ];
 
-/// The advertised envelope of a full, self-contained tool input schema.
+/// The advertised envelope of a full, self-contained tool input schema in the [`supported`]
+/// fragment.
 pub fn envelope(full: &Value) -> Value {
+    if cfg!(debug_assertions)
+        && let Err(reason) = supported(full)
+    {
+        panic!("input schema outside the envelope's fragment: {reason}");
+    }
     let mut schema = full.clone();
     strip(&mut schema);
     schema
+}
+
+/// Whether a full input schema is in the fragment whose envelope only widens: see the module
+/// documentation. The error says where it leaves it.
+pub fn supported(full: &Value) -> Result<(), String> {
+    check(full, full, "", false)
+}
+
+fn check(root: &Value, schema: &Value, at: &str, kept: bool) -> Result<(), String> {
+    let Value::Object(object) = schema else {
+        return Ok(());
+    };
+    for (keyword, value) in object {
+        let here = format!("{at}/{keyword}");
+        if UNSUPPORTED.contains(&keyword.as_str()) {
+            return Err(format!("{here} is not supported"));
+        }
+        match keyword.as_str() {
+            "$ref" => {
+                let name = value
+                    .as_str()
+                    .and_then(|reference| reference.strip_prefix("#/$defs/"))
+                    .filter(|name| !name.contains(['/', '~']))
+                    .ok_or_else(|| format!("{here} does not name a root definition"))?;
+                if root["$defs"].get(name).is_none() {
+                    return Err(format!("{here} names a missing definition"));
+                }
+                if kept {
+                    return Err(format!("{here} is under `not` or `if`"));
+                }
+            }
+            keyword if SCHEMA_MAPS.contains(&keyword) => {
+                for (name, inner) in value.as_object().into_iter().flatten() {
+                    check(root, inner, &format!("{here}/{name}"), kept)?;
+                }
+            }
+            keyword
+                if SUBSCHEMAS.contains(&keyword) || matches!(keyword, "oneOf" | "not" | "if") =>
+            {
+                let kept = kept || matches!(keyword, "not" | "if");
+                match value {
+                    Value::Array(items) => {
+                        for (index, inner) in items.iter().enumerate() {
+                            check(root, inner, &format!("{here}/{index}"), kept)?;
+                        }
+                    }
+                    inner => check(root, inner, &here, kept)?,
+                }
+            }
+            // `const`, `enum`, `default` and the rest hold values, not schemas.
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn strip(schema: &mut Value) {
@@ -155,24 +241,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// `not` and `if` keep their bounds, so a `$ref` from them to a definition the envelope
-    /// stripped would change what they test. No catalog input schema has one.
+    /// Every catalog input is in the fragment whose envelope only widens.
     #[test]
-    fn no_kept_subschema_reads_a_stripped_definition() {
-        fn refs_under_kept(schema: &Value, kept: bool, found: &mut Vec<String>) {
-            match schema {
-                Value::Object(object) => {
-                    for (keyword, value) in object {
-                        if kept && keyword == "$ref" {
-                            found.push(value.to_string());
-                        }
-                        refs_under_kept(value, kept || keyword == "not" || keyword == "if", found);
-                    }
-                }
-                Value::Array(items) => items.iter().for_each(|v| refs_under_kept(v, kept, found)),
-                _ => {}
-            }
-        }
+    fn every_catalog_input_is_supported() {
         for entry in crate::mcp::catalog::advertised(
             crate::mcp::catalog::OutputSchemas::Full,
             crate::mcp::catalog::ToolSet::All,
@@ -180,9 +251,69 @@ pub(crate) mod tests {
         .into_iter()
         .chain([crate::mcp::explore::entry()])
         {
-            let mut found = Vec::new();
-            refs_under_kept(&entry["inputSchema"], false, &mut found);
-            assert!(found.is_empty(), "{}: {found:?}", entry["name"]);
+            assert_eq!(
+                supported(&entry["inputSchema"]),
+                Ok(()),
+                "{}",
+                entry["name"]
+            );
         }
+        assert_eq!(supported(&overlapping()), Ok(()));
+        // A property may be named like an unsupported keyword.
+        let named = json!({"properties":{"contains":{"type":"string","maxLength":3}}});
+        assert_eq!(supported(&named), Ok(()));
+    }
+
+    /// Schemas whose envelope could refuse what they accept, or whose references the renaming
+    /// could break, are refused (#1682 review).
+    #[test]
+    fn shapes_outside_the_fragment_are_refused() {
+        let defs = json!({"D":{"type":"string","maxLength":3}});
+        for (schema, reason) in [
+            // `[1,2]` has one match in full; without `maximum` both match.
+            (
+                json!({"type":"array","contains":{"type":"integer","maximum":1},"maxContains":1}),
+                "/contains is not supported",
+            ),
+            (
+                json!({"type":"array","maxContains":1}),
+                "/maxContains is not supported",
+            ),
+            (
+                json!({"properties":{"p":{"propertyNames":{"maxLength":2}}}}),
+                "/properties/p/propertyNames is not supported",
+            ),
+            // The renamed `oneOf` would leave this pointing nowhere.
+            (
+                json!({"allOf":[{"oneOf":[{"type":"string"},{"type":"null"}]}],
+                    "properties":{"p":{"$ref":"#/allOf/0/oneOf/0"}}}),
+                "/properties/p/$ref does not name a root definition",
+            ),
+            (
+                json!({"$defs":defs,"properties":{"p":{"$ref":"#/$defs/D/maxLength"}}}),
+                "/properties/p/$ref does not name a root definition",
+            ),
+            (
+                json!({"properties":{"p":{"$ref":"#/$defs/Missing"}}}),
+                "/properties/p/$ref names a missing definition",
+            ),
+            (
+                json!({"$defs":defs,"not":{"properties":{"p":{"$ref":"#/$defs/D"}}}}),
+                "/not/properties/p/$ref is under `not` or `if`",
+            ),
+            (
+                json!({"$defs":defs,"if":{"properties":{"p":{"$ref":"#/$defs/D"}}},"then":{}}),
+                "/if/properties/p/$ref is under `not` or `if`",
+            ),
+        ] {
+            assert_eq!(supported(&schema), Err(reason.to_owned()), "{schema}");
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "input schema outside the envelope's fragment")]
+    fn building_an_envelope_outside_the_fragment_fails() {
+        envelope(&json!({"type":"array","contains":{"maximum":1},"maxContains":1}));
     }
 }

@@ -30,8 +30,18 @@ codes and messages, and describe's `toolVersion` is the constant 67.
     `anyOf`, as an `anyOf` added to `allOf`): a call that matches exactly one alternative
     matches at least one. #1673's selector wraps are advertised as `allOf:[{anyOf:[…]}]`;
     code-mode renderers draw `anyOf` and `oneOf` alike, so every parameter still renders.
-- **The advertised input is a validation superset.** The advertised input schema accepts
-  every call the full one accepts, and some it refuses. It is a guide for forming calls, not
+- **The supported fragment.** The rule is built for the JSON Schema the catalog's input
+  schemas use, and the guarantee below is for that fragment only: every `$ref` names a root
+  definition (`#/$defs/<name>`), so none points into a combinator's internals or anywhere a
+  renaming could move; no `$ref` sits under `not` or `if`; and no schema uses `contains`,
+  `minContains`, `maxContains` (dropping a bound under `contains` can add a match that
+  `maxContains` refuses), `propertyNames`, `dependentSchemas`, `unevaluatedItems`,
+  `unevaluatedProperties`, `$id`, `$anchor` or dynamic references. Building the envelope of a
+  full input schema outside the fragment fails (a debug assertion, which a test over every
+  catalog input exercises), rather than rewriting it; a future input that needs such a
+  shape amends this rule first.
+- **The advertised input is a validation superset.** Within that fragment, the advertised
+  input schema accepts every call the full one accepts, and some it refuses. It is a guide for forming calls, not
   the validating schema: the server's argument validation (`tools::check`), which the full
   input schemas describe, is authoritative. Clients must not treat the advertised bounds as
   complete, and must not refuse or rewrite a call only because the advertised schema has no
@@ -68,7 +78,10 @@ codes and messages, and describe's `toolVersion` is the constant 67.
   accepts every valid call and refuses every broken one, and that the advertised schema
   accepts them all. The fixture also carries a schema whose bounds alone tell its `oneOf`
   alternatives apart, with calls the full schema accepts: the advertised form accepts them,
-  and the same form with `oneOf` kept refuses one. No advertised input has a `oneOf`.
+  and the same form with `oneOf` kept refuses one. No advertised input has a `oneOf`. A test
+  checks every catalog input is in the supported fragment, and that schemas outside it (a
+  `contains` with `maxContains`, a `$ref` into `#/allOf/0/oneOf/0`, a `$ref` under `not` or
+  `if`, among others) are refused.
 - **Supersedes** the #1673 note that an advertised input form without bounds is not part of
   that amendment, the #1590 sentence that `--full-output-schemas` advertises the full output
   schemas (it now advertises the full input schemas too), and, for the advertised catalog
