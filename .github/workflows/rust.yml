@@ -28,7 +28,12 @@ jobs:
       # One job's failure must not cancel the others' results.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS jobs run on the self-hosted runner on the maintainer's Mac
+        # (labels self-hosted, macOS, ARM64, trellis-local); hosted macOS runners
+        # aren't paid for. The matrix value keeps the name `macos-latest`, so the
+        # check names (and tools/ci-verify.sh) are unchanged. A pull request from a
+        # fork never runs on the self-hosted runner: it gets the Linux jobs only.
+        os: ${{ fromJSON((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest"]') }}
         job: [browser, tests, checks]
         include:
           # The browser half of the rust lane: debug binaries, the query
@@ -45,7 +50,7 @@ jobs:
           - job: checks
             lanes: --lane lint --lane semantic --lane cohorts --lane checks
             workspaces: . -> target
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && fromJSON('["self-hosted","macOS","ARM64","trellis-local"]') || matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -56,7 +61,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
-          components: rustfmt, clippy
+          components: rustfmt, clippy, rust-src
       # Linux links with mold, which is much faster than the default linker on
       # the large test and debug binaries. macOS keeps its default linker. The
       # action sets Rust's linker flags before rust-cache, so they are part of
@@ -100,10 +105,20 @@ jobs:
       # On Linux the browser job also checks Chromium's system libraries and
       # layout font in the background, and installs them with apt only if one is missing, since
       # only the browser suite at its end needs them (#244).
-      - run: ./tools/verify ${{ matrix.lanes }}
+      # On the self-hosted macOS runner, verify waits its turn on the host's
+      # shared heavy-run lease (one medium slot), so CI takes turns with local
+      # builds instead of competing for the machine. Setup above stays outside it.
+      - run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            exec ./tools/heavy_run.sh ./tools/verify ${{ matrix.lanes }}
+          fi
+          exec ./tools/verify ${{ matrix.lanes }}
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
           TRELLIS_BROWSER_SYSTEM_DEPS: ${{ runner.os == 'Linux' && '1' || '' }}
+          MIMIR_HEAVY_LOCK_FILE: ${{ runner.os == 'macOS' && '/Users/Shared/mimir-heavy-locks/heavy.lock' || '' }}
+          MIMIR_HEAVY_TIER: medium
+          MIMIR_HEAVY_LOCK_TIMEOUT: 14400
       - name: Show hung-test samples
         if: failure() && matrix.job == 'tests' && runner.os == 'macOS'
         run: |
