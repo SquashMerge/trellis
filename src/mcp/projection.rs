@@ -1581,14 +1581,18 @@ const GRAPH_DEFAULTS: (&[&str], &[&str]) = (
 
 /// #1672: write each field's most common value among `objects` once in `defaults` (the
 /// first such value on a tie) and leave it out of the objects that carry it, when at least
-/// two objects share it. A field already in `defaults` keeps that value. Callers list only
-/// fields every object carries, so an absent field reads as the default.
+/// two objects share it. A field already in `defaults` keeps that value. A field defaults
+/// only when every object carries it, so an absent field always reads as the default and a
+/// reader never adds a field the object's type does not have.
 pub(super) fn hoist_defaults(
     mut objects: Vec<&mut serde_json::Map<String, Value>>,
     fields: &[&str],
     defaults: &mut serde_json::Map<String, Value>,
 ) {
     for field in fields {
+        if objects.iter().any(|object| !object.contains_key(*field)) {
+            continue;
+        }
         let value = match defaults.get(*field) {
             Some(value) => value.clone(),
             None => {

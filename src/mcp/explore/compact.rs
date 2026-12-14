@@ -43,6 +43,8 @@ const OUTGOING_DEFAULTS: &[&str] = &["path", "boundaryReason", "evidenceTier", "
 const DECLARATION_DEFAULTS: &[&str] = &["evidenceTier", "freshness"];
 /// An edge's `source` or `target` is often the selected file on every row of its view.
 const EDGE_DEFAULTS: &[&str] = &["evidenceTier", "freshness", "source", "target"];
+/// An unresolved row has no target and no evidence tier: only fields it carries default.
+const UNRESOLVED_DEFAULTS: &[&str] = &["freshness", "source"];
 
 pub(super) fn page(rows: &mut [Value], meta: &mut Value) -> Result<()> {
     let documents = meta["native"]
@@ -88,12 +90,11 @@ pub(super) fn page(rows: &mut [Value], meta: &mut Value) -> Result<()> {
     for tag in ["reference_production", "reference_test", "observed_user"] {
         hoist(rows, tag, "/row/value", EDGE_DEFAULTS, &mut defaults);
     }
-    // An unresolved site has no target.
     hoist(
         rows,
         "reference_unresolved",
         "/row/value",
-        &EDGE_DEFAULTS[..3],
+        UNRESOLVED_DEFAULTS,
         &mut defaults,
     );
     hoist(

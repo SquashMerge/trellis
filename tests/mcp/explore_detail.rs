@@ -485,6 +485,83 @@ async fn explore_detail_compact_identities_restore_the_full_keys() {
     assert!(checked > 0);
 }
 
+/// #1672 review: a default restores only fields a row type carries. On a page with two
+/// syntax production edges and an unresolved import, the edges take the default evidence
+/// tier and the unresolved row, which has none, does not; decoding gives back the full
+/// rows' values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_detail_defaults_never_add_a_field_a_row_lacks() {
+    let mut files = crate::explore_catalog::files();
+    files.retain(|(path, _)| *path != "web/app.js");
+    files.push((
+        "web/app.js",
+        "import './missing.js';\nimport {util} from './util.js';\nimport {other} from './other.js';\n\
+         export function load() { util(); other(); }\n",
+    ));
+    files.push(("web/other.js", "export function other() {}\n"));
+    let checkout = Checkout::with_files(&files).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let args = json!({"schemaVersion":1,"kind":"file","target":"web/app.js",
+        "aspects":["references"]});
+    let compact = session.explore(args.clone());
+    let mut full_args = args;
+    full_args["detail"] = json!("full");
+    let full = session.explore(full_args);
+    success(&compact);
+    success(&full);
+    let section = section(&compact, "references");
+    assert_eq!(
+        section["meta"]["defaults"]["evidenceTier"], "syntax",
+        "{section}"
+    );
+    let restored = crate::explore_catalog::expanded_rows(section);
+    let detailed = section_rows(&full, "references");
+    let (mut edges, mut unresolved) = (0, 0);
+    for (row, whole) in restored.iter().zip(&detailed) {
+        assert_eq!(row["type"], whole["type"]);
+        let (value, whole) = (&row["row"]["value"], &whole["row"]["value"]);
+        match row["type"].as_str().unwrap() {
+            "reference_production" => {
+                edges += 1;
+                for field in ["evidenceTier", "count", "semanticSites", "omittedSites"] {
+                    assert_eq!(value[field], whole[field], "{field}: {row}");
+                }
+                for end in ["source", "target"] {
+                    for field in ["path", "package", "sourceSetId", "language"] {
+                        assert_eq!(
+                            value[end].get(field),
+                            whole[end].get(field),
+                            "{end}.{field}"
+                        );
+                    }
+                }
+            }
+            "reference_unresolved" => {
+                unresolved += 1;
+                assert!(value.get("evidenceTier").is_none(), "{row}");
+                assert!(whole.get("evidenceTier").is_none(), "{whole}");
+                assert_eq!(value["reason"], whole["reason"]);
+                for field in ["path", "sourceSetId", "language"] {
+                    assert_eq!(value["source"].get(field), whole["source"].get(field));
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        edges >= 2 && unresolved == 1,
+        "{edges} edges, {unresolved} unresolved"
+    );
+    // The compact edges left the shared tier out; the unresolved row never had one.
+    for row in rows(section, "reference_production") {
+        assert!(row["value"].get("evidenceTier").is_none(), "{row}");
+    }
+}
+
+fn section_rows(answer: &Value, aspect: &str) -> Vec<Value> {
+    section(answer, aspect)["rows"].as_array().unwrap().clone()
+}
+
 /// A compact row's field, or its section's default when the row leaves it out (#1672).
 fn value(section: &Value, row: &Value, field: &str) -> Value {
     row.get(field)

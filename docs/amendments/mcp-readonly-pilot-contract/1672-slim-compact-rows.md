@@ -27,6 +27,9 @@ least two rows carry it; a value only one row carries stays on that row. A row w
 value equals the default leaves the field out; a row with another value keeps it. So a
 field listed for a row type and absent from such a row has the section's default
 value. A field another row type of the same page already defaulted keeps that default.
+Each listed field is one its row type always carries, and a reader restores a default
+only into the fields listed for that row's type: a default never adds a field a row
+does not have (an unresolved reference row has no evidence tier).
 Defaults are computed over the fitted page, as every other compact value is, so the
 same row on two pages can state different fields: rows from different pages compare
 once each page's defaults are applied.
@@ -37,7 +40,7 @@ once each page's defaults are applied.
 | `outgoing_call` | `path` (always the root's file), `boundaryReason`, `evidenceTier`, `freshness` |
 | `declaration` | `evidenceTier` and `freshness` (at `value`), `kind` and `role` (at `value.declaration`) |
 | `reference_production`, `reference_test`, `observed_user` (at `value`) | `evidenceTier`, `freshness`, `source`, `target` |
-| `reference_unresolved` (at `value`) | `evidenceTier`, `freshness`, `source` |
+| `reference_unresolved` (at `value`) | `freshness`, `source` (it has no evidence tier or target) |
 | `membership` | `app`, `layer`, `freshness` |
 
 Document and identity keys share `sourceSetId` and `language` the same way. A key is an

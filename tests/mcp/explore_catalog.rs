@@ -196,7 +196,7 @@ pub(super) fn expanded_rows(section: &Value) -> Vec<Value> {
                 "/row/value",
                 &["evidenceTier", "freshness", "source", "target"],
             )],
-            "reference_unresolved" => &[("/row/value", &["evidenceTier", "freshness", "source"])],
+            "reference_unresolved" => &[("/row/value", &["freshness", "source"])],
             "membership" => &[("/row", &["app", "layer", "freshness"])],
             _ => &[],
         };
