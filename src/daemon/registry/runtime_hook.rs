@@ -13,13 +13,14 @@ impl CheckoutRegistry {
     }
 
     /// A begin for `key` starts: its baseline is dropped, and the ticket returned lets only
-    /// this begin record the next one.
-    pub fn turn_start(&mut self, key: TurnKey) -> u64 {
+    /// this begin record the next one. The baselines dropped are returned, for the caller to
+    /// release outside the registry's lock.
+    pub fn turn_start(&mut self, key: TurnKey) -> (u64, Vec<turn::Baseline>) {
         let now = self.turn_now();
-        let ticket = self.turn_baselines.start(key, now);
+        let started = self.turn_baselines.start(key, now);
         // A new expiry deadline for the lifecycle owner.
         self.lifecycle.notify_one();
-        ticket
+        started
     }
 
     /// Record `key`'s baseline for `turn`, for the begin that took `ticket`, with the turn
@@ -94,6 +95,13 @@ impl CheckoutRegistry {
     #[doc(hidden)]
     pub fn borrowed_results_for_tests(&self) -> usize {
         self.turn_baselines.borrowed_results()
+    }
+
+    /// How often each borrowed turn-start result was evaluated for a rules diff (#1536).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn borrowed_evaluations_for_tests(&self) -> Vec<usize> {
+        self.turn_baselines.borrowed_evaluations()
     }
 }
 
@@ -250,6 +258,19 @@ impl std::fmt::Display for TurnGenerationReplaced {
 
 impl std::error::Error for TurnGenerationReplaced {}
 
+/// Drop baselines a begin replaced off the request path, and always outside the registry's
+/// lock (#1536): the last borrow of a large result takes a while to free. One releasing thread
+/// takes at most [`turn::RELEASE_QUEUE`] at a time; past them, the begin drops its own here.
+fn release_baselines(released: Vec<turn::Baseline>) {
+    static RELEASER: std::sync::OnceLock<turn::Releaser<Vec<turn::Baseline>>> =
+        std::sync::OnceLock::new();
+    if released.iter().any(|baseline| baseline.borrowed.is_some()) {
+        RELEASER
+            .get_or_init(|| turn::Releaser::new(turn::RELEASE_QUEUE))
+            .release(released);
+    }
+}
+
 /// Run the test hook, if one is set, at `point`.
 fn reached(
     _registry: &Arc<tokio::sync::Mutex<CheckoutRegistry>>,
@@ -314,7 +335,9 @@ pub fn hook_turn(
         turn::Phase::Begin => {
             // First: a begin that reaches the daemon and then does not record leaves no
             // baseline.
-            let ticket = handle.block_on(async { registry.lock().await.turn_start(key.clone()) });
+            let (ticket, released) =
+                handle.block_on(async { registry.lock().await.turn_start(key.clone()) });
+            release_baselines(released);
             let head = match checkout.settle_until(deadline) {
                 Ok(head) => head,
                 Err(error) => return Ok(not_settled(error)),

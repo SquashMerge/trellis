@@ -6,7 +6,7 @@
 - **Ratification:** Ratified by the supervisor on 2026-12-13 under the owner's amendment-ratification delegation (2026-11-08); it extends the owner's rulings on #1639 (actionable lookup candidates), #1640 (compact Explore rows) and #1584 (exact literal lookup), as confirmed in Prime2's source review.
 - **Amends:** [Hand-reviewed contract checks](../../mcp-readonly-pilot-contract.md#hand-reviewed-contract-checks-not-executed-tests), [#1584 session selection and input](1584-explore.md#session-selection-and-input), [#1640 default compact rows](1640-explore-compact-sections.md#default-compact-rows-and-metadata)
 
-`toolVersion` is **63** (previously 62, #1633), because the Explore description
+`toolVersion` is **64** (previously 63, #1673), because the Explore description
 changes. The default and all tool sets, their entries and their order are unchanged.
 
 ## Failure text
@@ -37,15 +37,16 @@ unchanged, and the text is still not a result to decode.
 
 A symbol target that is a crate-relative Rust module path also names the stable lookup
 keys that path spells. Such a literal has two or more `::`-separated ASCII Rust
-identifiers, optionally starting with `crate`; `self`, `super`, `Self` or a later
-`crate` make it no module path. The segments after an optional leading `crate` are the
+identifiers, optionally starting with `crate`; `self`, `super`, `Self`, the keyword
+`mod` or a later `crate` make it no module path. The segments after an optional leading `crate` are the
 path below the crate root.
 
 The path is mapped through the proved module tree of the owner-published architecture
 core: each Rust document that a unique, witnessed `mod` chain reaches from one crate
 root ([#1274](https://github.com/SquashMerge/trellis/issues/1274)). Such a chain follows
 only `mod` items without a custom path, so a document's module path is its path below
-the root's directory, without `.rs` or `/mod.rs`; a root's own module path is empty.
+the root's directory, without `.rs` or `/mod.rs`, so a `mod.rs` is only its
+directory's module; a root's own module path is empty.
 For each such document whose module path is a proper prefix of the segments, the
 document path, `::` and the remaining segments form a candidate key. Every crate whose
 tree matches contributes; there is no crate precedence.

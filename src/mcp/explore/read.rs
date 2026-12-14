@@ -70,10 +70,11 @@ pub(super) fn in_directory(path: &str, directory: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
-/// The segments below the crate root of a crate-relative Rust module path (#1671):
-/// `a::b::f` or `crate::a::b::f`, every segment an ASCII Rust identifier. `self::` and
-/// `super::` paths are relative to a module the literal does not name, so they are none.
-pub(super) fn rust_module_path(literal: &str) -> Option<Vec<&str>> {
+/// The path below the crate root of a crate-relative Rust module path (#1671): `a::b::f`,
+/// or `crate::a::b::f` without its `crate::`, every segment an ASCII Rust identifier.
+/// `self::` and `super::` paths are relative to a module the literal does not name, and
+/// `mod` is a keyword, never a segment, so they are none. It borrows the literal.
+pub(super) fn rust_module_path(literal: &str) -> Option<&str> {
     let identifier = |segment: &str| {
         let mut chars = segment.chars();
         chars
@@ -82,20 +83,17 @@ pub(super) fn rust_module_path(literal: &str) -> Option<Vec<&str>> {
             && chars.all(|next| next == '_' || next.is_ascii_alphanumeric())
             && segment != "_"
     };
-    let mut segments: Vec<&str> = literal.split("::").collect();
-    if segments.len() < 2 || !segments.iter().all(|segment| identifier(segment)) {
+    if !literal.contains("::") || !literal.split("::").all(identifier) {
         return None;
     }
-    if segments[0] == "crate" {
-        segments.remove(0);
-    }
-    if segments
-        .iter()
-        .any(|segment| matches!(*segment, "crate" | "self" | "super" | "Self"))
+    let path = literal.strip_prefix("crate::").unwrap_or(literal);
+    if path
+        .split("::")
+        .any(|segment| matches!(segment, "crate" | "self" | "super" | "Self" | "mod"))
     {
         return None;
     }
-    Some(segments)
+    Some(path)
 }
 
 fn resolve(
@@ -113,10 +111,10 @@ fn resolve(
         // A Rust module path also names the stable keys it spells through the proved
         // module tree (#1671); those keys still match only exactly.
         let keys = match rust_module_path(literal) {
-            Some(segments) => context
+            Some(path) => context
                 .context("store_unavailable: architecture context absent")?
-                .rust_module_path_keys(&segments),
-            None => BTreeSet::new(),
+                .rust_module_path_keys(path, &mut *check)?,
+            None => BTreeMap::new(),
         };
         let found = response.mcp_resolve_native_with(literal, &keys, None, check)?;
         let mut seen = BTreeSet::new();

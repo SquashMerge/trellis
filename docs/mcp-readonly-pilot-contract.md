@@ -129,6 +129,7 @@ Owner-directed amendment from the 2026-10-31 live review (gaps 12–13 and the M
 - **Capacity messages.** `too_many_requests` names its limit: `Too many concurrent tool calls on this connection (limit 4); wait for one to finish`, or `Too many concurrent tool calls in the daemon (limit 16); retry shortly`; the non-call `-32000` refusal says `Too many outstanding requests on this connection (limit 16)`. The summary text carries the same message.
   *Amended by [#1599](amendments/mcp-readonly-pilot-contract/1599-queue-concurrent-calls.md): The call capacity messages above are superseded; the non-call message is unchanged.*
 - **Descriptions.** Every catalog entry has an agent-facing `description` naming its purpose, defaults and compact mode.
+  *Amended by [#1673: short descriptions, visible selectors and a flat `data` envelope](amendments/mcp-readonly-pilot-contract/1673-short-descriptions.md): descriptions are a sentence or two; the exact rules are the contract's and the output schemas'.*
 
 ## Amendment (#593): stable declaration lookup keys
 
@@ -520,6 +521,7 @@ unchanged, as are the CLI and the browser.
     accept (`Invalid tool arguments: a field is not in this tool's inputSchema`),
     then a missing required field, then each field in the existing validation order.
     Non-object arguments say `Tool arguments must be a JSON object`.
+    *Amended by [#1673: short descriptions, visible selectors and a flat `data` envelope](amendments/mcp-readonly-pilot-contract/1673-short-descriptions.md): an unknown field's message names the field, quoted and bounded, and lists the accepted fields.*
   - For example, an explain `target` that is not a check identity gives `` `target`
     must be the identity object from a trellis_rules_check instance: {sourceSetId,
     language, path, sid} ``.
@@ -1045,6 +1047,7 @@ retrieval. Relevance is not evidence. Inspect hits with trellis_declaration at t
 basis; a later publication can make that basis conflict. Zero hits does not prove absence.”
 Search relevance never becomes #22 evidence, a binding, durable-anchor replacement or an
 input proof for another tool. No hosted embedding or reranker is in scope.
+*Amended by [#1673: short descriptions, visible selectors and a flat `data` envelope](amendments/mcp-readonly-pilot-contract/1673-short-descriptions.md): the description text is no longer fixed here.*
 
 ### `trellis_declaration` (W3)
 
