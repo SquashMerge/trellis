@@ -3475,6 +3475,7 @@ fn stage_copy_candidates(
         destination,
         &parts.producer.name,
         base.batch_id,
+        parts.descriptor.completion == crate::scip_raw::Completion::Complete,
         &mut next,
         &mut inherited,
         &mut emit,

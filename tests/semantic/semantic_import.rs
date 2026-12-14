@@ -742,7 +742,7 @@ fn synthetic_typescript_reference_gap_uses_the_same_producer_claim_as_native_con
             (6, 12, "local 0", 1),
             (use_span.start, use_span.end, "local 0", 0),
         ],
-        Vec::new(),
+        vec![("local 0", 0, vec![])],
     );
     let native = rejoin_reference_fixture("scip-typescript", &inventory, &artifact, &sources);
     assert!(native.reference_evidence.references.is_empty());
