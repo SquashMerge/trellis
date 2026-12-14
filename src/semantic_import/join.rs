@@ -624,10 +624,10 @@ fn classify_producer_use<S: JoinStore, I: DocumentJoinState>(
         ..
     } = occurrence;
     let anchor = &reference.anchor;
-    let skip = if reference.status == semantic::JoinStatus::Exact {
-        Some(ReferenceSkip::UnacceptedNativeReference)
-    } else if gap == ReferenceGap::Crossing {
+    let skip = if gap == ReferenceGap::Crossing {
         Some(ReferenceSkip::CrossesReferenceGap)
+    } else if reference.status == semantic::JoinStatus::Exact {
+        Some(ReferenceSkip::UnacceptedNativeReference)
     } else if targets.resolution == semantic::Resolution::Ambiguous {
         Some(ReferenceSkip::AmbiguousReferenceTarget)
     } else if targets.resolution != semantic::Resolution::Resolved {

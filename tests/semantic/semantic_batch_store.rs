@@ -10379,6 +10379,41 @@ fn producer_reference_dependency_change_keeps_the_historical_proof() {
     assert_eq!(old_sources[source], new_sources[source]);
     assert!(evidence_at(current).regions.is_empty());
     assert_eq!(evidence_at(prior), before);
+    let base = world.store.selected_raw_inputs_at(current).unwrap()[0].batch_id;
+    assert!(
+        !world
+            .store
+            .inherited_reference_copy_candidate_for_tests(
+                current,
+                "rust-analyzer",
+                base,
+                source,
+                &world.cancel,
+            )
+            .unwrap()
+    );
+
+    fs::remove_dir_all(world.root.join("added")).unwrap();
+    fs::write(world.root.join("Cargo.toml"), manifest).unwrap();
+    world.republish_with_rejoin();
+    let refreshed = evidence_at(world.store.index_baseline().unwrap());
+    assert_eq!(refreshed.references.len(), 1);
+    assert_eq!(
+        refreshed.references[0].derived_from,
+        before.references[0].derived_from
+    );
+    assert_eq!(
+        refreshed
+            .regions
+            .iter()
+            .map(|proof| (&proof.range, &proof.basis))
+            .collect::<Vec<_>>(),
+        before
+            .regions
+            .iter()
+            .map(|proof| (&proof.range, &proof.basis))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -10433,6 +10468,14 @@ fn producer_reference_sql_fault_rolls_back_selection_and_retirement_collects_evi
     drop(admitted);
     drop(leader);
 
+    // Give the replacement its own native capture pin. If it captured at
+    // `prior`, the new selection would intentionally keep that pin alive.
+    world.store.set_retention_clock_for_tests(1_001, 1);
+    write_files(
+        &world.root,
+        &[("other.js", "function unrelated() { return 9; }\n")],
+    );
+    world.republish();
     let mut replacement = world.fixture().reference("rust-analyzer");
     replacement.artifact("rust", vec![]);
     replacement.exclude("rust", "src/lib.rs", "notRequested");

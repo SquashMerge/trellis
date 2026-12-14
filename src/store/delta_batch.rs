@@ -527,6 +527,32 @@ impl Store {
             Ok(())
         })
     }
+
+    #[cfg(feature = "test-support")]
+    pub fn inherited_reference_copy_candidate_for_tests(
+        &self,
+        destination: IndexPin,
+        producer: &str,
+        base_batch: i64,
+        document: &crate::native_records::DocumentKey,
+        cancel: &CancelFlag,
+    ) -> Result<bool> {
+        let mut document = Some((document.language.clone(), document.path.clone()));
+        let mut copiable = false;
+        self.delta_copy_candidates(
+            destination,
+            producer,
+            base_batch,
+            &mut || Ok(document.take()),
+            &mut |_, _| Ok(true),
+            &mut |_| {
+                copiable = true;
+                Ok(false)
+            },
+            cancel,
+        )?;
+        Ok(copiable)
+    }
 }
 
 impl Store {

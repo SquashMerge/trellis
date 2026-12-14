@@ -1916,6 +1916,15 @@ const DOCUMENT_FLAGS_SQL: &str = "SELECT w.requested, w.failed, w.eligible, w.un
 
 impl StagedJoin<'_> {
     fn reference_closure(&self, doc: Option<i64>) -> Result<()> {
+        self.ctx.check_cancel()?;
+        let authority: i64 = match doc {
+            Some(doc) => self
+                .conn()
+                .prepare_cached("SELECT count(*) FROM out_reference_authority WHERE doc=?1")?
+                .query_row([doc], |row| row.get(0))?,
+            None => self.emitted.get()[REFERENCE_AUTHORITY],
+        };
+        self.ctx.charge(usize::try_from(authority)?)?;
         let scope = if doc.is_some() { "o.doc=?1 AND " } else { "" };
         let proof = format!(
             "SELECT 1 FROM out_producer_references o \
@@ -1962,7 +1971,7 @@ impl StagedJoin<'_> {
                 None,
             ));
         }
-        Ok(())
+        self.ctx.check_cancel()
     }
 
     fn conn(&self) -> &Connection {

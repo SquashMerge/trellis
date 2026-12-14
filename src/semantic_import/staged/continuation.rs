@@ -1139,6 +1139,54 @@ mod tests {
         };
         let (descriptor, pages) =
             testing::single_artifact_batch(&capture, producer, language, &artifact).unwrap();
+        let independent = rust_references.then(|| {
+            let pages: Vec<_> = pages.iter().map(Vec::as_slice).collect();
+            let mut inventories = testing::admit_in_memory_from_capture(
+                &capture,
+                &descriptor,
+                &pages,
+                &[&artifact],
+                &cancel,
+            )
+            .unwrap();
+            let inventory = inventories.pop().unwrap();
+            let parsed: crate::batch_descriptor::Descriptor =
+                serde_json::from_slice(&descriptor).unwrap();
+            let producer = parsed.check_producer().unwrap().producer();
+            let (native, sources) = store.retained_native_snapshot_at(pin).unwrap();
+            let document = native
+                .revision
+                .documents
+                .iter()
+                .find(|doc| doc.key.language == "rust")
+                .unwrap();
+            let basis = semantic::SemanticBasis {
+                producer_id: producer.id.clone(),
+                producer_version: producer.version.clone(),
+                producer_hash: producer.executable_hash.clone(),
+                artifact_hash: inventory.artifact_hashes[0].clone(),
+                language: semantic::Language::Rust,
+                source_set_id: document.key.source_set_id.clone(),
+                revision_id: native.revision.id.clone(),
+                source_manifest_hash: inventory.source_manifest_hash.clone(),
+                toolchain_hash: native.revision.toolchain_hash.clone(),
+                config_hash: native.revision.config_hash.clone(),
+                dependency_hash: native.revision.dependency_hash.clone(),
+                lookup_dependencies: Vec::new(),
+            };
+            crate::semantic_import::RejoinResult::from_covered_inventory(
+                &inventory,
+                &native,
+                &sources,
+                &native,
+                &sources,
+                producer,
+                &[(document.key.clone(), basis)].into(),
+                1,
+                &[document.key.clone()].into(),
+            )
+            .unwrap()
+        });
         let batch_dir = root.join(".trellis-semantic-batch-test");
         std::fs::create_dir(&batch_dir).unwrap();
         std::fs::write(batch_dir.join("source-00000.json"), &pages[0]).unwrap();
@@ -1245,10 +1293,25 @@ mod tests {
                 && phases.contains("Closure")
         );
         assert_eq!(completed.report(), full.report());
-        assert_eq!(
-            testing::staged_publication_with_references(&mut admitted).unwrap(),
-            expected
-        );
+        let reopened = testing::staged_publication_with_references(&mut admitted).unwrap();
+        if let Some((oracle, references)) = independent {
+            assert_eq!(reopened.1, references);
+            assert_eq!(reopened.0.coverage, oracle.publication.coverage);
+            for field in [
+                "requested",
+                "matched",
+                "skipped",
+                "ambiguous",
+                "unsupported",
+            ] {
+                assert_eq!(
+                    completed.report()["languages"][0][field],
+                    oracle.report["languages"][0][field],
+                    "{field}"
+                );
+            }
+        }
+        assert_eq!(reopened, expected);
         assert!(completed.attempt() > full.attempt());
         // Explicit reimport admission can grant only its fully validated native destination.
         let granted = admitted

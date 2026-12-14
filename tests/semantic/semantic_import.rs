@@ -720,8 +720,9 @@ fn rejoin_reference_fixture(
         artifact,
         sources,
         producer,
-        &[(doc, basis)].into(),
+        &[(doc.clone(), basis)].into(),
         encoding,
+        &[doc].into(),
     )
     .unwrap()
 }
@@ -824,8 +825,96 @@ fn synthetic_typescript_reference_gap_uses_the_same_producer_claim_as_native_con
     ]);
     let crossing = rejoin_reference_fixture("scip-typescript", &inventory, &synthetic, &sources);
     assert!(crossing.1.references.is_empty());
+    assert!(crossing.1.regions.is_empty());
     assert_eq!(crossing.0.report["languages"][0]["unsupported"], 0);
     assert_eq!(crossing.0.report["languages"][0]["skipped"], 1);
+}
+
+#[test]
+fn synthetic_typescript_reference_skips_only_block_intersected_regions() {
+    const SOURCE: &str = "const target = 1;\nconst other = 2;\nconst first = `${target}`;\nconst last = `${other}`;\n";
+    let declaration = SOURCE.find("target").unwrap();
+    let other = SOURCE.find("other").unwrap();
+    let start = SOURCE.rfind("target").unwrap();
+    let last = SOURCE.rfind("other").unwrap();
+    let use_span = native::Range {
+        start,
+        end: start + 6,
+    };
+    let unused_region = native::Range {
+        start: last - 2,
+        end: last + 6,
+    };
+    for (target_symbol, distinct_definition, import_only, expected_opaque) in [
+        ("local 1", false, false, 1),
+        ("pkg external.", false, false, 1),
+        ("local 0", true, false, 1),
+        ("local 0", false, true, 0),
+    ] {
+        let mut occurrences = vec![
+            (declaration, declaration + 6, "local 0", 1),
+            (
+                start,
+                start + 6,
+                target_symbol,
+                if import_only { 2 } else { 0 },
+            ),
+        ];
+        if distinct_definition {
+            occurrences.push((other, other + 5, "local 0", 1));
+        }
+        let (_root, mut artifact, sources, inventory) = admitted_case(
+            "typescript",
+            SOURCE,
+            occurrences,
+            vec![("local 0", 0, vec![])],
+        );
+        let affected_region = if import_only {
+            // An exact native candidate straddles the region but cannot authorize
+            // the claim's import role. It is still a located reference skip.
+            native::Range {
+                start: start + 1,
+                end: start + 7,
+            }
+        } else {
+            use_span.clone()
+        };
+        artifact
+            .references
+            .retain(|row| row.range.start != last && (import_only || row.range != use_span));
+        let family = artifact.capability_reports[0]
+            .families
+            .iter_mut()
+            .find(|family| family.kind == native::MeasurementKind::Reference)
+            .unwrap();
+        family
+            .gaps
+            .extend(
+                [affected_region, unused_region.clone()].map(|range| native::MeasurementGap {
+                    range,
+                    diagnostic: "synthetic_typescript_test_gap".into(),
+                }),
+            );
+        let (rejoin, evidence) =
+            rejoin_reference_fixture("scip-typescript", &inventory, &artifact, &sources);
+        assert!(evidence.references.is_empty(), "{target_symbol}");
+        assert_eq!(
+            evidence
+                .regions
+                .iter()
+                .map(|row| &row.range)
+                .collect::<Vec<_>>(),
+            [&unused_region]
+        );
+        assert_eq!(
+            rejoin.report["languages"][0]["unsupported"],
+            expected_opaque
+        );
+        assert_eq!(
+            rejoin.report["languages"][0]["skipped"],
+            1 - expected_opaque
+        );
+    }
 }
 
 #[test]

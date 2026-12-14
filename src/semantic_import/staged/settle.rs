@@ -1367,10 +1367,13 @@ impl StagedJoin<'_> {
         )?;
         for (raw, item) in &destination.producer_uses {
             self.ctx.check_cancel()?;
-            if let Some(kind) = item.opaque_gap()
-                && !matches!(outcomes.get(raw), Some(1 | 3))
-            {
-                outcome.opaque_gaps[kind] += 1;
+            if matches!(item, ProducerUse::Skip { .. }) {
+                if let Some(settled) = outcomes.get_mut(raw) {
+                    *settled = 2;
+                }
+                if let Some(kind) = item.opaque_gap() {
+                    outcome.opaque_gaps[kind] += 1;
+                }
             }
         }
         if self.witnessed {
