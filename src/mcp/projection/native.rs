@@ -115,9 +115,11 @@ pub fn declaration_rows(
         }
     }
     let coverage: Vec<_> = coverage.into_values().collect();
+    // #1674: a declaration's own record is incomplete only where its document may have left
+    // unrecorded source unmeasured; a listing also keeps its whole scope's coverage.
     let mut syntax: Vec<_> = coverage
         .iter()
-        .filter(|c| c.selected && c.state != "complete")
+        .filter(|c| record_incomplete(c))
         .map(|c| c.language.as_str())
         .collect();
     if let Some(scope) = scope {
@@ -173,6 +175,7 @@ pub fn outgoing_rows(
             )
         })
         .collect();
+    let whole_semantic = semantic;
     let semantic = retained_semantics(semantic, &selection, documents);
     // The shared builder distinguishes byte cuts from a requested native limit.
     // Preserve standalone byte-cut labels; composite callers disclose their cursor separately.
@@ -183,11 +186,31 @@ pub fn outgoing_rows(
             calls: calls.to_vec(),
             has_more: facts.has_more || selection.range.end < facts.calls.len(),
             external_omitted: facts.external_omitted,
+            external_unproven: facts.external_unproven,
+            unmeasured: facts.unmeasured.clone(),
         };
-        project_outgoing(&retained, &semantic, tiers, selection.compact, count, shown)?
+        let next = (selection.range.end < facts.calls.len()).then_some(selection.range.end);
+        let whole = outgoing_sites(whole_semantic, 0..facts.calls.len());
+        project_outgoing(
+            &retained,
+            &semantic,
+            tiers,
+            selection.compact,
+            count,
+            shown,
+            Some(completeness::Section { next, whole }),
+        )?
     } else {
         // Keep the complete relation's length for the legacy response_bytes distinction.
-        project_outgoing(facts, &semantic, tiers, selection.compact, count, shown)?
+        project_outgoing(
+            facts,
+            &semantic,
+            tiers,
+            selection.compact,
+            count,
+            shown,
+            None,
+        )?
     };
     Ok(envelope)
 }
@@ -199,6 +222,8 @@ pub struct IncomingOmitted {
     pub bound_elsewhere: u64,
     /// #1638: a binding that names another target without proof (`pointsElsewhere`).
     pub points_elsewhere: u64,
+    /// #1674: of those, the callers whose binding does not prove another target.
+    pub points_elsewhere_unproven: u64,
 }
 
 /// Incoming page counts describe emitted rows only. The separate #724 and #1638 virtual
@@ -226,6 +251,7 @@ pub fn incoming_rows(
             )
         })
         .collect();
+    let whole_semantic = semantic;
     let semantic = retained_semantics(semantic, &selection, documents);
     let count = calls.len();
     let envelope = if selection.local_closure {
@@ -237,10 +263,21 @@ pub fn incoming_rows(
             has_more: facts.has_more || selection.range.end < facts.calls.len(),
             bound_elsewhere_omitted: omitted.bound_elsewhere,
             points_elsewhere_omitted: omitted.points_elsewhere,
+            points_elsewhere_unproven: omitted.points_elsewhere_unproven,
+            unmeasured: facts.unmeasured.clone(),
         };
-        project_incoming(&retained, &semantic, tiers, selection.compact, count, true)?
+        let next = (selection.range.end < facts.calls.len()).then_some(selection.range.end);
+        let whole = incoming_sites(facts, whole_semantic, 0..facts.calls.len());
+        project_incoming(
+            &retained,
+            &semantic,
+            tiers,
+            selection.compact,
+            count,
+            Some(completeness::Section { next, whole }),
+        )?
     } else {
-        project_incoming(facts, &semantic, tiers, selection.compact, count, false)?
+        project_incoming(facts, &semantic, tiers, selection.compact, count, None)?
     };
     Ok(envelope)
 }

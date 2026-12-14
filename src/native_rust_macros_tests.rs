@@ -253,11 +253,11 @@ macro_rules! local { () => { helper(1) }; }
 #[cfg(any())]
 fn run(v: i32) {
     let _ = json!({ "a": helper(2) });
-    let _ = matches!(helper(3), 1);
+    let _ = other::matches!(helper(3), 1);
     select! { x = helper(4) => {} }
     local!(helper(5));
     assert!(helper(6) => 1);
-    assert!(matches!(helper(7), 1));
+    assert!(matches!(helper(7)));
     assert!(vec![helper(8)].len() == 1);
     other::assert!(helper(9));
 }
@@ -277,11 +277,11 @@ fn run(v: i32) {
         "macro_rules! local { () => { helper(1) }; }",
         "#[cfg(any())]",
         r#"json!({ "a": helper(2) })"#,
-        "matches!(helper(3), 1)",
+        "other::matches!(helper(3), 1)",
         "select! { x = helper(4) => {} }",
         "local!(helper(5))",
         "assert!(helper(6) => 1)",
-        "matches!(helper(7), 1)",
+        "matches!(helper(7))",
         "other::assert!(helper(9))",
     ] {
         assert!(gap_ranges.contains(&span(text, construct)), "{construct}");
@@ -296,6 +296,169 @@ fn run(v: i32) {
             .contains("not measurable as Rust expressions")
     );
     assert_eq!(artifact.coverage[0].state, "partial");
+}
+
+#[test]
+fn event_macros_measure_plain_format_for_each_allowed_path() {
+    for name in ["trace", "debug", "info", "warn", "error"] {
+        for prefix in ["", "tracing :: /* crate */ ", "::log::"] {
+            let invocation = format!(r#"{prefix}{name}!(/* message */ r"{{}}", helper()?)"#);
+            let text = format!("fn run() {{ {invocation}; }}\n");
+            let artifact = measure(&rust("src/event.rs", &text), true);
+            let [call] = artifact.calls.as_slice() else {
+                panic!("expected one call for {invocation}: {:?}", artifact.calls);
+            };
+            assert_eq!(call.range, span(&text, "helper()"));
+            assert_eq!(
+                call.owner_syntax_id,
+                declaration(&artifact, "run").syntax_id
+            );
+            assert_eq!(
+                artifact.capability_reports[0].macro_expansions,
+                [span(&text, &invocation)]
+            );
+            assert!(
+                gaps(&artifact).is_empty(),
+                "{invocation}: {:?}",
+                gaps(&artifact)
+            );
+            assert_eq!(artifact.coverage[0].state, "complete");
+        }
+    }
+}
+
+fn assert_whole_macro_gap(invocation: &str) {
+    let text = format!("fn run() {{ let _ = {invocation}; }}\n");
+    let artifact = measure(&rust("src/macros.rs", &text), true);
+    assert!(artifact.calls.is_empty(), "{invocation}");
+    assert!(
+        artifact.references.iter().all(|r| r.spelling != "helper"),
+        "{invocation}"
+    );
+    assert!(
+        artifact.capability_reports[0].macro_expansions.is_empty(),
+        "{invocation}"
+    );
+    assert_eq!(gaps(&artifact).len(), 1, "{invocation}");
+    assert_eq!(gaps(&artifact)[0].range, span(&text, invocation));
+    assert_eq!(artifact.coverage[0].state, "partial");
+}
+
+#[test]
+fn event_macros_keep_structured_forms_opaque() {
+    for name in ["trace", "debug", "info", "warn", "error"] {
+        for (prefix, arguments) in [
+            ("tracing::", r#"target: "app", "{}", helper()"#),
+            ("tracing::", r#"parent: None, "{}", helper()"#),
+            ("tracing::", r#"name: "event", "{}", helper()"#),
+            ("", r#"key = helper(), "event""#),
+            ("tracing::", r#"{ key = helper() }, "event""#),
+            ("tracing::", r#"key, "{}", helper()"#),
+            ("tracing::", r#"key = %helper(), "event""#),
+            ("tracing::", r#"key = ?helper(), "event""#),
+            ("tracing::", r#"%key, "{}", helper()"#),
+            ("tracing::", r#"?key, "{}", helper()"#),
+            ("log::", r#"key = helper(); "event""#),
+        ] {
+            assert_whole_macro_gap(&format!("{prefix}{name}!({arguments})"));
+        }
+    }
+}
+
+#[test]
+fn new_allowlist_entries_do_not_match_other_crate_paths() {
+    for name in ["trace", "debug", "info", "warn", "error"] {
+        for prefix in ["other::", "tracing::nested::"] {
+            assert_whole_macro_gap(&format!(r#"{prefix}{name}!("{{}}", helper())"#));
+        }
+    }
+    assert_whole_macro_gap("other::matches!(helper(), Some(x))");
+}
+
+#[test]
+fn event_macros_use_the_first_argument_as_a_format_string() {
+    let text = r#"fn run() { log::info!("{value}", value = helper()); }"#;
+    let artifact = measure(&rust("src/event.rs", text), true);
+    assert_eq!(artifact.calls[0].range, span(text, "helper()"));
+    let ranges: Vec<_> = gaps(&artifact)
+        .iter()
+        .map(|gap| &text[gap.range.start..gap.range.end])
+        .collect();
+    assert_eq!(ranges, [r#""{value}""#, "value"]);
+}
+
+#[test]
+fn matches_measures_only_the_scrutinee_even_when_the_rest_is_not_expression_syntax() {
+    for (path, scrutinee, rest) in [
+        ("matches", "helper()", "Some(value)"),
+        ("std::matches", "helper((1, 2))", "Some(x) if guard(x)"),
+        ("core::matches", "helper::<A, B>()", "_"),
+    ] {
+        let invocation = format!("{path}!({scrutinee} /* here */, {rest})");
+        let text = format!("fn run() {{ assert!({invocation}); }}\n");
+        let artifact = measure(&rust("src/matches.rs", &text), true);
+        let [call] = artifact.calls.as_slice() else {
+            panic!(
+                "expected one scrutinee call for {invocation}: {:?}",
+                artifact.calls
+            );
+        };
+        assert_eq!(call.range, span(&text, scrutinee));
+        assert_eq!(call.spelling.as_deref(), Some("helper"));
+        assert_eq!(
+            gaps(&artifact).len(),
+            1,
+            "{invocation}: {:?}",
+            gaps(&artifact)
+        );
+        let gap = &gaps(&artifact)[0].range;
+        assert_eq!(&text[gap.start..gap.end], format!(" /* here */, {rest}"));
+        assert!(
+            artifact
+                .references
+                .iter()
+                .all(|r| !matches!(r.spelling.as_str(), "Some" | "value" | "guard"))
+        );
+        assert_eq!(artifact.coverage[0].state, "partial");
+    }
+}
+
+#[test]
+fn matches_keeps_unisolatable_scrutinees_opaque() {
+    for invocation in [
+        "matches!(helper() => Some(x))",
+        "matches!(helper() +, Some(x))",
+        "matches!(helper(),)",
+    ] {
+        assert_whole_macro_gap(invocation);
+    }
+}
+
+#[test]
+fn matches_reparse_readers_see_only_the_scrutinee() {
+    use crate::native_rust_macros::{Expansions, MeasuredMacros, plain_tree_for_tests};
+
+    let text = "fn run() { let _ = matches!(dbg!(helper()), Some(value) if guard(value)); }";
+    let artifact = measure(&rust("src/matches.rs", text), true);
+    let tree = plain_tree_for_tests(text);
+    let plain = tree.root_node();
+    let measured = MeasuredMacros::of(&artifact.capability_reports[0]);
+    let mut expansions = Expansions::new(text);
+    expansions.expand_measured(plain, &measured);
+    let fragments: Vec<_> = expansions
+        .arguments()
+        .map(|node| &text[node.byte_range()])
+        .collect();
+    assert_eq!(fragments, ["dbg!(helper())", "(helper())"]);
+
+    let call = span(text, "helper()");
+    let root = expansions.root_for(plain, call.start, call.end);
+    let node = root
+        .descendant_for_byte_range(call.start, call.end)
+        .unwrap();
+    assert_eq!(node.kind(), "call_expression");
+    let guard = span(text, "guard(value)");
+    assert_eq!(expansions.root_for(plain, guard.start, guard.end), plain);
 }
 
 /// Expansion adds facts only inside expanded macros. Every declaration, call, region and

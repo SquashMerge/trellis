@@ -214,9 +214,19 @@ pub(crate) fn unread_tree(text: &str) -> tree_sitter::Tree {
 
 /// The limitation a result carries when it has partial files.
 pub(crate) fn limitation(files: usize) -> String {
+    format!("{files}{}", limitation_tail())
+}
+
+fn limitation_tail() -> String {
     format!(
-        "{files} source file(s) could only be partly read: they have syntax errors, exceed the syntax bounds ({DEPTH} levels, {VISITS} nodes), exceed the per-file evidence budget, or were not read because they exceed --max-file-bytes or aren't UTF-8. Evidence inside partialFiles is missing, and resolution that depends on a partial file stays unknown."
+        " source file(s) could only be partly read: they have syntax errors, exceed the syntax bounds ({DEPTH} levels, {VISITS} nodes), exceed the per-file evidence budget, or were not read because they exceed --max-file-bytes or aren't UTF-8. Evidence inside partialFiles is missing, and resolution that depends on a partial file stays unknown."
     )
+}
+
+/// Whether `text` is a [`limitation`] text, for any file count.
+pub(crate) fn is_limitation(text: &str) -> bool {
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && text[digits..] == limitation_tail()
 }
 
 /// Whether and how a tree lost syntax: its parser errors, otherwise the bounds it exceeds.

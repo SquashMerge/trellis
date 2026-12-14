@@ -89,7 +89,9 @@ retryable after `retryAfterMs`.
 ## Partial answers and boundaries
 
 - `partial:true` means known missing evidence. A caller absent from a partial answer
-  is not proven absent. The rules tools always answer `partial:true` because their
+  is not proven absent. A call answer's `completeness` says why: unproven sites,
+  unmeasured `gaps` to check (path and line), or a cut list. `status:"complete"` needs no
+  grep re-check, apart from its `limits`. The rules tools always answer `partial:true` because their
   evidence is structural.
 - `catchingUp:true` on the envelope means the index is behind the disk (startup, watcher
   work or queued requests). The answer is coherent for its `evidenceBasis` but may miss

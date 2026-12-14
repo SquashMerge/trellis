@@ -1994,7 +1994,9 @@ fn references_rust_dependency_statement_macros_bind_nothing() {
         "fn f(x: u8) { anyhow::ensure!(x > 0); if x == 1 { ::anyhow::bail!(\"x\"); } m::g(); }",
         "use tracing::{debug, error, info, trace, warn};\n\
          fn f(x: u8) { trace!(x); debug!(\"{x}\"); info!(a = x, \"x\"); warn!(\"x\"); error!(\"x\"); m::g(); }",
-        "fn f(x: u8) { tracing::info!(x); ::tracing::warn!(\"x\"); m::g(); }",
+        // Native measurement of the first macro's argument does not change the structural
+        // references walk of the statement or make the field-syntax argument a call site.
+        "fn f() { tracing::info!(\"{}\", m::g()); ::tracing::warn!(x = m::g()); m::g(); }",
         // Mixed with a standard-library statement macro, and inside another call's statement.
         "use anyhow::bail;\nfn f(x: u8) { if x != 1 { println!(\"x\"); bail!(format!(\"x\")); } m::g(); }",
     ];

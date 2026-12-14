@@ -27,6 +27,7 @@ fn call_graph_carries_semantic_status_for_node_languages() {
             call_graph(
                 &json!("graph"),
                 &mut answer(1, 1),
+                &Default::default(),
                 None,
                 &Default::default(),
                 tiers,
@@ -176,6 +177,7 @@ fn project(answer: &mut GraphAnswer, modern: bool) -> Option<Value> {
     call_graph(
         &json!("graph"),
         answer,
+        &Default::default(),
         None,
         &Default::default(),
         &Default::default(),

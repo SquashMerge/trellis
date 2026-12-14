@@ -23,6 +23,7 @@ mod explore_paging;
 mod explore_parity;
 mod explore_replay;
 mod explore_resolution;
+mod explore_row_bytes;
 mod graph_query;
 mod graph_query_store;
 mod graph_query_store_filters;

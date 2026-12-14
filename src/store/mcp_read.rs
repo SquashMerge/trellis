@@ -1644,7 +1644,7 @@ impl EvidenceResponse {
 
     /// Stored evidence on a required path that disagrees with its selected
     /// scope is corruption: it fails typed and schedules a re-index (#261).
-    fn corrupt_evidence(&self, message: &'static str) -> anyhow::Error {
+    pub(super) fn corrupt_evidence(&self, message: &'static str) -> anyhow::Error {
         SelectedIntegrity(message.into()).into()
     }
 
@@ -1808,6 +1808,11 @@ pub struct McpOutgoingWithLines {
     pub has_more: bool,
     /// External calls left out (#665), or `None` when they were kept.
     pub external_omitted: Option<usize>,
+    /// #1674: of those, the calls whose binding does not prove the external target (stale,
+    /// possibly stale, or another boundary): completeness counts them as unproven.
+    pub external_unproven: usize,
+    /// #1674: the owner's unmeasured source that could hold a call of its own.
+    pub unmeasured: super::unmeasured::Unmeasured,
 }
 
 fn mcp_callee_text(
@@ -1917,7 +1922,8 @@ impl EvidenceResponse {
     /// Outgoing calls, without those whose selected binding is external when
     /// `exclude_external` names the producer selection (#665). External calls are dropped
     /// before `limit` applies, so a page holds up to `limit` non-external calls; the second
-    /// value counts the external calls left out.
+    /// value counts the external calls left out, and those of them whose binding does not
+    /// prove the external target (#1674).
     fn mcp_outgoing_excluding(
         &self,
         symbol_id: &str,
@@ -1926,7 +1932,7 @@ impl EvidenceResponse {
         expected: Option<IndexPin>,
         hint_now: &dyn Fn() -> std::time::Instant,
         required_deadline: std::time::Instant,
-    ) -> Result<Option<(McpOutgoing, usize)>> {
+    ) -> Result<Option<(McpOutgoing, (usize, usize))>> {
         self.mcp_outgoing_policy(
             symbol_id,
             limit,
@@ -1950,7 +1956,7 @@ impl EvidenceResponse {
         required_deadline: std::time::Instant,
         deterministic: bool,
         check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<Option<(McpOutgoing, usize)>> {
+    ) -> Result<Option<(McpOutgoing, (usize, usize))>> {
         use crate::native_records::{DocumentKey, Provenance};
         let selected = self.selected(None)?;
         ensure!(
@@ -1996,16 +2002,24 @@ impl EvidenceResponse {
             ))
         });
         let mut external_omitted = 0;
+        let mut external_unproven = 0;
         if let Some(producer) = exclude_external {
             let semantic =
                 self.mcp_call_semantics(producer, &owner.declaration.document, measured.iter())?;
             let mut index = 0;
             measured.retain(|_| {
-                let external = semantic.call(index).is_some_and(|call| {
+                let call = semantic.call(index);
+                let external = call.is_some_and(|call| {
                     call.binding.resolution == crate::semantic_records::Resolution::External
                 });
                 index += 1;
                 external_omitted += usize::from(external);
+                // #1674: a left-out external call still counts as unproven unless its fresh
+                // binding proves the target, so leaving it out never makes an answer complete.
+                external_unproven += usize::from(
+                    external
+                        && !call.is_some_and(super::semantic_display::CallSemantic::proves_target),
+                );
                 !external
             });
         }
@@ -2394,7 +2408,7 @@ impl EvidenceResponse {
                 calls,
                 has_more,
             },
-            external_omitted,
+            (external_omitted, external_unproven),
         )))
     }
 }
@@ -2429,7 +2443,7 @@ impl EvidenceResponse {
         hint_now: &dyn Fn() -> std::time::Instant,
         required_deadline: std::time::Instant,
     ) -> Result<Option<McpOutgoingWithLines>> {
-        let Some((outgoing, external_omitted)) = self.mcp_outgoing_excluding(
+        let Some((outgoing, (external_omitted, external_unproven))) = self.mcp_outgoing_excluding(
             symbol_id,
             limit,
             exclude_external,
@@ -2443,6 +2457,7 @@ impl EvidenceResponse {
         self.mcp_outgoing_lines(
             outgoing,
             exclude_external.map(|_| external_omitted),
+            external_unproven,
             &mut || Ok(()),
         )
     }
@@ -2475,6 +2490,7 @@ impl EvidenceResponse {
                     has_more: false,
                 },
                 None,
+                0,
                 check,
             )?;
             check()?;
@@ -2493,7 +2509,7 @@ impl EvidenceResponse {
         else {
             return Ok(None);
         };
-        let result = self.mcp_outgoing_lines(outgoing, None, check)?;
+        let result = self.mcp_outgoing_lines(outgoing, None, 0, check)?;
         check()?;
         Ok(result)
     }
@@ -2502,6 +2518,7 @@ impl EvidenceResponse {
         &self,
         outgoing: McpOutgoing,
         external_omitted: Option<usize>,
+        external_unproven: usize,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpOutgoingWithLines>> {
         let selected = self.selected(Some(outgoing.owner.pin))?;
@@ -2524,6 +2541,13 @@ impl EvidenceResponse {
         let mut owner_source = checked.item(&outgoing.owner.declaration.range)?;
         owner_source.stable_lookup_key =
             self.mcp_checked_lookup_key(&selected, &outgoing.owner.declaration, checked)?;
+        check()?;
+        let unmeasured = self.mcp_unmeasured_within(
+            &selected,
+            &outgoing.owner.declaration,
+            &outgoing.owner.coverage,
+            true,
+        )?;
         let calls = outgoing
             .calls
             .into_iter()
@@ -2574,6 +2598,8 @@ impl EvidenceResponse {
             calls,
             has_more: outgoing.has_more,
             external_omitted,
+            external_unproven,
+            unmeasured,
         }))
     }
 }
@@ -2608,6 +2634,13 @@ pub struct McpIncomingWithLines {
     /// counted over the same scanned callers as `bound_elsewhere_omitted`. Zero when the
     /// caller asked to include them.
     pub points_elsewhere_omitted: u64,
+    /// #1674: those of the `points_elsewhere_omitted` callers whose binding does not prove
+    /// they call something else: a dispatch or ambiguous boundary, or evidence that is not
+    /// fresh. They could still call the selected declaration.
+    pub points_elsewhere_unproven: u64,
+    /// #1674: the searched scope's documents whose unmeasured source could hold a call
+    /// spelled with the selected declaration's name, whatever `limit` emitted.
+    pub unmeasured: super::unmeasured::Unmeasured,
 }
 
 /// Complete kept relation and the exclusion counts at every ranked kept position.
@@ -2618,6 +2651,8 @@ pub struct McpNativeIncoming {
     pub excluded_before: Vec<u64>,
     /// #1638: `pointsElsewhere` callers left out, ranked before each kept position.
     pub elsewhere_before: Vec<u64>,
+    /// #1674: of those, the ones whose binding does not prove another target.
+    pub unproven_elsewhere_before: Vec<u64>,
 }
 
 impl McpNativeIncoming {
@@ -2636,6 +2671,16 @@ impl McpNativeIncoming {
     pub fn points_elsewhere_omitted(&self, offset: usize, limit: usize) -> u64 {
         Self::before(
             &self.elsewhere_before,
+            offset,
+            limit,
+            self.relation.calls.len(),
+        )
+    }
+
+    /// #1674: of those, the callers whose binding does not prove another target.
+    pub fn points_elsewhere_unproven(&self, offset: usize, limit: usize) -> u64 {
+        Self::before(
+            &self.unproven_elsewhere_before,
             offset,
             limit,
             self.relation.calls.len(),
@@ -2706,6 +2751,12 @@ impl EvidenceResponse {
     #[cfg(feature = "test-support")]
     pub fn take_incoming_rows_fetched_for_tests() -> usize {
         INCOMING_ROWS_FETCHED.with(|rows| rows.replace(0))
+    }
+
+    /// The ranked incoming rows fetched on this thread so far, without resetting the count.
+    #[cfg(feature = "test-support")]
+    pub fn incoming_rows_fetched_for_tests() -> usize {
+        INCOMING_ROWS_FETCHED.with(std::cell::Cell::get)
     }
 
     /// Callers the #1638 external-target fast path left out on this thread since the last call.
@@ -2788,6 +2839,7 @@ impl EvidenceResponse {
         check()?;
         let mut excluded_before = Vec::new();
         let mut elsewhere_before = Vec::new();
+        let mut unproven_elsewhere_before = Vec::new();
         Ok(self
             .mcp_incoming_scan_scoped(
                 symbol_id,
@@ -2796,13 +2848,18 @@ impl EvidenceResponse {
                 Some(producer),
                 true,
                 sources,
-                Some((&mut excluded_before, &mut elsewhere_before)),
+                Some((
+                    &mut excluded_before,
+                    &mut elsewhere_before,
+                    &mut unproven_elsewhere_before,
+                )),
                 check,
             )?
             .map(|relation| McpNativeIncoming {
                 relation,
                 excluded_before,
                 elsewhere_before,
+                unproven_elsewhere_before,
             }))
     }
 
@@ -2815,7 +2872,7 @@ impl EvidenceResponse {
         exclude: Option<Option<&str>>,
         omit_elsewhere: bool,
         sources: Option<&BTreeSet<crate::native_records::DocumentKey>>,
-        mut excluded_before: Option<(&mut Vec<u64>, &mut Vec<u64>)>,
+        mut excluded_before: Option<(&mut Vec<u64>, &mut Vec<u64>, &mut Vec<u64>)>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpIncomingWithLines>> {
         use crate::native_records::{DeclarationRole, DocumentKey, Provenance};
@@ -2934,6 +2991,25 @@ impl EvidenceResponse {
         let mut has_more = false;
         let mut bound_elsewhere_omitted = 0_u64;
         let mut points_elsewhere_omitted = 0_u64;
+        let mut points_elsewhere_unproven = 0_u64;
+        // #1674: every searched document whose unmeasured source could hold a call spelled
+        // with the selected name, in path order, whatever the page emits. The reads are
+        // grouped and charged to the call's deadline.
+        let mut unmeasured = super::unmeasured::Unmeasured::default();
+        if let Some(lookup) = owner.declaration.lookup_key.as_deref() {
+            let keep = |key: &DocumentKey| {
+                key.source_set_id == selected_key.source_set_id
+                    && key.language == selected_key.language
+                    && sources.is_none_or(|sources| sources.contains(key))
+            };
+            self.mcp_scope_each(&selected, &keep, check, &mut |_, document| {
+                self.mcp_probe_unmeasured(
+                    document,
+                    super::unmeasured::Probe::Name(lookup),
+                    &mut unmeasured,
+                )
+            })?;
+        }
         // The same binding reader the emitted callers' annotations use (#466), built only
         // after the selected declaration is found, so `not_found` keeps its precedence.
         // Without a producer selected for the searched language no caller can be bound
@@ -3084,11 +3160,12 @@ impl EvidenceResponse {
                 // target), so it counts only in `points_elsewhere_omitted`.
                 if omit_elsewhere
                     && let Some(bindings) = bindings.as_mut()
-                    && bindings.certainly_external(call)?
+                    && let Some(fresh) = bindings.certainly_external(call)?
                 {
                     #[cfg(feature = "test-support")]
                     external_agrees_for_tests(bindings, call, &owner.declaration.syntax_id)?;
                     points_elsewhere_omitted += 1;
+                    points_elsewhere_unproven += u64::from(!fresh);
                     continue;
                 }
                 if let Some(bindings) = bindings.as_mut()
@@ -3106,6 +3183,7 @@ impl EvidenceResponse {
                             == super::semantic_display::BindingMatch::PointsElsewhere
                     {
                         points_elsewhere_omitted += 1;
+                        points_elsewhere_unproven += u64::from(!bound.proves_target());
                         continue;
                     }
                 }
@@ -3140,9 +3218,10 @@ impl EvidenceResponse {
                     })?
                     .to_owned();
                 if calls.len() < limit {
-                    if let Some((bound, elsewhere)) = excluded_before.as_mut() {
+                    if let Some((bound, elsewhere, unproven)) = excluded_before.as_mut() {
                         bound.push(bound_elsewhere_omitted);
                         elsewhere.push(points_elsewhere_omitted);
+                        unproven.push(points_elsewhere_unproven);
                     }
                     calls.push(McpIncomingCallWithLines {
                         call: call.clone(),
@@ -3160,9 +3239,10 @@ impl EvidenceResponse {
                 }
             }
         }
-        if let Some((bound, elsewhere)) = excluded_before {
+        if let Some((bound, elsewhere, unproven)) = excluded_before {
             bound.push(bound_elsewhere_omitted);
             elsewhere.push(points_elsewhere_omitted);
+            unproven.push(points_elsewhere_unproven);
         }
         Ok(Some(McpIncomingWithLines {
             selected: McpDeclarationWithLines {
@@ -3176,6 +3256,8 @@ impl EvidenceResponse {
             has_more,
             bound_elsewhere_omitted,
             points_elsewhere_omitted,
+            points_elsewhere_unproven,
+            unmeasured,
         }))
     }
 }

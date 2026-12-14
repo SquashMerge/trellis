@@ -1,0 +1,827 @@
+//! #1674: completeness per answer, over a real native publication with fresh bindings.
+//! Rust token trees of macros outside the allowlist are opaque gaps, so most fixture
+//! documents are `partial` the way 693 of this repository's 740 Rust documents are.
+use super::*;
+use crate::store::mcp_read::explore_semantic_tests::{PRODUCER, PublishedFixture};
+
+/// The standalone incoming tool's read and projection of `Target` in `defs/target.rs`.
+fn incoming_page(
+    fixture: &PublishedFixture,
+    root: (&str, &str),
+    limit: usize,
+    compact: bool,
+) -> Value {
+    let read = fixture.store.evidence_response().unwrap();
+    let root = fixture.declaration(root.0, root.1);
+    let found = read
+        .mcp_incoming_excluding_bound_elsewhere(
+            &root.syntax_id,
+            limit,
+            Some(fixture.pin),
+            Some(PRODUCER),
+            false,
+            &mut || Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+    let semantic = read
+        .mcp_call_semantics(
+            Some(PRODUCER),
+            &root.document,
+            found.calls.iter().map(|call| &call.call),
+        )
+        .unwrap();
+    let page = incoming(
+        &json!(1),
+        found,
+        &semantic,
+        &Default::default(),
+        compact,
+        std::path::Path::new("/workspace"),
+        false,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    super::size_tests::assert_catalog_valid("trellis_incoming_calls", &[&page]);
+    page
+}
+
+fn outgoing_page(fixture: &PublishedFixture, path: &str, name: &str, compact: bool) -> Value {
+    outgoing_page_with(fixture, path, name, compact, false)
+}
+
+/// `omit_external` leaves out the external calls, as `includeExternal:false` does (#665).
+fn outgoing_page_with(
+    fixture: &PublishedFixture,
+    path: &str,
+    name: &str,
+    compact: bool,
+    omit_external: bool,
+) -> Value {
+    let read = fixture.store.evidence_response().unwrap();
+    let root = fixture.declaration(path, name);
+    let deadline = std::time::Instant::now() + crate::testing::HANG_BACKSTOP;
+    let found = read
+        .mcp_outgoing_with_lines_excluding(
+            &root.syntax_id,
+            50,
+            omit_external.then_some(Some(PRODUCER)),
+            Some(fixture.pin),
+            &std::time::Instant::now,
+            deadline,
+        )
+        .unwrap()
+        .unwrap();
+    let semantic = read
+        .mcp_call_semantics(
+            Some(PRODUCER),
+            &root.document,
+            found.calls.iter().map(|call| &call.selected.call),
+        )
+        .unwrap();
+    let page = outgoing(
+        &json!(1),
+        found,
+        &semantic,
+        &Default::default(),
+        compact,
+        std::path::Path::new("/workspace"),
+        false,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    super::size_tests::assert_catalog_valid("trellis_outgoing_calls", &[&page]);
+    page
+}
+
+fn codes(page: &Value) -> Vec<&str> {
+    page["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|warning| warning["code"].as_str().unwrap())
+        .collect()
+}
+
+/// The 2026-12-13 trace: every name match is measured and bound, while the callers' own
+/// documents and an unrelated one are `partial` from opaque macros that never mention the
+/// name, and an unrelated document is parse-recovered. The answer is complete.
+#[test]
+fn bound_callers_are_complete_beside_unrelated_partial_documents() {
+    let fixture = PublishedFixture::new(
+        &[
+            ("defs/target.rs", "fn Target() {}\n"),
+            ("src/a.rs", "fn A() { Target(); quiet!(1, other(2)); }\n"),
+            (
+                "src/b.rs",
+                "fn B() {\n    Target();\n    #[allow(unused)]\n    let x = 1;\n}\n",
+            ),
+            ("src/noise.rs", "fn N() { other!(x, y()); }\n"),
+            ("src/broken.rs", "fn Q() { other(); }\nfn R( {\n"),
+        ],
+        &[
+            ("src/a.rs", "defs/target.rs"),
+            ("src/b.rs", "defs/target.rs"),
+        ],
+    );
+    for compact in [false, true] {
+        let page = incoming_page(&fixture, ("defs/target.rs", "Target"), 50, compact);
+        let rust = page["data"]["scopeCoverage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["language"] == "rust")
+            .unwrap();
+        assert!(rust["coverage"]["partial"].as_u64().unwrap() >= 3, "{page}");
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["status"], "complete", "{page}");
+        assert_eq!(completeness["boundSites"], 2, "{page}");
+        assert_eq!(completeness["unprovenSites"], 0, "{page}");
+        assert_eq!(completeness["gapDocuments"], 0, "{page}");
+        assert_eq!(completeness["gaps"], json!([]), "{page}");
+        assert_eq!(completeness["truncated"], false, "{page}");
+        assert_eq!(
+            completeness["limits"],
+            json!([
+                "aliases",
+                "functionValues",
+                "reExports",
+                "dynamicDispatch",
+                "implicitCalls",
+                "procMacros"
+            ])
+        );
+        assert!(
+            completeness["note"]
+                .as_str()
+                .unwrap()
+                .starts_with("All 2 name-matched")
+        );
+        assert_eq!(page["partial"], false, "{page}");
+        assert!(!codes(&page).contains(&"coverageIncomplete"), "{page}");
+        assert!(serde_json::to_vec(completeness).unwrap().len() < 512);
+    }
+}
+
+/// A macro token tree that spells the name could hide a call: the answer is partial, names
+/// the place, and warns `coverageIncomplete` for it alone.
+#[test]
+fn a_macro_gap_spelling_the_name_makes_the_answer_partial() {
+    let fixture = PublishedFixture::new(
+        &[
+            ("defs/target.rs", "fn Target() {}\n"),
+            ("src/a.rs", "fn A() { Target(); }\n"),
+            (
+                "src/hidden.rs",
+                "fn H() {\n    let _ = 1;\n    wrap!(Target());\n}\n",
+            ),
+            (
+                "src/prefix.rs",
+                "fn P() { wrap!(TargetLike(), my_Target()); }\n",
+            ),
+        ],
+        &[("src/a.rs", "defs/target.rs")],
+    );
+    let page = incoming_page(&fixture, ("defs/target.rs", "Target"), 50, false);
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(completeness["status"], "partial", "{page}");
+    assert_eq!(completeness["boundSites"], 1, "{page}");
+    assert_eq!(completeness["unprovenSites"], 0, "{page}");
+    assert_eq!(completeness["gapDocuments"], 1, "{page}");
+    assert_eq!(
+        completeness["gaps"],
+        json!([{"path":"src/hidden.rs","line":3}]),
+        "{page}"
+    );
+    assert_eq!(page["partial"], true, "{page}");
+    assert_eq!(page["truncated"], false, "{page}");
+    assert_eq!(page["warnings"][0]["code"], "coverageIncomplete", "{page}");
+    assert!(
+        page["warnings"][0]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("first at src/hidden.rs:3"),
+        "{page}"
+    );
+}
+
+/// A parse-recovered document may leave any source unmeasured, so one that spells the name
+/// anywhere counts, even beside its own measured call.
+#[test]
+fn a_parse_recovered_document_that_spells_the_name_makes_it_partial() {
+    let fixture = PublishedFixture::new(
+        &[
+            ("defs/target.rs", "fn Target() {}\n"),
+            ("src/a.rs", "fn A() { Target(); }\n"),
+            ("src/broken.rs", "fn B() { Target(); }\nfn C( {\n"),
+        ],
+        &[
+            ("src/a.rs", "defs/target.rs"),
+            ("src/broken.rs", "defs/target.rs"),
+        ],
+    );
+    let page = incoming_page(&fixture, ("defs/target.rs", "Target"), 50, false);
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(completeness["status"], "partial", "{page}");
+    assert_eq!(
+        completeness["gaps"],
+        json!([{"path":"src/broken.rs","line":1}]),
+        "{page}"
+    );
+    assert_eq!(page["partial"], true, "{page}");
+}
+
+/// JavaScript decodes `\u` escapes in identifiers, so a parse-recovered document holding a
+/// backslash could spell the name; one with neither the name nor an escape cannot. There is
+/// no JavaScript producer, so the escaped caller itself is unproven too.
+#[test]
+fn a_javascript_unicode_escape_could_spell_the_name() {
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    for (path, text) in [
+        ("defs/target.js", "function Target() {}\n"),
+        (
+            "src/escaped.js",
+            "function E() { \\u0054arget(); }\nfunction (\n",
+        ),
+        (
+            "src/nbsp.js",
+            "function N() {\n  return\u{a0}Target();\n}\nfunction (\n",
+        ),
+        ("src/plain.js", "function F() { other(); }\nfunction (\n"),
+    ] {
+        let path = workspace.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let store = crate::testing::retry_admission(|| {
+        crate::store::Store::open_for_tests(state.path(), workspace.path())
+    });
+    let (pin, _owner) = crate::index_coordinator::reconcile_workspace(
+        &store,
+        &crate::indexer::IndexOptions::new(workspace.path().to_owned()),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        |_| {},
+    )
+    .unwrap();
+    let read = store.evidence_response().unwrap();
+    let found = read
+        .mcp_find_with_lines_in("Target", 20, Some(pin), None)
+        .unwrap();
+    let root = found
+        .symbols
+        .iter()
+        .map(|symbol| &symbol.symbol.declaration)
+        .find(|declaration| declaration.document.path == "defs/target.js")
+        .unwrap()
+        .clone();
+    let found = read
+        .mcp_incoming_excluding_bound_elsewhere(
+            &root.syntax_id,
+            50,
+            Some(pin),
+            None,
+            false,
+            &mut || Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+    let semantic = read
+        .mcp_call_semantics(
+            None,
+            &root.document,
+            found.calls.iter().map(|call| &call.call),
+        )
+        .unwrap();
+    let page = incoming(
+        &json!(1),
+        found,
+        &semantic,
+        &Default::default(),
+        false,
+        std::path::Path::new("/workspace"),
+        false,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    super::size_tests::assert_catalog_valid("trellis_incoming_calls", &[&page]);
+    // A call after U+00A0, a JavaScript separator, counts too.
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(completeness["gapDocuments"], 2, "{page}");
+    assert_eq!(
+        completeness["gaps"],
+        json!([{"path":"src/escaped.js","line":1},{"path":"src/nbsp.js","line":2}]),
+        "{page}"
+    );
+    assert_eq!(completeness["status"], "partial", "{page}");
+    assert_eq!(page["partial"], true, "{page}");
+}
+
+/// A page that holds less than the relation is partial, says so, and says how to continue;
+/// unproven callers count too.
+#[test]
+fn a_cut_or_unproven_answer_is_partial_with_the_reason() {
+    let fixture = PublishedFixture::new(
+        &[
+            ("defs/target.rs", "fn Target() {}\n"),
+            ("src/a.rs", "fn A() { Target(); }\n"),
+            ("src/b.rs", "fn B() { Target(); }\n"),
+            ("src/c.rs", "fn C() { Target(); }\n"),
+        ],
+        &[
+            ("src/a.rs", "defs/target.rs"),
+            ("src/b.rs", "defs/target.rs"),
+        ],
+    );
+    let page = incoming_page(&fixture, ("defs/target.rs", "Target"), 1, false);
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(completeness["status"], "partial", "{page}");
+    assert_eq!(completeness["truncated"], true, "{page}");
+    assert_eq!(completeness["boundSites"], 1, "{page}");
+    assert!(
+        completeness["note"]
+            .as_str()
+            .unwrap()
+            .starts_with("More sites past the limit: raise `limit`"),
+        "{page}"
+    );
+    assert_eq!(page["partial"], true, "{page}");
+    let page = incoming_page(&fixture, ("defs/target.rs", "Target"), 50, false);
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(completeness["truncated"], false, "{page}");
+    assert_eq!(completeness["boundSites"], 2, "{page}");
+    assert_eq!(completeness["unprovenSites"], 1, "{page}");
+    assert_eq!(completeness["status"], "partial", "{page}");
+    assert!(
+        completeness["note"]
+            .as_str()
+            .unwrap()
+            .starts_with("1 unproven site"),
+        "{page}"
+    );
+}
+
+/// Outgoing calls probe the owner's own range: an opaque token tree with a `(` could hold a
+/// call, and one without cannot.
+#[test]
+fn an_opaque_gap_with_a_call_shape_in_the_body_makes_outgoing_partial() {
+    let fixture = PublishedFixture::new(
+        &[(
+            "src/o.rs",
+            "fn Target() {}\nfn O() {\n    Target();\n    wrap!(hidden());\n}\nfn P() {\n    Target();\n    quiet![1, 2];\n}\nfn Q() { wrap!(elsewhere()); }\n",
+        )],
+        &[("src/o.rs", "src/o.rs")],
+    );
+    for compact in [false, true] {
+        let page = outgoing_page(&fixture, "src/o.rs", "O", compact);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["status"], "partial", "{page}");
+        assert_eq!(completeness["boundSites"], 1, "{page}");
+        assert_eq!(
+            completeness["gaps"],
+            json!([{"path":"src/o.rs","line":4}]),
+            "{page}"
+        );
+        assert_eq!(
+            completeness["limits"],
+            json!(["dynamicDispatch", "implicitCalls", "procMacros"])
+        );
+        assert_eq!(page["partial"], true, "{page}");
+        assert_eq!(page["warnings"][0]["code"], "coverageIncomplete", "{page}");
+        let page = outgoing_page(&fixture, "src/o.rs", "P", compact);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["status"], "complete", "{page}");
+        assert_eq!(completeness["boundSites"], 1, "{page}");
+        assert_eq!(page["partial"], false, "{page}");
+        assert!(!codes(&page).contains(&"coverageIncomplete"), "{page}");
+    }
+}
+
+/// A call graph's answer, with the reader's unmeasured probe of its expanded nodes.
+fn graph_page(fixture: &PublishedFixture, root: (&str, &str), callers: bool) -> Value {
+    graph_page_in(fixture, root, callers, None)
+}
+
+fn graph_page_in(
+    fixture: &PublishedFixture,
+    root: (&str, &str),
+    callers: bool,
+    app: Option<&[&str]>,
+) -> Value {
+    let read = fixture.store.evidence_response().unwrap();
+    let root = fixture.declaration(root.0, root.1);
+    let mut arguments = json!({"schemaVersion":1,"symbolId":root.syntax_id,
+        "semanticProducerId":PRODUCER});
+    let direction = if callers {
+        arguments["direction"] = json!("callers");
+        crate::graph_query::GraphDirection::Callers
+    } else {
+        crate::graph_query::GraphDirection::Callees
+    };
+    let mut query = crate::mcp::tools::call_graph_query(&arguments);
+    query.app_paths =
+        app.map(|files| std::sync::Arc::new(files.iter().map(|file| (*file).to_owned()).collect()));
+    let mut answer = read
+        .graph_query_directed(&query, direction, Some(fixture.pin), &mut || Ok(()))
+        .unwrap();
+    let unmeasured = match &answer.outcome {
+        Ok(result) => read
+            .mcp_graph_unmeasured(result, answer.basis, &mut || Ok(()))
+            .unwrap(),
+        Err(error) => panic!("graph failed: {error:?}"),
+    };
+    let page = call_graph(
+        &json!(1),
+        &mut answer,
+        &unmeasured,
+        None,
+        &Default::default(),
+        &Default::default(),
+        false,
+        std::path::Path::new("/workspace"),
+        false,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    super::size_tests::assert_catalog_valid("trellis_call_graph", &[&page]);
+    page
+}
+
+/// Caller graphs probe each expanded node's searched scope for its name: a macro gap that
+/// spells the root's name makes the graph partial and is listed; one that only spells a
+/// longer name does not.
+#[test]
+fn a_caller_graph_lists_a_macro_gap_spelling_an_expanded_name() {
+    for (hidden, gaps) in [
+        (
+            "fn H() {\n    wrap!(Target());\n}\n",
+            json!([{"path":"src/hidden.rs","line":2}]),
+        ),
+        ("fn H() {\n    wrap!(TargetLike());\n}\n", json!([])),
+    ] {
+        let fixture = PublishedFixture::new(
+            &[
+                ("defs/target.rs", "fn Target() {}\n"),
+                ("src/a.rs", "fn A() { Target(); }\n"),
+                ("src/hidden.rs", hidden),
+            ],
+            &[("src/a.rs", "defs/target.rs")],
+        );
+        let page = graph_page(&fixture, ("defs/target.rs", "Target"), true);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["gaps"], gaps, "{page}");
+        assert_eq!(completeness["boundSites"], 1, "{page}");
+        assert_eq!(completeness["unprovenSites"], 0, "{page}");
+        let partial = gaps != json!([]);
+        assert_eq!(completeness["gapDocuments"], u64::from(partial), "{page}");
+        assert_eq!(
+            completeness["status"],
+            if partial { "partial" } else { "complete" },
+            "{page}"
+        );
+        assert_eq!(page["partial"], partial, "{page}");
+        assert_eq!(
+            page["warnings"][0]["code"] == "coverageIncomplete",
+            partial,
+            "{page}"
+        );
+    }
+}
+
+/// Callee graphs probe each expanded node's own range: an opaque token tree with a `(` in
+/// the root's body makes the graph partial and is listed; one without cannot hold a call.
+#[test]
+fn a_callee_graph_lists_an_opaque_gap_with_a_call_shape_in_an_expanded_body() {
+    let fixture = PublishedFixture::new(
+        &[(
+            "src/o.rs",
+            "fn Target() {}\nfn O() {\n    Target();\n    wrap!(hidden());\n}\nfn P() {\n    Target();\n    quiet![1, 2];\n}\n",
+        )],
+        &[("src/o.rs", "src/o.rs")],
+    );
+    for (root, gaps) in [
+        ("O", json!([{"path":"src/o.rs","line":4}])),
+        ("P", json!([])),
+    ] {
+        let page = graph_page(&fixture, ("src/o.rs", root), false);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["gaps"], gaps, "{root} {page}");
+        assert_eq!(completeness["boundSites"], 1, "{root} {page}");
+        let partial = gaps != json!([]);
+        assert_eq!(
+            completeness["status"],
+            if partial { "partial" } else { "complete" },
+            "{root} {page}"
+        );
+        assert_eq!(page["partial"], partial, "{root} {page}");
+        assert_eq!(
+            completeness["limits"],
+            json!(["dynamicDispatch", "implicitCalls", "procMacros"])
+        );
+    }
+}
+
+/// Rust compares names after NFC, which maps the Kelvin sign to `K`: a macro gap spelling
+/// `K` with it could hide a call of `K`. A gap with only longer ASCII names cannot.
+#[test]
+fn a_kelvin_sign_in_a_macro_gap_could_spell_a_rust_name() {
+    for (hidden, partial) in [
+        ("fn H() {\n    wrap!(\u{212A}());\n}\n", true),
+        ("fn H() {\n    wrap!(KK(), Kx());\n}\n", false),
+    ] {
+        let fixture = PublishedFixture::new(
+            &[
+                ("defs/k.rs", "fn K() {}\n"),
+                ("src/a.rs", "fn A() { K(); }\n"),
+                ("src/hidden.rs", hidden),
+            ],
+            // The fixture producer binds only `Target`, so `A`'s call stays unproven here; the
+            // gap count is what this checks.
+            &[],
+        );
+        let page = incoming_page(&fixture, ("defs/k.rs", "K"), 50, false);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["unprovenSites"], 1, "{page}");
+        assert_eq!(completeness["gapDocuments"], u64::from(partial), "{page}");
+        assert_eq!(
+            page["warnings"][0]["code"] == "coverageIncomplete",
+            partial,
+            "{page}"
+        );
+        if partial {
+            assert_eq!(
+                completeness["gaps"],
+                json!([{"path":"src/hidden.rs","line":2}]),
+                "{page}"
+            );
+        }
+    }
+}
+
+/// A caller graph under an `app` filter admits only that app's callers, so only that app's
+/// unmeasured source could hide one: a matching gap elsewhere leaves the answer complete.
+#[test]
+fn a_caller_graph_probes_only_the_app_it_answers_for() {
+    let fixture = PublishedFixture::new(
+        &[
+            ("defs/target.rs", "fn Target() {}\n"),
+            ("src/a.rs", "fn A() { Target(); }\n"),
+            ("other/hidden.rs", "fn H() {\n    wrap!(Target());\n}\n"),
+        ],
+        &[("src/a.rs", "defs/target.rs")],
+    );
+    let app = ["defs/target.rs", "src/a.rs"];
+    let page = graph_page_in(&fixture, ("defs/target.rs", "Target"), true, Some(&app));
+    assert_eq!(page["data"]["completeness"]["status"], "complete", "{page}");
+    assert_eq!(page["data"]["completeness"]["gapDocuments"], 0, "{page}");
+    let app = ["defs/target.rs", "src/a.rs", "other/hidden.rs"];
+    let page = graph_page_in(&fixture, ("defs/target.rs", "Target"), true, Some(&app));
+    assert_eq!(
+        page["data"]["completeness"]["gaps"],
+        json!([{"path":"other/hidden.rs","line":2}]),
+        "{page}"
+    );
+}
+
+/// The scope read checks the deadline as it goes: a deadline that passes after the first
+/// check fails the read typed, with no answer, however few documents remain.
+#[test]
+fn the_unmeasured_scope_read_stops_at_the_deadline() {
+    let fixture = PublishedFixture::new(
+        &[
+            ("src/a.rs", "fn A() { wrap!(Target()); }\n"),
+            ("src/b.rs", "fn B() { wrap!(Target()); }\n"),
+        ],
+        &[],
+    );
+    let read = fixture.store.evidence_response().unwrap();
+    let mut checks = 0;
+    let mut check = || {
+        checks += 1;
+        if checks > 1 {
+            anyhow::bail!("deadline_exceeded: test deadline");
+        }
+        Ok(())
+    };
+    let error = read
+        .mcp_find_unmeasured("Target", None, &mut check)
+        .unwrap_err();
+    assert!(
+        error.to_string().starts_with("deadline_exceeded"),
+        "{error}"
+    );
+    let complete = read
+        .mcp_find_unmeasured("Target", None, &mut || Ok(()))
+        .unwrap();
+    assert_eq!(complete.documents, 2);
+}
+
+/// A native-only publication of `files`, with sources over `max_file_bytes` (when given)
+/// and `fifos` admitted unread by capture (#576).
+fn native_store(
+    files: &[(&str, &[u8])],
+    max_file_bytes: Option<u64>,
+    fifos: &[&str],
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    crate::store::Store,
+    crate::model::IndexPin,
+) {
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    for (path, bytes) in files {
+        let path = workspace.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    for path in fifos {
+        let path = workspace.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    }
+    let store = crate::testing::retry_admission(|| {
+        crate::store::Store::open_for_tests(state.path(), workspace.path())
+    });
+    let mut options = crate::indexer::IndexOptions::new(workspace.path().to_owned());
+    if let Some(max) = max_file_bytes {
+        options.max_file_bytes = max;
+    }
+    let (pin, _owner) = crate::index_coordinator::reconcile_workspace(
+        &store,
+        &options,
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        |_| {},
+    )
+    .unwrap();
+    (state, workspace, store, pin)
+}
+
+/// The standalone incoming answer for the declaration `name` in `path`, without a producer.
+fn native_incoming(
+    store: &crate::store::Store,
+    pin: crate::model::IndexPin,
+    path: &str,
+    name: &str,
+) -> Value {
+    let read = store.evidence_response().unwrap();
+    let found = read
+        .mcp_find_with_lines_in(name, 20, Some(pin), None)
+        .unwrap();
+    let root = found
+        .symbols
+        .iter()
+        .map(|symbol| &symbol.symbol.declaration)
+        .find(|declaration| declaration.document.path == path)
+        .unwrap()
+        .clone();
+    let found = read
+        .mcp_incoming_excluding_bound_elsewhere(
+            &root.syntax_id,
+            50,
+            Some(pin),
+            None,
+            false,
+            &mut || Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+    let semantic = read
+        .mcp_call_semantics(
+            None,
+            &root.document,
+            found.calls.iter().map(|call| &call.call),
+        )
+        .unwrap();
+    let page = incoming(
+        &json!(1),
+        found,
+        &semantic,
+        &Default::default(),
+        false,
+        std::path::Path::new("/workspace"),
+        false,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    super::size_tests::assert_catalog_valid("trellis_incoming_calls", &[&page]);
+    page
+}
+
+/// An escaped call to a non-ASCII JavaScript name is all ASCII, yet it calls the name: a
+/// parse-recovered document holding one counts; a plain broken one does not.
+#[test]
+fn an_escaped_call_to_a_non_ascii_javascript_name_counts() {
+    let (_state, _workspace, store, pin) = native_store(
+        &[
+            ("defs/e.js", "function \u{e9}() {}\n".as_bytes()),
+            (
+                "src/escaped.js",
+                b"function E() { \\u00E9(); }\nfunction (\n",
+            ),
+            ("src/plain.js", b"function F() { other(); }\nfunction (\n"),
+        ],
+        None,
+        &[],
+    );
+    let page = native_incoming(&store, pin, "defs/e.js", "\u{e9}");
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(
+        completeness["gaps"],
+        json!([{"path":"src/escaped.js","line":1}]),
+        "{page}"
+    );
+    assert_eq!(completeness["gapDocuments"], 1, "{page}");
+}
+
+/// Capture admits oversized, non-UTF-8 and non-regular sources without their text (#576):
+/// any of them could hold a call, so each is a gap at line 1, for incoming calls and find.
+#[test]
+fn unread_sources_could_hold_any_site() {
+    let (_state, _workspace, store, pin) = native_store(
+        &[
+            ("defs/target.rs", b"fn Target() {}\n"),
+            ("src/a.rs", b"fn A() { Target(); }\n"),
+            ("src/big.rs", &[b'/'; 200]),
+            ("src/bad.rs", &[0xff, 0xfe, b'\n']),
+        ],
+        Some(100),
+        &["src/pipe.rs"],
+    );
+    let page = native_incoming(&store, pin, "defs/target.rs", "Target");
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(
+        completeness["gaps"],
+        json!([
+            {"path":"src/bad.rs","line":1},
+            {"path":"src/big.rs","line":1},
+            {"path":"src/pipe.rs","line":1}
+        ]),
+        "{page}"
+    );
+    assert_eq!(completeness["gapDocuments"], 3, "{page}");
+    assert_eq!(page["partial"], true, "{page}");
+    let read = store.evidence_response().unwrap();
+    let found = read
+        .mcp_find_unmeasured("Target", None, &mut || Ok(()))
+        .unwrap();
+    assert_eq!(found.documents, 3);
+}
+
+/// Find also matches literal substrings of syntax IDs, which a declaration hidden in a gap
+/// would have but no source spells: an ID-shaped query counts every unmeasured region.
+#[test]
+fn an_id_shaped_find_query_counts_every_unmeasured_region() {
+    let fixture = PublishedFixture::new(&[("src/a.rs", "fn A() { quiet!(1); }\n")], &[]);
+    let read = fixture.store.evidence_response().unwrap();
+    for (query, documents) in [("sid:v1:", 1), ("v1:0a", 1), ("nothing_here", 0)] {
+        let found = read
+            .mcp_find_unmeasured(query, None, &mut || Ok(()))
+            .unwrap();
+        assert_eq!(found.documents, documents, "{query}");
+    }
+}
+
+/// An external call left out by `includeExternal:false` (#665) still counts unless its fresh
+/// binding proves the target: a possibly stale external binding makes the answer partial
+/// whether it is listed or left out, and a fresh one leaves it complete either way.
+#[test]
+fn a_left_out_external_call_counts_unless_its_binding_proves_it() {
+    let mut fixture = PublishedFixture::new(
+        &[("src/o.rs", "fn O() { ext(); }\n")],
+        &[("src/o.rs", "external:pkg ext")],
+    );
+    for (stale, status) in [(false, "complete"), (true, "partial")] {
+        if stale {
+            // An unrelated native publication: the external binding becomes possibly stale.
+            fixture.advance_native();
+        }
+        for omit in [false, true] {
+            let page = outgoing_page_with(&fixture, "src/o.rs", "O", omit, omit);
+            let completeness = &page["data"]["completeness"];
+            assert_eq!(
+                completeness["status"], status,
+                "stale {stale} omit {omit} {page}"
+            );
+            assert_eq!(page["partial"], stale, "stale {stale} omit {omit} {page}");
+            assert_eq!(
+                completeness["unprovenSites"],
+                u64::from(stale),
+                "stale {stale} omit {omit} {page}"
+            );
+            if omit {
+                assert_eq!(page["data"]["externalOmitted"], 1, "{page}");
+                assert_eq!(page["data"]["calls"], json!([]), "{page}");
+            } else {
+                assert_eq!(page["data"]["calls"].as_array().unwrap().len(), 1, "{page}");
+                assert_eq!(completeness["boundSites"], u64::from(!stale), "{page}");
+            }
+        }
+    }
+}

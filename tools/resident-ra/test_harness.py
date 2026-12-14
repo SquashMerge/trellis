@@ -6,8 +6,10 @@ from pathlib import Path
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness  # noqa: E402
@@ -62,16 +64,46 @@ def index(paths, tool_version="1"):
 
 class FakeDriverTests(unittest.TestCase):
     def setUp(self):
+        # addCleanup runs in reverse order: check after all drivers have been cleaned up.
+        self.addCleanup(self.assert_no_leaked_threads, set(threading.enumerate()))
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.script = Path(self.dir.name) / "fake.py"
         self.script.write_text(FAKE)
 
+    def assert_no_leaked_threads(self, baseline):
+        leaked = set(threading.enumerate()) - baseline
+        self.assertFalse(leaked, f"Threads still running after cleanup: {leaked}")
+
     def driver(self, mode):
-        driver = harness.Driver([sys.executable, str(self.script), mode], self.dir.name, None,
-                                Path(self.dir.name) / "log", 10)
-        self.addCleanup(driver.stop)
+        threads = []
+
+        def capture_thread(**kwargs):
+            thread = threading.Thread(**kwargs)
+            threads.append(thread)
+            return thread
+
+        # Register cleanup before __init__ waits for the ready line, which can fail.
+        driver = harness.Driver.__new__(harness.Driver)
+        self.addCleanup(self.stop_driver, driver, threads)
+        log = Path(self.dir.name) / "log"
+        # The child inherits the descriptor; the test owns the parent's log file.
+        with (log.open("w") as stderr,
+              mock.patch.object(harness, "open", return_value=stderr, create=True),
+              mock.patch.object(harness, "threading", wraps=threading) as driver_threading):
+            driver_threading.Thread.side_effect = capture_thread
+            driver.__init__([sys.executable, str(self.script), mode], self.dir.name, None, log, 10)
         return driver
+
+    def stop_driver(self, driver, threads):
+        if not hasattr(driver, "process"):
+            return
+        try:
+            driver.stop()
+            for thread in threads:
+                thread.join(timeout=5)
+        finally:
+            driver.process.stdout.close()
 
     def test_an_acknowledged_cancel_passes(self):
         passed, record = harness.cancel_probe(self.driver("ack"), "file:///w")

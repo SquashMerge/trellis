@@ -149,9 +149,18 @@ fn zero_hits_report_scope_counts_without_document_rows() {
     let id = json!(7);
     for modern in [false, true] {
         // The scope that overflowed the cap with per-document rows now fits.
+        // #1674: find is partial where unmeasured source could hold a matching name.
+        let unmeasured = |path: &str| crate::store::unmeasured::Unmeasured {
+            documents: 1,
+            samples: vec![crate::store::unmeasured::UnmeasuredPlace {
+                path: path.into(),
+                line: 3,
+            }],
+        };
         let large = find(
             &id,
             fixture(&[], LARGE_SCOPE, false),
+            &unmeasured("src/lib.rs"),
             &Default::default(),
             root,
             false,
@@ -178,19 +187,35 @@ fn zero_hits_report_scope_counts_without_document_rows() {
         assert_eq!(large["partial"], true);
         assert_eq!(large["truncated"], false);
         assert_eq!(large["warnings"][0]["code"], "coverageIncomplete");
-        // #980: the warning names the incomplete tier and language.
+        // #1674: the warning names the first place to check.
         assert_eq!(
             large["warnings"][0]["message"],
-            "Selected syntax coverage is incomplete for rust"
+            "Unmeasured source in 1 searched document could hold a declaration matching the query; first at src/lib.rs:3"
         );
         assert_eq!(large["warnings"][1]["code"], "syntaxOnly");
         assert_wire(large, &id, modern);
+        // The same partial scope with nothing unmeasured that could match is not partial.
+        let scoped = find(
+            &id,
+            fixture(&[], LARGE_SCOPE, false),
+            &Default::default(),
+            &Default::default(),
+            root,
+            false,
+            modern,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(scoped["partial"], false);
+        assert_eq!(scoped["warnings"][0]["code"], "syntaxOnly");
 
-        // A failed selected tuple alone also flags the scope.
+        // A failed selected tuple is unmeasured as a whole document.
         let failed = [[0; 5], [0; 5], [1, 0, 0, 1, 0], [0; 5], [0; 5]];
         let envelope = find(
             &id,
             fixture(&[], failed, false),
+            &unmeasured("app/main.py"),
             &Default::default(),
             root,
             false,
@@ -201,9 +226,11 @@ fn zero_hits_report_scope_counts_without_document_rows() {
         .unwrap();
         assert_eq!(envelope["partial"], true);
         assert_eq!(envelope["warnings"][0]["code"], "coverageIncomplete");
-        assert_eq!(
-            envelope["warnings"][0]["message"],
-            "Selected syntax coverage is incomplete for python"
+        assert!(
+            envelope["warnings"][0]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("first at app/main.py:3")
         );
 
         // Unselected-only tuples (and zero-language rows) flag nothing.
@@ -211,6 +238,7 @@ fn zero_hits_report_scope_counts_without_document_rows() {
         let envelope = find(
             &id,
             fixture(&[], unselected, false),
+            &Default::default(),
             &Default::default(),
             root,
             false,
@@ -249,6 +277,7 @@ fn coverage_is_the_closure_of_emitted_symbols_by_full_document_key() {
             &id,
             fixture(&hits, COMPLETE_SCOPE, false),
             &Default::default(),
+            &Default::default(),
             root,
             false,
             modern,
@@ -279,6 +308,7 @@ fn coverage_is_the_closure_of_emitted_symbols_by_full_document_key() {
         let repeated = find(
             &id,
             fixture(&hits, COMPLETE_SCOPE, false),
+            &Default::default(),
             &Default::default(),
             root,
             false,
@@ -353,6 +383,7 @@ fn conflicting_selected_document_version_is_store_unavailable() {
             &json!(1),
             conflicting,
             &Default::default(),
+            &Default::default(),
             std::path::Path::new("/workspace"),
             false,
             true,
@@ -378,6 +409,7 @@ fn find_keeps_longest_fitting_hit_prefix_and_only_its_closure() {
         let envelope = find(
             &id,
             fixture(&hits, COMPLETE_SCOPE, false),
+            &Default::default(),
             &Default::default(),
             root,
             true,
@@ -423,6 +455,7 @@ fn find_keeps_longest_fitting_hit_prefix_and_only_its_closure() {
             &id,
             fixture(&hits[..2], COMPLETE_SCOPE, false),
             &Default::default(),
+            &Default::default(),
             root,
             true,
             modern,
@@ -445,6 +478,7 @@ fn a_first_hit_too_large_returns_an_empty_truncated_prefix() {
         let envelope = find(
             &id,
             fixture(&hits, COMPLETE_SCOPE, false),
+            &Default::default(),
             &Default::default(),
             root,
             false,
@@ -472,6 +506,7 @@ fn all_hits_fit_with_limit_truncation_and_full_proof_closure() {
         let envelope = find(
             &id,
             fixture(&hits, COMPLETE_SCOPE, true),
+            &Default::default(),
             &Default::default(),
             std::path::Path::new("/workspace"),
             false,

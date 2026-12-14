@@ -85,10 +85,23 @@ fn root() -> &'static std::path::Path {
     std::path::Path::new("/workspace")
 }
 
+/// #1674: the fixture's partial Rust scope, as the find reader would report a document whose
+/// unmeasured source could hold a matching name.
+fn rust_gap() -> crate::store::unmeasured::Unmeasured {
+    crate::store::unmeasured::Unmeasured {
+        documents: 1,
+        samples: vec![crate::store::unmeasured::UnmeasuredPlace {
+            path: "src/store.rs".into(),
+            line: 7,
+        }],
+    }
+}
+
 fn find_page(result: McpFindWithLines, compact: bool) -> Value {
     find(
         &json!(1),
         result,
+        &rust_gap(),
         &Default::default(),
         root(),
         false,
@@ -238,10 +251,10 @@ fn scope_coverage_lists_only_the_result_languages() {
         // The Rust scope is partial although no Rust row is shown.
         assert_eq!(javascript["partial"], true);
         assert_eq!(javascript["warnings"][0]["code"], "coverageIncomplete");
-        // #980: it says where: Rust syntax, not the returned JavaScript.
+        // #1674: it says where to look: the Rust document, not the returned JavaScript.
         assert_eq!(
             javascript["warnings"][0]["message"],
-            "Selected syntax coverage is incomplete for rust"
+            "Unmeasured source in 1 searched document could hold a declaration matching the query; first at src/store.rs:7"
         );
         assert_eq!(
             languages(&find_page(mixed(), compact)),
@@ -384,9 +397,26 @@ fn a_large_unrelated_scope_row_does_not_reject_a_fitting_hit() {
         )
     };
     for compact in [false, true] {
-        let found = find(&json!(1), hit(), &tiers, root(), false, true, compact)
-            .unwrap()
-            .expect("the JavaScript hit fits");
+        // #1674: find is partial where unmeasured Rust source could hold a matching name.
+        let unmeasured = crate::store::unmeasured::Unmeasured {
+            documents: 1,
+            samples: vec![crate::store::unmeasured::UnmeasuredPlace {
+                path: "src/lib.rs".into(),
+                line: 1,
+            }],
+        };
+        let found = find(
+            &json!(1),
+            hit(),
+            &unmeasured,
+            &tiers,
+            root(),
+            false,
+            true,
+            compact,
+        )
+        .unwrap()
+        .expect("the JavaScript hit fits");
         assert_eq!(found["data"]["symbols"].as_array().unwrap().len(), 1);
         assert_eq!(languages(&found), ["javascript"]);
         assert_eq!(found["truncated"], false);
@@ -407,6 +437,7 @@ fn a_large_unrelated_scope_row_does_not_reject_a_fitting_hit() {
         let empty = find(
             &json!(1),
             fixture(&[], false),
+            &Default::default(),
             &tiers,
             root(),
             false,
@@ -457,6 +488,7 @@ fn catch_up_rows_count_document_statuses_instead_of_listing_them() {
             let found = find(
                 &json!(1),
                 fixture(hits, false),
+                &Default::default(),
                 &tiers,
                 root(),
                 false,

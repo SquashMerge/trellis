@@ -204,6 +204,8 @@ fn incoming(callers: usize) -> (McpIncomingWithLines, crate::store::McpSemantic)
             has_more: true,
             bound_elsewhere_omitted: 0,
             points_elsewhere_omitted: 0,
+            points_elsewhere_unproven: 0,
+            unmeasured: Default::default(),
         },
         crate::store::McpSemantic {
             documents: vec![],
@@ -271,6 +273,7 @@ fn explore_native_closure_incoming_rebases_offset_rows_counts_proofs_and_own_sta
             super::native::IncomingOmitted {
                 bound_elsewhere: 7,
                 points_elsewhere: 0,
+                points_elsewhere_unproven: 0,
             },
         )
         .unwrap()
@@ -355,8 +358,11 @@ fn explore_native_closure_incoming_keeps_root_coverage_outside_the_searched_scop
         Default::default(),
     )
     .unwrap();
-    assert_eq!(page.labels["partial"], true);
-    assert_eq!(page.labels["warnings"][0]["code"], "coverageIncomplete");
+    // #1674: the root's own partial tuple stays in the closure, but no longer labels an
+    // answer it has no unmeasured site of: nothing in the searched scope is partial.
+    assert_eq!(page.labels["partial"], false);
+    assert_ne!(page.labels["warnings"][0]["code"], "coverageIncomplete");
+    assert_eq!(page.data["completeness"]["status"], "complete");
     assert_eq!(page.data["coverage"][0]["state"], "partial");
     assert_eq!(
         page.data["scopeCoverage"][1]["coverage"],
@@ -529,8 +535,19 @@ fn the_basis_table_keeps_the_emitted_caller_prefix_inside_the_response_cap() {
         // lists all five, whatever the prefix.
         prefix["data"]["scopeCoverage"] = page["data"]["scopeCoverage"].clone();
         prefix["truncationReason"] = json!("response_bytes");
+        // #1674: the byte cut, not a limit, made this page short.
+        prefix["data"]["completeness"] = page["data"]["completeness"].clone();
         prefix
     };
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(completeness["truncated"], true);
+    assert_eq!(completeness["unprovenSites"], emitted as u64);
+    assert!(
+        completeness["note"]
+            .as_str()
+            .unwrap()
+            .contains("more sites than fit in one response")
+    );
     assert_eq!(full_prefix(emitted), page);
     assert!(
         frame_bytes(&full_prefix(emitted + 1)) > super::super::wire::RESPONSE_BYTES,
@@ -878,6 +895,7 @@ fn project_graph_keys(
     super::call_graph(
         &json!(1),
         answer,
+        &Default::default(),
         Some("src/daemon/state.rs::DaemonState::enqueue_index"),
         node_keys,
         &Default::default(),
@@ -992,10 +1010,13 @@ fn historical_graph_proofs_share_bases_and_compact_keeps_projection_status() {
     for field in ["semanticProjections", "semanticDocuments"] {
         assert_eq!(compact_result[field], full["data"]["result"][field]);
     }
+    // #1672: a compact edge leaves out a freshness equal to the result's default.
     for field in ["projection", "historicalFreshness", "effectiveFreshness"] {
+        let edge = &compact_result["edges"][0];
         assert_eq!(
-            compact_result["edges"][0][field],
-            full["data"]["result"]["edges"][0][field]
+            edge.get(field)
+                .unwrap_or(&compact_result["defaults"][field]),
+            &full["data"]["result"]["edges"][0][field]
         );
     }
 
@@ -1091,6 +1112,14 @@ fn compact_graph_keeps_the_graph_and_drops_four_fifths_of_the_bytes() {
     assert!(!result.contains_key("provenance"));
     let (graph, proofs) = (&page["data"]["result"], &full["data"]["result"]);
     let keys = graph_node_keys(&answer);
+    // #1672: a field a node or edge leaves out has the result's default.
+    let defaults = graph["defaults"].as_object().unwrap();
+    let value = |row: &Value, field: &str| {
+        row.get(field)
+            .or_else(|| defaults.get(field))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
     for (node, whole) in graph["nodes"]
         .as_array()
         .unwrap()
@@ -1100,24 +1129,22 @@ fn compact_graph_keeps_the_graph_and_drops_four_fifths_of_the_bytes() {
         let declaration = node["declaration"].as_object().unwrap();
         let mut kept: Vec<_> = declaration.keys().map(String::as_str).collect();
         kept.sort_unstable();
-        assert_eq!(
-            kept,
-            [
-                "document",
-                "kind",
-                "lookupKey",
-                "name",
-                "range",
-                "role",
-                "stableLookupKey",
-                "syntaxId"
-            ]
-        );
+        kept.retain(|field| *field != "kind");
+        assert_eq!(kept, ["name", "path", "stableLookupKey", "syntaxId"]);
         // #715: every compact node keeps its durable follow-up handle.
         let sid = declaration["syntaxId"].as_str().unwrap();
         assert_eq!(declaration["stableLookupKey"], json!(keys[sid]));
-        for field in kept.into_iter().filter(|field| *field != "stableLookupKey") {
-            assert_eq!(declaration[field], whole["declaration"][field]);
+        let whole_declaration = &whole["declaration"];
+        for field in ["name", "syntaxId"] {
+            assert_eq!(declaration[field], whole_declaration[field]);
+        }
+        assert_eq!(declaration["path"], whole_declaration["document"]["path"]);
+        let compact = &node["declaration"];
+        for field in ["role", "kind"] {
+            assert_eq!(value(compact, field), whole_declaration[field]);
+        }
+        for field in ["sourceSetId", "language"] {
+            assert_eq!(value(compact, field), whole_declaration["document"][field]);
         }
         assert!(whole["declaration"].get("stableLookupKey").is_none());
         assert_eq!(node["depth"], whole["depth"]);
@@ -1134,23 +1161,22 @@ fn compact_graph_keeps_the_graph_and_drops_four_fifths_of_the_bytes() {
         assert!(edge.get("binding").is_none());
         assert_eq!(edge["resolution"], whole["binding"]["resolution"]);
         assert_eq!(edge["resolution"], "resolved");
-        for field in ["from", "to", "visit", "boundaryReason", "callSiteCount"] {
+        for field in ["from", "to", "visit"] {
             assert_eq!(edge[field], whole[field], "{field}");
         }
+        for field in ["boundaryReason", "callSiteCount"] {
+            assert_eq!(value(edge, field), whole[field], "{field}");
+        }
+        for field in ["effectiveFreshness", "historicalFreshness"] {
+            assert_eq!(
+                value(edge, field),
+                whole.get(field).cloned().unwrap_or(Value::Null)
+            );
+        }
         let call = edge["call"].as_object().unwrap();
-        let mut kept: Vec<_> = call.keys().map(String::as_str).collect();
-        kept.sort_unstable();
-        assert_eq!(
-            kept,
-            [
-                "calleeRange",
-                "id",
-                "ordinal",
-                "ownerSyntaxId",
-                "range",
-                "spelling"
-            ]
-        );
+        let kept: Vec<_> = call.keys().map(String::as_str).collect();
+        assert_eq!(kept, ["spelling"]);
+        assert_eq!(call["spelling"], whole["call"]["spelling"]);
     }
     for field in [
         "frontier",
@@ -1196,19 +1222,23 @@ fn default_graph_limits_fit_the_response_without_byte_clipping() {
 
 #[test]
 fn byte_clipping_reports_the_omitted_nodes_and_edges() {
-    for compact in [false, true] {
-        let mut answer = graph(40, 150, 500);
+    // #1672: compact rows are small enough that 121 nodes fit, so compact clips a wider graph.
+    for (compact, fanout) in [(false, 40), (true, 80)] {
+        let mut answer = graph(fanout, 150, 500);
         let full = answer.outcome.clone().unwrap();
-        assert_eq!((full.nodes.len(), full.edges.len()), (121, 120));
+        let (all_nodes, all_edges) = (full.nodes.len(), full.edges.len());
+        if !compact {
+            assert_eq!((all_nodes, all_edges), (121, 120));
+        }
         let page = project_graph(&mut answer, compact);
         let result = &page["data"]["result"];
         let nodes = result["nodes"].as_array().unwrap().len();
         let edges = result["edges"].as_array().unwrap().len();
-        assert!(nodes < 121 && edges < 120, "{nodes} {edges}");
+        assert!(nodes < all_nodes && edges < all_edges, "{nodes} {edges}");
         assert_eq!(page["truncationReason"], "response_bytes");
         assert_eq!(
             page["data"]["responseOmitted"],
-            json!({"nodes":121 - nodes,"edges":120 - edges})
+            json!({"nodes":all_nodes - nodes,"edges":all_edges - edges})
         );
         assert!(result["omitted"]["responseBytes"].as_u64().unwrap() > 0);
         assert!(graph_frame_bytes(&page) <= crate::mcp::wire::RESPONSE_BYTES);
@@ -1223,8 +1253,8 @@ fn byte_clipping_reports_the_omitted_nodes_and_edges() {
             format!(
                 "trellis_call_graph: {edges} edges, truncated: response_bytes ({} nodes, {} \
                      edges omitted{hint}); full result in structuredContent.",
-                121 - nodes,
-                120 - edges
+                all_nodes - nodes,
+                all_edges - edges
             )
         );
     }
@@ -1849,6 +1879,8 @@ fn outgoing_answer(calls: usize) -> crate::store::mcp_read::McpOutgoingWithLines
         calls,
         has_more: false,
         external_omitted: None,
+        external_unproven: 0,
+        unmeasured: Default::default(),
     }
 }
 

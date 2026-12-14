@@ -179,6 +179,16 @@ impl CallSemantic {
         self.fresh_direct_target()
             .is_some_and(|target| target != selected)
     }
+
+    /// #1674: a fresh binding whose target is certain, direct or external: the call is proven
+    /// to call that target. Dispatch, ambiguity and stale or possibly stale evidence are not.
+    pub fn proves_target(&self) -> bool {
+        self.effective_freshness == sem::Freshness::Fresh
+            && matches!(
+                self.boundary_reason,
+                BoundaryReason::None | BoundaryReason::External
+            )
+    }
 }
 
 /// #994 (owner ruling 2026-11-26): what an incoming caller's selected binding says about the
@@ -314,6 +324,8 @@ struct ExternalDocument<'a> {
     payload: i64,
     projection: semantic_payload::PayloadProjection<'a>,
     producer: String,
+    /// Read from an older basis (#620): its bindings are never fresh here.
+    older: bool,
 }
 
 impl<'a> SemanticCalls<'a> {
@@ -398,13 +410,18 @@ impl<'a> SemanticCalls<'a> {
     /// proofs use a basis the reader has not yet decoded for this document is first read by
     /// [`Self::call`] too, so no basis is trusted before the reader accepts it. Corruption fails typed
     /// (`SelectedIntegrity`) and is never read as an omission.
+    ///
+    /// #1674: `Some(fresh)` when the call certainly names an external target, with `fresh`
+    /// true only when every proof the decision used is fresh at the reading revision and the
+    /// document is read at its own basis; such a caller is proven not to call the selected
+    /// declaration. `None` otherwise.
     pub(super) fn certainly_external(
         &mut self,
         call: &crate::native_records::Call,
-    ) -> Result<bool> {
+    ) -> Result<Option<bool>> {
         let (language, path) = (&call.document.language, &call.document.path);
         let Some(tuple) = self.tuple(language, path)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let key = (language.to_owned(), path.to_owned());
         let document = match self.external_documents.get(&key) {
@@ -416,7 +433,7 @@ impl<'a> SemanticCalls<'a> {
             }
         };
         let Some(document) = document else {
-            return Ok(false);
+            return Ok(None);
         };
         // The first call of each document goes through the full per-call reader, which reads and
         // validates the document's selected tuple (producers, coverage and its roles, payload
@@ -438,6 +455,7 @@ impl<'a> SemanticCalls<'a> {
         let mut rows = statement.query(params![document.payload, encoded])?;
         let mut target = None;
         let mut external = true;
+        let mut fresh = !document.older;
         while let Some(row) = rows.next()? {
             // The binding row, decoded by the tuple reader's own decoder: join (document,
             // revision, hash, range, kind, status, candidate IDs), resolution, declared target,
@@ -491,8 +509,11 @@ impl<'a> SemanticCalls<'a> {
                 // Freshness does not decide the tag: an external target is `pointsElsewhere`
                 // whatever its freshness, and never proven bound elsewhere. Only its absence is
                 // corruption, as for the reader.
-                projection.freshness(basis)?;
+                let freshness = projection.freshness(basis)?;
                 bases.insert(basis);
+                if binding.join.anchor.document == *call.document {
+                    fresh &= freshness == sem::Freshness::Fresh;
+                }
             }
             // `select_binding` considers only this document's rows with a proof.
             if !(proven && binding.join.anchor.document == *call.document) {
@@ -527,7 +548,7 @@ impl<'a> SemanticCalls<'a> {
             self.validated_bases
                 .insert((language.to_owned(), path.to_owned(), basis));
         }
-        Ok(external && target.is_some())
+        Ok((external && target.is_some()).then_some(fresh))
     }
 
     /// A document's selected tuple, read as [`Self::call`] reads it, when that tuple can select
@@ -548,6 +569,7 @@ impl<'a> SemanticCalls<'a> {
             &call.document.language,
             &call.document.path,
         )?;
+        let basis_older = projection.is_some();
         let basis_key = projection.map_or_else(
             || self.selected.key.clone(),
             |projection| semantic_pin_key(projection.semantic_basis_pin),
@@ -584,6 +606,7 @@ impl<'a> SemanticCalls<'a> {
             payload,
             projection,
             producer: tuple_producer,
+            older: basis_older,
         }))
     }
 

@@ -8972,7 +8972,7 @@ async fn real_typescript_bindings_show_in_query_mcp_status_and_methods() {
     // #528: describe and scopeCoverage report the imported JavaScript evidence beside the
     // native coverage, which keeps its syntax tier; other languages have no producer.
     let describe = mcp.call("trellis_workspace_describe", json!({"schemaVersion":1}));
-    assert_eq!(describe["data"]["toolVersion"], 64);
+    assert_eq!(describe["data"]["toolVersion"], 66);
     for (scope, rows) in [
         ("describe", &describe["data"]["languages"]),
         ("incoming", &incoming["data"]["scopeCoverage"]),
@@ -11272,15 +11272,26 @@ forbid = [{{ calls = "helper" }}]
                                     }
                                 };
                                 assert!(edges.iter().any(|edge| resolution(edge) == "resolved"));
+                                // #1672: call IDs are full-only; a compact edge leaves out
+                                // the fields `result.defaults` holds.
+                                let decoded = |edge: &Value, field: &str| {
+                                    edge.get(field)
+                                        .unwrap_or(&result["defaults"][field])
+                                        .clone()
+                                };
+                                for edge in edges {
+                                    assert_eq!(edge["call"].get("id").is_none(), compact, "{edge}");
+                                }
                                 let identities: Vec<_> = edges
                                     .iter()
                                     .map(|edge| {
                                         json!([
-                                            edge["call"]["id"],
+                                            edge["call"]["spelling"],
                                             edge["from"],
                                             edge["to"],
                                             edge["visit"],
-                                            edge["boundaryReason"],
+                                            decoded(edge, "boundaryReason"),
+                                            decoded(edge, "callSiteCount"),
                                             resolution(edge)
                                         ])
                                     })
@@ -14590,9 +14601,9 @@ fn incoming_exclusion_scan_fetches_rows_lazily() {
     let library = declaration_in(&world, "run", "src/lib.rs");
     let other = declaration_in(&world, "run", "tests/other.rs");
     let response = world.store.evidence_response().unwrap();
-    let mut checks = 0;
-    let mut scan = |symbol: &str, limit: usize, fail_at: usize| {
-        checks = 0;
+    // `fail_after` fails the first deadline check made once that many ranked rows were
+    // fetched; checks made before the scan (#1674's unmeasured-source read) pass.
+    let scan = |symbol: &str, limit: usize, fail_after: usize| {
         EvidenceResponse::take_incoming_rows_fetched_for_tests();
         let outcome = response.mcp_incoming_excluding_bound_elsewhere(
             symbol,
@@ -14601,8 +14612,7 @@ fn incoming_exclusion_scan_fetches_rows_lazily() {
             None,
             false,
             &mut || {
-                checks += 1;
-                if checks == fail_at {
+                if EvidenceResponse::incoming_rows_fetched_for_tests() >= fail_after {
                     anyhow::bail!("deadline_exceeded: test deadline");
                 }
                 Ok(())
@@ -14621,7 +14631,7 @@ fn incoming_exclusion_scan_fetches_rows_lazily() {
     assert_eq!(found.bound_elsewhere_omitted, 0);
     assert_eq!(fetched, 2);
     // Cancellation before the second fetch stops the scan after one row.
-    let (failed, fetched) = scan(&other, 6, 2);
+    let (failed, fetched) = scan(&other, 6, 1);
     let error = failed.err().expect("cancelled scan fails");
     assert!(
         error.to_string().starts_with("deadline_exceeded:"),

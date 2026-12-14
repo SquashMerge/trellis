@@ -7467,7 +7467,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 64,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 66,
             "{reply}"
         );
     }
@@ -8388,9 +8388,10 @@ async fn mcp_find_selected_snapshot_ranks_and_keeps_zero_hit_scope() {
         ])
     );
     assert_eq!(data["data"]["provenance"], json!([]));
-    assert_eq!(data["partial"], true);
-    assert_eq!(data["warnings"][0]["code"], "coverageIncomplete");
-    assert_eq!(data["warnings"][1]["code"], "syntaxOnly");
+    // #1674: the partial and failed Python tuples stay in the scope rows, but no unmeasured
+    // source spells the query, so the answer is not partial.
+    assert_eq!(data["partial"], false);
+    assert_eq!(data["warnings"][0]["code"], "syntaxOnly");
     let old = json!({"indexGeneration":pin.index_generation.to_string(),"indexRevision":0});
     let stale = ask(&mut client, 146, "no-such-name", Some(20), Some(old));
     tool(&stale, Some("revision_conflict"), true);
@@ -19610,7 +19611,11 @@ impl GraphMcp {
                     self.name(&e["from"]),
                     self.name(&e["to"]),
                     dash(&e["visit"]),
-                    dash(&e["boundaryReason"])
+                    // #1672: a compact edge leaves out the result's default boundary.
+                    dash(
+                        e.get("boundaryReason")
+                            .unwrap_or(&result["defaults"]["boundaryReason"])
+                    )
                 )
             })
             .collect();
@@ -19656,8 +19661,29 @@ impl GraphMcp {
         assert_eq!(result["truncated"], truncated, "{root} truncated");
         assert_eq!(result["partial"], partial, "{root} partial");
         assert_eq!(envelope["truncated"], truncated);
-        assert_eq!(envelope["partial"], partial);
-        assert_eq!(envelope["warnings"], result["warnings"]);
+        // #1674: the MCP envelope's labels follow the answer's completeness; `data.result`
+        // keeps the contract-v1 labels. Without unmeasured source to check, the envelope is
+        // partial only where the result is, and its warnings are the result's less the
+        // document-level `coverageIncomplete`.
+        let completeness = &envelope["data"]["completeness"];
+        assert_eq!(completeness["gapDocuments"], 0, "{root} gaps");
+        assert_eq!(
+            envelope["partial"],
+            completeness["status"] == "partial",
+            "{root} envelope partial"
+        );
+        assert!(
+            envelope["partial"] == false || partial,
+            "{root} envelope partial without a result cause"
+        );
+        let warnings: Vec<_> = result["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|warning| warning["code"] != "coverageIncomplete")
+            .cloned()
+            .collect();
+        assert_eq!(envelope["warnings"], json!(warnings));
         assert_eq!(
             envelope["truncationReason"],
             if truncated {
@@ -20271,7 +20297,10 @@ async fn call_graph_name_order_applies_only_to_unbound_calls_through_mcp() {
         .map(|edge| {
             (
                 edge["call"]["spelling"].as_str().unwrap(),
-                edge["boundaryReason"].as_str().unwrap(),
+                edge.get("boundaryReason")
+                    .unwrap_or(&reply["data"]["result"]["defaults"]["boundaryReason"])
+                    .as_str()
+                    .unwrap(),
             )
         })
         .collect();
@@ -20761,7 +20790,9 @@ async fn call_graph_five_warning_checks_through_mcp() {
         GraphMcp::warning_keys(&envelope),
         keys(&[("bindingAmbiguous", Some("pA"))])
     );
-    // 5. A selected partial row warns; an unselected unsupported row alone does not.
+    // 5. A selected partial row warns in the contract-v1 result; an unselected unsupported
+    // row alone does not. #1674: the MCP envelope drops that warning, since a partial
+    // semantic tuple hides no site of the answer.
     let envelope = mcp.case(
         "k5_a",
         with(json!({})),
@@ -20771,9 +20802,12 @@ async fn call_graph_five_warning_checks_through_mcp() {
         (false, true),
     );
     assert_eq!(
-        GraphMcp::warning_keys(&envelope),
+        GraphMcp::warning_keys(&json!({"warnings":envelope["data"]["result"]["warnings"]})),
         keys(&[("coverageIncomplete", None)])
     );
+    assert!(GraphMcp::warning_keys(&envelope).is_empty());
+    assert_eq!(envelope["partial"], false);
+    assert_eq!(envelope["data"]["completeness"]["status"], "complete");
     let envelope = mcp.case(
         "k5_c",
         with(json!({})),
