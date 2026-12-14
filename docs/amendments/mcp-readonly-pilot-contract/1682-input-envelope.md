@@ -37,7 +37,8 @@ codes and messages, and describe's `toolVersion` is the constant 67.
   `if`, `then`, `else`, `$ref`, `type`, `required`, `enum`, `const`, `default`,
   `description`) and the bound keywords above. Every `$ref` names a root definition
   (`#/$defs/<name>`), so none points into a combinator's internals or anywhere a renaming
-  could move, and no `$ref` sits under `not` or `if`. Property names, definition names and the
+  could move, and no `$ref` sits under `not` or `if`.
+  Definition names, in `$ref`s and in `$defs`, are plain: no `%`, `~` or `/`, so percent-decoding and JSON Pointer unescaping can't move a reference. Property names, definition names and the
   values of `const`, `enum`, `default` and `description` are opaque. Any other keyword in
   schema position is refused, whether it changes evaluation (`contains` with `maxContains`,
   where dropping a bound can add a match; the legacy `dependencies`, which Ajv still applies

@@ -100,6 +100,13 @@ pub fn supported(full: &Value) -> Result<(), String> {
     check(full, full, "", false)
 }
 
+/// A definition name a reference can spell as written: JSON Pointer unescapes `~0` and `~1` and
+/// URI fragments are percent-decoded before a `$ref` is resolved, so a name with `~`, `%` or `/`
+/// could resolve somewhere other than the definition it spells (#1682 review).
+fn plain(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['%', '~', '/'])
+}
+
 fn check(root: &Value, schema: &Value, at: &str, kept: bool) -> Result<(), String> {
     let object = match schema {
         Value::Bool(_) => return Ok(()),
@@ -119,7 +126,7 @@ fn check(root: &Value, schema: &Value, at: &str, kept: bool) -> Result<(), Strin
                 let name = value
                     .as_str()
                     .and_then(|reference| reference.strip_prefix("#/$defs/"))
-                    .filter(|name| !name.contains(['/', '~']))
+                    .filter(|name| plain(name))
                     .ok_or_else(|| format!("{here} does not name a root definition"))?;
                 if root["$defs"].get(name).is_none() {
                     return Err(format!("{here} names a missing definition"));
@@ -133,6 +140,9 @@ fn check(root: &Value, schema: &Value, at: &str, kept: bool) -> Result<(), Strin
                     .as_object()
                     .ok_or_else(|| format!("{here} is not a map"))?;
                 for (name, inner) in map {
+                    if keyword == "$defs" && !plain(name) {
+                        return Err(format!("{here}/{name} is not a plain definition name"));
+                    }
                     check(root, inner, &format!("{here}/{name}"), kept)?;
                 }
             }
@@ -311,6 +321,25 @@ pub(crate) mod tests {
             (
                 json!({"items":[{"type":"string"}]}),
                 "/items is not a schema",
+            ),
+            // Percent-decoding and JSON Pointer unescaping would resolve these into `D/oneOf/0`
+            // or elsewhere, not into a definition named as written.
+            (
+                json!({"$defs":{"D":{"oneOf":[{"type":"string"}]}},
+                    "properties":{"p":{"$ref":"#/$defs/D%2FoneOf%2F0"}}}),
+                "/properties/p/$ref does not name a root definition",
+            ),
+            (
+                json!({"$defs":defs,"properties":{"p":{"$ref":"#/$defs/D~1maxLength"}}}),
+                "/properties/p/$ref does not name a root definition",
+            ),
+            (
+                json!({"$defs":defs,"properties":{"p":{"$ref":"#/$defs/D~0"}}}),
+                "/properties/p/$ref does not name a root definition",
+            ),
+            (
+                json!({"$defs":{"D%2FoneOf%2F0":{"type":"string"}}}),
+                "/$defs/D%2FoneOf%2F0 is not a plain definition name",
             ),
             (
                 json!({"properties":{"p":{"propertyNames":{"maxLength":2}}}}),
