@@ -8,11 +8,12 @@
 //! `limit`'s, are stated in the descriptions.
 //!
 //! The guarantee below holds for the fragment of JSON Schema the catalog's inputs use, which
-//! [`supported`] checks: every `$ref` names a root definition (`#/$defs/<name>`), none sits under
-//! `not` or `if`, and no schema uses `contains`, `minContains`, `maxContains`, `propertyNames`,
-//! `dependentSchemas`, `unevaluatedItems`, `unevaluatedProperties`, `$id`, `$anchor` or the
-//! dynamic references. A full input schema outside it is refused when the envelope is built (a
-//! debug assertion, and a test over every catalog input), not rewritten.
+//! [`supported`] checks, failing closed: a schema uses only the keywords the catalog's inputs
+//! use ([`KEYWORDS`], with the bound keywords [`BOUNDS`]), every `$ref` names a root definition
+//! (`#/$defs/<name>`), and none sits under `not` or `if`. Any other keyword in schema position,
+//! such as `contains`, `dependencies` or one this code has never heard of, is refused. A full
+//! input schema outside the fragment is refused when the envelope is built (a debug assertion,
+//! and a test over every catalog input), not rewritten; a new keyword amends the rule first.
 //!
 //! Within that fragment, dropping an assertion widens what a schema accepts, with three
 //! exceptions, each handled:
@@ -44,30 +45,35 @@ pub const BOUNDS: [&str; 11] = [
     "uniqueItems",
 ];
 
-/// Keywords outside the supported fragment: dropping a bound under `contains` can add a match
-/// that `maxContains` refuses, the others carry subschemas or references the envelope does not
-/// follow.
-const UNSUPPORTED: [&str; 13] = [
-    "contains",
-    "minContains",
-    "maxContains",
-    "propertyNames",
-    "dependentSchemas",
-    "unevaluatedItems",
-    "unevaluatedProperties",
-    "$id",
-    "$anchor",
-    "$dynamicRef",
-    "$dynamicAnchor",
-    "$recursiveRef",
-    "$recursiveAnchor",
-];
-/// Keywords whose value is a map from names to subschemas.
-const SCHEMA_MAPS: [&str; 3] = ["properties", "$defs", "patternProperties"];
-/// Keywords whose value is a subschema or an array of them.
-const SUBSCHEMAS: [&str; 7] = [
+/// The keywords, besides [`BOUNDS`] and the annotations, a schema of the supported fragment may
+/// use: those of the catalog's inputs. Anything else in schema position is refused.
+pub const KEYWORDS: [&str; 15] = [
+    // Subschemas.
+    "properties",
+    "$defs",
+    "additionalProperties",
     "items",
-    "prefixItems",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "not",
+    "if",
+    "then",
+    "else",
+    // A reference to a root definition.
+    "$ref",
+    // Values, never read as schemas.
+    "type",
+    "required",
+    "enum",
+];
+/// Value and annotation keywords whose contents are opaque.
+const VALUES: [&str; 3] = ["const", "default", "description"];
+/// Keywords whose value is a map from names to subschemas.
+const SCHEMA_MAPS: [&str; 2] = ["properties", "$defs"];
+/// Keywords whose value is a subschema or an array of them.
+const SUBSCHEMAS: [&str; 6] = [
+    "items",
     "additionalProperties",
     "allOf",
     "anyOf",
@@ -95,12 +101,17 @@ pub fn supported(full: &Value) -> Result<(), String> {
 }
 
 fn check(root: &Value, schema: &Value, at: &str, kept: bool) -> Result<(), String> {
-    let Value::Object(object) = schema else {
-        return Ok(());
+    let object = match schema {
+        Value::Bool(_) => return Ok(()),
+        Value::Object(object) => object,
+        _ => return Err(format!("{at} is not a schema")),
     };
     for (keyword, value) in object {
         let here = format!("{at}/{keyword}");
-        if UNSUPPORTED.contains(&keyword.as_str()) {
+        let known = KEYWORDS.contains(&keyword.as_str())
+            || BOUNDS.contains(&keyword.as_str())
+            || VALUES.contains(&keyword.as_str());
+        if !known {
             return Err(format!("{here} is not supported"));
         }
         match keyword.as_str() {
@@ -118,24 +129,24 @@ fn check(root: &Value, schema: &Value, at: &str, kept: bool) -> Result<(), Strin
                 }
             }
             keyword if SCHEMA_MAPS.contains(&keyword) => {
-                for (name, inner) in value.as_object().into_iter().flatten() {
+                let map = value
+                    .as_object()
+                    .ok_or_else(|| format!("{here} is not a map"))?;
+                for (name, inner) in map {
                     check(root, inner, &format!("{here}/{name}"), kept)?;
                 }
             }
-            keyword
-                if SUBSCHEMAS.contains(&keyword) || matches!(keyword, "oneOf" | "not" | "if") =>
-            {
-                let kept = kept || matches!(keyword, "not" | "if");
-                match value {
-                    Value::Array(items) => {
-                        for (index, inner) in items.iter().enumerate() {
-                            check(root, inner, &format!("{here}/{index}"), kept)?;
-                        }
-                    }
-                    inner => check(root, inner, &here, kept)?,
+            "allOf" | "anyOf" | "oneOf" => {
+                let items = value
+                    .as_array()
+                    .ok_or_else(|| format!("{here} is not an array"))?;
+                for (index, inner) in items.iter().enumerate() {
+                    check(root, inner, &format!("{here}/{index}"), kept)?;
                 }
             }
-            // `const`, `enum`, `default` and the rest hold values, not schemas.
+            "additionalProperties" | "items" | "then" | "else" => check(root, value, &here, kept)?,
+            "not" | "if" => check(root, value, &here, true)?,
+            // `type`, `required`, `enum`, the bounds and the annotations hold values.
             _ => {}
         }
     }
@@ -278,6 +289,28 @@ pub(crate) mod tests {
             (
                 json!({"type":"array","maxContains":1}),
                 "/maxContains is not supported",
+            ),
+            // Ajv 2020 still applies the legacy `dependencies`: a hidden `not`, or a `$ref` to a
+            // definition the envelope strips, would narrow it.
+            (
+                json!({"dependencies":{"n":{"not":{"properties":{"n":{"maximum":1}}}}}}),
+                "/dependencies is not supported",
+            ),
+            (
+                json!({"$defs":defs,"dependencies":{"n":{"$ref":"#/$defs/D"}}}),
+                "/dependencies is not supported",
+            ),
+            (
+                json!({"type":"string","x-unknown":{"not":{}}}),
+                "/x-unknown is not supported",
+            ),
+            (
+                json!({"type":"string","format":"uuid"}),
+                "/format is not supported",
+            ),
+            (
+                json!({"items":[{"type":"string"}]}),
+                "/items is not a schema",
             ),
             (
                 json!({"properties":{"p":{"propertyNames":{"maxLength":2}}}}),
