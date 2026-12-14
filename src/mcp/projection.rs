@@ -1,6 +1,7 @@
 //! Closed MCP wire projection; no Store admission occurs in this layer.
 use serde_json::{Value, json};
 
+pub mod completeness;
 pub mod native;
 
 /// Build refs from precisely the items that survive the wire byte budget.
@@ -162,6 +163,18 @@ fn coverage_incomplete(syntax: &[&str], semantic: &[&str]) -> Option<Value> {
     (!parts.is_empty()).then(|| {
         json!({"code":"coverageIncomplete","message":format!("Selected {}", parts.join("; selected ")),"provenanceId":null})
     })
+}
+
+/// #1674: whether a returned declaration's own record could be incomplete. Its facts are
+/// measured from its own syntax, and a recorded opaque Rust token tree (a macro or attribute)
+/// removes none of them, so only a tuple that may have left unrecorded source unmeasured
+/// counts: parser recovery, walk bounds, a kept file module, or a failed tuple.
+fn record_incomplete(coverage: &crate::native_evidence::Coverage) -> bool {
+    coverage.selected
+        && (coverage.state == "failed"
+            || coverage.state == "partial"
+                && coverage.diagnostic.as_deref()
+                    != Some(crate::store::unmeasured::OPAQUE_ONLY_DIAGNOSTIC))
 }
 
 /// The languages of a searched scope (#156) with a selected partial or failed native tuple.
@@ -328,7 +341,7 @@ pub fn declaration(
     let syntax: Vec<&str> = result
         .coverage
         .iter()
-        .filter(|c| c.selected && c.state != "complete")
+        .filter(|c| record_incomplete(c))
         .map(|c| c.language.as_str())
         .collect();
     let incomplete = !syntax.is_empty();
@@ -402,10 +415,13 @@ fn declaration_value(
         "evidence":{"evidenceTier":"syntax","semanticBasis":null,"freshness":"fresh","staleBecause":[]}}))
 }
 
-/// Budget the actual structured-plus-summary JSON-RPC frame, including LF.
+/// Budget the actual structured-plus-summary JSON-RPC frame, including LF. `unmeasured`
+/// holds the searched documents whose unmeasured source could hold a matching name (#1674).
+#[allow(clippy::too_many_arguments)]
 pub fn find(
     id: &Value,
     result: crate::store::mcp_read::McpFindWithLines,
+    unmeasured: &crate::store::unmeasured::Unmeasured,
     tiers: &Tiers,
     root: &std::path::Path,
     catching_up: bool,
@@ -419,7 +435,7 @@ pub fn find(
         root,
         catching_up,
         modern,
-        SymbolMode::Find,
+        SymbolMode::Find(unmeasured),
         compact,
     )
 }
@@ -471,7 +487,7 @@ pub fn lookup_candidates(
 
 #[derive(Clone, Copy)]
 enum SymbolMode<'a> {
-    Find,
+    Find(&'a crate::store::unmeasured::Unmeasured),
     ExactFind,
     Candidates(&'a str, &'a str),
     Search(&'a [Vec<String>], &'a Value, crate::search_rank::SearchRole),
@@ -568,9 +584,22 @@ fn symbols(
         return Err("store_unavailable: incomplete lookup resolution");
     }
     // #156: completeness is a property of the whole searched scope, carried by
-    // `scopeCoverage`; per-document coverage covers only the emitted symbols.
-    let syntax = scope_incomplete(&result.scope);
-    let incomplete = !syntax.is_empty();
+    // `scopeCoverage`; per-document coverage covers only the emitted symbols. #1674: find
+    // scopes it to the documents whose unmeasured source could hold a matching name; exact
+    // lookups, lookup alternatives and search keep the whole scope's coverage.
+    let scoped = match mode {
+        SymbolMode::Find(unmeasured) => Some(unmeasured),
+        _ => None,
+    };
+    let syntax = if scoped.is_some() {
+        Vec::new()
+    } else {
+        scope_incomplete(&result.scope)
+    };
+    let scoped_warning = scoped.and_then(|unmeasured| {
+        completeness::unmeasured_warning(unmeasured, "a declaration matching the query")
+    });
+    let incomplete = !syntax.is_empty() || scoped_warning.is_some();
     // #528: `syntaxOnly` names the emitted symbols' languages without fresh selected
     // semantic evidence; with no symbols, the searched languages that have selected tuples.
     let scope_languages: Vec<&str> = LANGUAGES
@@ -590,7 +619,10 @@ fn symbols(
         }
     };
     let warnings_for = |n: usize| -> Vec<Value> {
-        let mut warnings: Vec<Value> = coverage_incomplete(&syntax, &[]).into_iter().collect();
+        let mut warnings: Vec<Value> = coverage_incomplete(&syntax, &[])
+            .into_iter()
+            .chain(scoped_warning.clone())
+            .collect();
         warnings.extend(syntax_only(tiers, languages_for(n)));
         warnings
     };
@@ -955,53 +987,20 @@ fn compact_data(data: &mut Value, items: &str) {
     }
 }
 
-/// A semantic record's language by its #22 name.
-fn semantic_language(language: crate::semantic_records::Language) -> &'static str {
-    use crate::semantic_records::Language;
-    match language {
-        Language::Java => "java",
-        Language::Rust => "rust",
-        Language::Python => "python",
-        Language::Javascript => "javascript",
-        Language::Typescript => "typescript",
-    }
-}
-
-/// The languages of the answer's semantic documents that are not served yet (#620).
-fn pending_languages(semantic: &crate::store::McpSemantic) -> Vec<&str> {
-    semantic
-        .documents
-        .iter()
-        .filter(|status| status.projection.semantic_status.is_pending())
-        .map(|status| status.language.as_str())
-        .collect()
-}
-
 /// Warnings-v1 for the emitted calls (#467): coverage, stale evidence and targets, ambiguous
 /// bindings and, when no producer covers them, `syntaxOnly` carrying the producer note.
-/// `syntax` names the languages with incomplete selected native coverage, and `pending` the
-/// languages of semantic documents not yet served; an emitted call's partial or failed
-/// semantic tuple adds its language to the semantic tier (#980).
+/// `coverage` is the answer's scoped `coverageIncomplete` (#1674): document coverage states
+/// no longer raise it, since a partial semantic tuple only leaves its calls unbound and the
+/// answer's completeness counts those sites.
 fn call_warnings<'a>(
-    syntax: &[&str],
-    pending: &[&str],
+    coverage: Option<Value>,
     semantic: &crate::store::McpSemantic,
     emitted: impl IntoIterator<Item = &'a crate::store::CallSemantic>,
 ) -> Vec<Value> {
     use crate::semantic_evidence::{Freshness, Resolution};
     use std::collections::BTreeMap;
     let mut keys: BTreeMap<(u8, Option<String>), (&str, &str)> = BTreeMap::new();
-    let mut incomplete_semantic = pending.to_vec();
     for call in emitted {
-        if call.coverage.selected
-            && matches!(
-                call.coverage.state,
-                crate::semantic_evidence::CoverageState::Failed
-                    | crate::semantic_evidence::CoverageState::Partial
-            )
-        {
-            incomplete_semantic.push(semantic_language(call.coverage.language));
-        }
         for proof in &call.proofs {
             match call
                 .projection
@@ -1043,7 +1042,7 @@ fn call_warnings<'a>(
     if let Some(note) = semantic.note.as_deref() {
         keys.insert((4, None), ("syntaxOnly", note));
     }
-    coverage_incomplete(syntax, &incomplete_semantic)
+    coverage
         .into_iter()
         .chain(keys.into_iter().map(|((_, provenance), (code, message))| {
             json!({"code":code,"message":message,"provenanceId":provenance})
@@ -1130,6 +1129,7 @@ fn project_outgoing(
     compact: bool,
     count: usize,
     shown: &[usize],
+    section: Option<completeness::Section>,
 ) -> Result<native::NativeProjection, &'static str> {
     use std::collections::BTreeMap;
     let owner_display = crate::references::display_key(&result.owner.selected.declaration);
@@ -1180,7 +1180,6 @@ fn project_outgoing(
     // hint clipping is reported per call in `nativeCandidates.omitted`.
     let limited = result.has_more;
     let mut clipped = false;
-    let mut boundary = false;
     for (index, item) in result.calls[..count].iter().enumerate() {
         let text = item.selected.callee_text.as_deref();
         clipped |= item.selected.callee_text_truncated;
@@ -1242,8 +1241,6 @@ fn project_outgoing(
                 provenance.insert(proof.id.clone(), wire_row(proof)?);
             }
         }
-        boundary |= bound
-            .is_none_or(|bound| bound.boundary_reason != crate::graph_query::BoundaryReason::None);
         let evidence = call_evidence(bound, call_projection(semantic, &call.document))?;
         let mut row = json!({"callId":call.id,"ownerSyntaxId":call.owner_syntax_id,
                 "ordinal":call.ordinal,"doc":document_ref(&refs, &item.source.document).ok_or("store_unavailable: missing call ref")?,
@@ -1282,11 +1279,6 @@ fn project_outgoing(
                 &b.revision_id,
             ))
     });
-    let incomplete = coverage.iter().any(|c| c.selected && c.state != "complete")
-        || semantic
-            .documents
-            .iter()
-            .any(|status| status.projection.semantic_status.is_pending());
     let truncated = count < result.calls.len() || limited || clipped;
     let reason = if count < result.calls.len() {
         Some("response_bytes")
@@ -1297,29 +1289,28 @@ fn project_outgoing(
     } else {
         None
     };
-    // #980: the native tuples are the owner's and its shown candidates'; the emitted
-    // calls' own semantic tuples are the semantic tier's.
-    let syntax: Vec<&str> = result
-        .owner
-        .selected
-        .coverage
-        .iter()
-        .chain(
-            result.calls[..count]
-                .iter()
-                .zip(shown)
-                .flat_map(|(item, n)| {
-                    item.selected.candidates[..*n]
-                        .iter()
-                        .map(|candidate| &candidate.coverage)
-                }),
-        )
-        .filter(|c| c.selected && c.state != "complete")
-        .map(|c| c.language.as_str())
-        .collect();
+    // The callee-text clip shortens a shown spelling, not the list of calls. A section counts
+    // its whole relation; a standalone answer counts its calls.
+    let next = section.and_then(|section| section.next);
+    let (bound_sites, unproven_sites) = section.map_or_else(
+        || outgoing_sites(semantic, 0..count),
+        |section| section.whole,
+    );
+    // #1674: an external call `compact:true` left out still counts unless proven (#665).
+    let unproven_sites = unproven_sites + result.external_unproven as u64;
+    let sites = completeness::Sites {
+        relation: completeness::Relation::Callees,
+        bound: bound_sites,
+        unproven: unproven_sites,
+        unmeasured: &result.unmeasured,
+        more: completeness::More::of(
+            count < result.calls.len() || limited,
+            next,
+            (count < result.calls.len()).then_some("response_bytes"),
+        ),
+    };
     let warnings = call_warnings(
-        &syntax,
-        &pending_languages(semantic),
+        sites.warning(),
         semantic,
         (0..count).filter_map(|index| semantic.call(index)),
     );
@@ -1328,7 +1319,7 @@ fn project_outgoing(
     let mut data = json!({"symbolId":result.owner.selected.declaration.syntax_id,
             "stableLookupKey":result.owner.source.stable_lookup_key,"displayKey":owner_display,"calls":calls,"documents":documents,
             "semanticBases":bases,"coverage":coverage,"provenance":provenance,
-            "semanticDocuments":semantic.documents});
+            "semanticDocuments":semantic.documents,"completeness":sites.value()});
     if let Some(omitted) = result.external_omitted {
         data["externalOmitted"] = json!(omitted);
     }
@@ -1337,7 +1328,7 @@ fn project_outgoing(
     }
     Ok(native::NativeProjection {
         data,
-        labels: json!({"warnings":warnings,"partial":incomplete || truncated || boundary,
+        labels: json!({"warnings":warnings,"partial":!sites.complete() || clipped,
                 "truncated":truncated,"truncationReason":reason,"semanticStatus":semantic_status}),
     })
 }
@@ -1357,6 +1348,7 @@ fn project_outgoing(
 pub fn call_graph(
     id: &Value,
     answer: &mut crate::graph_query::GraphAnswer,
+    unmeasured: &crate::store::unmeasured::Unmeasured,
     stable_lookup_key: Option<&str>,
     node_keys: &std::collections::BTreeMap<String, String>,
     tiers: &Tiers,
@@ -1421,6 +1413,24 @@ pub fn call_graph(
             if compact {
                 compact_graph(&mut data, node_keys);
             }
+            // #1674: the MCP envelope's `partial` and `coverageIncomplete` follow the answer's
+            // completeness; `result` keeps the contract-v1 GraphResult labels unchanged.
+            let sites = graph_sites(result, unmeasured, reduced);
+            data["completeness"] = sites.value();
+            let warnings: Vec<Value> = sites
+                .warning()
+                .into_iter()
+                .chain(
+                    result
+                        .warnings
+                        .iter()
+                        .filter(|warning| {
+                            warning.code != crate::graph_query::WarningCode::CoverageIncomplete
+                        })
+                        .map(|warning| json!(warning)),
+                )
+                .collect();
+            let partial = !sites.complete() || !result.semantic_projections.is_empty();
             let semantic_status = semantic_status(
                 tiers,
                 result
@@ -1431,7 +1441,7 @@ pub fn call_graph(
             Ok(
                 json!({"schemaVersion":1,"requestId":id,"workspace":root,"catchingUp":catching_up,
             "evidenceBasis":basis,"data":data,
-            "warnings":result.warnings,"partial":result.partial,"truncated":result.truncated,
+            "warnings":warnings,"partial":partial,"truncated":result.truncated,
             "truncationReason":reason,"semanticStatus":semantic_status}),
             )
         };
@@ -1451,6 +1461,48 @@ pub fn call_graph(
         },
         fits,
     )
+}
+
+/// #1674: a graph's call sites. Bound: edges the graph traversed or ended at an external
+/// target. Unproven: edges cut by missing, unresolved, ambiguous, dispatch, stale or pending
+/// evidence, and in caller mode the counted candidate sites an evidence cut left unread. The
+/// graph's own bounds (depth, nodes, calls, filters, response bytes) cut the relation.
+fn graph_sites<'a>(
+    result: &crate::graph_query::GraphResult,
+    unmeasured: &'a crate::store::unmeasured::Unmeasured,
+    reduced: bool,
+) -> completeness::Sites<'a> {
+    use crate::graph_query::BoundaryReason as B;
+    let (mut bound, mut unproven) = (0_u64, result.omitted.evidence.unwrap_or(0));
+    let mut node_limit = false;
+    for edge in &result.edges {
+        match edge.boundary_reason {
+            B::None | B::External => bound += edge.call_site_count,
+            B::NodeLimit => node_limit = true,
+            _ => unproven += edge.call_site_count,
+        }
+    }
+    let bounded = result.truncated
+        || node_limit
+        || result.omitted.filtered > 0
+        || result.omitted.call_limit > 0
+        || result.omitted.response_bytes > 0;
+    completeness::Sites {
+        relation: match result.request.direction {
+            crate::graph_query::GraphDirection::Callers => completeness::Relation::Callers,
+            crate::graph_query::GraphDirection::Callees => completeness::Relation::Callees,
+        },
+        bound,
+        unproven,
+        unmeasured,
+        more: if reduced {
+            completeness::More::Bytes
+        } else if bounded {
+            completeness::More::Bounds
+        } else {
+            completeness::More::None
+        },
+    }
 }
 
 /// #724: clip each edge call's `spelling` to `calleeTextBytes` (1024 UTF-8 bytes) on a
@@ -1671,6 +1723,7 @@ pub fn incoming(
             native::IncomingOmitted {
                 bound_elsewhere: result.bound_elsewhere_omitted,
                 points_elsewhere: result.points_elsewhere_omitted,
+                points_elsewhere_unproven: result.points_elsewhere_unproven,
             },
         )
         .map(|projection| projection.envelope(id, result.selected.selected.pin, root, catching_up))
@@ -1693,26 +1746,59 @@ pub fn incoming(
     Ok(Some(build(count)?))
 }
 
+/// #1674: the callers in `range` proven here, and those, with the `pointsElsewhere` callers
+/// the scan left out, that could still call the selected declaration. `semantic` is aligned
+/// with `result.calls`.
+pub(super) fn incoming_sites(
+    result: &crate::store::mcp_read::McpIncomingWithLines,
+    semantic: &crate::store::McpSemantic,
+    range: std::ops::Range<usize>,
+) -> (u64, u64) {
+    use crate::store::BindingMatch;
+    let selected = &result.selected.selected.declaration.syntax_id;
+    let (mut bound, mut unproven) = (0_u64, result.points_elsewhere_unproven);
+    for index in range {
+        let call = semantic.call(index);
+        match BindingMatch::of(call, selected) {
+            BindingMatch::BoundHere => bound += 1,
+            BindingMatch::PointsElsewhere
+                if call.is_some_and(crate::store::CallSemantic::proves_target) => {}
+            _ => unproven += 1,
+        }
+    }
+    (bound, unproven)
+}
+
+/// #1674: the calls in `range` whose fresh binding names their target (a dispatch call names
+/// its trait method), and the others. `semantic` is aligned with the calls.
+pub(super) fn outgoing_sites(
+    semantic: &crate::store::McpSemantic,
+    range: std::ops::Range<usize>,
+) -> (u64, u64) {
+    use crate::graph_query::BoundaryReason as B;
+    let bound = range
+        .clone()
+        .filter(|index| {
+            semantic.call(*index).is_some_and(|bound| {
+                bound.effective_freshness == crate::semantic_evidence::Freshness::Fresh
+                    && matches!(bound.boundary_reason, B::None | B::External | B::Dispatch)
+            })
+        })
+        .count() as u64;
+    (bound, range.len() as u64 - bound)
+}
+
 fn project_incoming(
     result: &crate::store::mcp_read::McpIncomingWithLines,
     semantic: &crate::store::McpSemantic,
     tiers: &Tiers,
     compact: bool,
     count: usize,
-    include_root_coverage: bool,
+    section: Option<completeness::Section>,
 ) -> Result<native::NativeProjection, &'static str> {
     use crate::store::BindingMatch;
     use std::collections::BTreeMap;
     let owner = &result.selected.selected;
-    let mut syntax = scope_incomplete(&result.scope);
-    if include_root_coverage {
-        syntax.extend(LANGUAGES.into_iter().filter(|language| {
-            owner
-                .coverage
-                .iter()
-                .any(|row| row.language == *language && row.selected && row.state != "complete")
-        }));
-    }
     let (documents, refs) = document_table(
         result.calls[..count]
             .iter()
@@ -1736,7 +1822,6 @@ fn project_incoming(
         provenance.insert(row.id.clone(), row.clone());
     }
     let mut callers = Vec::new();
-    let mut boundary = false;
     // #994 (owner ruling 2026-11-26, option B): emitted callers per binding match. #1638
     // (owner ruling 2026-12-10): `pointsElsewhere` also counts the callers the scan left out.
     let mut matches = [0_u64; 4];
@@ -1791,8 +1876,6 @@ fn project_incoming(
                 provenance.insert(proof.id.clone(), wire_row(proof)?);
             }
         }
-        boundary |= bound
-            .is_none_or(|bound| bound.boundary_reason != crate::graph_query::BoundaryReason::None);
         let tag = BindingMatch::of(bound, &owner.declaration.syntax_id);
         matches[tag as usize] += 1;
         let evidence = call_evidence(bound, call_projection(semantic, &call.document))?;
@@ -1835,19 +1918,24 @@ fn project_incoming(
     } else {
         None
     };
+    // #1674: a section counts its whole relation; a standalone answer counts its callers.
+    let (bound_sites, unproven_sites) = section.map_or_else(
+        || incoming_sites(result, semantic, 0..count),
+        |section| section.whole,
+    );
+    let next = section.and_then(|section| section.next);
+    let sites = completeness::Sites {
+        relation: completeness::Relation::Callers,
+        bound: bound_sites,
+        unproven: unproven_sites,
+        unmeasured: &result.unmeasured,
+        more: completeness::More::of(truncated, next, reason),
+    };
     let warnings = call_warnings(
-        &syntax,
-        &[],
+        sites.warning(),
         semantic,
         (0..count).filter_map(|index| semantic.call(index)),
     );
-    let incomplete = warnings
-        .first()
-        .is_some_and(|warning| warning["code"] == "coverageIncomplete")
-        || semantic
-            .documents
-            .iter()
-            .any(|status| status.projection.semantic_status.is_pending());
     let (bases, mut provenance) = intern_bases(&mut callers, provenance.into_values())?;
     label_projected_proofs(&mut provenance, semantic, count)?;
     let semantic_status = semantic_status(
@@ -1871,6 +1959,7 @@ fn project_incoming(
                     "opaqueMacros","sameNameDeclarations"]},
             "callers":callers,
             "bindingMatches":binding_matches,
+            "completeness":sites.value(),
             "documents":documents,"semanticBases":bases,"coverage":coverage,
             "scopeCoverage":language_status(&result.scope, tiers),
             "provenance":provenance,"semanticDocuments":semantic.documents});
@@ -1901,7 +1990,7 @@ fn project_incoming(
     }
     Ok(native::NativeProjection {
         data,
-        labels: json!({"warnings":warnings,"partial":incomplete || truncated || boundary,
+        labels: json!({"warnings":warnings,"partial":!sites.complete(),
                 "truncated":truncated,"truncationReason":reason,"semanticStatus":semantic_status}),
     })
 }
@@ -1911,6 +2000,9 @@ mod outgoing_tests;
 
 #[cfg(test)]
 mod coverage_note_tests;
+
+#[cfg(test)]
+mod completeness_tests;
 
 /// Single complete selected source range; both serialized copies must fit.
 pub fn source(

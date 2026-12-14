@@ -68,6 +68,8 @@ fn fixture(calls: usize, has_more: bool, diagnostic: usize) -> McpIncomingWithLi
         has_more,
         bound_elsewhere_omitted: 0,
         points_elsewhere_omitted: 0,
+        points_elsewhere_unproven: 0,
+        unmeasured: Default::default(),
     }
 }
 fn project(result: McpIncomingWithLines, modern: bool) -> Option<Value> {
@@ -88,7 +90,7 @@ fn incoming_empty_and_required_item_closed_shape() {
     for modern in [false, true] {
         let empty = project(fixture(0, false, 0), modern).unwrap();
         let data = &empty["data"];
-        assert_eq!(data.as_object().unwrap().len(), 12);
+        assert_eq!(data.as_object().unwrap().len(), 13);
         assert!(data.get("stableLookupKey").is_some_and(Value::is_null));
         assert_eq!(data["semanticBases"], json!([]));
         assert_eq!(data["documents"], json!([]));
@@ -191,12 +193,11 @@ fn incoming_scope_and_limit_are_independent_of_emitted_calls() {
     result.scope[3] = [2, 1, 1, 0, 4];
     result.calls[0].caller.role = crate::native_evidence::DeclarationRole::Test;
     let envelope = project(result, true).unwrap();
-    assert_eq!(envelope["warnings"][0]["code"], "coverageIncomplete");
-    assert_eq!(
-        envelope["warnings"][0]["message"],
-        "Selected syntax coverage is incomplete for javascript"
-    );
-    assert_eq!(envelope["warnings"][1]["code"], "syntaxOnly");
+    // #1674: a partial scope tuple whose unmeasured source holds no site does not label the
+    // answer; the cut list does.
+    assert_eq!(envelope["warnings"][0]["code"], "syntaxOnly");
+    assert_eq!(envelope["partial"], true);
+    assert_eq!(envelope["data"]["completeness"]["truncated"], true);
     assert_eq!(envelope["data"]["callers"][0]["callerRole"], "test");
     assert_eq!(envelope["truncationReason"], "limit");
     assert_eq!(
@@ -337,9 +338,20 @@ fn compact_incoming_scope_drops_only_zero_tuple_languages() {
     }
     let mut result = fixture(0, false, 0);
     result.scope[3] = [2, 1, 1, 0, 4];
+    result.unmeasured = crate::store::unmeasured::Unmeasured {
+        documents: 1,
+        samples: vec![crate::store::unmeasured::UnmeasuredPlace {
+            path: "src/a.js".into(),
+            line: 2,
+        }],
+    };
     let empty = project_compact(result, true);
     assert_eq!(empty["partial"], true);
     assert_eq!(empty["warnings"][0]["code"], "coverageIncomplete");
+    assert_eq!(
+        empty["data"]["completeness"]["gaps"],
+        json!([{"path":"src/a.js","line":2}])
+    );
     assert_eq!(empty["data"]["scopeCoverage"][0]["coverage"]["partial"], 1);
 }
 
@@ -615,6 +627,7 @@ fn explore_callers_share_the_points_elsewhere_default() {
         IncomingOmitted {
             bound_elsewhere: facts.bound_elsewhere_omitted(offset, limit),
             points_elsewhere: facts.points_elsewhere_omitted(offset, limit),
+            points_elsewhere_unproven: 0,
         },
     )
     .unwrap();

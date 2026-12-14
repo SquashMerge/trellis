@@ -204,6 +204,8 @@ fn incoming(callers: usize) -> (McpIncomingWithLines, crate::store::McpSemantic)
             has_more: true,
             bound_elsewhere_omitted: 0,
             points_elsewhere_omitted: 0,
+            points_elsewhere_unproven: 0,
+            unmeasured: Default::default(),
         },
         crate::store::McpSemantic {
             documents: vec![],
@@ -271,6 +273,7 @@ fn explore_native_closure_incoming_rebases_offset_rows_counts_proofs_and_own_sta
             super::native::IncomingOmitted {
                 bound_elsewhere: 7,
                 points_elsewhere: 0,
+                points_elsewhere_unproven: 0,
             },
         )
         .unwrap()
@@ -355,8 +358,11 @@ fn explore_native_closure_incoming_keeps_root_coverage_outside_the_searched_scop
         Default::default(),
     )
     .unwrap();
-    assert_eq!(page.labels["partial"], true);
-    assert_eq!(page.labels["warnings"][0]["code"], "coverageIncomplete");
+    // #1674: the root's own partial tuple stays in the closure, but no longer labels an
+    // answer it has no unmeasured site of: nothing in the searched scope is partial.
+    assert_eq!(page.labels["partial"], false);
+    assert_ne!(page.labels["warnings"][0]["code"], "coverageIncomplete");
+    assert_eq!(page.data["completeness"]["status"], "complete");
     assert_eq!(page.data["coverage"][0]["state"], "partial");
     assert_eq!(
         page.data["scopeCoverage"][1]["coverage"],
@@ -529,8 +535,19 @@ fn the_basis_table_keeps_the_emitted_caller_prefix_inside_the_response_cap() {
         // lists all five, whatever the prefix.
         prefix["data"]["scopeCoverage"] = page["data"]["scopeCoverage"].clone();
         prefix["truncationReason"] = json!("response_bytes");
+        // #1674: the byte cut, not a limit, made this page short.
+        prefix["data"]["completeness"] = page["data"]["completeness"].clone();
         prefix
     };
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(completeness["truncated"], true);
+    assert_eq!(completeness["unprovenSites"], emitted as u64);
+    assert!(
+        completeness["note"]
+            .as_str()
+            .unwrap()
+            .contains("more sites than fit in one response")
+    );
     assert_eq!(full_prefix(emitted), page);
     assert!(
         frame_bytes(&full_prefix(emitted + 1)) > super::super::wire::RESPONSE_BYTES,
@@ -878,6 +895,7 @@ fn project_graph_keys(
     super::call_graph(
         &json!(1),
         answer,
+        &Default::default(),
         Some("src/daemon/state.rs::DaemonState::enqueue_index"),
         node_keys,
         &Default::default(),
@@ -1861,6 +1879,8 @@ fn outgoing_answer(calls: usize) -> crate::store::mcp_read::McpOutgoingWithLines
         calls,
         has_more: false,
         external_omitted: None,
+        external_unproven: 0,
+        unmeasured: Default::default(),
     }
 }
 
