@@ -833,19 +833,37 @@ impl Store {
                     let mut write = |next: CommitDocument<'_>| {
                         check_cancel(cancel)?;
                         match next {
-                            CommitDocument::Staged(document) => write_import_coverage(
-                                &tx,
-                                &key,
-                                document,
-                                Some(PayloadBatch {
+                            CommitDocument::Staged(document, references) => {
+                                let [coverage] = document.coverage.as_slice() else {
+                                    anyhow::bail!(
+                                        "retained settlement requires one coverage tuple"
+                                    );
+                                };
+                                let settlement: String = parts.conn.prepare_cached(
+                                    "SELECT record FROM out_settlements WHERE language=?1 AND path=?2",
+                                )?.query_row(
+                                    params![semantic_variant(&coverage.language)?, coverage.document_path],
+                                    |row| row.get(0),
+                                ).context("missing retained settlement tally")?;
+                                let batch = PayloadBatch {
                                     batch: selection.batch_id,
                                     captured_pin: &captured_key,
                                     base: base_key
                                         .as_ref()
                                         .map(|(batch, pin)| (*batch, pin.as_str())),
-                                }),
-                                &inputs,
-                            )?,
+                                };
+                                let plan = prewrite_coverage(
+                                    &tx,
+                                    &key,
+                                    coverage,
+                                    document,
+                                    references,
+                                    Some(batch),
+                                    &inputs,
+                                    Some(&settlement),
+                                )?;
+                                write_coverage_manifest(&tx, &key, &plan)?;
+                            }
                             // A copied document names its basis row's payload: its manifest
                             // row and freshness are all S writes for it, and the payload's
                             // rows are never read or written.
@@ -885,11 +903,11 @@ impl Store {
                         }
                         anyhow::Ok(())
                     };
-                    crate::store::staging::publication::read_documents(
+                    crate::store::staging::publication::read_documents_with_references(
                         parts.conn,
                         "",
                         producer,
-                        &mut |document| {
+                        &mut |document, references| {
                             if let [coverage] = document.coverage.as_slice() {
                                 let staged = (
                                     semantic_variant(&coverage.language)?,
@@ -900,14 +918,13 @@ impl Store {
                                         < (staged.0.as_str(), staged.1.as_str())
                                 }) {
                                     let doc = copied.pop_front().expect("front checked");
-                                    write(CommitDocument::Copied(&doc))
-                                        .map_err(|error| self.report_index_failure(error))?;
+                                    write(CommitDocument::Copied(&doc))?;
                                 }
                             }
-                            write(CommitDocument::Staged(&document))
-                                .map_err(|error| self.report_index_failure(error))
+                            write(CommitDocument::Staged(&document, &references))
                         },
-                    )?;
+                    )
+                    .map_err(|error| self.report_index_failure(error))?;
                     while let Some(doc) = copied.pop_front() {
                         write(CommitDocument::Copied(&doc))
                             .map_err(|error| self.report_index_failure(error))?;
@@ -979,7 +996,10 @@ impl Store {
 
 /// A document S publishes at commit: settled and staged, or copied from its basis row.
 enum CommitDocument<'a> {
-    Staged(&'a crate::semantic_records::SemanticPublication),
+    Staged(
+        &'a crate::semantic_records::SemanticPublication,
+        &'a crate::semantic_records::ProducerReferenceEvidence,
+    ),
     Copied(&'a crate::native_records::DocumentKey),
 }
 

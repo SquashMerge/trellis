@@ -24,7 +24,7 @@ use crate::{
     semantic_import::{DestinationMutations, join_staged},
     store::{Store, staging::Stage},
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use rusqlite::Connection;
 use std::{
     cell::Cell,
@@ -874,8 +874,18 @@ pub fn delta_equals_full(
         delta_batch.descriptor.source_revision == full_batch.descriptor.source_revision,
         "the delta and the full run captured different revisions"
     );
-    let left = normalized_evidence(&delta_store.semantic_at(delta)?, producer, &delta_batch)?;
-    let right = normalized_evidence(&full_store.semantic_at(full)?, producer, &full_batch)?;
+    let left = normalized_evidence(
+        &delta_store.semantic_at(delta)?,
+        producer,
+        &delta_batch,
+        &delta_store.producer_reference_evidence_for_tests(delta, producer)?,
+    )?;
+    let right = normalized_evidence(
+        &full_store.semantic_at(full)?,
+        producer,
+        &full_batch,
+        &full_store.producer_reference_evidence_for_tests(full, producer)?,
+    )?;
     anyhow::ensure!(
         !left["provenance"].is_empty(),
         "the delta revision has no evidence of {producer}"
@@ -915,7 +925,7 @@ pub fn check_side(
     producer: &str,
     batch: &crate::store::SelectedBatchForTests,
 ) -> Result<()> {
-    normalized_evidence(snapshot, producer, batch).map(drop)
+    normalized_evidence(snapshot, producer, batch, &Default::default()).map(drop)
 }
 
 /// One side's evidence of `producer`, each family's rows normalized and sorted.
@@ -923,6 +933,7 @@ fn normalized_evidence(
     snapshot: &crate::semantic_records::SemanticSnapshot,
     producer: &str,
     batch: &crate::store::SelectedBatchForTests,
+    references: &semantic::ProducerReferenceEvidence,
 ) -> Result<BTreeMap<&'static str, Vec<String>>> {
     use serde_json::{Value, json};
     let canonical = |value: &Value| String::from_utf8(crate::native_ids::canonical(value));
@@ -1094,6 +1105,51 @@ fn normalized_evidence(
             .map(serde_json::to_value)
             .collect::<serde_json::Result<_>>()?,
     )?;
+    let mut facts = Vec::new();
+    let proofs: BTreeMap<_, _> = snapshot
+        .provenance
+        .iter()
+        .filter(|proof| proof.producer_id == producer)
+        .map(|proof| (proof.id.as_str(), proof))
+        .collect();
+    for row in &references.references {
+        let proof = proofs
+            .get(row.provenance_id.as_str())
+            .context("missing producer reference provenance in delta comparison")?;
+        anyhow::ensure!(
+            proof.derived_from.as_ref() == Some(&row.derived_from),
+            "producer reference names another proof's occurrence"
+        );
+        let mut normalized = serde_json::to_value(row)?;
+        normalized["derivedFrom"]
+            .as_object_mut()
+            .expect("a derived proof object")
+            .remove("provenanceId");
+        facts.push(normalized);
+    }
+    family("producerReferences", facts)?;
+    let mut regions = Vec::new();
+    for proof in &references.regions {
+        let key = (proof.document.language.clone(), proof.document.path.clone());
+        let (owner, assignments) = match &batch.base {
+            Some(base) if batch.inherited.contains(&key) => (base, &batch.base_assignments),
+            _ => (&batch.descriptor, &batch.assignments),
+        };
+        anyhow::ensure!(
+            proof.basis.producer_id == producer
+                && proof.basis.revision_id == owner.source_revision
+                && proof.basis.source_manifest_hash == owner.source_manifest_hash
+                && assignments.get(&key) == Some(&proof.basis.artifact_hash),
+            "producer reference region names another capture's basis"
+        );
+        let mut value = serde_json::to_value(proof)?;
+        let basis = value["basis"].as_object_mut().expect("a basis object");
+        for field in ["revisionId", "sourceManifestHash", "artifactHash"] {
+            basis.remove(field);
+        }
+        regions.push(value);
+    }
+    family("referenceRegions", regions)?;
     family(
         "callBindings",
         snapshot

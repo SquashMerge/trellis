@@ -776,7 +776,7 @@ fn synthetic_typescript_reference_gap_uses_the_same_producer_claim_as_native_con
         .unwrap()
         .gaps
         .push(native::MeasurementGap {
-            range: region,
+            range: region.clone(),
             diagnostic: "synthetic_typescript_test_gap".into(),
         });
 
@@ -793,6 +793,38 @@ fn synthetic_typescript_reference_gap_uses_the_same_producer_claim_as_native_con
     assert!(recovered.publication.provenance.iter().any(|proof| {
         proof.id == fact.provenance_id && proof.derived_from.as_ref() == Some(&fact.derived_from)
     }));
+
+    // Adjacent gaps cover every byte of the use, but neither contains the use.
+    let family = synthetic
+        .capability_reports
+        .iter_mut()
+        .find(|report| report.document == doc)
+        .unwrap()
+        .families
+        .iter_mut()
+        .find(|f| f.kind == native::MeasurementKind::Reference)
+        .unwrap();
+    family.gaps.pop().unwrap();
+    family.gaps.extend([
+        native::MeasurementGap {
+            range: native::Range {
+                start: region.start,
+                end: line + 23,
+            },
+            diagnostic: "synthetic_typescript_test_gap".into(),
+        },
+        native::MeasurementGap {
+            range: native::Range {
+                start: line + 23,
+                end: region.end,
+            },
+            diagnostic: "synthetic_typescript_test_gap".into(),
+        },
+    ]);
+    let crossing = rejoin_reference_fixture("scip-typescript", &inventory, &synthetic, &sources);
+    assert!(crossing.reference_evidence.references.is_empty());
+    assert_eq!(crossing.report["languages"][0]["unsupported"], 0);
+    assert_eq!(crossing.report["languages"][0]["skipped"], 1);
 }
 
 #[test]

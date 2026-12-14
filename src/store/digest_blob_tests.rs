@@ -158,6 +158,7 @@ fn write(db: &Connection, publication: &sem::SemanticPublication) -> Result<()> 
         NATIVE,
         &coverage,
         publication,
+        &Default::default(),
         &owns,
         &[],
         &BTreeSet::new(),

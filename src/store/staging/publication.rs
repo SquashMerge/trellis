@@ -107,21 +107,6 @@ fn provenance_sql(schema: &str) -> String {
 
 /// Calls `each` with the publication of every coverage row, in coverage order. `schema` is
 /// the stage's schema prefix: `"stage."` when attached, `""` on the stage connection itself.
-pub(crate) fn read_documents(
-    conn: &Connection,
-    schema: &str,
-    producer: &semantic::Producer,
-    each: &mut dyn FnMut(semantic::SemanticPublication) -> Result<()>,
-) -> Result<()> {
-    read_documents_with_references(conn, schema, producer, &mut |publication, evidence| {
-        ensure!(
-            evidence.references.is_empty() && evidence.regions.is_empty(),
-            "producer reference evidence requires the reference-aware publication writer"
-        );
-        each(publication)
-    })
-}
-
 pub(crate) fn read_documents_with_references(
     conn: &Connection,
     schema: &str,

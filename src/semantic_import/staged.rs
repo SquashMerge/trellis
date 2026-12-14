@@ -2045,6 +2045,12 @@ impl StagedJoin<'_> {
         if self.descriptor.completion != crate::scip_raw::Completion::Complete {
             return Ok(false);
         }
+        if let Some(base) = self.basis.base
+            && self.basis.inherited(doc)?
+            && base.descriptor.completion != crate::scip_raw::Completion::Complete
+        {
+            return Ok(false);
+        }
         exists(
             self.conn(),
             "SELECT 1 FROM sources s JOIN coverage c ON c.source_ord=s.ord \
@@ -3475,7 +3481,8 @@ fn stage_copy_candidates(
         destination,
         &parts.producer.name,
         base.batch_id,
-        parts.descriptor.completion == crate::scip_raw::Completion::Complete,
+        parts.descriptor.completion == crate::scip_raw::Completion::Complete
+            && base.descriptor.completion == crate::scip_raw::Completion::Complete,
         &mut next,
         &mut inherited,
         &mut emit,
