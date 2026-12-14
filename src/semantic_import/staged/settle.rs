@@ -34,6 +34,8 @@ fn validation_index<'i>(
 /// What one document's settlement leaves for its coverage row and report tally.
 #[derive(Default)]
 pub(super) struct DocumentOutcome {
+    /// This settlement considered the reference family, even if it emitted no evidence.
+    pub(super) reference_relevant: bool,
     /// A rejoined fact of the document lost a target.
     pub(super) omitted: bool,
     /// The captured join reported a diagnostic for the document.
@@ -238,6 +240,7 @@ impl StagedJoin<'_> {
         regions: Vec<semantic::ReferenceRegionProof>,
         captured: &SettledFacts,
         recovered: &BTreeSet<&str>,
+        accepted: &BTreeMap<String, String>,
         producer_documents_unchanged: bool,
     ) -> Result<()> {
         if regions.is_empty() {
@@ -287,7 +290,14 @@ impl StagedJoin<'_> {
                     break;
                 }
             }
-            if !blocked {
+            if !blocked
+                && !self.omitted_native_reference_intersects(
+                    captured,
+                    captured,
+                    accepted,
+                    &proof.range,
+                )?
+            {
                 proof.revision_id = self.destination_id().to_owned();
                 self.emit_region(&proof)?;
             }
@@ -334,6 +344,7 @@ impl StagedJoin<'_> {
         captured: &SettledFacts,
         destination: &SettledFacts,
         recovered: &BTreeSet<&str>,
+        accepted: &BTreeMap<String, String>,
         producer_documents_unchanged: bool,
     ) -> Result<()> {
         let Some(group) = &view.local_group else {
@@ -386,7 +397,14 @@ impl StagedJoin<'_> {
                     break;
                 }
             }
-            if !blocked {
+            if !blocked
+                && !self.omitted_native_reference_intersects(
+                    captured,
+                    destination,
+                    accepted,
+                    &gap.range,
+                )?
+            {
                 let proof = semantic::ReferenceRegionProof {
                     document: document.key.clone(),
                     revision_id: self.destination_id().to_owned(),
@@ -398,6 +416,32 @@ impl StagedJoin<'_> {
             }
         }
         Ok(())
+    }
+
+    // Calls have their own outcomes. Only survival in the final native
+    // reference settlement can clear a located reference skip.
+    fn omitted_native_reference_intersects(
+        &self,
+        captured: &SettledFacts,
+        destination: &SettledFacts,
+        accepted: &BTreeMap<String, String>,
+        gap: &native::Range,
+    ) -> Result<bool> {
+        for (raw, row) in captured
+            .reference_claims
+            .iter()
+            .chain(&destination.reference_claims)
+        {
+            self.ctx.charge(1)?;
+            self.ctx.check_cancel()?;
+            if !accepted.contains_key(raw)
+                && row.site != semantic::ReferenceSite::Declaration
+                && intersects(&row.range, gap)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// A basis's freshness at the destination: stale when the document's captured bytes
@@ -655,16 +699,18 @@ impl StagedJoin<'_> {
         #[cfg(feature = "test-support")]
         crate::semantic_batch::testing::note_settlement(doc, false);
         let _keys = self.view_keys(doc, 2)?;
+        let mut reference_relevant = false;
         let witness = if self.witnessed {
             // Original proof can stand for the destination search only when every
             // producer-scoped measured version and the discovery context are identical.
             // A gap with no original proof needs the same check: it may now earn credit.
-            if exists(
+            reference_relevant = exists(
                 self.conn(),
                 "SELECT 1 FROM sources s JOIN witness_reference_sources r ON r.source_ord=s.ord \
                  WHERE s.language=?1 AND s.path=?2 AND r.has_gap=1",
                 &[&doc.language, &doc.path],
-            )? {
+            )?;
+            if reference_relevant {
                 let first = &self.captured.header.revision;
                 let second = &self.destination_header.revision;
                 if !producer_documents_unchanged
@@ -769,6 +815,15 @@ impl StagedJoin<'_> {
             retained: self.ctx.live.reserve(0)?,
         };
         let mut outcome = DocumentOutcome {
+            reference_relevant: reference_relevant
+                || !captured.producer_uses.is_empty()
+                || !destination.producer_uses.is_empty()
+                || view.local_group.as_ref().is_some_and(|group| {
+                    group
+                        .support
+                        .get(&semantic::JoinKind::Reference)
+                        .is_some_and(|support| support.available && !support.gaps.is_empty())
+                }),
             diagnostics: super::super::join::reports_captured_diagnostic(
                 &captured.diagnostics,
                 &destination.diagnostics,
@@ -1382,6 +1437,7 @@ impl StagedJoin<'_> {
                 witnessed_regions,
                 captured,
                 &recovered,
+                &accepted,
                 producer_documents_unchanged,
             )?;
         } else if !outcome.diagnostics {
@@ -1390,6 +1446,7 @@ impl StagedJoin<'_> {
                 captured,
                 destination,
                 &recovered,
+                &accepted,
                 producer_documents_unchanged,
             )?;
         }

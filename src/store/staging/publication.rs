@@ -13,6 +13,7 @@ pub(crate) fn reference_outputs_match(
 ) -> Result<bool> {
     let scope = if doc.is_some() { "o.doc=?1 AND " } else { "" };
     let authority_scope = if doc.is_some() { "a.doc=?1 AND " } else { "" };
+    let coverage_scope = if doc.is_some() { "c.ord=?1 AND " } else { "" };
     let args = doc.as_slice();
     let authority = format!("{schema}out_reference_authority");
     let coverage = format!("{schema}out_coverage");
@@ -41,9 +42,11 @@ pub(crate) fn reference_outputs_match(
     conn.prepare_cached(&format!(
         "SELECT NOT EXISTS(SELECT 1 FROM {authority} a WHERE {authority_scope}
           NOT EXISTS(SELECT 1 FROM {settlement} s WHERE s.doc=a.doc))
+         AND NOT EXISTS(SELECT 1 FROM {coverage} c WHERE {coverage_scope} c.reference_relevant=1
+          AND NOT EXISTS(SELECT 1 FROM {settlement} s WHERE s.doc=c.ord))
          AND NOT EXISTS(SELECT 1 FROM {settlement} a WHERE {authority_scope}
           NOT EXISTS(SELECT 1 FROM {coverage} c JOIN {tally} t ON t.ord=c.ord
-            WHERE c.ord=a.doc AND c.body=a.coverage AND c.provenance IS a.provenance
+            WHERE c.ord=a.doc AND c.reference_relevant=1 AND c.body=a.coverage AND c.provenance IS a.provenance
               AND t.language=c.language AND t.path=c.path AND t.record=a.tally))"
     ))?
     .query_row(rusqlite::params_from_iter(args), |row| row.get(0))
@@ -166,7 +169,7 @@ pub(crate) fn read_documents_with_references(
         ))
     };
     let mut coverage = conn.prepare(&format!(
-        "SELECT ord, body, provenance FROM {schema}out_coverage ORDER BY ord"
+        "SELECT ord, body, provenance, reference_relevant FROM {schema}out_coverage ORDER BY ord"
     ))?;
     let mut provenance = conn.prepare(&provenance_sql(schema))?;
     let mut symbols = facts("out_symbols")?;
@@ -203,6 +206,7 @@ pub(crate) fn read_documents_with_references(
     let mut rows = coverage.query([])?;
     while let Some(row) = rows.next()? {
         let doc: i64 = row.get(0)?;
+        let reference_relevant: bool = row.get(3)?;
         let coverage: semantic::Coverage =
             serde_json::from_str(row.get_ref(1)?.as_str()?).context("staged output row")?;
         let template = row
@@ -235,15 +239,18 @@ pub(crate) fn read_documents_with_references(
             regions: regions.take(doc)?,
         };
         let authorized = !reference_authority.take(doc)?.is_empty();
-        if !reference_settlement.take(doc)?.is_empty()
+        let sealed_reference_settlement = !reference_settlement.take(doc)?.is_empty();
+        if (sealed_reference_settlement
+            || reference_relevant
             || authorized
             || !evidence.references.is_empty()
-            || !evidence.regions.is_empty()
+            || !evidence.regions.is_empty())
+            && !reference_outputs_match(conn, schema, Some(doc))?
         {
-            ensure!(
-                reference_outputs_match(conn, schema, Some(doc))?,
-                "index_failed: reference output differs from authenticated settlement"
-            );
+            return Err(semantic::ClosureFailure(
+                "reference output differs from authenticated settlement",
+            )
+            .into());
         }
         if !evidence.references.is_empty() {
             let proofs: std::collections::BTreeMap<_, _> = provenance_rows
@@ -296,7 +303,9 @@ pub(crate) fn read_documents_with_references(
 #[cfg(feature = "test-support")]
 pub(crate) fn statements(schema: &str) -> Vec<String> {
     let mut statements = vec![
-        format!("SELECT ord, body, provenance FROM {schema}out_coverage ORDER BY ord"),
+        format!(
+            "SELECT ord, body, provenance, reference_relevant FROM {schema}out_coverage ORDER BY ord"
+        ),
         provenance_sql(schema),
         format!("SELECT doc,body FROM {schema}out_reference_regions ORDER BY ord"),
     ];

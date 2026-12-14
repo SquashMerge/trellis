@@ -119,7 +119,7 @@ pub(crate) fn world_with(populate: impl FnOnce(&Path), mcp: bool) -> World {
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
     populate(&root);
-    world_over(state, temp, root, mcp)
+    world_over(state, temp, root, mcp, |_| {})
 }
 
 /// A fresh index in a state directory of its own over the same checkout: the independent
@@ -131,6 +131,7 @@ pub(crate) fn reference_world(world: &World) -> World {
         tempfile::tempdir().unwrap(),
         world.root.clone(),
         false,
+        |_| {},
     )
 }
 
@@ -140,19 +141,21 @@ fn world_over(
     temp: tempfile::TempDir,
     root: PathBuf,
     mcp: bool,
+    edit_measured: impl FnOnce(&mut trellis::native_evidence::Artifact),
 ) -> World {
     let store = trellis::testing::retry_admission(|| Store::open_for_tests(state.path(), &root));
     if mcp {
         store.mcp_prepare_virgin_queue_for_tests().unwrap();
     }
     let cancel = Arc::new(AtomicBool::new(false));
-    let (graph, native, capture) = index_workspace_bundle(
+    let (graph, mut native, capture) = index_workspace_bundle(
         &IndexOptions::new(root.clone()),
         store.root_id(),
         &cancel,
         |_| {},
     )
     .unwrap();
+    edit_measured(&mut native);
     let leader = store.publication_for_tests().unwrap();
     store
         .publish_native(
@@ -990,6 +993,20 @@ impl World {
         mutations: DestinationMutations,
         limits: &BatchLimits,
     ) -> anyhow::Result<trellis::semantic_import::RejoinResult> {
+        self.memory_rejoin_with_references(descriptor, mutations, limits, &Default::default())
+            .map(|(result, _)| result)
+    }
+
+    fn memory_rejoin_with_references(
+        &self,
+        descriptor: &(PathBuf, String),
+        mutations: DestinationMutations,
+        limits: &BatchLimits,
+        covered: &std::collections::BTreeSet<trellis::native_evidence::DocumentKey>,
+    ) -> anyhow::Result<(
+        RejoinResult,
+        trellis::semantic_evidence::ProducerReferenceEvidence,
+    )> {
         let MemoryAdmission {
             parsed,
             r1,
@@ -1047,9 +1064,8 @@ impl World {
             producer,
             &basis,
             parsed.producer.position_encoding,
-            &Default::default(),
+            covered,
         )
-        .map(|(result, _)| result)
     }
 }
 
@@ -5061,13 +5077,13 @@ fn continuation_closure_failures_are_typed_and_store_no_document() {
         ),
         (
             "INSERT INTO out_coverage SELECT (SELECT MAX(ord)+1 FROM out_coverage), language, path, \
-             body, NULL FROM out_coverage WHERE ord=(SELECT MIN(ord) FROM out_coverage)",
+             body, NULL, 0 FROM out_coverage WHERE ord=(SELECT MIN(ord) FROM out_coverage)",
             "duplicate coverage row",
             "python document app/",
         ),
         (
             "INSERT INTO out_coverage SELECT (SELECT MAX(ord)+1 FROM out_coverage), language, \
-             'app/unselected.py', body, NULL FROM out_coverage WHERE ord=(SELECT MIN(ord) FROM out_coverage)",
+             'app/unselected.py', body, NULL, 0 FROM out_coverage WHERE ord=(SELECT MIN(ord) FROM out_coverage)",
             "coverage on an unselected document",
             "python document app/unselected.py",
         ),
@@ -9931,6 +9947,141 @@ fn pinned_rust_reference_world() -> (World, (PathBuf, String)) {
 }
 
 #[test]
+fn omitted_native_reference_blocks_only_the_intersected_region() {
+    use trellis::native_evidence::{Artifact, MeasurementGap, MeasurementKind, Range};
+
+    let zero_use = Range { start: 0, end: 1 };
+    let crossing = Range { start: 17, end: 23 };
+    let add_gaps = |artifact: &mut Artifact| {
+        let family = artifact
+            .capability_reports
+            .iter_mut()
+            .find(|report| report.document.path == "src/A.js")
+            .unwrap()
+            .families
+            .iter_mut()
+            .find(|family| family.kind == MeasurementKind::Reference)
+            .unwrap();
+        assert!(family.gaps.is_empty());
+        family.gaps.extend(
+            [zero_use.clone(), crossing.clone()]
+                .into_iter()
+                .map(|range| MeasurementGap {
+                    range,
+                    diagnostic: "synthetic_reference_gap".into(),
+                }),
+        );
+    };
+    let state = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    write_files(
+        &root,
+        &[
+            ("src/A.js", DEFINITIONS_A),
+            ("src/B.js", DEFINITIONS_B),
+            ("unrelated.rs", "fn unrelated() {}\n"),
+        ],
+    );
+    let world = world_over(state, temp, root, false, add_gaps);
+    let (a, b) = definitions_docs();
+    let mut fixture = world.fixture().reference("scip-typescript");
+    fixture.artifact("javascript", vec![a, b]);
+    let descriptor = world.write(&fixture);
+    let (prior, first, _) = world.publish(&descriptor).unwrap();
+    drop(first);
+    let source = world
+        .store
+        .retained_native_snapshot_at(prior)
+        .unwrap()
+        .0
+        .revision
+        .documents
+        .into_iter()
+        .find(|doc| doc.key.path == "src/A.js")
+        .unwrap()
+        .key;
+    let selected = world.store.semantic_at(prior).unwrap();
+    let reference = |references: &[trellis::semantic_evidence::Reference]| {
+        references
+            .iter()
+            .any(|row| row.document == source && row.range == (Range { start: 16, end: 22 }))
+    };
+    assert!(
+        reference(&selected.references),
+        "the crossing claim must join natively"
+    );
+    let original = world
+        .store
+        .producer_reference_evidence_for_tests(prior, "scip-typescript")
+        .unwrap();
+    assert_eq!(
+        original
+            .regions
+            .iter()
+            .map(|row| &row.range)
+            .collect::<Vec<_>>(),
+        [&zero_use, &crossing],
+    );
+
+    fs::write(
+        world.root.join("unrelated.rs"),
+        "fn unrelated() { let _ = 1; }\n",
+    )
+    .unwrap();
+    let (graph, mut measured, capture) = index_workspace_bundle(
+        &IndexOptions::new(world.root.clone()),
+        world.store.root_id(),
+        &world.cancel,
+        |_| {},
+    )
+    .unwrap();
+    add_gaps(&mut measured);
+    let leader = world.store.publication_for_tests().unwrap();
+    world
+        .store
+        .publish_native(&graph, &capture, &measured, &leader, prior, &world.cancel)
+        .unwrap();
+    drop(leader);
+    let mutation = DestinationMutations {
+        renamed_b_target: true,
+        ..Default::default()
+    };
+    let (mut admitted, _, _) = world
+        .join_with(&descriptor, &BatchLimits::PRODUCTION, mutation)
+        .unwrap();
+    let (staged, staged_evidence) =
+        testing::staged_publication_with_references(&mut admitted).unwrap();
+    let (full, full_evidence) = world
+        .memory_rejoin_with_references(
+            &descriptor,
+            mutation,
+            &BatchLimits::PRODUCTION,
+            &[source.clone()].into(),
+        )
+        .unwrap();
+    assert!(
+        !reference(&staged.references),
+        "the staged endpoint is unproved"
+    );
+    assert!(
+        !reference(&full.publication.references),
+        "the FULL endpoint is unproved"
+    );
+    for (label, evidence) in [("staged", staged_evidence), ("FULL", full_evidence)] {
+        assert_eq!(
+            evidence
+                .regions
+                .iter()
+                .map(|row| &row.range)
+                .collect::<Vec<_>>(),
+            [&zero_use],
+            "{label}: final native omission must block only the intersected region",
+        );
+    }
+}
+
+#[test]
 fn pinned_rust_reference_stage_and_selected_payload_agree() {
     let (world, descriptor) = pinned_rust_reference_world();
     let (pin, mut admitted, _) = world.publish(&descriptor).unwrap();
@@ -10271,16 +10422,25 @@ fn producer_reference_closure_rejects_a_different_endpoint_or_region_basis() {
     let selected = evidence();
     assert_eq!(selected.references.len(), 1);
     assert!(!selected.regions.is_empty());
+    let wrong_target = declaration_in(&world, "caller", "src/lib.rs");
+    assert_ne!(selected.references[0].target_syntax_id, wrong_target);
     for sql in [
-        "UPDATE out_producer_references SET body=json_set(body,'$.targetSyntaxId', \
-         (SELECT lower(hex(d.syntax_id)) FROM nat_declarations d WHERE d.rev=0 AND d.named=1 \
-          AND lower(hex(d.syntax_id))<>json_extract(out_producer_references.body,'$.targetSyntaxId') LIMIT 1))",
+        "UPDATE out_producer_references SET body=json_set(body,'$.targetSyntaxId',?1)",
         "UPDATE out_reference_regions SET body=json_set(body,'$.range.end', \
          json_extract(body,'$.range.end')+1)",
         "UPDATE out_reference_regions SET body=json_set(body,'$.basis.dependencyHash', \
          lower(hex(zeroblob(32))))",
     ] {
-        testing::before_join_closure(move |db| assert!(db.execute(sql, []).unwrap() > 0));
+        let wrong_target = wrong_target.clone();
+        testing::before_join_closure(move |db| {
+            let mut update = db.prepare(sql).unwrap();
+            let changed = if update.parameter_count() == 1 {
+                update.execute([wrong_target])
+            } else {
+                update.execute([])
+            };
+            assert!(changed.unwrap() > 0);
+        });
         let error = world
             .join_with(
                 &descriptor,
@@ -10297,6 +10457,95 @@ fn producer_reference_closure_rejects_a_different_endpoint_or_region_basis() {
         assert_eq!(world.store.index_baseline().unwrap(), prior);
         assert_eq!(evidence(), selected);
     }
+}
+
+#[test]
+fn skip_only_reference_tally_cannot_change_at_seal_or_publication() {
+    let (world, original) = pinned_rust_reference_world();
+    let prior = world.publish(&original).unwrap().0;
+    let evidence = || {
+        world
+            .store
+            .producer_reference_evidence_for_tests(prior, "rust-analyzer")
+            .unwrap()
+    };
+    let selected = evidence();
+    assert_eq!(selected.references.len(), 1);
+    let tallies = || world.count("SELECT count(*) FROM semantic_payloads WHERE tally IS NOT NULL");
+    let before = tallies();
+
+    // The replacement is synthetic: an unbound use in each opaque native
+    // region (the macro definition and invocation), so neither earns credit.
+    let mut fixture = world.fixture().reference("rust-analyzer");
+    fixture.artifact(
+        "rust",
+        vec![
+            DocSpec::new("src/lib.rs")
+                .occurrence(&[0, 13, 24], &[], "local 1", 0)
+                .occurrence(&[3, 17, 23], &[], "local 2", 0),
+        ],
+    );
+    let replacement = world.write(&fixture);
+    let join = || {
+        world.join_with(
+            &replacement,
+            &BatchLimits::PRODUCTION,
+            DestinationMutations::default(),
+        )
+    };
+    let change_tally = |db: &rusqlite::Connection| {
+        for table in ["out_producer_references", "out_reference_regions"] {
+            assert_eq!(
+                db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap(),
+                0,
+                "{table}"
+            );
+        }
+        let unsupported: i64 = db
+            .query_row(
+                "SELECT json_extract(record,'$.counts[4]') FROM out_settlements WHERE path='src/lib.rs'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unsupported, 2, "both located uses must be accounted for");
+        assert_eq!(
+            db.execute(
+                "UPDATE out_settlements SET record=json_set(record,'$.counts[2]', \
+                 json_extract(record,'$.counts[2]')+1) WHERE path='src/lib.rs'",
+                [],
+            )
+            .unwrap(),
+            1
+        );
+    };
+    testing::before_join_closure(change_tally);
+    let error = join()
+        .err()
+        .expect("altered skip-only tally must fail seal");
+    assert!(
+        format!("{error:#}")
+            .contains("index_failed: reference output differs from authenticated settlement"),
+        "{error:#}"
+    );
+    let (mut admitted, joined, _) = join().unwrap();
+    change_tally(admitted.stage_mut().conn().unwrap());
+    admitted.stage_mut().release_connection();
+    let leader = world.store.publication_for_tests().unwrap();
+    let error = world
+        .store
+        .publish_semantic_batch(&joined, admitted.stage_mut(), prior, &leader, &world.cancel)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("reference output differs from authenticated settlement"),
+        "{error:#}"
+    );
+    assert_eq!(world.store.index_baseline().unwrap(), prior);
+    assert_eq!(tallies(), before);
+    assert_eq!(evidence(), selected);
 }
 
 #[test]
@@ -10416,6 +10665,359 @@ fn producer_reference_dependency_change_keeps_the_historical_proof() {
             .map(|proof| (&proof.range, &proof.basis))
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn removed_dependency_omits_the_reference_and_local_fallback_agrees_with_full() {
+    // Synthetic SCIP for a measured Rust macro gap with its target in a different
+    // file. The pinned rust-analyzer single-document capture is a separate control.
+    let world = world(|root| {
+        write_files(
+            root,
+            &[
+                (
+                    "Cargo.toml",
+                    include_str!(
+                        "../fixtures/scip-rust-analyzer-reference-gap/workspace/Cargo.toml"
+                    ),
+                ),
+                (
+                    "src/lib.rs",
+                    "mod dependency;\n\
+                     macro_rules! passthrough { ($e:expr) => { $e }; }\n\
+                     pub fn caller() { passthrough!(dependency::target()); }\n",
+                ),
+                ("src/dependency.rs", "pub fn target() {}\n"),
+                ("other.js", "function unrelated() { return 0; }\n"),
+            ],
+        );
+    });
+    let mut fixture = world.fixture().reference("rust-analyzer");
+    let symbol = "rust-analyzer cargo reference-gap 0.1.0 dependency/target().";
+    let caller = DocSpec::new("src/lib.rs").occurrence(&[2, 43, 49], &[], symbol, 0);
+    let dependency = DocSpec::new("src/dependency.rs")
+        .occurrence(&[0, 7, 13], &[], symbol, 1)
+        .symbol(symbol, 17, &[]);
+    fixture.artifact("rust", vec![caller, dependency]);
+    let descriptor = world.write(&fixture);
+    let prior = world.publish(&descriptor).unwrap().0;
+    let evidence = |pin| {
+        world
+            .store
+            .producer_reference_evidence_for_tests(pin, "rust-analyzer")
+            .unwrap()
+    };
+    let original = evidence(prior);
+    let [fact] = original.references.as_slice() else {
+        panic!("expected one reference to the dependent declaration: {original:?}");
+    };
+    assert_eq!(fact.target_document.path, "src/dependency.rs");
+    assert_eq!(
+        fact.target_syntax_id,
+        declaration_in(&world, "target", "src/dependency.rs")
+    );
+    assert!(!original.regions.is_empty());
+    let (_, captured) = world.store.retained_native_snapshot_at(prior).unwrap();
+    let counts = world._state.path().join("removed-dependency-work.json");
+    world.work_counts(&counts);
+    world.full_oracle(true);
+    let work = local_edit(
+        &world,
+        "src/dependency.rs",
+        "pub fn replacement() {}\n",
+        &counts,
+    );
+    assert_eq!(work["witnessedRejoins"], 0, "{work}");
+    assert_eq!(work["fullFallbacks"], 1, "{work}");
+    let current = world.store.index_baseline().unwrap();
+    let (native, sources) = world.store.retained_native_snapshot_at(current).unwrap();
+    assert_eq!(captured[&fact.document], sources[&fact.document]);
+    assert!(!native.declarations.iter().any(|declaration| {
+        *declaration.document == fact.target_document
+            && declaration.name.as_deref() == Some("target")
+    }));
+    let fallback = evidence(current);
+    assert!(fallback.references.is_empty());
+    assert!(fallback.regions.is_empty());
+    assert_eq!(evidence(prior), original);
+    let tally = || -> String {
+        world.db().query_row(
+            "SELECT p.tally FROM semantic_coverage c JOIN semantic_payloads p ON p.payload_id=c.payload_id \
+             WHERE c.revision_id=?1 AND c.producer_id='rust-analyzer' AND c.path='src/lib.rs'",
+            [world.head_key()],
+            |row| row.get(0),
+        ).unwrap()
+    };
+    let fallback_tally = tally();
+    world
+        .store
+        .update_semantic_test_hooks_for_tests(|hooks| hooks.force_full_rejoin = true);
+    fs::write(
+        world.root.join("other.js"),
+        "function unrelated() { return 1; }\n",
+    )
+    .unwrap();
+    world.republish_with_rejoin();
+    assert_eq!(evidence(world.store.index_baseline().unwrap()), fallback);
+    assert_eq!(tally(), fallback_tally);
+    assert_eq!(evidence(prior), original);
+}
+
+#[test]
+fn generated_delta_resettles_an_inherited_gap_with_no_selected_reference_evidence() {
+    use trellis::{
+        batch_descriptor::DeltaBase,
+        producer::{
+            TrustProfile,
+            batch::{self, BatchSpec, DeltaSpec},
+            detect::{Resolution, Verification},
+            profiles::{self, Target},
+            state::{DaemonIdentity, RunOrigin, RunRecord, RunState, StateDir},
+        },
+        semantic_batch::descriptor::GenerationOrigin,
+    };
+
+    const STUB: &str = "trellis-synthetic-scip";
+    let world = world(|root| {
+        write_files(
+            root,
+            &[
+                (
+                    "Cargo.toml",
+                    include_str!(
+                        "../fixtures/scip-rust-analyzer-reference-gap/workspace/Cargo.toml"
+                    ),
+                ),
+                (
+                    "src/lib.rs",
+                    include_str!(
+                        "../fixtures/scip-rust-analyzer-reference-gap/workspace/src/lib.rs"
+                    ),
+                ),
+                ("src/unrelated.rs", "pub fn unrelated() {}\n"),
+            ],
+        );
+    });
+    let gap = DocSpec::new("src/lib.rs").occurrence(&[2, 7, 13], &[], "pkg caller.", 1);
+    let unrelated =
+        DocSpec::new("src/unrelated.rs").occurrence(&[0, 7, 16], &[], "pkg unrelated.", 1);
+    let head = || world.store.index_baseline().unwrap();
+    let prepare = |number: u32, docs: &[DocSpec], delta: Option<DeltaSpec>| {
+        let id = format!("{number:032x}");
+        let (roots, identity) = world.store.state_topology();
+        let state = StateDir::open(roots, identity).unwrap();
+        let dir = state.create_run_dir(&id).unwrap();
+        fs::create_dir(dir.join("out")).unwrap();
+        let mut artifact =
+            scip::types::Index::parse_from_bytes(&world.fixture().scip_bytes("rust", docs))
+                .unwrap();
+        artifact.metadata.as_mut().unwrap().project_root.clear();
+        fs::write(
+            dir.join(batch::ARTIFACT_PATH),
+            artifact.write_to_bytes().unwrap(),
+        )
+        .unwrap();
+        let trust = TrustProfile::Restricted;
+        let row = profiles::row(Target::Stub, trust).unwrap();
+        state
+            .write_run_record(&RunRecord {
+                version: 1,
+                run_id: id.clone(),
+                producer: STUB.into(),
+                trust_profile: trust,
+                plan_sha256: "0".repeat(64),
+                source_revision: "native".into(),
+                state: RunState::Done,
+                outcome: Some("imported".into()),
+                error_code: None,
+                daemon: DaemonIdentity::current(),
+                process: None,
+                request_id: None,
+                created_at: 1,
+                finished_at: Some(2),
+                diagnostics: None,
+                group_status: None,
+                failure: None,
+                origin: RunOrigin::Manual,
+                settings_sha256: Some("a".repeat(64)),
+                resident: None,
+                coverage: None,
+                build_output_omitted: None,
+                build_scripts_without_output: None,
+                build_scripts_scan: None,
+                nested_roots: None,
+            })
+            .unwrap();
+        let generation = profiles::run_generation(
+            &row,
+            &Resolution {
+                launcher: "/stub".into(),
+                verification: Verification {
+                    method: "testStub",
+                    observed: String::new(),
+                },
+                node: None,
+                java: None,
+                java_home: None,
+                build_tool: None,
+                rustup: None,
+                python3: None,
+                site_packages: None,
+            },
+        );
+        let written = world
+            .store
+            .with_native_reader(head(), |reader| {
+                batch::write_batch(
+                    reader,
+                    &BatchSpec {
+                        pin: &row.target.pin().unwrap(),
+                        languages: &["rust"],
+                        workspace: &world.root,
+                        dir: &dir,
+                        generation: batch::run_generation(
+                            &generation,
+                            GenerationOrigin::TrellisRun,
+                            &id,
+                        ),
+                        snapshot: false,
+                        delta,
+                        nested: None,
+                    },
+                )
+            })
+            .unwrap();
+        (id, dir, written.descriptor, written.descriptor_sha256)
+    };
+    let limits = BatchLimits::PRODUCTION;
+    let join = |(id, dir, descriptor, sha): &(String, PathBuf, PathBuf, String), attempt: &str| {
+        let input =
+            StageInput::generated(&world.root, GenerationOrigin::TrellisRun, id, dir).unwrap();
+        let mut counters = BatchCounters::default();
+        let mut admitted = stage_batch(
+            &world.store,
+            &input,
+            StageOwner {
+                request_id: attempt,
+                incarnation: "1",
+            },
+            descriptor,
+            sha,
+            &limits,
+            &mut counters,
+            &world.cancel,
+        )
+        .unwrap();
+        let joined = join_staged(
+            &mut admitted,
+            &world.store,
+            head(),
+            &limits,
+            &mut LookupBudget::new(&limits),
+            &mut counters,
+            DestinationMutations::default(),
+            &world.cancel,
+        )
+        .unwrap();
+        (admitted, joined)
+    };
+    let publish = |admitted: &mut AdmittedBatch, joined: &trellis::semantic_batch::JoinedBatch| {
+        let leader = world.store.publication_for_tests().unwrap();
+        world
+            .store
+            .publish_semantic_batch(joined, admitted.stage_mut(), head(), &leader, &world.cancel)
+            .unwrap()
+    };
+    let evidence = |pin| {
+        world
+            .store
+            .producer_reference_evidence_for_tests(pin, STUB)
+            .unwrap()
+    };
+    let full = prepare(1, &[gap, unrelated.clone()], None);
+    let (mut initial, joined) = join(&full, "reference-delta-base");
+    let base = publish(&mut initial, &joined);
+    drop(initial);
+    assert!(!evidence(base).regions.is_empty());
+    assert!(evidence(base).references.is_empty());
+
+    fs::write(
+        world.root.join("src/unrelated.rs"),
+        "pub fn unrelated() { let _ = 1; }\n",
+    )
+    .unwrap();
+    world.republish_with_rejoin();
+    let stale = head();
+    assert!(evidence(stale).regions.is_empty());
+    assert!(evidence(stale).references.is_empty());
+    let empty_keyed_payload: bool = world
+        .db()
+        .query_row(
+            "SELECT p.payload_key IS NOT NULL AND p.tally IS NOT NULL \
+             AND NOT EXISTS(SELECT 1 FROM semantic_producer_references r WHERE r.payload_id=p.payload_id) \
+             AND NOT EXISTS(SELECT 1 FROM semantic_reference_regions r WHERE r.payload_id=p.payload_id) \
+             FROM semantic_coverage c JOIN semantic_payloads p ON p.payload_id=c.payload_id \
+             WHERE c.revision_id=?1 AND c.producer_id=?2 AND c.path='src/lib.rs' AND c.selected=1",
+            rusqlite::params![world.head_key(), STUB],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        empty_keyed_payload,
+        "the inherited payload must start with neither family"
+    );
+    let (base_descriptor_sha256, base_source_revision) = world
+        .store
+        .head_selection_base_identity(STUB)
+        .unwrap()
+        .unwrap();
+    let delta = prepare(
+        2,
+        &[unrelated],
+        Some(DeltaSpec {
+            base: DeltaBase {
+                base_descriptor_sha256,
+                base_source_revision,
+            },
+            reemitted: ["src/unrelated.rs".to_owned()].into(),
+        }),
+    );
+    testing::set_delta_scan_allowance(Some(0));
+    let (mut fresh, _) = join(&delta, "reference-delta-forced");
+    testing::set_delta_scan_allowance(None);
+    let (_, expected) = testing::staged_publication_with_references(&mut fresh).unwrap();
+    assert!(
+        !expected.regions.is_empty(),
+        "fresh settlement must re-credit the gap"
+    );
+    assert!(expected.references.is_empty());
+    let expected_tally: String = fresh
+        .stage_mut()
+        .conn()
+        .unwrap()
+        .query_row(
+            "SELECT record FROM out_settlements WHERE path='src/lib.rs'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(fresh);
+    let _ = testing::take_settled_documents();
+    let (mut admitted, joined) = join(&delta, "reference-delta-opt");
+    let work = testing::take_settled_documents();
+    let source = ("rust".to_owned(), "src/lib.rs".to_owned());
+    assert!(work.settled.contains(&source));
+    assert!(!work.copied.contains(&source));
+    let selected = publish(&mut admitted, &joined);
+    assert_eq!(evidence(selected), expected);
+    let selected_tally: String = world.db().query_row(
+        "SELECT p.tally FROM semantic_coverage c JOIN semantic_payloads p ON p.payload_id=c.payload_id \
+         WHERE c.revision_id=?1 AND c.producer_id=?2 AND c.path='src/lib.rs'",
+        rusqlite::params![world.head_key(), STUB],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(selected_tally, expected_tally);
+    assert!(evidence(stale).regions.is_empty());
 }
 
 #[test]

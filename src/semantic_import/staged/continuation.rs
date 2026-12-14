@@ -924,7 +924,7 @@ mod tests {
         let mut stage =
             crate::store::staging::Stage::create(parent.path(), "cursor", "reset").unwrap();
         let rows = [
-            ("out_coverage", "(?1,'java',?2,'{}',NULL)"),
+            ("out_coverage", "(?1,'java',?2,'{}',NULL,0)"),
             ("out_producer_references", "(?1,?1,X'00',?2)"),
             ("out_reference_regions", "(?1,?1,?2)"),
             ("out_reference_authority", "(?1,?1,0,?1,NULL,?2)"),

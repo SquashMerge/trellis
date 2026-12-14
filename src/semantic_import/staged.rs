@@ -2904,10 +2904,23 @@ impl StagedJoin<'_> {
         })?;
         let body = to_json(&row)?;
         let ord = self.next_ord(COVERAGE);
+        let reference_relevant = outcome.reference_relevant
+            || exists(
+                conn,
+                "SELECT 1 FROM out_reference_authority WHERE doc=?1",
+                &[&ord],
+            )?;
         self.emit(
             "out_coverage",
-            "INSERT INTO out_coverage VALUES(?1,?2,?3,?4,?5)",
-            &[&ord, &doc.language, &doc.path, &body, &outcome.provenance],
+            "INSERT INTO out_coverage VALUES(?1,?2,?3,?4,?5,?6)",
+            &[
+                &ord,
+                &doc.language,
+                &doc.path,
+                &body,
+                &outcome.provenance,
+                &reference_relevant,
+            ],
         )?;
         // [requested, matched, skipped, ambiguous, unsupported]; every claim without a settled
         // outcome is skipped, and a failed document skips all of its claims.
@@ -2951,11 +2964,7 @@ impl StagedJoin<'_> {
             "INSERT INTO out_settlements VALUES(?1,?2,?3,?4)",
             &[&ord, &doc.language, &doc.path, &tally],
         )?;
-        if exists(
-            conn,
-            "SELECT 1 FROM out_reference_authority WHERE doc=?1",
-            &[&ord],
-        )? {
+        if reference_relevant {
             self.emit(
                 "out_reference_settlement",
                 "INSERT INTO out_reference_settlement VALUES(?1,?2,?3,?4,?5)",

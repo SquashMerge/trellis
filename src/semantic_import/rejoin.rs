@@ -755,8 +755,18 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
     let mut reference_targets = BTreeMap::<String, Vec<semantic::Target>>::new();
     let mut reference_proofs = BTreeMap::<String, Vec<String>>::new();
     let mut accepted_reference_ids = BTreeMap::new();
+    let mut omitted_reference_spans = BTreeMap::<native::DocumentKey, Vec<native::Range>>::new();
+    let mut note_reference_skip = |reference: &semantic::Reference| {
+        if reference.site != semantic::ReferenceSite::Declaration {
+            omitted_reference_spans
+                .entry(reference.document.clone())
+                .or_default()
+                .push(reference.range.clone());
+        }
+    };
     for (raw_id, mut reference) in facts.native.reference_claims {
         let Some(prior) = captured.reference_claims.get(&raw_id) else {
+            note_reference_skip(&reference);
             continue;
         };
         ensure!(
@@ -815,6 +825,11 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
             }
         } else {
             reference_rows.insert(reference.id.clone(), reference);
+        }
+    }
+    for (raw, row) in &captured.reference_claims {
+        if !accepted_reference_ids.contains_key(raw) {
+            note_reference_skip(row);
         }
     }
     let mut references = Vec::new();
@@ -1233,7 +1248,12 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
                                 && document == &doc.key
                                 && super::measured::intersects(range, &gap.range)
                         });
-                    if !blocked {
+                    let native_skip = omitted_reference_spans.get(&doc.key).is_some_and(|spans| {
+                        spans
+                            .iter()
+                            .any(|range| super::measured::intersects(range, &gap.range))
+                    });
+                    if !blocked && !native_skip {
                         reference_evidence
                             .regions
                             .push(semantic::ReferenceRegionProof {
