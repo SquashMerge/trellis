@@ -8972,7 +8972,7 @@ async fn real_typescript_bindings_show_in_query_mcp_status_and_methods() {
     // #528: describe and scopeCoverage report the imported JavaScript evidence beside the
     // native coverage, which keeps its syntax tier; other languages have no producer.
     let describe = mcp.call("trellis_workspace_describe", json!({"schemaVersion":1}));
-    assert_eq!(describe["data"]["toolVersion"], 64);
+    assert_eq!(describe["data"]["toolVersion"], 65);
     for (scope, rows) in [
         ("describe", &describe["data"]["languages"]),
         ("incoming", &incoming["data"]["scopeCoverage"]),
@@ -11272,15 +11272,26 @@ forbid = [{{ calls = "helper" }}]
                                     }
                                 };
                                 assert!(edges.iter().any(|edge| resolution(edge) == "resolved"));
+                                // #1672: call IDs are full-only; a compact edge leaves out
+                                // the fields `result.defaults` holds.
+                                let decoded = |edge: &Value, field: &str| {
+                                    edge.get(field)
+                                        .unwrap_or(&result["defaults"][field])
+                                        .clone()
+                                };
+                                for edge in edges {
+                                    assert_eq!(edge["call"].get("id").is_none(), compact, "{edge}");
+                                }
                                 let identities: Vec<_> = edges
                                     .iter()
                                     .map(|edge| {
                                         json!([
-                                            edge["call"]["id"],
+                                            edge["call"]["spelling"],
                                             edge["from"],
                                             edge["to"],
                                             edge["visit"],
-                                            edge["boundaryReason"],
+                                            decoded(edge, "boundaryReason"),
+                                            decoded(edge, "callSiteCount"),
                                             resolution(edge)
                                         ])
                                     })

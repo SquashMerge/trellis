@@ -163,6 +163,104 @@ pub(super) fn rows(section: &Value, tag: &str) -> Vec<Value> {
         .collect()
 }
 
+/// A compact section's tagged rows with its `meta.defaults` written back into each row
+/// (#1672), as the contract lists them per row type: the row fields, then `sourceSetId` and
+/// `language` of each document or identity key (an object with a `path` or `package` at
+/// the listed places).
+pub(super) fn expanded_rows(section: &Value) -> Vec<Value> {
+    let defaults = &section["meta"]["defaults"];
+    let mut rows = section["rows"].as_array().unwrap().clone();
+    for row in &mut rows {
+        let tag = row["type"].as_str().unwrap().to_owned();
+        let positions: &[(&str, &[&str])] = match tag.as_str() {
+            "incoming_call" => &[(
+                "/row",
+                &[
+                    "callerRole",
+                    "calleeText",
+                    "disposition",
+                    "boundaryReason",
+                    "evidenceTier",
+                    "freshness",
+                ],
+            )],
+            "outgoing_call" => &[(
+                "/row",
+                &["path", "boundaryReason", "evidenceTier", "freshness"],
+            )],
+            "declaration" => &[
+                ("/row/value", &["evidenceTier", "freshness"]),
+                ("/row/value/declaration", &["kind", "role"]),
+            ],
+            "reference_production" | "reference_test" | "observed_user" => &[(
+                "/row/value",
+                &["evidenceTier", "freshness", "source", "target"],
+            )],
+            "reference_unresolved" => &[("/row/value", &["freshness", "source"])],
+            "membership" => &[("/row", &["app", "layer", "freshness"])],
+            _ => &[],
+        };
+        for (at, fields) in positions {
+            let object = row.pointer_mut(at).unwrap().as_object_mut().unwrap();
+            for field in *fields {
+                if !object.contains_key(*field)
+                    && let Some(value) = defaults.get(*field)
+                {
+                    object.insert((*field).to_owned(), value.clone());
+                }
+            }
+        }
+        let count = |pointer: &str| {
+            row.pointer(pointer)
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len)
+        };
+        let mut keys: Vec<String> = match tag.as_str() {
+            "incoming_call" | "outgoing_call" => ["/row".to_owned(), "/row/target".to_owned()]
+                .into_iter()
+                .chain(
+                    (0..count("/row/nativeCandidates/items"))
+                        .map(|index| format!("/row/nativeCandidates/items/{index}")),
+                )
+                .collect(),
+            "declaration" | "membership" => vec!["/row".to_owned()],
+            "reference_module" | "reference_external_package" => {
+                vec!["/row/value/identity".to_owned()]
+            }
+            "reference_production" | "reference_test" | "observed_user" => [
+                "/row/value/source".to_owned(),
+                "/row/value/target".to_owned(),
+            ]
+            .into_iter()
+            .chain(
+                (0..count("/row/value/sites"))
+                    .map(|index| format!("/row/value/sites/{index}/target")),
+            )
+            .collect(),
+            "reference_unresolved" => vec![
+                "/row/value/source".to_owned(),
+                "/row/value/site/target".to_owned(),
+            ],
+            _ => Vec::new(),
+        };
+        keys.retain(|pointer| {
+            row.pointer(pointer)
+                .is_some_and(|key| key.get("path").is_some() || key.get("package").is_some())
+        });
+        for pointer in keys {
+            let key = row.pointer_mut(&pointer).unwrap().as_object_mut().unwrap();
+            for field in ["sourceSetId", "language"] {
+                if !key.contains_key(field)
+                    && let Some(value) = defaults.get(field)
+                {
+                    key.insert(field.to_owned(), value.clone());
+                }
+            }
+        }
+    }
+    rows
+}
+
 /// The labels an envelope or a section's `meta.labels` carries.
 pub(super) fn labels(value: &Value) -> Value {
     json!({"warnings":value["warnings"],"semanticStatus":value["semanticStatus"],
@@ -269,10 +367,17 @@ async fn explore_catalog_one_call_answers_a_callers_question() {
         callers["page"],
         json!({"offset":0,"nextOffset":null,"total":5})
     );
-    // Production and test callers keep their roles.
+    // Production and test callers keep their roles; the most common one is the section's
+    // default (#1672).
     let roles: std::collections::BTreeSet<_> = rows(callers, "incoming_call")
         .iter()
-        .map(|row| row["callerRole"].as_str().unwrap().to_owned())
+        .map(|row| {
+            row.get("callerRole")
+                .unwrap_or(&callers["meta"]["defaults"]["callerRole"])
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
         .collect();
     assert_eq!(roles, ["production".to_owned(), "test".to_owned()].into());
 }

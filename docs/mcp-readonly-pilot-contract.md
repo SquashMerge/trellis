@@ -227,6 +227,7 @@ contract-v1 graph records, traversal, warnings and byte-fit rules are unchanged.
   `truncated` are those of the full answer for the same request; the byte fit uses
   the compact frame. On this repository's shape a compact answer is about a fifth
   of the full one.
+  *Amended by [#1672: compact call graph](amendments/mcp-readonly-pilot-contract/1672-slim-compact-rows.md#compact-call-graph).*
 - **Default limits.** The tool materializes its own defaults, sized to the
   response: `maxNodes` 8 and `maxCalls` 10, or 50 and 60 with `compact:true`.
   Eight nodes and ten semantic edges with proofs measured about 50 KB; fifty
@@ -401,6 +402,7 @@ incoming `scopeCoverage` and the lookup alternatives other tools return keep the
   calls; the short `lookupKey` stays. Full graph declarations are the contract records and
   do not carry it. Default limits are unchanged. On the #665 fixture shape the keys add
   about 3 KB to a fifty-node compact answer, which still fits by `limit`.
+  *Amended by [#1672: compact call graph](amendments/mcp-readonly-pilot-contract/1672-slim-compact-rows.md#compact-call-graph).*
 - **Catalog.** Search's output schema drops its unreferenced copy of `Symbol` (`SearchHit`
   already repeats its fields), which keeps `tools/list` inside its named headroom. No
   response shape depends on it.

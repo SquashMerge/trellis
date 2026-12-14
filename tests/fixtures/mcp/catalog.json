@@ -735,7 +735,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 64
+                  "const": 65
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -9546,16 +9546,6 @@
           ],
           "type": "object"
         },
-        "RangeOrNull": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Range"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "RequestId": {
           "oneOf": [
             {
@@ -9776,9 +9766,76 @@
                       },
                       "type": "array"
                     },
+                    "defaults": {
+                      "additionalProperties": false,
+                      "description": "compact:true only. A node declaration or edge that leaves out one of these fields has this value.",
+                      "properties": {
+                        "boundaryReason": {
+                          "enum": [
+                            "none",
+                            "external",
+                            "unresolved",
+                            "ambiguous",
+                            "dispatch",
+                            "stale",
+                            "nodeLimit",
+                            "missingEvidence",
+                            "catchingUp",
+                            "needsReimport"
+                          ]
+                        },
+                        "callSiteCount": {
+                          "maximum": 9007199254740991,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "effectiveFreshness": {
+                          "enum": [
+                            "fresh",
+                            "possiblyStale",
+                            "stale",
+                            null
+                          ]
+                        },
+                        "historicalFreshness": {
+                          "enum": [
+                            "fresh",
+                            "possiblyStale",
+                            "stale",
+                            null
+                          ]
+                        },
+                        "kind": {
+                          "$ref": "#/$defs/Kind"
+                        },
+                        "language": {
+                          "$ref": "#/$defs/Language"
+                        },
+                        "role": {
+                          "enum": [
+                            "test",
+                            "production"
+                          ]
+                        },
+                        "sourceSetId": {
+                          "$ref": "#/$defs/Text"
+                        }
+                      },
+                      "required": [],
+                      "type": "object"
+                    },
                     "edges": {
                       "items": {
                         "additionalProperties": false,
+                        "if": {
+                          "properties": {
+                            "call": {
+                              "required": [
+                                "id"
+                              ]
+                            }
+                          }
+                        },
                         "properties": {
                           "binding": {
                             "anyOf": [
@@ -9960,7 +10017,14 @@
                                 "additionalProperties": false,
                                 "properties": {
                                   "calleeRange": {
-                                    "$ref": "#/$defs/RangeOrNull"
+                                    "anyOf": [
+                                      {
+                                        "$ref": "#/$defs/Range"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
                                   },
                                   "document": {
                                     "$ref": "#/$defs/DocumentKey"
@@ -10010,21 +10074,6 @@
                               {
                                 "additionalProperties": false,
                                 "properties": {
-                                  "calleeRange": {
-                                    "$ref": "#/$defs/RangeOrNull"
-                                  },
-                                  "id": {
-                                    "$ref": "#/$defs/OccurrenceId"
-                                  },
-                                  "ordinal": {
-                                    "$ref": "#/$defs/UInt"
-                                  },
-                                  "ownerSyntaxId": {
-                                    "$ref": "#/$defs/SyntaxId"
-                                  },
-                                  "range": {
-                                    "$ref": "#/$defs/Range"
-                                  },
                                   "spelling": {
                                     "$ref": "#/$defs/TextOrNull"
                                   },
@@ -10033,11 +10082,6 @@
                                   }
                                 },
                                 "required": [
-                                  "id",
-                                  "ownerSyntaxId",
-                                  "ordinal",
-                                  "range",
-                                  "calleeRange",
                                   "spelling"
                                 ],
                                 "type": "object"
@@ -10109,10 +10153,14 @@
                           "call",
                           "from",
                           "to",
-                          "visit",
-                          "boundaryReason",
-                          "callSiteCount"
+                          "visit"
                         ],
+                        "then": {
+                          "required": [
+                            "boundaryReason",
+                            "callSiteCount"
+                          ]
+                        },
                         "type": "object"
                       },
                       "type": "array"
@@ -10294,7 +10342,14 @@
                                     "$ref": "#/$defs/TextOrNull"
                                   },
                                   "nameRange": {
-                                    "$ref": "#/$defs/RangeOrNull"
+                                    "anyOf": [
+                                      {
+                                        "$ref": "#/$defs/Range"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
                                   },
                                   "provenanceId": {
                                     "$ref": "#/$defs/Text"
@@ -10335,26 +10390,26 @@
                               {
                                 "additionalProperties": false,
                                 "properties": {
-                                  "document": {
-                                    "$ref": "#/$defs/DocumentKey"
-                                  },
                                   "kind": {
                                     "$ref": "#/$defs/Kind"
                                   },
-                                  "lookupKey": {
-                                    "$ref": "#/$defs/TextOrNull"
+                                  "language": {
+                                    "$ref": "#/$defs/Language"
                                   },
                                   "name": {
                                     "$ref": "#/$defs/TextOrNull"
                                   },
-                                  "range": {
-                                    "$ref": "#/$defs/Range"
+                                  "path": {
+                                    "$ref": "#/$defs/Path"
                                   },
                                   "role": {
                                     "enum": [
                                       "test",
                                       "production"
                                     ]
+                                  },
+                                  "sourceSetId": {
+                                    "$ref": "#/$defs/Text"
                                   },
                                   "stableLookupKey": {
                                     "minLength": 1,
@@ -10368,13 +10423,9 @@
                                   }
                                 },
                                 "required": [
-                                  "role",
                                   "syntaxId",
-                                  "document",
-                                  "kind",
+                                  "path",
                                   "name",
-                                  "lookupKey",
-                                  "range",
                                   "stableLookupKey"
                                 ],
                                 "type": "object"
@@ -10720,7 +10771,14 @@
                         "$ref": "#/$defs/TextOrNull"
                       },
                       "nameRange": {
-                        "$ref": "#/$defs/RangeOrNull"
+                        "anyOf": [
+                          {
+                            "$ref": "#/$defs/Range"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
                       },
                       "range": {
                         "$ref": "#/$defs/Range"

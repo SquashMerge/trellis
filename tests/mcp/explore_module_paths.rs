@@ -202,12 +202,18 @@ async fn explore_caller_rows_carry_keys_that_round_trip() {
             "tests/it.rs::integration_caller",
         ]
     );
-    for row in &callers {
+    // Compact rows carry no owner syntax ID (#1672); the full rows, in the same order, do.
+    let full = session.explore(json!({"schemaVersion":1,"target":"src/lib.rs::target",
+        "aspects":["callers"],"limit":50,"detail":"full"}));
+    let detailed = rows(section(&full, "callers"), "incoming_call");
+    assert_eq!(detailed.len(), callers.len());
+    for (row, detailed) in callers.iter().zip(&detailed) {
+        assert!(row.get("ownerSyntaxId").is_none(), "{row}");
         let resolved = session.explore(json!({"schemaVersion":1,
             "target":row["callerLookupKey"],"aspects":["declaration"]}));
         success(&resolved);
         assert_eq!(
-            resolved["data"]["resolved"]["identity"]["syntaxId"], row["ownerSyntaxId"],
+            resolved["data"]["resolved"]["identity"]["syntaxId"], detailed["ownerSyntaxId"],
             "{row}"
         );
     }
@@ -222,9 +228,7 @@ async fn explore_caller_rows_carry_keys_that_round_trip() {
     for row in &callers {
         assert!(row.get("callerDisplayKey").is_none(), "{row}");
     }
-    let full = session.explore(json!({"schemaVersion":1,"target":"src/lib.rs::target",
-        "aspects":["callers"],"detail":"full"}));
-    for row in rows(section(&full, "callers"), "incoming_call") {
+    for row in detailed {
         assert!(row.get("callerLookupKey").is_none(), "{row}");
         assert!(row["callerDisplayKey"].is_string(), "{row}");
     }

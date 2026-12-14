@@ -20,7 +20,7 @@ async fn explore_detail_default_keeps_navigation_and_unresolved_status() {
     assert_eq!(default["partial"], true, "{default}");
     assert_eq!(default["truncated"], false, "{default}");
     let declaration = &rows(section(&default, "declaration"), "declaration")[0];
-    assert_eq!(declaration["document"]["path"], "src/lib.rs");
+    assert_eq!(declaration["path"], "src/lib.rs");
     assert_eq!(
         declaration["value"]["stableLookupKey"],
         "src/lib.rs::target"
@@ -28,21 +28,30 @@ async fn explore_detail_default_keeps_navigation_and_unresolved_status() {
     assert_eq!(declaration["value"]["declaration"]["name"], "target");
     assert_eq!(declaration["value"]["declaration"]["kind"], "function");
     assert_eq!(declaration["value"]["lines"], json!({"start":2,"end":2}));
-    assert_eq!(declaration["value"]["freshness"], "fresh");
-    assert_eq!(declaration["value"]["evidenceTier"], "syntax");
+    let declarations = section(&default, "declaration");
+    assert_eq!(
+        value(declarations, &declaration["value"], "freshness"),
+        "fresh"
+    );
+    assert_eq!(
+        value(declarations, &declaration["value"], "evidenceTier"),
+        "syntax"
+    );
     assert!(declaration["value"]["declaration"].get("header").is_none());
 
     let callers = section(&default, "callers");
     let incoming = rows(callers, "incoming_call");
     assert_eq!(incoming.len(), 5);
     for row in &incoming {
-        assert_eq!(row["freshness"], "fresh");
+        assert_eq!(value(callers, row, "freshness"), "fresh");
         assert_eq!(row["bindingMatch"], "noTarget");
-        assert_eq!(row["disposition"], "unresolved");
-        assert_eq!(row["boundaryReason"], "missingEvidence");
-        assert!(row["callId"].is_string() && row["ownerSyntaxId"].is_string());
-        assert!(row["document"]["path"].is_string() && row["lines"]["start"].is_number());
-        assert!(row.get("doc").is_none());
+        assert_eq!(value(callers, row, "disposition"), "unresolved");
+        assert_eq!(value(callers, row, "boundaryReason"), "missingEvidence");
+        // #1672: the caller's key is its handle; IDs and ranges are full-only.
+        assert!(row["callerLookupKey"].is_string());
+        assert!(row.get("callId").is_none() && row.get("ownerSyntaxId").is_none());
+        assert!(row["path"].is_string() && row["line"].is_number());
+        assert!(row.get("doc").is_none() && row.get("document").is_none());
     }
     assert_eq!(
         callers["meta"]["native"]["incoming"]["bindingMatches"]["noTarget"],
@@ -62,13 +71,15 @@ async fn explore_detail_keeps_current_target_selectors() {
     let mut session = checkout.session(ToolSet::Explore);
     let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
         "target":"a.rs::run","aspects":["callees"]}));
-    let calls = rows(section(&answer, "callees"), "outgoing_call");
+    let callees = section(&answer, "callees");
+    let calls = rows(callees, "outgoing_call");
     assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0]["freshness"], "fresh");
+    assert_eq!(value(callees, &calls[0], "freshness"), "fresh");
     assert_eq!(calls[0]["disposition"], "resolved");
     assert_eq!(calls[0]["target"]["kind"], "internal");
-    assert_eq!(calls[0]["target"]["syntaxId"], calls[0]["targetId"]);
-    assert_eq!(calls[0]["target"]["document"]["path"], "a.rs");
+    assert!(calls[0]["target"]["syntaxId"].is_string());
+    assert!(calls[0].get("targetId").is_none());
+    assert_eq!(calls[0]["target"]["path"], "a.rs");
     assert_eq!(calls[1]["disposition"], "external");
     assert_eq!(calls[1]["target"]["kind"], "external");
     assert!(calls[1]["target"]["symbol"]["symbol"].is_string());
@@ -162,12 +173,17 @@ async fn explore_detail_keeps_effective_stale_status_without_a_target_claim() {
             success(answer);
             assert_eq!(answer["partial"], true, "{answer}");
             assert_eq!(answer["truncated"], false, "{answer}");
-            let calls = rows(section(answer, aspect), tag);
+            let calls_section = section(answer, aspect);
+            let calls = rows(calls_section, tag);
             assert_eq!(calls.len(), count);
             for call in calls {
-                assert_eq!(call["freshness"], "possiblyStale", "{call}");
-                assert_eq!(call["disposition"], "staleTarget");
-                assert_eq!(call["boundaryReason"], "stale");
+                assert_eq!(
+                    value(calls_section, &call, "freshness"),
+                    "possiblyStale",
+                    "{call}"
+                );
+                assert_eq!(value(calls_section, &call, "disposition"), "staleTarget");
+                assert_eq!(value(calls_section, &call, "boundaryReason"), "stale");
                 assert!(call["targetId"].is_null());
             }
         }
@@ -255,9 +271,10 @@ async fn explore_detail_compacts_architecture_and_source_rows() {
     assert_no_proofs(&file);
 
     let membership = &rows(section(&file, "declaration"), "membership")[0];
-    assert_eq!(membership["document"]["path"], "web/app.js");
-    assert_eq!(membership["app"]["app"]["name"], "web");
-    assert_eq!(membership["layer"]["name"], "web");
+    let declarations = section(&file, "declaration");
+    assert_eq!(membership["path"], "web/app.js");
+    assert_eq!(value(declarations, membership, "app"), "web");
+    assert_eq!(value(declarations, membership, "layer"), "web");
     let references = section(&file, "references");
     let modules = rows(references, "reference_module");
     assert!(
@@ -273,9 +290,10 @@ async fn explore_detail_compacts_architecture_and_source_rows() {
         .iter()
         .find(|row| row["value"]["target"]["path"] == "web/util.js")
         .unwrap();
-    assert_eq!(edge["value"]["freshness"], "fresh");
-    assert_eq!(edge["value"]["sites"][0]["freshness"], "fresh");
-    assert!(edge["value"]["sites"][0]["lines"]["start"].is_number());
+    assert_eq!(value(references, &edge["value"], "freshness"), "fresh");
+    // A site states its freshness only when it differs from its edge's.
+    assert!(edge["value"]["sites"][0].get("freshness").is_none());
+    assert!(edge["value"]["sites"][0]["line"].is_number());
     let unresolved = &rows(references, "reference_unresolved")[0]["value"];
     assert_eq!(unresolved["site"]["spelling"], "'./missing.js'");
     assert_eq!(unresolved["disposition"], "unresolved");
@@ -350,6 +368,205 @@ async fn explore_detail_failed_governance_is_not_a_partial_read() {
         assert!(failure.get("data").is_none());
         assert!(failure.get("partial").is_none());
     }
+}
+
+/// #1672: compact defaults never touch a ready-made `nextCall`. A layer's compact checker
+/// rows carry explain hints for instances with omitted evidence; each hint, sent back
+/// verbatim, succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_detail_compact_next_calls_work_as_given() {
+    let checkout = Checkout::with_files(&[
+        (
+            "app_main.js",
+            "import('external');\nimport('external');\nimport('external');\n",
+        ),
+        (
+            "lib_000.js",
+            "import './app_main.js';\nimport { y } from './app_main.js';\n",
+        ),
+        ("lib_001.js", "import './app_main.js';\n"),
+        (
+            ".trellis/rules.toml",
+            "version = 1\n[layers.app]\norder = 1\npaths = [\"app_main.js\"]\n\
+             [layers.lib]\norder = 2\npaths = [\"lib_*.js\"]\n",
+        ),
+    ])
+    .await;
+    let mut explore = checkout.session(ToolSet::Explore);
+    let mut all = checkout.session(ToolSet::All);
+    let mut hints = 0;
+    for (kind, target) in [("layer", "lib"), ("layer", "app"), ("file", "lib_000.js")] {
+        let answer = explore
+            .explore(json!({"schemaVersion":1,"kind":kind,"target":target,"aspects":["rules"]}));
+        success(&answer);
+        for row in section(&answer, "rules")["rows"].as_array().unwrap() {
+            let Some(next) = row["row"].get("nextCall") else {
+                continue;
+            };
+            hints += 1;
+            let target = &next["arguments"]["target"];
+            assert!(
+                target.get("sourceSetId").is_some() && target.get("language").is_some(),
+                "{next}"
+            );
+            let explained = all.ask(next["tool"].as_str().unwrap(), next["arguments"].clone());
+            assert!(explained.get("error").is_none(), "{next}: {explained}");
+        }
+    }
+    assert!(hints > 0, "no compact checker row carried a nextCall");
+}
+
+/// #1672: a page whose keys mix languages restores, from `meta.defaults`, exactly the
+/// document keys and identities of the full projection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_detail_compact_identities_restore_the_full_keys() {
+    let checkout = Checkout::new().await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let args = json!({"schemaVersion":1,"kind":"directory","target":".",
+        "aspects":["declaration","references"],"limit":50});
+    let compact = session.explore(args.clone());
+    let mut full_args = args;
+    full_args["detail"] = json!("full");
+    let full = session.explore(full_args);
+    success(&compact);
+    success(&full);
+
+    let declarations = section(&compact, "declaration");
+    let restored = crate::explore_catalog::expanded_rows(declarations);
+    let detailed = section(&full, "declaration")["rows"].as_array().unwrap();
+    assert_eq!(restored.len(), detailed.len());
+    let mut languages = std::collections::BTreeSet::new();
+    for (row, whole) in restored.iter().zip(detailed) {
+        assert_eq!(row["type"], whole["type"]);
+        let document = &whole["row"]["document"];
+        for field in ["path", "sourceSetId", "language"] {
+            assert_eq!(row["row"][field], document[field], "{field}: {row}");
+        }
+        languages.insert(document["language"].as_str().unwrap().to_owned());
+    }
+    assert!(languages.len() > 1, "{languages:?}");
+    // The default language is the most common one; the other rows state theirs.
+    let default = declarations["meta"]["defaults"]["language"]
+        .as_str()
+        .unwrap();
+    let mut stated = 0;
+    for row in declarations["rows"].as_array().unwrap() {
+        let language = row["row"].get("language").and_then(Value::as_str);
+        assert_ne!(language, Some(default), "{row}");
+        stated += usize::from(language.is_some());
+    }
+    assert!(
+        stated > 0,
+        "no row states a language other than the default"
+    );
+
+    let references = section(&compact, "references");
+    let restored = crate::explore_catalog::expanded_rows(references);
+    let detailed = section(&full, "references")["rows"].as_array().unwrap();
+    let shared = restored.len().min(detailed.len());
+    assert!(shared > 0);
+    let mut checked = 0;
+    for (row, whole) in restored.iter().zip(detailed).take(shared) {
+        assert_eq!(row["type"], whole["type"]);
+        let ends: &[&str] = match row["type"].as_str().unwrap() {
+            "reference_module" | "reference_external_package" => &["identity"],
+            "reference_production" | "reference_test" => &["source", "target"],
+            "reference_unresolved" => &["source"],
+            _ => &[],
+        };
+        for end in ends {
+            let (key, whole) = (&row["row"]["value"][end], &whole["row"]["value"][end]);
+            for field in ["path", "package", "sourceSetId", "language"] {
+                assert_eq!(key.get(field), whole.get(field), "{end}.{field}: {row}");
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
+}
+
+/// #1672 review: a default restores only fields a row type carries. On a page with two
+/// syntax production edges and an unresolved import, the edges take the default evidence
+/// tier and the unresolved row, which has none, does not; decoding gives back the full
+/// rows' values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_detail_defaults_never_add_a_field_a_row_lacks() {
+    let mut files = crate::explore_catalog::files();
+    files.retain(|(path, _)| *path != "web/app.js");
+    files.push((
+        "web/app.js",
+        "import './missing.js';\nimport {util} from './util.js';\nimport {other} from './other.js';\n\
+         export function load() { util(); other(); }\n",
+    ));
+    files.push(("web/other.js", "export function other() {}\n"));
+    let checkout = Checkout::with_files(&files).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let args = json!({"schemaVersion":1,"kind":"file","target":"web/app.js",
+        "aspects":["references"]});
+    let compact = session.explore(args.clone());
+    let mut full_args = args;
+    full_args["detail"] = json!("full");
+    let full = session.explore(full_args);
+    success(&compact);
+    success(&full);
+    let section = section(&compact, "references");
+    assert_eq!(
+        section["meta"]["defaults"]["evidenceTier"], "syntax",
+        "{section}"
+    );
+    let restored = crate::explore_catalog::expanded_rows(section);
+    let detailed = section_rows(&full, "references");
+    let (mut edges, mut unresolved) = (0, 0);
+    for (row, whole) in restored.iter().zip(&detailed) {
+        assert_eq!(row["type"], whole["type"]);
+        let (value, whole) = (&row["row"]["value"], &whole["row"]["value"]);
+        match row["type"].as_str().unwrap() {
+            "reference_production" => {
+                edges += 1;
+                for field in ["evidenceTier", "count", "semanticSites", "omittedSites"] {
+                    assert_eq!(value[field], whole[field], "{field}: {row}");
+                }
+                for end in ["source", "target"] {
+                    for field in ["path", "package", "sourceSetId", "language"] {
+                        assert_eq!(
+                            value[end].get(field),
+                            whole[end].get(field),
+                            "{end}.{field}"
+                        );
+                    }
+                }
+            }
+            "reference_unresolved" => {
+                unresolved += 1;
+                assert!(value.get("evidenceTier").is_none(), "{row}");
+                assert!(whole.get("evidenceTier").is_none(), "{whole}");
+                assert_eq!(value["reason"], whole["reason"]);
+                for field in ["path", "sourceSetId", "language"] {
+                    assert_eq!(value["source"].get(field), whole["source"].get(field));
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        edges >= 2 && unresolved == 1,
+        "{edges} edges, {unresolved} unresolved"
+    );
+    // The compact edges left the shared tier out; the unresolved row never had one.
+    for row in rows(section, "reference_production") {
+        assert!(row["value"].get("evidenceTier").is_none(), "{row}");
+    }
+}
+
+fn section_rows(answer: &Value, aspect: &str) -> Vec<Value> {
+    section(answer, aspect)["rows"].as_array().unwrap().clone()
+}
+
+/// A compact row's field, or its section's default when the row leaves it out (#1672).
+fn value(section: &Value, row: &Value, field: &str) -> Value {
+    row.get(field)
+        .unwrap_or(&section["meta"]["defaults"][field])
+        .clone()
 }
 
 fn assert_no_proofs(value: &Value) {

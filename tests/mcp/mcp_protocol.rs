@@ -7467,7 +7467,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 64,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 65,
             "{reply}"
         );
     }
@@ -19610,7 +19610,11 @@ impl GraphMcp {
                     self.name(&e["from"]),
                     self.name(&e["to"]),
                     dash(&e["visit"]),
-                    dash(&e["boundaryReason"])
+                    // #1672: a compact edge leaves out the result's default boundary.
+                    dash(
+                        e.get("boundaryReason")
+                            .unwrap_or(&result["defaults"]["boundaryReason"])
+                    )
                 )
             })
             .collect();
@@ -20271,7 +20275,10 @@ async fn call_graph_name_order_applies_only_to_unbound_calls_through_mcp() {
         .map(|edge| {
             (
                 edge["call"]["spelling"].as_str().unwrap(),
-                edge["boundaryReason"].as_str().unwrap(),
+                edge.get("boundaryReason")
+                    .unwrap_or(&reply["data"]["result"]["defaults"]["boundaryReason"])
+                    .as_str()
+                    .unwrap(),
             )
         })
         .collect();
