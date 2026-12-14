@@ -1780,6 +1780,50 @@ impl EvidenceResponse {
             .map(|(snapshot, _)| snapshot)
     }
 
+    /// The one captured source and declaration table a grouped explanation renders.
+    pub(crate) fn explanation_document(
+        &self,
+        pin: IndexPin,
+        path: &str,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Option<crate::architecture_inputs::DocumentInput>> {
+        check()?;
+        let selected = self.selected(Some(pin))?;
+        let check = std::cell::RefCell::new(check);
+        let failure = std::cell::RefCell::new(None);
+        let expired = || match (*check.borrow_mut())() {
+            Ok(()) => false,
+            Err(error) => {
+                *failure.borrow_mut() = Some(error);
+                true
+            }
+        };
+        let read = (|| {
+            let header =
+                self.store
+                    .fetch_selected_header(&self.db, path, &selected, Some(&expired))?;
+            // Read A uses only a file module for an oversized document. It has no sites.
+            if header.bytes.max(0) as u64 > ArchitectureByteLimits::current().document {
+                return Ok(None);
+            }
+            let key = header.scope.key.clone();
+            let fetched =
+                self.store
+                    .fetch_selected_rows(&self.db, header, &selected, Some(&expired))?;
+            Ok(Some(crate::architecture_inputs::DocumentInput {
+                key,
+                file: fetched.file,
+                declarations: fetched.declarations,
+                calls: Vec::new(),
+                semantic: Default::default(),
+            }))
+        })();
+        failure.into_inner().map_or_else(
+            || read.map_err(|error| self.store.report_index_failure(error)),
+            Err,
+        )
+    }
+
     /// The snapshot and each document's control regions, in snapshot order: read A, then
     /// read B, in this one transaction.
     pub(crate) fn architecture_snapshot_regions(
