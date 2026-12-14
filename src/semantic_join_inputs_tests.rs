@@ -385,7 +385,16 @@ const NON_OUTPUT_STORE_ITEMS: &[(&str, &str)] = &[
         "decoded_selected_inventory",
         "reads the stored inventory metadata",
     ),
+    (
+        "execute_cached",
+        "executes SQL and parameters supplied by the hashed row encoder",
+    ),
     ("json", "the `serde_json::json!` macro"),
+    (
+        "prewrite_coverage",
+        "the row writer for a settled document; ownership is decided in `semantic_payload.rs` \
+         and the stored encoding is the schema",
+    ),
     ("publication_gate", "writer admission"),
     (
         "read_semantic_tuple",
@@ -435,9 +444,8 @@ const NON_OUTPUT_STORE_ITEMS: &[(&str, &str)] = &[
     ),
     ("storage_result", "typed storage failure classification"),
     (
-        "write_import_coverage",
-        "the row writer; which rows a document owns is decided in `semantic_payload.rs`, \
-         and the stored encoding is the schema",
+        "write_coverage_manifest",
+        "records the manifest entry for a prewritten payload without changing its rows",
     ),
 ];
 
