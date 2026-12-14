@@ -363,14 +363,11 @@ pub(in crate::semantic_import) fn producer_use(
 ) -> Result<u64> {
     use super::super::join::ProducerUse;
     match row {
-        ProducerUse::Skip {
-            anchor, raw, owner, ..
-        } => sum(&[
+        ProducerUse::Skip { anchor, raw, .. } => sum(&[
             document(&anchor.document)?,
             text(&anchor.revision_id),
             text(&anchor.content_hash),
             text(raw),
-            optional(owner),
         ]),
         ProducerUse::Reference(row) => {
             Ok(producer_reference(row)? - size_of::<semantic::ProducerReference>() as u64)
@@ -380,7 +377,9 @@ pub(in crate::semantic_import) fn producer_use(
 
 /// The owned bytes of a witnessed document's settled facts: row vectors, claim maps and
 /// fused proof sets. Charged before copying the captured facts into the destination view.
-pub(in crate::semantic_import) fn joined_facts(facts: &super::super::JoinedFacts) -> Result<u64> {
+pub(in crate::semantic_import) fn joined_facts(
+    facts: &super::super::join::SettledFacts,
+) -> Result<u64> {
     use super::super::join::ProducerUse;
     let mut total = sum(&[
         slots::<semantic::Symbol>(facts.symbols.len())?,

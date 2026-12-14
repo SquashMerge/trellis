@@ -4,7 +4,7 @@ use super::work::count_publication_work;
 use super::{
     coordinates::{CoordinateMaps, InventoryIndex},
     join::{
-        JoinedFacts, ProducerUse, destination_reference, join_into_facts, prefer_producer_proof,
+        ProducerUse, SettledFacts, destination_reference, join_into_facts, prefer_producer_proof,
     },
     join_store::{BasisFor, IndexedJoinStore, NativeFacts, ProofIdentities, PublicationSink},
     measured::MeasuredFacts,
@@ -24,7 +24,6 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug)]
 pub struct RejoinResult {
     pub publication: semantic::SemanticPublication,
-    pub reference_evidence: semantic::ProducerReferenceEvidence,
     pub report: serde_json::Value,
 }
 
@@ -39,7 +38,7 @@ pub fn rejoin_inventory(
     basis: &BTreeMap<native::DocumentKey, semantic::SemanticBasis>,
     admitted_encoding: u8,
 ) -> Result<RejoinResult> {
-    RejoinResult::from_covered_inventory(
+    Ok(RejoinResult::from_covered_inventory(
         inventory,
         captured_native,
         captured_sources,
@@ -49,10 +48,36 @@ pub fn rejoin_inventory(
         basis,
         admitted_encoding,
         &BTreeSet::new(),
-    )
+    )?
+    .0)
 }
 
 impl RejoinResult {
+    #[cfg(feature = "test-support")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_reference_evidence_for_tests(
+        inventory: &CapturedScipInventory,
+        captured_native: &native::Artifact,
+        captured_sources: &BTreeMap<native::DocumentKey, Vec<u8>>,
+        destination_native: &native::Artifact,
+        destination_sources: &BTreeMap<native::DocumentKey, Vec<u8>>,
+        producer: semantic::Producer,
+        basis: &BTreeMap<native::DocumentKey, semantic::SemanticBasis>,
+        admitted_encoding: u8,
+    ) -> Result<(Self, semantic::ProducerReferenceEvidence)> {
+        Self::from_covered_inventory(
+            inventory,
+            captured_native,
+            captured_sources,
+            destination_native,
+            destination_sources,
+            producer,
+            basis,
+            admitted_encoding,
+            &BTreeSet::new(),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_covered_inventory(
         inventory: &CapturedScipInventory,
@@ -64,7 +89,7 @@ impl RejoinResult {
         basis: &BTreeMap<native::DocumentKey, semantic::SemanticBasis>,
         admitted_encoding: u8,
         covered: &BTreeSet<native::DocumentKey>,
-    ) -> Result<RejoinResult> {
+    ) -> Result<(Self, semantic::ProducerReferenceEvidence)> {
         // The destination facts are measured first, as before: their error precedes the rest.
         let r2 = MeasuredFacts::new(destination_native, destination_sources)?;
         ensure!(
@@ -109,7 +134,7 @@ fn rejoin_with_stores<S: IndexedJoinStore + NativeFacts>(
     captured_store: &S,
     destination_store: &S,
     covered: &BTreeSet<native::DocumentKey>,
-) -> Result<RejoinResult> {
+) -> Result<(RejoinResult, semantic::ProducerReferenceEvidence)> {
     let captured = join_into_facts(admitted_encoding, captured_store)?;
     let captured_declaration_proofs: BTreeSet<_> = captured
         .declaration_bindings
@@ -232,6 +257,7 @@ fn rejoin_with_stores<S: IndexedJoinStore + NativeFacts>(
             if roles & 1 == 0
                 && let Some(associated) = super::join::producer_source_rejoins(
                     captured.producer_uses.get(&claim.captured_proof_id),
+                    captured_association_proofs.contains(claim.captured_proof_id.as_str()),
                     destination_store,
                     &second,
                 )?
@@ -383,11 +409,13 @@ fn rejoin_with_stores<S: IndexedJoinStore + NativeFacts>(
         &mut reference_evidence,
         covered,
     )?;
-    Ok(RejoinResult {
-        publication,
+    Ok((
+        RejoinResult {
+            publication,
+            report,
+        },
         reference_evidence,
-        report,
-    })
+    ))
 }
 
 /// Test-support edits to the destination's measured facts, applied only when the captured and
@@ -490,12 +518,12 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
     filtered_index: &Q,
     filtered: &crate::scip_raw::ProofInventory,
     exclusions: &BTreeMap<(&str, &str), &str>,
-    captured: JoinedFacts,
-    destination: JoinedFacts,
+    captured: SettledFacts,
+    destination: SettledFacts,
     requested: BTreeSet<native::DocumentKey>,
     failed: BTreeSet<native::DocumentKey>,
     unsupported_claims: BTreeSet<String>,
-    unsupported_documents: BTreeMap<native::DocumentKey, [u64; 4]>,
+    mut unsupported_documents: BTreeMap<native::DocumentKey, [u64; 4]>,
     sink: &mut impl PublicationSink,
     reference_evidence: &mut semantic::ProducerReferenceEvidence,
     covered: &BTreeSet<native::DocumentKey>,
@@ -591,7 +619,7 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
         provenance_sources.insert((raw_id.clone(), semantic::EvidenceKind::SemanticReference));
     }
     let mut symbol_rows = Vec::new();
-    for mut symbol in facts.symbols {
+    for mut symbol in facts.native.symbols {
         let raw = filtered_index.proof(&symbol.provenance_id)?;
         if let Some(claim) = raw {
             let doc = native::DocumentKey {
@@ -618,7 +646,7 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
         }
     }
     let mut bindings = Vec::new();
-    for binding in facts.declaration_bindings {
+    for binding in facts.native.declaration_bindings {
         if binding.syntax_id.is_some()
             && captured_declarations.get(&binding.provenance_id) == binding.syntax_id.as_ref()
         {
@@ -662,7 +690,7 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
     let mut calls = Vec::new();
     // Each destination call's join-time dispatch and the target it was classified against.
     let mut joined_dispatch = BTreeMap::new();
-    for mut call in facts.call_bindings {
+    for mut call in facts.native.call_bindings {
         let Some((resolution, target, candidates)) = old_targets.get(&call.provenance_id) else {
             continue;
         };
@@ -699,7 +727,7 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
     let mut reference_targets = BTreeMap::<String, Vec<semantic::Target>>::new();
     let mut reference_proofs = BTreeMap::<String, Vec<String>>::new();
     let mut accepted_reference_ids = BTreeMap::new();
-    for (raw_id, mut reference) in facts.reference_claims {
+    for (raw_id, mut reference) in facts.native.reference_claims {
         let Some(prior) = captured.reference_claims.get(&raw_id) else {
             continue;
         };
@@ -861,8 +889,7 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
         }
     }
     let mut reference_outcomes = BTreeSet::new();
-    let mut selected =
-        BTreeMap::<_, (std::borrow::Cow<'_, semantic::ProducerReference>, u64)>::new();
+    let mut selected = BTreeMap::<_, (&semantic::ProducerReference, u64)>::new();
     for (raw, item) in &captured.producer_uses {
         let ProducerUse::Reference(original) = item else {
             continue;
@@ -896,7 +923,7 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
             std::collections::btree_map::Entry::Occupied(mut entry) => {
                 let (winner, count) = entry.get_mut();
                 *count += 1;
-                if prefer_producer_proof(&row, winner) {
+                if prefer_producer_proof(row, winner) {
                     *winner = row;
                 }
             }
@@ -910,7 +937,7 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
             row.derived_from.provenance_id.clone(),
             semantic::EvidenceKind::SemanticReference,
         ));
-        let mut row = row.into_owned();
+        let mut row = row.clone();
         row.matched_claims = count;
         reference_evidence.references.push(row);
     }
@@ -1034,6 +1061,15 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
     }
     for row in &relationships {
         outcomes.insert(row.provenance_id.clone(), 1);
+    }
+    for (raw, item) in &facts.producer_uses {
+        if let Some(kind) = item.opaque_gap()
+            && let Some(outcome @ 2) = outcomes.get_mut(raw)
+        {
+            let (document, _) = item.site();
+            unsupported_documents.entry(document.clone()).or_default()[kind] += 1;
+            *outcome = 4;
+        }
     }
     for row in &mut symbol_rows {
         row.provenance_id = ids[&(
@@ -1160,11 +1196,10 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
                         .iter()
                         .chain(&facts.producer_uses)
                         .any(|(raw, item)| {
-                            if reference_outcomes.contains(raw) {
-                                return false;
-                            }
                             let (document, range) = item.site();
-                            document == &doc.key && super::measured::intersects(range, &gap.range)
+                            item.blocks_region(reference_outcomes.contains(raw))
+                                && document == &doc.key
+                                && super::measured::intersects(range, &gap.range)
                         });
                     if !blocked {
                         reference_evidence

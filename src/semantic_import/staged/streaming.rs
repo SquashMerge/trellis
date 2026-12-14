@@ -1,8 +1,8 @@
 //! Complete side discovery followed by document-local Common classification.
 use super::super::join_store::{ClaimTarget, GlobalDiscoverySink, MethodSummary, RowReserve};
 use super::super::{
-    JoinedFacts, discover_join_claim, emit_join_symbols, emit_type_relationships, join_occurrence,
-    method_target_owner_matches, scoped_key, settle_join_references,
+    discover_join_claim, emit_join_symbols, emit_type_relationships, join::SettledFacts,
+    join_occurrence, method_target_owner_matches, scoped_key, settle_join_references,
 };
 use super::*;
 use crate::store::staging::codec;
@@ -1202,7 +1202,7 @@ impl DocumentJoinState for DocumentIndex<'_, '_> {
 }
 
 struct DocumentSink {
-    facts: JoinedFacts,
+    facts: SettledFacts,
     retained: Reservation,
     reference_indices: BTreeMap<String, usize>,
 }
@@ -1214,13 +1214,13 @@ impl DocumentSink {
             .live
             .reserve(std::mem::size_of::<Self>() as u64)?;
         Ok(Self {
-            facts: JoinedFacts::default(),
+            facts: SettledFacts::default(),
             retained,
             reference_indices: BTreeMap::new(),
         })
     }
 
-    fn into_facts(self) -> (JoinedFacts, Reservation) {
+    fn into_facts(self) -> (SettledFacts, Reservation) {
         (self.facts, self.retained)
     }
 }
@@ -1604,7 +1604,7 @@ pub(super) fn join_document(
     store: &StagedSide<'_>,
     global: &CompletedGlobal<'_>,
     encoding: u8,
-) -> Result<(JoinedFacts, Reservation)> {
+) -> Result<(SettledFacts, Reservation)> {
     let document = store.document.as_ref().context("document view required")?;
     let mut index = DocumentIndex::new(global, document)?;
     // Each occurrence claim yields at most one occurrence row.

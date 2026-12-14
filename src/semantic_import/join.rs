@@ -32,7 +32,6 @@ pub struct JoinedFacts {
     pub declaration_bindings: Vec<semantic::DeclarationBinding>,
     pub references: Vec<semantic::Reference>,
     pub reference_claims: BTreeMap<String, semantic::Reference>,
-    pub(super) producer_uses: BTreeMap<String, ProducerUse>,
     pub call_bindings: Vec<semantic::CallBinding>,
     pub type_relationships: Vec<semantic::TypeRelationship>,
     pub joins: Vec<(String, semantic::Join)>,
@@ -44,11 +43,32 @@ pub struct JoinedFacts {
     pub fused_calls: BTreeSet<String>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct SettledFacts {
+    pub(super) native: JoinedFacts,
+    pub(super) producer_uses: BTreeMap<String, ProducerUse>,
+}
+
+impl std::ops::Deref for SettledFacts {
+    type Target = JoinedFacts;
+
+    fn deref(&self) -> &Self::Target {
+        &self.native
+    }
+}
+
+impl std::ops::DerefMut for SettledFacts {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.native
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ReferenceSkip {
     CrossesReferenceGap,
     MissingReferenceTarget,
     AmbiguousReferenceTarget,
+    UnacceptedNativeReference,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,7 +78,7 @@ pub(super) enum ProducerUse {
         anchor: semantic::MeasuredAnchor,
         raw: String,
         reason: ReferenceSkip,
-        owner: Option<String>,
+        gap_kind: usize,
     },
 }
 
@@ -76,6 +96,22 @@ impl ProducerUse {
             Self::Skip { anchor, .. } => (&anchor.document, &anchor.range),
         }
     }
+
+    pub(super) fn opaque_gap(&self) -> Option<usize> {
+        match self {
+            Self::Skip {
+                reason:
+                    ReferenceSkip::MissingReferenceTarget | ReferenceSkip::AmbiguousReferenceTarget,
+                gap_kind,
+                ..
+            } => Some(*gap_kind),
+            _ => None,
+        }
+    }
+
+    pub(super) fn blocks_region(&self, recovered: bool) -> bool {
+        !recovered || matches!(self, Self::Skip { .. })
+    }
 }
 
 /// Eligibility only attests the source. The target is re-settled separately:
@@ -83,15 +119,23 @@ impl ProducerUse {
 /// for the entire document.
 pub(super) fn producer_source_rejoins<S: JoinStore>(
     captured: Option<&ProducerUse>,
+    authored_native: bool,
     destination: &S,
     reference: &semantic::Join,
 ) -> Result<Option<bool>> {
-    if matches!(captured, Some(ProducerUse::Reference(_))) {
-        return Ok(Some(
-            destination.reference_gap(&reference.anchor)? == ReferenceGap::Contained,
-        ));
+    if authored_native {
+        return Ok(None);
     }
-    Ok(None)
+    match captured {
+        Some(ProducerUse::Reference(_)) => Ok(Some(
+            destination.reference_gap(&reference.anchor)? == ReferenceGap::Contained,
+        )),
+        Some(ProducerUse::Skip { .. }) => Ok(Some(true)),
+        None if destination.reference_gap(&reference.anchor)? != ReferenceGap::None => {
+            Ok(Some(true))
+        }
+        None => Ok(None),
+    }
 }
 
 pub(super) fn prefer_producer_proof(
@@ -110,32 +154,13 @@ pub(super) fn prefer_producer_proof(
 pub(super) fn destination_reference<'a>(
     original: &semantic::ProducerReference,
     occurrence: Option<&'a ProducerUse>,
-) -> Option<std::borrow::Cow<'a, semantic::ProducerReference>> {
+) -> Option<&'a semantic::ProducerReference> {
     match occurrence? {
         ProducerUse::Reference(row)
             if row.target_document == original.target_document
                 && row.target_syntax_id == original.target_syntax_id =>
         {
-            Some(std::borrow::Cow::Borrowed(row))
-        }
-        ProducerUse::Skip {
-            anchor,
-            reason: ReferenceSkip::MissingReferenceTarget,
-            owner,
-            ..
-        } => {
-            // A filtered destination may not discover the producer definition
-            // when its source changed. The caller still has to retarget the
-            // captured internal declaration, never invent an external target.
-            let mut row = original.clone();
-            row.owner_syntax_id.clone_from(owner);
-            row.revision_id.clone_from(&anchor.revision_id);
-            row.provenance_id = super::rejoin_provenance_id(
-                &row.derived_from.provenance_id,
-                &row.revision_id,
-                semantic::EvidenceKind::SemanticReference,
-            );
-            Some(std::borrow::Cow::Owned(row))
+            Some(row)
         }
         _ => None,
     }
@@ -153,13 +178,13 @@ pub fn join_inventory(
     let coordinates = CoordinateMaps::new(inventory, native, sources, admitted_encoding)?;
     let measured = MeasuredFacts::new(native, sources)?;
     let store = MemoryJoinStore::new(&raw_index, &coordinates, &measured, sources);
-    join_into_facts(admitted_encoding, &store)
+    Ok(join_into_facts(admitted_encoding, &store)?.native)
 }
 
 pub(super) fn join_into_facts<S: IndexedJoinStore>(
     admitted_encoding: u8,
     store: &S,
-) -> Result<JoinedFacts> {
+) -> Result<SettledFacts> {
     let mut sink = MemoryJoinSink::default();
     join_inventory_indexed(admitted_encoding, store, &mut sink)?;
     Ok(sink.into_facts())
@@ -562,13 +587,15 @@ pub(super) fn join_occurrence<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
         invocation: &invocation,
         witness,
     };
-    if reference.status == semantic::JoinStatus::Exact {
+    let native_accepted = if reference.status == semantic::JoinStatus::Exact {
         join_reference(
             store, index, out, occurrence, &targets, role_sites, operation,
-        )?;
-    }
+        )?
+    } else {
+        false
+    };
     if roles & 1 == 0 {
-        if reference.status != semantic::JoinStatus::Exact {
+        if !native_accepted {
             let gap = store.reference_gap(&reference.anchor)?;
             if gap != ReferenceGap::None {
                 out.producer_reference(classify_producer_use(
@@ -597,7 +624,9 @@ fn classify_producer_use<S: JoinStore, I: DocumentJoinState>(
         ..
     } = occurrence;
     let anchor = &reference.anchor;
-    let skip = if gap == ReferenceGap::Crossing {
+    let skip = if reference.status == semantic::JoinStatus::Exact {
+        Some(ReferenceSkip::UnacceptedNativeReference)
+    } else if gap == ReferenceGap::Crossing {
         Some(ReferenceSkip::CrossesReferenceGap)
     } else if targets.resolution == semantic::Resolution::Ambiguous {
         Some(ReferenceSkip::AmbiguousReferenceTarget)
@@ -615,35 +644,42 @@ fn classify_producer_use<S: JoinStore, I: DocumentJoinState>(
             claim.captured_proof_id.len() as u64,
         ])
     })?;
-    let declarations = if gap == ReferenceGap::Contained
-        && !matches!(skip, Some(ReferenceSkip::AmbiguousReferenceTarget))
-    {
-        store.document_declarations(doc, operation)?
-    } else {
-        vec![]
-    };
-    let mut containers = declarations
-        .iter()
-        .filter(|d| contains(&d.range, &anchor.range));
-    let owner = containers
-        .clone()
-        .min_by_key(|d| d.range.end - d.range.start)
-        .filter(|inner| {
-            containers.all(|outer| {
-                std::ptr::eq(outer, *inner)
-                    || (contains(&outer.range, &inner.range) && outer.range != inner.range)
-            })
-        })
-        .map(|d| d.syntax_id.as_str());
-    store.reserve_operation(operation, || Ok(owner.map_or(0, staged::sizes::text)))?;
     if let Some(skip) = skip {
         return Ok(ProducerUse::Skip {
             anchor: anchor.clone(),
             raw: claim.captured_proof_id.clone(),
             reason: skip,
-            owner: owner.map(str::to_owned),
+            gap_kind: semantic::CoverageReasons::gap_kind(reference.diagnostic.as_deref()),
         });
     }
+    let declarations = store.document_declarations(doc, operation)?;
+    let mut inner: Option<&native::Declaration> = None;
+    for declaration in &declarations {
+        store.charge_reference_work(1)?;
+        if contains(&declaration.range, &anchor.range)
+            && inner.is_none_or(|current| {
+                declaration.range.end - declaration.range.start
+                    < current.range.end - current.range.start
+            })
+        {
+            inner = Some(declaration);
+        }
+    }
+    if let Some(candidate) = inner {
+        for declaration in &declarations {
+            store.charge_reference_work(1)?;
+            if !std::ptr::eq(&**declaration, candidate)
+                && contains(&declaration.range, &anchor.range)
+                && (!contains(&declaration.range, &candidate.range)
+                    || declaration.range == candidate.range)
+            {
+                inner = None;
+                break;
+            }
+        }
+    }
+    let owner = inner.map(|d| d.syntax_id.as_str());
+    store.reserve_operation(operation, || Ok(owner.map_or(0, staged::sizes::text)))?;
     let Some(semantic::Target::Internal {
         document: target,
         syntax_id,
@@ -847,7 +883,7 @@ fn join_reference<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
     targets: &Targets,
     role_sites: &mut Option<(native::DocumentKey, RoleSites, S::Operation)>,
     operation: &mut S::Operation,
-) -> Result<()> {
+) -> Result<bool> {
     let Occurrence {
         claim,
         doc,
@@ -876,7 +912,8 @@ fn join_reference<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
         role_sites,
         operation,
     )?;
-    if !assigned.is_empty() {
+    let accepted = !assigned.is_empty();
+    if accepted {
         for target in resolved.iter().chain(candidates.iter()) {
             store.reserve_operation(operation, || staged::sizes::target(target))?;
             index.put_reference_claim(&r.id, &claim.captured_proof_id, target.clone())?;
@@ -923,7 +960,7 @@ fn join_reference<S: JoinStore, I: DocumentJoinState, K: JoinSink>(
             out.put_reference(None, reference)?;
         }
     }
-    Ok(())
+    Ok(accepted)
 }
 
 /// Whether the witnessed call is the measured call at this reference.

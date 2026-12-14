@@ -1,7 +1,7 @@
 //! In-memory `JoinStore` over fully materialized indexes.
 use super::{
-    CoordinateMaps, InventoryIndex, JoinedFacts, MeasuredFacts, RoleSites, ScopedKey,
-    TargetCallable,
+    CoordinateMaps, InventoryIndex, MeasuredFacts, RoleSites, ScopedKey, TargetCallable,
+    join::SettledFacts,
     join_store::{
         BasisFor, Bytes, DocumentJoinState, GlobalJoinReads, IndexedJoinStore, JoinFacts,
         JoinIndex, JoinSink, JoinStore, MethodSummary, NativeFacts, OccurrenceRow, ProofIdentities,
@@ -703,12 +703,12 @@ impl JoinIndex for MemoryJoinIndex {
 /// `JoinedFacts` as the in-memory join sink.
 #[derive(Default)]
 pub(super) struct MemoryJoinSink {
-    facts: JoinedFacts,
+    facts: SettledFacts,
     reference_indices: BTreeMap<String, usize>,
 }
 
 impl MemoryJoinSink {
-    pub(super) fn into_facts(self) -> JoinedFacts {
+    pub(super) fn into_facts(self) -> SettledFacts {
         self.facts
     }
 }

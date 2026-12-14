@@ -431,8 +431,10 @@ pub(in crate::store) fn payload_key(
 /// Keep destination-relative proof IDs and revisions out of the payload key.
 pub(in crate::store) fn reference_term(
     evidence: &sem::ProducerReferenceEvidence,
+    settlement: Option<&str>,
+    has_gap: bool,
 ) -> Result<Option<String>> {
-    if evidence.references.is_empty() && evidence.regions.is_empty() {
+    if !has_gap && evidence.references.is_empty() && evidence.regions.is_empty() {
         return Ok(None);
     }
     let references = evidence.references.iter().map(|row| {
@@ -450,11 +452,148 @@ pub(in crate::store) fn reference_term(
         .regions
         .iter()
         .map(|proof| (&proof.range, &proof.basis));
-    let bytes = serde_json::to_vec(&(references.collect::<Vec<_>>(), regions.collect::<Vec<_>>()))?;
+    let bytes = serde_json::to_vec(&(
+        references.collect::<Vec<_>>(),
+        regions.collect::<Vec<_>>(),
+        settlement,
+    ))?;
     Ok(Some(crate::native_ids::digest(
         b"trellis.reference-evidence.v1\0",
         &bytes,
     )))
+}
+
+/// The write boundary uses the selected document version, not the spelling or URI
+/// of a staged row, to check its native region. Exact association and basis have
+/// already been checked against the stage's settled authority.
+pub(super) fn validate_reference_destination(
+    db: &Connection,
+    key: &str,
+    language: &str,
+    path: &str,
+    evidence: &sem::ProducerReferenceEvidence,
+) -> Result<bool> {
+    let (vid, hash): (i64, String) = db.prepare_cached(
+        "SELECT d.vid,v.content_hash FROM revision_documents d JOIN document_versions v ON v.vid=d.vid \
+         WHERE d.revision_id=?1 AND d.language=?2 AND d.path=?3",
+    )?.query_row(params![key, language, path], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let has_gap: bool = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM native_version_capability_gaps WHERE vid=?1 AND kind='reference')",
+    )?.query_row([vid], |r| r.get(0))?;
+    let mut gap = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM native_version_capability_gaps g
+         JOIN native_version_capability_families f ON f.vid=g.vid AND f.kind=g.kind
+         WHERE g.vid=?1 AND g.kind='reference' AND f.available=1
+         AND ((?4 AND g.start_byte=?2 AND g.end_byte=?3)
+           OR (NOT ?4 AND g.start_byte<=?2 AND g.end_byte>=?3)))",
+    )?;
+    let mut check =
+        |span: &crate::native_records::Range, content_hash: &str, exact: bool| -> Result<()> {
+            ensure!(
+                hash == content_hash
+                    && span.start < span.end
+                    && gap.query_row(
+                        params![
+                            vid,
+                            i64::try_from(span.start)?,
+                            i64::try_from(span.end)?,
+                            exact
+                        ],
+                        |r| r.get::<_, bool>(0),
+                    )?,
+                "index_failed: reference evidence differs from the selected native region"
+            );
+            Ok(())
+        };
+    for row in &evidence.references {
+        check(&row.range, &row.content_hash, false)?;
+    }
+    for row in &evidence.regions {
+        check(&row.range, &row.content_hash, true)?;
+    }
+    Ok(has_gap)
+}
+
+pub(super) fn validate_reference_hit(
+    db: &Connection,
+    payload: i64,
+    evidence: &sem::ProducerReferenceEvidence,
+    settlement: Option<&str>,
+) -> Result<()> {
+    let (references, regions, tally): (i64, i64, Option<String>) = db.prepare_cached(
+        "SELECT (SELECT count(*) FROM semantic_producer_references WHERE payload_id=p.payload_id), \
+         (SELECT count(*) FROM semantic_reference_regions WHERE payload_id=p.payload_id), p.tally \
+         FROM semantic_payloads p WHERE p.payload_id=?1",
+    )?.query_row([payload], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    selected_ensure!(
+        references == i64::try_from(evidence.references.len())?
+            && regions == i64::try_from(evidence.regions.len())?
+            && tally.as_deref() == settlement,
+        "incompatible_index: reused reference settlement differs"
+    );
+    let mut fact = db.prepare_cached(
+        "SELECT f.body,f.owner_id,lower(hex(p.derived_from_provenance_id)) \
+         FROM semantic_producer_references f JOIN semantic_provenance p \
+           ON p.payload_id=f.payload_id AND p.ordinal=f.provenance_ordinal \
+         WHERE f.payload_id=?1 AND f.start_byte=?2 AND f.end_byte=?3 \
+           AND f.target_language=?4 AND f.target_path=?5 AND f.target_id=?6",
+    )?;
+    for row in &evidence.references {
+        let mut expected = row.clone();
+        expected.revision_id.clear();
+        expected.provenance_id.clear();
+        let target =
+            id_codec::encode_sid(&row.target_syntax_id).context("invalid reference target")?;
+        let owner = row
+            .owner_syntax_id
+            .as_deref()
+            .map(|id| id_codec::encode_sid(id).context("invalid reference owner"))
+            .transpose()?;
+        let stored: Option<(String, Option<Vec<u8>>, String)> = fact
+            .query_row(
+                params![
+                    payload,
+                    i64::try_from(row.range.start)?,
+                    i64::try_from(row.range.end)?,
+                    row.target_document.language,
+                    row.target_document.path,
+                    target
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        selected_ensure!(
+            stored
+                == Some((
+                    serde_json::to_string(&expected)?,
+                    owner,
+                    row.derived_from.provenance_id.clone()
+                )),
+            "incompatible_index: reused producer reference differs"
+        );
+    }
+    let mut region = db.prepare_cached(
+        "SELECT body FROM semantic_reference_regions WHERE payload_id=?1 AND start_byte=?2 AND end_byte=?3",
+    )?;
+    for row in &evidence.regions {
+        let mut expected = row.clone();
+        expected.revision_id.clear();
+        let stored: Option<String> = region
+            .query_row(
+                params![
+                    payload,
+                    i64::try_from(row.range.start)?,
+                    i64::try_from(row.range.end)?
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        selected_ensure!(
+            stored == Some(serde_json::to_string(&expected)?),
+            "incompatible_index: reused reference region differs"
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn write_reference_evidence(

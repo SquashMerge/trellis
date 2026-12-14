@@ -17,9 +17,9 @@ pub(super) fn check(
     producer: &sem::Producer,
     admitted: &mut AdmittedBatch,
     cancel: &CancelFlag,
-) -> Result<RejoinResult> {
+) -> Result<FullRejoin> {
     let work_checkpoint = crate::semantic_import::publication_work_checkpoint();
-    let result = (|| -> Result<RejoinResult> {
+    let result = (|| -> Result<FullRejoin> {
         check_cancel(cancel)?;
         let mut actual = crate::semantic_import::empty_publication(producer);
         let mut references = sem::ProducerReferenceEvidence::default();
@@ -85,9 +85,8 @@ pub(super) fn check(
             &mut actual,
         )?;
         if TEST_REJOIN_ORACLE_MISMATCH.get()
-            || sorted_publication_rows(&actual)? != sorted_publication_rows(&full.publication)?
-            || sorted_reference_evidence(&references)?
-                != sorted_reference_evidence(&full.reference_evidence)?
+            || sorted_publication_rows(&actual)? != sorted_publication_rows(&full.0.publication)?
+            || sorted_reference_evidence(&references)? != sorted_reference_evidence(&full.1)?
         {
             return Err(RejoinOracleMismatch.into());
         }
@@ -103,7 +102,7 @@ pub(in crate::store) fn check_published(
     db: &Connection,
     published: IndexPin,
     producer: &sem::Producer,
-    full: &RejoinResult,
+    full: &FullRejoin,
 ) -> Result<()> {
     let snapshot = read_semantic_tuple(db, &semantic_pin_key(published), None, None, false)?;
     let provenance: Vec<_> = snapshot
@@ -149,11 +148,53 @@ pub(in crate::store) fn check_published(
     let key = semantic_pin_key(published);
     let references =
         super::super::semantic_display::selected_reference_evidence(db, &key, &producer.id)?;
-    if sorted_publication_rows(&actual)?[1..] != sorted_publication_rows(&full.publication)?[1..]
-        || sorted_reference_evidence(&references)?
-            != sorted_reference_evidence(&full.reference_evidence)?
+    if sorted_publication_rows(&actual)?[1..] != sorted_publication_rows(&full.0.publication)?[1..]
+        || sorted_reference_evidence(&references)? != sorted_reference_evidence(&full.1)?
     {
         return Err(RejoinOracleMismatch.into());
+    }
+    for language in full.0.report["languages"].as_array().into_iter().flatten() {
+        let name = language["language"]
+            .as_str()
+            .context("missing FULL language")?;
+        let has_gap: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revision_documents d \
+             JOIN native_version_capability_gaps g ON g.vid=d.vid AND g.kind='reference' \
+             WHERE d.revision_id=?1 AND d.language=?2)",
+            params![key, name],
+            |row| row.get(0),
+        )?;
+        if !has_gap {
+            continue;
+        }
+        let counts: [i64; 5] = db.query_row(
+            "SELECT COALESCE(sum(json_extract(p.tally,'$.counts[0]')),0), \
+                    COALESCE(sum(json_extract(p.tally,'$.counts[1]')),0), \
+                    COALESCE(sum(json_extract(p.tally,'$.counts[2]')),0), \
+                    COALESCE(sum(json_extract(p.tally,'$.counts[3]')),0), \
+                    COALESCE(sum(json_extract(p.tally,'$.counts[4]')),0) \
+             FROM semantic_coverage c JOIN semantic_payloads p ON p.payload_id=c.payload_id \
+             WHERE c.revision_id=?1 AND c.producer_id=?2 AND c.language=?3",
+            params![key, producer.id, name],
+            |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]),
+        )?;
+        for (index, field) in [
+            "requested",
+            "matched",
+            "skipped",
+            "ambiguous",
+            "unsupported",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if language[field].as_i64() != Some(counts[index]) {
+                return Err(anyhow::Error::new(RejoinOracleMismatch).context(format!(
+                    "{name} reference settlement {field}: published {}, FULL {}",
+                    counts[index], language[field]
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -174,14 +215,21 @@ fn sorted_reference_evidence(
 
 /// F3. A writer hit names a stored payload instead of writing rows; the rows the manifest
 /// row now reads must equal the settled document it replaced.
+pub(in crate::store) struct PayloadHit {
+    pub publication: sem::SemanticPublication,
+    pub captured: String,
+    pub references: sem::ProducerReferenceEvidence,
+    pub settlement: Option<String>,
+}
+
 pub(in crate::store) fn check_hit(
     db: &Connection,
     key: &str,
-    captured: &str,
     tuple: i64,
     coverage: &sem::Coverage,
-    publication: &sem::SemanticPublication,
+    hit: &PayloadHit,
 ) -> Result<()> {
+    let publication = &hit.publication;
     let owns = semantic_payload::owned_provenance(coverage, publication);
     let mine = |id: &str| owns.contains(id);
     let mut settled = sem::SemanticPublication {
@@ -225,7 +273,7 @@ pub(in crate::store) fn check_hit(
             .collect(),
     };
     // The settled rows keep capture-bound `direct`s; the read applies the demotion (#1279).
-    semantic_payload::project_publication(db, key, captured, &mut settled)?;
+    semantic_payload::project_publication(db, key, &hit.captured, &mut settled)?;
     let source_set: String = db.query_row(
         "SELECT source_set_id FROM native_revisions WHERE id=?1",
         [key],
@@ -252,7 +300,24 @@ pub(in crate::store) fn check_hit(
         call_bindings: read.call_bindings,
         type_relationships: read.type_relationships,
     };
-    if sorted_publication_rows(&actual)? != sorted_publication_rows(&settled)? {
+    let references = semantic_payload::project_payload(
+        db,
+        key,
+        tuple,
+        semantic_payload::FreshnessSource::Stored,
+    )?
+    .reference_evidence(true)?;
+    let tally: Option<String> = db.query_row(
+        "SELECT p.tally FROM semantic_coverage c JOIN semantic_payloads p ON p.payload_id=c.payload_id WHERE c.tuple_id=?1",
+        [tuple], |row| row.get(0),
+    )?;
+    if sorted_publication_rows(&actual)? != sorted_publication_rows(&settled)?
+        || sorted_reference_evidence(&references)? != sorted_reference_evidence(&hit.references)?
+        || hit
+            .settlement
+            .as_ref()
+            .is_some_and(|expected| tally.as_ref() != Some(expected))
+    {
         return Err(RejoinOracleMismatch.into());
     }
     Ok(())
@@ -287,7 +352,7 @@ fn full_rejoin(
     selection: &PendingSemanticSelection,
     producer: &sem::Producer,
     cancel: &CancelFlag,
-) -> Result<RejoinResult> {
+) -> Result<FullRejoin> {
     let destination_read = ReadRevision::new(target.pin, semantic_pin_key(target.pin));
     let selected = store.selected_raw_input_results_from_db(
         db,
@@ -380,13 +445,13 @@ fn full_rejoin(
         &covered,
     )?;
     crate::semantic_evidence::validate_evidence_with_attested_batch(
-        &full.publication,
+        &full.0.publication,
         &destination_native,
         &captured,
         &raw,
         &inventory,
         &attested,
-        &full.reference_evidence,
+        &full.1,
     )?;
     Ok(full)
 }

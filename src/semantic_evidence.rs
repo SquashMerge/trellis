@@ -899,7 +899,101 @@ pub(crate) fn validate_evidence_with_attested_batch(
         Some(ValidatedRaw::from_batch(raw, inventory)),
         Some(attested),
         reference_evidence,
-    )
+    )?;
+    let producer = &raw.producer;
+    let encoding = match producer.position_encoding {
+        PositionEncoding::Utf8 => 1,
+        PositionEncoding::Utf16 => 2,
+        PositionEncoding::UnicodeScalar => 3,
+    };
+    let claims: BTreeMap<_, _> = inventory
+        .claims
+        .iter()
+        .map(|claim| (claim.captured_proof_id.as_str(), claim))
+        .collect();
+    for row in &reference_evidence.references {
+        let claim = claims
+            .get(row.derived_from.provenance_id.as_str())
+            .context("unknown producer reference occurrence")?;
+        let source = captured
+            .sources
+            .get(&row.document)
+            .context("missing reference source")?;
+        ensure!(
+            claim.language == row.document.language
+                && claim.envelope.relative_path == row.document.path
+                && claim.envelope.raw["symbolRoles"]
+                    .as_u64()
+                    .is_some_and(|roles| roles & 1 == 0)
+                && crate::semantic_import::occurrence_range(claim, source, encoding)? == row.range,
+            "producer reference span differs from authenticated occurrence"
+        );
+        let mut owners = native.declarations.iter().filter(|decl| {
+            *decl.document == row.document
+                && decl.range.start <= row.range.start
+                && row.range.end <= decl.range.end
+        });
+        let owner = owners
+            .clone()
+            .min_by_key(|decl| decl.range.end - decl.range.start)
+            .filter(|inner| {
+                owners.all(|outer| {
+                    std::ptr::eq(*inner, outer)
+                        || (outer.range.start <= inner.range.start
+                            && inner.range.end <= outer.range.end
+                            && outer.range != inner.range)
+                })
+            });
+        ensure!(
+            owner.map(|decl| decl.syntax_id.as_str()) == row.owner_syntax_id.as_deref(),
+            "producer reference owner differs from measured declaration"
+        );
+    }
+    let documents_unchanged = crate::batch_descriptor::ProducerManifestHasher::of(
+        &native.revision.source_set_id,
+        &producer.languages,
+        &native.revision.documents,
+    ) == crate::batch_descriptor::ProducerManifestHasher::of(
+        &captured.captured_revision.source_set_id,
+        &producer.languages,
+        &captured.captured_revision.documents,
+    );
+    for proof in &reference_evidence.regions {
+        let basis = &proof.basis;
+        let key = (&*proof.document.language, &*proof.document.path);
+        let document = raw.documents.get(&(key.0.to_owned(), key.1.to_owned()));
+        ensure!(
+            raw.descriptor.completion == crate::scip_raw::Completion::Complete
+                && documents_unchanged
+                && !raw
+                    .capped_documents
+                    .contains_key(&(key.0.to_owned(), key.1.to_owned()))
+                && document.is_some_and(|(hash, _, _)| hash == &proof.content_hash)
+                && proof.revision_id == native.revision.id
+                && basis.revision_id == raw.captured_revision
+                && basis.source_set_id == raw.source_set_id
+                && basis.source_manifest_hash == raw.source_manifest_hash
+                && basis.artifact_hash == raw.artifact_hash_for(&proof.document)
+                && basis.producer_id == producer.id
+                && basis.producer_version == producer.version
+                && basis.producer_hash == producer.executable_hash
+                && basis.toolchain_hash == native.revision.toolchain_hash
+                && basis.config_hash == native.revision.config_hash
+                && basis.dependency_hash == native.revision.dependency_hash
+                && basis.lookup_dependencies.is_empty()
+                && native.capability_reports.iter().any(|report| {
+                    report.document == proof.document
+                        && report.revision_id == proof.revision_id
+                        && report.families.iter().any(|family| {
+                            family.available
+                                && family.kind == native::MeasurementKind::Reference
+                                && family.gaps.iter().any(|gap| gap.range == proof.range)
+                        })
+                }),
+            "reference region differs from authenticated covered basis"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

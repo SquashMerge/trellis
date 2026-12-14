@@ -625,10 +625,10 @@ fn pinned_rust_analyzer_capture_has_a_reference_inside_a_native_gap() {
     assert_eq!(joined.call_bindings.len(), 1);
     assert!(joined.call_bindings[0].call_id.is_some());
     let publication = rejoin_reference_fixture("rust-analyzer", &inventory, &artifact, &sources);
-    let [reference] = publication.reference_evidence.references.as_slice() else {
+    let [reference] = publication.1.references.as_slice() else {
         panic!(
             "expected the single reference inside passthrough!: {:?}",
-            publication.reference_evidence
+            publication.1
         );
     };
     assert_eq!(&TEXT[reference.range.start..reference.range.end], "target");
@@ -669,7 +669,7 @@ fn pinned_rust_analyzer_capture_has_a_reference_inside_a_native_gap() {
         .unwrap(),
         reference.range,
     );
-    assert_eq!(publication.publication.call_bindings.len(), 1);
+    assert_eq!(publication.0.publication.call_bindings.len(), 1);
 }
 
 fn rejoin_reference_fixture(
@@ -677,7 +677,10 @@ fn rejoin_reference_fixture(
     inventory: &CapturedScipInventory,
     artifact: &native::Artifact,
     sources: &BTreeMap<native::DocumentKey, Vec<u8>>,
-) -> trellis::semantic_import::RejoinResult {
+) -> (
+    trellis::semantic_import::RejoinResult,
+    semantic::ProducerReferenceEvidence,
+) {
     let pin = trellis::scip_admission::pinned_producer_by_id(producer).unwrap();
     let encoding = pin.position_encoding;
     let language =
@@ -710,7 +713,7 @@ fn rejoin_reference_fixture(
         dependency_hash: revision.dependency_hash.clone(),
         lookup_dependencies: Vec::new(),
     };
-    trellis::semantic_import::rejoin_inventory(
+    trellis::semantic_import::RejoinResult::with_reference_evidence_for_tests(
         inventory,
         artifact,
         sources,
@@ -745,15 +748,16 @@ fn synthetic_typescript_reference_gap_uses_the_same_producer_claim_as_native_con
         vec![("local 0", 0, vec![])],
     );
     let native = rejoin_reference_fixture("scip-typescript", &inventory, &artifact, &sources);
-    assert!(native.reference_evidence.references.is_empty());
+    assert!(native.1.references.is_empty());
     assert!(
         native
+            .0
             .publication
             .references
             .iter()
             .any(|r| r.range == use_span)
     );
-    assert!(native.publication.call_bindings.is_empty());
+    assert!(native.0.publication.call_bindings.is_empty());
 
     let mut synthetic = artifact;
     let doc = synthetic.revision.documents[0].key.clone();
@@ -781,16 +785,13 @@ fn synthetic_typescript_reference_gap_uses_the_same_producer_claim_as_native_con
         });
 
     let recovered = rejoin_reference_fixture("scip-typescript", &inventory, &synthetic, &sources);
-    let [fact] = recovered.reference_evidence.references.as_slice() else {
-        panic!(
-            "expected one producer reference: {:?}",
-            recovered.reference_evidence
-        );
+    let [fact] = recovered.1.references.as_slice() else {
+        panic!("expected one producer reference: {:?}", recovered.1);
     };
     assert_eq!(fact.range, use_span);
     assert_eq!(fact.roles, [semantic::Role::Read]);
-    assert!(recovered.publication.call_bindings.is_empty());
-    assert!(recovered.publication.provenance.iter().any(|proof| {
+    assert!(recovered.0.publication.call_bindings.is_empty());
+    assert!(recovered.0.publication.provenance.iter().any(|proof| {
         proof.id == fact.provenance_id && proof.derived_from.as_ref() == Some(&fact.derived_from)
     }));
 
@@ -822,9 +823,9 @@ fn synthetic_typescript_reference_gap_uses_the_same_producer_claim_as_native_con
         },
     ]);
     let crossing = rejoin_reference_fixture("scip-typescript", &inventory, &synthetic, &sources);
-    assert!(crossing.reference_evidence.references.is_empty());
-    assert_eq!(crossing.report["languages"][0]["unsupported"], 0);
-    assert_eq!(crossing.report["languages"][0]["skipped"], 1);
+    assert!(crossing.1.references.is_empty());
+    assert_eq!(crossing.0.report["languages"][0]["unsupported"], 0);
+    assert_eq!(crossing.0.report["languages"][0]["skipped"], 1);
 }
 
 #[test]

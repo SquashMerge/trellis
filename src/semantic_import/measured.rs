@@ -67,6 +67,7 @@ impl<'a> MeasuredFacts<'a> {
                 .get(&(anchor.document.clone(), semantic::JoinKind::Reference))
                 .copied(),
             anchor,
+            || Ok(()),
         )
     }
 
@@ -479,6 +480,7 @@ pub(super) fn reference_gap(
     document: &native::Document,
     family: Option<&native::MeasurementSupport>,
     anchor: &semantic::MeasuredAnchor,
+    mut charge: impl FnMut() -> Result<()>,
 ) -> Result<ReferenceGap> {
     ensure!(
         anchor.kind == semantic::JoinKind::Reference
@@ -494,6 +496,7 @@ pub(super) fn reference_gap(
     }
     let mut relation = ReferenceGap::None;
     for gap in &family.gaps {
+        charge()?;
         if gap.range.start <= span.start && span.end <= gap.range.end {
             return Ok(ReferenceGap::Contained);
         }

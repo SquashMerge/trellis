@@ -10207,6 +10207,253 @@ fn producer_reference_closure_rejects_a_different_raw_digest() {
     );
 }
 
+#[test]
+fn producer_reference_closure_rejects_a_different_settled_span() {
+    let (world, descriptor) = pinned_rust_reference_world();
+    let (prior, admitted, _) = world.publish(&descriptor).unwrap();
+    drop(admitted);
+    let selected = world
+        .store
+        .producer_reference_evidence_for_tests(prior, "rust-analyzer")
+        .unwrap();
+    assert_eq!(selected.references.len(), 1);
+    let tallies = world.count("SELECT count(*) FROM semantic_payloads WHERE tally IS NOT NULL");
+    testing::before_join_closure(|db| {
+        assert_eq!(
+            db.execute(
+                "UPDATE out_producer_references SET body=json_set(body,'$.range.end',\
+                 json_extract(body,'$.range.end')-1)",
+                [],
+            )
+            .unwrap(),
+            1,
+        );
+    });
+    let error = world
+        .join_with(
+            &descriptor,
+            &BatchLimits::PRODUCTION,
+            DestinationMutations::default(),
+        )
+        .err()
+        .expect("a raw proof does not authorize a different span");
+    assert!(
+        format!("{error:#}").contains("reference output differs from authenticated settlement"),
+        "{error:#}"
+    );
+    assert_eq!(world.store.index_baseline().unwrap(), prior);
+    assert_eq!(
+        world.count("SELECT count(*) FROM semantic_payloads WHERE tally IS NOT NULL"),
+        tallies
+    );
+    assert_eq!(
+        world
+            .store
+            .producer_reference_evidence_for_tests(prior, "rust-analyzer")
+            .unwrap(),
+        selected
+    );
+}
+
+#[test]
+fn producer_reference_closure_rejects_a_different_endpoint_or_region_basis() {
+    let (world, descriptor) = pinned_rust_reference_world();
+    let (prior, admitted, _) = world.publish(&descriptor).unwrap();
+    drop(admitted);
+    let evidence = || {
+        world
+            .store
+            .producer_reference_evidence_for_tests(prior, "rust-analyzer")
+            .unwrap()
+    };
+    let selected = evidence();
+    assert_eq!(selected.references.len(), 1);
+    assert!(!selected.regions.is_empty());
+    for sql in [
+        "UPDATE out_producer_references SET body=json_set(body,'$.targetSyntaxId', \
+         (SELECT lower(hex(d.syntax_id)) FROM nat_declarations d WHERE d.rev=0 AND d.named=1 \
+          AND lower(hex(d.syntax_id))<>json_extract(out_producer_references.body,'$.targetSyntaxId') LIMIT 1))",
+        "UPDATE out_reference_regions SET body=json_set(body,'$.range.end', \
+         json_extract(body,'$.range.end')+1)",
+        "UPDATE out_reference_regions SET body=json_set(body,'$.basis.dependencyHash', \
+         lower(hex(zeroblob(32))))",
+    ] {
+        testing::before_join_closure(move |db| assert!(db.execute(sql, []).unwrap() > 0));
+        let error = world
+            .join_with(
+                &descriptor,
+                &BatchLimits::PRODUCTION,
+                DestinationMutations::default(),
+            )
+            .err()
+            .expect("the edit must fail closure");
+        assert!(
+            format!("{error:#}")
+                .contains("index_failed: reference output differs from authenticated settlement"),
+            "{error:#}"
+        );
+        assert_eq!(world.store.index_baseline().unwrap(), prior);
+        assert_eq!(evidence(), selected);
+    }
+}
+
+#[test]
+fn producer_region_changed_after_seal_cannot_be_selected() {
+    let (world, descriptor) = pinned_rust_reference_world();
+    let prior = world.publish(&descriptor).unwrap().0;
+    let (mut admitted, joined, _) = world
+        .join_with(
+            &descriptor,
+            &BatchLimits::PRODUCTION,
+            DestinationMutations::default(),
+        )
+        .unwrap();
+    assert!(admitted.stage_mut().conn().unwrap().execute(
+        "UPDATE out_reference_regions SET body=json_set(body,'$.range.end',json_extract(body,'$.range.end')+1)", [],
+    ).unwrap() > 0);
+    admitted.stage_mut().release_connection();
+    let leader = world.store.publication_for_tests().unwrap();
+    let tally = world.count("SELECT count(*) FROM semantic_payloads WHERE tally IS NOT NULL");
+    let error = world
+        .store
+        .publish_semantic_batch(&joined, admitted.stage_mut(), prior, &leader, &world.cancel)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("reference output differs from authenticated settlement"),
+        "{error:#}"
+    );
+    assert_eq!(world.store.index_baseline().unwrap(), prior);
+    assert_eq!(
+        world.count("SELECT count(*) FROM semantic_payloads WHERE tally IS NOT NULL"),
+        tally
+    );
+    assert_eq!(
+        world
+            .store
+            .producer_reference_evidence_for_tests(prior, "rust-analyzer")
+            .unwrap()
+            .references
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn producer_reference_dependency_change_keeps_the_historical_proof() {
+    let (world, descriptor) = pinned_rust_reference_world();
+    let prior = world.publish(&descriptor).unwrap().0;
+    let evidence_at = |pin| {
+        world
+            .store
+            .producer_reference_evidence_for_tests(pin, "rust-analyzer")
+            .unwrap()
+    };
+    let before = evidence_at(prior);
+    assert_eq!(before.references.len(), 1);
+    assert!(!before.regions.is_empty());
+    let (old_native, old_sources) = world.store.retained_native_snapshot_at(prior).unwrap();
+    let manifest = fs::read_to_string(world.root.join("Cargo.toml")).unwrap();
+    write_files(
+        &world.root,
+        &[
+            (
+                "Cargo.toml",
+                &format!("{manifest}\n[dependencies]\nadded = {{ path = \"added\" }}\n"),
+            ),
+            (
+                "added/Cargo.toml",
+                "[package]\nname = \"added\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("added/src/lib.rs", "pub fn dependency() {}\n"),
+        ],
+    );
+    world.full_oracle(true);
+    world.republish_with_rejoin();
+    let current = world.store.index_baseline().unwrap();
+    let (new_native, new_sources) = world.store.retained_native_snapshot_at(current).unwrap();
+    assert_ne!(
+        old_native.revision.dependency_hash,
+        new_native.revision.dependency_hash
+    );
+    let source = &before.references[0].document;
+    assert_eq!(old_sources[source], new_sources[source]);
+    assert!(evidence_at(current).regions.is_empty());
+    assert_eq!(evidence_at(prior), before);
+}
+
+#[test]
+fn producer_reference_sql_fault_rolls_back_selection_and_retirement_collects_evidence() {
+    use trellis::store::BatchPublishFault;
+
+    let (world, descriptor) = pinned_rust_reference_world();
+    world.store.set_retention_clock_for_tests(1_000, 0);
+    let prior = world.publish(&descriptor).unwrap().0;
+    let evidence_at = |pin| {
+        world
+            .store
+            .producer_reference_evidence_for_tests(pin, "rust-analyzer")
+            .unwrap()
+    };
+    let before = evidence_at(prior);
+    assert_eq!(before.references.len(), 1);
+    assert!(!before.regions.is_empty());
+    world.store.set_payload_reuse_for_tests(false);
+    let (mut admitted, joined, _) = world
+        .join_with(
+            &descriptor,
+            &BatchLimits::PRODUCTION,
+            DestinationMutations::default(),
+        )
+        .unwrap();
+    let leader = world.store.publication_for_tests().unwrap();
+    let count = |table: &str| {
+        world.count(&format!(
+            "SELECT count(*) FROM {table} r WHERE NOT EXISTS \
+         (SELECT 1 FROM semantic_coverage c WHERE c.payload_id=r.payload_id)"
+        ))
+    };
+    let failed = world.store.publish_semantic_batch_with_fault_for_tests(
+        &joined,
+        admitted.stage_mut(),
+        prior,
+        &leader,
+        &world.cancel,
+        BatchPublishFault::SqlFault,
+    );
+    assert!(failed.is_err());
+    for table in [
+        "semantic_producer_references",
+        "semantic_reference_regions",
+        "semantic_payloads",
+    ] {
+        assert!(count(table) > 0, "{table} did not reach prewrite");
+    }
+    assert_eq!(world.store.index_baseline().unwrap(), prior);
+    assert_eq!(evidence_at(prior), before);
+    drop(admitted);
+    drop(leader);
+
+    let mut replacement = world.fixture().reference("rust-analyzer");
+    replacement.artifact("rust", vec![]);
+    replacement.exclude("rust", "src/lib.rs", "notRequested");
+    let replacement = world.write(&replacement);
+    let pin = world.publish(&replacement).unwrap().0;
+    assert!(evidence_at(pin).references.is_empty());
+    assert!(evidence_at(pin).regions.is_empty());
+    assert_eq!(evidence_at(prior), before);
+    world.store.set_retention_clock_for_tests(2_900, 1_900);
+    run_maintenance(&world);
+    assert_eq!(revision_state(&world, prior), "released");
+    assert_eq!(
+        world.count("SELECT count(*) FROM semantic_producer_references"),
+        0
+    );
+    assert_eq!(
+        world.count("SELECT count(*) FROM semantic_reference_regions"),
+        0
+    );
+}
+
 fn partial_calls_mcp_world() -> World {
     let world = world_with(
         |root| {

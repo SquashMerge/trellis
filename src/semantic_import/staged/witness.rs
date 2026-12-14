@@ -4,8 +4,8 @@ use crate::store::native_first::witness::{CoverageInput, OriginalRow, OriginalSo
 use crate::store::staging::WitnessFallback;
 
 pub(super) struct Prepared {
-    pub facts: super::super::JoinedFacts,
-    pub destination: super::super::JoinedFacts,
+    pub facts: super::super::join::SettledFacts,
+    pub destination: super::super::join::SettledFacts,
     pub reservation: Reservation,
     pub regions: Vec<semantic::ReferenceRegionProof>,
 }
@@ -547,7 +547,7 @@ pub(super) fn prepare(join: &StagedJoin<'_>, doc: &native::DocumentKey) -> Resul
         claimed.insert(id.to_owned());
         Ok(derived.provenance_id.clone())
     };
-    let mut facts = super::super::JoinedFacts::default();
+    let mut facts = super::super::join::SettledFacts::default();
     for row in producer_references {
         if row.matched_claims != 1 {
             return fallback("producer reference has other captured claimants");

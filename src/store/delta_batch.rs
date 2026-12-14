@@ -411,7 +411,6 @@ impl Store {
         destination: IndexPin,
         producer: &str,
         base_batch: i64,
-        may_credit_reference_regions: bool,
         next: &mut dyn FnMut() -> Result<Option<(String, String)>>,
         inherited: &mut dyn FnMut(&str, &str) -> Result<bool>,
         emit: &mut dyn FnMut(CopyCandidate) -> Result<bool>,
@@ -450,7 +449,11 @@ impl Store {
                          WHERE c.revision_id=?1 AND c.producer_id=?2 AND c.language=?3 AND c.path=?4 \
                          AND p.payload_key IS NOT NULL AND p.batch_id=?5 AND p.join_inputs=?6 \
                          AND p.tally IS NOT NULL \
-                         AND (?8 OR NOT EXISTS(SELECT 1 FROM semantic_reference_regions proof WHERE proof.payload_id=p.payload_id)) \
+                         AND NOT EXISTS(SELECT 1 FROM revision_documents d \
+                             JOIN native_version_capability_gaps g ON g.vid=d.vid AND g.kind='reference' \
+                             WHERE d.revision_id=?8 AND d.language=c.language AND d.path=c.path) \
+                         AND NOT EXISTS(SELECT 1 FROM semantic_reference_regions r WHERE r.payload_id=p.payload_id) \
+                         AND NOT EXISTS(SELECT 1 FROM semantic_producer_references r WHERE r.payload_id=p.payload_id) \
                          AND NOT COALESCE(c.state='failed' AND substr(c.diagnostic,1,length(?7)+1)=?7||':',0) \
                          AND NOT EXISTS(SELECT 1 FROM semantic_coverage_reasons r WHERE (r.payload_id=c.payload_id OR r.tuple_id=c.tuple_id) AND r.omitted=1) \
                          AND NOT EXISTS(SELECT 1 FROM semantic_raw_captures rc JOIN semantic_raw_shared_keys k ON k.capture_id=rc.capture_id \
@@ -466,7 +469,7 @@ impl Store {
                             base_batch,
                             join_inputs,
                             super::native_first::UNAVAILABLE_DIAGNOSTIC,
-                            may_credit_reference_regions,
+                            key,
                         ],
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                     )

@@ -74,7 +74,9 @@ impl WitnessPreparation {
         if !self.tables_ready {
             self.tables_ready = true;
             conn.execute_batch("CREATE TABLE IF NOT EXISTS witness_required_targets(id INTEGER PRIMARY KEY,language TEXT NOT NULL,path TEXT NOT NULL,syntax_id TEXT NOT NULL,UNIQUE(language,path,syntax_id));
-            CREATE TABLE IF NOT EXISTS witness_target_status(rev INTEGER NOT NULL,language TEXT NOT NULL,path TEXT NOT NULL,syntax_id BLOB NOT NULL,n INTEGER NOT NULL,named INTEGER NOT NULL,name_ok INTEGER NOT NULL,method INTEGER NOT NULL,UNIQUE(rev,language,path,syntax_id,n));")?;
+            CREATE TABLE IF NOT EXISTS witness_target_status(rev INTEGER NOT NULL,language TEXT NOT NULL,path TEXT NOT NULL,syntax_id BLOB NOT NULL,n INTEGER NOT NULL,named INTEGER NOT NULL,name_ok INTEGER NOT NULL,method INTEGER NOT NULL,UNIQUE(rev,language,path,syntax_id,n));
+            CREATE TABLE IF NOT EXISTS witness_reference_sources(source_ord INTEGER PRIMARY KEY, has_gap INTEGER NOT NULL, same_version INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS witness_reference_version ON witness_reference_sources(same_version);")?;
         }
         if let Some(source) = self.source.as_mut() {
             let mut used = 0;
@@ -112,6 +114,28 @@ impl WitnessPreparation {
                 .prepare_cached("SELECT ord FROM sources WHERE language=?1 AND path=?2")?
                 .query_row(params![document.language, document.path], |r| r.get(0))
                 .optional()?;
+            if let Some(ord) = ord
+                && authority
+                    .producer
+                    .languages
+                    .iter()
+                    .any(|language| language.as_str() == document.language)
+            {
+                let (has_gap, same_version): (bool, bool) = db.prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM revision_documents d JOIN native_version_capability_gaps g \
+                       ON g.vid=d.vid AND g.kind='reference' \
+                       WHERE d.revision_id IN (?1,?2) AND d.language=?3 AND d.path=?4),
+                     EXISTS(SELECT 1 FROM revision_documents a JOIN revision_documents b \
+                       ON b.language=a.language AND b.path=a.path AND b.vid=a.vid \
+                       WHERE a.revision_id=?1 AND b.revision_id=?2 AND a.language=?3 AND a.path=?4)"
+                )?.query_row(
+                    params![semantic_pin_key(authority.captured_pin), semantic_pin_key(target.pin), document.language, document.path],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                crate::store::staging::charge_witness_row(conn, limits)?;
+                conn.prepare_cached("INSERT INTO witness_reference_sources VALUES(?1,?2,?3)")?
+                    .execute(params![ord, has_gap, same_version])?;
+            }
             match (ord, decision) {
                 (Some(ord), WitnessEligibility::Witness(witness))
                     if (super::copy::CopyFilter {

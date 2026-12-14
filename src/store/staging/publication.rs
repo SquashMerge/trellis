@@ -6,6 +6,50 @@ use crate::semantic_records as semantic;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, Rows};
 
+pub(crate) fn reference_outputs_match(
+    conn: &Connection,
+    schema: &str,
+    doc: Option<i64>,
+) -> Result<bool> {
+    let scope = if doc.is_some() { "o.doc=?1 AND " } else { "" };
+    let authority_scope = if doc.is_some() { "a.doc=?1 AND " } else { "" };
+    let args = doc.as_slice();
+    let authority = format!("{schema}out_reference_authority");
+    let coverage = format!("{schema}out_coverage");
+    let settlement = format!("{schema}out_reference_settlement");
+    let tally = format!("{schema}out_settlements");
+    for (table, kind, proof) in [
+        ("out_producer_references", 1, "o.provenance_id"),
+        ("out_reference_regions", 0, "NULL"),
+    ] {
+        let table = format!("{schema}{table}");
+        let matches: bool = conn
+            .prepare_cached(&format!(
+                "SELECT NOT EXISTS(SELECT 1 FROM {table} o
+                 WHERE {scope} NOT EXISTS(SELECT 1 FROM {authority} a
+                   WHERE a.kind={kind} AND a.fact_ord=o.ord AND a.doc=o.doc
+                   AND a.provenance_id IS {proof} AND a.body=o.body))
+                 AND NOT EXISTS(SELECT 1 FROM {authority} a WHERE {authority_scope} a.kind={kind}
+                   AND (NOT EXISTS(SELECT 1 FROM {table} o WHERE o.ord=a.fact_ord)
+                     OR NOT EXISTS(SELECT 1 FROM {coverage} c WHERE c.ord=a.doc)))"
+            ))?
+            .query_row(rusqlite::params_from_iter(args), |row| row.get(0))?;
+        if !matches {
+            return Ok(false);
+        }
+    }
+    conn.prepare_cached(&format!(
+        "SELECT NOT EXISTS(SELECT 1 FROM {authority} a WHERE {authority_scope}
+          NOT EXISTS(SELECT 1 FROM {settlement} s WHERE s.doc=a.doc))
+         AND NOT EXISTS(SELECT 1 FROM {settlement} a WHERE {authority_scope}
+          NOT EXISTS(SELECT 1 FROM {coverage} c JOIN {tally} t ON t.ord=c.ord
+            WHERE c.ord=a.doc AND c.body=a.coverage AND c.provenance IS a.provenance
+              AND t.language=c.language AND t.path=c.path AND t.record=a.tally))"
+    ))?
+    .query_row(rusqlite::params_from_iter(args), |row| row.get(0))
+    .map_err(Into::into)
+}
+
 /// One family's rows in `ord` order, handed out a document at a time.
 struct Family<'s, T> {
     rows: Rows<'s>,
@@ -134,6 +178,12 @@ pub(crate) fn read_documents_with_references(
     let mut regions = conn.prepare(&format!(
         "SELECT doc,body FROM {schema}out_reference_regions ORDER BY ord"
     ))?;
+    let mut reference_settlement = conn.prepare(&format!(
+        "SELECT doc FROM {schema}out_reference_settlement ORDER BY ord"
+    ))?;
+    let mut reference_authority = conn.prepare(&format!(
+        "SELECT doc FROM {schema}out_reference_authority ORDER BY ord"
+    ))?;
     let mut provenance = Family::new(provenance.query([])?, provenance_row);
     let mut symbols = Family::new(symbols.query([])?, fact::<semantic::Symbol>);
     let mut bindings = Family::new(bindings.query([])?, fact::<semantic::DeclarationBinding>);
@@ -146,6 +196,10 @@ pub(crate) fn read_documents_with_references(
         fact::<semantic::ProducerReference>,
     );
     let mut regions = Family::new(regions.query([])?, region);
+    let mut reference_settlement =
+        Family::new(reference_settlement.query([])?, |row| Ok((row.get(0)?, ())));
+    let mut reference_authority =
+        Family::new(reference_authority.query([])?, |row| Ok((row.get(0)?, ())));
     let mut rows = coverage.query([])?;
     while let Some(row) = rows.next()? {
         let doc: i64 = row.get(0)?;
@@ -180,6 +234,17 @@ pub(crate) fn read_documents_with_references(
             references: producer_references.take(doc)?,
             regions: regions.take(doc)?,
         };
+        let authorized = !reference_authority.take(doc)?.is_empty();
+        if !reference_settlement.take(doc)?.is_empty()
+            || authorized
+            || !evidence.references.is_empty()
+            || !evidence.regions.is_empty()
+        {
+            ensure!(
+                reference_outputs_match(conn, schema, Some(doc))?,
+                "index_failed: reference output differs from authenticated settlement"
+            );
+        }
         if !evidence.references.is_empty() {
             let proofs: std::collections::BTreeMap<_, _> = provenance_rows
                 .iter()
@@ -222,6 +287,8 @@ pub(crate) fn read_documents_with_references(
     relationships.finish()?;
     producer_references.finish()?;
     regions.finish()?;
+    reference_settlement.finish()?;
+    reference_authority.finish()?;
     Ok(())
 }
 

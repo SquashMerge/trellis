@@ -72,6 +72,9 @@ pub(super) trait JoinFacts {
     fn reference_gap(&self, _anchor: &semantic::MeasuredAnchor) -> Result<ReferenceGap> {
         Ok(ReferenceGap::None)
     }
+    fn charge_reference_work(&self, _units: usize) -> Result<()> {
+        Ok(())
+    }
     /// Source bytes of one document.
     fn bytes_of(&self, document: &native::DocumentKey) -> Result<Option<Bytes<'_>>>;
     /// Documents of the revision that have source bytes, in key order.

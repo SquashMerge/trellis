@@ -130,10 +130,11 @@ pub(crate) fn copy_source(
             "SELECT d.pending OR EXISTS(SELECT 1 FROM semantic_coverage_reasons r WHERE (r.payload_id=c.payload_id OR r.tuple_id=c.tuple_id) AND r.omitted=1) \
              OR COALESCE(c.state='failed' AND substr(c.diagnostic,1,length(?5)+1)=?5||':',0) \
              OR COALESCE(c.payload_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM semantic_payloads p WHERE p.payload_id=c.payload_id AND p.payload_key IS NOT NULL AND p.batch_id=?6 AND p.join_inputs=?7),0) \
-             OR EXISTS(SELECT 1 FROM semantic_reference_regions proof \
-             JOIN native_revisions basis ON basis.id=c.revision_id \
-             JOIN native_revisions dest ON dest.id=d.revision_id \
-             WHERE proof.payload_id=c.payload_id AND basis.native_revision_id<>dest.native_revision_id) \
+             OR EXISTS(SELECT 1 FROM revision_documents v \
+             JOIN native_version_capability_gaps g ON g.vid=v.vid AND g.kind='reference' \
+             WHERE v.revision_id=d.revision_id AND v.language=d.language AND v.path=d.path) \
+             OR EXISTS(SELECT 1 FROM semantic_reference_regions r WHERE r.payload_id=c.payload_id) \
+             OR EXISTS(SELECT 1 FROM semantic_producer_references r WHERE r.payload_id=c.payload_id) \
              OR EXISTS(SELECT 1 FROM semantic_raw_captures rc JOIN semantic_raw_shared_keys k ON k.capture_id=rc.capture_id \
              AND k.language=d.language AND k.path=d.path JOIN semantic_symbols s ON s.payload_id=c.payload_id AND s.key_symbol=k.symbol \
              WHERE rc.batch_id=?6),\

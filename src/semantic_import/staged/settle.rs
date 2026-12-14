@@ -7,7 +7,7 @@
 use super::streaming::{self, CompletedGlobal};
 use super::*;
 use crate::semantic_import::{
-    JoinedFacts,
+    join::SettledFacts,
     join::{ProducerUse, destination_reference, prefer_producer_proof},
     measured::intersects,
 };
@@ -42,6 +42,7 @@ pub(super) struct DocumentOutcome {
     /// Distinct claims whose final outcome is matched, and ambiguous.
     pub(super) matched: u64,
     pub(super) ambiguous: u64,
+    pub(super) opaque_gaps: [u64; 4],
     /// The stored provenance template the document's provenance rows share, if it has any.
     pub(super) provenance: Option<String>,
 }
@@ -139,33 +140,26 @@ pub(super) struct BasisComponents<'b> {
 
 impl StagedJoin<'_> {
     #[allow(clippy::too_many_arguments)]
-    fn emit_producer_references(
+    fn emit_producer_references<'a>(
         &self,
         view: &StagedSide<'_>,
-        captured: &JoinedFacts,
-        destination: &JoinedFacts,
+        captured: &'a SettledFacts,
+        destination: &SettledFacts,
         outcome: &mut DocumentOutcome,
         outcomes: &mut BTreeMap<String, i64>,
         sources: &mut BTreeSet<(String, semantic::EvidenceKind)>,
         memo: &mut Retargets,
         reservation: &mut Reservation,
-    ) -> Result<()> {
+    ) -> Result<BTreeSet<&'a str>> {
         type Identity<'a> = (usize, usize, &'a native::DocumentKey, &'a str);
-        type Settled<'a> = (Cow<'a, semantic::ProducerReference>, u64);
+        type Settled<'a> = (&'a semantic::ProducerReference, u64);
         let mut selected = BTreeMap::<Identity<'_>, Settled<'_>>::new();
+        let mut recovered = BTreeSet::new();
         for (raw, occurrence) in &captured.producer_uses {
             let ProducerUse::Reference(original) = occurrence else {
                 continue;
             };
             let claim = destination.producer_uses.get(raw);
-            if let Some(ProducerUse::Skip { anchor, owner, .. }) = claim {
-                reservation.grow(sizes::sum(&[
-                    sizes::producer_reference(original)?,
-                    sizes::text(&anchor.revision_id),
-                    sizes::optional(owner),
-                    64,
-                ])?)?;
-            }
             let Some(row) = destination_reference(original, claim) else {
                 outcome.omitted = true;
                 continue;
@@ -205,7 +199,7 @@ impl StagedJoin<'_> {
             );
             if let Some((winner, count)) = selected.get_mut(&identity) {
                 *count += 1;
-                if prefer_producer_proof(&row, winner) {
+                if prefer_producer_proof(row, winner) {
                     *winner = row;
                 }
             } else {
@@ -218,11 +212,13 @@ impl StagedJoin<'_> {
                 entry::<String, i64>(reservation, raw.len() as u64)?;
                 outcomes.insert(raw.clone(), 1);
             }
+            entry::<&str, ()>(reservation, 0)?;
+            recovered.insert(raw.as_str());
         }
         let kind = semantic::EvidenceKind::SemanticReference;
         for (row, count) in selected.into_values() {
             let (_row_charge, mut row) =
-                working_copy(&self.ctx.live, row.as_ref(), sizes::producer_reference)?;
+                working_copy(&self.ctx.live, row, sizes::producer_reference)?;
             let raw = &row.derived_from.provenance_id;
             if !sources.contains(&(raw.clone(), kind)) {
                 entry::<(String, semantic::EvidenceKind), ()>(reservation, raw.len() as u64)?;
@@ -233,15 +229,15 @@ impl StagedJoin<'_> {
             row.matched_claims = count;
             self.emit_fact("out_producer_references", PRODUCER_REFERENCES, &mut row)?;
         }
-        Ok(())
+        Ok(recovered)
     }
 
     fn emit_witnessed_reference_regions(
         &self,
         doc: &native::DocumentKey,
         regions: Vec<semantic::ReferenceRegionProof>,
-        captured: &JoinedFacts,
-        outcomes: &BTreeMap<String, i64>,
+        captured: &SettledFacts,
+        recovered: &BTreeSet<&str>,
         producer_documents_unchanged: bool,
     ) -> Result<()> {
         if regions.is_empty() {
@@ -284,7 +280,7 @@ impl StagedJoin<'_> {
             for (raw, item) in &captured.producer_uses {
                 self.ctx.charge(1)?;
                 if let ProducerUse::Reference(row) = item
-                    && outcomes.get(raw) != Some(&1)
+                    && !recovered.contains(raw.as_str())
                     && intersects(&row.range, &proof.range)
                 {
                     blocked = true;
@@ -300,13 +296,34 @@ impl StagedJoin<'_> {
     }
 
     fn emit_region(&self, proof: &semantic::ReferenceRegionProof) -> Result<()> {
+        let ord = self.next_ord(REFERENCE_REGIONS);
+        let body = to_json(proof)?;
+        self.record_reference_authority(ord, None, &body)?;
         self.emit(
             "out_reference_regions",
             "INSERT INTO out_reference_regions VALUES(?1,?2,?3)",
+            &[&ord, &self.current_document(), &body],
+        )
+    }
+
+    // Record the exact association while it still comes from authenticated settlement,
+    // independently of the output cursor read at closure and at publication.
+    fn record_reference_authority(
+        &self,
+        ord: i64,
+        provenance: Option<&dyn rusqlite::ToSql>,
+        body: &str,
+    ) -> Result<()> {
+        self.emit(
+            "out_reference_authority",
+            "INSERT INTO out_reference_authority VALUES(?1,?2,?3,?4,?5,?6)",
             &[
-                &self.next_ord(REFERENCE_REGIONS),
+                &self.next_ord(super::REFERENCE_AUTHORITY),
                 &self.current_document(),
-                &to_json(proof)?,
+                &i64::from(provenance.is_some()),
+                &ord,
+                provenance.unwrap_or(&rusqlite::types::Null),
+                &body,
             ],
         )
     }
@@ -314,9 +331,9 @@ impl StagedJoin<'_> {
     fn emit_reference_regions(
         &self,
         view: &StagedSide<'_>,
-        captured: &JoinedFacts,
-        destination: &JoinedFacts,
-        outcomes: &BTreeMap<String, i64>,
+        captured: &SettledFacts,
+        destination: &SettledFacts,
+        recovered: &BTreeSet<&str>,
         producer_documents_unchanged: bool,
     ) -> Result<()> {
         let Some(group) = &view.local_group else {
@@ -360,7 +377,7 @@ impl StagedJoin<'_> {
                 .chain(&destination.producer_uses)
             {
                 self.ctx.charge(1)?;
-                if outcomes.get(id) == Some(&1) {
+                if !claim.blocks_region(recovered.contains(id.as_str())) {
                     continue;
                 }
                 let (_, range) = claim.site();
@@ -639,6 +656,33 @@ impl StagedJoin<'_> {
         crate::semantic_batch::testing::note_settlement(doc, false);
         let _keys = self.view_keys(doc, 2)?;
         let witness = if self.witnessed {
+            // Original proof can stand for the destination search only when every
+            // producer-scoped measured version and the discovery context are identical.
+            // A gap with no original proof needs the same check: it may now earn credit.
+            if exists(
+                self.conn(),
+                "SELECT 1 FROM sources s JOIN witness_reference_sources r ON r.source_ord=s.ord \
+                 WHERE s.language=?1 AND s.path=?2 AND r.has_gap=1",
+                &[&doc.language, &doc.path],
+            )? {
+                let first = &self.captured.header.revision;
+                let second = &self.destination_header.revision;
+                if !producer_documents_unchanged
+                    || first.toolchain_hash != second.toolchain_hash
+                    || first.config_hash != second.config_hash
+                    || first.dependency_hash != second.dependency_hash
+                    || exists(
+                        self.conn(),
+                        "SELECT 1 FROM witness_reference_sources WHERE same_version=0 LIMIT 1",
+                        &[],
+                    )?
+                {
+                    return Err(crate::store::staging::WitnessFallback(
+                        "producer reference destination discovery differs",
+                    )
+                    .into());
+                }
+            }
             Some(witness::prepare(self, doc)?)
         } else {
             None
@@ -1311,7 +1355,7 @@ impl StagedJoin<'_> {
                 )?;
             }
         }
-        self.emit_producer_references(
+        let recovered = self.emit_producer_references(
             &view,
             captured,
             destination,
@@ -1321,12 +1365,20 @@ impl StagedJoin<'_> {
             &mut memo,
             &mut owner,
         )?;
+        for (raw, item) in &destination.producer_uses {
+            self.ctx.check_cancel()?;
+            if let Some(kind) = item.opaque_gap()
+                && !matches!(outcomes.get(raw), Some(1 | 3))
+            {
+                outcome.opaque_gaps[kind] += 1;
+            }
+        }
         if self.witnessed {
             self.emit_witnessed_reference_regions(
                 doc,
                 witnessed_regions,
                 captured,
-                &outcomes,
+                &recovered,
                 producer_documents_unchanged,
             )?;
         } else if !outcome.diagnostics {
@@ -1334,7 +1386,7 @@ impl StagedJoin<'_> {
                 &view,
                 captured,
                 destination,
-                &outcomes,
+                &recovered,
                 producer_documents_unchanged,
             )?;
         }
@@ -1358,15 +1410,14 @@ impl StagedJoin<'_> {
     ) -> Result<()> {
         let provenance = codec::digest(row.provenance_id());
         let body = codec::fact_body(row)?;
+        let ord = self.next_ord(family);
+        if family == PRODUCER_REFERENCES {
+            self.record_reference_authority(ord, Some(&provenance), &body)?;
+        }
         self.emit(
             table,
             &format!("INSERT INTO {table} VALUES(?1,?2,?3,?4)"),
-            &[
-                &self.next_ord(family),
-                &self.current_document(),
-                &provenance,
-                &body,
-            ],
+            &[&ord, &self.current_document(), &provenance, &body],
         )
     }
 

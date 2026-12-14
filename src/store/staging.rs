@@ -102,6 +102,9 @@ CREATE TABLE out_call_bindings(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, pr
 CREATE TABLE out_type_relationships(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
 CREATE TABLE out_producer_references(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
 CREATE TABLE out_reference_regions(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, body TEXT NOT NULL);
+CREATE TABLE out_reference_authority(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, kind INTEGER NOT NULL, fact_ord INTEGER NOT NULL, provenance_id BLOB, body TEXT NOT NULL, UNIQUE(kind,fact_ord));
+CREATE INDEX out_reference_authority_doc ON out_reference_authority(doc,ord);
+CREATE TABLE out_reference_settlement(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL UNIQUE, coverage TEXT NOT NULL, provenance TEXT, tally TEXT NOT NULL);
 CREATE INDEX out_producer_references_doc ON out_producer_references(doc,ord);
 CREATE INDEX out_reference_regions_doc ON out_reference_regions(doc,ord);
 CREATE TABLE out_settlements(ord INTEGER PRIMARY KEY, language TEXT NOT NULL, path TEXT NOT NULL, record TEXT NOT NULL, UNIQUE(language,path));
@@ -222,6 +225,8 @@ pub const JOIN_TABLES: &[&str] = &[
     "out_type_relationships",
     "out_producer_references",
     "out_reference_regions",
+    "out_reference_authority",
+    "out_reference_settlement",
     "out_settlements",
     "delta_affected",
 ];

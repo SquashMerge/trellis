@@ -1198,7 +1198,13 @@ impl JoinFacts for StagedSide<'_> {
             &group.document,
             group.support.get(&semantic::JoinKind::Reference),
             anchor,
+            || self.charge_reference_work(1),
         )
+    }
+
+    fn charge_reference_work(&self, units: usize) -> Result<()> {
+        self.ctx.charge(units)?;
+        self.ctx.check_cancel()
     }
 
     fn documents(&self) -> Box<dyn Iterator<Item = Result<native::DocumentKey>> + '_> {
@@ -1225,6 +1231,7 @@ impl JoinFacts for StagedSide<'_> {
             return Ok(vec![]);
         };
         let count = group.native.declarations.len();
+        self.charge_reference_work(count)?;
         operation.grow(sizes::sum(&[
             std::mem::size_of::<Vec<Cow<'_, native::Declaration>>>() as u64,
             (count as u64)
@@ -1846,16 +1853,18 @@ const CALLS: usize = 5;
 const RELATIONSHIPS: usize = 6;
 const PRODUCER_REFERENCES: usize = 7;
 const REFERENCE_REGIONS: usize = 8;
+const REFERENCE_AUTHORITY: usize = 9;
+const REFERENCE_SETTLEMENT: usize = 10;
 
 /// A captured document's join as eligibility computed it: its decoded claims, facts and charge.
 struct CapturedJoin {
     claims: Rc<DocumentClaims>,
-    facts: super::JoinedFacts,
+    facts: super::join::SettledFacts,
     reservation: Reservation,
 }
 
 /// The output tables of settlement, which a discarded speculative settlement clears.
-const OUTPUT_TABLES: [&str; 9] = [
+const OUTPUT_TABLES: [&str; 11] = [
     "out_coverage",
     "out_provenance",
     "out_symbols",
@@ -1865,6 +1874,8 @@ const OUTPUT_TABLES: [&str; 9] = [
     "out_type_relationships",
     "out_producer_references",
     "out_reference_regions",
+    "out_reference_authority",
+    "out_reference_settlement",
 ];
 
 /// The source-eligibility decision of one captured document: the single `w_docs` row its
@@ -1923,6 +1934,12 @@ impl StagedJoin<'_> {
         if exists(self.conn(), &proof, &values)? {
             return Err(closure_failure(
                 "producer reference without its unique raw occurrence",
+                None,
+            ));
+        }
+        if !crate::store::staging::publication::reference_outputs_match(self.conn(), "", doc)? {
+            return Err(closure_failure(
+                "reference output differs from authenticated settlement",
                 None,
             ));
         }
@@ -2455,7 +2472,7 @@ impl StagedJoin<'_> {
         &self,
         document: &native::DocumentKey,
         local: &StagedSide<'_>,
-        facts: &super::JoinedFacts,
+        facts: &super::join::SettledFacts,
         flags: &mut DocFlags,
     ) -> Result<()> {
         let enc = self.admitted_encoding;
@@ -2544,6 +2561,7 @@ impl StagedJoin<'_> {
             if roles & 1 == 0
                 && let Some(associated) = super::join::producer_source_rejoins(
                     facts.producer_uses.get(proof),
+                    associations.contains(proof),
                     destination,
                     &second,
                 )?
@@ -2795,8 +2813,13 @@ impl StagedJoin<'_> {
             unsupported,
             ..
         } = flags;
+        let mut gaps = flags.gaps;
+        for (gap, recovered) in gaps.iter_mut().zip(outcome.opaque_gaps) {
+            *gap += recovered;
+        }
+        let unsupported = unsupported || outcome.opaque_gaps.iter().any(|count| *count > 0);
         let reasons = semantic::CoverageReasons::new(
-            flags.gaps,
+            gaps,
             flags.capped.is_some(),
             outcome.omitted,
             outcome.diagnostics,
@@ -2885,7 +2908,7 @@ impl StagedJoin<'_> {
         } else {
             counts[1] = outcome.matched;
             counts[3] = outcome.ambiguous;
-            counts[4] = flags.unsupported_claims;
+            counts[4] = flags.unsupported_claims + outcome.opaque_gaps.iter().sum::<u64>();
             counts[2] = counts[1]
                 .checked_add(counts[3])
                 .and_then(|settled| settled.checked_add(counts[4]))
@@ -2900,12 +2923,12 @@ impl StagedJoin<'_> {
                 u64::from(flags.failed),
                 u64::from(flags.eligible),
                 u64::from(flags.unsupported),
-                flags.unsupported_claims,
+                counts[4],
                 flags.claims,
-                flags.gaps[0],
-                flags.gaps[1],
-                flags.gaps[2],
-                flags.gaps[3],
+                gaps[0],
+                gaps[1],
+                gaps[2],
+                gaps[3],
             ],
             counts,
             unsupported,
@@ -2913,11 +2936,29 @@ impl StagedJoin<'_> {
             diagnostic: row.diagnostic.clone(),
             reasons: row.reasons.clone(),
         };
+        let tally = to_json(&record)?;
         self.emit(
             "out_settlements",
             "INSERT INTO out_settlements VALUES(?1,?2,?3,?4)",
-            &[&ord, &doc.language, &doc.path, &to_json(&record)?],
+            &[&ord, &doc.language, &doc.path, &tally],
         )?;
+        if exists(
+            conn,
+            "SELECT 1 FROM out_reference_authority WHERE doc=?1",
+            &[&ord],
+        )? {
+            self.emit(
+                "out_reference_settlement",
+                "INSERT INTO out_reference_settlement VALUES(?1,?2,?3,?4,?5)",
+                &[
+                    &self.next_ord(REFERENCE_SETTLEMENT),
+                    &ord,
+                    &body,
+                    &outcome.provenance,
+                    &tally,
+                ],
+            )?;
+        }
         add_tally(tallies, language, &doc.path, &record);
         Ok(())
     }
@@ -3481,8 +3522,6 @@ fn stage_copy_candidates(
         destination,
         &parts.producer.name,
         base.batch_id,
-        parts.descriptor.completion == crate::scip_raw::Completion::Complete
-            && base.descriptor.completion == crate::scip_raw::Completion::Complete,
         &mut next,
         &mut inherited,
         &mut emit,

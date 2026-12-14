@@ -7714,7 +7714,7 @@ struct CoveragePlan {
     freshness: Vec<(i64, crate::semantic_records::Freshness)>,
     /// Test seam: a reused payload the FULL oracle checks once its manifest row is written.
     #[cfg(feature = "test-support")]
-    oracle: Option<(String, crate::semantic_records::SemanticPublication)>,
+    oracle: Option<native_first::oracle::PayloadHit>,
 }
 
 /// Names each head tuple a delta copied (#1656) from a manifest row of revision `key`, with the
@@ -7784,6 +7784,19 @@ fn prewrite_coverage(
             .context("missing semantic producer")?;
         let language = semantic_variant(&coverage.language)?;
         let owns = semantic_payload::owned_provenance(coverage, publication);
+        let has_references =
+            !reference_evidence.references.is_empty() || !reference_evidence.regions.is_empty();
+        ensure!(
+            !has_references
+                || (batch.is_some()
+                    && settlement.is_some()
+                    && coverage.selected
+                    && matches!(
+                        coverage.state,
+                        sem::CoverageState::Complete | sem::CoverageState::Partial
+                    )),
+            "index_failed: reference evidence on an ineligible settlement"
+        );
         let plan = |payload: Option<i64>, freshness| CoveragePlan {
             coverage: coverage.clone(),
             producer_version: producer.version.clone(),
@@ -7857,7 +7870,16 @@ fn prewrite_coverage(
                 .entry(reference.target_syntax_id.clone())
                 .or_default();
         }
-        let reference_term = semantic_payload::reference_term(reference_evidence)?;
+        let has_gap = batch.is_some()
+            && semantic_payload::validate_reference_destination(
+                db,
+                key,
+                &language,
+                &coverage.document_path,
+                reference_evidence,
+            )?;
+        let reference_term =
+            semantic_payload::reference_term(reference_evidence, settlement, has_gap)?;
         // Each candidate batch keys the document with its own capture (D4; #1416 R1). The
         // first whose key names a stored payload is reused; otherwise the last one keys the
         // new payload.
@@ -8016,6 +8038,14 @@ fn prewrite_coverage(
             ),
         };
         let (payload, basis_ids) = if let Some(payload) = hit {
+            if reference_term.is_some() {
+                semantic_payload::validate_reference_hit(
+                    db,
+                    payload,
+                    reference_evidence,
+                    settlement,
+                )?;
+            }
             let mut stored: Vec<(i64, Vec<String>)> = Vec::new();
             let mut rows = db.prepare_cached("SELECT basis_id,producer_id,producer_version,producer_hash,artifact_hash,language,source_set_id,captured_native_revision_id,source_manifest_hash,toolchain_hash,config_hash,dependency_hash FROM semantic_basis WHERE payload_id=?1 ORDER BY basis_id")?;
             let mut rows = rows.query([payload])?;
@@ -8066,7 +8096,7 @@ fn prewrite_coverage(
                     own_version,
                     payload_batch,
                     payload_key.as_ref().map(|_| inputs.join_inputs()),
-                    payload_key.as_ref().and(settlement)
+                    settlement
                 ],
             )?;
             let payload = db.last_insert_rowid();
@@ -8094,7 +8124,12 @@ fn prewrite_coverage(
         if let (Some(_), Some(captured)) = (hit, _captured_pin)
             && inputs.check_hits()
         {
-            plan.oracle = Some((captured.to_owned(), publication.clone()));
+            plan.oracle = Some(native_first::oracle::PayloadHit {
+                captured: captured.to_owned(),
+                publication: publication.clone(),
+                references: reference_evidence.clone(),
+                settlement: has_gap.then_some(settlement).flatten().map(str::to_owned),
+            });
         }
         Ok(plan)
     }
@@ -8143,8 +8178,8 @@ fn write_coverage_manifest(db: &Connection, key: &str, plan: &CoveragePlan) -> R
         )?;
     }
     #[cfg(feature = "test-support")]
-    if let Some((captured, publication)) = &plan.oracle {
-        native_first::oracle::check_hit(db, key, captured, tuple, coverage, publication)?;
+    if let Some(hit) = &plan.oracle {
+        native_first::oracle::check_hit(db, key, tuple, coverage, hit)?;
     }
     Ok(())
 }

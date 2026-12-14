@@ -299,17 +299,7 @@ impl JoinContinuation {
             .chain(["continuation_symbol_keys", "continuation_closure_documents"])
             .collect();
         if let Some(table) = tables.get(self.reset_table) {
-            let key = match *table {
-                "nat_declarations" => "rev,doc_ord,syntax_id,n",
-                "g_definitions" => "side,symbol,local_doc,owner_doc,syntax_id",
-                _ => "rowid",
-            };
-            let changed = conn.execute(
-                &format!(
-                    "DELETE FROM {table} WHERE ({key}) IN (SELECT {key} FROM {table} LIMIT 128)"
-                ),
-                [],
-            )?;
+            let changed = reset_page(conn, table)?;
             if changed == 0 {
                 self.reset_table += 1;
             }
@@ -728,6 +718,18 @@ impl JoinContinuation {
     }
 }
 
+fn reset_page(conn: &Connection, table: &str) -> Result<usize> {
+    let key = match table {
+        "nat_declarations" => "rev,doc_ord,syntax_id,n",
+        "g_definitions" => "side,symbol,local_doc,owner_doc,syntax_id",
+        _ => "rowid",
+    };
+    Ok(conn.execute(
+        &format!("DELETE FROM {table} WHERE ({key}) IN (SELECT {key} FROM {table} LIMIT 128)"),
+        [],
+    )?)
+}
+
 /// A per-document closure check (#1603): a failure is typed `index_failed: <check>` and names
 /// the document for the daemon's failure line.
 fn closure_check(ok: bool, check: &'static str, document: &native::DocumentKey) -> Result<()> {
@@ -921,31 +923,36 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let mut stage =
             crate::store::staging::Stage::create(parent.path(), "cursor", "reset").unwrap();
+        let rows = [
+            ("out_coverage", "(?1,'java',?2,'{}',NULL)"),
+            ("out_producer_references", "(?1,?1,X'00',?2)"),
+            ("out_reference_regions", "(?1,?1,?2)"),
+            ("out_reference_authority", "(?1,?1,0,?1,NULL,?2)"),
+            ("out_reference_settlement", "(?1,?1,?2,NULL,'{}')"),
+        ];
         {
             let conn = stage.conn().unwrap();
-            for ord in 0..129 {
-                conn.execute(
-                    "INSERT INTO out_coverage VALUES(?1,'java',?2,'{}',NULL)",
-                    params![ord, format!("{ord}.java")],
-                )
-                .unwrap();
+            for (table, values) in rows {
+                for ord in 0..129 {
+                    conn.execute(
+                        &format!("INSERT INTO {table} VALUES{values}"),
+                        params![ord, format!("{ord}.java")],
+                    )
+                    .unwrap();
+                }
+                assert_eq!(reset_page(conn, table).unwrap(), 128);
             }
-            let deleted = conn
-                .execute(
-                    "DELETE FROM out_coverage WHERE rowid IN \
-                (SELECT rowid FROM out_coverage LIMIT 128)",
-                    [],
-                )
-                .unwrap();
-            assert_eq!(deleted, 128);
         }
         stage.release_connection();
-        let left: i64 = stage
-            .conn()
-            .unwrap()
-            .query_row("SELECT ord FROM out_coverage", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(left, 128);
+        let conn = stage.conn().unwrap();
+        for (table, _) in rows {
+            let left: i64 = conn
+                .query_row(&format!("SELECT ord FROM {table}"), [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(left, 128);
+            assert_eq!(reset_page(conn, table).unwrap(), 1);
+            assert_eq!(reset_page(conn, table).unwrap(), 0);
+        }
     }
 
     #[test]
