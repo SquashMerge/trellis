@@ -20,6 +20,7 @@
   The pattern and any guard remain a gap, even if their tokens also parse as
   expressions. When the scrutinee cannot be isolated, record the whole invocation
   as a gap.
+  *Amended by [#1684: producer references in the residual gaps of both macro forms](1684-producer-references-in-native-gaps.md).*
 - The existing expansion bounds apply. `src/native_rust_macros.rs` is already an
   input to both build digests, so the extractor and semantic join-input digests
   rotate with this change.
