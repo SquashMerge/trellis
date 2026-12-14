@@ -32,8 +32,8 @@ jobs:
         # (labels self-hosted, macOS, ARM64, trellis-local); hosted macOS runners
         # aren't paid for. The matrix value keeps the name `macos-latest`, so the
         # check names (and tools/ci-verify.sh) are unchanged. A pull request from a
-        # fork never runs on the self-hosted runner: it gets the Linux jobs only.
-        os: ${{ fromJSON((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest"]') }}
+        # fork never runs on the self-hosted runner (see runs-on).
+        os: [ubuntu-latest, macos-latest]
         job: [browser, tests, checks]
         include:
           # The browser half of the rust lane: debug binaries, the query
@@ -50,13 +50,22 @@ jobs:
           - job: checks
             lanes: --lane lint --lane semantic --lane cohorts --lane checks
             workspaces: . -> target
-    runs-on: ${{ matrix.os == 'macos-latest' && fromJSON('["self-hosted","macOS","ARM64","trellis-local"]') || matrix.os }}
+    # A fork's pull request keeps the hosted macos-latest label, which has no runner.
+    runs-on: ${{ (matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","macOS","ARM64","trellis-local"]') || matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: 24
       - run: npm ci --prefix tests/mcp --ignore-scripts
+      # The self-hosted Mac's rustup comes from Homebrew, which keeps the rustc
+      # and cargo proxies outside the job's PATH.
+      - name: Put Homebrew rustup's proxies on PATH
+        if: runner.os == 'macOS'
+        run: |
+          if [ -x /opt/homebrew/opt/rustup/bin/rustc ]; then
+            echo /opt/homebrew/opt/rustup/bin >> "$GITHUB_PATH"
+          fi
       # Keep in step with rust-toolchain.toml, which every local build uses.
       - uses: dtolnay/rust-toolchain@master
         with:
