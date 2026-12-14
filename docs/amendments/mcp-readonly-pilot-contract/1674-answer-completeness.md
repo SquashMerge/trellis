@@ -109,9 +109,12 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
 - **Outgoing calls.** `boundSites` counts the listed calls with a fresh binding to a direct,
   external or dispatch target (a dispatch call names its trait method; which impl runs is the
   `dynamicDispatch` limit). Every other listed call is unproven. `gapDocuments` is 1 when the
-  owner's unmeasured source could hold a call. `externalOmitted` calls are proven and count
-  in neither. A clipped `calleeText` still sets the envelope's `truncated` and `partial`, but
-  cuts no site.
+  owner's unmeasured source could hold a call. An external call left out by
+  `includeExternal:false` (#665, counted in `externalOmitted`) counts in neither when its
+  fresh binding proves the external target (boundary `none` or `external`). Otherwise
+  (stale, possibly stale, or another boundary) it counts in `unprovenSites`, so leaving it
+  out never makes an answer `complete`. A clipped `calleeText` still sets the envelope's
+  `truncated` and `partial`, but cuts no site.
 - **Call graphs.** `boundSites` sums the call sites of the edges the graph traversed or ended
   at an external target. `unprovenSites` sums the edges cut by missing, unresolved,
   ambiguous, dispatch, stale or pending evidence, plus `omitted.evidence`. `gapDocuments`

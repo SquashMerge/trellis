@@ -48,6 +48,17 @@ fn incoming_page(
 }
 
 fn outgoing_page(fixture: &PublishedFixture, path: &str, name: &str, compact: bool) -> Value {
+    outgoing_page_with(fixture, path, name, compact, false)
+}
+
+/// `omit_external` leaves out the external calls, as `includeExternal:false` does (#665).
+fn outgoing_page_with(
+    fixture: &PublishedFixture,
+    path: &str,
+    name: &str,
+    compact: bool,
+    omit_external: bool,
+) -> Value {
     let read = fixture.store.evidence_response().unwrap();
     let root = fixture.declaration(path, name);
     let deadline = std::time::Instant::now() + crate::testing::HANG_BACKSTOP;
@@ -55,7 +66,7 @@ fn outgoing_page(fixture: &PublishedFixture, path: &str, name: &str, compact: bo
         .mcp_outgoing_with_lines_excluding(
             &root.syntax_id,
             50,
-            None,
+            omit_external.then_some(Some(PRODUCER)),
             Some(fixture.pin),
             &std::time::Instant::now,
             deadline,
@@ -774,5 +785,43 @@ fn an_id_shaped_find_query_counts_every_unmeasured_region() {
             .mcp_find_unmeasured(query, None, &mut || Ok(()))
             .unwrap();
         assert_eq!(found.documents, documents, "{query}");
+    }
+}
+
+/// An external call left out by `includeExternal:false` (#665) still counts unless its fresh
+/// binding proves the target: a possibly stale external binding makes the answer partial
+/// whether it is listed or left out, and a fresh one leaves it complete either way.
+#[test]
+fn a_left_out_external_call_counts_unless_its_binding_proves_it() {
+    let mut fixture = PublishedFixture::new(
+        &[("src/o.rs", "fn O() { ext(); }\n")],
+        &[("src/o.rs", "external:pkg ext")],
+    );
+    for (stale, status) in [(false, "complete"), (true, "partial")] {
+        if stale {
+            // An unrelated native publication: the external binding becomes possibly stale.
+            fixture.advance_native();
+        }
+        for omit in [false, true] {
+            let page = outgoing_page_with(&fixture, "src/o.rs", "O", omit, omit);
+            let completeness = &page["data"]["completeness"];
+            assert_eq!(
+                completeness["status"], status,
+                "stale {stale} omit {omit} {page}"
+            );
+            assert_eq!(page["partial"], stale, "stale {stale} omit {omit} {page}");
+            assert_eq!(
+                completeness["unprovenSites"],
+                u64::from(stale),
+                "stale {stale} omit {omit} {page}"
+            );
+            if omit {
+                assert_eq!(page["data"]["externalOmitted"], 1, "{page}");
+                assert_eq!(page["data"]["calls"], json!([]), "{page}");
+            } else {
+                assert_eq!(page["data"]["calls"].as_array().unwrap().len(), 1, "{page}");
+                assert_eq!(completeness["boundSites"], u64::from(!stale), "{page}");
+            }
+        }
     }
 }

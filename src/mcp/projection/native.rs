@@ -186,6 +186,7 @@ pub fn outgoing_rows(
             calls: calls.to_vec(),
             has_more: facts.has_more || selection.range.end < facts.calls.len(),
             external_omitted: facts.external_omitted,
+            external_unproven: facts.external_unproven,
             unmeasured: facts.unmeasured.clone(),
         };
         let next = (selection.range.end < facts.calls.len()).then_some(selection.range.end);

@@ -1808,6 +1808,9 @@ pub struct McpOutgoingWithLines {
     pub has_more: bool,
     /// External calls left out (#665), or `None` when they were kept.
     pub external_omitted: Option<usize>,
+    /// #1674: of those, the calls whose binding does not prove the external target (stale,
+    /// possibly stale, or another boundary): completeness counts them as unproven.
+    pub external_unproven: usize,
     /// #1674: the owner's unmeasured source that could hold a call of its own.
     pub unmeasured: super::unmeasured::Unmeasured,
 }
@@ -1919,7 +1922,8 @@ impl EvidenceResponse {
     /// Outgoing calls, without those whose selected binding is external when
     /// `exclude_external` names the producer selection (#665). External calls are dropped
     /// before `limit` applies, so a page holds up to `limit` non-external calls; the second
-    /// value counts the external calls left out.
+    /// value counts the external calls left out, and those of them whose binding does not
+    /// prove the external target (#1674).
     fn mcp_outgoing_excluding(
         &self,
         symbol_id: &str,
@@ -1928,7 +1932,7 @@ impl EvidenceResponse {
         expected: Option<IndexPin>,
         hint_now: &dyn Fn() -> std::time::Instant,
         required_deadline: std::time::Instant,
-    ) -> Result<Option<(McpOutgoing, usize)>> {
+    ) -> Result<Option<(McpOutgoing, (usize, usize))>> {
         self.mcp_outgoing_policy(
             symbol_id,
             limit,
@@ -1952,7 +1956,7 @@ impl EvidenceResponse {
         required_deadline: std::time::Instant,
         deterministic: bool,
         check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<Option<(McpOutgoing, usize)>> {
+    ) -> Result<Option<(McpOutgoing, (usize, usize))>> {
         use crate::native_records::{DocumentKey, Provenance};
         let selected = self.selected(None)?;
         ensure!(
@@ -1998,16 +2002,24 @@ impl EvidenceResponse {
             ))
         });
         let mut external_omitted = 0;
+        let mut external_unproven = 0;
         if let Some(producer) = exclude_external {
             let semantic =
                 self.mcp_call_semantics(producer, &owner.declaration.document, measured.iter())?;
             let mut index = 0;
             measured.retain(|_| {
-                let external = semantic.call(index).is_some_and(|call| {
+                let call = semantic.call(index);
+                let external = call.is_some_and(|call| {
                     call.binding.resolution == crate::semantic_records::Resolution::External
                 });
                 index += 1;
                 external_omitted += usize::from(external);
+                // #1674: a left-out external call still counts as unproven unless its fresh
+                // binding proves the target, so leaving it out never makes an answer complete.
+                external_unproven += usize::from(
+                    external
+                        && !call.is_some_and(super::semantic_display::CallSemantic::proves_target),
+                );
                 !external
             });
         }
@@ -2396,7 +2408,7 @@ impl EvidenceResponse {
                 calls,
                 has_more,
             },
-            external_omitted,
+            (external_omitted, external_unproven),
         )))
     }
 }
@@ -2431,7 +2443,7 @@ impl EvidenceResponse {
         hint_now: &dyn Fn() -> std::time::Instant,
         required_deadline: std::time::Instant,
     ) -> Result<Option<McpOutgoingWithLines>> {
-        let Some((outgoing, external_omitted)) = self.mcp_outgoing_excluding(
+        let Some((outgoing, (external_omitted, external_unproven))) = self.mcp_outgoing_excluding(
             symbol_id,
             limit,
             exclude_external,
@@ -2445,6 +2457,7 @@ impl EvidenceResponse {
         self.mcp_outgoing_lines(
             outgoing,
             exclude_external.map(|_| external_omitted),
+            external_unproven,
             &mut || Ok(()),
         )
     }
@@ -2477,6 +2490,7 @@ impl EvidenceResponse {
                     has_more: false,
                 },
                 None,
+                0,
                 check,
             )?;
             check()?;
@@ -2495,7 +2509,7 @@ impl EvidenceResponse {
         else {
             return Ok(None);
         };
-        let result = self.mcp_outgoing_lines(outgoing, None, check)?;
+        let result = self.mcp_outgoing_lines(outgoing, None, 0, check)?;
         check()?;
         Ok(result)
     }
@@ -2504,6 +2518,7 @@ impl EvidenceResponse {
         &self,
         outgoing: McpOutgoing,
         external_omitted: Option<usize>,
+        external_unproven: usize,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpOutgoingWithLines>> {
         let selected = self.selected(Some(outgoing.owner.pin))?;
@@ -2583,6 +2598,7 @@ impl EvidenceResponse {
             calls,
             has_more: outgoing.has_more,
             external_omitted,
+            external_unproven,
             unmeasured,
         }))
     }

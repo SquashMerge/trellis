@@ -182,6 +182,7 @@ pub(super) fn with_lines(result: McpOutgoing) -> McpOutgoingWithLines {
         calls,
         has_more: result.has_more,
         external_omitted: None,
+        external_unproven: 0,
         unmeasured: Default::default(),
     }
 }

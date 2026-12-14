@@ -1296,6 +1296,8 @@ fn project_outgoing(
         || outgoing_sites(semantic, 0..count),
         |section| section.whole,
     );
+    // #1674: an external call `compact:true` left out still counts unless proven (#665).
+    let unproven_sites = unproven_sites + result.external_unproven as u64;
     let sites = completeness::Sites {
         relation: completeness::Relation::Callees,
         bound: bound_sites,
