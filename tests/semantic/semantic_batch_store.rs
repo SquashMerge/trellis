@@ -23,7 +23,7 @@ use trellis::{
         descriptor::Descriptor, limits, stage_batch, testing,
     },
     semantic_evidence::{Freshness, Resolution, SemanticPublication},
-    semantic_import::{DestinationMutations, join_staged, rejoin_inventory},
+    semantic_import::{DestinationMutations, RejoinResult, join_staged},
     store::{
         Store,
         topology::{TopologyRoots, WorkspaceIdentity},
@@ -1038,7 +1038,7 @@ impl World {
                 )
             })
             .collect();
-        rejoin_inventory(
+        RejoinResult::with_reference_evidence_for_tests(
             &merged,
             &r1,
             &r1_sources,
@@ -1047,7 +1047,9 @@ impl World {
             producer,
             &basis,
             parsed.producer.position_encoding,
+            &Default::default(),
         )
+        .map(|(result, _)| result)
     }
 }
 
@@ -10625,7 +10627,7 @@ async fn partial_import_calls_mcp(name: &str, session: u64) {
 }
 
 #[test]
-fn witnessed_local_rejoin_preserves_real_partial_import_metadata() {
+fn rust_scope_edit_falls_back_without_losing_real_partial_metadata() {
     let world = partial_calls_mcp_world();
     let before = world
         .store
@@ -10642,7 +10644,13 @@ fn witnessed_local_rejoin_preserves_real_partial_import_metadata() {
     world.work_counts(&counts);
     world.full_oracle(true);
     let work = local_edit(&world, "src/other.rs", "pub fn unrelated() {}\n", &counts);
-    assert_eq!(work["witnessedRejoins"], 1, "{work}");
+    assert_eq!(work["witnessedRejoins"], 0, "{work}");
+    assert_eq!(work["fullFallbacks"], 1, "{work}");
+    assert_eq!(
+        work["fallbackReasons"],
+        json!(["producer reference destination discovery differs"]),
+        "{work}"
+    );
     let after = world
         .store
         .semantic_at(world.store.index_baseline().unwrap())
