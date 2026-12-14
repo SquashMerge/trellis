@@ -918,6 +918,55 @@ fn synthetic_typescript_reference_skips_only_block_intersected_regions() {
 }
 
 #[test]
+fn synthetic_typescript_reference_aliases_share_one_canonical_fact() {
+    const SOURCE: &str = "const target = 1;\nconst rendered = `${target}`;\n";
+    let declaration = SOURCE.find("target").unwrap();
+    let start = SOURCE.rfind("target").unwrap();
+    let span = native::Range {
+        start,
+        end: start + 6,
+    };
+    let (_root, mut artifact, sources, inventory) = admitted_case(
+        "typescript",
+        SOURCE,
+        vec![
+            (declaration, declaration + 6, "local 0", 1),
+            (declaration, declaration + 6, "local 1", 1),
+            (start, start + 6, "local 0", 0),
+            (start, start + 6, "local 1", 0),
+        ],
+        vec![("local 0", 0, vec![]), ("local 1", 0, vec![])],
+    );
+    artifact.references.retain(|row| row.range != span);
+    artifact.capability_reports[0]
+        .families
+        .iter_mut()
+        .find(|family| family.kind == native::MeasurementKind::Reference)
+        .unwrap()
+        .gaps
+        .push(native::MeasurementGap {
+            range: span.clone(),
+            diagnostic: "synthetic_typescript_test_gap".into(),
+        });
+    let (rejoin, evidence) =
+        rejoin_reference_fixture("scip-typescript", &inventory, &artifact, &sources);
+    let [row] = evidence.references.as_slice() else {
+        panic!("both claims must name one fact: {:?}", evidence.references);
+    };
+    let expected = inventory
+        .claims
+        .iter()
+        .filter(|row| row.envelope.raw["symbolRoles"] == 0)
+        .min_by_key(|row| (&row.fact_digest, &row.captured_proof_id))
+        .unwrap();
+    assert_eq!(row.range, span);
+    assert_eq!(row.derived_from.fact_digest, expected.fact_digest);
+    assert_eq!(row.derived_from.provenance_id, expected.captured_proof_id);
+    assert_eq!(rejoin.report["languages"][0]["matched"], 4);
+    assert_eq!(rejoin.report["languages"][0]["unsupported"], 0);
+}
+
+#[test]
 fn duplicate_and_conflicting_authenticated_claims_preserve_raw_proofs() {
     let (_root, native, sources, inventory) = fixture();
     let original = inventory

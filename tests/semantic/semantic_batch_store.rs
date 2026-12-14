@@ -10463,19 +10463,36 @@ fn producer_reference_sql_fault_rolls_back_selection_and_retirement_collects_evi
     ] {
         assert!(count(table) > 0, "{table} did not reach prewrite");
     }
+    let conflict = world
+        .store
+        .publish_semantic_batch_with_fault_for_tests(
+            &joined,
+            admitted.stage_mut(),
+            prior,
+            &leader,
+            &world.cancel,
+            BatchPublishFault::CommitLostBeforeCommit,
+        )
+        .unwrap_err();
+    assert!(
+        format!("{conflict:#}").starts_with("revision conflict"),
+        "{conflict:#}"
+    );
     assert_eq!(world.store.index_baseline().unwrap(), prior);
     assert_eq!(evidence_at(prior), before);
     drop(admitted);
     drop(leader);
 
-    // Give the replacement its own native capture pin. If it captured at
-    // `prior`, the new selection would intentionally keep that pin alive.
+    // Rejoin an edited source before the replacement. The replacement's capture
+    // pin may stay alive, but it must not hold the original payload through a
+    // same-byte projection.
     world.store.set_retention_clock_for_tests(1_001, 1);
-    write_files(
-        &world.root,
-        &[("other.js", "function unrelated() { return 9; }\n")],
-    );
-    world.republish();
+    write_files(&world.root, &[("src/lib.rs", "pub fn target() {}\n")]);
+    world.republish_with_rejoin();
+    let edited = world.store.index_baseline().unwrap();
+    assert_ne!(edited, prior);
+    assert!(evidence_at(edited).references.is_empty());
+    assert!(evidence_at(edited).regions.is_empty());
     let mut replacement = world.fixture().reference("rust-analyzer");
     replacement.artifact("rust", vec![]);
     replacement.exclude("rust", "src/lib.rs", "notRequested");
