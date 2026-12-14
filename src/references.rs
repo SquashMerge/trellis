@@ -2933,13 +2933,25 @@ impl SiteContext<'_> {
         kind: &'static str,
         spelling: String,
         call_id: Option<String>,
+        published: Option<(usize, usize)>,
         work: &mut Work,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Site> {
         let doc = self.doc;
         let before = work.used;
         let candidates = self.declarations.enclosing(start, end, work, check)?;
-        let attribution = Attribution::of(doc, &candidates, work.used - before)?;
+        let (published_start, published_end) = published.unwrap_or((start, end));
+        let published_range = crate::native_evidence::Range {
+            start: published_start,
+            end: published_end,
+        };
+        // Grouping has always used the published evidence range, not the range
+        // used to determine the site owner and role of a `#[path]` import.
+        let attribution = if (published_start, published_end) == (start, end) {
+            Attribution::of(doc, &candidates, work.used - before)?
+        } else {
+            Attribution::at(doc, &self.declarations, Some(&published_range), work, check)?
+        };
         let owner_index = owner(doc, candidates);
         let owner = owner_index.map(|index| &doc.declarations[index]);
         let site_owner = owner.map(|d| {
@@ -3013,8 +3025,9 @@ impl SiteContext<'_> {
             caller_reason,
             owner_syntax_id: owner.map(|d| d.syntax_id.clone()),
             role,
-            range: crate::native_evidence::Range { start, end },
-            lines: (!doc.file.text.is_empty()).then(|| lines_of(&self.newlines, start, end)),
+            range: published_range,
+            lines: (!doc.file.text.is_empty())
+                .then(|| lines_of(&self.newlines, published_start, published_end)),
             relation_kind,
             spelling,
             call_id,
@@ -3117,26 +3130,17 @@ fn prepare_file(
             continue;
         }
         // #1271: a `#[path]` site takes the role of the `mod` item its attribute is on.
-        let attributed = item.attributed;
-        let (start, end) = attributed.unwrap_or((item.start, item.end));
-        let mut site = context.site(
+        let (start, end) = item.attributed.unwrap_or((item.start, item.end));
+        let site = context.site(
             start,
             end,
             item.kind,
             item.spelling.clone(),
             None,
+            item.attributed.map(|_| (item.start, item.end)),
             &mut work,
             check,
         )?;
-        if attributed.is_some() {
-            site.range = crate::native_evidence::Range {
-                start: item.start,
-                end: item.end,
-            };
-            site.lines = site
-                .lines
-                .map(|_| lines_of(&context.newlines, item.start, item.end));
-        }
         // A path reach is structural: no semantic anchor binds it, and it consumes none.
         if rust::reach::is_reach(item.kind) {
             sites.push(PreparedSite {
@@ -3212,6 +3216,7 @@ fn prepare_file(
                 if calls_first { "call" } else { "type" },
                 doc.file.text[anchor.range.start..anchor.range.end].to_owned(),
                 anchor.call_id.clone(),
+                None,
                 &mut work,
                 check,
             )?;

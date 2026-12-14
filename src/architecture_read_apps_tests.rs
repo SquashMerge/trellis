@@ -142,6 +142,78 @@ fn declaration_grouping_uses_complete_indexed_evidence_and_preserves_default() {
 }
 
 #[test]
+fn grouped_explain_attributes_test_path_import_to_the_file() {
+    use serde_json::json;
+
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let source = "crates/app/src/lib.rs";
+    let destination = "spike/helpers.rs";
+    let attribute = r#"#[path = "../../../spike/helpers.rs"]"#;
+    write(
+        root.path(),
+        "Cargo.toml",
+        "[workspace]\nmembers=['crates/app']\n",
+    );
+    write(
+        root.path(),
+        "crates/app/Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        root.path(),
+        source,
+        &format!("{attribute}\n#[cfg(test)]\nmod helpers;\n"),
+    );
+    write(root.path(), destination, "pub fn helper() {}\n");
+    write(
+        root.path(),
+        ".trellis/rules.toml",
+        "version=1\n[layers.core]\norder=1\npaths=['crates/**']\n\
+         [layers.spike]\nproduction=false\norder=0\npaths=['spike/**']\n",
+    );
+    let store = publish(&state, root.path());
+    let response = store.evidence_response().unwrap();
+    let checked = response
+        .architecture_response("check", &json!({}), &mut || Ok(()))
+        .unwrap();
+    let row = checked["testOnly"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["rule"] == "$non_production"
+                && row["target"]["path"] == source
+                && row["destination"]["path"] == destination
+        })
+        .expect("the path import must retain the test role of its mod item");
+    let grouped = response
+        .architecture_response(
+            "explain",
+            &json!({"rule":row["rule"], "target":row["target"],
+                "destination":row["destination"], "groupBy":"declaration"}),
+            &mut || Ok(()),
+        )
+        .unwrap();
+    let row = &grouped["testOnly"][0];
+    assert_eq!(
+        row["evidence"][0]["range"],
+        json!({"start":0,"end":attribute.len()})
+    );
+    let groups = &row["declarationGroups"];
+    assert_eq!(groups["totalGroups"], 1);
+    assert_eq!(groups["referenceCount"], 1);
+    let group = &groups["groups"][0];
+    assert_eq!(group["attribution"], "file");
+    assert_eq!(group["declaration"], serde_json::Value::Null);
+    assert_eq!(group["document"]["path"], source);
+    assert_eq!(
+        group["kindCounts"],
+        json!({"call":0,"type":0,"import":1,"reference":0})
+    );
+}
+
+#[test]
 fn grouped_explain_large_file_fits_the_request_deadline() {
     use serde_json::json;
     use std::time::Instant;
