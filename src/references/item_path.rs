@@ -2,6 +2,7 @@
 //! below its package's root, and whether that lies under a path an access rule selects. This
 //! is name-path evidence, not an API inventory: nothing here claims the item exists.
 use super::KindCounts;
+use super::declaration_owners::OwnerCounts;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -123,10 +124,11 @@ impl PathSelection {
 }
 
 /// How many sites of one edge have one path, by relation kind (#1270).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct PathTally {
     pub(crate) count: usize,
     pub(crate) kinds: KindCounts,
+    pub(crate) owners: OwnerCounts,
 }
 
 /// The sites of one edge to a Rust package under one [`PathSelection`] (#1270): exact counts,
@@ -142,6 +144,8 @@ pub(crate) struct EdgePaths {
     pub(crate) unknown_kinds: Value,
     pub(crate) unknown_sites: Vec<Value>,
     pub(crate) reasons: BTreeSet<&'static str>,
+    /// Counts for the row's winning class: matched when any match, otherwise unknown.
+    pub(crate) owners: OwnerCounts,
 }
 
 /// One edge's path tallies keyed by a shared path, as the edge keeps them.

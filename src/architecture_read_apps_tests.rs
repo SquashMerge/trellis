@@ -142,6 +142,199 @@ fn declaration_grouping_uses_complete_indexed_evidence_and_preserves_default() {
 }
 
 #[test]
+fn grouped_explain_attributes_test_path_import_to_the_file() {
+    use serde_json::json;
+
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let source = "crates/app/src/lib.rs";
+    let destination = "spike/helpers.rs";
+    let attribute = r#"#[path = "../../../spike/helpers.rs"]"#;
+    write(
+        root.path(),
+        "Cargo.toml",
+        "[workspace]\nmembers=['crates/app']\n",
+    );
+    write(
+        root.path(),
+        "crates/app/Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        root.path(),
+        source,
+        &format!("{attribute}\n#[cfg(test)]\nmod helpers;\n"),
+    );
+    write(root.path(), destination, "pub fn helper() {}\n");
+    write(
+        root.path(),
+        ".trellis/rules.toml",
+        "version=1\n[layers.core]\norder=1\npaths=['crates/**']\n\
+         [layers.spike]\nproduction=false\norder=0\npaths=['spike/**']\n",
+    );
+    let store = publish(&state, root.path());
+    let response = store.evidence_response().unwrap();
+    let checked = response
+        .architecture_response("check", &json!({}), &mut || Ok(()))
+        .unwrap();
+    let row = checked["testOnly"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["rule"] == "$non_production"
+                && row["target"]["path"] == source
+                && row["destination"]["path"] == destination
+        })
+        .expect("the path import must retain the test role of its mod item");
+    let grouped = response
+        .architecture_response(
+            "explain",
+            &json!({"rule":row["rule"], "target":row["target"],
+                "destination":row["destination"], "groupBy":"declaration"}),
+            &mut || Ok(()),
+        )
+        .unwrap();
+    let row = &grouped["testOnly"][0];
+    assert_eq!(
+        row["evidence"][0]["range"],
+        json!({"start":0,"end":attribute.len()})
+    );
+    let groups = &row["declarationGroups"];
+    assert_eq!(groups["totalGroups"], 1);
+    assert_eq!(groups["referenceCount"], 1);
+    let group = &groups["groups"][0];
+    assert_eq!(group["attribution"], "file");
+    assert_eq!(group["declaration"], serde_json::Value::Null);
+    assert_eq!(group["document"]["path"], source);
+    assert_eq!(
+        group["kindCounts"],
+        json!({"call":0,"type":0,"import":1,"reference":0})
+    );
+}
+
+#[test]
+fn grouped_explain_large_file_fits_the_request_deadline() {
+    use serde_json::json;
+    use std::time::Instant;
+
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let source_path = "src/store.rs";
+    let destination_path = "src/db.rs";
+    const OWNERS: usize = 128;
+    const TEST_OWNERS: usize = 8;
+    const REFERENCES: usize = 80;
+    let body = "    // Keep this query at the storage boundary for the current operation.\n    crate::db::query();\n"
+        .repeat(REFERENCES);
+    let source: String = (0..OWNERS)
+        .map(|i| {
+            let attribute = if i >= OWNERS - TEST_OWNERS {
+                "#[test]\n"
+            } else {
+                ""
+            };
+            format!("{attribute}fn owner_{i}() {{\n{body}}}\n")
+        })
+        .collect();
+    // Comparable to this repository's src/store.rs, with references past both sample bounds.
+    assert!(source.len() >= 900_000);
+    write(root.path(), source_path, &source);
+    write(root.path(), destination_path, "pub fn query() {}");
+    write(root.path(), "src/lib.rs", "pub mod store;\npub mod db;\n");
+    let rules = "version=1\n[layers.store]\norder=2\npaths=['src/store.rs']\n\
+        [layers.db]\norder=1\npaths=['src/db.rs']\n";
+    let store = publish(&state, root.path());
+    let response = store.evidence_response().unwrap();
+    let pin = response.selected_pin(None).unwrap();
+    let config = crate::rules::parse(rules).unwrap();
+    // The owner builds before the call; the deadline is for answering on its published core.
+    let core = response
+        .architecture_core_at(pin, Some(&config), false, &mut || Ok(()), &|_| {})
+        .unwrap();
+    let parsed = EvidenceResponse::architecture_arguments("check", &json!({})).unwrap();
+    let checked = response
+        .architecture_response_at(
+            "check",
+            &json!({}),
+            &parsed,
+            Some(&config),
+            &core,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    let row = checked["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["target"]["path"] == source_path && row["destination"]["path"] == destination_path
+        })
+        .unwrap();
+    let mut arguments = json!({"rule":"$layers","target":row["target"],
+        "destination":row["destination"],"expectedBasis":pin,"limit":2});
+    let explain = |arguments: &serde_json::Value| {
+        let parsed = EvidenceResponse::architecture_arguments("explain", arguments).unwrap();
+        let deadline = Instant::now() + crate::mcp::CALL_DEADLINE;
+        let mut check = || {
+            ensure!(
+                Instant::now() < deadline,
+                "deadline_exceeded: architecture projection"
+            );
+            Ok(())
+        };
+        let mut answer = response
+            .architecture_response_at(
+                "explain",
+                arguments,
+                &parsed,
+                Some(&config),
+                &core,
+                &mut check,
+            )
+            .unwrap();
+        crate::mcp::architecture::sample_evidence(&mut answer, 2);
+        check().unwrap();
+        answer
+    };
+    let default = explain(&arguments);
+    arguments["groupBy"] = json!("declaration");
+    let mut grouped = explain(&arguments);
+    for (field, first, count) in [
+        ("instances", 0, OWNERS - TEST_OWNERS),
+        ("testOnly", OWNERS - TEST_OWNERS, TEST_OWNERS),
+    ] {
+        let row = grouped[field][0].as_object_mut().unwrap();
+        let summary = row.remove("declarationGroups").unwrap();
+        assert_eq!(summary["totalGroups"], count);
+        assert_eq!(
+            summary["referenceCount"],
+            default[field][0]["referenceCount"]
+        );
+        assert_eq!(summary["referenceCount"], count * REFERENCES);
+        assert_eq!(summary["omittedReferences"], (count - 2) * REFERENCES);
+        let groups = summary["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        for (i, group) in groups.iter().enumerate() {
+            let name = format!("owner_{}", first + i);
+            assert_eq!(group["declaration"]["name"], name);
+            assert_eq!(
+                group["declaration"]["stableLookupKey"],
+                format!("{source_path}::{name}")
+            );
+            assert_eq!(group["referenceCount"], REFERENCES);
+            assert_eq!(
+                group["kindCounts"],
+                json!({"call":REFERENCES,"type":0,"import":0,"reference":0})
+            );
+        }
+    }
+    grouped.as_object_mut().unwrap().remove("groupBy");
+    grouped.as_object_mut().unwrap().remove("page");
+    assert_eq!(grouped, default);
+}
+
+#[test]
 fn declaration_grouping_skips_local_and_field_initializers() {
     use serde_json::json;
 
@@ -424,11 +617,87 @@ fn declaration_grouping_accepts_bracketed_paths_and_reports_bounded_work() {
         grouped["instances"][0]["declarationGroups"]["referenceCount"],
         instance["referenceCount"]
     );
+    let parsed = EvidenceResponse::architecture_arguments("explain", &args).unwrap();
+    let config = response
+        .architecture_config("explain", &parsed)
+        .unwrap()
+        .unwrap();
+    let pin = response.selected_pin(None).unwrap();
+    let core = response
+        .architecture_core_at(pin, Some(&config), false, &mut || Ok(()), &|_| {})
+        .unwrap();
+    // A warm answer needs neither a snapshot reload nor a replay of reference resolution.
+    let warm = {
+        let _read_a = crate::store::ArchitectureByteLimits::set_for_tests(
+            crate::store::ArchitectureByteLimits {
+                stored: 0,
+                ..crate::store::ArchitectureByteLimits::READ_A
+            },
+        );
+        let _sites = crate::references::set_site_limit_for_tests(0);
+        response
+            .architecture_response_at("explain", &args, &parsed, Some(&config), &core, &mut || {
+                Ok(())
+            })
+            .unwrap()
+    };
+    assert_eq!(warm, grouped);
     let _guard = crate::references::set_site_limit_for_tests(0);
     let error = response
         .architecture_response("explain", &args, &mut || Ok(()))
         .unwrap_err();
     assert!(format!("{error:#}").contains("bounded_work"), "{error:#}");
+}
+
+#[test]
+fn declaration_grouping_returns_not_found_for_a_missing_target() {
+    use serde_json::json;
+
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    write(root.path(), "a.js", "import './b.js';");
+    write(root.path(), "b.js", "export function f() {}");
+    write(
+        root.path(),
+        ".trellis/rules.toml",
+        "version=1\n[layers.a]\norder=1\npaths=['*.js']",
+    );
+    let store = publish(&state, root.path());
+    let response = store.evidence_response().unwrap();
+    let checked = response
+        .architecture_response("check", &json!({}), &mut || Ok(()))
+        .unwrap();
+    let row = &checked["instances"][0];
+    assert_eq!(row["target"]["path"], "a.js");
+    let mut target = row["target"].clone();
+    target["path"] = json!("missing.js");
+    let args = json!({"rule":row["rule"],"target":target,
+        "destination":row["destination"],"groupBy":"declaration"});
+    let error = response
+        .architecture_response("explain", &args, &mut || Ok(()))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "not_found: rule instance");
+}
+
+#[test]
+fn declaration_grouping_does_not_read_oversized_source_rows() {
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    write(root.path(), "a.js", "export function f() {}");
+    let store = publish(&state, root.path());
+    let response = store.evidence_response().unwrap();
+    let pin = response.selected_pin(None).unwrap();
+    let _limit =
+        crate::store::ArchitectureByteLimits::set_for_tests(crate::store::ArchitectureByteLimits {
+            document: 0,
+            ..crate::store::ArchitectureByteLimits::READ_A
+        });
+    assert!(
+        response
+            .explanation_document(pin, "a.js", &mut || Ok(()))
+            .unwrap()
+            .is_none()
+    );
 }
 
 fn validate_declaration_group_schema(row: &serde_json::Value) {

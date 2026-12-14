@@ -26,7 +26,7 @@ pub mod output;
 mod parse;
 mod patch;
 mod rules_for;
-pub(crate) use explanation_groups::{attach_declaration_groups, group_declarations};
+pub(crate) use explanation_groups::ExplanationGroups;
 
 pub(crate) use apps::{
     AppAssignment, AppScope, PATH_APPS, UNKNOWN_APP, app_candidates, file_apps, hidden_layer,
@@ -47,7 +47,8 @@ pub(crate) use diff::{DiffSide, diff};
 #[cfg(feature = "test-support")]
 pub use evaluate::evaluate_with_workers;
 pub(crate) use evaluate::{
-    UNJUDGED_CALLS, UNRESOLVED_ENDPOINT_CALLS, evaluate_prepared, evaluate_with_layers, prepare,
+    UNJUDGED_CALLS, UNRESOLVED_ENDPOINT_CALLS, evaluate_prepared, evaluate_prepared_with_groups,
+    evaluate_with_groups, evaluate_with_layers, prepare, project_for_rules_with_groups,
 };
 pub use evaluate::{evaluate, explain, project_for_rules};
 #[cfg(test)]
@@ -893,6 +894,10 @@ pub(crate) struct DocumentRuleRows {
 }
 
 impl RulesBase {
+    pub(crate) fn work_limit(&self) -> usize {
+        self.limit
+    }
+
     /// Set the evaluation's work allowance, for a budget-boundary test.
     #[cfg(test)]
     pub(crate) fn set_limit_for_tests(&mut self, limit: usize) {
@@ -956,6 +961,7 @@ impl RulesBase {
         crate::references::SiteRules {
             calls: self.call_classifier(),
             paths: &self.path_selections,
+            group_path: None,
         }
     }
 

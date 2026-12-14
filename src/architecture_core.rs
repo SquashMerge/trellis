@@ -413,6 +413,7 @@ impl ArchitectureCore {
         parsed: &ArchitectureArguments,
         files: Option<&std::collections::BTreeSet<String>>,
         test_features: &[String],
+        group_path: Option<&str>,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<Projection> {
         self.references.select_classified(
@@ -421,7 +422,10 @@ impl ArchitectureCore {
             files,
             test_features,
             parsed.sample_limit,
-            self.site_rules(),
+            crate::references::SiteRules {
+                group_path,
+                ..self.site_rules()
+            },
             check,
         )
     }
