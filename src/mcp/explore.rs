@@ -133,7 +133,7 @@ pub fn entry() -> Value {
             "aspects":{"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":ASPECTS}},
             "paths":{"type":"array","items":{"type":"string"}},
             "detail":{"type":"string","enum":DETAILS,"default":"compact"},
-            "limit":{"type":"integer","minimum":1,"maximum":50},
+            "limit":{"type":"integer","minimum":1,"maximum":50,"description":"At most 50."},
             "offset":uint,"expectedBasis":basis}),
         &["schemaVersion", "target"],
     );

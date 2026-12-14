@@ -32,6 +32,20 @@ test("the MCP catalog is a valid tools/list result for the MCP SDK", () => {
 
 // These are the default small envelopes; the full catalog above is
 // `trellis mcp --tools all --full-output-schemas`.
+// #1682: the bound keywords an advertised input schema leaves out, outside `not` and `if`.
+const BOUNDS = ["pattern", "minLength", "maxLength", "minimum", "maximum", "exclusiveMinimum",
+  "exclusiveMaximum", "multipleOf", "minItems", "maxItems", "uniqueItems"];
+const boundsOf = (schema, pointer = "", names = false) => {
+  if (Array.isArray(schema)) return schema.flatMap((item, index) => boundsOf(item, `${pointer}/${index}`));
+  if (schema === null || typeof schema !== "object") return [];
+  return Object.entries(schema).flatMap(([key, value]) => {
+    const at = `${pointer}/${key}`;
+    if (names) return boundsOf(value, at);
+    const found = BOUNDS.includes(key) ? [at] : [];
+    if (["not", "if", "const", "enum", "default"].includes(key)) return found;
+    return [...found, ...boundsOf(value, at, key === "properties" || key === "$defs")];
+  });
+};
 const envelopes = JSON.parse(readFileSync(new URL("./fixtures/mcp/catalog-envelope.json", import.meta.url)));
 
 test("the default envelope catalog is a valid tools/list result for the MCP SDK", () => {
@@ -43,9 +57,14 @@ test("the default envelope catalog is a valid tools/list result for the MCP SDK"
   assert.equal(envelopes.length, 15);
   assert.deepEqual(envelopes.map(tool => tool.name), defaults.map(tool => tool.name));
   envelopes.forEach((envelope, index) => {
-    const { outputSchema, ...rest } = envelope;
-    const { outputSchema: full, ...same } = defaults[index];
+    const { outputSchema, inputSchema, ...rest } = envelope;
+    const { outputSchema: full, inputSchema: fullInput, ...same } = defaults[index];
     assert.deepEqual(rest, same, envelope.name);
+    // #1682: the advertised input keeps every property and required field, without bounds.
+    assert.deepEqual(Object.keys(inputSchema.properties), Object.keys(fullInput.properties), envelope.name);
+    assert.deepEqual(inputSchema.required, fullInput.required, envelope.name);
+    assert.deepEqual(boundsOf(inputSchema), [], envelope.name);
+    assert.ok(boundsOf(fullInput).length > 0, envelope.name);
     assert.equal(outputSchema.type, "object", envelope.name);
     const text = JSON.stringify(outputSchema);
     for (const keyword of ["$defs", "$ref", "oneOf", "anyOf", "allOf", "additionalProperties"]) {
@@ -134,7 +153,7 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 66);
+  assert.equal(describe.toolVersion.const, 67);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -777,7 +796,7 @@ test("trellis_endpoints input is closed and its rows are structural evidence", (
 // branches rendered as `unknown`, hiding every parameter, so a tool's selector choice is
 // advertised as `allOf:[{oneOf:[...]}]` instead, which validates the same.
 test("every tool's input renders with its parameters in code mode", () => {
-  for (const tool of [...tools, ...explore]) {
+  for (const tool of [...tools, ...envelopes, ...explore]) {
     const rendered = inputType(tool);
     assert.notEqual(rendered, "unknown", tool.name);
     const required = new Set(tool.inputSchema.required);
@@ -815,11 +834,52 @@ test("a selector choice wrapped in allOf validates as the bare oneOf did", () =>
   }
 });
 
+// #1682: the advertised input schemas leave out patterns and length and range bounds, and the
+// server still enforces them. The Rust test `every_dropped_bound_is_still_enforced` generates,
+// from the full input schemas, valid calls and calls that each break one bound, and checks the
+// server accepts the first and rejects the second (with the code recorded here). The full
+// schema must agree with the server on every case, and the advertised schema must accept
+// every case: it leaves the bounds to the server and never refuses a call the full one allows.
+// A long string of one repeated character is written as `{"$repeat":[character, count]}`.
+const unfold = value => Array.isArray(value) ? value.map(unfold)
+  : value === null || typeof value !== "object" ? value
+  : Array.isArray(value.$repeat) && Object.keys(value).length === 1 ? value.$repeat[0].repeat(value.$repeat[1])
+  : Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, unfold(inner)]));
+const inputCases = unfold(JSON.parse(readFileSync(new URL("./fixtures/mcp/input-cases.json", import.meta.url))));
+test("advertised inputs accept every call the full inputs judge, and the full inputs agree with the server", () => {
+  // The fixture carries each tool's full and advertised input schema; where a catalog fixture
+  // has the tool, they are that fixture's.
+  const { schemas } = inputCases;
+  assert.deepEqual(Object.keys(schemas).sort(), [...tools, ...explore].map(tool => tool.name).sort());
+  for (const tool of tools) assert.deepEqual(schemas[tool.name].full, tool.inputSchema, tool.name);
+  for (const tool of [...envelopes, ...explore]) {
+    assert.deepEqual(schemas[tool.name].advertised, tool.inputSchema, tool.name);
+  }
+  const compiled = Object.fromEntries(Object.entries(schemas).map(([name, { full, advertised }]) =>
+    [name, { full: ajv.compile(full), advertised: ajv.compile(advertised) }]));
+  const full = name => compiled[name].full;
+  const advertised = name => compiled[name].advertised;
+  assert.deepEqual(new Set(inputCases.valid.map(({ tool }) => tool)), new Set(Object.keys(schemas)));
+  for (const { tool, arguments: args } of inputCases.valid) {
+    assert.ok(full(tool)(args), `${tool} full refuses ${JSON.stringify(args)}`);
+    assert.ok(advertised(tool)(args), `${tool} advertised refuses ${JSON.stringify(args)}`);
+  }
+  const broken = new Set();
+  for (const { tool, keyword, pointer, arguments: args, code } of inputCases.invalid) {
+    assert.ok(["invalid_request", "range_too_large"].includes(code), `${tool} ${pointer}: ${code}`);
+    assert.ok(!full(tool)(args), `${tool} full accepts ${pointer}: ${JSON.stringify(args)}`);
+    assert.ok(advertised(tool)(args), `${tool} advertised refuses ${pointer}: ${JSON.stringify(args)}`);
+    broken.add(keyword);
+  }
+  assert.deepEqual([...broken].sort(), ["maxItems", "maxLength", "maximum", "minItems", "minLength", "minimum", "pattern", "uniqueItems"]);
+});
+
 // #1673: what `search({namespace:"trellis"})` returns for the whole default catalog, and for
-// `--tools explore`, in UTF-8 bytes. It was 29,304 and 1,560 bytes at toolVersion 62, and is
-// 18,474 and 1,187 at toolVersion 63.
-const DISCOVERY_BYTES = 18_944;
-const EXPLORE_DISCOVERY_BYTES = 1_280;
+// `--tools explore`, in UTF-8 bytes. It was 29,304 and 1,560 bytes at toolVersion 62, and
+// 18,474 and 1,187 at toolVersion 63 (#1673). #1682 leaves bounds out of the advertised inputs:
+// 18,474 and 1,256 at toolVersion 66, 15,326 and 1,160 at toolVersion 67.
+const DISCOVERY_BYTES = 15_872;
+const EXPLORE_DISCOVERY_BYTES = 1_216;
 test("code-mode discovery of the default and explore catalogs stays small", () => {
   const bytes = catalog => Buffer.byteLength(discovery("trellis", catalog));
   assert.ok(bytes(envelopes) <= DISCOVERY_BYTES, `default discovery is ${bytes(envelopes)} bytes`);

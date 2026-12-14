@@ -25,6 +25,7 @@
             },
             "limit": {
               "default": 20,
+              "description": "At most 50.",
               "maximum": 50,
               "minimum": 1,
               "type": "integer"
@@ -735,7 +736,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 66
+                  "const": 67
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -1065,6 +1066,7 @@
           "type": "object"
         },
         "limit": {
+          "description": "At most 50.",
           "maximum": 50,
           "minimum": 1,
           "type": "integer"
@@ -2208,6 +2210,7 @@
         },
         "limit": {
           "default": 10,
+          "description": "At most 50.",
           "maximum": 50,
           "minimum": 1,
           "type": "integer"
@@ -4920,6 +4923,7 @@
         },
         "limit": {
           "default": 6,
+          "description": "At most 50.",
           "maximum": 50,
           "minimum": 1,
           "type": "integer"
@@ -6835,6 +6839,7 @@
         },
         "limit": {
           "default": 6,
+          "description": "At most 50.",
           "maximum": 50,
           "minimum": 1,
           "type": "integer"
@@ -9226,6 +9231,7 @@
         },
         "depth": {
           "default": 2,
+          "description": "At most 5.",
           "maximum": 5,
           "minimum": 0,
           "type": "integer"
@@ -9256,14 +9262,14 @@
         },
         "maxCalls": {
           "default": 10,
-          "description": "Default 10, or 60 with compact:true.",
+          "description": "Default 10, or 60 with compact:true; at most 500.",
           "maximum": 500,
           "minimum": 0,
           "type": "integer"
         },
         "maxNodes": {
           "default": 8,
-          "description": "Default 8, or 50 with compact:true.",
+          "description": "Default 8, or 50 with compact:true; at most 150.",
           "maximum": 150,
           "minimum": 1,
           "type": "integer"
@@ -11713,6 +11719,7 @@
           "type": "string"
         },
         "depth": {
+          "description": "1 to 32.",
           "maximum": 32,
           "minimum": 1,
           "type": "integer"
@@ -11731,6 +11738,7 @@
         },
         "limit": {
           "default": 5,
+          "description": "At most 50.",
           "maximum": 50,
           "minimum": 1,
           "type": "integer"
@@ -13881,7 +13889,7 @@
         },
         "limit": {
           "default": 20,
-          "description": "Rule instances per page, one evidence entry each.",
+          "description": "Rule instances per page, one evidence entry each; at most 50.",
           "maximum": 50,
           "minimum": 1,
           "type": "integer"
@@ -16792,7 +16800,7 @@
         },
         "limit": {
           "default": 5,
-          "description": "Evidence entries per instance; omittedEvidence counts the rest.",
+          "description": "Evidence entries per instance, at most 50; omittedEvidence counts the rest.",
           "maximum": 50,
           "minimum": 1,
           "type": "integer"
@@ -19958,6 +19966,7 @@
         },
         "limit": {
           "default": 20,
+          "description": "At most 50.",
           "maximum": 50,
           "minimum": 1,
           "type": "integer"
@@ -20643,6 +20652,7 @@
         },
         "limit": {
           "default": 20,
+          "description": "At most 50.",
           "maximum": 50,
           "minimum": 1,
           "type": "integer"
@@ -20654,6 +20664,7 @@
           "type": "integer"
         },
         "patch": {
+          "description": "At most 16384 UTF-8 bytes.",
           "maxLength": 16384,
           "minLength": 1,
           "type": "string"
@@ -21705,6 +21716,7 @@
       "additionalProperties": false,
       "properties": {
         "paths": {
+          "description": "1 to 20 distinct paths.",
           "items": {
             "maxLength": 4096,
             "minLength": 1,
@@ -22632,6 +22644,7 @@
         },
         "limit": {
           "default": 20,
+          "description": "At most 50.",
           "maximum": 50,
           "minimum": 1,
           "type": "integer"

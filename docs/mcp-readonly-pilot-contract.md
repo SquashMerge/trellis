@@ -39,6 +39,7 @@ In modern mode, `tools/list` takes only protocol metadata and returns `{resultTy
 
 *Amended by [#1571: whole-catalog wording follows `tools/list`](amendments/mcp-readonly-pilot-contract/1571-whole-catalog-counts.md#whole-catalog-scope): modern and legacy `tools/list` both return the complete ordered catalog.*
 *Amended by [#1597: make cached range reads opt-in](amendments/mcp-readonly-pilot-contract/1597-default-catalog-without-read-source.md#tool-catalog): `trellis mcp --tools default|all` selects the listed and accepted tools; the default leaves out `trellis_read_source`.*
+*Amended by [#1682: advertised input schemas without bounds](amendments/mcp-readonly-pilot-contract/1682-input-envelope.md): by default each advertised input schema leaves out patterns and length and range bounds, a superset of the validating schema below; the server still validates every call in full.*
 
 *Amended by [#989: ranked callable metrics](amendments/mcp-readonly-pilot-contract/989-ranked-callable-metrics.md).*
 
