@@ -1360,11 +1360,12 @@ impl ParserState<'_> {
     }
 
     fn opaque_gap(&mut self, n: Node<'_>, diagnostic: String) {
+        self.opaque_range(Range::node(n), diagnostic);
+    }
+
+    fn opaque_range(&mut self, range: Range, diagnostic: String) {
         self.opaque_rust = true;
-        self.gaps.push(MeasurementGap {
-            range: Range::node(n),
-            diagnostic,
-        });
+        self.gaps.push(MeasurementGap { range, diagnostic });
     }
 
     /// Measure one allowlisted expression macro in its recorded context (Decision 0019).
@@ -1429,7 +1430,7 @@ impl ParserState<'_> {
         let enclosing = (self.visit_ceiling, self.reserved_until);
         self.visit_ceiling = ceiling;
         self.reserved_until = self.visits + nodes + 16;
-        let measured = self.measure_arguments(&site, arguments);
+        let measured = self.measure_arguments(&site, arguments, end);
         (self.visit_ceiling, self.reserved_until) = enclosing;
         measured?;
         self.measured_macros.insert(
@@ -1439,7 +1440,12 @@ impl ParserState<'_> {
         Ok(true)
     }
 
-    fn measure_arguments(&mut self, site: &MacroSite<'_>, arguments: Node<'_>) -> Result<()> {
+    fn measure_arguments(
+        &mut self,
+        site: &MacroSite<'_>,
+        arguments: Node<'_>,
+        token_tree_end: usize,
+    ) -> Result<()> {
         use crate::native_rust_macros as macros;
         let file = self.file;
         let flags = (site.test, false);
@@ -1455,10 +1461,25 @@ impl ParserState<'_> {
                 &mut Vec::new(),
             )?;
         }
-        let format = match site.form {
-            macros::MacroForm::Arguments { format } => format,
-            macros::MacroForm::Array => None,
-        };
+        if site.form == macros::MacroForm::Matches {
+            self.opaque_range(
+                Range {
+                    start: arguments.end_byte(),
+                    end: token_tree_end - 1,
+                },
+                "opaque Rust matches! pattern and guard skipped".into(),
+            );
+            return self.walk(
+                arguments,
+                owner,
+                ancestry,
+                regions,
+                site.depth + 2,
+                flags,
+                &mut Vec::new(),
+            );
+        }
+        let format = site.form.format_index();
         let mut index = 0;
         let mut cursor = arguments.walk();
         for child in arguments.named_children(&mut cursor) {
