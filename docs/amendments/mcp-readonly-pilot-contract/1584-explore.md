@@ -147,6 +147,8 @@ each row that names it: a shared layer can serve many apps. They appear as the
 | endpoint | Endpoint |
 | source_line | SourceValue with startLine=endLine |
 
+*Amended by [#1684: append a typed references group to declaration call sections](1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
+
 Reference file is the selected source for out, destination for in; support modules/packages
 have no invented owner. SourceValue is `{path,contentHash,startLine,endLine,byteRange,text,evidence}`.
 Rules order is governance by document key, configured dependencies, production users,
@@ -164,6 +166,9 @@ Users are observed incoming edges, never permitted consumers inferred as users.
 
 `SectionMeta={labels:Labels,native:DeclarationNativeMeta|CallNativeMeta|null,
 references:ReferenceMeta|null,rules:RulesMeta|null,endpoints:EndpointMeta|null,source:SourceMeta|null}`.
+
+*Amended by [#1684: keep separate reference coverage and proof metadata in both detail modes](1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
+
 `Labels={warnings:Warning[],semanticStatus:SemanticStatusItem[],partial:boolean,
 truncated:boolean,truncationReason:null|"response_bytes"|"limit"|"callee_text"}`.
 `DeclarationNativeMeta={kind:"declaration",documents:DocumentRef[],coverage:Coverage[],provenance:Provenance[]}`.
@@ -268,6 +273,8 @@ required row/closure is typed failure. Fit frozen facts only, rebuilding all ret
 closure/counts/status/labels each time, never rereading or timing hints.
 Count final JSON-RPC, structuredContent, escaped text summary and LF against65536 bytes;
 summary ≤512 UTF-8 bytes. Ordinary architecture continuation alone is not truncated.
+
+*Amended by [#1684: section offsets page the combined native and reference stream](1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
 Unrequested/not-applicable are not failed partial reads.
 
 *Proposed amendment [#1640: compact Explore sections](1640-explore-compact-sections.md) fits both projections under these same bounds.*

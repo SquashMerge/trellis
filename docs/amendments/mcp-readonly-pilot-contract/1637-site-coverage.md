@@ -29,6 +29,8 @@ per-document states, their counts, `partial:true` on the envelope and the
 
 *Amended by [#1674: completeness per answer, not per document](1674-answer-completeness.md).*
 
+*Amended by [#1684: a recovered producer reference no longer contributes to partiality as an opaque skip](1684-producer-references-in-native-gaps.md#shared-status-and-catalog).*
+
 ## The site summary
 
 Every `LanguageStatus.semantic` (describe `languages`, find and search `scopeCoverage`, and
@@ -63,6 +65,7 @@ searched scope or the answer's items.
   constructs, not measured calls, so they are not part of the partition. An occurrence there,
   a call included, has no native site to anchor to, so it shows here and not under
   `noEvidence`.
+  *Amended by [#1684: count only unrecovered opaque skips](1684-producer-references-in-native-gaps.md#shared-status-and-catalog).*
 - **Describe's partial reasons.** `sites.opaqueSkips` replaces describe's
   `partialReasons.unsupportedOccurrences`, which this amendment removes from describe: it
   would repeat the same counts in the same row. The other `partialReasons` counts and its
@@ -104,6 +107,8 @@ counts, so it is the total `sites` partitions; its meaning is unchanged. `intern
 binding rows at read time, so `trellis status` keeps that per-binding read; the MCP rows do
 not make it. Their `unresolved` (the calls not resolved, external or ambiguous) is
 `sites.unresolved + sites.noEvidence`.
+
+*Amended by [#1684: CLI and HTTP status share the revised settlement counts](1684-producer-references-in-native-gaps.md#shared-status-and-catalog).*
 
 ## Catalog
 

@@ -48,6 +48,8 @@ From the admitted snapshot only, for a selected tuple:
   #576): the whole document, and it matches every probe at line 1. The stored placeholder is
   not the file, which could hold anything.
 
+*Amended by [#1684: subtract proved regions only from the separate reference inventory](1684-producer-references-in-native-gaps.md#reference-coverage).*
+
 The reader takes the documents and the kept documents' recorded gaps in two grouped reads
 per call. Then, one document at a time, it reads only that document's region bytes from the
 captured source in the index, probes them and drops them, so at most one document's source
@@ -77,6 +79,8 @@ Whether unmeasured source could hold a site is conservative:
   declaration hidden in unmeasured source would have but no source spells. So a query that
   could occur in a syntax ID (a substring of `sid:v1:`, or a suffix of it followed by 1-32 hex
   digits) counts every unmeasured region in the searched scope.
+
+*Amended by [#1684: apply name and owner probes separately for references](1684-producer-references-in-native-gaps.md#reference-coverage).*
 
 ## The summary
 
@@ -130,6 +134,8 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
   `implicitCalls`, `procMacros`. The note ends with one fixed sentence that names them.
   `match.limitations` on incoming calls is unchanged. Opaque macros are no longer a blind
   limit: their token trees are probed.
+
+*Amended by [#1684: report reference coverage apart from native call completeness](1684-producer-references-in-native-gaps.md#reference-coverage).*
 
 ## Labels
 

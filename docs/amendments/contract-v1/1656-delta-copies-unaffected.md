@@ -26,6 +26,8 @@ published, and reads trust them (#261).
    delta does not inherit gives presence to, through a definition occurrence or symbol
    information, in its base copy or its delta copy. Discovery reads each claim's raw fact whole.
 
+*Amended by [#1684: require unchanged reference inventory, skip outcome, owner and target dependencies, and destination selection before copying](1684-producer-references-in-native-gaps.md#settlement-and-publication).*
+
 **When nothing is copied.** The delta's join copies nothing when any of these holds:
 - a document the delta does not inherit was admitted under a cap or read as a placeholder at
   either capture, which would change a language-wide fact the settlement reads;
@@ -62,6 +64,8 @@ rows. Unaffected settled documents keep the R1 rule.
 same rule, against the delta's capture N. Its coverage row is the head tuple's. It adds the same
 `w_docs` row and the same report tally as settling it again would. The settlement record supplies
 both, and a copied document's record is its payload's.
+
+*Amended by [#1684: copy producer reference facts and region proof together, or re-settle](1684-producer-references-in-native-gaps.md#settlement-and-publication).*
 
 **The oracle.** The delta's published evidence must equal a full import of the same capture,
 under the [#1416 comparison rule](1416-delta-batches.md), with copying in effect. A delta
