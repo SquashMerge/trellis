@@ -3,11 +3,10 @@
 - **Issue:** [#1674](https://github.com/SquashMerge/trellis/issues/1674)
 - **Owner ruling:** the owner approved [#1674](https://github.com/SquashMerge/trellis/issues/1674) on 2026-12-13: report completeness per answer, scoped to the sites the answer covers, and keep document-level `partial` and `coverageIncomplete` only where a gap affects those sites
 - **Date:** 2026-12-13
-- **Ratification:** proposed, for ratification under the supervisor's delegation (2026-11-08)
+- **Ratification:** Ratified by the supervisor on 2026-12-13 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner-approved #1674 (2026-12-13) with the supervisor-approved design (answer-scoped completeness from native unmeasured regions; semantic partial excluded; call_graph MCP-level only, GraphResult unchanged; references deferred to #1688), as confirmed in Prime's source reviews.
 - **Amends:** [Incoming calls (syntax tier)](../../mcp-readonly-pilot-contract.md#incoming-calls-syntax-tier), [`trellis_find_symbols` (W2)](../../mcp-readonly-pilot-contract.md#trellis_find_symbols-w2), [`trellis_call_graph` (#40)](../../mcp-readonly-pilot-contract.md#trellis_call_graph-40), [Result completeness, bounds and failure precedence](../../mcp-readonly-pilot-contract.md#result-completeness-bounds-and-failure-precedence), [#1584 metadata](1584-explore.md#exact-metadata-and-closure), [#1637 What `partial` means](1637-site-coverage.md#what-partial-means)
 
-`toolVersion` is **66** (previously 62; #1676, #1672 and #1673 take 63 to 65, and
-whichever of these lands later takes main + 1).
+`toolVersion` is **66** (previously 65, #1672 by #1689).
 
 In the 2026-12-13 benchmark, 693 of this repository's 740 Rust documents had a `partial`
 native tuple, nearly all because of opaque macro or attribute token trees, and 667 had a

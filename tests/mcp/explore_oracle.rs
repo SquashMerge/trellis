@@ -5,13 +5,26 @@ use crate::explore_catalog::{Checkout, rows, section, success};
 use serde_json::{Value, json};
 use trellis::mcp::catalog::ToolSet;
 
-/// `data.callers[].{callerDisplayKey,bindingMatch}`, as the callers and impact checks collect.
-fn callers(rows: &[Value]) -> Vec<(Value, Value)> {
+/// Each caller's `(path, line, bindingMatch)`, the callers and impact checks' facts. A compact
+/// Explore row names its own path and line (#1672); an incoming-calls row points into its
+/// `documents` table.
+fn callers(rows: &[Value], documents: Option<&Value>) -> Vec<(Value, Value, Value)> {
     let mut found: Vec<_> = rows
         .iter()
-        .map(|row| (row["callerDisplayKey"].clone(), row["bindingMatch"].clone()))
+        .map(|row| match documents {
+            Some(documents) => (
+                documents[row["doc"].as_u64().unwrap() as usize]["document"]["path"].clone(),
+                row["lines"]["start"].clone(),
+                row["bindingMatch"].clone(),
+            ),
+            None => (
+                row["path"].clone(),
+                row["line"].clone(),
+                row["bindingMatch"].clone(),
+            ),
+        })
         .collect();
-    found.sort_by_key(|pair| pair.0.to_string());
+    found.sort_by_key(|fact| format!("{fact:?}"));
     found
 }
 
@@ -25,10 +38,13 @@ async fn caller_check(target: &str) {
         "trellis_incoming_calls",
         json!({"schemaVersion":1,"lookupKey":target,"limit":50,"compact":true}),
     );
-    let expected = callers(direct["data"]["callers"].as_array().unwrap());
+    let expected = callers(
+        direct["data"]["callers"].as_array().unwrap(),
+        Some(&direct["data"]["documents"]),
+    );
     assert!(!expected.is_empty());
     assert_eq!(
-        callers(&rows(section(&answer, "callers"), "incoming_call")),
+        callers(&rows(section(&answer, "callers"), "incoming_call"), None),
         expected
     );
 }

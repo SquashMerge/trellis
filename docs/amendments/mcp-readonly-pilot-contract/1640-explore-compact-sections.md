@@ -32,6 +32,10 @@ underlying relation. Compact sections retain:
 | Endpoints, handlers and endpoint sites | The structural DTO fields, including method and template, handler and caller locations and keys, client confidence (including `unresolved`), site samples and original totals. |
 | Source | Path, line numbers, byte range, text, evidence tier and freshness; `meta.source` retains the content hash and line bounds. |
 
+*Proposed amendment [#1671: caller lookup keys](1671-lookup-text-module-paths.md#caller-lookup-keys) replaces `callerDisplayKey` with `callerLookupKey` in compact incoming calls.*
+
+*Proposed amendment [#1672: slim compact rows](1672-slim-compact-rows.md) replaces the Declaration, Calls, Membership and References rows and adds section `meta.defaults`.*
+
 Structural locations are `fresh` at the admitted index, not necessarily in the
 working tree, and do not imply semantic proof. Calls retain their effective
 freshness unchanged. Reference and checker rows that aggregate evidence retain
@@ -46,6 +50,8 @@ keep `partialFileCount`. Warnings keep codes and messages without provenance
 references; `semanticStatus` retains pending-language status. Detailed proofs,
 bindings, coverage and provenance tables, document tables and semantic bases
 are full-only.
+
+*Proposed amendment [#1672: compact metadata](1672-slim-compact-rows.md#compact-metadata) gives compact reference limitations as codes.*
 
 ## Failures, partial results, paging and bounds
 

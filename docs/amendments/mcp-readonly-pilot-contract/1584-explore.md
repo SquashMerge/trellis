@@ -52,6 +52,8 @@ not false uniqueness. Selected-key errors are failures, not absence.
 | layer | authored name or complete `app-selector::layer-name` | `{ordinal:UInt,configuration:ConfigDescriptor}` |
 | app | existing name or manifest selector | `{ordinal:UInt,configuration:ConfigDescriptor|null}` |
 
+*Proposed amendment [#1671: Rust module paths](1671-lookup-text-module-paths.md#rust-module-paths) also matches the stable keys a crate-relative Rust module path spells.*
+
 `ConfigDescriptor={path:".trellis/rules.toml",source:"checkout-config",contentHash:Hash}`;
 null means captured absence. Ordinals precede filtering: complete route extraction then
 unmatched clients, effective checker layer entries, authored-then-detected apps.

@@ -46,6 +46,9 @@ pub(super) enum Rows {
     Incoming {
         facts: Box<McpNativeIncoming>,
         semantic: crate::store::McpSemantic,
+        /// Compact rows only: the stable lookup keys of the requested window's callers, by
+        /// syntax ID (#1671).
+        keys: BTreeMap<String, String>,
     },
     Outgoing {
         facts: Box<McpOutgoingWithLines>,
@@ -266,7 +269,11 @@ impl Section {
                     })
                     .collect()
             }
-            Rows::Incoming { facts, semantic } => {
+            Rows::Incoming {
+                facts,
+                semantic,
+                keys,
+            } => {
                 let projected = projection::native::incoming_rows(
                     &facts.relation,
                     semantic,
@@ -293,7 +300,20 @@ impl Section {
                     .into_iter()
                     .flatten()
                     .cloned()
-                    .map(|row| tagged("incoming_call", row))
+                    .map(|mut row| {
+                        if self.compact {
+                            // The caller's stable key, or its syntax ID without one: either
+                            // is an Explore symbol target (#1671). It replaces the display
+                            // key, so a compact row stays no larger than before.
+                            let owner = row["ownerSyntaxId"].as_str().unwrap_or_default();
+                            let key = json!(keys.get(owner).map_or(owner, String::as_str));
+                            if let Some(fields) = row.as_object_mut() {
+                                fields.remove("callerDisplayKey");
+                                fields.insert("callerLookupKey".to_owned(), key);
+                            }
+                        }
+                        tagged("incoming_call", row)
+                    })
                     .collect()
             }
             Rows::Outgoing { facts, semantic } => {
@@ -736,6 +756,7 @@ mod tests {
             rows: Rows::Incoming {
                 facts: Box::new(facts),
                 semantic,
+                keys: BTreeMap::new(),
             },
             meta: meta(),
             compact: false,
@@ -802,6 +823,7 @@ mod tests {
                 rows: Rows::Incoming {
                     facts: Box::new(facts),
                     semantic,
+                    keys: BTreeMap::new(),
                 },
                 meta: meta(),
                 compact: false,

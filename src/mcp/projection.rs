@@ -1529,14 +1529,17 @@ fn clip_edge_spellings(result: &mut Value) {
 /// The advertised `calleeTextBytes` cap on exported callee text.
 const CALLEE_TEXT_BYTES: usize = 1024;
 
-/// #665 compact graph: keep the graph (node keys, names, kinds, roles, paths and ranges; edge
-/// endpoints, call sites, visits, boundaries and binding resolutions), frontiers, omissions,
+/// #665 compact graph: keep the graph (node keys, names, kinds, roles and paths; edge
+/// endpoints, call spellings, visits, boundaries and binding resolutions), frontiers, omissions,
 /// hints, warnings and completeness, and drop the proof detail: `semanticBases`, the
 /// result's `coverage`, `provenance` and `projectedProvenance`, each edge's `binding`
-/// (replaced by its `resolution`, null without one), each node declaration's header, ancestors, key, name
-/// range, revision and proof, and each call's document, revision, regions and proof.
+/// (replaced by its `resolution`, null without one), each node declaration's header,
+/// ancestors, keys, ranges, revision and proof, and each call's ID, owner, ordinal, ranges,
+/// document, revision, regions and proof.
 /// #715: each node declaration adds its `stableLookupKey` from `node_keys` (null without
 /// one), the durable handle for follow-up calls.
+/// #1672: a node's document becomes its `path`, and each field in [`GRAPH_DEFAULTS`] takes
+/// its most common value once in `result.defaults`, left out of the rows that have it.
 fn compact_graph(data: &mut Value, node_keys: &std::collections::BTreeMap<String, String>) {
     if let Some(fields) = data.as_object_mut() {
         fields.remove("semanticBases");
@@ -1552,12 +1555,19 @@ fn compact_graph(data: &mut Value, node_keys: &std::collections::BTreeMap<String
             for field in [
                 "ancestors",
                 "key",
+                "lookupKey",
                 "nameRange",
+                "range",
                 "header",
                 "revisionId",
                 "provenanceId",
             ] {
                 declaration.remove(field);
+            }
+            if let Some(document) = declaration.remove("document") {
+                for field in ["path", "sourceSetId", "language"] {
+                    declaration.insert(field.into(), document[field].clone());
+                }
             }
             let key = declaration
                 .get("syntaxId")
@@ -1568,9 +1578,7 @@ fn compact_graph(data: &mut Value, node_keys: &std::collections::BTreeMap<String
     }
     for edge in result["edges"].as_array_mut().into_iter().flatten() {
         if let Some(call) = edge["call"].as_object_mut() {
-            for field in ["document", "revisionId", "regionIds", "provenanceId"] {
-                call.remove(field);
-            }
+            call.retain(|field, _| matches!(field.as_str(), "spelling" | "spellingTruncated"));
         }
         if let Some(fields) = edge.as_object_mut() {
             let resolution = fields
@@ -1578,7 +1586,92 @@ fn compact_graph(data: &mut Value, node_keys: &std::collections::BTreeMap<String
                 .and_then(|binding| binding.get("resolution").cloned())
                 .unwrap_or(Value::Null);
             fields.insert("resolution".into(), resolution);
+            // Absent freshness is null, so a hoisted default never stands for absence.
+            for field in ["effectiveFreshness", "historicalFreshness"] {
+                fields.entry(field).or_insert(Value::Null);
+            }
         }
+    }
+    let mut defaults = serde_json::Map::new();
+    let (nodes, edges) = GRAPH_DEFAULTS;
+    hoist_defaults(
+        result["nodes"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .filter_map(|node| node["declaration"].as_object_mut())
+            .collect(),
+        nodes,
+        &mut defaults,
+    );
+    hoist_defaults(
+        result["edges"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object_mut)
+            .collect(),
+        edges,
+        &mut defaults,
+    );
+    result["defaults"] = Value::Object(defaults);
+}
+
+/// Compact call-graph fields (#1672) written once in `result.defaults`: node declaration
+/// fields, then edge fields. Every node or edge carries each before hoisting.
+const GRAPH_DEFAULTS: (&[&str], &[&str]) = (
+    &["sourceSetId", "language", "role", "kind"],
+    &[
+        "boundaryReason",
+        "callSiteCount",
+        "effectiveFreshness",
+        "historicalFreshness",
+    ],
+);
+
+/// #1672: write each field's most common value among `objects` once in `defaults` (the
+/// first such value on a tie) and leave it out of the objects that carry it, when at least
+/// two objects share it. A field already in `defaults` keeps that value. A field defaults
+/// only when every object carries it, so an absent field always reads as the default and a
+/// reader never adds a field the object's type does not have.
+pub(super) fn hoist_defaults(
+    mut objects: Vec<&mut serde_json::Map<String, Value>>,
+    fields: &[&str],
+    defaults: &mut serde_json::Map<String, Value>,
+) {
+    for field in fields {
+        if objects.iter().any(|object| !object.contains_key(*field)) {
+            continue;
+        }
+        let value = match defaults.get(*field) {
+            Some(value) => value.clone(),
+            None => {
+                let mut counts: Vec<(&Value, usize)> = Vec::new();
+                for value in objects.iter().filter_map(|object| object.get(*field)) {
+                    match counts.iter_mut().find(|(seen, _)| *seen == value) {
+                        Some((_, count)) => *count += 1,
+                        None => counts.push((value, 1)),
+                    }
+                }
+                let Some(most) = counts.iter().map(|(_, count)| *count).max() else {
+                    continue;
+                };
+                // One object alone gains nothing from a shared value.
+                if most < 2 {
+                    continue;
+                }
+                let Some((value, _)) = counts.into_iter().find(|(_, count)| *count == most) else {
+                    continue;
+                };
+                value.clone()
+            }
+        };
+        for object in &mut objects {
+            if object.get(*field) == Some(&value) {
+                object.remove(*field);
+            }
+        }
+        defaults.insert((*field).to_owned(), value);
     }
 }
 

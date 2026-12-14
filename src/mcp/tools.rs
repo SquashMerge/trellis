@@ -2,6 +2,7 @@
 use super::{IdentityError, OpenedWorkspace, wire};
 use crate::daemon::registry::SelectionError;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 const TOOLS: [&str; 16] = super::catalog::NAMES;
 #[derive(Debug)]
@@ -114,14 +115,51 @@ fn valid_path(s: &str) -> bool {
         && s.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 /// A failed argument validation (#769): its typed code and, for `invalid_request`, the
-/// static server-authored message that names the failing field and the shape it expects.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// server-authored message that names the failing field and the shape it expects.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rejection {
     pub code: &'static str,
-    pub message: Option<&'static str>,
+    pub message: Option<Cow<'static, str>>,
 }
-/// The message of an argument naming no field this tool accepts.
+/// The message of an argument naming no field this tool accepts, before the field (#1673).
 const UNKNOWN_FIELD: &str = "Invalid tool arguments: a field is not in this tool's inputSchema";
+/// At most this many bytes of an unknown field's name, escaped and with any `…`, are quoted
+/// back (#1673).
+const UNKNOWN_FIELD_NAME_BYTES: usize = 64;
+/// One character of an unknown field's name as it is quoted: JSON's escapes, and `\uXXXX`
+/// for the controls JSON leaves literal (DEL and the C1 range), so no control character
+/// reaches the message.
+fn quoted_char(c: char) -> String {
+    if matches!(c, '\u{7f}'..='\u{9f}') {
+        return format!("\\u{:04x}", u32::from(c));
+    }
+    let escaped = serde_json::to_string(&c.to_string()).expect("a string serializes");
+    escaped[1..escaped.len() - 1].to_owned()
+}
+/// An unknown field's message names it and lists the fields the tool accepts (#1673), so a
+/// caller that guessed a field can correct the call. The name is caller text: it is escaped
+/// by [`quoted_char`] and, with the `…` that marks a cut, kept within
+/// [`UNKNOWN_FIELD_NAME_BYTES`], cut between characters.
+fn unknown_field(field: &str, accepted: &[&str]) -> String {
+    const MARK: &str = "…";
+    let pieces: Vec<String> = field.chars().map(quoted_char).collect();
+    let mut quoted = String::new();
+    if pieces.iter().map(String::len).sum::<usize>() <= UNKNOWN_FIELD_NAME_BYTES {
+        quoted = pieces.concat();
+    } else {
+        for piece in &pieces {
+            if quoted.len() + piece.len() + MARK.len() > UNKNOWN_FIELD_NAME_BYTES {
+                break;
+            }
+            quoted.push_str(piece);
+        }
+        quoted.push_str(MARK);
+    }
+    format!(
+        "Invalid tool arguments: field \"{quoted}\" is not in this tool's inputSchema; accepted: {}",
+        accepted.join(", ")
+    )
+}
 type Args = serde_json::Map<String, Value>;
 /// How a successful result is counted in its text summary: the count and its plural noun.
 enum Summary {
@@ -722,7 +760,7 @@ impl Reject<'_> {
     fn bad(&self, field: &str) -> Rejection {
         Rejection {
             code: "invalid_request",
-            message: Some(field_message(self.name, field)),
+            message: Some(Cow::Borrowed(field_message(self.name, field))),
         }
     }
     /// An object field that arrived as a string says so (#769).
@@ -759,8 +797,11 @@ pub fn check(name: &str, args: Option<&Value>) -> Result<(), Rejection> {
         return Err(r.bad("arguments"));
     };
     // An unknown field fails even once a missing one is added, so it is named first.
-    if !o.keys().all(|key| spec.fields.contains(&key.as_str())) {
-        return Err(r.bad(""));
+    if let Some(unknown) = o.keys().find(|key| !spec.fields.contains(&key.as_str())) {
+        return Err(Rejection {
+            code: "invalid_request",
+            message: Some(Cow::Owned(unknown_field(unknown, spec.fields))),
+        });
     }
     if let Some(missing) = spec.required.iter().find(|field| !o.contains_key(**field)) {
         return Err(r.bad(missing));
@@ -853,7 +894,7 @@ fn metrics_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
             message if message.starts_with("invalid continuation:") => {
                 return Rejection {
                     code: "invalid_request",
-                    message: Some("A nonzero `offset` needs `expectedBasis`: pass the first page's `evidenceBasis`."),
+                    message: Some(Cow::Borrowed("A nonzero `offset` needs `expectedBasis`: pass the first page's `evidenceBasis`.")),
                 };
             }
             _ => "scope",
@@ -1370,6 +1411,64 @@ pub fn resolved_root_changed(
         modern,
     )
 }
+/// The text summary bound, in UTF-8 bytes.
+pub(crate) const SUMMARY_BYTES: usize = 512;
+
+/// A failure's text summary. A client that surfaces only the text of a failed call (code
+/// mode drops its `structuredContent`, #1671) still gets the lookup guidance: as many
+/// leading `error.candidates` as fit, then `error.alternative`, each as the
+/// `{"kind","target"}` object the envelope carries, within [`SUMMARY_BYTES`].
+fn failure_text(name: &str, error: &Value) -> String {
+    let mut text = format!(
+        "{name} failed: {}: {}",
+        error["code"].as_str().expect("typed failure code"),
+        error["message"]
+            .as_str()
+            .expect("sanitized failure message")
+    );
+    let alternative = error
+        .get("alternative")
+        .map(|alternative| format!("; alternative (kind, target): {alternative}"))
+        .filter(|alternative| text.len() + alternative.len() <= SUMMARY_BYTES)
+        .unwrap_or_default();
+    let candidates: Vec<String> = error["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(Value::to_string)
+        .collect();
+    let line = |shown: usize| {
+        let more = candidates.len() - shown;
+        let more = if more == 0 {
+            String::new()
+        } else {
+            format!(" (+{more} more in structuredContent)")
+        };
+        format!(
+            "; candidates (kind, target): {}{more}",
+            candidates[..shown].join(", ")
+        )
+    };
+    // Candidates are ranked, so keep the longest prefix that fits. When not even the first
+    // fits, still say how many there are rather than cutting a selector.
+    if let Some(shown) = (1..=candidates.len())
+        .rev()
+        .find(|&shown| text.len() + line(shown).len() + alternative.len() <= SUMMARY_BYTES)
+    {
+        text.push_str(&line(shown));
+    } else if !candidates.is_empty() {
+        let count = match candidates.len() {
+            1 => "; 1 candidate omitted (see structuredContent)".to_owned(),
+            count => format!("; {count} candidates omitted (see structuredContent)"),
+        };
+        if text.len() + count.len() + alternative.len() <= SUMMARY_BYTES {
+            text.push_str(&count);
+        }
+    }
+    text.push_str(&alternative);
+    text
+}
+
 /// Keep the full, schema-valid envelope in structuredContent. Text is only a
 /// bounded display summary, not a second JSON representation of the evidence.
 pub fn result(name: &str, envelope: Value, modern: bool) -> Value {
@@ -1378,15 +1477,7 @@ pub fn result(name: &str, envelope: Value, modern: bool) -> Value {
     }
     let error = envelope.get("error").is_some();
     let text = if error {
-        format!(
-            "{name} failed: {}: {}",
-            envelope["error"]["code"]
-                .as_str()
-                .expect("typed failure code"),
-            envelope["error"]["message"]
-                .as_str()
-                .expect("sanitized failure message")
-        )
+        failure_text(name, &envelope["error"])
     } else {
         let (count, items) = if let Some(candidates) = envelope["data"]["candidates"]
             .as_array()
@@ -1432,7 +1523,10 @@ pub fn result(name: &str, envelope: Value, modern: bool) -> Value {
     } else {
         text
     };
-    assert!(text.len() <= 512, "tool summary exceeds 512 UTF-8 bytes");
+    assert!(
+        text.len() <= SUMMARY_BYTES,
+        "tool summary exceeds 512 UTF-8 bytes"
+    );
     let mut value = json!({"isError":error,"structuredContent":envelope,
         "content":[{"type":"text","text":text}]});
     if modern {

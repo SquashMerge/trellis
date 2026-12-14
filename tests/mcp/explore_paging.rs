@@ -4,12 +4,12 @@ use crate::explore_catalog::{Checkout, Session, section, success};
 use serde_json::{Value, json};
 use trellis::mcp::catalog::ToolSet;
 
-/// A page's rows with each section-local document reference replaced by its document, so
-/// rows from different pages compare.
+/// A page's rows with each section-local document reference replaced by its document, and
+/// the page's compact defaults written back (#1672), so rows from different pages compare.
 fn page_rows(answer: &Value, aspect: &str) -> Vec<Value> {
     let section = section(answer, aspect);
     let documents = &section["meta"]["native"]["documents"];
-    let mut rows = section["rows"].as_array().unwrap().clone();
+    let mut rows = crate::explore_catalog::expanded_rows(section);
     for row in &mut rows {
         if let Some(doc) = row["row"]["value"]["doc"].as_u64() {
             let mut document = documents[doc as usize].clone();

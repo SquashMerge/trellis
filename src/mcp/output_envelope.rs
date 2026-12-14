@@ -2,9 +2,11 @@
 //!
 //! Code-mode MCP clients turn each `outputSchema` into a type the model reads, so the full,
 //! closed schemas cost model context. By default `tools/list` advertises an open envelope
-//! derived from the full schema instead: the shared top-level fields, typed loosely, and
-//! `data` with its top-level keys typed loosely. It has no `$defs`, `$ref`, `oneOf` or
-//! nested row schemas, and it accepts every instance the full schema accepts. Each loose
+//! derived from the full schema instead: the shared top-level fields, `data` included, each
+//! typed loosely. It does not describe `data`'s keys (#1673, owner ruling 2026-12-13): OpenCode
+//! code mode renders them into every discovery result, and the full schemas and the contract
+//! hold them. It has no `$defs`, `$ref`, `oneOf` or nested schemas, and it accepts every
+//! instance the full schema accepts. Each loose
 //! type is the union of the JSON types the full schema allows there; where that can't be
 //! read from `type`, `const`, `enum`, a local `$ref`, `oneOf` or `anyOf`, it is any value.
 //! The full schemas stay in `catalog::entries()` (`trellis mcp --full-output-schemas`).
@@ -55,12 +57,7 @@ pub fn envelope(full: &Value) -> Value {
         let Some(found) = top.keys.get(field) else {
             continue;
         };
-        let loose = if field == "data" {
-            schema.data(found)
-        } else {
-            schema.loose(found)
-        };
-        properties.insert(field.to_owned(), loose);
+        properties.insert(field.to_owned(), schema.loose(found));
     }
     json!({"type":"object","properties":properties})
 }
@@ -236,18 +233,6 @@ impl<'a> Schema<'a> {
         }
         loose
     }
-
-    /// `data`: its loose type, with each top-level key of an object typed loosely.
-    fn data(&self, schemas: &[&'a Value]) -> Value {
-        let mut data = self.loose(schemas);
-        let keys = self.properties(schemas, 0).keys;
-        let properties: Map<String, Value> = keys
-            .iter()
-            .map(|(name, found)| ((*name).to_owned(), self.loose(found)))
-            .collect();
-        data["properties"] = Value::Object(properties);
-        data
-    }
 }
 
 fn branches(object: &Map<String, Value>) -> Option<&Vec<Value>> {
@@ -332,15 +317,45 @@ mod tests {
                 "evidenceBasis":{"type":["null","object"]},
                 "partial":{"type":"boolean"},
                 "truncated":{"type":"boolean"},
-                "data":{"type":"object","properties":{
-                    "rows":{"type":"array","items":{"type":"object"}},
-                    "names":{"type":"array","items":{"type":"string"}},
-                    "count":{"type":"integer"},
-                    "ratio":{"type":"number"},
-                    "tag":{"type":["null","integer","string"]},
-                    "page":{"type":["null","object"]}}},
+                "data":{"type":"object"},
                 "error":{"type":"object"}}})
         );
+    }
+
+    /// Each named field is the union of the JSON types its schemas allow, read through
+    /// `const`, `enum`, local `$ref`s, `oneOf` and `anyOf`, with `items` for an array.
+    #[test]
+    fn loose_types_are_the_union_of_the_allowed_types() {
+        let defs = json!({"UInt":{"type":"integer","minimum":0},
+            "Row":{"type":"object","properties":{"name":{"type":"string"}}}});
+        let schema = Schema {
+            defs: defs.as_object(),
+        };
+        for (full, loose) in [
+            (
+                json!({"type":"array","items":{"$ref":"#/$defs/Row"}}),
+                json!({"type":"array","items":{"type":"object"}}),
+            ),
+            (
+                json!({"type":"array","items":{"enum":["x","y"]}}),
+                json!({"type":"array","items":{"type":"string"}}),
+            ),
+            (json!({"$ref":"#/$defs/UInt"}), json!({"type":"integer"})),
+            (
+                json!({"oneOf":[{"type":"number"},{"$ref":"#/$defs/UInt"}]}),
+                json!({"type":"number"}),
+            ),
+            (
+                json!({"enum":["one",2,null]}),
+                json!({"type":["null","integer","string"]}),
+            ),
+            (
+                json!({"type":["object","null"]}),
+                json!({"type":["null","object"]}),
+            ),
+        ] {
+            assert_eq!(schema.loose(&[&full]), loose, "{full}");
+        }
     }
 
     /// Wherever the full schema could allow a value the envelope can't type, the envelope
@@ -349,38 +364,33 @@ mod tests {
     fn what_cannot_be_typed_is_any_value() {
         let full = json!({"type":"object","oneOf":[
             {"type":"object","additionalProperties":false,"properties":{
-                "data":{"type":"object","additionalProperties":false,"properties":{
-                    "both":{"type":"string"},
-                    "tuple":{"type":"array","prefixItems":[{"type":"string"}],
-                        "items":{"type":"integer"}},
-                    "remote":{"$ref":"https://example.com/schema"},
-                    "all":{"allOf":[{"type":"string"}]}}}}},
-            {"type":"object","properties":{
-                "data":{"type":"object","properties":{"other":{"type":"boolean"}}}}}]});
+                "partial":{"type":"string"},
+                "truncated":{"type":"array","prefixItems":[{"type":"string"}],
+                    "items":{"type":"integer"}},
+                "requestId":{"$ref":"https://example.com/schema"},
+                "catchingUp":{"allOf":[{"type":"string"}]}}},
+            {"type":"object","properties":{"error":{"type":"boolean"}}}]});
         assert_eq!(
             envelope(&full),
             json!({"type":"object","properties":{
-                "data":{"type":"object","properties":{
-                    "both":{},
-                    "tuple":{},
-                    "remote":{},
-                    "all":{},
-                    "other":{"type":"boolean"}}}}})
+                "requestId":{},
+                "catchingUp":{},
+                "partial":{},
+                "truncated":{},
+                "error":{"type":"boolean"}}})
         );
-        // Closed on both sides, a key one alternative lacks keeps the other's type.
+        // Closed on both sides, a field one alternative lacks keeps the other's type.
         let closed = json!({"type":"object","oneOf":[
             {"type":"object","additionalProperties":false,"properties":{
-                "data":{"type":"object","additionalProperties":false,"properties":{
-                    "tuple":{"type":"array","prefixItems":[{"type":"string"}]}}}}},
+                "truncated":{"type":"array","prefixItems":[{"type":"string"}]}}},
             {"type":"object","additionalProperties":false,"properties":{
                 "data":{"anyOf":[{"type":"null"},{"type":"object","additionalProperties":false,
                     "properties":{"items":{"type":"array"}}}]}}}]});
         assert_eq!(
             envelope(&closed),
             json!({"type":"object","properties":{
-                "data":{"type":["null","object"],"properties":{
-                    "tuple":{"type":"array"},
-                    "items":{"type":"array"}}}}})
+                "truncated":{"type":"array"},
+                "data":{"type":["null","object"]}}})
         );
     }
 
@@ -404,10 +414,8 @@ mod tests {
             let advertised = envelope(&tool["outputSchema"]);
             flat(&advertised);
             assert_eq!(advertised["type"], "object");
-            let data = advertised["properties"]["data"]["properties"]
-                .as_object()
-                .unwrap();
-            assert!(!data.is_empty(), "{}", tool["name"]);
+            // #1673: `data` is typed, and its keys are left to the full schema.
+            assert_eq!(advertised["properties"]["data"], json!({"type":"object"}));
             for field in ["schemaVersion", "requestId", "error"] {
                 assert!(
                     advertised["properties"].get(field).is_some(),

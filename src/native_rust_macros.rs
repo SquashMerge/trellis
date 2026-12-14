@@ -1,12 +1,12 @@
 //! Allowlisted Rust expression macros measured as expressions (Decision 0019, #519).
 //!
 //! The native walk otherwise treats a Rust macro token tree as opaque source. For the
-//! allowlisted standard and `anyhow` macros below, it re-parses the token tree's own bytes as
+//! allowlisted macros below, it re-parses the token tree's own bytes as
 //! a call argument list (or, for `vec!`, an array expression) and measures the arguments with
 //! the ordinary rules. The re-parse reads only the token tree's bytes, at their exact offsets in
 //! the original document, through tree-sitter included ranges. A fixed wrapper occupies bytes
 //! `0..prefix.len()` and one byte after the token tree, so every measured node's byte range is
-//! already a range of the original document. Anything that does not parse cleanly stays opaque.
+//! already a range of the original document. Only clean expression syntax is measured.
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
@@ -19,15 +19,29 @@ use crate::native_evidence::{CapabilityReport, Range};
 pub(crate) enum MacroForm {
     /// Comma-separated expressions; `format` is the argument index of the format string.
     Arguments { format: Option<usize> },
+    /// A format argument list without structured logging fields or metadata.
+    Event,
+    /// Only the scrutinee of `matches!(expression, pattern if guard)`.
+    Matches,
     /// `vec![a, b]` or `vec![x; n]`.
     Array,
+}
+
+impl MacroForm {
+    pub(crate) fn format_index(self) -> Option<usize> {
+        match self {
+            Self::Arguments { format } => format,
+            Self::Event => Some(0),
+            Self::Matches | Self::Array => None,
+        }
+    }
 }
 
 const ARGUMENTS_PREFIX: &[u8] = b"fn a(){b";
 const ARRAY_PREFIX: &[u8] = b"fn a(){";
 const SUFFIX: &[u8] = b"}";
 
-/// The allowlist. A bare name, or a `std`/`core`/`alloc` (`anyhow` for its macros) path.
+/// The allowlist. A bare name, or a path starting with the macro's allowlisted crate.
 pub(crate) fn expression_macro(n: Node<'_>, text: &str) -> Option<MacroForm> {
     let path = n.child_by_field_name("macro")?;
     if !matches!(path.kind(), "identifier" | "scoped_identifier") {
@@ -39,10 +53,12 @@ pub(crate) fn expression_macro(n: Node<'_>, text: &str) -> Option<MacroForm> {
     let prefix = (!prefix.is_empty()).then_some(prefix);
     let std = prefix.is_none_or(|p| matches!(p, ["std" | "core" | "alloc"]));
     let anyhow = prefix.is_none_or(|p| matches!(p, ["anyhow"]));
+    let event = prefix.is_none_or(|p| matches!(p, ["tracing" | "log"]));
     let name = *name;
     let format = |index| Some(MacroForm::Arguments { format: index });
     match name {
         "vec" if std => Some(MacroForm::Array),
+        "matches" if std => Some(MacroForm::Matches),
         "dbg" if std => format(None),
         "format" | "format_args" | "print" | "println" | "eprint" | "eprintln" | "panic"
         | "unreachable" | "todo"
@@ -54,6 +70,7 @@ pub(crate) fn expression_macro(n: Node<'_>, text: &str) -> Option<MacroForm> {
         "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" if std => format(Some(2)),
         "ensure" if anyhow => format(Some(1)),
         "bail" | "anyhow" if anyhow => format(Some(0)),
+        "trace" | "debug" | "info" | "warn" | "error" if event => Some(MacroForm::Event),
         _ => None,
     }
 }
@@ -116,8 +133,8 @@ pub(crate) fn parse(
     stop: &mut dyn FnMut() -> bool,
 ) -> Option<Tree> {
     let (prefix, open, close): (&[u8], &[u8], &[u8]) = match form {
-        MacroForm::Arguments { .. } => (ARGUMENTS_PREFIX, b"(", b")"),
         MacroForm::Array => (ARRAY_PREFIX, b"[", b"]"),
+        _ => (ARGUMENTS_PREFIX, b"(", b")"),
     };
     if end < start + 2 || start < prefix.len() || end > text.len() {
         return None;
@@ -175,8 +192,7 @@ pub(crate) fn parse(
     tree
 }
 
-/// The re-parsed argument list or array, exactly at the token tree's range, from an
-/// error-free tree. Any recovery anywhere keeps the macro opaque, with no partial guessing.
+/// The measurable subtree of the re-parse. The list or array must exactly span the token tree.
 pub(crate) fn arguments(
     tree: &Tree,
     form: MacroForm,
@@ -184,16 +200,55 @@ pub(crate) fn arguments(
     end: usize,
 ) -> Option<Node<'_>> {
     let root = tree.root_node();
-    if root.has_error() {
+    if form != MacroForm::Matches && root.has_error() {
         return None;
     }
     let node = root.descendant_for_byte_range(start, end)?;
     let expected = match form {
-        MacroForm::Arguments { .. } => "arguments",
         MacroForm::Array => "array_expression",
+        _ => "arguments",
     };
-    (node.kind() == expected && node.start_byte() == start && node.end_byte() == end)
-        .then_some(node)
+    if node.kind() != expected || node.start_byte() != start || node.end_byte() != end {
+        return None;
+    }
+    match form {
+        MacroForm::Event => {
+            let mut cursor = node.walk();
+            let first = node.named_children(&mut cursor).find(|&n| !comment(n))?;
+            // A leading field (even `key = value` or a braced field list) can parse
+            // as an expression. Require a format string or one supplied by another macro.
+            matches!(
+                first.kind(),
+                "string_literal" | "raw_string_literal" | "macro_invocation"
+            )
+            .then_some(node)
+        }
+        MacroForm::Matches => scrutinee(node),
+        _ => Some(node),
+    }
+}
+
+fn comment(node: Node<'_>) -> bool {
+    matches!(node.kind(), "line_comment" | "block_comment")
+}
+
+fn scrutinee(arguments: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = arguments.walk();
+    let mut children = arguments.children(&mut cursor).filter(|&n| !comment(n));
+    let open = children.next()?;
+    let expression = children.next()?;
+    let comma = children.next()?;
+    // A clean first expression and a real argument separator prove the scrutinee,
+    // even if the parser recovers in the pattern or guard after the comma.
+    (open.kind() == "("
+        && !open.is_missing()
+        && expression.is_named()
+        && !expression.is_missing()
+        && !expression.has_error()
+        && comma.kind() == ","
+        && !comma.is_missing()
+        && !matches!(children.next()?.kind(), ")" | ","))
+    .then_some(expression)
 }
 
 /// One allowlisted macro's re-parse, which [`arguments`] accepted.
@@ -216,6 +271,14 @@ impl Expansion {
 
     pub(crate) fn arguments(&self) -> Option<Node<'_>> {
         arguments(&self.tree, self.form, self.start, self.end)
+    }
+
+    fn lookup_root(&self) -> Option<Node<'_>> {
+        if self.form == MacroForm::Matches {
+            self.arguments()
+        } else {
+            Some(self.tree.root_node())
+        }
     }
 }
 
@@ -322,13 +385,16 @@ impl<'s> Expansions<'s> {
     fn innermost(&mut self, plain: Node<'_>, start: usize, end: usize) -> Option<(usize, usize)> {
         let mut current = None;
         loop {
-            let root = current
-                .and_then(|key| self.expansion(key))
-                .map_or(plain, |expansion| expansion.tree.root_node());
+            let root = self.root(plain, current);
             let Some((form, key)) = enclosing_macro(root, self.text, start, end) else {
                 break;
             };
-            if !self.expand(form, key) {
+            if !self.expand(form, key)
+                || !self
+                    .expansion(key)
+                    .and_then(Expansion::lookup_root)
+                    .is_some_and(|root| root.start_byte() <= start && end <= root.end_byte())
+            {
                 break;
             }
             current = Some(key);
@@ -338,7 +404,8 @@ impl<'s> Expansions<'s> {
 
     fn root<'a>(&'a self, plain: Node<'a>, key: Option<(usize, usize)>) -> Node<'a> {
         key.and_then(|key| self.expansion(key))
-            .map_or(plain, |expansion| expansion.tree.root_node())
+            .and_then(Expansion::lookup_root)
+            .unwrap_or(plain)
     }
 
     /// Expand exactly the macros measurement expanded, nested ones included.

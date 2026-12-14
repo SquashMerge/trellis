@@ -39,8 +39,11 @@ pub(crate) use centralize::extract as extract_interfaces;
 use declarations::evaluate_document;
 pub(crate) use dependency_declarations::{NESTED_WORKSPACE_ROOTS, UNPROVED_MANIFESTS};
 pub(crate) use diff::{
-    DIFF_EVIDENCE, DiffSide, DocumentPath, SemanticStanding, diff, proposal_answer,
+    DIFF_EVIDENCE, DiffFacts, DocumentPath, FactsSide, SemanticStanding, diff_facts,
+    proposal_answer,
 };
+#[cfg(test)]
+pub(crate) use diff::{DiffSide, diff};
 #[cfg(feature = "test-support")]
 pub use evaluate::evaluate_with_workers;
 pub(crate) use evaluate::{
@@ -890,6 +893,12 @@ pub(crate) struct DocumentRuleRows {
 }
 
 impl RulesBase {
+    /// Set the evaluation's work allowance, for a budget-boundary test.
+    #[cfg(test)]
+    pub(crate) fn set_limit_for_tests(&mut self, limit: usize) {
+        self.limit = limit;
+    }
+
     /// Every field, for comparing two results (#1301).
     pub(crate) fn canonical(&self) -> Value {
         // Exhaustive, so a new field fails to compile until it is compared.

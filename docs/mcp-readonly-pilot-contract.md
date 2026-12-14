@@ -129,6 +129,7 @@ Owner-directed amendment from the 2026-10-31 live review (gaps 12–13 and the M
 - **Capacity messages.** `too_many_requests` names its limit: `Too many concurrent tool calls on this connection (limit 4); wait for one to finish`, or `Too many concurrent tool calls in the daemon (limit 16); retry shortly`; the non-call `-32000` refusal says `Too many outstanding requests on this connection (limit 16)`. The summary text carries the same message.
   *Amended by [#1599](amendments/mcp-readonly-pilot-contract/1599-queue-concurrent-calls.md): The call capacity messages above are superseded; the non-call message is unchanged.*
 - **Descriptions.** Every catalog entry has an agent-facing `description` naming its purpose, defaults and compact mode.
+  *Amended by [#1673: short descriptions, visible selectors and a flat `data` envelope](amendments/mcp-readonly-pilot-contract/1673-short-descriptions.md): descriptions are a sentence or two; the exact rules are the contract's and the output schemas'.*
 
 ## Amendment (#593): stable declaration lookup keys
 
@@ -226,6 +227,7 @@ contract-v1 graph records, traversal, warnings and byte-fit rules are unchanged.
   `truncated` are those of the full answer for the same request; the byte fit uses
   the compact frame. On this repository's shape a compact answer is about a fifth
   of the full one.
+  *Amended by [#1672: compact call graph](amendments/mcp-readonly-pilot-contract/1672-slim-compact-rows.md#compact-call-graph).*
 - **Default limits.** The tool materializes its own defaults, sized to the
   response: `maxNodes` 8 and `maxCalls` 10, or 50 and 60 with `compact:true`.
   Eight nodes and ten semantic edges with proofs measured about 50 KB; fifty
@@ -400,6 +402,7 @@ incoming `scopeCoverage` and the lookup alternatives other tools return keep the
   calls; the short `lookupKey` stays. Full graph declarations are the contract records and
   do not carry it. Default limits are unchanged. On the #665 fixture shape the keys add
   about 3 KB to a fifty-node compact answer, which still fits by `limit`.
+  *Amended by [#1672: compact call graph](amendments/mcp-readonly-pilot-contract/1672-slim-compact-rows.md#compact-call-graph).*
 - **Catalog.** Search's output schema drops its unreferenced copy of `Symbol` (`SearchHit`
   already repeats its fields), which keeps `tools/list` inside its named headroom. No
   response shape depends on it.
@@ -518,6 +521,7 @@ unchanged, as are the CLI and the browser.
     accept (`Invalid tool arguments: a field is not in this tool's inputSchema`),
     then a missing required field, then each field in the existing validation order.
     Non-object arguments say `Tool arguments must be a JSON object`.
+    *Amended by [#1673: short descriptions, visible selectors and a flat `data` envelope](amendments/mcp-readonly-pilot-contract/1673-short-descriptions.md): an unknown field's message names the field, quoted and bounded, and lists the accepted fields.*
   - For example, an explain `target` that is not a check identity gives `` `target`
     must be the identity object from a trellis_rules_check instance: {sourceSetId,
     language, path, sid} ``.
@@ -1045,6 +1049,7 @@ retrieval. Relevance is not evidence. Inspect hits with trellis_declaration at t
 basis; a later publication can make that basis conflict. Zero hits does not prove absence.”
 Search relevance never becomes #22 evidence, a binding, durable-anchor replacement or an
 input proof for another tool. No hosted embedding or reranker is in scope.
+*Amended by [#1673: short descriptions, visible selectors and a flat `data` envelope](amendments/mcp-readonly-pilot-contract/1673-short-descriptions.md): the description text is no longer fixed here.*
 
 ### `trellis_declaration` (W3)
 
@@ -1460,6 +1465,8 @@ The compact projections below use `B={indexGeneration:"123e4567-e89b-42d3-a456-4
 **W5 source.** `{schemaVersion:1,path:"src/a.rs",startLine:1,endLine:1,expectedBasis:B,expectedContentHash:H}` returns exact selected bytes and E with basis B, syntaxOnly warning, partial=false, truncated=false. For raw cached `61 0a ff 0a`, the whole-file SHA-256 is `ead0215fe443756c2739e50b368ff79c283d540214d4ef503350fa25103198be`. Lines 2–2 select `ff 0a` and fail `unsupported_encoding`, retryable=false, currentBasis=B, currentContentHash=null, **no data or replacement text**. Lines 1–1 succeed with text `"a\n"`, byteRange `{start:0,end:2}` and the same whole-file hash despite invalid bytes elsewhere. Neither opens disk nor changes cache. Wrong hash conflicts before decoding and reports found cached hash; over-cap selection fails range_too_large before decoding. A CRLF line returns existing `\r\n` bytes unchanged. Reject `../a`, `/a`, `a\\b`, `a:b`, zero/reversed lines and >200 lines as typed above; final LF creates no phantom line.
 
 **W7 result summaries.** For a success with 13 emitted calls and optional hints clipped for response bytes, the text is `trellis_outgoing_calls: 13 calls; full result in structuredContent.`; hint clipping is not top-level truncation (#167). When the call list itself is cut for response bytes, the text is `trellis_outgoing_calls: 13 calls, truncated: response_bytes; full result in structuredContent.` In both cases `structuredContent` retains every emitted call, its evidence, the exact omitted hint counts and the complete success envelope. A count of one uses the singular item word: `trellis_find_symbols: 1 symbol; …`, `1 call`, `1 line`. For an invalid declaration input, the text is `trellis_declaration failed: invalid_request: Invalid tool arguments`; `structuredContent` retains the closed failure envelope. The other success item words are `workspace`, `symbols`, `declaration` and `lines`; for each tool a failure uses its actual code and message. Never decode summary text as JSON or treat it as the result.
+
+*Amended by [#1671: lookup guidance in failure text](amendments/mcp-readonly-pilot-contract/1671-lookup-text-module-paths.md#failure-text): a failure text continues with the candidates and alternative its envelope carries, within 512 bytes.*
 
 **W6 protocol fixture transcripts.** For otherwise valid requests under the 16384-byte line cap, outer string ID `"a"` and `"\u0061"` have the same decoded ID and 3-byte canonical token. A string ID of 254 ASCII `a` characters or 127 `"` characters has a 256-byte canonical token including quotes and is admitted; 255 `a` characters (257 bytes) or 128 `"` characters (258 bytes) receive bounded JSON-RPC `-32600` with `id:null` before mode selection or pending registration. A string ID of 63 `😀` characters (254 UTF-8 bytes with quotes) is admitted; 64 (258 bytes) receives the same error. An ID of 252 ASCII `a` characters plus a decoded newline has a 256-byte canonical token and is admitted whether the newline arrived as `\n` or `\u000a`; 253 `a` characters plus newline is 257 bytes and receives the same bounded error with `id:null`. Malformed UTF-8/JSON and whole-line oversize retain their existing error handling.
 

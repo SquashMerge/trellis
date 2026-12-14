@@ -93,13 +93,16 @@ pub(crate) struct RustCrates {
     /// Each Rust document a unique, witnessed module chain reaches from one crate root, by
     /// key: that root's path, and whether that crate is proved to be of edition 2018 or later.
     roots: BTreeMap<DocumentKey, (String, bool)>,
+    /// The same chains by crate root path: the paths of the documents each root reaches,
+    /// so a module path is looked up per crate rather than scanned per document (#1671).
+    crates: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl RustCrates {
     fn new(catalogs: &Catalogs, docs: &[&DocumentInput]) -> Self {
-        Self {
-            packages: catalogs.packages.clone(),
-            roots: catalogs
+        Self::from_roots(
+            catalogs.packages.clone(),
+            catalogs
                 .rust
                 .crate_roots()
                 .into_iter()
@@ -110,6 +113,24 @@ impl RustCrates {
                     )
                 })
                 .collect(),
+        )
+    }
+
+    fn from_roots(
+        packages: external::RustPackages,
+        roots: BTreeMap<DocumentKey, (String, bool)>,
+    ) -> Self {
+        let mut crates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (document, (root, _)) in &roots {
+            crates
+                .entry(root.clone())
+                .or_default()
+                .insert(document.path.clone());
+        }
+        Self {
+            packages,
+            roots,
+            crates,
         }
     }
 
@@ -133,6 +154,75 @@ impl RustCrates {
         self.roots
             .get(document)
             .map(|(root, modern)| (root.as_str(), *modern))
+    }
+
+    /// The stable lookup keys a crate-relative Rust module path could spell (#1671). `path`
+    /// is the `::`-joined path below the crate root (`a::b::f`). For each document a proved
+    /// module chain reaches, whose module path below its crate root is a proper prefix of
+    /// `path`, the key is that document's path, `::`, and the rest of `path`. A proved chain
+    /// follows only `mod` items without a custom path, so the document of module `a::b` is
+    /// `<root directory>/a/b.rs` or `/a/b/mod.rs`, and the root itself is the empty module;
+    /// `mod` is never a segment, so `mod.rs` is only its directory's module.
+    ///
+    /// Each crate is probed one prefix at a time, from its root down, and stops at the first
+    /// prefix that names no reached file or directory, with `check` before each probe and
+    /// before anything proportional to `path`: the work is bounded by crates and the depth
+    /// of their module trees, never every reached document. Each rest of `path` is
+    /// borrowed, and a key is formatted only on a hit. Every crate whose module tree matches
+    /// contributes; the keys are compared exactly afterwards, each only in the document it
+    /// was derived for, so they come by that document's path.
+    pub(crate) fn module_path_keys(
+        &self,
+        path: &str,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<BTreeMap<String, BTreeSet<String>>> {
+        check()?;
+        let mut keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (root, reached) in &self.crates {
+            check()?;
+            if reached.contains(root) {
+                keys.entry(root.clone())
+                    .or_default()
+                    .insert(format!("{root}::{path}"));
+            }
+            let mut module = root
+                .rsplit_once('/')
+                .map_or(String::new(), |(directory, _)| directory.to_owned());
+            let mut rest = path;
+            // Each module prefix, while a segment remains after it.
+            while let Some((segment, after)) = rest.split_once("::") {
+                check()?;
+                if segment == "mod" {
+                    break;
+                }
+                if !module.is_empty() {
+                    module.push('/');
+                }
+                module.push_str(segment);
+                for file in [format!("{module}.rs"), format!("{module}/mod.rs")] {
+                    // The root's own file is its crate's empty module path, never a module.
+                    if file != *root && reached.contains(&file) {
+                        let key = format!("{file}::{after}");
+                        keys.entry(file).or_default().insert(key);
+                    }
+                }
+                // A deeper module's file is under this prefix's directory; with no reached
+                // file there, no deeper prefix can match.
+                let below = format!("{module}/");
+                if !reached
+                    .range::<str, _>((
+                        std::ops::Bound::Included(below.as_str()),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .next()
+                    .is_some_and(|next| next.starts_with(&below))
+                {
+                    break;
+                }
+                rest = after;
+            }
+        }
+        Ok(keys)
     }
 
     /// Each document's crate root and edition proof, for a canonical comparison.
@@ -2512,11 +2602,11 @@ impl ReferenceBase {
             .map(|i| &self.modules[i])
             .collect();
         let mut limitations = vec![
-            "Structural file conventions are not compiler, package, type or call resolution; missing sites do not prove absence.",
-            "Rust expands captured public names through proved lexical modules and bounded import/reexport chains; cfg, macros, unproved ownership and unknown in-repo names remain uncertain. Declared external roots identify packages only.",
-            "JavaScript expands captured named ESM exports through bounded relative forwarding; stars exclude default. Ambiguous names, dynamic namespaces and unproved bindings remain uncertain. Static sources retain module evidence; declared npm roots and the partial pinned Node catalog identify packages only.",
-            "Python expands proved checkout-root and declared pyproject source-root modules and package exports with bounded import forwarding and literal-list __all__; dynamic namespaces, ambiguous bindings and unproved package layouts remain uncertain. The pinned CPython 3.12 stdlib catalog labels roots only; third-party distribution mappings remain unknown.",
-            "Java expands captured public top-level types from declared packages, with explicit and lexical shadowing; static/member types and unproved third-party prefixes remain unresolved. Java labels identify package families only; javax requires an exact package in the pinned OpenJDK 25 catalog, not proof of members or installed-JDK availability.",
+            STRUCTURAL_LIMITATION,
+            RUST_LIMITATION,
+            JAVASCRIPT_LIMITATION,
+            PYTHON_LIMITATION,
+            JAVA_LIMITATION,
         ];
         // #837: a prefix scopes the partly read files too, as it does every source. Without
         // one they stay checkout-wide.
@@ -2530,9 +2620,9 @@ impl ReferenceBase {
             limitations.push(&bounds_limitation);
         }
         if self.producers.is_empty() {
-            limitations.push("No selected semantic producer has fresh bindings for these documents; every site is structural syntax evidence.");
+            limitations.push(SYNTAX_ONLY_LIMITATION);
         } else {
-            limitations.push("Semantic sites use selected producer bindings. Historical basis-P sites retain their original claims and proof basis, never fresh or current absence. Pending endpoints stop semantic traversal; independent structural sites describe captured native-N syntax only.");
+            limitations.push(SEMANTIC_LIMITATION);
         }
         let semantic_producers: Vec<_> = self
             .producers
@@ -2562,6 +2652,30 @@ impl ReferenceBase {
             path_selections: rules.paths.to_vec(),
         })
     }
+}
+
+const STRUCTURAL_LIMITATION: &str = "Structural file conventions are not compiler, package, type or call resolution; missing sites do not prove absence.";
+const RUST_LIMITATION: &str = "Rust expands captured public names through proved lexical modules and bounded import/reexport chains; cfg, macros, unproved ownership and unknown in-repo names remain uncertain. Declared external roots identify packages only.";
+const JAVASCRIPT_LIMITATION: &str = "JavaScript expands captured named ESM exports through bounded relative forwarding; stars exclude default. Ambiguous names, dynamic namespaces and unproved bindings remain uncertain. Static sources retain module evidence; declared npm roots and the partial pinned Node catalog identify packages only.";
+const PYTHON_LIMITATION: &str = "Python expands proved checkout-root and declared pyproject source-root modules and package exports with bounded import forwarding and literal-list __all__; dynamic namespaces, ambiguous bindings and unproved package layouts remain uncertain. The pinned CPython 3.12 stdlib catalog labels roots only; third-party distribution mappings remain unknown.";
+const JAVA_LIMITATION: &str = "Java expands captured public top-level types from declared packages, with explicit and lexical shadowing; static/member types and unproved third-party prefixes remain unresolved. Java labels identify package families only; javax requires an exact package in the pinned OpenJDK 25 catalog, not proof of members or installed-JDK availability.";
+const SYNTAX_ONLY_LIMITATION: &str = "No selected semantic producer has fresh bindings for these documents; every site is structural syntax evidence.";
+const SEMANTIC_LIMITATION: &str = "Semantic sites use selected producer bindings. Historical basis-P sites retain their original claims and proof basis, never fresh or current absence. Pending endpoints stop semantic traversal; independent structural sites describe captured native-N syntax only.";
+
+/// The short code a compact answer gives a references limitation in place of its text
+/// (#1672), or `None` for a text this module does not write.
+pub(crate) fn limitation_code(text: &str) -> Option<&'static str> {
+    Some(match text {
+        STRUCTURAL_LIMITATION => "structuralConventions",
+        RUST_LIMITATION => "rustNames",
+        JAVASCRIPT_LIMITATION => "javascriptNames",
+        PYTHON_LIMITATION => "pythonNames",
+        JAVA_LIMITATION => "javaNames",
+        SYNTAX_ONLY_LIMITATION => "syntaxOnly",
+        SEMANTIC_LIMITATION => "semanticBindings",
+        _ if syntax_bounds::is_limitation(text) => "partialFiles",
+        _ => return None,
+    })
 }
 
 /// The sites of one merged edge to a Rust package under `selection` (#1270): exact counts from
@@ -3439,6 +3553,9 @@ mod historical_projection_tests;
 
 #[cfg(test)]
 mod range_index_tests;
+
+#[cfg(test)]
+mod module_path_tests;
 
 #[cfg(test)]
 mod lanes_tests;

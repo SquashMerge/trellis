@@ -835,6 +835,38 @@ async fn a_long_turn_is_graded_from_its_borrowed_start() {
     assert_eq!(outcome["report"]["new"][0]["source"], "src/low.rs");
 }
 
+/// #1536: the Architecture owner keeps each core's whole-checkout evaluation with its app
+/// assignment, so grade's rules diff evaluates neither the borrowed start nor the head. The
+/// report is exactly the one the pin route reports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grade_evaluates_neither_side_the_owner_built() {
+    let fixture = InProcess::new(CLEAN).await;
+    let (start, borrowed) = fixture.begin_as("s", "p1").await;
+    assert!(borrowed, "the owner had the start's result");
+    let head = fixture.publish_settled(&[("src/low.rs", UPWARD)]).await;
+    let (outcome, _) = fixture
+        .turn(Phase::Grade, "p1", Duration::from_secs(60))
+        .await;
+    let start_evaluations = fixture
+        .registry
+        .lock()
+        .await
+        .borrowed_evaluations_for_tests();
+    assert_eq!(start_evaluations, [0], "the start was not evaluated again");
+    let head_core = fixture
+        .runtime
+        .browser_scheduler()
+        .unwrap()
+        .architecture_core_for_tests(head)
+        .expect("the owner published the head");
+    assert_eq!(head_core.diff_check_evaluations(), 0, "nor was the head");
+    let before = fixture.pin_route_diff(start).await.unwrap();
+    let mut report = trellis::daemon::hook_turn::summarize(&before).unwrap();
+    report["repeat"] = json!(false);
+    assert_eq!(outcome, json!({"outcome": "checked", "report": report}));
+    assert_eq!(outcome["report"]["counts"]["new"], 1, "{outcome}");
+}
+
 /// #1541 review: grade compares the head's generation once settled, then waits for the owner
 /// and admits the diff's own read. When an in-place rebuild replaces the generation in
 /// between, the borrowed start result is never diffed against the new generation's head: the

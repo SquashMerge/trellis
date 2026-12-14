@@ -1510,10 +1510,210 @@ fn explore_tool_set_answers_a_callers_question_in_one_call() {
     let section = &answer["data"]["sections"][0];
     assert_eq!(section["aspect"], "callers");
     assert_eq!(section["rows"][0]["type"], "incoming_call");
-    assert_eq!(section["rows"][0]["row"]["callerDisplayKey"], "a.js#Owner");
+    assert_eq!(section["rows"][0]["row"]["callerLookupKey"], "a.js::Owner");
+    assert!(section["rows"][0]["row"].get("callerDisplayKey").is_none());
     assert_eq!(section["page"]["total"], 1);
     peer.assert_success("trellis mcp");
 }
+
+/// #1622: validate every grouped explain page against the schema that this MCP
+/// session advertised, in both evidence modes.
+#[test]
+fn grouped_rules_explain_pages_fit_advertised_schemas() {
+    const EXPLAIN: &str = "trellis_rules_explain";
+    const SOURCE: &str = "src/lib.rs";
+    const PRODUCTION: &[&str] = &["read", "write", "create", "update", "remove"];
+    const TESTS: &[&str] = &["test_read", "test_write", "test_create"];
+    const REFERENCES_PER_GROUP: usize = 10;
+    const LIMIT: usize = 2;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = checkout(temp.path());
+    fs::create_dir(root.join("src")).unwrap();
+    fs::create_dir(root.join(".trellis")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n\
+         [dependencies]\nserde_json = '1'\n",
+    )
+    .unwrap();
+    // Assign the destination package to a layer but leave the source unassigned.
+    fs::write(
+        root.join(".trellis/rules.toml"),
+        "version = 1\n[external_policy]\n\
+         deny = [{ language = 'rust', package = 'serde_json', stdlib = false }]\n\
+         [layers.dependencies]\norder = 1\n\
+         external = [{ language = 'rust', package = 'serde_json', stdlib = false }]\n",
+    )
+    .unwrap();
+    // The import adds a file-attributed group; #[test] creates a distinct row for
+    // the same rule, source and package. More than 50 sites make limit:50 a size test.
+    let references =
+        "    serde_json::from_str::<bool>(\"true\").unwrap();\n".repeat(REFERENCES_PER_GROUP);
+    let mut source = "use serde_json::Value;\n".to_owned();
+    for (names, attribute) in [(PRODUCTION, ""), (TESTS, "#[test]\n")] {
+        for name in names {
+            source.push_str(&format!("{attribute}fn {name}() {{\n{references}}}\n"));
+        }
+    }
+    fs::write(root.join(SOURCE), source).unwrap();
+    let production_groups: Vec<_> = PRODUCTION.iter().copied().map(Some).chain([None]).collect();
+    let test_groups: Vec<_> = TESTS.iter().copied().map(Some).collect();
+    let total = production_groups.len();
+    let reference_count = |name: Option<&str>| name.map_or(1, |_| REFERENCES_PER_GROUP);
+
+    for flags in [&[][..], &["--full-output-schemas"][..]] {
+        let mut peer = Peer::start_with_args(Some(&root), flags);
+        let home = peer._home.path();
+        let mut index = trellis::testing::owned(Command::new(env!("CARGO_BIN_EXE_trellis")));
+        index
+            .args(["index", "--workspace"])
+            .arg(&root)
+            .env("HOME", home)
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .env("XDG_DATA_HOME", home.join("data"));
+        let indexed = bounded_output(index);
+        crate::child::assert_cli_success(&indexed, "index");
+        let publication: Value = serde_json::from_slice(&indexed.stdout).unwrap();
+        let pin = &publication["publishedRevision"];
+        assert!(pin.is_object(), "{publication}");
+        peer.ask(modern(json!(1), "server/discover", json!({})));
+        let listed = peer.ask(modern(json!(2), "tools/list", json!({})));
+        let schema = &listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == EXPLAIN)
+            .unwrap()["outputSchema"];
+        let (catalog, schema_field) = if flags.is_empty() {
+            (
+                include_str!("../fixtures/mcp/catalog-envelope.json"),
+                "advertisedSchema",
+            )
+        } else {
+            (include_str!("../fixtures/mcp/catalog.json"), "fullSchema")
+        };
+        let catalog: Vec<Value> = serde_json::from_str(catalog).unwrap();
+        let entry = catalog
+            .iter()
+            .find(|entry| entry["name"] == EXPLAIN)
+            .unwrap();
+        assert_eq!(schema, &entry["outputSchema"], "{flags:?}");
+        let mut structured = Vec::new();
+        let mut id = 2;
+        let mut ask = |name, arguments, code| {
+            id += 1;
+            let reply = peer.ask(call(false, json!(id), name, arguments));
+            assert_eq!(reply["id"], id, "{reply}");
+            tool(&reply, code, true);
+            reply["result"]["structuredContent"].clone()
+        };
+        let checked = ask(
+            "trellis_rules_check",
+            json!({"schemaVersion":1,"expectedBasis":pin,"status":["deviates"]}),
+            None,
+        );
+        let row = &checked["data"]["instances"][0];
+        let target = &row["target"];
+        let destination = &row["destination"];
+        assert_eq!(row["rule"], "$external", "{checked}");
+        assert_eq!(target["path"], SOURCE, "{checked}");
+        assert_eq!(destination["package"], "serde_json", "{checked}");
+        let selection = json!({"schemaVersion":1,"rule":"$external","target":target,
+            "destination":destination,"groupBy":"declaration","expectedBasis":pin});
+        let mut record = |answer| {
+            let mut pair = json!({"name":EXPLAIN,"structuredContent":answer});
+            pair[schema_field] = schema.clone();
+            structured.push(pair);
+        };
+        for compact in [false, true] {
+            let mut arguments = selection.clone();
+            arguments["limit"] = json!(LIMIT);
+            if compact {
+                arguments["compact"] = json!(true);
+            }
+            let mut offset = 0;
+            loop {
+                let answer = ask(EXPLAIN, arguments.clone(), None);
+                let data = &answer["data"];
+                let context = format!("{flags:?} compact={compact} offset={offset}");
+                assert_eq!(answer["evidenceBasis"], *pin, "{context}");
+                assert_eq!(data["groupBy"], "declaration", "{context}");
+                let next = (offset + LIMIT < total).then_some(offset + LIMIT);
+                assert_eq!(
+                    data["page"],
+                    json!({"offset":offset,"nextOffset":next,"total":total}),
+                    "{context}"
+                );
+                assert_eq!(data["unassigned"], json!([target]), "{context}");
+                assert_eq!(data["unassignedFileCount"], 1, "{context}");
+                let packages = data["externalPackages"].as_array().unwrap();
+                assert_eq!(packages.len(), 1, "{context}");
+                assert_eq!(packages[0]["identity"], *destination, "{context}");
+                let manifest = packages[0]["evidence"].as_array().unwrap();
+                assert_eq!(manifest.len(), 1, "{context}");
+                assert_eq!(manifest[0]["path"], "Cargo.toml", "{context}");
+                assert_eq!(manifest[0]["key"], "serde_json", "{context}");
+                assert_eq!(
+                    manifest[0].get("contentHash").is_some(),
+                    !compact,
+                    "{context}: manifest proof"
+                );
+                for (field, expected) in [
+                    ("instances", &production_groups),
+                    ("testOnly", &test_groups),
+                ] {
+                    let rows = data[field].as_array().unwrap();
+                    assert_eq!(rows.len(), 1, "{context}: {field}");
+                    let row = &rows[0];
+                    assert_eq!(row["rule"], "$external", "{context}: {field}");
+                    assert_eq!(row["target"], *target, "{context}: {field}");
+                    assert_eq!(row["destination"], *destination, "{context}: {field}");
+                    let summary = &row["declarationGroups"];
+                    let groups = summary["groups"].as_array().unwrap();
+                    let expected_page: Vec<_> =
+                        expected.iter().skip(offset).take(LIMIT).copied().collect();
+                    let names: Vec<_> = groups
+                        .iter()
+                        .map(|group| group["declaration"]["name"].as_str())
+                        .collect();
+                    assert_eq!(names, expected_page, "{context}: {field}");
+                    for (group, name) in groups.iter().zip(expected_page) {
+                        let attribution = name.map_or("file", |_| "declaration");
+                        assert_eq!(group["attribution"], attribution, "{context}: {field}");
+                        assert_eq!(
+                            group["referenceCount"],
+                            reference_count(name),
+                            "{context}: {field}"
+                        );
+                    }
+                    let references: usize = expected.iter().copied().map(reference_count).sum();
+                    assert_eq!(summary["totalGroups"], expected.len(), "{context}: {field}");
+                    assert_eq!(summary["referenceCount"], references, "{context}: {field}");
+                }
+                let next = data["page"]["nextOffset"].as_u64();
+                record(answer);
+                let Some(next) = next else { break };
+                offset = next as usize;
+                arguments["offset"] = json!(offset);
+            }
+        }
+        let mut oversized = selection;
+        oversized["limit"] = json!(50);
+        let failure = ask(EXPLAIN, oversized, Some("response_too_large"));
+        assert_eq!(failure["error"]["currentBasis"], *pin, "{failure}");
+        // Distinguish the grouped page cap from the transport's last-resort size check.
+        assert_eq!(
+            failure["error"]["message"], "Architecture result is too large",
+            "{failure}"
+        );
+        assert!(failure.get("data").is_none(), "{failure}");
+        record(failure);
+        validate_structured_content(&structured);
+        peer.assert_success("trellis mcp");
+    }
+}
+
 #[test]
 fn framing_ids_negotiation_and_application_validation() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2693,13 +2893,14 @@ async fn warm_relay_serves_both_new_tools_and_rejects_closed_inputs() {
                 json!({"schemaVersion":1,"unexpected":true}),
             ));
             tool(&failed, Some("invalid_request"), !legacy);
-            assert_eq!(
-                failed["result"]["content"][0]["text"],
-                format!(
-                    "{name} failed: invalid_request: Invalid tool arguments: a field is not \
-                     in this tool's inputSchema"
-                ),
-                "failure summary must identify the called tool"
+            // #1673: the summary names the tool and the unknown field.
+            let text = failed["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.starts_with(&format!(
+                    "{name} failed: invalid_request: Invalid tool arguments: field \
+                     \"unexpected\" is not in this tool's inputSchema; accepted: schemaVersion, "
+                )),
+                "failure summary must identify the called tool: {text}"
             );
             schema_pairs.push(json!({"name":name,
                 "structuredContent":failed["result"]["structuredContent"]}));
@@ -2757,7 +2958,26 @@ async fn golden_tool_envelopes_and_maximum_ids_both_modes() {
             for (index, name) in names.iter().enumerate() {
                 let name = name.as_str().unwrap();
                 let bad = json!({"schemaVersion":1,"unknown":"rejected"});
-                let invalid = peer.ask(call(legacy, id.clone(), name, bad));
+                let mut invalid = peer.ask(call(legacy, id.clone(), name, bad));
+                // #1673: the unknown field is named, with the fields the tool accepts; the
+                // rest is the golden envelope.
+                let golden = fixture()["expected"]["failures"]["invalid_request"][0].clone();
+                let error = &mut invalid["result"]["structuredContent"]["error"]["message"];
+                let message = error.as_str().unwrap().to_owned();
+                assert!(
+                    message.starts_with(
+                        "Invalid tool arguments: field \"unknown\" is not in this tool's \
+                         inputSchema; accepted: schemaVersion, "
+                    ),
+                    "{message}"
+                );
+                *error = golden.clone();
+                let text = &mut invalid["result"]["content"][0]["text"];
+                assert_eq!(*text, format!("{name} failed: invalid_request: {message}"));
+                *text = json!(format!(
+                    "{name} failed: invalid_request: {}",
+                    golden.as_str().unwrap()
+                ));
                 exact_tool_for_id(
                     &invalid,
                     &id,
@@ -19391,7 +19611,11 @@ impl GraphMcp {
                     self.name(&e["from"]),
                     self.name(&e["to"]),
                     dash(&e["visit"]),
-                    dash(&e["boundaryReason"])
+                    // #1672: a compact edge leaves out the result's default boundary.
+                    dash(
+                        e.get("boundaryReason")
+                            .unwrap_or(&result["defaults"]["boundaryReason"])
+                    )
                 )
             })
             .collect();
@@ -20073,7 +20297,10 @@ async fn call_graph_name_order_applies_only_to_unbound_calls_through_mcp() {
         .map(|edge| {
             (
                 edge["call"]["spelling"].as_str().unwrap(),
-                edge["boundaryReason"].as_str().unwrap(),
+                edge.get("boundaryReason")
+                    .unwrap_or(&reply["data"]["result"]["defaults"]["boundaryReason"])
+                    .as_str()
+                    .unwrap(),
             )
         })
         .collect();
