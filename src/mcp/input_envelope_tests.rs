@@ -438,7 +438,13 @@ fn cases() -> Value {
         let missed: Vec<_> = bounds.difference(&covered).collect();
         assert!(missed.is_empty(), "{tool}: no call breaks {missed:?}");
     }
-    json!({"schemas":schemas,"valid":valid,"invalid":invalid})
+    // #1682 review: bounds that alone tell `oneOf` alternatives apart. The node test checks the
+    // full and advertised schemas both accept these calls.
+    let overlapping = super::input_envelope::tests::overlapping();
+    let overlap = json!({"full":overlapping,
+        "advertised":super::input_envelope::envelope(&overlapping),
+        "valid":[{"a":"x","n":4,"e":"p"},{"a":"x","n":1,"e":"q"}]});
+    json!({"schemas":schemas,"valid":valid,"invalid":invalid,"overlap":overlap})
 }
 
 /// A string longer than 64 bytes of one repeated character is written as

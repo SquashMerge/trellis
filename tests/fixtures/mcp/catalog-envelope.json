@@ -118,7 +118,7 @@
       "additionalProperties": false,
       "allOf": [
         {
-          "oneOf": [
+          "anyOf": [
             {
               "not": {
                 "required": [
@@ -360,7 +360,7 @@
       "additionalProperties": false,
       "allOf": [
         {
-          "oneOf": [
+          "anyOf": [
             {
               "not": {
                 "required": [
@@ -483,7 +483,7 @@
       "additionalProperties": false,
       "allOf": [
         {
-          "oneOf": [
+          "anyOf": [
             {
               "not": {
                 "required": [
@@ -619,7 +619,7 @@
       "additionalProperties": false,
       "allOf": [
         {
-          "oneOf": [
+          "anyOf": [
             {
               "not": {
                 "required": [
@@ -755,7 +755,7 @@
       "additionalProperties": false,
       "allOf": [
         {
-          "oneOf": [
+          "anyOf": [
             {
               "not": {
                 "required": [
@@ -1147,7 +1147,7 @@
           "type": "object"
         },
         "Destination": {
-          "oneOf": [
+          "anyOf": [
             {
               "$ref": "#/$defs/Identity",
               "type": "object"
@@ -1537,7 +1537,7 @@
         }
       },
       "additionalProperties": false,
-      "oneOf": [
+      "anyOf": [
         {
           "not": {
             "anyOf": [
@@ -1843,7 +1843,7 @@
       "additionalProperties": false,
       "allOf": [
         {
-          "oneOf": [
+          "anyOf": [
             {
               "not": {
                 "required": [

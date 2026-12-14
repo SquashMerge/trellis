@@ -4622,6 +4622,168 @@
       "tool": "trellis_explore"
     }
   ],
+  "overlap": {
+    "advertised": {
+      "$defs": {
+        "Id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "anyOf": [
+            {
+              "not": {
+                "properties": {
+                  "n": {
+                    "maximum": 3
+                  }
+                }
+              },
+              "required": [
+                "a"
+              ]
+            },
+            {
+              "if": {
+                "properties": {
+                  "e": {
+                    "const": "p"
+                  },
+                  "n": {
+                    "minimum": 2
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "a": {}
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "properties": {
+        "a": {
+          "$ref": "#/$defs/Id"
+        },
+        "e": {
+          "enum": [
+            "p",
+            "q"
+          ]
+        },
+        "l": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "n": {
+          "default": 10,
+          "description": "At most 50.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "type": "object"
+    },
+    "full": {
+      "$defs": {
+        "Id": {
+          "maxLength": 9,
+          "pattern": "^x$",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "oneOf": [
+            {
+              "not": {
+                "properties": {
+                  "n": {
+                    "maximum": 3
+                  }
+                }
+              },
+              "required": [
+                "a"
+              ]
+            },
+            {
+              "if": {
+                "properties": {
+                  "e": {
+                    "const": "p"
+                  },
+                  "n": {
+                    "minimum": 2
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "a": {
+                    "pattern": "^y$"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "properties": {
+        "a": {
+          "$ref": "#/$defs/Id"
+        },
+        "e": {
+          "enum": [
+            "p",
+            "q"
+          ]
+        },
+        "l": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 3,
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "n": {
+          "default": 10,
+          "description": "At most 50.",
+          "maximum": 50,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "type": "object"
+    },
+    "valid": [
+      {
+        "a": "x",
+        "e": "p",
+        "n": 4
+      },
+      {
+        "a": "x",
+        "e": "q",
+        "n": 1
+      }
+    ]
+  },
   "schemas": {
     "trellis_call_graph": {
       "advertised": {
@@ -4652,7 +4814,7 @@
         "additionalProperties": false,
         "allOf": [
           {
-            "oneOf": [
+            "anyOf": [
               {
                 "not": {
                   "required": [
@@ -4907,7 +5069,7 @@
         "additionalProperties": false,
         "allOf": [
           {
-            "oneOf": [
+            "anyOf": [
               {
                 "not": {
                   "required": [
@@ -5413,7 +5575,7 @@
         "additionalProperties": false,
         "allOf": [
           {
-            "oneOf": [
+            "anyOf": [
               {
                 "not": {
                   "required": [
@@ -5594,7 +5756,7 @@
         "additionalProperties": false,
         "allOf": [
           {
-            "oneOf": [
+            "anyOf": [
               {
                 "not": {
                   "required": [
@@ -6028,7 +6190,7 @@
         "additionalProperties": false,
         "allOf": [
           {
-            "oneOf": [
+            "anyOf": [
               {
                 "not": {
                   "required": [
@@ -6683,7 +6845,7 @@
         "additionalProperties": false,
         "allOf": [
           {
-            "oneOf": [
+            "anyOf": [
               {
                 "not": {
                   "required": [
@@ -6869,7 +7031,7 @@
             "type": "object"
           },
           "Destination": {
-            "oneOf": [
+            "anyOf": [
               {
                 "$ref": "#/$defs/Identity",
                 "type": "object"
@@ -7775,7 +7937,7 @@
           }
         },
         "additionalProperties": false,
-        "oneOf": [
+        "anyOf": [
           {
             "not": {
               "anyOf": [

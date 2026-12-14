@@ -872,6 +872,20 @@ test("advertised inputs accept every call the full inputs judge, and the full in
     broken.add(keyword);
   }
   assert.deepEqual([...broken].sort(), ["maxItems", "maxLength", "maximum", "minItems", "minLength", "minimum", "pattern", "uniqueItems"]);
+  // Every `oneOf` is advertised as `anyOf`: without its bounds, a second alternative can match a
+  // call only one matched in full, which a `oneOf` would refuse.
+  for (const { inputSchema } of [...envelopes, ...explore]) {
+    assert.ok(!JSON.stringify(inputSchema).includes('"oneOf"'));
+  }
+  const { overlap } = inputCases;
+  const overlapFull = ajv.compile(overlap.full);
+  const overlapAdvertised = ajv.compile(overlap.advertised);
+  const keptOneOf = ajv.compile(JSON.parse(JSON.stringify(overlap.advertised).replaceAll('"anyOf"', '"oneOf"')));
+  for (const args of overlap.valid) {
+    assert.ok(overlapFull(args), JSON.stringify(args));
+    assert.ok(overlapAdvertised(args), JSON.stringify(args));
+  }
+  assert.ok(!keptOneOf(overlap.valid[0]), "a kept oneOf refuses the overlap");
 });
 
 // #1673: what `search({namespace:"trellis"})` returns for the whole default catalog, and for

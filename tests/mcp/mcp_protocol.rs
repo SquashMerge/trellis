@@ -15205,8 +15205,9 @@ fn object_valued_input_refs_declare_type_object() {
                 continue;
             };
             let definition = &schema["$defs"][reference.strip_prefix("#/$defs/").unwrap()];
+            // #1682: the advertised input spells a `oneOf` as `anyOf`.
             let object = definition["type"] == "object"
-                || definition["oneOf"].as_array().is_some_and(|branches| {
+                || definition["anyOf"].as_array().is_some_and(|branches| {
                     branches.iter().all(|branch| {
                         let name = branch["$ref"].as_str().unwrap_or_default();
                         schema["$defs"][name.strip_prefix("#/$defs/").unwrap_or_default()]["type"]
@@ -15235,7 +15236,7 @@ fn object_valued_input_refs_declare_type_object() {
         .unwrap();
     let destination = &explain["inputSchema"]["$defs"]["Destination"];
     assert_eq!(destination["type"], "object");
-    for branch in destination["oneOf"].as_array().unwrap() {
+    for branch in destination["anyOf"].as_array().unwrap() {
         assert_eq!(branch["type"], "object", "{branch}");
     }
     peer.assert_success("trellis mcp");
