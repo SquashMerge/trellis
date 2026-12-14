@@ -40,14 +40,25 @@ fn crates(crates: usize, modules: usize) -> RustCrates {
     RustCrates::from_roots(Default::default(), roots)
 }
 
+/// The keys, each checked to belong to the document path it comes by, and the checks.
 fn keys(crates: &RustCrates, path: &str) -> (BTreeSet<String>, usize) {
     let mut checks = 0;
-    let keys = crates
+    let by_document = crates
         .module_path_keys(path, &mut || {
             checks += 1;
             Ok(())
         })
         .unwrap();
+    let mut keys = BTreeSet::new();
+    for (document, derived) in by_document {
+        for key in derived {
+            assert!(
+                key.starts_with(&format!("{document}::")),
+                "{key} by {document}"
+            );
+            keys.insert(key);
+        }
+    }
     (keys, checks)
 }
 

@@ -440,7 +440,7 @@ impl ArchitectureContext {
         &self,
         path: &str,
         check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<BTreeSet<String>> {
+    ) -> Result<BTreeMap<String, BTreeSet<String>>> {
         self.core.rust_crates().module_path_keys(path, check)
     }
 

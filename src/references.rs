@@ -169,18 +169,21 @@ impl RustCrates {
     /// before anything proportional to `path`: the work is bounded by crates and the depth
     /// of their module trees, never every reached document. Each rest of `path` is
     /// borrowed, and a key is formatted only on a hit. Every crate whose module tree matches
-    /// contributes; the keys are compared exactly afterwards.
+    /// contributes; the keys are compared exactly afterwards, each only in the document it
+    /// was derived for, so they come by that document's path.
     pub(crate) fn module_path_keys(
         &self,
         path: &str,
         check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<BTreeSet<String>> {
+    ) -> Result<BTreeMap<String, BTreeSet<String>>> {
         check()?;
-        let mut keys = BTreeSet::new();
+        let mut keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (root, reached) in &self.crates {
             check()?;
             if reached.contains(root) {
-                keys.insert(format!("{root}::{path}"));
+                keys.entry(root.clone())
+                    .or_default()
+                    .insert(format!("{root}::{path}"));
             }
             let mut module = root
                 .rsplit_once('/')
@@ -199,7 +202,8 @@ impl RustCrates {
                 for file in [format!("{module}.rs"), format!("{module}/mod.rs")] {
                     // The root's own file is its crate's empty module path, never a module.
                     if file != *root && reached.contains(&file) {
-                        keys.insert(format!("{file}::{after}"));
+                        let key = format!("{file}::{after}");
+                        keys.entry(file).or_default().insert(key);
                     }
                 }
                 // A deeper module's file is under this prefix's directory; with no reached

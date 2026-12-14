@@ -1040,16 +1040,18 @@ impl EvidenceResponse {
         expected: Option<IndexPin>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<McpFindWithLines> {
-        self.mcp_resolve_native_with(literal, &BTreeSet::new(), expected, check)
+        self.mcp_resolve_native_with(literal, &BTreeMap::new(), expected, check)
     }
 
-    /// [`Self::mcp_resolve_native`], also matching each of `keys` exactly as a complete
-    /// stable lookup key of a declaration whose every ancestor is a module (#1671: the keys
-    /// a Rust module path spells through the proved module tree).
+    /// [`Self::mcp_resolve_native`], also matching each of `keys`, by the exact document
+    /// path it was derived for, as a complete stable lookup key of a declaration in that
+    /// document whose every ancestor is a module (#1671: the keys a Rust module path spells
+    /// through the proved module tree). Only those paths are looked up; a derived key is
+    /// never split into prefixes.
     pub fn mcp_resolve_native_with(
         &self,
         literal: &str,
-        keys: &BTreeSet<String>,
+        keys: &BTreeMap<String, BTreeSet<String>>,
         expected: Option<IndexPin>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<McpFindWithLines> {
@@ -1084,22 +1086,18 @@ impl EvidenceResponse {
                 id_codec::decode_sid(&row.get::<_, Vec<u8>>(1)?)?,
             ));
         }
-        // Every document path a wanted key could start with: each prefix before a `::`,
-        // since a stored path may itself contain `::`. Each document is then one lookup,
-        // rather than a scan of every wanted key.
-        let mut paths = BTreeSet::new();
-        for wanted in std::iter::once(literal).chain(keys.iter().map(String::as_str)) {
-            check()?;
-            paths.extend(
-                wanted
-                    .char_indices()
-                    .filter(|(at, _)| wanted[*at..].starts_with("::"))
-                    .map(|(at, _)| &wanted[..at]),
-            );
-        }
         for (version, document) in &scope.scopes {
             check()?;
-            if !paths.contains(document.key.path.as_str()) {
+            let path = document.key.path.as_str();
+            // The literal is compared against every path prefix, since a stored path may
+            // itself contain `::`; derived keys are looked up by their own document path.
+            let literal_here = literal
+                .strip_prefix(path)
+                .is_some_and(|suffix| suffix.starts_with("::"));
+            let derived = keys.get(path);
+            #[cfg(test)]
+            DERIVED_PATH_PROBES.with(|probes| probes.set(probes.get() + 1));
+            if !literal_here && derived.is_none() {
                 continue;
             }
             let document_keys = self.mcp_document_lookup_keys(&selected, document, None)?;
@@ -1108,7 +1106,7 @@ impl EvidenceResponse {
                 check()?;
                 if key == literal {
                     hits.insert((version.clone(), id.clone()));
-                } else if keys.contains(key) {
+                } else if derived.is_some_and(|derived| derived.contains(key)) {
                     through_modules.insert(id.as_str());
                 }
             }
@@ -2650,6 +2648,13 @@ impl McpNativeIncoming {
             .copied()
             .unwrap_or(0)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Path comparisons and lookups that select documents for derived keys on this thread
+    /// (#1671 tests).
+    static DERIVED_PATH_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(feature = "test-support")]
@@ -4242,43 +4247,77 @@ mod enriched_read_tests {
         );
     }
 
-    /// #1671: derived keys select documents by exact path, including paths with `::`, at
-    /// one charge per key rather than a scan of every key per document; a derived key names
-    /// only a declaration enclosed by modules alone.
+    /// #1671: a derived key is looked up only in the document path it comes by, never split
+    /// into prefixes, so the work per derived document does not grow with the `::`
+    /// separators of the selector's suffix. The literal still matches stored paths that
+    /// contain `::`. A derived key names only a declaration enclosed by modules alone.
     #[test]
-    fn explore_derived_keys_select_documents_by_exact_path() {
+    fn explore_derived_keys_select_documents_by_their_own_path() {
         let (_state, _workspace, store, pin) = explore_fixture(&[
             ("src::part/a.js", "function Target() {}\n"),
             ("src::part/b.js", "class Box { Target() {} }\n"),
             ("other.js", "function Target() {}\n"),
         ]);
         let read = store.evidence_response().unwrap();
-        let resolve = |keys: &[String]| {
-            let keys: BTreeSet<String> = keys.iter().cloned().collect();
+        let resolve = |literal: &str, keys: &[(String, String)]| {
+            let mut by_document: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for (path, key) in keys {
+                by_document
+                    .entry(path.clone())
+                    .or_default()
+                    .insert(key.clone());
+            }
             let mut checks = 0;
+            super::DERIVED_PATH_PROBES.with(|probes| probes.set(0));
             let found = read
-                .mcp_resolve_native_with("absent", &keys, Some(pin), &mut || {
+                .mcp_resolve_native_with(literal, &by_document, Some(pin), &mut || {
                     checks += 1;
                     Ok(())
                 })
                 .unwrap();
+            let probes = super::DERIVED_PATH_PROBES.with(std::cell::Cell::get);
             let paths: Vec<String> = found
                 .symbols
                 .iter()
                 .map(|found| found.symbol.declaration.document.path.clone())
                 .collect();
-            (paths, checks)
+            (paths, (checks, probes))
         };
-        let (paths, base) = resolve(&["src::part/a.js::Target".to_owned()]);
+        let pair = |path: &str, key: &str| (path.to_owned(), key.to_owned());
+        let a = pair("src::part/a.js", "src::part/a.js::Target");
+        let (paths, _) = resolve("absent", std::slice::from_ref(&a));
         assert_eq!(paths, ["src::part/a.js"]);
-        // A class member shares the lexical key spelling but is not reached through modules.
-        let (paths, _) = resolve(&["src::part/b.js::Box::Target".to_owned()]);
+        // A key is matched only in the document it comes by.
+        let (paths, _) = resolve("absent", &[pair("other.js", "src::part/a.js::Target")]);
         assert!(paths.is_empty(), "{paths:?}");
-        let mut many = vec!["src::part/a.js::Target".to_owned()];
-        many.extend((0..500).map(|i| format!("missing{i}.js::Target")));
-        let (paths, checks) = resolve(&many);
+        // A class member shares the lexical key spelling but is not reached through modules.
+        let (paths, _) = resolve(
+            "absent",
+            &[pair("src::part/b.js", "src::part/b.js::Box::Target")],
+        );
+        assert!(paths.is_empty(), "{paths:?}");
+        // The literal still finds a stored path that contains `::`.
+        let (paths, _) = resolve("src::part/a.js::Target", &[]);
         assert_eq!(paths, ["src::part/a.js"]);
-        assert_eq!(checks, base + 500);
+        // 61 crate roots, each with the whole selector as its suffix: the same work for a
+        // suffix of one segment or of 1,000.
+        let crates = |segments: usize| {
+            let suffix = vec!["segment"; segments].join("::");
+            let mut keys = vec![a.clone()];
+            keys.extend((0..61).map(|i| {
+                let root = format!("crates/c{i}/src/lib.rs");
+                let key = format!("{root}::{suffix}");
+                (root, key)
+            }));
+            keys
+        };
+        let (paths, short) = resolve("absent", &crates(1));
+        assert_eq!(paths, ["src::part/a.js"]);
+        let (paths, long) = resolve("absent", &crates(1_000));
+        assert_eq!(paths, ["src::part/a.js"]);
+        assert_eq!(long, short);
+        // One path lookup per indexed document, whatever the derived keys.
+        assert_eq!(short.1, 3);
     }
 
     #[test]
