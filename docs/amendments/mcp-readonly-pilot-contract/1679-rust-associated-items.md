@@ -32,6 +32,6 @@ file-qualified stable key and syntax ID remain directly usable.
 
 Explore opens the relevant Rust documents at the published core's pin, uses the
 core's full document inventory when joining semantic bindings, and charges the
-snapshot lookup and proof walk to the request's work budget. A work or deadline
+snapshot lookup and proof walk to a per-lookup work budget. A work or deadline
 failure cannot return partial matches. This amends resolution only; the tool
 catalog and `toolVersion` do not change.
