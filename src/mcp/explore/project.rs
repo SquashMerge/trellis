@@ -670,17 +670,31 @@ impl Frame<'_> {
                     continue;
                 }
                 counts[index] -= 1;
-                // Test the blocked prefix on its own, with the same page-local closure.
-                let row = section.project_range(
-                    section.offset + counts[index]..section.offset + counts[index] + 1,
-                    self.tiers,
-                    0,
-                )?;
+                // Test the blocked row as its own one-aspect continuation would page it, with
+                // the same page-local closure. When rows remain after it, that page is cut
+                // by bytes too, so it carries the byte-cut labels and the `over_budget`
+                // omission (#1699): a probe without them can pass where the page can't.
+                let at = section.offset + counts[index];
+                let mut row = section.project_range(at..at + 1, self.tiers, 0)?;
+                let rest = section.total() - (at + 1);
                 let alone_omitted: Vec<_> = ASPECTS
                     .iter()
-                    .filter(|aspect| **aspect != section.aspect)
-                    .map(|aspect| json!({"aspect":aspect,"reason":"not_requested"}))
+                    .filter_map(|aspect| {
+                        if *aspect != section.aspect {
+                            Some(json!({"aspect":aspect,"reason":"not_requested"}))
+                        } else if rest > 0 {
+                            Some(json!({"aspect":aspect,"reason":"over_budget",
+                                "offset":at + 1,"count":rest}))
+                        } else {
+                            None
+                        }
+                    })
                     .collect();
+                if rest > 0 {
+                    row["meta"]["labels"]["partial"] = json!(true);
+                    row["meta"]["labels"]["truncated"] = json!(true);
+                    row["meta"]["labels"]["truncationReason"] = json!("response_bytes");
+                }
                 let envelope = self.envelope(
                     json!({"resolved":resolved,"candidates":[],"sections":[row],
                     "omitted":alone_omitted,"page":{"offset":0,"nextOffset":null,"total":1}}),
@@ -696,6 +710,14 @@ impl Frame<'_> {
                 break;
             }
         }
+        // A one-section page always advances (#1699): a section cut by bytes before its first
+        // row would answer with its own offset as `nextOffset`, and following it repeats the
+        // call. That row is refused instead. A section of a larger page may still be cut
+        // there, because its one-section continuation then advances or refuses.
+        ensure!(
+            !(sections.len() == 1 && blocked[0] && counts[0] == 0),
+            "range_too_large: required explore row exceeds frame"
+        );
         for (index, section) in sections.iter().enumerate() {
             let Rows::Outgoing { facts, .. } = &section.rows else {
                 continue;

@@ -865,9 +865,10 @@ test("a selector choice wrapped in allOf validates as the bare oneOf did", () =>
 // #1673: what `search({namespace:"trellis"})` returns for the whole default catalog, and for
 // `--tools explore`, in UTF-8 bytes. It was 29,304 and 1,560 bytes at toolVersion 62, and
 // 18,474 and 1,187 at toolVersion 63 (#1673). #1698 names `data`'s top-level keys except the
-// bookkeeping ones (+3,054 bytes for 127 keys) and #1699 rewrites Explore's description:
-// 18,474 and 1,256 at toolVersion 67, 21,528 and 1,369 at toolVersion 69.
-const DISCOVERY_BYTES = 21_760;
+// bookkeeping ones (+3,126 bytes for 131 keys) and #1699 rewrites Explore's description:
+// 18,604 and 1,256 at toolVersion 68, 21,730 and 1,369 at toolVersion 70. The default pin
+// leaves 256 bytes of headroom.
+const DISCOVERY_BYTES = 21_986;
 const EXPLORE_DISCOVERY_BYTES = 1_408;
 test("code-mode discovery of the default and explore catalogs stays small", () => {
   const bytes = catalog => Buffer.byteLength(discovery("trellis", catalog));

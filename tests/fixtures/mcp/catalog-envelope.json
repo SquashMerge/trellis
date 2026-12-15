@@ -713,6 +713,9 @@
             "completeness": {
               "type": "object"
             },
+            "defaults": {
+              "type": "object"
+            },
             "displayKey": {
               "type": "string"
             },
@@ -721,6 +724,9 @@
             },
             "lookupKey": {
               "type": "string"
+            },
+            "page": {
+              "type": "object"
             },
             "stableLookupKey": {
               "type": [
@@ -905,6 +911,9 @@
             "completeness": {
               "type": "object"
             },
+            "defaults": {
+              "type": "object"
+            },
             "displayKey": {
               "type": "string"
             },
@@ -912,6 +921,9 @@
               "type": "string"
             },
             "match": {
+              "type": "object"
+            },
+            "page": {
               "type": "object"
             },
             "pointsElsewhereOmitted": {

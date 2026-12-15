@@ -6,7 +6,7 @@
 - **Ratification:** proposed, for ratification under the supervisor's delegation
 - **Amends:** [Amendment (#1673): short descriptions, visible selectors and a flat `data` envelope](1673-short-descriptions.md#amendment-1673-short-descriptions-visible-selectors-and-a-flat-data-envelope), [Amendment (#1590): small advertised output schemas](1590-small-output-schemas.md#amendment-1590-small-advertised-output-schemas), [#1640 failures, partial results, paging and bounds](1640-explore-compact-sections.md#failures-partial-results-paging-and-bounds)
 
-`toolVersion` is **69** (previously 67), because the advertised catalog changes. That is
+`toolVersion` is **70** (previously 68), because the advertised catalog changes. That is
 the one change to what a successful call returns, apart from where a full-detail Explore
 page is cut (below). No tool accepts anything different, and the full output schemas
 (`--full-output-schemas`) are unchanged apart from that constant.
@@ -64,21 +64,33 @@ page is cut (below). No tool accepts anything different, and the full output sch
   `data.omitted` holds the existing `{aspect, reason:"over_budget", offset, count}` entry.
   That entry's `offset` equals the section's `nextOffset`, and its `count` is the total minus
   that offset. The answer is `partial` and `truncated`, with `truncationReason:"response_bytes"`.
-  Continue with that offset, `detail:"full"` and the one aspect. A required row that can't fit
-  alone in that frame keeps the typed `range_too_large` refusal. Default page sizes are unchanged
-  (callers and callees 6). Compact answers keep the 65,536-byte frame.
+  Continue with that offset, `detail:"full"` and the one aspect. Default page sizes are
+  unchanged (callers and callees 6). Compact answers keep the 65,536-byte frame.
+- **A page always advances.** When a row is cut by bytes, it is tested as its one-aspect
+  continuation would page it. When rows remain after it, that test includes the byte-cut
+  labels and the `over_budget` omission. A row that doesn't fit that way is refused with
+  `range_too_large`. A one-section page never answers with zero rows and its own offset as
+  `nextOffset`: rather than repeat the call, it refuses the row with `range_too_large`. A
+  row near the frame that fits only without the cut's metadata is therefore refused at
+  `limit:2` and returned at `limit:1`, where no omission is needed. A section of a
+  multi-section page may still be cut before its first row, because its one-section
+  continuation then advances or refuses. The same rule applies to compact pages, at
+  their own frame.
 - **Measurements.** Discovery as OpenCode code mode renders it (`search({namespace:"trellis"})`,
   UTF-8 bytes, by the port in `tests/codemode-signature.mjs`): the
-  default catalog goes from 18,474 to 21,528 bytes (+3,054) and `--tools explore` from
-  1,256 to 1,369. The default catalog's 15 tools advertise 127 `data` keys and leave out 62,
+  default catalog goes from 18,604 to 21,730 bytes (+3,126) and `--tools explore` from
+  1,256 to 1,369. The default catalog's 15 tools advertise 131 `data` keys and leave out 62,
   which are the 17 bookkeeping keys as they occur across those tools; the full key set
-  would advertise 189 and measured 23,428 bytes. Per tool: describe +270 (11 keys), find
-  +11 (1), search +51 (3), declaration +205 (9), outgoing +206 (8), incoming +295 (11),
+  would advertise 193 (before #1715's call-list `page` and `defaults`, 189 keys measured
+  23,428 bytes). Per tool: describe +270 (11 keys), find
+  +11 (1), search +51 (3), declaration +205 (9), outgoing +242 (10), incoming +331 (13),
   call graph +167 (7), references +329 (13), rules check +314 (13), rules explain +297
   (12), show +84 (4), endpoints +113 (5), rules diff +334 (14), rules for +112 (5), metrics
   +266 (11). Typing integers as numbers and arrays of objects as `Array<{}>` (shorter than
   `Array<unknown>`) keeps the cost down. The test pins both
-  sizes, at 21,760 and 1,408 bytes. On the 60-caller fixture, a full-detail callers page
+  sizes: the default catalog at 21,986 bytes (256 bytes over the measured size) and
+  Explore at 1,408. The advertised `trellis_incoming_calls` and `trellis_outgoing_calls`
+  name #1715's `data.page` and `data.defaults`. On the 60-caller fixture, a full-detail callers page
   is 6 rows and 29,746 bytes of section at the default limit; at `limit:50` it is cut at
   10 rows, and the whole `tools/call` reply is 47,014 bytes on the wire, LF included. The
   test checks that reply against the 49,152-byte limit. Under the 65,536-byte frame alone

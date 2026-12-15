@@ -18,6 +18,7 @@ mod call_paging;
 mod declaration_rules;
 mod explore_catalog;
 mod explore_detail;
+mod explore_full_frame;
 mod explore_module_paths;
 mod explore_oracle;
 mod explore_paging;
