@@ -4381,7 +4381,7 @@ pub(crate) mod producer_reference_tests {
                 10,
                 Some(fixture.pin),
                 &std::time::Instant::now,
-                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                std::time::Instant::now() + crate::testing::HANG_BACKSTOP,
             )
             .unwrap()
             .unwrap();

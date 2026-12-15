@@ -2221,11 +2221,12 @@ impl ReferenceCheckout {
         let (identity, topology) =
             crate::mcp_protocol::published_inactive_checkout(temp.path(), &files);
         let root = &identity.root;
-        let store = Store::open(
-            topology.clone(),
-            trellis::store::topology::WorkspaceIdentity::discover(Some(root), root).unwrap(),
-        )
-        .unwrap();
+        let store = trellis::testing::retry_admission(|| {
+            Store::open(
+                topology.clone(),
+                trellis::store::topology::WorkspaceIdentity::discover(Some(root), root)?,
+            )
+        });
         let native = store.index_baseline().unwrap();
         let mut batch = BatchFixture::from_published(&topology.index_db(&identity), root)
             .reference("rust-analyzer");
@@ -2590,11 +2591,12 @@ pub(super) fn publish_reference_docs(
     let temp = tempfile::tempdir().unwrap();
     let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(temp.path(), files);
     let root = &identity.root;
-    let store = Store::open(
-        topology.clone(),
-        trellis::store::topology::WorkspaceIdentity::discover(Some(root), root).unwrap(),
-    )
-    .unwrap();
+    let store = trellis::testing::retry_admission(|| {
+        Store::open(
+            topology.clone(),
+            trellis::store::topology::WorkspaceIdentity::discover(Some(root), root)?,
+        )
+    });
     let native = store.index_baseline().unwrap();
     let mut batch = BatchFixture::from_published(&topology.index_db(&identity), root)
         .reference("rust-analyzer");
