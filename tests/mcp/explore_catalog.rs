@@ -75,6 +75,46 @@ impl Checkout {
         }
     }
 
+    /// Serve an already published pin while startup reconciliation is held, as in the
+    /// hard-trace replay. Dropping the sender releases startup even on assertion failure.
+    pub(super) async fn pinned(
+        temp: tempfile::TempDir,
+        identity: trellis::store::topology::WorkspaceIdentity,
+        topology: TopologyRoots,
+        pin: trellis::model::IndexPin,
+    ) -> (Self, std::sync::mpsc::Sender<()>) {
+        use std::sync::{Mutex, mpsc};
+        let mut registry = CheckoutRegistry::with_roots(topology);
+        registry.attach_launch(1584, &identity).unwrap();
+        let (release, held) = mpsc::channel();
+        let (entered, startup) = mpsc::channel();
+        let held = Mutex::new(held);
+        registry.set_next_startup_hook_for_tests(Arc::new(move || {
+            entered.send(()).unwrap();
+            let _ = held.lock().unwrap().recv();
+        }));
+        let runtime = registry.activate(&identity.root_key).unwrap();
+        startup
+            .recv_timeout(trellis::testing::HANG_BACKSTOP)
+            .unwrap();
+        let scheduler = runtime.browser_scheduler().unwrap();
+        scheduler.architecture_hint();
+        tokio::task::spawn_blocking(move || {
+            scheduler.await_architecture_idle_for_tests();
+            assert!(scheduler.architecture_core_for_tests(pin).is_some());
+        })
+        .await
+        .unwrap();
+        (
+            Self {
+                _temp: temp,
+                identity,
+                registry: Arc::new(tokio::sync::Mutex::new(registry)),
+            },
+            release,
+        )
+    }
+
     pub fn session(&self, selection: ToolSet) -> Session {
         self.hooked(selection, Default::default())
     }

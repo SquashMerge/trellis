@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use trellis::mcp::catalog::ToolSet;
 
 /// Each caller's `(path, line, bindingMatch)`, the callers and impact checks' facts. A compact
-/// Explore row names its own path and line (#1672); an incoming-calls row points into its
-/// `documents` table.
+/// row names its own path and line (#1672, and #1700 for `trellis_incoming_calls`); a full
+/// incoming-calls row points into its `documents` table.
 fn callers(rows: &[Value], documents: Option<&Value>) -> Vec<(Value, Value, Value)> {
     let mut found: Vec<_> = rows
         .iter()
@@ -38,10 +38,7 @@ async fn caller_check(target: &str) {
         "trellis_incoming_calls",
         json!({"schemaVersion":1,"lookupKey":target,"limit":50,"compact":true}),
     );
-    let expected = callers(
-        direct["data"]["callers"].as_array().unwrap(),
-        Some(&direct["data"]["documents"]),
-    );
+    let expected = callers(direct["data"]["callers"].as_array().unwrap(), None);
     assert!(!expected.is_empty());
     assert_eq!(
         callers(&rows(section(&answer, "callers"), "incoming_call"), None),

@@ -70,6 +70,7 @@ fn fixture(calls: usize, has_more: bool, diagnostic: usize) -> McpIncomingWithLi
         points_elsewhere_omitted: 0,
         points_elsewhere_unproven: 0,
         unmeasured: Default::default(),
+        before: None,
     }
 }
 fn project(result: McpIncomingWithLines, modern: bool) -> Option<Value> {
@@ -90,7 +91,9 @@ fn incoming_empty_and_required_item_closed_shape() {
     for modern in [false, true] {
         let empty = project(fixture(0, false, 0), modern).unwrap();
         let data = &empty["data"];
-        assert_eq!(data.as_object().unwrap().len(), 13);
+        // #1700 adds the page.
+        assert_eq!(data.as_object().unwrap().len(), 14);
+        assert_eq!(data["page"], json!({"offset":0,"nextOffset":null}));
         assert!(data.get("stableLookupKey").is_some_and(Value::is_null));
         assert_eq!(data["semanticBases"], json!([]));
         assert_eq!(data["documents"], json!([]));
@@ -355,25 +358,33 @@ fn compact_incoming_scope_drops_only_zero_tuple_languages() {
     assert_eq!(empty["data"]["scopeCoverage"][0]["coverage"]["partial"], 1);
 }
 
-/// #944: compact callers keep every field but the proof detail; no caller field is a
-/// byte-offset label or a candidate list.
+/// #1700: compact callers are Explore's slim rows (#1672): the site, the caller's key and
+/// the binding outcome, with the values every row shares once in `data.defaults`.
 #[test]
-fn compact_incoming_callers_keep_their_fields() {
+fn compact_incoming_callers_are_slim_rows() {
     let full = project_compact(fixture(2, false, 0), false);
     let compact = project_compact(fixture(2, false, 0), true);
+    let defaults = &compact["data"]["defaults"];
     for (full, compact) in full["data"]["callers"]
         .as_array()
         .unwrap()
         .iter()
         .zip(compact["data"]["callers"].as_array().unwrap())
     {
-        let mut kept = full.as_object().unwrap().clone();
-        kept.remove("binding");
-        kept.remove("semanticBasisRef");
-        assert_eq!(compact.as_object().unwrap(), &kept);
-        assert_eq!(compact["callerDisplayKey"], "a.js#Owner");
+        // Without a stable key, the caller is named by its syntax ID.
+        assert_eq!(
+            compact,
+            &json!({"path":"a.js","line":full["lines"]["start"],
+                "callerLookupKey":full["ownerSyntaxId"],"bindingMatch":full["bindingMatch"]})
+        );
+        for field in ["callerRole", "calleeText", "disposition", "boundaryReason"] {
+            assert_eq!(defaults[field], full[field], "{field}");
+        }
     }
-    assert_eq!(compact["data"]["documents"], full["data"]["documents"]);
+    assert_eq!(defaults["evidenceTier"], "syntax");
+    assert_eq!(defaults["freshness"], "fresh");
+    assert!(compact["data"].get("documents").is_none());
+    assert!(full["data"]["documents"].is_array() && full["data"].get("defaults").is_none());
 }
 
 /// #1638 fixture: `Target` in `defs/target.rs` and a same-name `Target` in `defs/other.rs`.
@@ -420,6 +431,7 @@ mod points_elsewhere {
         let found = read
             .mcp_incoming_excluding_bound_elsewhere(
                 &root.syntax_id,
+                0,
                 limit,
                 Some(fixture.pin),
                 Some(PRODUCER),
@@ -623,6 +635,7 @@ fn explore_callers_share_the_points_elsewhere_default() {
             range: offset..offset + limit,
             compact: false,
             local_closure: true,
+            paging: None,
         },
         IncomingOmitted {
             bound_elsewhere: facts.bound_elsewhere_omitted(offset, limit),

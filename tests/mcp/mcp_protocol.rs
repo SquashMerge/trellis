@@ -7479,7 +7479,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 69,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 70,
             "{reply}"
         );
     }
@@ -19794,13 +19794,18 @@ async fn compact_outgoing_drops_the_full_answers_hints_but_keeps_its_completenes
     let calls = |v: &Value| v["data"]["calls"].as_array().unwrap().clone();
     assert_eq!(calls(&full).len(), 6, "{full}");
     assert_eq!(calls(&compact).len(), 6, "{compact}");
-    let ids = |v: &Value| {
+    // #1700: a compact call is located by its line; full calls carry their IDs and lines.
+    let lines = |v: &Value| {
         calls(v)
             .iter()
-            .map(|c| c["callId"].clone())
+            .map(|c| {
+                c.get("line")
+                    .cloned()
+                    .unwrap_or(c["lines"]["start"].clone())
+            })
             .collect::<Vec<_>>()
     };
-    assert_eq!(ids(&full), ids(&compact));
+    assert_eq!(lines(&full), lines(&compact));
     for call in calls(&full) {
         assert!(
             call["displayKey"].as_str().unwrap().contains("@byte:"),
@@ -19817,14 +19822,14 @@ async fn compact_outgoing_drops_the_full_answers_hints_but_keeps_its_completenes
     );
     assert!(full["data"]["documents"].as_array().unwrap().len() > 1);
     for call in calls(&compact) {
-        assert!(call.get("displayKey").is_none(), "{call}");
-        assert!(call.get("nativeCandidates").is_none(), "{call}");
-        assert_eq!(call["doc"], 0);
-        assert!(call["lines"].is_object() && call["calleeText"] == "foo");
+        for field in ["displayKey", "nativeCandidates", "doc", "callId", "lines"] {
+            assert!(call.get(field).is_none(), "{field}: {call}");
+        }
+        assert!(call["line"].is_number() && call["calleeText"] == "foo");
     }
-    let documents = compact["data"]["documents"].as_array().unwrap();
-    assert_eq!(documents.len(), 1, "{compact}");
-    assert_eq!(documents[0]["document"]["path"], "src/lib.rs");
+    // #1700: compact calls name their path, here the section default, not a document table.
+    assert!(compact["data"].get("documents").is_none(), "{compact}");
+    assert_eq!(compact["data"]["defaults"]["path"], "src/lib.rs");
     assert_eq!(full["warnings"], compact["warnings"]);
     assert_eq!(full["partial"], compact["partial"]);
     mcp.finish();
@@ -19854,12 +19859,17 @@ async fn compact_incoming_lists_only_the_searched_languages_scope_row() {
     assert_eq!(rows(&compact), [full_rows[1].clone()], "{compact}");
     assert_eq!(full_rows[1]["language"], "rust");
     assert!(full_rows[1]["coverage"]["selected"].as_u64().unwrap() > 0);
+    // #1700: a compact caller is located by its line; a full one also carries its call ID.
     let callers = |v: &Value| {
         v["data"]["callers"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|c| c["callId"].clone())
+            .map(|c| {
+                c.get("line")
+                    .cloned()
+                    .unwrap_or(c["lines"]["start"].clone())
+            })
             .collect::<Vec<_>>()
     };
     assert_eq!(callers(&full).len(), 2, "{full}");
