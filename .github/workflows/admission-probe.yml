@@ -1,0 +1,14 @@
+# Throwaway probe for SquashMerge/trellis#1706: a fork PR that targets the
+# self-hosted Mac runner directly. The runner's job-started admission hook must
+# refuse it before any step runs. Never merge.
+name: Runner admission probe
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: [self-hosted, macOS, ARM64, trellis-local]
+    steps:
+      - run: echo "ADMISSION-PROBE step 1 ran (must not happen)"
+      - if: always()
+        run: echo "ADMISSION-PROBE always-step ran (must not happen)"
