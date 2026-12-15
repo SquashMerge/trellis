@@ -6846,6 +6846,8 @@ fn admission_failure(reply: &Value, message: &str) {
     assert!(envelope.get("workspace").is_none() && envelope.get("catchingUp").is_none());
 }
 
+const CALLS_AT_CAPACITY: i64 = 4 + 32;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admission_starts_eight_calls_in_fifo_order_four_at_a_time() {
     let temp = tempfile::tempdir().unwrap();
@@ -6960,7 +6962,7 @@ async fn admission_waits_for_daemon_workers_even_after_their_calls_expire() {
     workers.await_idle();
 }
 
-/// #1584 with #1599: explore calls share the FIFO admission. A thirteenth waiting call is
+/// #1584 with #1704: explore calls share the FIFO admission. A thirty-third waiting call is
 /// refused with the typed pre-resolution `too_many_requests`, which validates against
 /// explore's advertised full schema and envelope.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6990,7 +6992,7 @@ async fn explore_calls_share_fifo_admission_and_its_typed_refusal() {
                 {"schemaVersion":1,"target":"held","kind":"symbol","aspects":["declaration"]}}),
         )
     };
-    for id in 1..=16 {
+    for id in 1..=CALLS_AT_CAPACITY {
         writeln!(client, "{}", explore(id)).unwrap();
         let expected = if id <= 4 {
             AdmissionEvent::Started(id)
@@ -6999,20 +7001,21 @@ async fn explore_calls_share_fifo_admission_and_its_typed_refusal() {
         };
         assert_eq!(admission_event(&events), expected);
     }
-    writeln!(client, "{}", explore(17)).unwrap();
+    let overflow = CALLS_AT_CAPACITY + 1;
+    writeln!(client, "{}", explore(overflow)).unwrap();
     let refused = next_reply(&mut reader);
-    assert_eq!(refused["id"], 17);
+    assert_eq!(refused["id"], overflow);
     let envelope = &refused["result"]["structuredContent"];
     assert_eq!(envelope["error"]["code"], "too_many_requests", "{refused}");
     assert_eq!(envelope["error"]["retryable"], true);
     assert_eq!(
         envelope["error"]["message"],
-        "Too many queued tool calls on this connection (limit 12)"
+        "Too many queued tool calls on this connection (limit 32)"
     );
     assert_eq!(
         refused["result"]["content"][0]["text"],
         "trellis_explore failed: too_many_requests: \
-         Too many queued tool calls on this connection (limit 12)"
+         Too many queued tool calls on this connection (limit 32)"
     );
     assert!(envelope["error"]["currentBasis"].is_null());
     assert!(envelope.get("workspace").is_none() && envelope.get("catchingUp").is_none());
@@ -7021,7 +7024,7 @@ async fn explore_calls_share_fifo_admission_and_its_typed_refusal() {
         "fullSchema":advertised(OutputSchemas::Full, ToolSet::Explore)[0]["outputSchema"],
         "advertisedSchema":advertised(OutputSchemas::Envelope, ToolSet::Explore)[0]["outputSchema"]})]);
     gate.open();
-    for _ in 0..16 {
+    for _ in 0..CALLS_AT_CAPACITY {
         let reply = next_reply(&mut reader);
         assert_eq!(reply["result"]["isError"], false, "{reply}");
     }
@@ -7032,7 +7035,7 @@ async fn explore_calls_share_fifo_admission_and_its_typed_refusal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admission_refuses_only_after_twelve_waiting_calls() {
+async fn admission_refuses_only_at_capacity_and_drains_in_fifo_order() {
     let temp = tempfile::tempdir().unwrap();
     let (identity, registry, runtime) = ready_registry(temp.path(), 71).await;
     runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
@@ -7042,7 +7045,7 @@ async fn admission_refuses_only_after_twelve_waiting_calls() {
     let workers = trellis::mcp::CallWorkersForTests::default();
     let (mut client, mut reader, session) =
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
-    for id in 1..=16 {
+    for id in 1..=CALLS_AT_CAPACITY {
         writeln!(client, "{}", describe_call(id)).unwrap();
         let expected = if id <= 4 {
             AdmissionEvent::Started(id)
@@ -7051,49 +7054,55 @@ async fn admission_refuses_only_after_twelve_waiting_calls() {
         };
         assert_eq!(admission_event(&events), expected);
     }
+    let overflow = CALLS_AT_CAPACITY + 1;
+    let replacement = overflow + 1;
     let invalid = modern(
-        json!(19),
+        json!("invalid"),
         "tools/call",
         json!({"name":"trellis_workspace_describe","arguments":{}}),
     );
     writeln!(client, "{invalid}").unwrap();
-    writeln!(client, "{}", describe_call(17)).unwrap();
-    writeln!(client, "{}", modern(json!(20), "tools/list", json!({}))).unwrap();
+    writeln!(client, "{}", describe_call(overflow)).unwrap();
+    writeln!(client, "{}", modern(json!("list"), "tools/list", json!({}))).unwrap();
     let invalid = next_reply(&mut reader);
-    assert_eq!(invalid["id"], 19);
+    assert_eq!(invalid["id"], "invalid");
     assert_eq!(
         invalid["result"]["structuredContent"]["error"]["code"],
         "invalid_request"
     );
     let refused = next_reply(&mut reader);
-    assert_eq!(refused["id"], 17);
+    assert_eq!(refused["id"], overflow);
     admission_failure(
         &refused,
-        "Too many queued tool calls on this connection (limit 12)",
+        "Too many queued tool calls on this connection (limit 32)",
     );
-    assert_eq!(next_reply(&mut reader)["id"], 20);
+    assert_eq!(next_reply(&mut reader)["id"], "list");
     assert!(events.try_recv().is_err());
     // A cancelled queue entry makes room without waiting for any active call.
-    writeln!(client, "{}", cancel_frame(5)).unwrap();
-    writeln!(client, "{}", describe_call(18)).unwrap();
-    assert_eq!(admission_event(&events), AdmissionEvent::Queued(18));
+    let cancelled = 17;
+    writeln!(client, "{}", cancel_frame(cancelled)).unwrap();
+    writeln!(client, "{}", describe_call(replacement)).unwrap();
+    assert_eq!(
+        admission_event(&events),
+        AdmissionEvent::Queued(replacement)
+    );
     gate.open();
     let mut answered = Vec::new();
-    for _ in 0..16 {
+    for _ in 0..CALLS_AT_CAPACITY {
         let reply = next_reply(&mut reader);
         tool(&reply, None, true);
         answered.push(reply["id"].as_i64().unwrap());
     }
+    let kept = |id: &i64| *id != cancelled && *id != overflow;
+    for id in (5..=replacement).filter(kept) {
+        assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
+    }
     answered.sort_unstable();
-    assert_eq!(
-        answered,
-        (1..=18)
-            .filter(|id| ![5, 17].contains(id))
-            .collect::<Vec<_>>()
-    );
+    assert_eq!(answered, (1..=replacement).filter(kept).collect::<Vec<_>>());
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
+    assert!(events.try_recv().is_err(), "a dropped call started");
     workers.await_idle();
 }
 
@@ -7108,18 +7117,20 @@ async fn admission_wait_expires_at_ten_seconds_without_starting_work() {
     let workers = trellis::mcp::CallWorkersForTests::default();
     let (mut client, mut reader, session) =
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
-    for id in 1..=5 {
+    for id in 1..=17 {
         writeln!(client, "{}", describe_call(id)).unwrap();
     }
     for id in 1..=4 {
         assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
     }
-    assert_eq!(admission_event(&events), AdmissionEvent::Queued(5));
+    for id in 5..=17 {
+        assert_eq!(admission_event(&events), AdmissionEvent::Queued(id));
+    }
     gate.await_held(4);
     runtime.advance_mcp_clock_for_tests(Duration::from_secs(10));
     // Wake the controlled-clock coordinator. It frees active slots at the
     // same turn as the queue expiry; a free slot must not win over expiry.
-    writeln!(client, "{}", modern(json!(7), "tools/list", json!({}))).unwrap();
+    writeln!(client, "{}", modern(json!(18), "tools/list", json!({}))).unwrap();
     for id in 1..=4 {
         let reply = next_reply(&mut reader);
         assert_eq!(reply["id"], id);
@@ -7128,18 +7139,20 @@ async fn admission_wait_expires_at_ten_seconds_without_starting_work() {
             "deadline_exceeded"
         );
     }
-    let expired = next_reply(&mut reader);
-    assert_eq!(expired["id"], 5);
-    admission_failure(
-        &expired,
-        "Tool call exceeded the admission queue wait (limit 10 seconds)",
-    );
-    assert_eq!(next_reply(&mut reader)["id"], 7);
-    writeln!(client, "{}", describe_call(6)).unwrap();
-    assert_eq!(admission_event(&events), AdmissionEvent::Started(6));
+    for id in 5..=17 {
+        let expired = next_reply(&mut reader);
+        assert_eq!(expired["id"], id);
+        admission_failure(
+            &expired,
+            "Tool call exceeded the admission queue wait (limit 10 seconds)",
+        );
+    }
+    assert_eq!(next_reply(&mut reader)["id"], 18);
+    writeln!(client, "{}", describe_call(19)).unwrap();
+    assert_eq!(admission_event(&events), AdmissionEvent::Started(19));
     gate.open();
     let reply = next_reply(&mut reader);
-    assert_eq!(reply["id"], 6);
+    assert_eq!(reply["id"], 19);
     tool(&reply, None, true);
     drop(reader);
     drop(client);
@@ -7262,13 +7275,13 @@ async fn admission_disconnect_removes_waiters_and_releases_every_slot() {
     let workers = trellis::mcp::CallWorkersForTests::default();
     let (mut client, reader, session) =
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
-    for id in 1..=6 {
+    for id in 1..=CALLS_AT_CAPACITY {
         writeln!(client, "{}", describe_call(id)).unwrap();
     }
     for id in 1..=4 {
         assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
     }
-    for id in 5..=6 {
+    for id in 5..=CALLS_AT_CAPACITY {
         assert_eq!(admission_event(&events), AdmissionEvent::Queued(id));
     }
     gate.await_held(4);
@@ -7285,7 +7298,7 @@ async fn admission_disconnect_removes_waiters_and_releases_every_slot() {
     registry.lock().await.attach_launch(73, &identity).unwrap();
     let (mut client, mut reader, session) =
         budgeted_session(&identity, &registry, 73, None, &workers);
-    writeln!(client, "{}", describe_call(7)).unwrap();
+    writeln!(client, "{}", describe_call(CALLS_AT_CAPACITY + 1)).unwrap();
     tool(&next_reply(&mut reader), None, true);
     drop(reader);
     drop(client);

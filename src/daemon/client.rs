@@ -1322,8 +1322,8 @@ const MAX_DUE: usize = 2048;
 ///
 /// Ownership: the stdin reader owns framing; this loop owns everything else.
 /// It holds at most one frame read past the last fence, the forwarded
-/// requests (16 calls including those waiting in the daemon, and 16 non-calls),
-/// and the due outcomes.
+/// requests (up to `admission::MAX_OUTSTANDING` calls including those waiting
+/// in the daemon, and 16 non-calls), and the due outcomes.
 /// Frames are handled one at a time in arrival order: calls are forwarded as
 /// they arrive and non-call requests in order. No ID-bearing outcome is
 /// written while handling a frame; every one is decided at a fence, which

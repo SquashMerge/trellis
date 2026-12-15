@@ -1005,7 +1005,7 @@ fn legacy_mcp_reconnect_restores_handshake_without_new_client() {
 
 /// While a call is held at the daemon's send decision, the relay keeps
 /// answering input (Decision 0009 §7): protocol errors locally, at most 16
-/// outstanding non-call requests and 16 outstanding calls (the excess refused at once,
+/// outstanding non-call requests and 36 outstanding calls (the excess refused at once,
 /// calls in the pre-resolution shape), an outstanding ID refused as a
 /// duplicate, and a cancelled ID reusable. A cancel written in the burst still
 /// suppresses the held call.
@@ -1087,7 +1087,18 @@ fn relay_admission_keeps_cancellation_validation_and_request_bounds() {
                 push("x".repeat(16_385));
             }
             "requests" => (100..118).for_each(|id| push(list(id).to_string())),
-            "calls" => (200..216).for_each(|id| push(call(json!(id)).to_string())),
+            "calls" => {
+                for id in 200..236 {
+                    push(call(json!(id)).to_string());
+                }
+                // The relay answers this locally, even with the daemon held. It
+                // must come after the overflow refusal, which is also local.
+                push(
+                    json!({"jsonrpc":"2.0","id":"after-overflow",
+                        "method":"unknown/method","params":metadata})
+                    .to_string(),
+                );
+            }
             "duplicate" => {
                 push(list(8).to_string());
                 push(list(8).to_string());
@@ -1142,15 +1153,15 @@ fn relay_admission_keeps_cancellation_validation_and_request_bounds() {
                 assert_eq!(refused_ids, vec![116, 117]);
             }
             "calls" => {
-                // A and fifteen more are outstanding: the next one is refused.
+                // A and 35 more are outstanding: the next one is refused.
                 let refused = next();
-                assert_eq!(refused["id"], 215, "{refused}");
+                assert_eq!(refused["id"], 235, "{refused}");
                 let envelope = &refused["result"]["structuredContent"];
                 assert_eq!(envelope["error"]["code"], "too_many_requests", "{refused}");
                 assert_eq!(envelope["error"]["retryable"], true);
                 assert_eq!(
                     envelope["error"]["message"],
-                    "Too many outstanding tool calls on this connection (limit 16)"
+                    "Too many outstanding tool calls on this connection (limit 36)"
                 );
                 assert_eq!(
                     envelope["error"]["attemptedWorkspace"]["value"],
@@ -1158,6 +1169,9 @@ fn relay_admission_keeps_cancellation_validation_and_request_bounds() {
                 );
                 assert!(envelope.get("workspace").is_none(), "{refused}");
                 assert!(envelope.get("catchingUp").is_none(), "{refused}");
+                let marker = next();
+                assert_eq!(marker["id"], "after-overflow", "{marker}");
+                assert_eq!(marker["error"]["code"], -32601, "{marker}");
                 writeln!(
                     peer.stdin.as_mut().unwrap(),
                     "{}",
@@ -1183,20 +1197,25 @@ fn relay_admission_keeps_cancellation_validation_and_request_bounds() {
                 }
             }
             "calls" => {
-                // The daemon can pause several calls at launch_final before
-                // writing any replies. Release each in order of arrival there.
-                for _ in 0..15 {
-                    hold(&listener).write_all(b"x").unwrap();
-                }
-                let mut answered = Vec::new();
-                for _ in 0..15 {
-                    let reply = next();
-                    // The relay's deadline answer is a result object too.
-                    assert_eq!(reply["result"]["isError"], false, "{reply}");
-                    answered.push(reply["id"].as_u64().unwrap());
-                }
+                // The daemon can pause several calls at launch_final before writing
+                // replies. Drain replies while releasing these pauses so a full
+                // output buffer cannot hold up the next call.
+                let mut answered = std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        for _ in 200..235 {
+                            hold(&listener).write_all(b"x").unwrap();
+                        }
+                    });
+                    (200..235)
+                        .map(|_| {
+                            let reply = next();
+                            assert_eq!(reply["result"]["isError"], false, "{reply}");
+                            reply["id"].as_u64().unwrap()
+                        })
+                        .collect::<Vec<_>>()
+                });
                 answered.sort_unstable();
-                assert_eq!(answered, (200..215).collect::<Vec<_>>());
+                assert_eq!(answered, (200..235).collect::<Vec<_>>());
             }
             "duplicate" => {
                 // The original ID8 is answered once the daemon is released.
@@ -1213,11 +1232,12 @@ fn relay_admission_keeps_cancellation_validation_and_request_bounds() {
             }
             _ => {}
         }
-        assert!(
-            peer.lines.recv_timeout(Duration::from_millis(200)).is_err(),
+        peer.finish_unreaped();
+        assert_eq!(
+            peer.lines.recv_timeout(trellis::testing::HANG_BACKSTOP),
+            Err(mpsc::RecvTimeoutError::Disconnected),
             "the cancelled call or a suppressed reply produced stdout"
         );
-        peer.finish_unreaped();
         unsafe { libc::kill(-(peer.child.id() as libc::pid_t), libc::SIGKILL) };
         assert!(peer.child.wait().unwrap().success());
         peer.reaped = true;

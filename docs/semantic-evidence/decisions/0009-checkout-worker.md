@@ -164,6 +164,8 @@ Jev and ACP providers and their ledger opens are retired by the [owner ruling 20
 
 *Amended by [#1599](../../amendments/mcp-readonly-pilot-contract/1599-queue-concurrent-calls.md): The admission, call deadline, and relay timing rules in this section are superseded.*
 
+*Amended by [#1704: Queue calls past the 16-call relay limit](../../amendments/0009-checkout-worker/1704-expand-call-queue.md): Supersedes #1599's waiting and outstanding-call bounds.*
+
 **Two admission points:**
 - **Protocol acceptance:** the relay, or a direct daemon-socket client's session, reads a complete valid `tools/call`. The call's **deadline** (five seconds) starts here.
 - **Read admission:** the existing contract step for a resolved checkout. Application fields are validated, then the root is checked, before read admission and again at final eligibility. That ordering is unchanged.
