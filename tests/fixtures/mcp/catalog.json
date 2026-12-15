@@ -735,7 +735,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 67
+                  "const": 68
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -6018,7 +6018,7 @@
                 },
                 "page": {
                   "additionalProperties": false,
-                  "description": "nextCall asks for the next page at this basis; nextOffset is null on the last.",
+                  "description": "nextCall asks for the next page at this basis, when it fits a request; else repeat the request with symbolId, offset:nextOffset and that expectedBasis. nextOffset is null on the last page.",
                   "properties": {
                     "nextCall": {
                       "additionalProperties": false,
@@ -8398,7 +8398,7 @@
                 },
                 "page": {
                   "additionalProperties": false,
-                  "description": "nextCall asks for the next page at this basis; nextOffset is null on the last.",
+                  "description": "nextCall asks for the next page at this basis, when it fits a request; else repeat the request with symbolId, offset:nextOffset and that expectedBasis. nextOffset is null on the last page.",
                   "properties": {
                     "nextCall": {
                       "additionalProperties": false,

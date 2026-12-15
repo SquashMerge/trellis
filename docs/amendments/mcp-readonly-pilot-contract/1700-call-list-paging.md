@@ -6,7 +6,7 @@
 - **Ratification:** proposed, for ratification under the supervisor's delegation
 - **Amends:** [`trellis_outgoing_calls` (W4)](../../mcp-readonly-pilot-contract.md#trellis_outgoing_calls-w4), [Incoming calls (syntax tier)](../../mcp-readonly-pilot-contract.md#incoming-calls-syntax-tier), [#1674 the summary](1674-answer-completeness.md#the-summary), [#1672 compact rows](1672-slim-compact-rows.md#compact-rows)
 
-`toolVersion` is **67** (previously 66, [#1674](1674-answer-completeness.md)). Both tools'
+`toolVersion` is **68** (previously 67, [#1703](1703-path-mod-attribution.md)). Both tools'
 input and output schemas change. Their descriptions are unchanged. The tool sets, their
 entries and their order are unchanged.
 
@@ -43,6 +43,13 @@ The 2026-12-14 benchmark found three gaps in `trellis_incoming_calls`:
   - On a cut page, `nextCall` repeats the request's own arguments, with `offset` set to
     `nextOffset` and `expectedBasis` set to the answer's basis. As with #769's
     `nextCall`, it is never compacted: its `arguments` are complete and work as given.
+  - `nextCall` is given only when it can be sent. Its `tools/call` frame, measured with
+    a 16-digit ID and the modern protocol's per-request `_meta`, must fit the
+    16,384-byte request cap. A request near the cap, for example one with a very long
+    `lookupKey`, can get a page whose continuation would not fit. That page leaves
+    `nextCall` out and keeps `nextOffset`. The continuation is then the same request with
+    `offset:nextOffset` and `expectedBasis` set to the answer's basis, naming the
+    declaration by the answer's `symbolId` in place of the long `lookupKey`.
   - There is no total, because the incoming scan stops at the first kept caller past the
     page.
 - **Agreement.** `completeness.truncated` is true exactly when `page.nextOffset` is not
@@ -65,10 +72,13 @@ This extends #1674's summary.
 - **Counts.** `boundSites` and `unprovenSites` count the page's own calls, as #1674's
   standalone answer does, with one exception: a **last page** (`nextOffset` null) at an
   `offset` past 0 that was **read at an `expectedBasis`**.
-  - Such a page counts the whole relation: the sites before `offset`, counted by #1674's
-    rules at the same basis, plus its own.
-  - The basis pin proves that every page was read from one index state. A request whose
-    `expectedBasis` is no longer current fails `revision_conflict`, as before.
+  - Such a page counts the whole relation. The final request recounts, in the same scan
+    and at the pinned basis, the sites before `offset` by #1674's rules, and adds its
+    own.
+  - The pin fixes the index state that is counted. It does not prove that the earlier
+    pages were fetched, and a direct request for the last page counts the same way. A
+    request whose `expectedBasis` is no longer current fails `revision_conflict`, as
+    before.
   - Following `nextCall` gives this pin for free.
 - **`status`.** `status` is `complete` exactly when all of these hold:
   - `truncated` is false;

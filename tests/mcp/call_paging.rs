@@ -403,3 +403,101 @@ async fn call_paging_compact_rows_are_slim_and_full_rows_unchanged() {
         }
     }
 }
+
+/// A checkout whose `src/lib.rs` declares `sink` and a function named `name` that calls it
+/// twice.
+async fn long_key_checkout(name: &str) -> crate::explore_catalog::Checkout {
+    use trellis::store::topology::{TopologyRoots, WorkspaceIdentity};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("checkout");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let identity = WorkspaceIdentity::discover(Some(&root), &root)
+        .unwrap()
+        .attach_marker()
+        .unwrap();
+    let lib = format!("pub fn sink() {{}}\npub fn {name}() {{\n    sink();\n    sink();\n}}\n");
+    let spec = crate::graph_fixtures::Spec::new(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"srv\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", &lib),
+    ]);
+    let mut publisher = crate::graph_fixtures::Publisher::open(temp.path(), &root);
+    publisher
+        .store
+        .mcp_prepare_virgin_queue_for_tests()
+        .unwrap();
+    publisher.publish(&spec);
+    drop(publisher);
+    let topology =
+        TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
+    crate::explore_catalog::Checkout::published(temp, identity, topology).await
+}
+
+/// #1700 review: a ready-to-send `nextCall` is always sendable. A request that fits the
+/// 16,384-byte request cap with a long `lookupKey` gets a continuation whose added `offset`
+/// and `expectedBasis` would not fit, so the answer leaves `nextCall` out and keeps
+/// `nextOffset`; the same request by `symbolId` continues it. A short key's `nextCall` goes
+/// through the transport as given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn call_paging_next_call_is_left_out_when_it_would_not_fit_a_request() {
+    use trellis::mcp::wire::REQUEST_BYTES;
+    let frame = |arguments: &Value| {
+        bytes(&crate::mcp_protocol::modern(
+            json!(9),
+            "tools/call",
+            json!({"name":"trellis_outgoing_calls","arguments":arguments}),
+        ))
+    };
+    // A name that puts the first request about 40 bytes under the cap.
+    let args = |name: &str| {
+        json!({"schemaVersion":1,"lookupKey":format!("src/lib.rs::{name}"),"limit":1,
+            "compact":true})
+    };
+    let base = frame(&args(""));
+    let name = format!("f{}", "a".repeat(REQUEST_BYTES - 40 - base - 1));
+    let checkout = long_key_checkout(&name).await;
+    let mut session = checkout.session(ToolSet::All);
+    let first = args(&name);
+    assert!(frame(&first) <= REQUEST_BYTES);
+    let answer = ask(&mut session, "trellis_outgoing_calls", first.clone());
+    let page = &answer["data"]["page"];
+    assert_eq!(page["nextOffset"], 1, "{page}");
+    assert!(page.get("nextCall").is_none(), "{page}");
+    assert_eq!(answer["data"]["completeness"]["truncated"], true);
+    // The literal continuation would be over the cap: the transport refuses it.
+    let mut literal = first.clone();
+    literal["offset"] = json!(1);
+    literal["expectedBasis"] = answer["evidenceBasis"].clone();
+    assert!(frame(&literal) > REQUEST_BYTES, "{} bytes", frame(&literal));
+    let refused = session.request(
+        "tools/call",
+        json!({"name":"trellis_outgoing_calls","arguments":literal}),
+    );
+    assert_eq!(refused["error"]["code"], -32600, "{refused}");
+    // The same request by `symbolId` continues it, at the same basis, to the last page.
+    let mut session = checkout.session(ToolSet::All);
+    let last = ask(
+        &mut session,
+        "trellis_outgoing_calls",
+        json!({"schemaVersion":1,"symbolId":answer["data"]["symbolId"],"limit":1,
+            "compact":true,"offset":1,"expectedBasis":answer["evidenceBasis"]}),
+    );
+    assert_eq!(last["data"]["calls"].as_array().unwrap().len(), 1, "{last}");
+    assert!(last["data"]["page"]["nextOffset"].is_null(), "{last}");
+    // A short key's hint is present and goes through the transport as given.
+    let checkout = long_key_checkout("short_caller").await;
+    let mut session = checkout.session(ToolSet::All);
+    let answer = ask(&mut session, "trellis_outgoing_calls", args("short_caller"));
+    let call = &answer["data"]["page"]["nextCall"];
+    assert!(frame(&call["arguments"]) <= REQUEST_BYTES);
+    let reply = session.request(
+        "tools/call",
+        json!({"name":call["tool"],"arguments":call["arguments"]}),
+    );
+    assert!(reply.get("error").is_none(), "{reply}");
+    let next = &reply["result"]["structuredContent"]["data"];
+    assert_eq!(next["calls"].as_array().unwrap().len(), 1, "{next}");
+    assert!(next["page"]["nextOffset"].is_null(), "{next}");
+}

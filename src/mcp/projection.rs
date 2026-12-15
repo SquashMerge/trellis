@@ -1032,7 +1032,12 @@ impl Paging<'_> {
                 json!({"indexGeneration":pin.index_generation.to_string(),
                     "indexRevision":pin.index_revision}),
             );
-            page["nextCall"] = json!({"tool":tool,"arguments":arguments});
+            // A ready-to-send hint must be sendable: it is given only when its request frame
+            // fits the request cap (#1700 review). Otherwise `nextOffset` alone continues it,
+            // with the shorter `symbolId` in place of a long `lookupKey`.
+            if next_call_fits(tool, &arguments) {
+                page["nextCall"] = json!({"tool":tool,"arguments":arguments});
+            }
         }
         Some(page)
     }
@@ -1073,6 +1078,17 @@ impl Paging<'_> {
             ),
         }
     }
+}
+
+/// Whether `tools/call` of `tool` with `arguments` fits the transport's request cap
+/// (`wire::REQUEST_BYTES`, without its LF), measured with the longest safe integer ID and the
+/// modern protocol's per-request `_meta` (#1700 review).
+fn next_call_fits(tool: &str, arguments: &serde_json::Map<String, Value>) -> bool {
+    let frame = json!({"jsonrpc":"2.0","id":super::wire::SAFE_INTEGER,"method":"tools/call",
+        "params":{"name":tool,"arguments":arguments,
+            "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities":{}}}});
+    serde_json::to_vec(&frame).is_ok_and(|bytes| bytes.len() <= super::wire::REQUEST_BYTES)
 }
 
 /// #1700: a compact standalone call list's rows are Explore's compact call rows (#1672): the
