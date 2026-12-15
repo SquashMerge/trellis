@@ -676,7 +676,8 @@ pub(crate) struct RustReexports {
     pub(crate) aliases: BTreeMap<DocumentKey, BTreeSet<String>>,
     /// Whether one of them is past the resolver's chain bound.
     pub(crate) bounded: bool,
-    /// The keys a named re-export binds, proved or not (#1717): no glob item shadows them.
+    /// The keys a named re-export binds, proved or past its bound (#1717): they shadow every
+    /// glob's item.
     pub(crate) keys: BTreeSet<String>,
 }
 /// One hop of Rust glob re-exports from the derived keys of a module path (#1717).
@@ -687,20 +688,20 @@ pub(crate) struct RustGlobStep {
     /// Whether one of those globs' paths is past the resolver's chain bound.
     pub(crate) bounded: bool,
 }
-/// What a Rust module's named `pub` or `pub(crate)` re-export binds (#1712), by the key it
-/// spells below its file. One that the resolver could not prove for any reason but its
-/// chain bound is not kept.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Reexport {
-    /// The declarations, by document and syntax ID, and the syntax IDs of this file's alias
-    /// declarations (`use a::B as C`) they stand for: a path names the target, not the
-    /// `use` that renames it.
-    Proved {
-        declarations: BTreeSet<(DocumentKey, String)>,
-        aliases: BTreeSet<String>,
-    },
-    /// The chain passed the resolver's bound: a lookup it could answer refuses.
-    Bounded,
+/// What a Rust module's named `pub` and `pub(crate)` re-exports of one key bind (#1712), by
+/// the key they spell below their file. Each import counts on its own: one proved, one past
+/// the chain bound, both kept. An import the resolver could not prove for any other reason
+/// adds nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Reexport {
+    /// The proved declarations, by document and syntax ID.
+    pub(crate) declarations: BTreeSet<(DocumentKey, String)>,
+    /// The syntax IDs of this file's alias declarations (`use a::B as C`) that proved
+    /// imports stand for: a path names the target, not the `use` that renames it.
+    pub(crate) aliases: BTreeSet<String>,
+    /// One of the imports passed the resolver's chain bound: a lookup with no other target
+    /// refuses.
+    pub(crate) bounded: bool,
 }
 impl SiteResolution {
     fn unknown(reason: &'static str) -> Self {
@@ -2133,8 +2134,8 @@ fn file_references<'a>(
     })
 }
 
-/// A Rust module's re-export into its source's (#1712): two imports of one key in either
-/// namespace join, and a chain past its bound is kept over anything proved.
+/// A Rust module's re-export into its source's (#1712): imports of one key join, each
+/// adding its proved declarations and alias, or its chain cut, alongside the others'.
 fn record_reexport(
     found: &mut SourceReferences,
     reexport: ReexportSite,
@@ -2147,16 +2148,17 @@ fn record_reexport(
         alias,
         resolution,
     } = reexport;
-    let resolution = match resolution {
-        ReexportResolution::Unproved => return Ok(()),
-        ReexportResolution::Bounded => Reexport::Bounded,
+    match resolution {
+        ReexportResolution::Unproved => {}
+        ReexportResolution::Bounded => found.reexports.entry(suffix).or_default().bounded = true,
         ReexportResolution::Proved(proved) => {
-            let mut declarations = BTreeSet::new();
+            let record = found.reexports.entry(suffix).or_default();
             for (document, sid) in proved {
                 check()?;
-                declarations.insert((docs[document].key.clone(), sid));
+                record
+                    .declarations
+                    .insert((docs[document].key.clone(), sid));
             }
-            let mut aliases = BTreeSet::new();
             if let Some((start, end)) = alias {
                 for declaration in &docs[source].declarations {
                     check()?;
@@ -2164,37 +2166,9 @@ fn record_reexport(
                         && declaration.range.start == start
                         && declaration.range.end == end
                     {
-                        aliases.insert(declaration.syntax_id.clone());
+                        record.aliases.insert(declaration.syntax_id.clone());
                     }
                 }
-            }
-            Reexport::Proved {
-                declarations,
-                aliases,
-            }
-        }
-    };
-    match found.reexports.entry(suffix) {
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            entry.insert(resolution);
-        }
-        std::collections::btree_map::Entry::Occupied(mut entry) => {
-            match (entry.get_mut(), resolution) {
-                (
-                    Reexport::Proved {
-                        declarations,
-                        aliases,
-                    },
-                    Reexport::Proved {
-                        declarations: more,
-                        aliases: renamed,
-                    },
-                ) => {
-                    declarations.extend(more);
-                    aliases.extend(renamed);
-                }
-                (old, Reexport::Bounded) => *old = Reexport::Bounded,
-                (Reexport::Bounded, Reexport::Proved { .. }) => {}
             }
         }
     }

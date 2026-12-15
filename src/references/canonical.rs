@@ -152,12 +152,14 @@ impl SourceReferences {
             "semantic": semantic,
             "reexports": reexports
                 .iter()
-                .map(|(suffix, reexport)| match reexport {
-                    super::Reexport::Proved {
+                .map(|(suffix, reexport)| {
+                    // Exhaustive, so a new field fails to compile until it is compared.
+                    let super::Reexport {
                         declarations,
                         aliases,
-                    } => json!([suffix, declarations, aliases]),
-                    super::Reexport::Bounded => json!([suffix, "bounded"]),
+                        bounded,
+                    } = reexport;
+                    json!([suffix, declarations, aliases, bounded])
                 })
                 .collect::<Vec<_>>(),
             "globs": globs

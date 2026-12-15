@@ -864,6 +864,56 @@ impl ReferenceBase {
         &self.rust_crates
     }
 
+    /// Each Rust source at one of `keys`' document paths, with that path and its keys.
+    ///
+    /// The identities are in document key order (source set, language, path), so each
+    /// derived path is found by binary search within each source set's run: the work is
+    /// the source sets times the derived paths times a logarithm, never every document.
+    fn each_rust_source(
+        &self,
+        keys: &BTreeMap<String, BTreeSet<String>>,
+        check: &mut dyn FnMut() -> Result<()>,
+        mut visit: impl FnMut(
+            &super::Identity,
+            &super::SourceReferences,
+            &str,
+            &BTreeSet<String>,
+            &mut dyn FnMut() -> Result<()>,
+        ) -> Result<()>,
+    ) -> Result<()> {
+        check()?;
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let identities = &self.identities;
+        let mut start = 0;
+        while start < identities.len() {
+            check()?;
+            let set = &identities[start].source_set_id;
+            let end = start
+                + identities[start..].partition_point(|identity| identity.source_set_id == *set);
+            let run = &identities[start..end];
+            for (path, keys) in keys {
+                check()?;
+                let at = run.partition_point(|identity| {
+                    (identity.language.as_str(), identity.path.as_str()) < ("rust", path.as_str())
+                });
+                let Some(identity) = run
+                    .get(at)
+                    .filter(|identity| identity.language == "rust" && identity.path == *path)
+                else {
+                    continue;
+                };
+                let Some(source) = self.sources[start + at].as_deref() else {
+                    continue;
+                };
+                visit(identity, source, path, keys, check)?;
+            }
+            start = end;
+        }
+        Ok(())
+    }
+
     /// What the derived keys of a Rust module path name through re-exports (#1712): `keys`
     /// by document path, as [`super::RustCrates::module_path_keys`] derives them. For each
     /// Rust source at such a path, every re-export whose key below its file is one of them:
@@ -875,55 +925,45 @@ impl ReferenceBase {
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<super::RustReexports> {
         let mut found = super::RustReexports::default();
-        for (identity, source) in self.identities.iter().zip(&self.sources) {
-            check()?;
-            let (Some(source), Some(keys)) = (source, keys.get(&identity.path)) else {
-                continue;
-            };
-            if identity.language != "rust" || source.reexports.is_empty() {
-                continue;
-            }
+        self.each_rust_source(keys, check, |identity, source, path, keys, check| {
             for key in keys {
                 check()?;
-                let Some(suffix) = key
-                    .strip_prefix(identity.path.as_str())
+                let Some(Reexport {
+                    declarations,
+                    aliases,
+                    bounded,
+                }) = key
+                    .strip_prefix(path)
                     .and_then(|rest| rest.strip_prefix("::"))
+                    .and_then(|suffix| source.reexports.get(suffix))
                 else {
                     continue;
                 };
-                if source.reexports.contains_key(suffix) {
-                    found.keys.insert(key.clone());
+                // #1717: a named re-export, proved or past its bound, shadows every glob's item.
+                found.keys.insert(key.clone());
+                found.bounded |= *bounded;
+                for (document, sid) in declarations {
+                    check()?;
+                    found
+                        .declarations
+                        .entry(document.clone())
+                        .or_default()
+                        .insert(sid.clone());
                 }
-                match source.reexports.get(suffix) {
-                    Some(Reexport::Proved {
-                        declarations,
-                        aliases,
-                    }) => {
-                        for (document, sid) in declarations {
-                            check()?;
-                            found
-                                .declarations
-                                .entry(document.clone())
-                                .or_default()
-                                .insert(sid.clone());
-                        }
-                        if !aliases.is_empty() {
-                            found
-                                .aliases
-                                .entry(DocumentKey {
-                                    source_set_id: identity.source_set_id.clone(),
-                                    language: identity.language.clone(),
-                                    path: identity.path.clone(),
-                                })
-                                .or_default()
-                                .extend(aliases.iter().cloned());
-                        }
-                    }
-                    Some(Reexport::Bounded) => found.bounded = true,
-                    None => {}
+                if !aliases.is_empty() {
+                    found
+                        .aliases
+                        .entry(DocumentKey {
+                            source_set_id: identity.source_set_id.clone(),
+                            language: identity.language.clone(),
+                            path: identity.path.clone(),
+                        })
+                        .or_default()
+                        .extend(aliases.iter().cloned());
                 }
             }
-        }
+            Ok(())
+        })?;
         Ok(found)
     }
     /// One hop of Rust glob re-exports (#1717): `keys` by document path, each
@@ -938,19 +978,13 @@ impl ReferenceBase {
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<super::RustGlobStep> {
         let mut found = super::RustGlobStep::default();
-        for (identity, source) in self.identities.iter().zip(&self.sources) {
-            check()?;
-            let (Some(source), Some(keys)) = (source, keys.get(&identity.path)) else {
-                continue;
-            };
-            if identity.language != "rust" || source.globs.is_empty() {
-                continue;
+        self.each_rust_source(keys, check, |_, source, path, keys, check| {
+            if source.globs.is_empty() {
+                return Ok(());
             }
             for key in keys {
                 check()?;
-                let Some(suffix) = key
-                    .strip_prefix(identity.path.as_str())
-                    .and_then(|rest| rest.strip_prefix("::"))
+                let Some(suffix) = key.strip_prefix(path).and_then(|rest| rest.strip_prefix("::"))
                 else {
                     continue;
                 };
@@ -980,7 +1014,8 @@ impl ReferenceBase {
                     }
                 }
             }
-        }
+            Ok(())
+        })?;
         Ok(found)
     }
     pub(crate) fn rust_catalog_digest(&self) -> [u8; 32] {
