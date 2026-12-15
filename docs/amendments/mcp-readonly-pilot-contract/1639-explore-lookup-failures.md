@@ -22,6 +22,8 @@ admission, index availability and basis failures retain their usual behavior.
   target is its syntax ID, a file target is its indexed relative path, and a layer
   target is its authored name. Candidates can span kinds even when a kind was attempted.
   They do not resolve the miss, and `paths`, `limit`, and `offset` do not filter or page them.
+
+  *Amended by [#1702: labelled lookup candidates](1702-labelled-lookup-candidates.md#candidate-labels): a symbol candidate also carries its stable key as `label`, and a file-qualified key missing only its type offers that member first.*
 - Suggestions are best-effort over the admitted names only. Symbol probes use the
   standalone find index's name matches only, with at most 32 hits per distinct probe:
   the literal's leaf after the last `::` and trigrams from both halves and both ends,

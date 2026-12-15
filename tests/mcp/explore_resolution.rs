@@ -104,7 +104,7 @@ async fn explore_resolution_unknown_and_wrong_kind_fail_typed() {
         ),
         (
             json!({"schemaVersion":1,"target":"target","kind":"file"}),
-            json!([{"kind":"symbol","target":syntax_id}]),
+            json!([{"kind":"symbol","target":syntax_id,"label":"src/lib.rs::target"}]),
         ),
         // A wrong-kind miss still returns ranked suggestions: the exact file
         // ranks first, but does not suppress other files within the edit window.
@@ -245,7 +245,10 @@ async fn explore_lookup_suggestions_are_ranked_bounded_and_match_standalone_find
     let mut ranked_ids: Vec<_> = by_id.keys().copied().collect();
     ranked_ids.sort_by_key(|id| (by_id[id]["name"] != "target", *id));
     for (candidate, id) in candidates.iter().zip(ranked_ids) {
-        assert_eq!(candidate, &json!({"kind":"symbol","target":id}));
+        assert_eq!(
+            candidate,
+            &json!({"kind":"symbol","target":id,"label":by_id[id]["stableLookupKey"]})
+        );
         let answer = explore.explore(json!({"schemaVersion":1,
             "kind":candidate["kind"],"target":candidate["target"],"aspects":["declaration"]}));
         success(&answer);
@@ -369,7 +372,7 @@ async fn explore_lookup_probes_inside_the_second_half_of_symbol_names() {
     assert_eq!(miss["error"]["code"], "not_found", "{miss}");
     assert_eq!(
         miss["error"]["candidates"][0],
-        json!({"kind":"symbol","target":id}),
+        json!({"kind":"symbol","target":id,"label":"src/probe.rs::get_symbol"}),
         "{miss}"
     );
 }

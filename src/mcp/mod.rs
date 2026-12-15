@@ -7,6 +7,7 @@ pub mod events;
 pub mod explore;
 #[cfg(test)]
 mod find_trigram_tests;
+mod lookup_candidates;
 mod metrics;
 mod output_envelope;
 mod projection;
@@ -552,6 +553,7 @@ type EvidenceToolRead<'a> = Box<EvidenceToolReadFn<'a>>;
 #[allow(clippy::too_many_arguments)]
 fn lookup_root(
     response: &crate::daemon::registry::CheckoutEvidence,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
     id: &serde_json::Value,
     name: &str,
     key: &str,
@@ -562,7 +564,15 @@ fn lookup_root(
 ) -> anyhow::Result<Result<String, serde_json::Value>> {
     let found = response.mcp_resolve_lookup_with_lines(key, expected)?;
     match found.symbols.as_slice() {
-        [] => Ok(Err(tools::failure(id, "not_found"))),
+        // #1702: a miss carries the same labelled symbol candidates as Explore's.
+        [] => {
+            let mut envelope = tools::failure(id, "not_found");
+            let candidates = lookup_candidates::candidates(key, response, None, check)?;
+            if !candidates.is_empty() {
+                envelope["error"]["candidates"] = serde_json::Value::Array(candidates);
+            }
+            Ok(Err(envelope))
+        }
         [symbol] => Ok(Ok(symbol.symbol.declaration.syntax_id.clone())),
         _ => {
             let tiers = response.mcp_language_tiers()?;

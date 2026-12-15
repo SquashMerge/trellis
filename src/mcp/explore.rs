@@ -202,8 +202,7 @@ pub fn entry() -> Value {
     };
     error["acceptedKinds"] = json!({"const":KINDS});
     error["attemptedKind"] = json!({"enum":KINDS});
-    error["candidates"] = json!({"type":"array","maxItems":lookup_failure::SUGGESTIONS,
-        "items":selector(&["symbol","file","layer"])});
+    error["candidates"] = crate::mcp::lookup_candidates::schema(&["symbol", "file", "layer"]);
     error["alternative"] = selector(&["directory"]);
     error["tool"] = json!({"enum":["trellis_rules_check","trellis_rules_explain"]});
     json!({"name":NAME,

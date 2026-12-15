@@ -738,7 +738,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         json!(-9007199254740991_i64),
     ];
     let describe_expected = json!({"schemaVersion":1,"requestId":7,"evidenceBasis":null,"data":{
-        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":66,"schemaVersion":1,
+        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":67,"schemaVersion":1,
         "searchIndex":{"backend":null,"unavailableReason":null},
         "apps":{"state":"unavailable","items":[],"noApp":null},
         "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":4}},
@@ -1659,4 +1659,58 @@ fn failure_text_carries_lookup_candidates_within_the_summary_bound() {
              {{\"kind\":\"directory\",\"target\":\"src\"}}"
         )
     );
+}
+
+/// #1702: labelled symbol candidates are copied whole into the failure text. Long labels
+/// keep the 512-byte bound: the ranked prefix that fits is shown and the rest are counted,
+/// and a label is never cut.
+#[test]
+fn failure_text_keeps_the_bound_with_long_candidate_labels() {
+    let id = json!(1);
+    let text = |name: &str, envelope: &Value| {
+        let tool = result(name, envelope.clone(), true);
+        assert_eq!(tool["structuredContent"], *envelope);
+        let text = tool["content"][0]["text"].as_str().unwrap().to_owned();
+        assert!(text.len() <= SUMMARY_BYTES, "{} bytes: {text}", text.len());
+        text
+    };
+    let labelled = |n: usize, label: String| json!({"kind":"symbol","target":format!("sid:v1:{n:032x}"),"label":label});
+    for name in [crate::mcp::explore::NAME, "trellis_declaration"] {
+        let short: Vec<Value> = (0..2)
+            .map(|n| labelled(n, format!("src/x.rs::Type::method_{n}")))
+            .collect();
+        let mut found = failure(&id, "not_found");
+        found["error"]["candidates"] = json!(short);
+        assert_eq!(
+            text(name, &found),
+            format!(
+                "{name} failed: not_found: Not found; candidates (kind, target): {}, {}",
+                short[0], short[1]
+            )
+        );
+
+        let long: Vec<Value> = (0..5)
+            .map(|n| labelled(n, format!("src/{}.rs::Owner::item_{n}", "m".repeat(80))))
+            .collect();
+        let mut crowded = failure(&id, "not_found");
+        crowded["error"]["candidates"] = json!(long);
+        let crowded = text(name, &crowded);
+        assert!(crowded.contains(&long[0].to_string()), "{crowded}");
+        assert!(crowded.contains(&long[1].to_string()), "{crowded}");
+        assert!(!crowded.contains("item_2"), "{crowded}");
+        assert!(
+            crowded.ends_with(" (+3 more in structuredContent)"),
+            "{crowded}"
+        );
+
+        let huge = vec![labelled(0, format!("src/{}.rs::f", "h".repeat(480)))];
+        let mut overflowing = failure(&id, "not_found");
+        overflowing["error"]["candidates"] = json!(huge);
+        assert_eq!(
+            text(name, &overflowing),
+            format!(
+                "{name} failed: not_found: Not found; 1 candidate omitted (see structuredContent)"
+            )
+        );
+    }
 }

@@ -249,23 +249,44 @@ pub(super) fn find_read<'a>(
     }))
 }
 
+/// The cancellation and deadline check of a lookup-key miss's candidates (#1702).
+fn lookup_check<'a>(
+    runtime: &'a crate::daemon::registry::CheckoutRuntime,
+    cancel: &'a std::sync::atomic::AtomicBool,
+    deadline: std::time::Instant,
+) -> impl FnMut() -> anyhow::Result<()> + 'a {
+    move || {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) || runtime.mcp_clock_now() >= deadline
+        {
+            anyhow::bail!("deadline_exceeded: MCP lookup deadline");
+        }
+        Ok(())
+    }
+}
+
 /// `trellis_declaration`: one declaration by symbol ID or stable lookup key.
 pub(super) fn declaration_read<'a>(
     cx: ReadCx<'a>,
     args: &'a serde_json::Map<String, serde_json::Value>,
 ) -> Option<EvidenceToolRead<'a>> {
     let ReadCx {
-        id, root, modern, ..
+        id,
+        root,
+        modern,
+        deadline,
+        cancel,
+        ..
     } = cx;
     let symbol_id = args.get("symbolId").and_then(|value| value.as_str());
     let lookup_key = args.get("lookupKey").and_then(|value| value.as_str());
     let expected = validated_expected_basis(args);
     let include_body = args.get("includeBody").and_then(|value| value.as_bool()) == Some(true);
-    Some(Box::new(move |_, response, sampled, _query| {
+    Some(Box::new(move |runtime, response, sampled, _query| {
         let resolved;
         let symbol_id = if let Some(key) = lookup_key {
             resolved = match lookup_root(
                 response,
+                &mut lookup_check(runtime, cancel, deadline),
                 id,
                 "trellis_declaration",
                 key,
@@ -309,6 +330,7 @@ pub(super) fn outgoing_read<'a>(
         modern,
         deadline,
         accepted,
+        cancel,
         ..
     } = cx;
     let symbol_id = args.get("symbolId").and_then(|value| value.as_str());
@@ -329,6 +351,7 @@ pub(super) fn outgoing_read<'a>(
         let symbol_id = if let Some(key) = lookup_key {
             resolved = match lookup_root(
                 response,
+                &mut lookup_check(runtime, cancel, deadline),
                 id,
                 "trellis_outgoing_calls",
                 key,
@@ -413,6 +436,7 @@ pub(super) fn incoming_read<'a>(
         let symbol_id = if let Some(key) = lookup_key {
             resolved = match lookup_root(
                 response,
+                &mut lookup_check(runtime, cancel, deadline),
                 id,
                 "trellis_incoming_calls",
                 key,
@@ -520,6 +544,7 @@ pub(super) fn call_graph_read<'a>(
         if let Some(key) = lookup_key {
             query.root_syntax_id = match lookup_root(
                 response,
+                &mut lookup_check(runtime, cancel, deadline),
                 id,
                 "trellis_call_graph",
                 key,
