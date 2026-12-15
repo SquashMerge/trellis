@@ -7467,7 +7467,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 67,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 68,
             "{reply}"
         );
     }
@@ -19661,10 +19661,8 @@ impl GraphMcp {
         assert_eq!(result["truncated"], truncated, "{root} truncated");
         assert_eq!(result["partial"], partial, "{root} partial");
         assert_eq!(envelope["truncated"], truncated);
-        // #1674: the MCP envelope's labels follow the answer's completeness; `data.result`
-        // keeps the contract-v1 labels. Without unmeasured source to check, the envelope is
-        // partial only where the result is, and its warnings are the result's less the
-        // document-level `coverageIncomplete`.
+        // #1687: `data.result` is scoped like the answer's completeness (#1674), and the
+        // envelope repeats its `partial` and `warnings`.
         let completeness = &envelope["data"]["completeness"];
         assert_eq!(completeness["gapDocuments"], 0, "{root} gaps");
         assert_eq!(
@@ -19672,18 +19670,8 @@ impl GraphMcp {
             completeness["status"] == "partial",
             "{root} envelope partial"
         );
-        assert!(
-            envelope["partial"] == false || partial,
-            "{root} envelope partial without a result cause"
-        );
-        let warnings: Vec<_> = result["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|warning| warning["code"] != "coverageIncomplete")
-            .cloned()
-            .collect();
-        assert_eq!(envelope["warnings"], json!(warnings));
+        assert_eq!(envelope["partial"], partial, "{root} envelope partial");
+        assert_eq!(envelope["warnings"], result["warnings"], "{root} warnings");
         assert_eq!(
             envelope["truncationReason"],
             if truncated {
@@ -19734,6 +19722,62 @@ fn with_bindings(
     let mut spec = graph_fixtures::Spec::new(files);
     spec.bindings = bindings;
     spec
+}
+
+/// #1687 (superseding #1598's "evidence cuts set partial" for zero-site rows): a caller graph
+/// of a node whose own document's semantic tuple failed is partial only through a site that
+/// could call it. A native name match in another document is unproven, so the result and the
+/// envelope are partial. With no name match the answer is complete; the zero-site evidence
+/// row stays in `frontier`, naming the node and its reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_target_tuple_is_partial_only_through_a_callers_site() {
+    for (session, caller, partial) in [
+        (16871, "fn a() { c(); }\n", true),
+        (16872, "fn a() {}\n", false),
+    ] {
+        let mut spec = with_bindings(&[("a.rs", caller), ("c.rs", "fn c() {}\n")], vec![]);
+        spec.states.insert(
+            "c.rs".into(),
+            trellis::semantic_evidence::CoverageState::Failed,
+        );
+        let mut mcp = GraphMcp::start(session, &[spec], Default::default()).await;
+        let arguments = mcp.args("c", json!({"direction":"callers"}));
+        let envelope = mcp.graph(arguments);
+        let result = &envelope["data"]["result"];
+        let completeness = &envelope["data"]["completeness"];
+        assert_eq!(result["partial"], partial, "{envelope}");
+        assert_eq!(envelope["partial"], partial, "{envelope}");
+        assert_eq!(result["warnings"], envelope["warnings"], "{envelope}");
+        assert_eq!(
+            completeness["status"],
+            if partial { "partial" } else { "complete" },
+            "{envelope}"
+        );
+        assert_eq!(
+            completeness["unprovenSites"],
+            u64::from(partial),
+            "{envelope}"
+        );
+        let evidence: Vec<_> = result["frontier"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["reason"] == "evidence")
+            .collect();
+        assert!(!evidence.is_empty(), "{envelope}");
+        assert!(
+            evidence
+                .iter()
+                .all(|row| row["boundaryReason"] == "missingEvidence"),
+            "{envelope}"
+        );
+        assert_eq!(
+            result["omitted"]["evidence"],
+            u64::from(partial),
+            "{envelope}"
+        );
+        mcp.finish();
+    }
 }
 
 /// #528 review, amended by #944: compact changes presentation, never the completeness of
@@ -20790,20 +20834,23 @@ async fn call_graph_five_warning_checks_through_mcp() {
         GraphMcp::warning_keys(&envelope),
         keys(&[("bindingAmbiguous", Some("pA"))])
     );
-    // 5. A selected partial row warns in the contract-v1 result; an unselected unsupported
-    // row alone does not. #1674: the MCP envelope drops that warning, since a partial
-    // semantic tuple hides no site of the answer.
+    // 5, as #1687 amends it: a selected partial semantic row hides no site of the answer, so
+    // neither the result nor the envelope warns or is partial for it; nor does an unselected
+    // unsupported row.
     let envelope = mcp.case(
         "k5_a",
         with(json!({})),
         &["k5_a:0", "k5_b:1"],
         &["k5_b:k5_a>k5_b:new:none"],
         &[],
-        (false, true),
+        (false, false),
     );
-    assert_eq!(
-        GraphMcp::warning_keys(&json!({"warnings":envelope["data"]["result"]["warnings"]})),
-        keys(&[("coverageIncomplete", None)])
+    assert!(
+        envelope["data"]["result"]["coverage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["selected"] == true && row["state"] == "partial")
     );
     assert!(GraphMcp::warning_keys(&envelope).is_empty());
     assert_eq!(envelope["partial"], false);

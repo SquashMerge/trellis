@@ -905,6 +905,20 @@ pub(super) fn navigation_calls(
     Ok(())
 }
 
+/// #1687: the engine's view of a store probe of unmeasured source: how many documents could
+/// hold a site, and the first place.
+impl From<&crate::store::unmeasured::Unmeasured> for crate::graph_query::SiteGaps {
+    fn from(unmeasured: &crate::store::unmeasured::Unmeasured) -> Self {
+        Self {
+            documents: unmeasured.documents,
+            first: unmeasured
+                .samples
+                .first()
+                .map(|place| (place.path.clone(), place.line)),
+        }
+    }
+}
+
 /// Enrich the existing syntax tree at its already selected transaction/revision.
 ///
 /// With fresh bindings from the sole producer covering the seed's language (#483), each
@@ -1091,6 +1105,7 @@ pub(super) fn sequence_calls(
         interactions,
         participants: &mut view.participants,
         warnings: &mut view.warnings,
+        searched: vec![declaration.clone()],
         nodes: vec![GraphNode {
             declaration,
             depth: 0,
@@ -1122,6 +1137,7 @@ pub(super) fn sequence_calls(
         edges,
         truncated,
         limits,
+        searched,
         ..
     } = enrichment;
     crate::behavior_columns::disambiguate(&mut view.participants);
@@ -1165,9 +1181,20 @@ pub(super) fn sequence_calls(
             }
         }
     }
-    view.semantic_warnings =
-        engine::occurrence_warnings(&request, &mut source, Some(&languages), &nodes, &edges)
-            .map_err(engine_error)?;
+    // #1687: `coverageIncomplete` only when unmeasured source in a searched body could hold
+    // a call, as a callee graph scopes it to its expanded nodes.
+    let unmeasured =
+        crate::store::unmeasured::callee_gaps(db, selected, &searched, &mut || Ok(()))?;
+    let gaps = engine::SiteGaps::from(&unmeasured);
+    view.semantic_warnings = engine::occurrence_warnings(
+        &request,
+        &mut source,
+        Some(&languages),
+        &nodes,
+        &edges,
+        &gaps,
+    )
+    .map_err(engine_error)?;
     view.warnings.extend(
         view.semantic_warnings
             .iter()
@@ -1248,6 +1275,9 @@ struct Enrichment<'a, 'b> {
     edges: Vec<crate::graph_query::GraphEdge>,
     /// Targets whose body has been expanded once, or was refused by a bound.
     expanded: BTreeSet<String>,
+    /// #1687: the seed and every body the view searched for calls, whose unmeasured source
+    /// could hold a call the view does not show.
+    searched: Vec<crate::native_records::Declaration>,
     /// The owners on the current expansion path; a target on it is not re-entered.
     stack: Vec<String>,
     /// Shown steps in the view so far, expanded bodies included: the visible bound (#536).
@@ -1715,6 +1745,20 @@ impl Enrichment<'_, '_> {
             self.show_all,
         )?;
         if body.steps.is_empty() {
+            // #1687: searched, with no measured call to show.
+            let key = self
+                .source
+                .locate(target)?
+                .ok_or_else(|| SelectedIntegrity("selected sequence target missing".into()))?;
+            let declaration = self
+                .source
+                .document(&key)?
+                .declarations
+                .get(target)
+                .cloned();
+            self.searched.push(declaration.ok_or_else(|| {
+                SelectedIntegrity("selected sequence target declaration missing".into())
+            })?);
             return Ok(());
         }
         let work = step_count(&body.steps);
@@ -1766,6 +1810,10 @@ impl Enrichment<'_, '_> {
         }
         self.used += shown;
         self.work += work;
+        let declaration = callee.declarations.get(target).cloned();
+        self.searched.push(declaration.ok_or_else(|| {
+            SelectedIntegrity("selected sequence target declaration missing".into())
+        })?);
         fn relabel(steps: &mut [crate::behavior::SequenceStep], prefix: &str, lane: &str) {
             for step in steps {
                 step.id = format!("{prefix}>{}", step.id);

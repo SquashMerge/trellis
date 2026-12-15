@@ -580,6 +580,7 @@ impl GraphAnswer {
             .interrupted
             .as_deref()
             .map(|ids| retained_ids(ids, &retained));
+        result.partial |= result.interrupted.is_some();
         Ok(result)
     }
 }
@@ -614,10 +615,67 @@ fn coverage_key(row: &sem::Coverage) -> CoverageKey {
     )
 }
 
-fn selected_incomplete(coverage: &[sem::Coverage]) -> bool {
-    coverage.iter().any(|row| {
-        row.selected && matches!(row.state, CoverageState::Failed | CoverageState::Partial)
-    })
+/// #1687: the documents whose unmeasured native source could hold a site of a node the graph
+/// expanded, and the first such place (`path`, 1-based line). The store probes them (#1674,
+/// #1701); the engine only applies them. A graph evaluated without a probe has none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SiteGaps {
+    pub documents: u64,
+    pub first: Option<(String, u64)>,
+}
+
+impl SiteGaps {
+    /// The scoped `coverageIncomplete` warning (warnings-v1, #1687), present only when
+    /// unmeasured source could hold `what`.
+    pub fn warning(&self, what: &str) -> Option<Warning> {
+        let (path, line) = self.first.as_ref()?;
+        Some(Warning {
+            code: WarningCode::CoverageIncomplete,
+            message: unmeasured_message(self.documents, path, *line, what),
+            provenance_id: None,
+        })
+    }
+}
+
+/// The message of a scoped `coverageIncomplete` warning (#1674): how many searched documents'
+/// unmeasured source could hold `what`, and the first place.
+pub fn unmeasured_message(documents: u64, path: &str, line: u64, what: &str) -> String {
+    format!(
+        "Unmeasured source in {documents} searched {} could hold {what}; first at {path}:{line}",
+        if documents == 1 {
+            "document"
+        } else {
+            "documents"
+        }
+    )
+}
+
+/// What a scoped `coverageIncomplete` says a gap could hold, in a call graph's answer.
+pub const GRAPH_GAP: &str = "a site of this answer";
+
+/// `warnings` with the scoped `coverageIncomplete` added first, its place in the contract
+/// order (the first code, with null provenance).
+fn with_gaps(mut warnings: Vec<Warning>, gaps: &SiteGaps, what: &str) -> Vec<Warning> {
+    if let Some(warning) = gaps.warning(what) {
+        warnings.insert(0, warning);
+    }
+    warnings
+}
+
+impl GraphResult {
+    /// #1687: this answer's `partial` and `warnings` once the unmeasured source that could hold
+    /// a site of an expanded node is known. The engine's own labels are the no-gap case.
+    pub fn scoped(&self, gaps: &SiteGaps) -> (bool, Vec<Warning>) {
+        (
+            self.partial || gaps.documents > 0,
+            with_gaps(self.warnings.clone(), gaps, GRAPH_GAP),
+        )
+    }
+
+    /// Applies [`Self::scoped`] in place.
+    pub fn scope_to_sites(&mut self, gaps: &SiteGaps) {
+        (self.partial, self.warnings) = self.scoped(gaps);
+    }
 }
 
 /// The producer evidence of a document, or `None` when it carries none by design.
@@ -759,6 +817,8 @@ pub fn evaluate(
         expansion.filtered_hints,
     )?;
     result.expanded = expanded;
+    // #1687: a deadline cut leaves relations unsearched, so the answer is partial.
+    result.partial |= interrupted.is_some();
     result.interrupted = interrupted;
     Ok(Ok(result))
 }
@@ -1600,13 +1660,16 @@ fn finish(
     let partial = !semantic_projections.is_empty()
         || truncated
         || omitted.filtered > 0
-        || frontier
-            .iter()
-            .any(|f| f.reason == FrontierReason::Evidence)
-        || selected_incomplete(&coverage)
-        || edges.iter().any(|edge| edge.visit == Visit::Boundary);
+        // #1687: an evidence cut counts by the sites it cuts. A zero-site cut (a node whose
+        // own document lacks usable evidence, with no name-matched caller) leaves none
+        // unproven; its frontier row still names the node.
+        || omitted.evidence.unwrap_or(0) > 0
+        // #1687: an external boundary is a proven site; every other boundary is unproven.
+        || edges.iter().any(|edge| {
+            edge.visit == Visit::Boundary && edge.boundary_reason != BoundaryReason::External
+        });
     let syntax_only = syntax_only(request, defaults, &nodes, &edges);
-    let mut warnings = warnings_with(syntax_only, &coverage, &provenance, &edges);
+    let mut warnings = warnings_with(syntax_only, &provenance, &edges);
     if !projected_provenance.is_empty() {
         warnings.push(Warning { code: WarningCode::StaleEvidence,
             message: "Historical semantic basis overlay; effective freshness is not fresh and no current semantic absence is implied.".into(), provenance_id: None });
@@ -1776,16 +1839,29 @@ fn select_evidence(
     ))
 }
 
-/// Engine evidence/warnings for ungrouped measured occurrences in another pinned view.
+/// What a scoped `coverageIncomplete` says a gap could hold, in a Sequence view.
+pub const SEQUENCE_GAP: &str = "a call of this view";
+
+/// Engine evidence/warnings for ungrouped measured occurrences in another pinned view, whose
+/// `gaps` are the unmeasured source that could hold a call of a body it expanded (#1687).
 pub(crate) fn occurrence_warnings(
     request: &GraphRequest,
     source: &mut dyn GraphSource,
     scope: Option<&BTreeSet<String>>,
     nodes: &[GraphNode],
     edges: &[GraphEdge],
+    gaps: &SiteGaps,
 ) -> Result<Vec<Warning>> {
-    let (coverage, provenance) = select_evidence(source, scope, nodes, edges)?;
-    Ok(warnings_v1(request, &coverage, &provenance, edges))
+    let (_, provenance) = select_evidence(source, scope, nodes, edges)?;
+    let syntax_only = request
+        .semantic_producer_id
+        .is_none()
+        .then(|| UNSELECTED_MESSAGE.to_string());
+    Ok(with_gaps(
+        warnings_with(syntax_only, &provenance, edges),
+        gaps,
+        SEQUENCE_GAP,
+    ))
 }
 
 /// The `syntaxOnly` message of an answer, if any. An explicit producer never warns (D8).
@@ -1821,10 +1897,11 @@ fn syntax_only(
     (!notes.is_empty()).then(|| notes.join("; "))
 }
 
-/// Exactly the warnings-v1 set, unique by `(code, provenanceId)` and in contract order.
+/// Exactly the warnings-v1 set of a call graph whose expanded nodes' unmeasured source is
+/// `gaps` (#1687), unique by `(code, provenanceId)` and in contract order.
 pub fn warnings_v1(
     request: &GraphRequest,
-    coverage: &[sem::Coverage],
+    gaps: &SiteGaps,
     provenance: &[sem::Provenance],
     edges: &[GraphEdge],
 ) -> Vec<Warning> {
@@ -1832,24 +1909,22 @@ pub fn warnings_v1(
         .semantic_producer_id
         .is_none()
         .then(|| UNSELECTED_MESSAGE.to_string());
-    warnings_with(syntax_only, coverage, provenance, edges)
+    with_gaps(
+        warnings_with(syntax_only, provenance, edges),
+        gaps,
+        GRAPH_GAP,
+    )
 }
 
+/// The warnings-v1 set but the scoped `coverageIncomplete`, which [`with_gaps`] adds.
 fn warnings_with(
     syntax_only: Option<String>,
-    coverage: &[sem::Coverage],
     provenance: &[sem::Provenance],
     edges: &[GraphEdge],
 ) -> Vec<Warning> {
     let mut keys: BTreeMap<(WarningCode, Option<String>), &str> = BTreeMap::new();
     if let Some(message) = syntax_only.as_deref() {
         keys.insert((WarningCode::SyntaxOnly, None), message);
-    }
-    if selected_incomplete(coverage) {
-        keys.insert(
-            (WarningCode::CoverageIncomplete, None),
-            "Selected coverage is failed or partial for a returned document.",
-        );
     }
     for proof in provenance {
         match proof.freshness {

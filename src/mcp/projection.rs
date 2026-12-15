@@ -1366,6 +1366,9 @@ pub fn call_graph(
     let requested = answer.requested.clone();
     let basis = json!({"indexGeneration":answer.basis.index_generation.to_string(),
         "indexRevision":answer.basis.index_revision});
+    // #1687: the probe of the uncut answer scopes every answer built from it, a response-bytes
+    // prefix included (it over-reports only on an answer that is already truncated).
+    let gaps = crate::graph_query::SiteGaps::from(unmeasured);
     let build =
         |result: &crate::graph_query::GraphResult, reduced: bool| -> Result<Value, &'static str> {
             // #1701: a deadline cut is named first; it also leaves the relation unsearched.
@@ -1381,6 +1384,13 @@ pub fn call_graph(
             };
             let mut projected = serde_json::to_value(result)
                 .map_err(|_| "store_unavailable: call graph projection")?;
+            // #1687: `result.partial` and `result.warnings` are scoped to the answer's sites,
+            // and the envelope repeats them.
+            let (partial, warnings) = result.scoped(&gaps);
+            let warnings = serde_json::to_value(warnings)
+                .map_err(|_| "store_unavailable: call graph projection")?;
+            projected["partial"] = json!(partial);
+            projected["warnings"] = warnings.clone();
             let mut requested = json!(requested);
             if result.request.direction == crate::graph_query::GraphDirection::Callers {
                 requested["direction"] = json!("callers");
@@ -1418,24 +1428,14 @@ pub fn call_graph(
             if compact {
                 compact_graph(&mut data, node_keys);
             }
-            // #1674: the MCP envelope's `partial` and `coverageIncomplete` follow the answer's
-            // completeness; `result` keeps the contract-v1 GraphResult labels unchanged.
+            // #1674: the answer's completeness. #1687: `partial` agrees with it by the same
+            // scoping: incomplete sites or a historical semantic overlay.
             let sites = graph_sites(result, unmeasured, reduced, node_keys);
             data["completeness"] = sites.value();
-            let warnings: Vec<Value> = sites
-                .warning()
-                .into_iter()
-                .chain(
-                    result
-                        .warnings
-                        .iter()
-                        .filter(|warning| {
-                            warning.code != crate::graph_query::WarningCode::CoverageIncomplete
-                        })
-                        .map(|warning| json!(warning)),
-                )
-                .collect();
-            let partial = !sites.complete() || !result.semantic_projections.is_empty();
+            debug_assert_eq!(
+                partial,
+                !sites.complete() || !result.semantic_projections.is_empty()
+            );
             let semantic_status = semantic_status(
                 tiers,
                 result

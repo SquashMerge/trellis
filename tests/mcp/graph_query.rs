@@ -13,7 +13,7 @@ use trellis::{
         DefaultProducers, DocumentFacts, FrontierReason, GraphAnswer, GraphDirection, GraphError,
         GraphErrorCode, GraphFacts, GraphIntegrity, GraphRequest, GraphResult, GraphSnapshot,
         GraphSource, HistoryFacts, IncomingFilter, IncomingSite, IncomingVisitor, SemanticDocument,
-        Visit, WarningCode, evaluate, warnings_v1,
+        SiteGaps, Visit, WarningCode, evaluate, warnings_v1,
     },
     model::IndexPin,
     native_evidence::{self as native, DocumentKey},
@@ -848,7 +848,12 @@ fn assert_keys(
     expected: &[(WarningCode, Option<&str>)],
 ) {
     assert_eq!(keys(&result.warnings), key_array(expected));
-    let again = warnings_v1(request, &result.coverage, &result.provenance, &result.edges);
+    let again = warnings_v1(
+        request,
+        &SiteGaps::default(),
+        &result.provenance,
+        &result.edges,
+    );
     assert_eq!(again, result.warnings);
 }
 
@@ -987,6 +992,9 @@ fn warning_check4_mixed_freshness_with_stale_boundary() {
     );
 }
 
+/// Worked check 5, as #1687 amends it: a selected `partial` coverage row alone adds nothing
+/// (a `failed` one leaves the call unbound, an unproven boundary). Only unmeasured source that could hold a site of an expanded node
+/// does, through `partial` and `coverageIncomplete`.
 #[test]
 fn warning_check5_coverage_versus_other_partial_causes() {
     let build = |state: CoverageState| {
@@ -1000,20 +1008,67 @@ fn warning_check5_coverage_versus_other_partial_causes() {
         w.build()
     };
     let req = request(A, true);
-    let mut facts = build(CoverageState::Partial);
-    let r = run(&mut facts, &req);
-    assert!(r.partial && !r.truncated);
-    assert_keys(&req, &r, &[(WarningCode::CoverageIncomplete, None)]);
+    let gap = SiteGaps {
+        documents: 1,
+        first: Some(("src/lib.rs".into(), 3)),
+    };
+    for state in [CoverageState::Partial, CoverageState::Complete] {
+        let mut facts = build(state);
+        let r = run(&mut facts, &req);
+        assert!(r.frontier.is_empty() && !r.partial, "{state:?}");
+        assert_keys(&req, &r, &[]);
+        let (partial, warnings) = r.scoped(&gap);
+        assert!(partial, "{state:?}");
+        assert_eq!(
+            keys(&warnings),
+            key_array(&[(WarningCode::CoverageIncomplete, None)])
+        );
+        assert_eq!(
+            warnings[0].message,
+            "Unmeasured source in 1 searched document could hold a site of this answer; first at src/lib.rs:3"
+        );
+        assert_eq!(
+            warnings,
+            warnings_v1(&req, &gap, &r.provenance, &r.edges),
+            "{state:?}"
+        );
+    }
 
     let mut facts = build(CoverageState::Complete);
-    let r = run(&mut facts, &req);
-    assert!(r.frontier.is_empty() && !r.partial);
-    assert_keys(&req, &r, &[]);
-
     let depth_zero = GraphRequest { depth: 0, ..req };
     let r = run(&mut facts, &depth_zero);
     assert!(r.partial && r.truncated);
     assert_keys(&depth_zero, &r, &[]);
+}
+
+/// #1687: an edge to an external target is a proven site, so it alone leaves the answer
+/// complete. Every other boundary is unproven and makes it partial.
+#[test]
+fn an_external_boundary_alone_is_not_partial() {
+    let build = |bind: Bind| {
+        let mut w = world(true);
+        w.decl(A, "src/lib.rs");
+        w.call(A, 10, 10);
+        w.bind(10, bind);
+        w.build()
+    };
+    let external = Bind {
+        target: Tgt::External,
+        resolution: Resolution::External,
+        ..direct(B)
+    };
+    let mut facts = build(external.clone());
+    let r = run(&mut facts, &request(A, true));
+    assert_eq!(edges(&r), [(10, A, None, Visit::Boundary, External)]);
+    assert!(!r.partial && !r.truncated);
+    let stale = Bind {
+        freshness: Freshness::Stale,
+        ..external
+    };
+    let mut facts = build(stale);
+    let r = run(&mut facts, &request(A, true));
+    assert_eq!(edges(&r), [(10, A, None, Visit::Boundary, Stale)]);
+    assert!(r.partial);
 }
 
 /// Outcome of the single call `A -> B` (call 10) after `setup` changes the world.
@@ -1250,14 +1305,16 @@ fn stale_evidence_and_history_warnings() {
         assert_eq!(history_rows.len(), 1, "{state:?}");
         let ids: Vec<_> = r.provenance.iter().map(|p| p.id.as_str()).collect();
         assert!(ids.contains(&"hB") && ids.contains(&"hC"));
-        let mut expected = vec![
-            (WarningCode::StaleEvidence, Some("hB")),
-            (WarningCode::StaleEvidence, Some("hC")),
-        ];
-        if selected {
-            expected.insert(0, (WarningCode::CoverageIncomplete, None));
-        }
-        assert_keys(&req, &r, &expected);
+        // #1687: the selected failed row adds no `coverageIncomplete`; B's call is unproven.
+        assert!(r.partial, "{state:?}");
+        assert_keys(
+            &req,
+            &r,
+            &[
+                (WarningCode::StaleEvidence, Some("hB")),
+                (WarningCode::StaleEvidence, Some("hC")),
+            ],
+        );
     }
 
     // An out-of-scope document gets no history lookup.
@@ -2078,7 +2135,7 @@ fn trimmed_late_internal_priority_keeps_closure_cycles_and_exact_omissions() {
         prefix.warnings,
         warnings_v1(
             &prefix.request,
-            &prefix.coverage,
+            &SiteGaps::default(),
             &prefix.provenance,
             &prefix.edges
         )

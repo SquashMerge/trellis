@@ -440,6 +440,66 @@ fn sequence_uses_engine_boundary_precedence_and_warnings() {
 
 /// #522: a seed whose calls have no fresh selected binding keeps the syntax view (its
 /// source-hint lanes included), and says why, instead of drawing every call as a boundary.
+/// #1687: the Sequence view's `coverageIncomplete` is scoped like a callee graph's: only
+/// unmeasured source inside the seed or a body the view expanded, that could hold a call,
+/// warns. An opaque token tree without a `(`, or one in a function the view never searched,
+/// leaves the document's `partial` native tuple silent.
+#[test]
+fn sequence_coverage_warning_is_scoped_to_the_bodies_it_searched() {
+    for (source, line) in [
+        (
+            "fn a() { b(); wrap!(c()); }\nfn b() {}\nfn c() {}\n",
+            Some(1),
+        ),
+        (
+            "fn a() { b(); }\nfn b() { d(); wrap!(c()); }\nfn c() {}\nfn d() {}\n",
+            Some(2),
+        ),
+        (
+            "fn a() { b(); quiet![1]; }\nfn b() {}\nfn z() { wrap!(c()); }\nfn c() {}\n",
+            None,
+        ),
+    ] {
+        let (state, root) = workspace();
+        let mut publisher = Publisher::open(state.path(), root.path());
+        let mut spec = Spec::new(&[("a.rs", source)]);
+        spec.bindings = vec![bind("a", 0, "b")];
+        let pin = publisher.publish(&spec);
+        let seed = syntax_id(publisher.native(), "a");
+        let view = publisher
+            .store
+            .sequence_at(&seed, pin, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            view.semantic.tier,
+            trellis::behavior::EvidenceTier::Semantic,
+            "{source}"
+        );
+        let coverage: Vec<_> = view
+            .semantic_warnings
+            .iter()
+            .filter(|warning| warning.code == WarningCode::CoverageIncomplete)
+            .map(|warning| warning.message.clone())
+            .collect();
+        assert_eq!(
+            coverage,
+            line.map(|line| format!(
+                "Unmeasured source in 1 searched document could hold a call of this view; first at a.rs:{line}"
+            ))
+            .into_iter()
+            .collect::<Vec<_>>(),
+            "{source}"
+        );
+        assert!(
+            view.warnings
+                .iter()
+                .all(|warning| !warning.contains("Selected coverage")),
+            "{source}"
+        );
+    }
+}
+
 #[test]
 fn sequence_without_fresh_bindings_falls_back_to_syntax_with_its_reason() {
     for (mode, reason) in [
@@ -1393,14 +1453,87 @@ fn failed_refresh_returns_labelled_history_and_no_old_bindings() {
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].id, "decl-a");
     assert_eq!(history[0].freshness, s::Freshness::Stale);
+    // #1687: the failed tuple adds no `coverageIncomplete`; its unbound calls are unproven.
     assert_eq!(
         warning_keys(&result),
-        vec![
-            (WarningCode::CoverageIncomplete, None),
-            (WarningCode::StaleEvidence, Some("decl-a".to_string())),
-        ]
+        vec![(WarningCode::StaleEvidence, Some("decl-a".to_string()))]
     );
     assert!(result.partial);
+}
+
+/// #1687: a failed semantic tuple hides no site that native measurement saw. A measured call
+/// in it that names the target has no proven binding, so it is unproven and the graph is
+/// partial, in both directions. A node in the same failed document with no such call is not.
+#[test]
+fn a_failed_semantic_tuple_is_partial_only_through_its_unproven_sites() {
+    let (state, root) = workspace();
+    let mut publisher = Publisher::open(state.path(), root.path());
+    let mut spec = Spec::new(&[("a.rs", "fn a() { b(); }\nfn b() {}\nfn c() {}\n")]);
+    spec.states.insert("a.rs".into(), CoverageState::Failed);
+    publisher.publish(&spec);
+    let native = publisher.native();
+    let failed = |result: &GraphResult| {
+        assert!(
+            result
+                .coverage
+                .iter()
+                .any(|row| row.producer_id == graph_fixtures::PRODUCER
+                    && row.selected
+                    && row.state == CoverageState::Failed)
+        );
+    };
+    // Callees of `a`: its call to `b` is unbound.
+    let callees = result(run(&publisher.store, &query(&syntax_id(native, "a"), true)).unwrap());
+    failed(&callees);
+    assert_eq!(callees.edges.len(), 1);
+    assert_eq!(
+        callees.edges[0].boundary_reason,
+        BoundaryReason::MissingEvidence
+    );
+    assert!(callees.partial);
+    // Callers of `b`: the same unbound site names it.
+    let callers = result(
+        publisher
+            .store
+            .evidence_response()
+            .unwrap()
+            .graph_query_directed(
+                &query(&syntax_id(native, "b"), true),
+                trellis::graph_query::GraphDirection::Callers,
+                None,
+                &mut || Ok(()),
+            )
+            .unwrap(),
+    );
+    failed(&callers);
+    assert_eq!(callers.omitted.evidence, Some(1));
+    assert!(callers.partial);
+    // `c` has no call and none names it: the failed tuple alone does not make it partial.
+    for direction in [
+        trellis::graph_query::GraphDirection::Callees,
+        trellis::graph_query::GraphDirection::Callers,
+    ] {
+        let alone = result(
+            publisher
+                .store
+                .evidence_response()
+                .unwrap()
+                .graph_query_directed(
+                    &query(&syntax_id(native, "c"), true),
+                    direction,
+                    None,
+                    &mut || Ok(()),
+                )
+                .unwrap(),
+        );
+        failed(&alone);
+        assert!(alone.edges.is_empty(), "{direction:?}");
+        assert!(!alone.partial, "{direction:?}");
+        assert!(
+            !warning_keys(&alone).contains(&(WarningCode::CoverageIncomplete, None)),
+            "{direction:?}"
+        );
+    }
 }
 
 #[test]

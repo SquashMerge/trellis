@@ -972,6 +972,8 @@ fn historical_graph_proofs_share_bases_and_compact_keeps_projection_status() {
         Freshness::Fresh,
     ));
     result.semantic_projections.push(projection.clone());
+    // As the engine labels it: a historical overlay is partial.
+    result.partial = true;
     result.semantic_documents.push(status);
     result.edges[0].projection = Some(projection.clone());
     result.edges[0].historical_freshness = Some(Freshness::Fresh);

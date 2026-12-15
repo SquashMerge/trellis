@@ -30,9 +30,10 @@ function specimen() {
     warnings: [],
   };
 }
-// Hand-authored warning keys; the checker must never supply its own expectation.
+// Hand-authored warning keys; the checker must never supply its own expectation. #1687: the
+// selected failed and partial rows add no coverageIncomplete; only unmeasured native source
+// that could hold a site does, which needs a source probe this checker does not model.
 const expectedKeys = [
-  ["coverageIncomplete", null],
   ["staleEvidence", null],
   ["staleEvidence", "stale-a"],
   ["staleEvidence", "stale-z"],
@@ -135,6 +136,25 @@ test("warning negatives run exact checker controls", async (t) => {
     })),
   );
   for (const row of rows) await t.test(row.id, () => runControl(row));
+  const coverage = registerControls([
+    {
+      id: "WARNING.coverageStateAlone",
+      baseline: () => s,
+      mutate: (x) => {
+        x.warnings.unshift({
+          code: "coverageIncomplete",
+          provenanceId: null,
+          message: "selected failed and partial rows",
+        });
+        return x;
+      },
+      check: checkWarnings,
+      expectedAssertion: "WARNING.KEYS",
+      expectedCode: "invalidRecord",
+      expectedField: "warnings",
+    },
+  ])[0];
+  await t.test(coverage.id, () => runControl(coverage));
   const omitted = specimen();
   omitted.coverage = [{ state: "omitted", selected: false }];
   omitted.provenance = [];

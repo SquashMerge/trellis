@@ -188,6 +188,8 @@ Each such provenance keeps its captured revision. Its freshness compares the cap
 
 warnings-v1 applies unchanged to the returned rows: a selected `failed` or `partial` row triggers `coverageIncomplete`, while an unselected `omitted` row alone does not; stale and possibly-stale provenance trigger `staleEvidence`.
 
+*Amended by [#1687: a graph answer's `partial` and `coverageIncomplete` follow its own sites](../amendments/contract-v1/1687-graph-partial-scope.md).*
+
 Occurrence-keyed semantic evidence never crosses revisions. A `CallBinding`, a `Reference` resolution or target, and any join over occurrence candidates is valid **only at the revision of its provenance**: the captured revision for captured evidence, the destination revision for publication-rejoined evidence. Since [Decision 0003](decisions/0003-per-document-occurrence-ids.md), a byte-identical document at the same `DocumentKey`, under the same native producer ID, version and extraction context keeps its occurrence IDs across revisions, so this is enforced by that revision scope and **not** by the ID: a shared occurrence ID never carries a binding, resolution, target, join or provenance from one revision to another. A pinned read of revision r2 projects every native record of a reused document version as r2 evidence (r2 `.revisionId`, r2 native measured-syntax provenance and coverage); no r1 provenance, resolution, target or join becomes r2-valid because an occurrence ID matches. After a failed `r2` refresh, `r2` calls have no selected-producer binding, even when their IDs equal `r1`'s, and remain boundaries. *(Amended by [Decision 0021](decisions/0021-shared-semantic-payloads.md), #680; accepted design (owner, 2026-11-08); ratified on merge: **storage** may share one validated semantic payload among revisions when its input key matches, but **validity** does not cross: each revision's own coverage manifest row selects the payload, and every read at r2 projects its revision-relative fields as r2 evidence, exactly as above. A payload named by r1 is never r2 evidence unless r2's own publication wrote r2's manifest row. See [Shared semantic payloads](#shared-semantic-payloads-680).)* Return no historical provenance or coverage for:
 - declarations the answer does not return;
 - other documents or other producers;
@@ -810,6 +812,8 @@ A body-only or unrelated edit therefore preserves duplicate anchors only with in
 | failure `.ok` | literal `false` | Selects failure variant. | Other/mixed variant invalid. |
 | failure `.error` | `Error` | Present only on failure. | Missing error or any result field invalid. |
 
+*Amended by [#1687: a graph answer's `partial` and `coverageIncomplete` follow its own sites](../amendments/contract-v1/1687-graph-partial-scope.md).*
+
 Success is `{ok:true,result:GraphResult}` and failure is `{ok:false,error:Error}`. They are exclusive. Corrupt snapshots yield no best-effort result.
 
 ### Warning completeness (warnings-v1)
@@ -824,6 +828,8 @@ A `GraphResult` carries **exactly** one warning for each key `(code, provenanceI
 | `staleEvidence` | At least one returned `Provenance` has `freshness=possiblyStale`. | null; one aggregate warning, however many provenances are possibly stale. |
 | `staleTarget` | A binding on a returned edge has `staleTarget=true`. | That binding's `provenanceId`; one warning per distinct provenance. |
 | `bindingAmbiguous` | A binding on a returned edge has `resolution=ambiguous`. | That binding's `provenanceId`; one warning per distinct provenance. |
+
+*Amended by [#1687: a graph answer's `partial` and `coverageIncomplete` follow its own sites](../amendments/contract-v1/1687-graph-partial-scope.md).*
 
 The aggregate `possiblyStale` key avoids repeating one warning for every affected document during ordinary manifest changes; each returned provenance still exposes its own freshness.
 
@@ -840,6 +846,8 @@ The following are hand-evaluated warning-key arrays; each assumes an otherwise v
 3. **Three possibly-stale provenances.** Returned provenances `p1,p2,p3` each have `freshness=possiblyStale`; the request names a semantic producer, selected coverage is complete, and no returned edge binding is ambiguous or has a stale target. Warning keys are `[(staleEvidence,null)]`, not three per-provenance warnings. Each provenance still exposes its own freshness.
 4. **Mixed freshness and a stale boundary.** Returned `p1` and `p3` are `possiblyStale`, `p2` is `stale`, and a returned edge binding captured at the requested revision has `provenanceId=p3`. `p3` is `possiblyStale` because the request compares its producer at a different version (same revision, same occurrences), so the edge is a `stale` boundary. `p2` is a historical declaration proof for a returned declaration in document `D2`. `D2`'s bytes changed since `p2`'s captured revision, and the producer's requested-revision tuple for `D2` is `omitted`, which is unselected and so adds no `coverageIncomplete`. The request names a semantic producer and selected coverage is complete. Warning keys, in code-enum and null-before-text order, are `[(staleEvidence,null),(staleEvidence,p2)]`; the stale boundary sets `partial=true` without adding `coverageIncomplete`. No `staleTarget` key arises in v1 (see `CallBinding.staleTarget`).
 5. **Coverage versus other partial causes.** With a selected `partial` coverage row and an unselected `unsupported` row for a distinct relevant tuple, no other triggers, `partial=true` and warning keys are `[(coverageIncomplete,null)]`. If the selected row becomes `complete` while only the unselected `unsupported` row remains, no boundary or frontier exists, and all else stays fresh, then `partial=false` and `warnings=[]`. A depth frontier alone instead makes `partial=true` and `truncated=true` with `warnings=[]`.
+
+*Amended by [#1687: a graph answer's `partial` and `coverageIncomplete` follow its own sites](../amendments/contract-v1/1687-graph-partial-scope.md).*
 
 ### Pinned bounded priority algorithm
 
