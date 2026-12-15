@@ -59,6 +59,47 @@
           "type": "boolean"
         },
         "data": {
+          "properties": {
+            "apps": {
+              "type": "object"
+            },
+            "coverageDocuments": {
+              "type": "object"
+            },
+            "indexState": {
+              "type": "string"
+            },
+            "languages": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "limits": {
+              "type": "object"
+            },
+            "progress": {
+              "type": [
+                "null",
+                "object"
+              ]
+            },
+            "schemaVersion": {
+              "type": "number"
+            },
+            "searchIndex": {
+              "type": "object"
+            },
+            "toolVersion": {
+              "type": "number"
+            },
+            "watcherDegraded": {
+              "type": "boolean"
+            },
+            "workspaceLabel": {
+              "type": "string"
+            }
+          },
           "type": "object"
         },
         "error": {
@@ -75,12 +116,12 @@
         },
         "requestId": {
           "type": [
-            "integer",
+            "number",
             "string"
           ]
         },
         "schemaVersion": {
-          "type": "integer"
+          "type": "number"
         },
         "truncated": {
           "type": "boolean"
@@ -196,6 +237,44 @@
           "type": "boolean"
         },
         "data": {
+          "properties": {
+            "coverage": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "coverageDiagnostics": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "documents": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "provenance": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "scopeCoverage": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "symbols": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
           "type": "object"
         },
         "error": {
@@ -212,12 +291,12 @@
         },
         "requestId": {
           "type": [
-            "integer",
+            "number",
             "string"
           ]
         },
         "schemaVersion": {
-          "type": "integer"
+          "type": "number"
         },
         "truncated": {
           "type": "boolean"
@@ -316,6 +395,50 @@
           "type": "boolean"
         },
         "data": {
+          "properties": {
+            "coverage": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "coverageDiagnostics": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "documents": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "hits": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "provenance": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "role": {
+              "type": "string"
+            },
+            "scopeCoverage": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "searchIndex": {
+              "type": "object"
+            }
+          },
           "type": "object"
         },
         "error": {
@@ -332,12 +455,12 @@
         },
         "requestId": {
           "type": [
-            "integer",
+            "number",
             "string"
           ]
         },
         "schemaVersion": {
-          "type": "integer"
+          "type": "number"
         },
         "truncated": {
           "type": "boolean"
@@ -445,6 +568,68 @@
           "type": "boolean"
         },
         "data": {
+          "properties": {
+            "body": {
+              "type": "object"
+            },
+            "candidates": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "coverage": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "declaration": {
+              "type": "object"
+            },
+            "displayKey": {
+              "type": "string"
+            },
+            "doc": {
+              "type": "number"
+            },
+            "documents": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "evidence": {
+              "type": "object"
+            },
+            "lines": {
+              "type": [
+                "null",
+                "object"
+              ]
+            },
+            "lookupKey": {
+              "type": "string"
+            },
+            "provenance": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "scopeCoverage": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "stableLookupKey": {
+              "type": [
+                "null",
+                "string"
+              ]
+            }
+          },
           "type": "object"
         },
         "error": {
@@ -461,12 +646,12 @@
         },
         "requestId": {
           "type": [
-            "integer",
+            "number",
             "string"
           ]
         },
         "schemaVersion": {
-          "type": "integer"
+          "type": "number"
         },
         "truncated": {
           "type": "boolean"
@@ -590,6 +775,77 @@
           "type": "boolean"
         },
         "data": {
+          "properties": {
+            "calls": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "candidates": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "completeness": {
+              "type": "object"
+            },
+            "coverage": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "displayKey": {
+              "type": "string"
+            },
+            "documents": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "externalOmitted": {
+              "type": "number"
+            },
+            "lookupKey": {
+              "type": "string"
+            },
+            "provenance": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "scopeCoverage": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "semanticBases": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "semanticDocuments": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "stableLookupKey": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "symbolId": {
+              "type": "string"
+            }
+          },
           "type": "object"
         },
         "error": {
@@ -606,12 +862,12 @@
         },
         "requestId": {
           "type": [
-            "integer",
+            "number",
             "string"
           ]
         },
         "schemaVersion": {
-          "type": "integer"
+          "type": "number"
         },
         "truncated": {
           "type": "boolean"
@@ -735,6 +991,86 @@
           "type": "boolean"
         },
         "data": {
+          "properties": {
+            "bindingMatches": {
+              "type": "object"
+            },
+            "boundElsewhereOmitted": {
+              "type": "number"
+            },
+            "callers": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "candidates": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "completeness": {
+              "type": "object"
+            },
+            "coverage": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "displayKey": {
+              "type": "string"
+            },
+            "documents": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "lookupKey": {
+              "type": "string"
+            },
+            "match": {
+              "type": "object"
+            },
+            "pointsElsewhereOmitted": {
+              "type": "number"
+            },
+            "provenance": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "scopeCoverage": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "semanticBases": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "semanticDocuments": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "stableLookupKey": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "symbolId": {
+              "type": "string"
+            }
+          },
           "type": "object"
         },
         "error": {
@@ -751,12 +1087,12 @@
         },
         "requestId": {
           "type": [
-            "integer",
+            "number",
             "string"
           ]
         },
         "schemaVersion": {
-          "type": "integer"
+          "type": "number"
         },
         "truncated": {
           "type": "boolean"
@@ -913,6 +1249,65 @@
           "type": "boolean"
         },
         "data": {
+          "properties": {
+            "candidates": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "completeness": {
+              "type": "object"
+            },
+            "coverage": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "documents": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "lookupKey": {
+              "type": "string"
+            },
+            "provenance": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "requested": {
+              "type": "object"
+            },
+            "responseOmitted": {
+              "type": "object"
+            },
+            "result": {
+              "type": "object"
+            },
+            "scopeCoverage": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "semanticBases": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "stableLookupKey": {
+              "type": [
+                "null",
+                "string"
+              ]
+            }
+          },
           "type": "object"
         },
         "error": {
@@ -929,12 +1324,12 @@
         },
         "requestId": {
           "type": [
-            "integer",
+            "number",
             "string"
           ]
         },
         "schemaVersion": {
-          "type": "integer"
+          "type": "number"
         },
         "truncated": {
           "type": "boolean"
@@ -1045,6 +1440,92 @@
           "type": "boolean"
         },
         "data": {
+          "properties": {
+            "counts": {
+              "type": "object"
+            },
+            "evidenceTier": {
+              "type": "string"
+            },
+            "externalPackages": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "groupBy": {
+              "type": "string"
+            },
+            "groups": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "indexGeneration": {
+              "type": "string"
+            },
+            "indexRevision": {
+              "type": "number"
+            },
+            "limitations": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "modules": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "page": {
+              "type": "object"
+            },
+            "partial": {
+              "type": "boolean"
+            },
+            "partialFiles": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "production": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "referencesVersion": {
+              "type": "string"
+            },
+            "semanticComplete": {
+              "type": "boolean"
+            },
+            "semanticDocumentStatus": {
+              "type": "object"
+            },
+            "semanticProducers": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "tests": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "unresolved": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
           "type": "object"
         },
         "error": {
@@ -1061,12 +1542,12 @@
         },
         "requestId": {
           "type": [
-            "integer",
+            "number",
             "string"
           ]
         },
         "schemaVersion": {
-          "type": "integer"
+          "type": "number"
         },
         "truncated": {
           "type": "boolean"
@@ -1179,6 +1660,89 @@
           "type": "boolean"
         },
         "data": {
+          "properties": {
+            "apps": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "counts": {
+              "type": "object"
+            },
+            "externalPackages": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "indexGeneration": {
+              "type": "string"
+            },
+            "indexRevision": {
+              "type": "number"
+            },
+            "instances": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "limitations": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "noApp": {
+              "type": "object"
+            },
+            "page": {
+              "type": "object"
+            },
+            "partial": {
+              "type": "boolean"
+            },
+            "partialFiles": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "rulesFile": {
+              "type": "object"
+            },
+            "rulesVersion": {
+              "type": "string"
+            },
+            "semanticBases": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "semanticDocumentStatus": {
+              "type": "object"
+            },
+            "testCounts": {
+              "type": "object"
+            },
+            "testOnly": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "unassigned": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "unassignedFileCount": {
+              "type": "number"
+            }
+          },
           "type": "object"
         },
         "error": {
@@ -1195,12 +1759,12 @@
         },
         "requestId": {
           "type": [
-            "integer",
+            "number",
             "string"
           ]
         },
         "schemaVersion": {
-          "type": "integer"
+          "type": "number"
         },
         "truncated": {
           "type": "boolean"
@@ -1585,6 +2149,83 @@
           "type": "boolean"
         },
         "data": {
+          "properties": {
+            "counts": {
+              "type": "object"
+            },
+            "externalPackages": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "groupBy": {
+              "type": "string"
+            },
+            "indexGeneration": {
+              "type": "string"
+            },
+            "indexRevision": {
+              "type": "number"
+            },
+            "instances": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "limitations": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "page": {
+              "type": "object"
+            },
+            "partial": {
+              "type": "boolean"
+            },
+            "partialFiles": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "rulesFile": {
+              "type": "object"
+            },
+            "rulesVersion": {
+              "type": "string"
+            },
+            "semanticBases": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "semanticDocumentStatus": {
+              "type": "object"
+            },
+            "testCounts": {
+              "type": "object"
+            },
+            "testOnly": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "unassigned": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "unassignedFileCount": {
+              "type": "number"
+            }
+          },
           "type": "object"
         },
         "error": {
@@ -1601,12 +2242,12 @@
         },
         "requestId": {
           "type": [
-            "integer",
+            "number",
             "string"
           ]
         },
         "schemaVersion": {
-          "type": "integer"
+          "type": "number"
         },
         "truncated": {
           "type": "boolean"
@@ -1797,6 +2438,23 @@
           "type": "boolean"
         },
         "data": {
+          "properties": {
+            "generation": {
+              "type": [
+                "null",
+                "number"
+              ]
+            },
+            "message": {
+              "type": "string"
+            },
+            "outcome": {
+              "type": "string"
+            },
+            "view": {
+              "type": "string"
+            }
+          },
           "type": "object"
         },
         "error": {
@@ -1810,12 +2468,12 @@
         },
         "requestId": {
           "type": [
-            "integer",
+            "number",
             "string"
           ]
         },
         "schemaVersion": {
-          "type": "integer"
+          "type": "number"
         },
         "truncated": {
           "type": "boolean"
@@ -1916,6 +2574,35 @@
           "type": "boolean"
         },
         "data": {
+          "properties": {
+            "endpoints": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "evidence": {
+              "type": "string"
+            },
+            "extracted": {
+              "type": "boolean"
+            },
+            "indexGeneration": {
+              "type": "string"
+            },
+            "indexRevision": {
+              "type": "number"
+            },
+            "limitations": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "page": {
+              "type": "object"
+            }
+          },
           "type": "object"
         },
         "error": {
@@ -1932,12 +2619,12 @@
         },
         "requestId": {
           "type": [
-            "integer",
+            "number",
             "string"
           ]
         },
         "schemaVersion": {
-          "type": "integer"
+          "type": "number"
         },
         "truncated": {
           "type": "boolean"
@@ -2060,6 +2747,83 @@
           "type": "boolean"
         },
         "data": {
+          "properties": {
+            "base": {
+              "type": "object"
+            },
+            "counts": {
+              "type": "object"
+            },
+            "evidenceTier": {
+              "type": "string"
+            },
+            "exceptions": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "fixed": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "indexGeneration": {
+              "type": "string"
+            },
+            "indexRevision": {
+              "type": "number"
+            },
+            "limitations": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "new": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "page": {
+              "type": "object"
+            },
+            "partialFiles": {
+              "type": "object"
+            },
+            "proposal": {
+              "type": "object"
+            },
+            "rulesDiffVersion": {
+              "type": "string"
+            },
+            "rulesFile": {
+              "type": "object"
+            },
+            "unchanged": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "unconfirmed": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "unknownBySource": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "unknownReferences": {
+              "type": "object"
+            }
+          },
           "type": "object"
         },
         "error": {
@@ -2076,12 +2840,12 @@
         },
         "requestId": {
           "type": [
-            "integer",
+            "number",
             "string"
           ]
         },
         "schemaVersion": {
-          "type": "integer"
+          "type": "number"
         },
         "truncated": {
           "type": "boolean"
@@ -2133,6 +2897,41 @@
           "type": "boolean"
         },
         "data": {
+          "properties": {
+            "denied": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "indexGeneration": {
+              "type": "string"
+            },
+            "indexRevision": {
+              "type": "number"
+            },
+            "layerPolicy": {
+              "type": "object"
+            },
+            "limitations": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "paths": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "rulesFile": {
+              "type": "object"
+            },
+            "rulesForVersion": {
+              "type": "string"
+            }
+          },
           "type": "object"
         },
         "error": {
@@ -2149,12 +2948,12 @@
         },
         "requestId": {
           "type": [
-            "integer",
+            "number",
             "string"
           ]
         },
         "schemaVersion": {
-          "type": "integer"
+          "type": "number"
         },
         "truncated": {
           "type": "boolean"
@@ -2301,6 +3100,71 @@
           "type": "boolean"
         },
         "data": {
+          "properties": {
+            "app": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "crossingCount": {
+              "type": "number"
+            },
+            "declarations": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "eligibleCount": {
+              "type": "number"
+            },
+            "indexGeneration": {
+              "type": "string"
+            },
+            "indexRevision": {
+              "type": "number"
+            },
+            "metric": {
+              "type": "string"
+            },
+            "metricsVersion": {
+              "type": "string"
+            },
+            "min": {
+              "type": [
+                "null",
+                "number"
+              ]
+            },
+            "page": {
+              "type": "object"
+            },
+            "partialFiles": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "path": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "role": {
+              "type": "string"
+            },
+            "scope": {
+              "type": "string"
+            },
+            "sourceSetId": {
+              "type": [
+                "null",
+                "string"
+              ]
+            }
+          },
           "type": "object"
         },
         "error": {
@@ -2314,12 +3178,12 @@
         },
         "requestId": {
           "type": [
-            "integer",
+            "number",
             "string"
           ]
         },
         "schemaVersion": {
-          "type": "integer"
+          "type": "number"
         },
         "truncated": {
           "type": "boolean"

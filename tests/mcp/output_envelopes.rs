@@ -1,7 +1,8 @@
 #![cfg(feature = "test-support")]
 //! #1590: each tool's real answers validate against the small envelope `tools/list`
-//! advertises by default and against its full, closed schema. One test per tool, each on a
-//! published checkout through the daemon-socket MCP session.
+//! advertises by default and against its full, closed schema, and the envelope names every
+//! top-level key of each answer's `data` (#1698). One test per tool, each on a published
+//! checkout through the daemon-socket MCP session.
 use crate::mcp_protocol::{
     architecture_built, modern, next_reply, published_inactive_checkout, socket_session,
     validate_structured_content,

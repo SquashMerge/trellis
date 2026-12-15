@@ -6,7 +6,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Resolve one literal indexed `target` (or Rust path `a::b::f`) and read its sections. Compact by default; `detail:\"full\"` adds proofs. An ambiguous target returns candidates; `offset` needs one explicit aspect. Caller rows' `callerLookupKey` is a target.",
+    "description": "Resolve one literal indexed `target` (or Rust path `a::b::f`) and read its sections. Compact (default) answers: keys, locations, binding, freshness. `detail:\"full\"` is only for provenance or proofs. `offset` needs one aspect; `callerLookupKey` is a target.",
     "inputSchema": {
       "additionalProperties": false,
       "if": {
@@ -120,6 +120,35 @@
           "type": "boolean"
         },
         "data": {
+          "properties": {
+            "candidates": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "omitted": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "page": {
+              "type": "object"
+            },
+            "resolved": {
+              "type": [
+                "null",
+                "object"
+              ]
+            },
+            "sections": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
           "type": "object"
         },
         "error": {
@@ -130,7 +159,7 @@
         },
         "requestId": {},
         "schemaVersion": {
-          "type": "integer"
+          "type": "number"
         },
         "truncated": {
           "type": "boolean"

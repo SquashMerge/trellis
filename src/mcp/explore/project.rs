@@ -520,6 +520,11 @@ fn merge_labels(sections: &[Value]) -> Result<Value> {
     Ok(combined)
 }
 
+/// The response frame a `detail:"full"` answer stays under (#1699): below the 51,200-byte
+/// tool-output cap of a code-mode host. Rows past it are cut as at the wire bound, with the
+/// section's `nextOffset` and an `over_budget` omission. Compact answers keep the wire bound.
+pub(super) const FULL_FRAME_BYTES: usize = 49_152;
+
 pub(super) struct Frame<'a> {
     pub id: &'a Value,
     pub root: &'a std::path::Path,
@@ -527,6 +532,8 @@ pub(super) struct Frame<'a> {
     pub pin: crate::model::IndexPin,
     pub modern: bool,
     pub tiers: &'a projection::Tiers,
+    /// `detail:"compact"`, bounded by the wire; full detail is bounded by `FULL_FRAME_BYTES`.
+    pub compact: bool,
 }
 
 impl Frame<'_> {
@@ -544,8 +551,16 @@ impl Frame<'_> {
 
     fn fits(&self, envelope: &Value) -> bool {
         let result = tools::result(NAME, envelope.clone(), self.modern);
-        serde_json::to_vec(&json!({"jsonrpc":"2.0","id":self.id,"result":result}))
-            .is_ok_and(|bytes| bytes.len() < wire::RESPONSE_BYTES)
+        serde_json::to_vec(&json!({"jsonrpc":"2.0","id":self.id,"result":result})).is_ok_and(
+            |bytes| {
+                bytes.len()
+                    < if self.compact {
+                        wire::RESPONSE_BYTES
+                    } else {
+                        FULL_FRAME_BYTES
+                    }
+            },
+        )
     }
 
     pub fn candidates(&self, candidates: &[Value], offset: usize, limit: usize) -> Result<Value> {

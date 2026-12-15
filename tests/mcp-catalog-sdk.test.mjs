@@ -51,8 +51,14 @@ test("the default envelope catalog is a valid tools/list result for the MCP SDK"
     for (const keyword of ["$defs", "$ref", "oneOf", "anyOf", "allOf", "additionalProperties"]) {
       assert.ok(!text.includes(`"${keyword}"`), `${envelope.name}: ${keyword}`);
     }
-    // #1673: `data` is typed, and its keys are left to the full schema.
-    assert.deepEqual(outputSchema.properties.data, { type: "object" }, envelope.name);
+    // #1698: `data` names its top-level keys, each a coarse type and nothing deeper.
+    const { data } = outputSchema.properties;
+    assert.equal(data.type, "object", envelope.name);
+    assert.ok(Object.keys(data.properties).length > 0, envelope.name);
+    for (const [key, loose] of Object.entries(data.properties)) {
+      assert.ok(Object.keys(loose).every(name => name === "type" || name === "items"), `${envelope.name}: ${key}`);
+      assert.ok(!JSON.stringify(loose).includes("integer"), `${envelope.name}: ${key}`);
+    }
     // The shared envelope fields every tool answers with are named.
     const named = Object.keys(outputSchema.properties);
     for (const field of ["schemaVersion", "requestId", "data", "error"]) {
@@ -78,7 +84,10 @@ test("the explore catalog is a valid one-tool tools/list result for the MCP SDK"
   for (const keyword of ["$defs", "$ref", "oneOf", "anyOf", "allOf", "additionalProperties"]) {
     assert.ok(!text.includes(`"${keyword}"`), keyword);
   }
-  assert.deepEqual(entry.outputSchema.properties.data, { type: "object" });
+  const objects = { type: "array", items: { type: "object" } };
+  assert.deepEqual(entry.outputSchema.properties.data, { type: "object", properties: {
+    candidates: objects, omitted: objects, page: { type: "object" }, resolved: { type: ["null", "object"] }, sections: objects,
+  } });
   assert.ok("basis" in entry.outputSchema.properties);
 });
 
@@ -134,7 +143,7 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 66);
+  assert.equal(describe.toolVersion.const, 67);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -248,7 +257,8 @@ test("declaration advertises a boolean body opt-in and has a closed body schema"
   assert.ok(args({...base, includeBody: true}));
   assert.ok(args({...base, includeBody: false}));
   assert.equal(args({...base, includeBody: "true"}), false);
-  assert.deepEqual(compact.outputSchema.properties.data, {type: "object"});
+  // #1698: the advertised `data` names `body`, coarsely; the full schema describes it.
+  assert.deepEqual(compact.outputSchema.properties.data.properties.body, {type: "object"});
   const full = declaration.outputSchema;
   const body = ajv.compile({...full.oneOf[0].properties.data.properties.body, $defs: full.$defs});
   assert.ok(body({text: "", truncated: true, omittedLines: 1}));
@@ -816,10 +826,12 @@ test("a selector choice wrapped in allOf validates as the bare oneOf did", () =>
 });
 
 // #1673: what `search({namespace:"trellis"})` returns for the whole default catalog, and for
-// `--tools explore`, in UTF-8 bytes. It was 29,304 and 1,560 bytes at toolVersion 62, and is
-// 18,474 and 1,187 at toolVersion 63.
-const DISCOVERY_BYTES = 18_944;
-const EXPLORE_DISCOVERY_BYTES = 1_280;
+// `--tools explore`, in UTF-8 bytes. It was 29,304 and 1,560 bytes at toolVersion 62, and
+// 18,474 and 1,187 at toolVersion 63 (#1673). #1698 names `data`'s top-level keys (+4,954
+// bytes over 207 keys) and #1699 rewrites Explore's description: 18,474 and 1,256 at
+// toolVersion 66, 23,428 and 1,369 at toolVersion 67.
+const DISCOVERY_BYTES = 23_552;
+const EXPLORE_DISCOVERY_BYTES = 1_408;
 test("code-mode discovery of the default and explore catalogs stays small", () => {
   const bytes = catalog => Buffer.byteLength(discovery("trellis", catalog));
   assert.ok(bytes(envelopes) <= DISCOVERY_BYTES, `default discovery is ${bytes(envelopes)} bytes`);

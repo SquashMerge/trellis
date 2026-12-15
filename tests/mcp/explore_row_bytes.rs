@@ -182,6 +182,79 @@ async fn explore_row_bytes_fifty_callers_fit_a_small_page() {
     assert!(section(&full, "callers")["meta"].get("defaults").is_none());
 }
 
+/// The 51,200-byte tool-output cap of a code-mode host (OpenCode), and the response frame
+/// a full-detail Explore answer stays under (#1699).
+const HOST_CAP: usize = 51_200;
+const FULL_FRAME: usize = 49_152;
+const _: () = assert!(FULL_FRAME < HOST_CAP);
+
+/// #1699: a full-detail callers page stays under the host cap, at the default limit and at
+/// `limit:50`. Rows past the frame are cut: the section's `nextOffset` and an `over_budget`
+/// omission name where the next page starts, and that page continues there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_row_bytes_full_detail_callers_stay_under_the_host_cap() {
+    let checkout = checkout().await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let target = "src/call_selection.rs::call_disposition";
+    let args = json!({"schemaVersion":1,"kind":"symbol","target":target,"aspects":["callers"]});
+    let default = explore(&mut session, args, true);
+    let size = bytes(&default);
+    let callers = section(&default, "callers");
+    report("callers full, default limit", callers);
+    assert!(size < FULL_FRAME, "full default page {size} B");
+    assert_eq!(rows(callers, "incoming_call").len(), 6, "{callers}");
+    assert_eq!(callers["page"]["nextOffset"], 6);
+
+    let page = |offset: u64| {
+        json!({"schemaVersion":1,"kind":"symbol","target":target,"aspects":["callers"],
+            "limit":50,"offset":offset})
+    };
+    let first = explore(&mut session, page(0), true);
+    let size = bytes(&first);
+    let callers = section(&first, "callers");
+    let cut = rows(callers, "incoming_call").len();
+    report("callers full, limit 50", callers);
+    println!("full limit 50: {cut} rows, answer {size} B");
+    assert!(size < FULL_FRAME, "full limit:50 page {size} B");
+    // Fifty full rows don't fit; the page is cut by bytes, not by the limit.
+    assert!(cut > 6 && cut < 50, "{cut} rows");
+    assert_eq!(callers["page"]["nextOffset"], cut, "{callers}");
+    assert_eq!(callers["page"]["total"], CALLERS);
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["truncationReason"], "response_bytes");
+    let omitted = first["data"]["omitted"].as_array().unwrap();
+    assert!(
+        omitted.contains(&json!({"aspect":"callers","reason":"over_budget",
+            "offset":cut,"count":CALLERS - cut})),
+        "{omitted:?}"
+    );
+    // The next page starts where the cut left off and repeats no caller.
+    let second = explore(&mut session, page(cut as u64), true);
+    let size = bytes(&second);
+    let next = section(&second, "callers");
+    assert!(size < FULL_FRAME, "full continuation page {size} B");
+    assert_eq!(next["page"]["offset"], cut);
+    let ids = |section: &Value| -> Vec<Value> {
+        rows(section, "incoming_call")
+            .iter()
+            .map(|row| row["callId"].clone())
+            .collect()
+    };
+    let (before, after) = (ids(callers), ids(next));
+    assert!(!after.is_empty());
+    assert!(
+        after
+            .iter()
+            .all(|id| id.is_string() && !before.contains(id))
+    );
+    // A compact page keeps the wire bound and all fifty rows.
+    let compact = explore(&mut session, page(0), false);
+    assert_eq!(
+        rows(section(&compact, "callers"), "incoming_call").len(),
+        50
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_row_bytes_fifty_callees_fit_a_small_page() {
     let checkout = checkout().await;

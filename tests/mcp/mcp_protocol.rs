@@ -790,6 +790,12 @@ for (const {name, structuredContent, advertisedSchema, fullSchema} of inputs) {
         const envelope = ajv.compile(envelopeSchema);
         if (!envelope(structuredContent))
             throw Error(`${name} envelope: ${JSON.stringify(envelope.errors)}`);
+        // #1698: the advertised type names every top-level key a real answer's data has.
+        const named = envelopeSchema.properties?.data?.properties;
+        const data = structuredContent.data;
+        if (named && data !== null && typeof data === 'object')
+            for (const key of Object.keys(data))
+                if (!(key in named)) throw Error(`${name} envelope does not name data.${key}`);
     }
     if (structuredContent.error?.code === 'invalid_request' && !('workspace' in structuredContent)) {
         if ('attemptedWorkspace' in structuredContent.error || 'catchingUp' in structuredContent)
@@ -7467,7 +7473,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 66,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 67,
             "{reply}"
         );
     }

@@ -71,3 +71,4 @@ alone keeps the typed refusal. Existing work/deadline and sample bounds remain,
 as do `limit` 1–50, the 24,576-byte architecture page target with its lone-row
 exception, the 200-line/16,384-byte source cap, the 65,536-byte JSON-RPC frame
 cap including LF, and the 512-byte text summary cap. Catalog budgets are unchanged.
+*Amended by [#1698: `data`'s top-level keys and a full-detail Explore frame](1698-data-keys-and-full-detail-bound.md): a `detail:"full"` answer is fitted under a 49,152-byte frame, below a host's 51,200-byte output cap, and cut there with `nextOffset` and the `over_budget` omission.*
