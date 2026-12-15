@@ -14,14 +14,6 @@ const NON_OUTPUT_ITEMS: &[(&str, &str)] = &[
         "opt-in wall-clock phase markers on stderr (#1656); it writes no row",
     ),
     (
-        "store::delta_batch::CopyCandidate",
-        "a head tuple a delta may copy, streamed into the stage (#1656); it changes no payload row",
-    ),
-    (
-        "store::delta_batch::CopyBasis",
-        "a copied payload's stored basis components, read for the revision's freshness of a delta copy (#1656); it changes no payload row",
-    ),
-    (
         "architecture_identity::Fingerprint",
         "hashes read-time Architecture inventories only; it cannot change settled semantic payload rows",
     ),
@@ -332,7 +324,7 @@ const NON_OUTPUT_STORE_ITEMS: &[(&str, &str)] = &[
         "the test oracle's re-authenticated producer descriptor",
     ),
     (
-        "CACHE_SCHEMA_V54",
+        "CACHE_SCHEMA_V55",
         "the schema text; a change bumps the schema version",
     ),
     (
@@ -385,7 +377,16 @@ const NON_OUTPUT_STORE_ITEMS: &[(&str, &str)] = &[
         "decoded_selected_inventory",
         "reads the stored inventory metadata",
     ),
+    (
+        "execute_cached",
+        "executes SQL and parameters supplied by the hashed row encoder",
+    ),
     ("json", "the `serde_json::json!` macro"),
+    (
+        "prewrite_coverage",
+        "the row writer for a settled document; ownership is decided in `semantic_payload.rs` \
+         and the stored encoding is the schema",
+    ),
     ("publication_gate", "writer admission"),
     (
         "read_semantic_tuple",
@@ -422,6 +423,10 @@ const NON_OUTPUT_STORE_ITEMS: &[(&str, &str)] = &[
     ("semantic_enum", "decodes a stored enum text"),
     ("semantic_ordered", "reads an ordered stored list"),
     ("semantic_pin_key", "the text form of an index pin"),
+    (
+        "document_version_id",
+        "reads the native version already selected for a document, without changing its identity",
+    ),
     ("semantic_symbol_key_read", "decodes a stored symbol key"),
     ("semantic_target_read", "decodes a stored target"),
     ("semantic_variant", "encodes an enum as its stored text"),
@@ -435,9 +440,8 @@ const NON_OUTPUT_STORE_ITEMS: &[(&str, &str)] = &[
     ),
     ("storage_result", "typed storage failure classification"),
     (
-        "write_import_coverage",
-        "the row writer; which rows a document owns is decided in `semantic_payload.rs`, \
-         and the stored encoding is the schema",
+        "write_coverage_manifest",
+        "records the manifest entry for a prewritten payload without changing its rows",
     ),
 ];
 
@@ -495,6 +499,11 @@ fn a_listed_module_change_changes_the_digest_and_an_unlisted_one_does_not() {
             .any(|f| f == "src/semantic_import/staged/settle.rs")
     );
     assert!(files.iter().any(|f| f == "src/store/native_first/copy.rs"));
+    let delta = "src/store/delta_batch.rs";
+    assert_eq!(files.iter().filter(|f| f.as_str() == delta).count(), 1);
+    let mut edited_delta = read(delta);
+    edited_delta.push(b'\n');
+    assert_ne!(hash_with(Some((delta, &edited_delta))), base);
     // The row writer's encoding is the schema, and test scaffolding writes nothing.
     for unlisted in [
         "src/store.rs",

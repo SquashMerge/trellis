@@ -4,9 +4,10 @@ use crate::store::native_first::witness::{CoverageInput, OriginalRow, OriginalSo
 use crate::store::staging::WitnessFallback;
 
 pub(super) struct Prepared {
-    pub facts: super::super::JoinedFacts,
-    pub destination: super::super::JoinedFacts,
+    pub facts: super::super::join::SettledFacts,
+    pub destination: super::super::join::SettledFacts,
     pub reservation: Reservation,
+    pub regions: Vec<semantic::ReferenceRegionProof>,
 }
 
 fn fallback<T>(why: &'static str) -> Result<T> {
@@ -201,6 +202,8 @@ pub(super) fn prepare(join: &StagedJoin<'_>, doc: &native::DocumentKey) -> Resul
     let mut symbols = BTreeMap::<i64, semantic::Symbol>::new();
     let mut declarations = BTreeMap::<i64, semantic::DeclarationBinding>::new();
     let mut references = BTreeMap::<String, semantic::Reference>::new();
+    let mut producer_references = Vec::new();
+    let mut regions = Vec::new();
     let mut calls = BTreeMap::<i64, semantic::CallBinding>::new();
     let mut provenance = BTreeMap::new();
     let mut bases = BTreeMap::<i64, semantic::SemanticBasis>::new();
@@ -395,6 +398,8 @@ pub(super) fn prepare(join: &StagedJoin<'_>, doc: &native::DocumentKey) -> Resul
                     "duplicate original reference"
                 );
             }
+            OriginalRow::ProducerReference(row) => producer_references.push(row),
+            OriginalRow::ReferenceRegion(row) => regions.push(row),
             OriginalRow::ReferenceRole {
                 reference_id,
                 ordinal,
@@ -542,7 +547,30 @@ pub(super) fn prepare(join: &StagedJoin<'_>, doc: &native::DocumentKey) -> Resul
         claimed.insert(id.to_owned());
         Ok(derived.provenance_id.clone())
     };
-    let mut facts = super::super::JoinedFacts::default();
+    let mut facts = super::super::join::SettledFacts::default();
+    for row in producer_references {
+        if row.matched_claims != 1 {
+            return fallback("producer reference has other captured claimants");
+        }
+        let raw = raw_for(&row.provenance_id, &mut reservation)?;
+        anyhow::ensure!(
+            row.derived_from.provenance_id == raw
+                && row.derived_from.record_kind == semantic::RecordKind::Occurrence
+                && provenance[&row.provenance_id].derived_from == row.derived_from
+                && row.document == *doc
+                && row.revision_id == captured_id
+                && row.content_hash == witness.source_hash
+                && !row.roles.contains(&semantic::Role::Call),
+            "original producer reference does not close over its occurrence"
+        );
+        anyhow::ensure!(
+            facts
+                .producer_uses
+                .insert(raw, super::super::join::ProducerUse::Reference(row))
+                .is_none(),
+            "duplicate original producer reference"
+        );
+    }
     // The ordered rows move out of their decoded maps into these vectors, allocated once at
     // their exact final capacity after it is admitted: no push below reallocates.
     reservation.grow(sizes::sum(&[
@@ -678,7 +706,8 @@ pub(super) fn prepare(join: &StagedJoin<'_>, doc: &native::DocumentKey) -> Resul
     let rekeyed = facts.declaration_bindings.len()
         + facts.references.len()
         + facts.reference_claims.len()
-        + facts.call_bindings.len();
+        + facts.call_bindings.len()
+        + facts.producer_uses.len();
     reservation.grow(sizes::sum(&[
         sizes::joined_facts(&facts)?,
         (rekeyed as u64)
@@ -695,6 +724,16 @@ pub(super) fn prepare(join: &StagedJoin<'_>, doc: &native::DocumentKey) -> Resul
     for row in destination.reference_claims.values_mut() {
         row.revision_id = join.destination_id().to_owned();
     }
+    for row in destination.producer_uses.values_mut() {
+        if let super::super::join::ProducerUse::Reference(row) = row {
+            row.revision_id = join.destination_id().to_owned();
+            row.provenance_id = rejoin_provenance_id(
+                &row.derived_from.provenance_id,
+                join.destination_id(),
+                semantic::EvidenceKind::SemanticReference,
+            );
+        }
+    }
     for row in &mut destination.call_bindings {
         row.join.anchor.revision_id = join.destination_id().to_owned();
         // A reused row is no destination classification of a target outside the reused
@@ -709,6 +748,7 @@ pub(super) fn prepare(join: &StagedJoin<'_>, doc: &native::DocumentKey) -> Resul
         facts,
         destination,
         reservation,
+        regions,
     })
 }
 
@@ -749,7 +789,10 @@ fn retained_bytes(event: &OriginalRow, document: u64, revision: &str, bound: u64
         |target: &Option<semantic::Target>| target.as_ref().map_or(Ok(0), sizes::target_payload);
     let string = |value: &str| sizes::sum(&[sizes::slots::<String>(1)?, sizes::text(value)]);
     match event {
-        OriginalRow::Coverage(_) | OriginalRow::Basis(_) => Ok(bound),
+        OriginalRow::Coverage(_)
+        | OriginalRow::Basis(_)
+        | OriginalRow::ProducerReference(_)
+        | OriginalRow::ReferenceRegion(_) => Ok(bound),
         OriginalRow::CoverageRole { .. } | OriginalRow::ReferenceRole { .. } => {
             sizes::slots::<semantic::Role>(1)
         }

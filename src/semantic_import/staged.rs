@@ -1188,6 +1188,25 @@ impl JoinFacts for StagedSide<'_> {
             .map(|group| Bytes::Borrowed(group.text.as_bytes())))
     }
 
+    fn reference_gap(
+        &self,
+        anchor: &semantic::MeasuredAnchor,
+    ) -> Result<super::measured::ReferenceGap> {
+        let group = self.require_group(&anchor.document)?;
+        super::measured::reference_gap(
+            self.revision_id(),
+            &group.document,
+            group.support.get(&semantic::JoinKind::Reference),
+            anchor,
+            || self.charge_reference_work(1),
+        )
+    }
+
+    fn charge_reference_work(&self, units: usize) -> Result<()> {
+        self.ctx.charge(units)?;
+        self.ctx.check_cancel()
+    }
+
     fn documents(&self) -> Box<dyn Iterator<Item = Result<native::DocumentKey>> + '_> {
         if let Some(document) = &self.document {
             return Box::new(std::iter::once(Ok(document.clone())));
@@ -1212,6 +1231,7 @@ impl JoinFacts for StagedSide<'_> {
             return Ok(vec![]);
         };
         let count = group.native.declarations.len();
+        self.charge_reference_work(count)?;
         operation.grow(sizes::sum(&[
             std::mem::size_of::<Vec<Cow<'_, native::Declaration>>>() as u64,
             (count as u64)
@@ -1814,7 +1834,7 @@ struct StagedJoin<'a> {
     /// Validates a delta's inherited documents against their base capture C (#1416).
     base_validator: Option<EmissionValidator<'a>>,
     basis: StagedBasis<'a>,
-    emitted: Cell<[i64; 7]>,
+    emitted: Cell<[i64; OUTPUT_TABLES.len()]>,
     /// Set after eligibility when a document's destination join must equal its captured join:
     /// a shared pin, and every document with claims eligible, so the eligible view of the
     /// captured global rows is all of them.
@@ -1831,16 +1851,20 @@ const BINDINGS: usize = 3;
 const REFERENCES: usize = 4;
 const CALLS: usize = 5;
 const RELATIONSHIPS: usize = 6;
+const PRODUCER_REFERENCES: usize = 7;
+const REFERENCE_REGIONS: usize = 8;
+const REFERENCE_AUTHORITY: usize = 9;
+const REFERENCE_SETTLEMENT: usize = 10;
 
 /// A captured document's join as eligibility computed it: its decoded claims, facts and charge.
 struct CapturedJoin {
     claims: Rc<DocumentClaims>,
-    facts: super::JoinedFacts,
+    facts: super::join::SettledFacts,
     reservation: Reservation,
 }
 
 /// The output tables of settlement, which a discarded speculative settlement clears.
-const OUTPUT_TABLES: [&str; 7] = [
+const OUTPUT_TABLES: [&str; 11] = [
     "out_coverage",
     "out_provenance",
     "out_symbols",
@@ -1848,6 +1872,10 @@ const OUTPUT_TABLES: [&str; 7] = [
     "out_references",
     "out_call_bindings",
     "out_type_relationships",
+    "out_producer_references",
+    "out_reference_regions",
+    "out_reference_authority",
+    "out_reference_settlement",
 ];
 
 /// The source-eligibility decision of one captured document: the single `w_docs` row its
@@ -1887,6 +1915,65 @@ const DOCUMENT_FLAGS_SQL: &str = "SELECT w.requested, w.failed, w.eligible, w.un
     d.source_ord=s.ord WHERE s.language=?1 AND s.path=?2";
 
 impl StagedJoin<'_> {
+    fn reference_closure(&self, doc: Option<i64>) -> Result<()> {
+        self.ctx.check_cancel()?;
+        let authority: i64 = match doc {
+            Some(doc) => self
+                .conn()
+                .prepare_cached("SELECT count(*) FROM out_reference_authority WHERE doc=?1")?
+                .query_row([doc], |row| row.get(0))?,
+            None => self.emitted.get()[REFERENCE_AUTHORITY],
+        };
+        self.ctx.charge(usize::try_from(authority)?)?;
+        let scope = if doc.is_some() { "o.doc=?1 AND " } else { "" };
+        let proof = format!(
+            "SELECT 1 FROM out_producer_references o \
+             LEFT JOIN out_provenance p ON p.id=o.provenance_id AND p.doc=o.doc \
+             LEFT JOIN claims c ON c.claim_id=p.claim_id AND p.claim_id>0 \
+             LEFT JOIN witness_proofs w ON w.identity_id=p.claim_id AND p.claim_id<0 \
+             WHERE {scope}(p.kind IS NOT 2 OR \
+             COALESCE(c.record_kind,w.record_kind) IS NOT 'occurrence' OR \
+             json_extract(o.body,'$.derivedFrom.recordKind') IS NOT 'occurrence' OR \
+             COALESCE(c.proof_id,w.proof_id) IS NOT json_extract(o.body,'$.derivedFrom.provenanceId') OR \
+             COALESCE(c.fact_digest,w.fact_digest) IS NOT json_extract(o.body,'$.derivedFrom.factDigest')) \
+             LIMIT 1"
+        );
+        let values: Vec<&dyn rusqlite::ToSql> =
+            doc.iter().map(|ord| ord as &dyn rusqlite::ToSql).collect();
+        if exists(self.conn(), &proof, &values)? {
+            return Err(closure_failure(
+                "producer reference without its unique raw occurrence",
+                None,
+            ));
+        }
+        if !crate::store::staging::publication::reference_outputs_match(self.conn(), "", doc)? {
+            return Err(closure_failure(
+                "reference output differs from authenticated settlement",
+                None,
+            ));
+        }
+        let regions = format!(
+            "SELECT 1 FROM out_reference_regions o LEFT JOIN out_coverage c ON c.ord=o.doc \
+             LEFT JOIN nat_docs d ON d.language=c.language AND d.path=c.path AND d.rev=?{rev} \
+             WHERE {scope}(d.content_hash IS NULL \
+             OR d.content_hash IS NOT json_extract(o.body,'$.contentHash') \
+             OR d.language IS NOT json_extract(o.body,'$.document.language') \
+             OR d.path IS NOT json_extract(o.body,'$.document.path') \
+             OR json_extract(c.body,'$.state') NOT IN ('complete','partial') \
+             OR COALESCE(json_extract(c.body,'$.reasons.capped'),0)<>0) LIMIT 1",
+            rev = values.len() + 1,
+        );
+        let mut values = values;
+        values.push(&self.destination.rev);
+        if exists(self.conn(), &regions, &values)? {
+            return Err(closure_failure(
+                "reference region without selected version",
+                None,
+            ));
+        }
+        self.ctx.check_cancel()
+    }
+
     fn conn(&self) -> &Connection {
         self.ctx.conn
     }
@@ -1980,6 +2067,25 @@ impl StagedJoin<'_> {
             .flatten())
     }
 
+    fn covered_reference_input(&self, doc: &native::DocumentKey) -> Result<bool> {
+        if self.descriptor.completion != crate::scip_raw::Completion::Complete {
+            return Ok(false);
+        }
+        if let Some(base) = self.basis.base
+            && self.basis.inherited(doc)?
+            && base.descriptor.completion != crate::scip_raw::Completion::Complete
+        {
+            return Ok(false);
+        }
+        exists(
+            self.conn(),
+            "SELECT 1 FROM sources s JOIN coverage c ON c.source_ord=s.ord \
+             JOIN documents d ON d.source_ord=s.ord AND d.artifact=c.artifact \
+             WHERE s.language=?1 AND s.path=?2 AND c.exclusion IS NULL AND d.capped=0",
+            &[&doc.language, &doc.path],
+        )
+    }
+
     /// Pass 2: with the complete captured context, joins one captured document at a time and
     /// decides its whole-document source eligibility. Only the decision row survives; the
     /// document's captured facts are released before the next document.
@@ -2020,6 +2126,9 @@ impl StagedJoin<'_> {
             }
         }
         let claims = DocumentClaims::load(&self.captured, document)?;
+        if flags.requested && !flags.failed && self.covered_reference_input(document)? {
+            flags.eligible = true;
+        }
         let mut joined = None;
         if !claims.claims.is_empty() {
             flags.claims = claims.non_information();
@@ -2124,7 +2233,7 @@ impl StagedJoin<'_> {
         for table in OUTPUT_TABLES.iter().chain(&["out_settlements"]) {
             self.conn().execute(&format!("DELETE FROM {table}"), [])?;
         }
-        self.emitted.set([0; 7]);
+        self.emitted.set([0; OUTPUT_TABLES.len()]);
         Ok(None)
     }
 
@@ -2372,7 +2481,7 @@ impl StagedJoin<'_> {
         &self,
         document: &native::DocumentKey,
         local: &StagedSide<'_>,
-        facts: &super::JoinedFacts,
+        facts: &super::join::SettledFacts,
         flags: &mut DocFlags,
     ) -> Result<()> {
         let enc = self.admitted_encoding;
@@ -2458,6 +2567,18 @@ impl StagedJoin<'_> {
                 local.join_reserved(document, range.clone(), required, &mut captured_operation)?;
             let second =
                 destination.join_reserved(document, range, required, &mut destination_operation)?;
+            if roles & 1 == 0
+                && let Some(associated) = super::join::producer_source_rejoins(
+                    facts.producer_uses.get(proof),
+                    associations.contains(proof),
+                    destination,
+                    &second,
+                )?
+            {
+                flags.eligible |= associated;
+                flags.failed |= !associated;
+                continue;
+            }
             let authored = associations.contains(proof);
             if !authored
                 && first.status == semantic::JoinStatus::Unsupported
@@ -2701,8 +2822,13 @@ impl StagedJoin<'_> {
             unsupported,
             ..
         } = flags;
+        let mut gaps = flags.gaps;
+        for (gap, recovered) in gaps.iter_mut().zip(outcome.opaque_gaps) {
+            *gap += recovered;
+        }
+        let unsupported = unsupported || outcome.opaque_gaps.iter().any(|count| *count > 0);
         let reasons = semantic::CoverageReasons::new(
-            flags.gaps,
+            gaps,
             flags.capped.is_some(),
             outcome.omitted,
             outcome.diagnostics,
@@ -2778,10 +2904,29 @@ impl StagedJoin<'_> {
         })?;
         let body = to_json(&row)?;
         let ord = self.next_ord(COVERAGE);
+        // An ineligible document bypasses settlement, but its selected gap payload still
+        // carries a coverage decision and tally. Probe the destination inventory without
+        // loading the document's measurements.
+        let reference_relevant = outcome.reference_relevant
+            || exists(
+                conn,
+                "SELECT 1 FROM out_reference_authority WHERE doc=?1",
+                &[&ord],
+            )?
+            || (row.selected
+                && (!flags.eligible || failed)
+                && self.destination.reader.has_reference_gap(doc)?);
         self.emit(
             "out_coverage",
-            "INSERT INTO out_coverage VALUES(?1,?2,?3,?4,?5)",
-            &[&ord, &doc.language, &doc.path, &body, &outcome.provenance],
+            "INSERT INTO out_coverage VALUES(?1,?2,?3,?4,?5,?6)",
+            &[
+                &ord,
+                &doc.language,
+                &doc.path,
+                &body,
+                &outcome.provenance,
+                &reference_relevant,
+            ],
         )?;
         // [requested, matched, skipped, ambiguous, unsupported]; every claim without a settled
         // outcome is skipped, and a failed document skips all of its claims.
@@ -2791,7 +2936,7 @@ impl StagedJoin<'_> {
         } else {
             counts[1] = outcome.matched;
             counts[3] = outcome.ambiguous;
-            counts[4] = flags.unsupported_claims;
+            counts[4] = flags.unsupported_claims + outcome.opaque_gaps.iter().sum::<u64>();
             counts[2] = counts[1]
                 .checked_add(counts[3])
                 .and_then(|settled| settled.checked_add(counts[4]))
@@ -2806,12 +2951,12 @@ impl StagedJoin<'_> {
                 u64::from(flags.failed),
                 u64::from(flags.eligible),
                 u64::from(flags.unsupported),
-                flags.unsupported_claims,
+                counts[4],
                 flags.claims,
-                flags.gaps[0],
-                flags.gaps[1],
-                flags.gaps[2],
-                flags.gaps[3],
+                gaps[0],
+                gaps[1],
+                gaps[2],
+                gaps[3],
             ],
             counts,
             unsupported,
@@ -2819,11 +2964,25 @@ impl StagedJoin<'_> {
             diagnostic: row.diagnostic.clone(),
             reasons: row.reasons.clone(),
         };
+        let tally = to_json(&record)?;
         self.emit(
             "out_settlements",
             "INSERT INTO out_settlements VALUES(?1,?2,?3,?4)",
-            &[&ord, &doc.language, &doc.path, &to_json(&record)?],
+            &[&ord, &doc.language, &doc.path, &tally],
         )?;
+        if reference_relevant {
+            self.emit(
+                "out_reference_settlement",
+                "INSERT INTO out_reference_settlement VALUES(?1,?2,?3,?4,?5)",
+                &[
+                    &self.next_ord(REFERENCE_SETTLEMENT),
+                    &ord,
+                    &body,
+                    &outcome.provenance,
+                    &tally,
+                ],
+            )?;
+        }
         add_tally(tallies, language, &doc.path, &record);
         Ok(())
     }
@@ -2985,6 +3144,7 @@ impl StagedJoin<'_> {
             "out_references",
             "out_call_bindings",
             "out_type_relationships",
+            "out_producer_references",
         ] {
             if count(&format!(
                 "SELECT COUNT(*) FROM {table} o WHERE NOT EXISTS \
@@ -2994,6 +3154,7 @@ impl StagedJoin<'_> {
                 return Err(closure_failure("semantic row without provenance", None));
             }
         }
+        self.reference_closure(None)?;
         // A provenance row derives from a staged claim of its own coverage document.
         if count(
             "SELECT COUNT(*) FROM out_provenance o LEFT JOIN claims c ON c.claim_id=o.claim_id \
@@ -3403,7 +3564,7 @@ struct JoinReaders<'a> {
 /// What a join starts from: nothing for a one-shot join, the cursor's values for one unit of
 /// a continuation.
 struct JoinResume {
-    emitted: [i64; 7],
+    emitted: [i64; OUTPUT_TABLES.len()],
     identical_joins: bool,
     witnessed: bool,
 }
@@ -3545,7 +3706,7 @@ fn join_staged_using(
                 },
                 shared,
                 JoinResume {
-                    emitted: [0; 7],
+                    emitted: [0; OUTPUT_TABLES.len()],
                     identical_joins: false,
                     witnessed: false,
                 },
