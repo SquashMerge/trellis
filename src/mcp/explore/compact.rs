@@ -138,6 +138,38 @@ pub(super) fn page(rows: &mut [Value], meta: &mut Value) -> Result<()> {
     Ok(())
 }
 
+/// #1700: compact `trellis_incoming_calls` and `trellis_outgoing_calls` rows, the same rows as
+/// an Explore section's `tag` rows: each full call DTO in `rows` (an incoming one with its
+/// `callerLookupKey`) is slimmed by [`call`] against the answer's `documents` table and root,
+/// and the values the rows share go once in the returned defaults, as [`page`] writes them.
+pub(in crate::mcp) fn call_rows(
+    rows: Vec<Value>,
+    tag: &str,
+    documents: &Value,
+    root: &Value,
+) -> Result<(Vec<Value>, Map<String, Value>)> {
+    let mut tagged = rows
+        .into_iter()
+        .map(|row| json!({"type":tag,"row":row}))
+        .collect::<Vec<_>>();
+    for row in &mut tagged {
+        call(&mut row["row"], documents, root)?;
+    }
+    let mut defaults = Map::new();
+    identity_defaults(&mut tagged, &mut defaults);
+    let fields = if tag == "incoming_call" {
+        INCOMING_DEFAULTS
+    } else {
+        OUTGOING_DEFAULTS
+    };
+    hoist(&mut tagged, tag, "/row", fields, &mut defaults);
+    let rows = tagged
+        .into_iter()
+        .map(|mut row| row["row"].take())
+        .collect();
+    Ok((rows, defaults))
+}
+
 fn project_row(
     tagged: &mut Value,
     documents: &Value,

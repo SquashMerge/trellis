@@ -88,6 +88,8 @@ The incoming `callerLookupKey` of
 handle in a compact row: the row carries neither `callerDisplayKey` nor
 `ownerSyntaxId`. The key's syntax ID fallback still names a caller with no stable key.
 
+*Proposed amendment [#1700: compact rows](1700-call-list-paging.md#compact-rows) gives `trellis_incoming_calls` and `trellis_outgoing_calls` these compact call rows, with `data.defaults`.*
+
 ## Compact metadata
 
 Each compact reference header (`meta.references.out`, `in` and `users`) replaces

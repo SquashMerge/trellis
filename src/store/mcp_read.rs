@@ -2305,7 +2305,14 @@ pub struct McpOutgoingWithLines {
     pub external_unproven: usize,
     /// #1674: the owner's unmeasured source that could hold a call of its own.
     pub unmeasured: super::unmeasured::Unmeasured,
+    /// #1700: the bound and unproven calls before a page's `offset`, counted only for a page
+    /// past 0 read at an `expectedBasis`, else `None`.
+    pub before: Option<(u64, u64)>,
 }
+
+/// An outgoing page, its left-out external calls and those of them unproven (#1674), and the
+/// bound and unproven calls before a pinned page (#1700).
+type OutgoingPage = (McpOutgoing, (usize, usize), Option<(u64, u64)>);
 
 fn mcp_callee_text(
     source: &str,
@@ -2402,33 +2409,41 @@ impl EvidenceResponse {
         Ok(self
             .mcp_outgoing_excluding(
                 symbol_id,
+                0,
                 limit,
+                None,
                 None,
                 expected,
                 hint_now,
                 required_deadline,
             )?
-            .map(|(outgoing, _)| outgoing))
+            .map(|(outgoing, ..)| outgoing))
     }
 
     /// Outgoing calls, without those whose selected binding is external when
     /// `exclude_external` names the producer selection (#665). External calls are dropped
     /// before `limit` applies, so a page holds up to `limit` non-external calls; the second
     /// value counts the external calls left out, and those of them whose binding does not
-    /// prove the external target (#1674).
+    /// prove the external target (#1674). With `count_before` (the producer selection), the
+    /// third value counts the bound and unproven calls before `offset` (#1700).
+    #[allow(clippy::too_many_arguments)]
     fn mcp_outgoing_excluding(
         &self,
         symbol_id: &str,
+        offset: usize,
         limit: usize,
         exclude_external: Option<Option<&str>>,
+        count_before: Option<Option<&str>>,
         expected: Option<IndexPin>,
         hint_now: &dyn Fn() -> std::time::Instant,
         required_deadline: std::time::Instant,
-    ) -> Result<Option<(McpOutgoing, (usize, usize))>> {
+    ) -> Result<Option<OutgoingPage>> {
         self.mcp_outgoing_policy(
             symbol_id,
+            offset,
             limit,
             exclude_external,
+            count_before,
             expected,
             hint_now,
             required_deadline,
@@ -2441,14 +2456,16 @@ impl EvidenceResponse {
     fn mcp_outgoing_policy(
         &self,
         symbol_id: &str,
+        offset: usize,
         limit: usize,
         exclude_external: Option<Option<&str>>,
+        count_before: Option<Option<&str>>,
         expected: Option<IndexPin>,
         hint_now: &dyn Fn() -> std::time::Instant,
         required_deadline: std::time::Instant,
         deterministic: bool,
         check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<Option<(McpOutgoing, (usize, usize))>> {
+    ) -> Result<Option<OutgoingPage>> {
         use crate::native_records::{DocumentKey, Provenance};
         let selected = self.selected(None)?;
         ensure!(
@@ -2515,9 +2532,34 @@ impl EvidenceResponse {
                 !external
             });
         }
-        let has_more = measured.len() > limit;
+        // #1700: a page continues the same ordered relation; an offset past its end is
+        // `range_too_large`, as architecture paging is.
+        if offset > measured.len() {
+            anyhow::bail!("range_too_large: outgoing calls offset past the end");
+        }
+        // #1700: the calls before a pinned page, counted as the projection counts a listed
+        // call (#1674).
+        let before = match count_before {
+            Some(producer) if offset > 0 => {
+                let semantic = self.mcp_call_semantics(
+                    producer,
+                    &owner.declaration.document,
+                    measured[..offset].iter(),
+                )?;
+                let bound = (0..offset)
+                    .filter(|index| {
+                        semantic
+                            .call(*index)
+                            .is_some_and(super::semantic_display::CallSemantic::names_target)
+                    })
+                    .count() as u64;
+                Some((bound, offset as u64 - bound))
+            }
+            _ => None,
+        };
+        let has_more = measured.len() - offset > limit;
         let mut calls = Vec::new();
-        for call in measured.into_iter().take(limit) {
+        for call in measured.into_iter().skip(offset).take(limit) {
             check()?;
             let (callee_text, callee_text_truncated) =
                 mcp_callee_text(&source.text, call.callee_range.as_ref())?;
@@ -2901,6 +2943,7 @@ impl EvidenceResponse {
                 has_more,
             },
             (external_omitted, external_unproven),
+            before,
         )))
     }
 }
@@ -2916,7 +2959,9 @@ impl EvidenceResponse {
     ) -> Result<Option<McpOutgoingWithLines>> {
         self.mcp_outgoing_with_lines_excluding(
             symbol_id,
+            0,
             limit,
+            None,
             None,
             expected,
             hint_now,
@@ -2925,33 +2970,45 @@ impl EvidenceResponse {
     }
 
     /// [`Self::mcp_outgoing_with_lines`], leaving out external calls when
-    /// `exclude_external` names the producer selection (#665).
+    /// `exclude_external` names the producer selection (#665), from the `offset`th call
+    /// (#1700). A page past 0 read at an `expected` basis also counts the calls before it
+    /// under `producer`'s selection.
+    #[allow(clippy::too_many_arguments)]
     pub fn mcp_outgoing_with_lines_excluding(
         &self,
         symbol_id: &str,
+        offset: usize,
         limit: usize,
         exclude_external: Option<Option<&str>>,
+        producer: Option<&str>,
         expected: Option<IndexPin>,
         hint_now: &dyn Fn() -> std::time::Instant,
         required_deadline: std::time::Instant,
     ) -> Result<Option<McpOutgoingWithLines>> {
-        let Some((outgoing, (external_omitted, external_unproven))) = self.mcp_outgoing_excluding(
-            symbol_id,
-            limit,
-            exclude_external,
-            expected,
-            hint_now,
-            required_deadline,
-        )?
+        let Some((outgoing, (external_omitted, external_unproven), before)) = self
+            .mcp_outgoing_excluding(
+                symbol_id,
+                offset,
+                limit,
+                exclude_external,
+                expected.is_some().then_some(producer),
+                expected,
+                hint_now,
+                required_deadline,
+            )?
         else {
             return Ok(None);
         };
-        self.mcp_outgoing_lines(
+        let mut result = self.mcp_outgoing_lines(
             outgoing,
             exclude_external.map(|_| external_omitted),
             external_unproven,
             &mut || Ok(()),
-        )
+        )?;
+        if let Some(result) = result.as_mut() {
+            result.before = before;
+        }
+        Ok(result)
     }
 
     /// Complete outgoing relation, with deterministic finite hint work and source-only scope.
@@ -2988,9 +3045,11 @@ impl EvidenceResponse {
             check()?;
             return Ok(result);
         }
-        let Some((outgoing, _)) = self.mcp_outgoing_policy(
+        let Some((outgoing, ..)) = self.mcp_outgoing_policy(
             symbol_id,
+            0,
             usize::MAX - 1,
+            None,
             None,
             expected,
             &std::time::Instant::now,
@@ -3092,6 +3151,7 @@ impl EvidenceResponse {
             external_omitted,
             external_unproven,
             unmeasured,
+            before: None,
         }))
     }
 }
@@ -3133,6 +3193,10 @@ pub struct McpIncomingWithLines {
     /// #1674: the searched scope's documents whose unmeasured source could hold a call
     /// spelled with the selected declaration's name, whatever `limit` emitted.
     pub unmeasured: super::unmeasured::Unmeasured,
+    /// #1700: the bound and unproven sites among the kept callers before a page's `offset`,
+    /// counted only for a page past 0 read at an `expectedBasis` (so every page was read from
+    /// the same index), else `None`.
+    pub before: Option<(u64, u64)>,
 }
 
 /// Complete kept relation and the exclusion counts at every ranked kept position.
@@ -3264,7 +3328,7 @@ impl EvidenceResponse {
         limit: usize,
         expected: Option<IndexPin>,
     ) -> Result<Option<McpIncomingWithLines>> {
-        self.mcp_incoming_scan(symbol_id, limit, expected, None, false, &mut || Ok(()))
+        self.mcp_incoming_scan(symbol_id, 0, limit, expected, None, false, &mut || Ok(()))
     }
 
     /// #724 (owner ruling 2026-11-06): name-matched incoming calls without the callers
@@ -3274,9 +3338,12 @@ impl EvidenceResponse {
     /// The exclusion runs while the ranked callers are scanned, before `limit` and
     /// `has_more` are decided, so a page is full whenever enough callers remain. `check`
     /// runs once per scanned caller and bounds the scan by the call's deadline.
+    /// #1700: the page starts at the `offset`th kept caller of the same ranked order.
+    #[allow(clippy::too_many_arguments)]
     pub fn mcp_incoming_excluding_bound_elsewhere(
         &self,
         symbol_id: &str,
+        offset: usize,
         limit: usize,
         expected: Option<IndexPin>,
         producer: Option<&str>,
@@ -3285,6 +3352,7 @@ impl EvidenceResponse {
     ) -> Result<Option<McpIncomingWithLines>> {
         self.mcp_incoming_scan(
             symbol_id,
+            offset,
             limit,
             expected,
             Some(producer),
@@ -3296,9 +3364,11 @@ impl EvidenceResponse {
     /// `exclude` is `None` to keep every caller, or the explicit producer (itself optional)
     /// whose selected bindings decide exclusion. `omit_elsewhere` also leaves out the
     /// `pointsElsewhere` callers (#1638); it needs `exclude`.
+    #[allow(clippy::too_many_arguments)]
     fn mcp_incoming_scan(
         &self,
         symbol_id: &str,
+        offset: usize,
         limit: usize,
         expected: Option<IndexPin>,
         exclude: Option<Option<&str>>,
@@ -3307,6 +3377,7 @@ impl EvidenceResponse {
     ) -> Result<Option<McpIncomingWithLines>> {
         self.mcp_incoming_scan_scoped(
             symbol_id,
+            offset,
             limit,
             expected,
             exclude,
@@ -3335,6 +3406,7 @@ impl EvidenceResponse {
         Ok(self
             .mcp_incoming_scan_scoped(
                 symbol_id,
+                0,
                 usize::MAX - 1,
                 expected,
                 Some(producer),
@@ -3359,6 +3431,7 @@ impl EvidenceResponse {
     fn mcp_incoming_scan_scoped(
         &self,
         symbol_id: &str,
+        offset: usize,
         limit: usize,
         expected: Option<IndexPin>,
         exclude: Option<Option<&str>>,
@@ -3481,6 +3554,10 @@ impl EvidenceResponse {
         let mut calls = Vec::new();
         let mut same_name_declarations = 0;
         let mut has_more = false;
+        // #1700: kept callers before `offset`, passed over without reading their source, and
+        // their sites when the page is pinned to a basis.
+        let mut skipped = 0_usize;
+        let mut before = (offset > 0 && expected.is_some()).then_some((0_u64, 0_u64));
         let mut bound_elsewhere_omitted = 0_u64;
         let mut points_elsewhere_omitted = 0_u64;
         let mut points_elsewhere_unproven = 0_u64;
@@ -3569,11 +3646,11 @@ impl EvidenceResponse {
                 selected_key.path,
                 directory,
                 // Excluded callers do not fill the page, so an excluding scan reads the
-                // ranked rows until it has `limit + 1` kept callers.
+                // ranked rows until it has `offset + limit + 1` kept callers.
                 if bindings.is_some() || excluded_before.is_some() {
                     -1
                 } else {
-                    i64::try_from(limit + 1)?
+                    i64::try_from(offset.saturating_add(limit).saturating_add(1)).unwrap_or(-1)
                 },
                 source_paths,
             ])?;
@@ -3660,6 +3737,7 @@ impl EvidenceResponse {
                     points_elsewhere_unproven += u64::from(!fresh);
                     continue;
                 }
+                let mut kept_binding = None;
                 if let Some(bindings) = bindings.as_mut()
                     && let Some(bound) = bindings.call(call)?
                 {
@@ -3678,6 +3756,22 @@ impl EvidenceResponse {
                         points_elsewhere_unproven += u64::from(!bound.proves_target());
                         continue;
                     }
+                    kept_binding = Some(bound);
+                }
+                if skipped < offset {
+                    skipped += 1;
+                    // The projection counts a listed caller by this same test (#1674).
+                    if let Some((bound, unproven)) = before.as_mut() {
+                        match super::semantic_display::BindingMatch::site(
+                            kept_binding.as_ref(),
+                            &owner.declaration.syntax_id,
+                        ) {
+                            Some(true) => *bound += 1,
+                            Some(false) => *unproven += 1,
+                            None => {}
+                        }
+                    }
+                    continue;
                 }
                 let provenance = Provenance {
                     id: scope.proof_id(),
@@ -3731,6 +3825,11 @@ impl EvidenceResponse {
                 }
             }
         }
+        // #1700: an offset past the kept callers is `range_too_large`, as architecture
+        // paging is; the offset just past the last one is an empty page.
+        if skipped < offset {
+            anyhow::bail!("range_too_large: incoming calls offset past the end");
+        }
         if let Some((bound, elsewhere, unproven)) = excluded_before {
             bound.push(bound_elsewhere_omitted);
             elsewhere.push(points_elsewhere_omitted);
@@ -3750,6 +3849,7 @@ impl EvidenceResponse {
             points_elsewhere_omitted,
             points_elsewhere_unproven,
             unmeasured,
+            before,
         }))
     }
 }
@@ -5178,6 +5278,7 @@ pub(crate) mod explore_semantic_tests {
             let error = read
                 .mcp_incoming_excluding_bound_elsewhere(
                     &root.syntax_id,
+                    0,
                     50,
                     Some(fixture.pin),
                     Some(PRODUCER),
@@ -5243,6 +5344,7 @@ pub(crate) mod explore_semantic_tests {
             let scan = |include| {
                 read.mcp_incoming_excluding_bound_elsewhere(
                     &root.syntax_id,
+                    0,
                     50,
                     Some(fixture.pin),
                     Some(PRODUCER),
@@ -5351,6 +5453,7 @@ pub(crate) mod explore_semantic_tests {
         let error = read
             .mcp_incoming_excluding_bound_elsewhere(
                 &root.syntax_id,
+                0,
                 50,
                 Some(fixture.pin),
                 Some(PRODUCER),
@@ -5782,7 +5885,9 @@ mod enriched_read_tests {
             };
             read.mcp_outgoing_policy(
                 &owner,
+                0,
                 50,
+                None,
                 None,
                 Some(pin),
                 &clock,

@@ -330,6 +330,7 @@ impl Section {
                         range: window.clone(),
                         compact: false,
                         local_closure: true,
+                        paging: None,
                     },
                     projection::native::IncomingOmitted {
                         bound_elsewhere: facts.bound_elsewhere_omitted(window.start, self.limit),
@@ -389,6 +390,7 @@ impl Section {
                         range: window,
                         compact: false,
                         local_closure: true,
+                        paging: None,
                     },
                     &shown,
                 )

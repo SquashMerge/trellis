@@ -1,5 +1,5 @@
 //! Literal resolution and attempt-local composition of published evidence.
-mod compact;
+pub(super) mod compact;
 mod lookup_failure;
 mod project;
 mod read;
