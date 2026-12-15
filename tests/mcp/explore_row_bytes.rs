@@ -120,13 +120,26 @@ fn explore(session: &mut crate::explore_catalog::Session, mut args: Value, full:
         args["detail"] = json!("full");
     }
     let answer = session.explore(args);
-    success(&answer);
+    validated(&answer);
+    answer
+}
+
+fn validated(answer: &Value) {
+    success(answer);
     let schema = |schemas| advertised(schemas, ToolSet::Explore)[0]["outputSchema"].clone();
     validate_structured_content(
         &[json!({"name":"trellis_explore","structuredContent":answer,
         "fullSchema":schema(OutputSchemas::Full),"advertisedSchema":schema(OutputSchemas::Envelope)})],
     );
-    answer
+}
+
+/// A full-detail answer and the bytes of its whole `tools/call` reply on the wire,
+/// trailing LF included.
+fn full_on_wire(session: &mut crate::explore_catalog::Session, mut args: Value) -> (Value, usize) {
+    args["detail"] = json!("full");
+    let (answer, wire) = session.explore_wire(args);
+    validated(&answer);
+    (answer, wire)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -182,8 +195,8 @@ async fn explore_row_bytes_fifty_callers_fit_a_small_page() {
     assert!(section(&full, "callers")["meta"].get("defaults").is_none());
 }
 
-/// The 51,200-byte tool-output cap of a code-mode host (OpenCode), and the response frame
-/// a full-detail Explore answer stays under (#1699).
+/// The 51,200-byte tool-output cap of a code-mode host (OpenCode), and the bytes a
+/// full-detail Explore reply stays within on the wire, JSON-RPC frame and LF (#1699).
 const HOST_CAP: usize = 51_200;
 const FULL_FRAME: usize = 49_152;
 const _: () = assert!(FULL_FRAME < HOST_CAP);
@@ -197,11 +210,10 @@ async fn explore_row_bytes_full_detail_callers_stay_under_the_host_cap() {
     let mut session = checkout.session(ToolSet::Explore);
     let target = "src/call_selection.rs::call_disposition";
     let args = json!({"schemaVersion":1,"kind":"symbol","target":target,"aspects":["callers"]});
-    let default = explore(&mut session, args, true);
-    let size = bytes(&default);
+    let (default, size) = full_on_wire(&mut session, args);
     let callers = section(&default, "callers");
     report("callers full, default limit", callers);
-    assert!(size < FULL_FRAME, "full default page {size} B");
+    assert!(size <= FULL_FRAME, "full default reply {size} B");
     assert_eq!(rows(callers, "incoming_call").len(), 6, "{callers}");
     assert_eq!(callers["page"]["nextOffset"], 6);
 
@@ -209,13 +221,12 @@ async fn explore_row_bytes_full_detail_callers_stay_under_the_host_cap() {
         json!({"schemaVersion":1,"kind":"symbol","target":target,"aspects":["callers"],
             "limit":50,"offset":offset})
     };
-    let first = explore(&mut session, page(0), true);
-    let size = bytes(&first);
+    let (first, size) = full_on_wire(&mut session, page(0));
     let callers = section(&first, "callers");
     let cut = rows(callers, "incoming_call").len();
     report("callers full, limit 50", callers);
-    println!("full limit 50: {cut} rows, answer {size} B");
-    assert!(size < FULL_FRAME, "full limit:50 page {size} B");
+    println!("full limit 50: {cut} rows, reply {size} B on the wire");
+    assert!(size <= FULL_FRAME, "full limit:50 reply {size} B");
     // Fifty full rows don't fit; the page is cut by bytes, not by the limit.
     assert!(cut > 6 && cut < 50, "{cut} rows");
     assert_eq!(callers["page"]["nextOffset"], cut, "{callers}");
@@ -229,10 +240,9 @@ async fn explore_row_bytes_full_detail_callers_stay_under_the_host_cap() {
         "{omitted:?}"
     );
     // The next page starts where the cut left off and repeats no caller.
-    let second = explore(&mut session, page(cut as u64), true);
-    let size = bytes(&second);
+    let (second, size) = full_on_wire(&mut session, page(cut as u64));
     let next = section(&second, "callers");
-    assert!(size < FULL_FRAME, "full continuation page {size} B");
+    assert!(size <= FULL_FRAME, "full continuation reply {size} B");
     assert_eq!(next["page"]["offset"], cut);
     let ids = |section: &Value| -> Vec<Value> {
         rows(section, "incoming_call")

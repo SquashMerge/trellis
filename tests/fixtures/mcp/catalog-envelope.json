@@ -238,36 +238,6 @@
         },
         "data": {
           "properties": {
-            "coverage": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
-            "coverageDiagnostics": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "documents": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
-            "provenance": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
-            "scopeCoverage": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
             "symbols": {
               "items": {
                 "type": "object"
@@ -396,31 +366,7 @@
         },
         "data": {
           "properties": {
-            "coverage": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
-            "coverageDiagnostics": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "documents": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
             "hits": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
-            "provenance": {
               "items": {
                 "type": "object"
               },
@@ -428,12 +374,6 @@
             },
             "role": {
               "type": "string"
-            },
-            "scopeCoverage": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
             },
             "searchIndex": {
               "type": "object"
@@ -578,12 +518,6 @@
               },
               "type": "array"
             },
-            "coverage": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
             "declaration": {
               "type": "object"
             },
@@ -592,12 +526,6 @@
             },
             "doc": {
               "type": "number"
-            },
-            "documents": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
             },
             "evidence": {
               "type": "object"
@@ -610,18 +538,6 @@
             },
             "lookupKey": {
               "type": "string"
-            },
-            "provenance": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
-            "scopeCoverage": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
             },
             "stableLookupKey": {
               "type": [
@@ -791,50 +707,14 @@
             "completeness": {
               "type": "object"
             },
-            "coverage": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
             "displayKey": {
               "type": "string"
-            },
-            "documents": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
             },
             "externalOmitted": {
               "type": "number"
             },
             "lookupKey": {
               "type": "string"
-            },
-            "provenance": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
-            "scopeCoverage": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
-            "semanticBases": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
-            "semanticDocuments": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
             },
             "stableLookupKey": {
               "type": [
@@ -1013,20 +893,8 @@
             "completeness": {
               "type": "object"
             },
-            "coverage": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
             "displayKey": {
               "type": "string"
-            },
-            "documents": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
             },
             "lookupKey": {
               "type": "string"
@@ -1036,30 +904,6 @@
             },
             "pointsElsewhereOmitted": {
               "type": "number"
-            },
-            "provenance": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
-            "scopeCoverage": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
-            "semanticBases": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
-            "semanticDocuments": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
             },
             "stableLookupKey": {
               "type": [
@@ -1259,26 +1103,8 @@
             "completeness": {
               "type": "object"
             },
-            "coverage": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
-            "documents": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
             "lookupKey": {
               "type": "string"
-            },
-            "provenance": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
             },
             "requested": {
               "type": "object"
@@ -1288,18 +1114,6 @@
             },
             "result": {
               "type": "object"
-            },
-            "scopeCoverage": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
-            "semanticBases": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
             },
             "stableLookupKey": {
               "type": [
@@ -1462,12 +1276,6 @@
               },
               "type": "array"
             },
-            "indexGeneration": {
-              "type": "string"
-            },
-            "indexRevision": {
-              "type": "number"
-            },
             "limitations": {
               "items": {
                 "type": "string"
@@ -1486,32 +1294,14 @@
             "partial": {
               "type": "boolean"
             },
-            "partialFiles": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
             "production": {
               "items": {
                 "type": "object"
               },
               "type": "array"
             },
-            "referencesVersion": {
-              "type": "string"
-            },
             "semanticComplete": {
               "type": "boolean"
-            },
-            "semanticDocumentStatus": {
-              "type": "object"
-            },
-            "semanticProducers": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
             },
             "tests": {
               "items": {
@@ -1676,12 +1466,6 @@
               },
               "type": "array"
             },
-            "indexGeneration": {
-              "type": "string"
-            },
-            "indexRevision": {
-              "type": "number"
-            },
             "instances": {
               "items": {
                 "type": "object"
@@ -1703,25 +1487,7 @@
             "partial": {
               "type": "boolean"
             },
-            "partialFiles": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
             "rulesFile": {
-              "type": "object"
-            },
-            "rulesVersion": {
-              "type": "string"
-            },
-            "semanticBases": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
-            "semanticDocumentStatus": {
               "type": "object"
             },
             "testCounts": {
@@ -2162,12 +1928,6 @@
             "groupBy": {
               "type": "string"
             },
-            "indexGeneration": {
-              "type": "string"
-            },
-            "indexRevision": {
-              "type": "number"
-            },
             "instances": {
               "items": {
                 "type": "object"
@@ -2186,25 +1946,7 @@
             "partial": {
               "type": "boolean"
             },
-            "partialFiles": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
             "rulesFile": {
-              "type": "object"
-            },
-            "rulesVersion": {
-              "type": "string"
-            },
-            "semanticBases": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
-            },
-            "semanticDocumentStatus": {
               "type": "object"
             },
             "testCounts": {
@@ -2587,12 +2329,6 @@
             "extracted": {
               "type": "boolean"
             },
-            "indexGeneration": {
-              "type": "string"
-            },
-            "indexRevision": {
-              "type": "number"
-            },
             "limitations": {
               "items": {
                 "type": "string"
@@ -2769,12 +2505,6 @@
               },
               "type": "array"
             },
-            "indexGeneration": {
-              "type": "string"
-            },
-            "indexRevision": {
-              "type": "number"
-            },
             "limitations": {
               "items": {
                 "type": "string"
@@ -2790,14 +2520,8 @@
             "page": {
               "type": "object"
             },
-            "partialFiles": {
-              "type": "object"
-            },
             "proposal": {
               "type": "object"
-            },
-            "rulesDiffVersion": {
-              "type": "string"
             },
             "rulesFile": {
               "type": "object"
@@ -2904,12 +2628,6 @@
               },
               "type": "array"
             },
-            "indexGeneration": {
-              "type": "string"
-            },
-            "indexRevision": {
-              "type": "number"
-            },
             "layerPolicy": {
               "type": "object"
             },
@@ -2927,9 +2645,6 @@
             },
             "rulesFile": {
               "type": "object"
-            },
-            "rulesForVersion": {
-              "type": "string"
             }
           },
           "type": "object"
@@ -3119,16 +2834,7 @@
             "eligibleCount": {
               "type": "number"
             },
-            "indexGeneration": {
-              "type": "string"
-            },
-            "indexRevision": {
-              "type": "number"
-            },
             "metric": {
-              "type": "string"
-            },
-            "metricsVersion": {
               "type": "string"
             },
             "min": {
@@ -3139,12 +2845,6 @@
             },
             "page": {
               "type": "object"
-            },
-            "partialFiles": {
-              "items": {
-                "type": "object"
-              },
-              "type": "array"
             },
             "path": {
               "type": [

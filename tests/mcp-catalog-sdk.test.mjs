@@ -143,7 +143,7 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 67);
+  assert.equal(describe.toolVersion.const, 69);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -827,10 +827,10 @@ test("a selector choice wrapped in allOf validates as the bare oneOf did", () =>
 
 // #1673: what `search({namespace:"trellis"})` returns for the whole default catalog, and for
 // `--tools explore`, in UTF-8 bytes. It was 29,304 and 1,560 bytes at toolVersion 62, and
-// 18,474 and 1,187 at toolVersion 63 (#1673). #1698 names `data`'s top-level keys (+4,954
-// bytes over 207 keys) and #1699 rewrites Explore's description: 18,474 and 1,256 at
-// toolVersion 66, 23,428 and 1,369 at toolVersion 67.
-const DISCOVERY_BYTES = 23_552;
+// 18,474 and 1,187 at toolVersion 63 (#1673). #1698 names `data`'s top-level keys except the
+// bookkeeping ones (+3,054 bytes for 127 keys) and #1699 rewrites Explore's description:
+// 18,474 and 1,256 at toolVersion 67, 21,528 and 1,369 at toolVersion 69.
+const DISCOVERY_BYTES = 21_760;
 const EXPLORE_DISCOVERY_BYTES = 1_408;
 test("code-mode discovery of the default and explore catalogs stays small", () => {
   const bytes = catalog => Buffer.byteLength(discovery("trellis", catalog));

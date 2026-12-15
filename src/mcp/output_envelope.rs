@@ -5,7 +5,9 @@
 //! derived from the full schema instead: the shared top-level fields, `data` included, each
 //! typed loosely, and `data`'s top-level keys, each typed loosely too (#1698, owner ruling
 //! 2026-12-14, amending #1673's flat `data`): an agent sees which fields an answer has, and
-//! the full schemas and the contract hold what is inside them. It has no `$defs`, `$ref`,
+//! the full schemas and the contract hold what is inside them. Bookkeeping keys
+//! (`UNADVERTISED_DATA_KEYS`) are left out of the advertised list (owner, 2026-12-15): answers
+//! still carry them and the full schemas describe them. It has no `$defs`, `$ref`,
 //! `oneOf` or nested schemas, and it accepts every instance the full schema accepts. Each
 //! loose type is the union of the coarse JSON types the full schema allows there (an integer
 //! is a number), with an array's item types; where that can't be read from `type`, `const`,
@@ -26,6 +28,32 @@ pub const FIELDS: [&str; 9] = [
     "truncated",
     "data",
     "error",
+];
+
+/// `data` keys the advertised envelope leaves out (#1698, the owner's trimmed variant,
+/// 2026-12-15): coverage, document, provenance, basis and version bookkeeping that every
+/// answer of a tool carries and an agent rarely projects. Answers still carry them, the full
+/// schemas describe them, and the envelope stays open, so they still validate. Every key a
+/// real answer's `data` has must be advertised or listed here (the schema tests check it), so
+/// a new key can't go unadvertised by accident.
+pub const UNADVERTISED_DATA_KEYS: [&str; 17] = [
+    "coverage",
+    "coverageDiagnostics",
+    "scopeCoverage",
+    "documents",
+    "semanticDocuments",
+    "semanticDocumentStatus",
+    "provenance",
+    "semanticBases",
+    "semanticProducers",
+    "partialFiles",
+    "indexGeneration",
+    "indexRevision",
+    "referencesVersion",
+    "rulesVersion",
+    "rulesDiffVersion",
+    "rulesForVersion",
+    "metricsVersion",
 ];
 
 /// JSON types as bits, in the order a loose type lists them.
@@ -241,10 +269,12 @@ impl<'a> Schema<'a> {
     }
 
     /// `data`: its loose type, with each top-level key an object instance may carry typed
-    /// loosely (#1698). An object whose keys can't be read stays `{type}` alone.
+    /// loosely (#1698), except `UNADVERTISED_DATA_KEYS`. An object whose keys can't be read
+    /// stays `{type}` alone.
     fn data(&self, schemas: &[&'a Value]) -> Value {
         let mut data = self.loose(schemas);
-        let keys = self.properties(schemas, 0).keys;
+        let mut keys = self.properties(schemas, 0).keys;
+        keys.retain(|name, _| !UNADVERTISED_DATA_KEYS.contains(name));
         if !keys.is_empty() {
             let properties: Map<String, Value> = keys
                 .iter()
@@ -440,8 +470,20 @@ mod tests {
                 _ => {}
             }
         }
+        let mut excluded_seen = std::collections::BTreeSet::new();
         for tool in crate::mcp::catalog::entries() {
-            let advertised = envelope(&tool["outputSchema"]);
+            let full = &tool["outputSchema"];
+            let schema = Schema {
+                defs: full.get("$defs").and_then(Value::as_object),
+            };
+            let top = schema.properties(&[full], 0);
+            let all = schema.properties(&top.keys["data"], 0).keys;
+            excluded_seen.extend(
+                all.keys()
+                    .filter(|name| UNADVERTISED_DATA_KEYS.contains(name))
+                    .map(|name| (*name).to_owned()),
+            );
+            let advertised = envelope(full);
             flat(&advertised);
             assert_eq!(advertised["type"], "object");
             // #1698: `data` names its top-level keys, each a coarse type and nothing deeper.
@@ -449,6 +491,15 @@ mod tests {
             assert_eq!(data["type"], "object", "{}", tool["name"]);
             let keys = data["properties"].as_object().expect("data keys");
             assert!(!keys.is_empty(), "{}", tool["name"]);
+            // Every key is advertised unless it is on the exclusion list.
+            for name in all.keys() {
+                assert_eq!(
+                    keys.contains_key(*name),
+                    !UNADVERTISED_DATA_KEYS.contains(name),
+                    "{}: {name}",
+                    tool["name"]
+                );
+            }
             for (key, loose) in keys {
                 assert!(
                     loose["type"].is_string() || loose["type"].is_array(),
@@ -470,5 +521,11 @@ mod tests {
                 );
             }
         }
+        // The exclusion list names only keys some tool's `data` has.
+        let listed: std::collections::BTreeSet<String> = UNADVERTISED_DATA_KEYS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
+        assert_eq!(excluded_seen, listed);
     }
 }

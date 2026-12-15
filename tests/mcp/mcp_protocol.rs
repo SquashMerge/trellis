@@ -779,7 +779,7 @@ const Ajv2020 = requireFromTests('ajv/dist/2020.js').default;
 const ajv = new Ajv2020({strict: false, allErrors: true});
 const catalog = JSON.parse(readFileSync('tests/fixtures/mcp/catalog.json', 'utf8'));
 const envelopes = JSON.parse(readFileSync('tests/fixtures/mcp/catalog-envelope.json', 'utf8'));
-const inputs = JSON.parse(readFileSync(0, 'utf8'));
+const {pairs: inputs, unadvertised: UNADVERTISED} = JSON.parse(readFileSync(0, 'utf8'));
 for (const {name, structuredContent, advertisedSchema, fullSchema} of inputs) {
     const schema = fullSchema ?? catalog.find(tool => tool.name === name)?.outputSchema;
     if (!schema) throw Error(`unknown schema: ${name}`);
@@ -790,12 +790,14 @@ for (const {name, structuredContent, advertisedSchema, fullSchema} of inputs) {
         const envelope = ajv.compile(envelopeSchema);
         if (!envelope(structuredContent))
             throw Error(`${name} envelope: ${JSON.stringify(envelope.errors)}`);
-        // #1698: the advertised type names every top-level key a real answer's data has.
+        // #1698: the advertised type names every top-level key a real answer's data has,
+        // except the bookkeeping keys on the exclusion list.
         const named = envelopeSchema.properties?.data?.properties;
         const data = structuredContent.data;
         if (named && data !== null && typeof data === 'object')
             for (const key of Object.keys(data))
-                if (!(key in named)) throw Error(`${name} envelope does not name data.${key}`);
+                if (!(key in named) && !UNADVERTISED.includes(key))
+                    throw Error(`${name} envelope does not name data.${key}`);
     }
     if (structuredContent.error?.code === 'invalid_request' && !('workspace' in structuredContent)) {
         if ('attemptedWorkspace' in structuredContent.error || 'catchingUp' in structuredContent)
@@ -828,7 +830,11 @@ for (const {name, structuredContent, advertisedSchema, fullSchema} of inputs) {
         .stdin
         .take()
         .unwrap()
-        .write_all(&serde_json::to_vec(pairs).unwrap())
+        .write_all(
+            &serde_json::to_vec(&json!({"pairs":pairs,
+                "unadvertised":trellis::mcp::catalog::UNADVERTISED_DATA_KEYS}))
+            .unwrap(),
+        )
         .unwrap();
     let output = child.wait_with_output().unwrap();
     crate::child::assert_cli_success(&output, "structuredContent schema validation");
@@ -7473,7 +7479,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 67,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 69,
             "{reply}"
         );
     }

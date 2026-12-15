@@ -1,7 +1,7 @@
 #![cfg(feature = "test-support")]
 use crate::mcp_protocol::{architecture_built, modern, next_reply, published_inactive_checkout};
 use serde_json::{Value, json};
-use std::io::{BufReader, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use trellis::daemon::registry::CheckoutRegistry;
@@ -138,6 +138,26 @@ impl Session {
     }
     pub fn explore(&mut self, arguments: Value) -> Value {
         self.ask("trellis_explore", arguments)
+    }
+    /// An Explore answer, with the bytes of its whole `tools/call` reply line as written,
+    /// trailing LF included (#1699).
+    pub fn explore_wire(&mut self, arguments: Value) -> (Value, usize) {
+        self.next += 1;
+        writeln!(
+            self.client.as_mut().unwrap(),
+            "{}",
+            modern(
+                json!(self.next),
+                "tools/call",
+                json!({"name":"trellis_explore","arguments":arguments})
+            )
+        )
+        .unwrap();
+        let mut line = String::new();
+        self.reader.as_mut().unwrap().read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert!(reply.get("error").is_none(), "{reply}");
+        (reply["result"]["structuredContent"].clone(), line.len())
     }
 }
 impl Drop for Session {
