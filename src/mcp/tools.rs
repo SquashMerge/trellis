@@ -506,6 +506,7 @@ const EXPLORE_SPEC: ToolSpec = ToolSpec {
         "limit",
         "offset",
         "expectedBasis",
+        "instance",
     ],
     required: &["schemaVersion", "target"],
     validate: explore_args,
@@ -532,6 +533,27 @@ fn explore_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
             .is_some_and(|kind| super::explore::KINDS.contains(&kind))
     }) {
         return Err(r.bad("kind"));
+    }
+    // #1705: a rule instance, as a rules row's `nextCall` gives it: the explain target and
+    // destination of the rule `target` names, with the bounds `trellis_rules_explain` takes.
+    if !o.get("instance").is_none_or(|instance| {
+        o.get("kind").is_none_or(|kind| kind == "rule")
+            && o.get("target")
+                .and_then(Value::as_str)
+                .is_some_and(|rule| rule.len() <= 256)
+            && instance.as_object().is_some_and(|fields| {
+                fields
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "target" | "destination"))
+                    && fields
+                        .get("target")
+                        .is_some_and(super::architecture::valid_identity)
+                    && fields
+                        .get("destination")
+                        .is_none_or(super::architecture::valid_destination)
+            })
+    }) {
+        return Err(r.bad("instance"));
     }
     if !o.get("aspects").is_none_or(|value| {
         value.as_array().is_some_and(|aspects| {
@@ -600,7 +622,11 @@ fn field_message(name: &str, field: &str) -> &'static str {
         (_, "offset") => "`offset` must be a non-negative integer, such as page.nextOffset",
         ("trellis_explore", "target") => "`target` must be a nonempty literal indexed selector",
         ("trellis_explore", "kind") => {
-            "`kind` must be symbol, file, directory, endpoint, layer or app"
+            "`kind` must be symbol, file, directory, endpoint, layer, app or rule"
+        }
+        ("trellis_explore", "instance") => {
+            "`instance` must be a rule instance as a rules row's nextCall gives it: {target, \
+             destination?}, for a rule `target` of at most 256 bytes and kind \"rule\" or none"
         }
         ("trellis_explore", "aspects") => {
             "`aspects` must be a nonempty array of distinct exploration aspects"

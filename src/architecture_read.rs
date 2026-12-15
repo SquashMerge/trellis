@@ -76,6 +76,13 @@ impl ArchitectureConfiguration {
             .is_some_and(|config| config.has_rule_name(name))
     }
 
+    /// The authored rule names [`Self::has_rule_name`] matches.
+    pub(crate) fn rule_names(&self) -> impl Iterator<Item = &str> {
+        self.config
+            .iter()
+            .flat_map(crate::rules::Config::rule_names)
+    }
+
     /// The same authored names used by the effective checker layer inventory.
     pub(crate) fn layer_names(&self) -> impl Iterator<Item = &str> {
         self.config

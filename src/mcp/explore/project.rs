@@ -58,6 +58,8 @@ pub(super) enum Rows {
         rows: CheckRows,
         payload: Value,
         arguments: serde_json::Map<String, Value>,
+        /// An explained rule instance (#1705), whose rows keep the explain sample.
+        explained: bool,
     },
 }
 
@@ -353,6 +355,7 @@ impl Section {
                 rows,
                 payload,
                 arguments,
+                explained,
             } => {
                 // Only the page's rows become JSON.
                 let rows: Vec<Value> = range.clone().map(|index| rows.row(index)).collect();
@@ -369,8 +372,13 @@ impl Section {
                         fields(row["type"].as_str()?).map(|field| (field, row["row"].clone()))
                     })
                     .collect();
-                let mut projected = architecture::retained_check(payload, &retained);
+                let mut projected = if *explained {
+                    architecture::retained_explain(payload, &retained)
+                } else {
+                    architecture::retained_check(payload, &retained)
+                };
                 architecture::next_call_context(&mut projected, arguments);
+                super::next_calls(&mut projected);
                 meta["rules"]["semanticBases"] = projected["semanticBases"].clone();
                 let semantic = architecture::retained_semantic_evidence(&retained)
                     || rows.iter().any(|row| {
