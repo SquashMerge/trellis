@@ -2945,13 +2945,9 @@ impl SiteContext<'_> {
             start: published_start,
             end: published_end,
         };
-        // Grouping has always used the published evidence range, not the range
-        // used to determine the site owner and role of a `#[path]` import.
-        let attribution = if (published_start, published_end) == (start, end) {
-            Attribution::of(doc, &candidates, work.used - before)?
-        } else {
-            Attribution::at(doc, &self.declarations, Some(&published_range), work, check)?
-        };
+        // A `#[path]` import is grouped under the `mod` item that gives it its owner and
+        // role (#1703), though its published range is the attribute's.
+        let attribution = Attribution::of(doc, &candidates, work.used - before)?;
         let owner_index = owner(doc, candidates);
         let owner = owner_index.map(|index| &doc.declarations[index]);
         let site_owner = owner.map(|d| {
