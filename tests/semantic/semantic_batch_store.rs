@@ -14607,6 +14607,7 @@ fn incoming_exclusion_scan_fetches_rows_lazily() {
         EvidenceResponse::take_incoming_rows_fetched_for_tests();
         let outcome = response.mcp_incoming_excluding_bound_elsewhere(
             symbol,
+            0,
             limit,
             None,
             None,
@@ -14651,7 +14652,7 @@ fn incoming_exclusion_scan_fetches_rows_lazily() {
     let response = unbound.store.evidence_response().unwrap();
     EvidenceResponse::take_incoming_rows_fetched_for_tests();
     let found = response
-        .mcp_incoming_excluding_bound_elsewhere(&library, 1, None, None, false, &mut || Ok(()))
+        .mcp_incoming_excluding_bound_elsewhere(&library, 0, 1, None, None, false, &mut || Ok(()))
         .unwrap()
         .unwrap();
     assert_eq!((found.calls.len(), found.has_more), (1, true));

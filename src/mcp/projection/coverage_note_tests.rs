@@ -156,7 +156,9 @@ impl Checkout {
         let found = response
             .mcp_outgoing_with_lines_excluding(
                 &a,
+                0,
                 20,
+                None,
                 None,
                 None,
                 &std::time::Instant::now,
@@ -185,7 +187,7 @@ impl Checkout {
         .unwrap();
 
         let found = response
-            .mcp_incoming_excluding_bound_elsewhere(&b, 20, None, None, false, &mut || Ok(()))
+            .mcp_incoming_excluding_bound_elsewhere(&b, 0, 20, None, None, false, &mut || Ok(()))
             .unwrap()
             .unwrap();
         assert_eq!(found.calls.len(), 1, "a calls b");
