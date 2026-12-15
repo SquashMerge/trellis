@@ -3,7 +3,7 @@
 - **Issue:** [#1712](https://github.com/SquashMerge/trellis/issues/1712)
 - **Owner ruling:** [#1712](https://github.com/SquashMerge/trellis/issues/1712) approves, on 2026-12-15, resolving a Rust module path through `pub use` re-exports with the references core's bounded import and re-export chains, exact cardinality, a typed refusal past the bound and no lexical fallback; `#[path]` modules, `extern crate` and package-name first segments stay out.
 - **Date:** 2026-12-15
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-15 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's #1712 ruling (2026-12-15) to follow Rust `pub use` re-exports in Explore module paths, superseding #1671's exclusion for named, same-crate `pub`/`pub(crate)` re-exports resolved by the existing bounded chain walk, with known competing candidates returned and unresolved evidence contributing nothing, as confirmed in the supervisor's and Prime's source reviews.
 - **Amends:** [#1671 Rust module paths](1671-lookup-text-module-paths.md#rust-module-paths)
 
 This supersedes #1671's "a re-export … is not followed" for the re-exports below. Where
