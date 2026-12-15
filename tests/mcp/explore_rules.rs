@@ -431,3 +431,116 @@ async fn explore_rules_answers_name_only_explore() {
     }
     assert!(hints > 0, "no answer carried a hint");
 }
+
+/// The first `no-calls` instance as Explore's `instance` argument.
+fn first_instance(session: &mut Session) -> Value {
+    let answer = explore(
+        session,
+        json!({"schemaVersion":1,"target":"no-calls","detail":"full","limit":50}),
+    );
+    let row = &rows(section(&answer, "rules"), "rule_instance")[0];
+    let mut instance = json!({"target":row["target"]});
+    if !row["destination"].is_null() {
+        instance["destination"] = row["destination"].clone();
+    }
+    instance
+}
+
+/// Review of #1710: an instance is explained from the rules file the attempt captured. A
+/// rules edit after capture leaves the answer naming and evaluating that one file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_rules_instance_reads_only_the_captured_rules_file() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let rules = rules_text();
+    let checkout = Checkout::with_files(&rules_files(&rules)).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let instance = first_instance(&mut session);
+    let arguments =
+        json!({"schemaVersion":1,"target":"no-calls","instance":instance,"detail":"full"});
+    let before = explore(&mut session, arguments.clone());
+    success(&before);
+    let captured = before["data"]["resolved"]["identity"]["configuration"].clone();
+    assert!(captured["contentHash"].is_string(), "{before}");
+    // Once the next attempt has captured the file, an edit renames every rule.
+    let path = checkout.identity.root.join(".trellis/rules.toml");
+    let edited = rules.replace("id='no-calls'", "id='renamed'");
+    let fired = std::sync::Arc::new(AtomicBool::new(false));
+    let seen = fired.clone();
+    let hook: trellis::mcp::explore::TestHook = std::sync::Arc::new(move |stage| {
+        if stage == trellis::mcp::explore::Stage::Captured && !seen.swap(true, Ordering::AcqRel) {
+            std::fs::write(&path, &edited).unwrap();
+        }
+    });
+    let mut hooked = checkout.hooked(
+        ToolSet::Explore,
+        trellis::mcp::TransportHooksForTests {
+            explore: Some(hook),
+            ..Default::default()
+        },
+    );
+    let answer = explore(&mut hooked, arguments);
+    assert!(fired.load(Ordering::Acquire));
+    success(&answer);
+    assert_eq!(
+        answer["data"]["resolved"]["identity"]["configuration"],
+        captured
+    );
+    let rules = section(&answer, "rules");
+    assert_eq!(rules["meta"]["rules"]["rulesFile"], captured, "{answer}");
+    assert_eq!(
+        rows(rules, "rule_instance"),
+        rows(section(&before, "rules"), "rule_instance")
+    );
+}
+
+/// Review of #1710: with no published core for the captured rules file, an instance answers
+/// `building` as Explore's other routes do, and never asks the owner for a core.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_rules_instance_never_requests_a_core() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let rules = rules_text();
+    let checkout = Checkout::with_files(&rules_files(&rules)).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let instance = first_instance(&mut session);
+    let runtime = checkout
+        .registry
+        .lock()
+        .await
+        .activate(&checkout.identity.root_key)
+        .unwrap();
+    let scheduler = runtime.browser_scheduler().unwrap();
+    let requests = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = requests.clone();
+    scheduler.set_architecture_hook_for_tests(std::sync::Arc::new(move |point| {
+        if matches!(
+            point,
+            "architecture_read_waiting"
+                | "architecture_step_started"
+                | "architecture_build_started"
+        ) {
+            counted.fetch_add(1, Ordering::AcqRel);
+        }
+    }));
+    // The file no published core was built for; nothing hints the owner.
+    std::fs::write(
+        checkout.identity.root.join(".trellis/rules.toml"),
+        format!("{rules}\n[[rules]]\nid='extra'\nfor_each='any'\nforbid=[{{calls='any'}}]\n"),
+    )
+    .unwrap();
+    // A found-building attempt ends; spend the call's time so it answers at once.
+    let clock = runtime.clone();
+    runtime.set_mcp_building_gate_for_tests(std::sync::Arc::new(move || {
+        clock.advance_mcp_clock_for_tests(std::time::Duration::from_secs(3600));
+    }));
+    let answer = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":"no-calls","instance":instance}),
+    );
+    assert_eq!(answer["error"]["code"], "building", "{answer}");
+    assert_eq!(answer["error"]["retryable"], true, "{answer}");
+    let idle = scheduler.clone();
+    tokio::task::spawn_blocking(move || idle.await_architecture_idle_for_tests())
+        .await
+        .unwrap();
+    assert_eq!(requests.load(Ordering::Acquire), 0);
+}

@@ -333,24 +333,22 @@ pub(super) fn attempt(
     let literal = args["target"]
         .as_str()
         .context("invalid_request: literal target")?;
-    // An explained instance reads the explain operation alone.
-    let core_needed = instance.is_none()
-        && (!native
-            || match kind {
-                // A Rust module path resolves through the core's proved module tree (#1671).
-                Some("symbol") => {
-                    (explicit.is_some() && requested("endpoints"))
-                        || rust_module_path(literal).is_some()
-                }
-                Some("file" | "directory") => {
-                    explicit.is_none()
-                        || requested("declaration")
-                        || requested("references")
-                        || requested("rules")
-                        || requested("endpoints")
-                }
-                _ => true,
-            });
+    let core_needed = !native
+        || match kind {
+            // A Rust module path resolves through the core's proved module tree (#1671).
+            Some("symbol") => {
+                (explicit.is_some() && requested("endpoints"))
+                    || rust_module_path(literal).is_some()
+            }
+            Some("file" | "directory") => {
+                explicit.is_none()
+                    || requested("declaration")
+                    || requested("references")
+                    || requested("rules")
+                    || requested("endpoints")
+            }
+            _ => true,
+        };
     let strict = core_needed
         || explicit.is_some_and(|aspects| aspects.iter().any(|aspect| aspect == "rules"));
     let configuration = response.capture_architecture_configuration(strict)?;
@@ -804,22 +802,22 @@ pub(super) fn attempt(
                 if kind == "symbol" {
                     Rows::Values(rows)
                 } else if let Some(instance) = instance {
-                    // #1705: the explained instance, as `trellis_rules_explain` reads it.
+                    // #1705: the explained instance, evaluated as `trellis_rules_explain`
+                    // evaluates it, from this attempt's captured file and published core.
+                    let context = context
+                        .as_ref()
+                        .context("store_unavailable: checker context absent")?;
                     let mut arguments =
                         json!({"schemaVersion":1,"rule":literal,"target":instance["target"]});
                     for (field, value) in [
                         ("destination", instance.get("destination")),
                         ("limit", args.get("limit")),
-                        ("workspace", args.get("workspace")),
-                        ("expectedBasis", args.get("expectedBasis")),
                     ] {
                         if let Some(value) = value {
                             arguments[field] = value.clone();
                         }
                     }
-                    let mut payload = runtime.architecture_tool(
-                        response,
-                        "explain",
+                    let mut payload = context.explain(
                         &architecture::store_arguments("trellis_rules_explain", &arguments),
                         check,
                     )?;

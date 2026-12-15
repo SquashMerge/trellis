@@ -41,9 +41,13 @@ An Explore connection lists only `trellis_explore`, so Explore no longer points 
   `rule_unassigned` and `rule_external_package` support rows. Each instance keeps one
   evidence entry and the same verdict, counts and evidence that `trellis_rules_check`
   gives that instance. `limit` counts instances per page, as for any rules section.
-- **A rule instance.** Its `rules` section is the answer of the explain operation for
-  `{rule:target,target:instance.target,destination?:instance.destination,limit?,
-  workspace?,expectedBasis?}`, read the way `trellis_rules_explain` reads it. Its
+- **A rule instance.** Its `rules` section is the explain operation's evaluation and
+  projection for `{rule:target,target:instance.target,destination?:instance.destination,
+  limit?}`, as `trellis_rules_explain` evaluates it. It follows #1584's single-capture,
+  published-only admission like every other Explore route. The attempt's one captured
+  rules file and the owner-published core that matches it are evaluated. Nothing reloads
+  the file or computes or requests a core. Without that core the call answers `building`.
+  Its
   `rule_instance` and `rule_test_only` rows keep explain's evidence sample (`limit`, 1–50,
   default 5) and its `omittedEvidence`, unknowns and exceptions. Its unassigned and
   external-package rows are the ones explain keeps. Here `limit` is the evidence sample,
@@ -76,5 +80,5 @@ This section supersedes the rule and rules-file guidance of
   whole, with the same edit window, and becomes the candidate `{kind:"rule",target}`.
   `Candidate` selector kinds are `symbol,file,layer,rule`.
 
-`toolVersion` is **67**. The default and all tool sets and their entry order are
+`toolVersion` is **69**. The default and all tool sets and their entry order are
 unchanged.

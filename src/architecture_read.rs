@@ -538,6 +538,31 @@ impl ArchitectureContext {
         Ok(data)
     }
 
+    /// #1705: one rule instance explained as `trellis_rules_explain` explains it, from this
+    /// attempt's captured rules file and published core. `arguments` are explain's (`rule`,
+    /// `target`, `destination`, `limit`); nothing reloads the file or asks for a core.
+    pub fn explain(
+        &self,
+        arguments: &serde_json::Value,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<serde_json::Value> {
+        let config = self
+            .configuration
+            .config
+            .as_ref()
+            .context("rules_not_found")?;
+        let parsed = EvidenceResponse::architecture_arguments("explain", arguments)?;
+        EvidenceResponse::architecture_response_with(
+            "explain",
+            arguments,
+            &parsed,
+            Some(config),
+            &self.core,
+            config.test_features(),
+            check,
+        )
+    }
+
     /// Full per-file GovernanceData under this capture, without the public tool's path cap.
     /// A caller passes only included native files, so excluded files are not read.
     pub fn governance(
