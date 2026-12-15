@@ -4,7 +4,7 @@
 - **Owner ruling:** [Queue concurrent calls with a fixed queue and wait bound; defer Explore batching](https://github.com/SquashMerge/trellis/issues/1704#issuecomment-7712631876).
 - **Date:** 2026-12-14
 - **Ratification:** proposed, for ratification under the supervisor's delegation
-- **Amends:** [7. MCP calls](../../semantic-evidence/decisions/0009-checkout-worker.md#7-mcp-calls)
+- **Amends:** [7. MCP calls](../../semantic-evidence/decisions/0009-checkout-worker.md#7-mcp-calls); [Amendment (#528): imported evidence and agent-sized responses](../../mcp-readonly-pilot-contract.md#amendment-528-imported-evidence-and-agent-sized-responses) (Capacity messages)
 
 This supersedes the waiting and outstanding-call bounds in [#1599](../mcp-readonly-pilot-contract/1599-queue-concurrent-calls.md). A connection can hold up to **32 waiting calls**, in addition to its **four active calls**. The stdio relay forwards up to **36 outstanding calls** to give the daemon room for both. The daemon-wide limit remains **16 live call workers**.
 
