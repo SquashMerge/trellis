@@ -762,6 +762,56 @@ pub fn stage_and_join_admitted(
     Ok((admitted, joined, counters))
 }
 
+/// Runs the production continuation with fresh readers and a reopened stage on each unit.
+pub fn continue_staged_join(
+    admitted: &mut AdmittedBatch,
+    store: &Store,
+    limits: &BatchLimits,
+    cancel: &CancelFlag,
+) -> Result<JoinedBatch> {
+    use crate::semantic_import::JoinContinuation;
+
+    let captured_pin = admitted.captured_pin();
+    let destination_pin = store.index_baseline()?;
+    let mut cursor = JoinContinuation::new(
+        destination_pin,
+        limits.clone(),
+        DestinationMutations::default(),
+    );
+    let mut budget = LookupBudget::new(limits);
+    let mut counters = BatchCounters::default();
+    for _ in 0..256 {
+        let next = store.with_native_reader(captured_pin, |captured| {
+            if captured_pin == destination_pin {
+                cursor.advance(
+                    admitted,
+                    captured,
+                    captured,
+                    &mut budget,
+                    &mut counters,
+                    cancel,
+                )
+            } else {
+                store.with_native_reader(destination_pin, |destination| {
+                    cursor.advance(
+                        admitted,
+                        captured,
+                        destination,
+                        &mut budget,
+                        &mut counters,
+                        cancel,
+                    )
+                })
+            }
+        })?;
+        admitted.stage_mut().release_connection();
+        if let Some(joined) = next {
+            return Ok(joined);
+        }
+    }
+    anyhow::bail!("fixture did not reach closure in 256 continuation units")
+}
+
 /// The staged `out_*` rows, read back as the publication the in-memory join would build:
 /// the publisher's per-document rows, with provenance and references in their global contract
 /// order (raw ID then evidence kind, and reference ID).

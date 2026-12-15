@@ -1455,6 +1455,23 @@ impl NativeReader<'_> {
         native_join_budget::document_bytes(self.db, self.selected, document)
     }
 
+    pub(crate) fn has_reference_gap(
+        &self,
+        document: &crate::native_records::DocumentKey,
+    ) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM revision_documents d \
+                 JOIN native_version_capability_gaps g ON g.vid=d.vid AND g.kind='reference' \
+                 WHERE d.revision_id=?1 AND d.language=?2 AND d.path=?3)",
+            )?
+            .query_row(
+                params![self.selected.key, document.language, document.path],
+                |row| row.get(0),
+            )?)
+    }
+
     /// Resume canonical language/path order without retaining a read snapshot.
     pub(crate) fn canonical_inventory_page(
         &self,

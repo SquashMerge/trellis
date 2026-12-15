@@ -10549,6 +10549,188 @@ fn skip_only_reference_tally_cannot_change_at_seal_or_publication() {
 }
 
 #[test]
+fn ineligible_reference_gap_tally_cannot_change_at_seal_or_publication() {
+    use trellis::{
+        native_evidence::MeasurementKind,
+        semantic_evidence::{Coverage, CoverageState},
+    };
+
+    const PATH: &str = "src/lib.rs";
+    const CHECK: &str = "index_failed: reference output differs from authenticated settlement";
+    let assert_rejected = |error: anyhow::Error, case: &str| {
+        let typed = testing::semantic_import_stored_failure(&error);
+        assert_eq!(
+            typed.split(':').next(),
+            Some("index_failed"),
+            "{case}: {error:#}"
+        );
+        assert!(format!("{error:#}").contains(CHECK), "{case}: {error:#}");
+    };
+    let change_tally = |db: &rusqlite::Connection| {
+        assert_eq!(
+            db.execute(
+                "UPDATE out_settlements SET record=json_set(record,'$.counts[2]', \
+                 json_extract(record,'$.counts[2]')+1) WHERE path=?1",
+                [PATH],
+            )
+            .unwrap(),
+            1
+        );
+    };
+
+    for (state, diagnostic, range) in [
+        (CoverageState::Partial, "invalid_range", [1, 7, 7]),
+        (
+            CoverageState::Failed,
+            "unmeasurable_source_anchor",
+            [1, 7, 13],
+        ),
+    ] {
+        let capped = state == CoverageState::Partial;
+        let (world, original) = pinned_rust_reference_world();
+        let original_pin = world.publish(&original).unwrap().0;
+        let evidence = || {
+            world
+                .store
+                .producer_reference_evidence_for_tests(original_pin, "rust-analyzer")
+                .unwrap()
+        };
+        let original_evidence = evidence();
+        assert_eq!(original_evidence.references.len(), 1);
+        let mut fixture = world.fixture().reference("rust-analyzer");
+        fixture.artifact(
+            "rust",
+            vec![DocSpec::new(PATH).occurrence(&range, &[], "pkg target().", 1)],
+        );
+        let replacement = world.write(&fixture);
+        if !capped {
+            // The retained capture still has the old source association. The selected
+            // file changes bytes but keeps its measured macro reference gaps.
+            let path = world.root.join(PATH);
+            let original_source = fs::read_to_string(&path).unwrap();
+            fs::write(path, format!("{original_source}\n// changed source\n")).unwrap();
+            world.republish();
+        }
+        let prior = world.store.index_baseline().unwrap();
+        let (native, _) = world.store.retained_native_snapshot_at(prior).unwrap();
+        assert!(native.capability_reports.iter().any(|report| {
+            report.document.path == PATH
+                && report.families.iter().any(|family| {
+                    family.kind == MeasurementKind::Reference && !family.gaps.is_empty()
+                })
+        }));
+        let selected_tallies = || {
+            world
+                .db()
+                .prepare(
+                    "SELECT c.revision_id,c.tuple_id,p.tally FROM semantic_coverage c \
+                     LEFT JOIN semantic_payloads p ON p.payload_id=c.payload_id \
+                     WHERE c.producer_id='rust-analyzer' AND c.selected=1 \
+                     ORDER BY c.revision_id,c.tuple_id",
+                )
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let tallies = selected_tallies();
+        assert!(tallies.iter().any(|(_, _, tally)| tally.is_some()));
+        let tally_count =
+            || world.count("SELECT count(*) FROM semantic_payloads WHERE tally IS NOT NULL");
+        let payloads = tally_count();
+        let unchanged = || {
+            assert_eq!(world.store.index_baseline().unwrap(), prior);
+            assert_eq!(selected_tallies(), tallies);
+            assert_eq!(tally_count(), payloads);
+            assert_eq!(evidence(), original_evidence);
+        };
+        let check_coverage = |coverage: &Coverage| {
+            assert!(coverage.requested && coverage.selected);
+            assert_eq!(coverage.state, state);
+            assert_eq!(coverage.diagnostic.as_deref(), Some(diagnostic));
+            assert!(coverage.observed_roles.is_empty());
+            assert_eq!(coverage.reasons.as_ref().is_some_and(|r| r.capped), capped);
+        };
+        let limits = &BatchLimits::PRODUCTION;
+        let join = |mode| {
+            if mode == "continued" {
+                let mut admitted = world.admit(&replacement)?;
+                let joined = testing::continue_staged_join(
+                    &mut admitted,
+                    &world.store,
+                    limits,
+                    &world.cancel,
+                )?;
+                return Ok((admitted, joined));
+            }
+            testing::separate_settlement(mode == "separate");
+            let result = world.join_with(&replacement, limits, DestinationMutations::default());
+            testing::separate_settlement(false);
+            result.map(|(admitted, joined, _)| (admitted, joined))
+        };
+        let publish = |admitted: &mut AdmittedBatch,
+                       joined: &trellis::semantic_batch::JoinedBatch| {
+            let leader = world.store.publication_for_tests().unwrap();
+            world.store.publish_semantic_batch(
+                joined,
+                admitted.stage_mut(),
+                prior,
+                &leader,
+                &world.cancel,
+            )
+        };
+        for mode in ["fused", "separate", "continued"] {
+            // Source-association drift requires distinct pins, so it cannot use the fused walk.
+            if mode == "fused" && !capped {
+                continue;
+            }
+            let case = format!("{diagnostic}, {mode}");
+            testing::before_join_closure(change_tally);
+            let error = join(mode)
+                .err()
+                .unwrap_or_else(|| panic!("{case}: altered tally sealed"));
+            assert_rejected(error, &case);
+            unchanged();
+
+            let (mut admitted, joined) =
+                join(mode).unwrap_or_else(|error| panic!("{case}: {error:#}"));
+            let (publication, references) =
+                testing::staged_publication_with_references(&mut admitted).unwrap();
+            let coverage = publication
+                .coverage
+                .iter()
+                .find(|row| row.document_path == PATH)
+                .unwrap();
+            check_coverage(coverage);
+            assert!(references.references.is_empty());
+            assert!(references.regions.is_empty());
+            change_tally(admitted.stage_mut().conn().unwrap());
+            admitted.stage_mut().release_connection();
+            assert_rejected(publish(&mut admitted, &joined).unwrap_err(), &case);
+            unchanged();
+        }
+
+        let (mut admitted, joined) = join("continued").unwrap();
+        let pin = publish(&mut admitted, &joined).unwrap();
+        let publication = world.store.semantic_at(pin).unwrap();
+        check_coverage(
+            publication
+                .coverage
+                .iter()
+                .find(|row| row.document_path == PATH)
+                .unwrap(),
+        );
+    }
+}
+
+#[test]
 fn producer_region_changed_after_seal_cannot_be_selected() {
     let (world, descriptor) = pinned_rust_reference_world();
     let prior = world.publish(&descriptor).unwrap().0;

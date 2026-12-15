@@ -2904,12 +2904,18 @@ impl StagedJoin<'_> {
         })?;
         let body = to_json(&row)?;
         let ord = self.next_ord(COVERAGE);
+        // An ineligible document bypasses settlement, but its selected gap payload still
+        // carries a coverage decision and tally. Probe the destination inventory without
+        // loading the document's measurements.
         let reference_relevant = outcome.reference_relevant
             || exists(
                 conn,
                 "SELECT 1 FROM out_reference_authority WHERE doc=?1",
                 &[&ord],
-            )?;
+            )?
+            || (row.selected
+                && (!flags.eligible || failed)
+                && self.destination.reader.has_reference_gap(doc)?);
         self.emit(
             "out_coverage",
             "INSERT INTO out_coverage VALUES(?1,?2,?3,?4,?5,?6)",
