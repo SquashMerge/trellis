@@ -6846,10 +6846,12 @@ fn admission_failure(reply: &Value, message: &str) {
     assert!(envelope.get("workspace").is_none() && envelope.get("catchingUp").is_none());
 }
 
-const CALLS_AT_CAPACITY: i64 = 4 + 32;
+const ACTIVE_CALLS: i64 = 8;
+const FIRST_WAITING_CALL: i64 = ACTIVE_CALLS + 1;
+const CALLS_AT_CAPACITY: i64 = ACTIVE_CALLS + 32;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admission_starts_eight_calls_in_fifo_order_four_at_a_time() {
+async fn admission_starts_sixteen_calls_in_fifo_order_eight_at_a_time() {
     let temp = tempfile::tempdir().unwrap();
     let (identity, registry, runtime) = ready_registry(temp.path(), 71).await;
     runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
@@ -6859,33 +6861,33 @@ async fn admission_starts_eight_calls_in_fifo_order_four_at_a_time() {
     let workers = trellis::mcp::CallWorkersForTests::default();
     let (mut client, mut reader, session) =
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
-    for id in 1..=8 {
+    for id in 1..=2 * ACTIVE_CALLS {
         writeln!(client, "{}", describe_call(id)).unwrap();
     }
-    for id in 1..=4 {
+    for id in 1..=ACTIVE_CALLS {
         assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
     }
-    for id in 5..=8 {
+    for id in FIRST_WAITING_CALL..=2 * ACTIVE_CALLS {
         assert_eq!(admission_event(&events), AdmissionEvent::Queued(id));
     }
-    gate.await_held(4);
-    assert_eq!(workers.live(), 4);
+    gate.await_held(ACTIVE_CALLS as usize);
+    assert_eq!(workers.live(), ACTIVE_CALLS as usize);
     gate.open();
     // Drain replies before waiting for the second wave's admission events:
     // a call holds its active slot through the blocking socket write, and
     // the first wave's replies need not fit in the socket buffer together.
-    let mut answered: Vec<i64> = (0..8)
+    let mut answered: Vec<i64> = (0..2 * ACTIVE_CALLS)
         .map(|_| {
             let reply = next_reply(&mut reader);
             tool(&reply, None, true);
             reply["id"].as_i64().unwrap()
         })
         .collect();
-    for id in 5..=8 {
+    for id in FIRST_WAITING_CALL..=2 * ACTIVE_CALLS {
         assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
     }
     answered.sort_unstable();
-    assert_eq!(answered, (1..=8).collect::<Vec<_>>());
+    assert_eq!(answered, (1..=2 * ACTIVE_CALLS).collect::<Vec<_>>());
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
@@ -6904,11 +6906,11 @@ async fn admission_waits_for_daemon_workers_even_after_their_calls_expire() {
     runtime.set_mcp_read_gate_for_tests(gate.hook());
     let workers = trellis::mcp::CallWorkersForTests::default();
     let mut connections = Vec::new();
-    for connection in 0..4 {
+    for connection in 0..2 {
         let (hooks, events) = admission_hooks(&runtime);
         let (mut client, reader, session) =
             served_session(&identity, &registry, 72, None, hooks, workers.clone());
-        for call in 0..4 {
+        for call in 0..ACTIVE_CALLS {
             writeln!(client, "{}", describe_call(connection * 10 + call)).unwrap();
             assert_eq!(
                 admission_event(&events),
@@ -6922,7 +6924,7 @@ async fn admission_waits_for_daemon_workers_even_after_their_calls_expire() {
     runtime.advance_mcp_clock_for_tests(trellis::mcp::CALL_DEADLINE);
     for (client, reader, _) in &mut connections {
         writeln!(client, "{}", modern(json!(80), "tools/list", json!({}))).unwrap();
-        for _ in 0..4 {
+        for _ in 0..ACTIVE_CALLS {
             let reply = next_reply(reader);
             assert_eq!(
                 reply["result"]["structuredContent"]["error"]["code"], "deadline_exceeded",
@@ -6948,7 +6950,7 @@ async fn admission_waits_for_daemon_workers_even_after_their_calls_expire() {
     );
     assert_eq!(admission_event(&events), AdmissionEvent::Queued(100));
     assert_eq!(workers.live(), 16);
-    gate.open(); // The idle fifth connection receives no further input.
+    gate.open(); // The idle third connection receives no further input.
     assert_eq!(admission_event(&events), AdmissionEvent::Started(100));
     tool(&next_reply(&mut reader), None, true);
     drop(reader);
@@ -6994,7 +6996,7 @@ async fn explore_calls_share_fifo_admission_and_its_typed_refusal() {
     };
     for id in 1..=CALLS_AT_CAPACITY {
         writeln!(client, "{}", explore(id)).unwrap();
-        let expected = if id <= 4 {
+        let expected = if id <= ACTIVE_CALLS {
             AdmissionEvent::Started(id)
         } else {
             AdmissionEvent::Queued(id)
@@ -7047,7 +7049,7 @@ async fn admission_refuses_only_at_capacity_and_drains_in_fifo_order() {
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
     for id in 1..=CALLS_AT_CAPACITY {
         writeln!(client, "{}", describe_call(id)).unwrap();
-        let expected = if id <= 4 {
+        let expected = if id <= ACTIVE_CALLS {
             AdmissionEvent::Started(id)
         } else {
             AdmissionEvent::Queued(id)
@@ -7079,7 +7081,7 @@ async fn admission_refuses_only_at_capacity_and_drains_in_fifo_order() {
     assert_eq!(next_reply(&mut reader)["id"], "list");
     assert!(events.try_recv().is_err());
     // A cancelled queue entry makes room without waiting for any active call.
-    let cancelled = 17;
+    let cancelled = ACTIVE_CALLS + 13;
     writeln!(client, "{}", cancel_frame(cancelled)).unwrap();
     writeln!(client, "{}", describe_call(replacement)).unwrap();
     assert_eq!(
@@ -7094,7 +7096,7 @@ async fn admission_refuses_only_at_capacity_and_drains_in_fifo_order() {
         answered.push(reply["id"].as_i64().unwrap());
     }
     let kept = |id: &i64| *id != cancelled && *id != overflow;
-    for id in (5..=replacement).filter(kept) {
+    for id in (FIRST_WAITING_CALL..=replacement).filter(kept) {
         assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
     }
     answered.sort_unstable();
@@ -7117,21 +7119,21 @@ async fn admission_wait_expires_at_ten_seconds_without_starting_work() {
     let workers = trellis::mcp::CallWorkersForTests::default();
     let (mut client, mut reader, session) =
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
-    for id in 1..=17 {
+    for id in 1..=CALLS_AT_CAPACITY {
         writeln!(client, "{}", describe_call(id)).unwrap();
     }
-    for id in 1..=4 {
+    for id in 1..=ACTIVE_CALLS {
         assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
     }
-    for id in 5..=17 {
+    for id in FIRST_WAITING_CALL..=CALLS_AT_CAPACITY {
         assert_eq!(admission_event(&events), AdmissionEvent::Queued(id));
     }
-    gate.await_held(4);
+    gate.await_held(ACTIVE_CALLS as usize);
     runtime.advance_mcp_clock_for_tests(Duration::from_secs(10));
     // Wake the controlled-clock coordinator. It frees active slots at the
     // same turn as the queue expiry; a free slot must not win over expiry.
-    writeln!(client, "{}", modern(json!(18), "tools/list", json!({}))).unwrap();
-    for id in 1..=4 {
+    writeln!(client, "{}", modern(json!("list"), "tools/list", json!({}))).unwrap();
+    for id in 1..=ACTIVE_CALLS {
         let reply = next_reply(&mut reader);
         assert_eq!(reply["id"], id);
         assert_eq!(
@@ -7139,7 +7141,7 @@ async fn admission_wait_expires_at_ten_seconds_without_starting_work() {
             "deadline_exceeded"
         );
     }
-    for id in 5..=17 {
+    for id in FIRST_WAITING_CALL..=CALLS_AT_CAPACITY {
         let expired = next_reply(&mut reader);
         assert_eq!(expired["id"], id);
         admission_failure(
@@ -7147,12 +7149,15 @@ async fn admission_wait_expires_at_ten_seconds_without_starting_work() {
             "Tool call exceeded the admission queue wait (limit 10 seconds)",
         );
     }
-    assert_eq!(next_reply(&mut reader)["id"], 18);
-    writeln!(client, "{}", describe_call(19)).unwrap();
-    assert_eq!(admission_event(&events), AdmissionEvent::Started(19));
+    assert_eq!(next_reply(&mut reader)["id"], "list");
+    writeln!(client, "{}", describe_call(CALLS_AT_CAPACITY + 1)).unwrap();
+    assert_eq!(
+        admission_event(&events),
+        AdmissionEvent::Started(CALLS_AT_CAPACITY + 1)
+    );
     gate.open();
     let reply = next_reply(&mut reader);
-    assert_eq!(reply["id"], 19);
+    assert_eq!(reply["id"], CALLS_AT_CAPACITY + 1);
     tool(&reply, None, true);
     drop(reader);
     drop(client);
@@ -7172,23 +7177,29 @@ async fn admission_after_three_seconds_leaves_the_full_work_deadline() {
         let workers = trellis::mcp::CallWorkersForTests::default();
         let (mut client, mut reader, session) =
             served_session(&identity, &registry, 71, None, hooks, workers.clone());
-        for id in 1..=5 {
+        for id in 1..=FIRST_WAITING_CALL {
             writeln!(client, "{}", describe_call(id)).unwrap();
         }
-        for id in 1..=4 {
+        for id in 1..=ACTIVE_CALLS {
             assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
         }
-        assert_eq!(admission_event(&events), AdmissionEvent::Queued(5));
-        gate.await_held(4);
+        assert_eq!(
+            admission_event(&events),
+            AdmissionEvent::Queued(FIRST_WAITING_CALL)
+        );
+        gate.await_held(ACTIVE_CALLS as usize);
         runtime.advance_mcp_clock_for_tests(Duration::from_secs(3));
         writeln!(client, "{}", cancel_frame(1)).unwrap();
-        assert_eq!(admission_event(&events), AdmissionEvent::Started(5));
-        gate.await_held(5);
+        assert_eq!(
+            admission_event(&events),
+            AdmissionEvent::Started(FIRST_WAITING_CALL)
+        );
+        gate.await_held(FIRST_WAITING_CALL as usize);
         runtime.advance_mcp_clock_for_tests(Duration::from_millis(work_ms));
         gate.open();
-        let reply = (0..4)
+        let reply = (0..ACTIVE_CALLS)
             .map(|_| next_reply(&mut reader))
-            .find(|reply| reply["id"] == 5)
+            .find(|reply| reply["id"] == FIRST_WAITING_CALL)
             .expect("queued call was not answered");
         if work_ms == 4_999 {
             tool(&reply, None, true);
@@ -7219,7 +7230,7 @@ async fn admission_cancellation_after_grant_releases_both_permits_before_dispatc
     let (resume, release) = std::sync::mpsc::channel();
     let release = std::sync::Mutex::new(release);
     hooks.before_queued_start = Some(std::sync::Arc::new(move |id| {
-        if id == &json!(5) {
+        if id == &json!(FIRST_WAITING_CALL) {
             let _ = entered.send(());
             let _ = release.lock().unwrap().recv();
         }
@@ -7228,36 +7239,48 @@ async fn admission_cancellation_after_grant_releases_both_permits_before_dispatc
     let (mut client, mut reader, session) =
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
     let backstop = trellis::testing::HANG_BACKSTOP;
-    for id in 1..=6 {
+    for id in 1..=FIRST_WAITING_CALL + 1 {
         writeln!(client, "{}", describe_call(id)).unwrap();
         read.recv_timeout(backstop).unwrap();
     }
-    for id in 1..=4 {
+    for id in 1..=ACTIVE_CALLS {
         assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
     }
-    for id in 5..=6 {
+    for id in FIRST_WAITING_CALL..=FIRST_WAITING_CALL + 1 {
         assert_eq!(admission_event(&events), AdmissionEvent::Queued(id));
     }
-    gate.await_held(4);
+    gate.await_held(ACTIVE_CALLS as usize);
     writeln!(client, "{}", cancel_frame(1)).unwrap();
     read.recv_timeout(backstop).unwrap();
     granted.recv_timeout(backstop).unwrap();
-    writeln!(client, "{}", cancel_frame(5)).unwrap();
+    writeln!(client, "{}", cancel_frame(FIRST_WAITING_CALL)).unwrap();
     read.recv_timeout(backstop).unwrap();
     resume.send(()).unwrap();
-    assert_eq!(admission_event(&events), AdmissionEvent::Started(6));
-    gate.await_held(5);
-    assert_eq!(workers.live(), 5, "the cancelled worker permit leaked");
+    assert_eq!(
+        admission_event(&events),
+        AdmissionEvent::Started(FIRST_WAITING_CALL + 1)
+    );
+    gate.await_held(FIRST_WAITING_CALL as usize);
+    assert_eq!(
+        workers.live(),
+        FIRST_WAITING_CALL as usize,
+        "the cancelled worker permit leaked"
+    );
     gate.open();
 
     let mut answered = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..ACTIVE_CALLS {
         let reply = next_reply(&mut reader);
         tool(&reply, None, true);
         answered.push(reply["id"].as_i64().unwrap());
     }
     answered.sort_unstable();
-    assert_eq!(answered, vec![2, 3, 4, 6]);
+    assert_eq!(
+        answered,
+        (2..=ACTIVE_CALLS)
+            .chain([FIRST_WAITING_CALL + 1])
+            .collect::<Vec<_>>()
+    );
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
@@ -7278,13 +7301,13 @@ async fn admission_disconnect_removes_waiters_and_releases_every_slot() {
     for id in 1..=CALLS_AT_CAPACITY {
         writeln!(client, "{}", describe_call(id)).unwrap();
     }
-    for id in 1..=4 {
+    for id in 1..=ACTIVE_CALLS {
         assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
     }
-    for id in 5..=CALLS_AT_CAPACITY {
+    for id in FIRST_WAITING_CALL..=CALLS_AT_CAPACITY {
         assert_eq!(admission_event(&events), AdmissionEvent::Queued(id));
     }
-    gate.await_held(4);
+    gate.await_held(ACTIVE_CALLS as usize);
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
@@ -7825,30 +7848,36 @@ fn cancel_frame(id: i64) -> Value {
     json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}})
 }
 
-/// Decision 0009 §7: capacity counts live calls only. With four calls held,
-/// a cancel for one and a fifth call in the same burst admit the fifth.
+/// Decision 0009 §7: capacity counts live calls only. With eight calls held,
+/// cancelling one lets the ninth call in the same burst start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fifth_call_after_a_cancellation_is_admitted() {
+async fn a_ninth_call_after_a_cancellation_is_admitted() {
     let temp = tempfile::tempdir().unwrap();
     let (identity, registry, runtime) = ready_registry(temp.path(), 86).await;
     let gate = ReadGate::default();
     runtime.set_mcp_read_gate_for_tests(gate.hook());
     let (mut client, mut reader, session) = socket_session(&identity, &registry, 86, None);
-    for id in 1..=4 {
+    for id in 1..=ACTIVE_CALLS {
         writeln!(client, "{}", describe_call(id)).unwrap();
     }
     let waiter = gate.clone();
-    tokio::task::spawn_blocking(move || waiter.await_held(4))
+    tokio::task::spawn_blocking(move || waiter.await_held(ACTIVE_CALLS as usize))
         .await
         .unwrap();
-    write!(client, "{}\n{}\n", cancel_frame(1), describe_call(5)).unwrap();
-    // The fifth call reaches its read: admitted, not refused.
+    write!(
+        client,
+        "{}\n{}\n",
+        cancel_frame(1),
+        describe_call(FIRST_WAITING_CALL)
+    )
+    .unwrap();
+    // The ninth call reaches its read: admitted, not refused.
     let waiter = gate.clone();
-    tokio::task::spawn_blocking(move || waiter.await_held(5))
+    tokio::task::spawn_blocking(move || waiter.await_held(FIRST_WAITING_CALL as usize))
         .await
         .unwrap();
     gate.open();
-    let mut answered: Vec<i64> = (0..4)
+    let mut answered: Vec<i64> = (0..ACTIVE_CALLS)
         .map(|_| {
             let reply = next_reply(&mut reader);
             assert!(
@@ -7859,7 +7888,7 @@ async fn a_fifth_call_after_a_cancellation_is_admitted() {
         })
         .collect();
     answered.sort_unstable();
-    assert_eq!(answered, vec![2, 3, 4, 5]);
+    assert_eq!(answered, (2..=FIRST_WAITING_CALL).collect::<Vec<_>>());
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();

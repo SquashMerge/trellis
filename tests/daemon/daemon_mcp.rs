@@ -1005,7 +1005,7 @@ fn legacy_mcp_reconnect_restores_handshake_without_new_client() {
 
 /// While a call is held at the daemon's send decision, the relay keeps
 /// answering input (Decision 0009 §7): protocol errors locally, at most 16
-/// outstanding non-call requests and 36 outstanding calls (the excess refused at once,
+/// outstanding non-call requests and 40 outstanding calls (the excess refused at once,
 /// calls in the pre-resolution shape), an outstanding ID refused as a
 /// duplicate, and a cancelled ID reusable. A cancel written in the burst still
 /// suppresses the held call.
@@ -1088,7 +1088,7 @@ fn relay_admission_keeps_cancellation_validation_and_request_bounds() {
             }
             "requests" => (100..118).for_each(|id| push(list(id).to_string())),
             "calls" => {
-                for id in 200..236 {
+                for id in 200..240 {
                     push(call(json!(id)).to_string());
                 }
                 // The relay answers this locally, even with the daemon held. It
@@ -1153,15 +1153,15 @@ fn relay_admission_keeps_cancellation_validation_and_request_bounds() {
                 assert_eq!(refused_ids, vec![116, 117]);
             }
             "calls" => {
-                // A and 35 more are outstanding: the next one is refused.
+                // A and 39 more are outstanding: the next one is refused.
                 let refused = next();
-                assert_eq!(refused["id"], 235, "{refused}");
+                assert_eq!(refused["id"], 239, "{refused}");
                 let envelope = &refused["result"]["structuredContent"];
                 assert_eq!(envelope["error"]["code"], "too_many_requests", "{refused}");
                 assert_eq!(envelope["error"]["retryable"], true);
                 assert_eq!(
                     envelope["error"]["message"],
-                    "Too many outstanding tool calls on this connection (limit 36)"
+                    "Too many outstanding tool calls on this connection (limit 40)"
                 );
                 assert_eq!(
                     envelope["error"]["attemptedWorkspace"]["value"],
@@ -1202,11 +1202,11 @@ fn relay_admission_keeps_cancellation_validation_and_request_bounds() {
                 // output buffer cannot hold up the next call.
                 let mut answered = std::thread::scope(|scope| {
                     scope.spawn(|| {
-                        for _ in 200..235 {
+                        for _ in 200..239 {
                             hold(&listener).write_all(b"x").unwrap();
                         }
                     });
-                    (200..235)
+                    (200..239)
                         .map(|_| {
                             let reply = next();
                             assert_eq!(reply["result"]["isError"], false, "{reply}");
@@ -1215,7 +1215,7 @@ fn relay_admission_keeps_cancellation_validation_and_request_bounds() {
                         .collect::<Vec<_>>()
                 });
                 answered.sort_unstable();
-                assert_eq!(answered, (200..235).collect::<Vec<_>>());
+                assert_eq!(answered, (200..239).collect::<Vec<_>>());
             }
             "duplicate" => {
                 // The original ID8 is answered once the daemon is released.

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-pub(super) const MAX_ACTIVE: usize = 4;
+pub(super) const MAX_ACTIVE: usize = 8;
 const MAX_WORKERS: usize = 16;
 /// Per connection, at most 32 validated calls wait for both permits (Decision 0009 §7).
 pub(super) const MAX_WAITING: usize = 32;

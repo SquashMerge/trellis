@@ -79,7 +79,7 @@
           "calleeTextBytes": 1024,
           "hintWorkMs": 1000,
           "deadlineMs": 5000,
-          "concurrency": 4
+          "concurrency": 8
         },
         "searchIndex": {
           "backend": null,
