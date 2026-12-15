@@ -14,6 +14,7 @@ mod graph_fixtures;
 mod semantic_batch_support;
 
 mod apps_endpoints;
+mod call_paging;
 mod declaration_rules;
 mod explore_catalog;
 mod explore_detail;

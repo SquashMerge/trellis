@@ -8916,8 +8916,14 @@ async fn real_typescript_bindings_show_in_query_mcp_status_and_methods() {
             .iter()
             .find(|c| c["calleeText"] == "helper")
             .unwrap();
-        assert_eq!(compact_helper["targetId"], ids["helper"]);
-        assert_eq!(compact_helper["evidenceTier"], "semantic");
+        // #1700: a compact call names its located target; shared values are defaults.
+        assert_eq!(compact_helper["target"]["syntaxId"], ids["helper"]);
+        assert_eq!(
+            compact_helper
+                .get("evidenceTier")
+                .unwrap_or(&compact["data"]["defaults"]["evidenceTier"]),
+            "semantic"
+        );
         assert!(compact_helper.get("binding").is_none());
         assert_eq!(compact["warnings"], outgoing["warnings"]);
         assert_eq!(compact["partial"], outgoing["partial"]);
@@ -8972,7 +8978,7 @@ async fn real_typescript_bindings_show_in_query_mcp_status_and_methods() {
     // #528: describe and scopeCoverage report the imported JavaScript evidence beside the
     // native coverage, which keeps its syntax tier; other languages have no producer.
     let describe = mcp.call("trellis_workspace_describe", json!({"schemaVersion":1}));
-    assert_eq!(describe["data"]["toolVersion"], 71);
+    assert_eq!(describe["data"]["toolVersion"], 69);
     for (scope, rows) in [
         ("describe", &describe["data"]["languages"]),
         ("incoming", &incoming["data"]["scopeCoverage"]),
@@ -11093,7 +11099,8 @@ forbid = [{{ calls = "helper" }}]
                     let incoming = name == "trellis_incoming_calls";
                     let field = if incoming { "callers" } else { "calls" };
                     let id = &ids[if incoming { "helper" } else { caller }];
-                    let mut expected = None;
+                    // Compact rows are slim (#1700): each mode is compared with itself.
+                    let mut expected = [None, None];
                     for explicit in [false, true] {
                         for compact in [false, true] {
                             for limit in [None, Some(1)] {
@@ -11127,23 +11134,34 @@ forbid = [{{ calls = "helper" }}]
                                 if limit.is_some() {
                                     assert_eq!(items.len(), 1);
                                 } else {
+                                    let defaults = &reply["data"]["defaults"];
+                                    let tier = |item: &Value| {
+                                        item.get("evidenceTier")
+                                            .unwrap_or(&defaults["evidenceTier"])
+                                            .clone()
+                                    };
                                     let identities: Vec<_> = items
                                         .iter()
                                         .map(|item| {
-                                            json!([
-                                                item["callId"],
-                                                item["targetId"],
-                                                item["evidenceTier"]
-                                            ])
+                                            if compact {
+                                                json!([item["line"], item["target"], tier(item)])
+                                            } else {
+                                                json!([
+                                                    item["callId"],
+                                                    item["targetId"],
+                                                    item["evidenceTier"]
+                                                ])
+                                            }
                                         })
                                         .collect();
-                                    if let Some(expected) = &expected {
+                                    let expected = &mut expected[usize::from(compact)];
+                                    if let Some(expected) = expected {
                                         assert_eq!(&identities, expected);
                                     } else {
-                                        expected = Some(identities);
+                                        *expected = Some(identities);
                                     }
                                     assert!(
-                                        items.iter().any(|item| item["evidenceTier"] == "semantic"),
+                                        items.iter().any(|item| tier(item) == "semantic"),
                                         "{name}: {reply}"
                                     );
                                     if !compact {
@@ -14346,13 +14364,21 @@ fn rust_targets_mcp_world() -> World {
     )
 }
 
-/// The caller declaration (`ownerSyntaxId`) of each emitted incoming caller, in order.
+/// The caller declaration (`ownerSyntaxId`) of each emitted incoming caller, in order. A
+/// compact caller names it by its `callerLookupKey` instead (#1700).
 fn incoming_owners(envelope: &Value) -> Vec<String> {
     envelope["data"]["callers"]
         .as_array()
         .unwrap_or_else(|| panic!("{envelope}"))
         .iter()
-        .map(|caller| caller["ownerSyntaxId"].as_str().unwrap().to_owned())
+        .map(|caller| {
+            caller
+                .get("ownerSyntaxId")
+                .unwrap_or(&caller["callerLookupKey"])
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
         .collect()
 }
 
@@ -14378,6 +14404,21 @@ async fn incoming_calls_exclude_and_count_callers_bound_to_another_same_name_dec
         )
     };
     for compact in [false, true] {
+        // A compact caller is named by its stable key, a full one by its syntax ID (#1700).
+        let named = |sid: &String, key: &str| {
+            if compact { key.to_owned() } else { sid.clone() }
+        };
+        let local_run = named(&local_run, "tests/other.rs::local_run");
+        let main = named(&main, "src/main.rs::main");
+        let library_runs = named(&library_runs, "tests/it.rs::library_runs");
+        // A compact caller bound to the selected declaration names no target (#1672).
+        let target = |caller: &Value, expected: &String| {
+            if compact {
+                assert!(caller.get("target").is_none(), "{caller}");
+            } else {
+                assert_eq!(caller["targetId"], json!(expected));
+            }
+        };
         // Exclusion and count: of three name matches, only `local_run` calls this `run`.
         let page = incoming(&other, 6, compact);
         assert_eq!(
@@ -14390,7 +14431,7 @@ async fn incoming_calls_exclude_and_count_callers_bound_to_another_same_name_dec
         assert_eq!(page["truncated"], false, "{page}");
         let caller = &page["data"]["callers"][0];
         assert_eq!(caller["disposition"], "resolved");
-        assert_eq!(caller["targetId"], json!(other));
+        target(caller, &other);
         // Paging: the production `main` caller ranks first but is excluded, so a one-caller
         // page still holds `local_run`, and the excluded `tests/it.rs` caller after it
         // leaves nothing more: no `limit` truncation.
@@ -14427,7 +14468,7 @@ async fn incoming_calls_exclude_and_count_callers_bound_to_another_same_name_dec
         assert_eq!(page["truncationReason"], Value::Null, "{page}");
         assert_eq!(page["data"]["boundElsewhereOmitted"], 1, "{page}");
         for caller in page["data"]["callers"].as_array().unwrap() {
-            assert_eq!(caller["targetId"], json!(library), "{page}");
+            target(caller, &library);
         }
     }
     mcp.finish();
@@ -14607,6 +14648,7 @@ fn incoming_exclusion_scan_fetches_rows_lazily() {
         EvidenceResponse::take_incoming_rows_fetched_for_tests();
         let outcome = response.mcp_incoming_excluding_bound_elsewhere(
             symbol,
+            0,
             limit,
             None,
             None,
@@ -14651,7 +14693,7 @@ fn incoming_exclusion_scan_fetches_rows_lazily() {
     let response = unbound.store.evidence_response().unwrap();
     EvidenceResponse::take_incoming_rows_fetched_for_tests();
     let found = response
-        .mcp_incoming_excluding_bound_elsewhere(&library, 1, None, None, false, &mut || Ok(()))
+        .mcp_incoming_excluding_bound_elsewhere(&library, 0, 1, None, None, false, &mut || Ok(()))
         .unwrap()
         .unwrap();
     assert_eq!((found.calls.len(), found.has_more), (1, true));

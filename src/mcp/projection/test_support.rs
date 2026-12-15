@@ -184,6 +184,7 @@ pub(super) fn with_lines(result: McpOutgoing) -> McpOutgoingWithLines {
         external_omitted: None,
         external_unproven: 0,
         unmeasured: Default::default(),
+        before: None,
     }
 }
 

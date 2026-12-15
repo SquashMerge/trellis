@@ -20,7 +20,7 @@ fn caller(index: usize) -> String {
     format!("resolve_callback_variant_{index:02}")
 }
 
-async fn checkout() -> Checkout {
+pub(super) async fn checkout() -> Checkout {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("checkout");
     std::fs::create_dir_all(root.join(".git")).unwrap();

@@ -274,6 +274,7 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
             "symbolId",
             "lookupKey",
             "limit",
+            "offset",
             "semanticProducerId",
             "compact",
             "includeExternal",
@@ -291,6 +292,7 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
             "symbolId",
             "lookupKey",
             "limit",
+            "offset",
             "semanticProducerId",
             "compact",
             "includeElsewhere",
@@ -1096,7 +1098,7 @@ fn calls_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     {
         return Err(r.bad(field));
     }
-    limit(o).map_err(|code| r.coded("limit", code))
+    page(o, r)
 }
 fn call_graph_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     one_selector(o, r)?;
