@@ -152,7 +152,10 @@ impl SourceReferences {
             "reexports": reexports
                 .iter()
                 .map(|(suffix, reexport)| match reexport {
-                    super::Reexport::Proved(declarations) => json!([suffix, declarations]),
+                    super::Reexport::Proved {
+                        declarations,
+                        aliases,
+                    } => json!([suffix, declarations, aliases]),
                     super::Reexport::Bounded => json!([suffix, "bounded"]),
                 })
                 .collect::<Vec<_>>(),

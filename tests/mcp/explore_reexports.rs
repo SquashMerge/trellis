@@ -90,12 +90,12 @@ fn files() -> Vec<(&'static str, &'static str)> {
             "src/spots.rs",
             "mod types {\n    pub struct Item {\n        pub id: usize,\n    }\n}\n\
              mod funcs {\n    #[allow(non_snake_case)]\n    pub fn Item() {}\n}\n\
-             pub use types::Item;\npub use funcs::Item;\n\
-             use types::Item as Hidden;\n\
+             mod extra {\n    pub struct Private;\n}\n\
+             pub use types::Item;\npub use funcs::Item;\nuse extra::Private;\n\
              pub mod inline {\n    pub use super::types::Item as Shared;\n}\n\
-             pub fn holder(_: Hidden) {\n    #[allow(unused_imports)]\n    \
+             pub fn holder(_: Private) {\n    #[allow(unused_imports)]\n    \
              pub use crate::spots::types::Item as Inner;\n}\n\
-             pub use std::collections::BTreeMap;\npub use alloc::vec::Vec as Owned;\n",
+             pub use std::collections::BTreeMap;\npub use alloc::vec::Vec;\n",
         ),
     ]
 }
@@ -107,7 +107,9 @@ fn resolved_key(answer: &Value) -> &str {
 }
 
 /// Each benchmark spelling, a renamed re-export, a re-export in an inline module and a
-/// two-hop chain resolve to the defining declaration, with or without an explicit kind.
+/// two-hop chain resolve to the defining declaration, with or without an explicit kind. A
+/// renaming `use` is an alias declaration of its own, which the path named before (#1671);
+/// a proved re-export stands in for it, so the path still names one target.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_follows_named_pub_use_reexports() {
     let checkout = Checkout::with_files(&files()).await;
@@ -209,21 +211,30 @@ async fn explore_module_path_past_the_chain_bound_refuses_without_other_targets(
 /// Not followed, so `not_found`: the original name of a renamed re-export, a private `use`,
 /// a `pub use` in a function body, a re-export of another crate (by path or through
 /// `extern crate`), one through a `#[path]` module, and a package name as first segment.
+/// The literal file-qualified key of a renaming `use` still names its alias declaration.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_does_not_follow_other_imports() {
     let checkout = Checkout::with_files(&files()).await;
     let mut session = checkout.session(ToolSet::Explore);
     for target in [
         "semantic_import::RejoinResult",
-        "spots::Hidden",
+        "spots::Private",
         "spots::holder::Inner",
         "spots::Inner",
         "spots::BTreeMap",
-        "spots::Owned",
+        "spots::Vec",
         "semantic_batch::pathed::ViaPath",
         "srv::semantic_import::DestinationMutations",
     ] {
         let answer = session.explore(json!({"schemaVersion":1,"target":target}));
         assert_eq!(answer["error"]["code"], "not_found", "{target}: {answer}");
     }
+    let alias =
+        session.explore(json!({"schemaVersion":1,"target":"src/semantic_import.rs::Rejoined"}));
+    success(&alias);
+    assert_eq!(
+        resolved_key(&alias),
+        "src/semantic_import.rs::Rejoined",
+        "{alias}"
+    );
 }

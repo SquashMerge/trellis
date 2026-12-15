@@ -21,6 +21,13 @@ path names whatever that import binds. This works for `pub use a::B;`, for a ren
 `pub use a::B as C;` (it binds `C`, not `B`), and for each leaf of a `use` list. Only the
 name the import binds counts: through `pub use a::B as C`, the path `m::B` names nothing.
 
+A renaming `use a::B as C` is also an `alias` declaration with the key
+`<file>::C`, which #1671's module path already named. When the re-export is proved,
+its target replaces that alias declaration in the module path's matches. So `m::C`
+names `B`'s declaration, not two candidates. The file-qualified key `src/m.rs::C` still
+names the alias declaration. When the re-export isn't proved, the alias declaration
+stays, as before.
+
 An import's target is what the references core's structural Rust resolution proved for
 that import's own site. That resolution follows bounded import and re-export chains: a
 named import in the target module, a glob there, `crate::`, `self::` and `super::`
@@ -47,7 +54,8 @@ unproved never turns a lookup that resolved before this amendment into a failure
 These are still not followed, so on their own they are `not_found` with #1639's
 suggestions:
 
-- a private `use`;
+- a private `use` (a private renaming `use` still names its own alias declaration, as
+  under #1671);
 - a `use` with restricted visibility (`pub(super)`, `pub(in path)`) or a `cfg` gate;
 - a glob `pub use a::*;`, which re-exports a set of names rather than one;
 - a `use` in a function body or other block, or in an inline module some block holds;

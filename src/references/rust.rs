@@ -3479,21 +3479,17 @@ impl RustResolver<'_> {
             return None;
         }
         let mut suffix = vec![import.binding_name()?.to_owned()];
+        // A file's scope has its parent module's as its parent, so the walk stops there.
+        let file = *self.files.get(&document)?;
         let mut current = scope;
-        loop {
+        while current != file {
             let here = &self.scopes[current];
             if here.module != current {
                 return None;
             }
-            let Some(parent) = here.parent else {
-                break;
-            };
             // An inline module's directory is its parent's, then its own name.
             suffix.push(here.directory.rsplit('/').next()?.to_owned());
-            current = parent;
-        }
-        if self.files.get(&document) != Some(&current) {
-            return None;
+            current = here.parent?;
         }
         suffix.reverse();
         let unknown = names.unknown_set || names.names.values().any(|bucket| bucket.unknown);
@@ -3528,6 +3524,7 @@ impl RustResolver<'_> {
         };
         Some(ReexportSite {
             suffix: suffix.join("::"),
+            alias: import.alias.is_some().then_some((import.start, import.end)),
             resolution,
         })
     }

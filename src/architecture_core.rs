@@ -371,10 +371,7 @@ impl ArchitectureCore {
         &self,
         keys: &BTreeMap<String, std::collections::BTreeSet<String>>,
         check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<(
-        BTreeMap<DocumentKey, std::collections::BTreeSet<String>>,
-        bool,
-    )> {
+    ) -> Result<crate::references::RustReexports> {
         self.references.rust_reexports(keys, check)
     }
 

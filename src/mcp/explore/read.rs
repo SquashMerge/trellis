@@ -109,6 +109,8 @@ fn resolve(
     let wanted = |name| kind.is_none_or(|kind| kind == name);
     // A `pub use` re-export the module path names whose chain passed the resolver's bound.
     let mut bounded = false;
+    // The `use a::B as C` alias declarations a proved re-export stands for.
+    let mut aliases = BTreeMap::new();
     if wanted("symbol") {
         // Keep all literal matches, plus the proved module-path, associated-item and
         // re-export matches.
@@ -119,10 +121,12 @@ fn resolve(
                 let mut associated =
                     context.rust_associated_items(response, path, literal != path, check)?;
                 // #1712: a derived key a module's `pub use` binds names the declarations
-                // its import proved, by document and syntax ID like an associated item.
-                let (reexported, past) = context.rust_reexported(&keys, &mut *check)?;
-                bounded = past;
-                for (document, ids) in reexported {
+                // its import proved, by document and syntax ID like an associated item, in
+                // place of the alias declaration of a renaming import.
+                let reexported = context.rust_reexported(&keys, &mut *check)?;
+                bounded = reexported.bounded;
+                aliases = reexported.aliases;
+                for (document, ids) in reexported.declarations {
                     check()?;
                     associated.entry(document).or_default().extend(ids);
                 }
@@ -135,7 +139,11 @@ fn resolve(
         for found in found.symbols {
             check()?;
             let declaration = found.symbol.declaration;
-            if !seen.insert((declaration.document.clone(), declaration.syntax_id.clone())) {
+            if !seen.insert((declaration.document.clone(), declaration.syntax_id.clone()))
+                || aliases
+                    .get(&*declaration.document)
+                    .is_some_and(|ids: &BTreeSet<String>| ids.contains(&*declaration.syntax_id))
+            {
                 continue;
             }
             let key = found

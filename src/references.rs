@@ -613,6 +613,8 @@ struct SiteResolution {
 /// and what that binds.
 struct ReexportSite {
     suffix: String,
+    /// The import's range, when it renames (`as C`): its alias is a declaration too.
+    alias: Option<(usize, usize)>,
     resolution: ReexportResolution,
 }
 enum ReexportResolution {
@@ -624,13 +626,29 @@ enum ReexportResolution {
     /// Unknown for any other reason, or reaching another crate: not followed.
     Unproved,
 }
+/// What the derived keys of a Rust module path name through re-exports (#1712).
+#[derive(Default)]
+pub(crate) struct RustReexports {
+    /// The proved declarations, by document and syntax ID.
+    pub(crate) declarations: BTreeMap<DocumentKey, BTreeSet<String>>,
+    /// The alias declarations (`use a::B as C`) those stand for, by document and syntax ID:
+    /// the path names the target instead.
+    pub(crate) aliases: BTreeMap<DocumentKey, BTreeSet<String>>,
+    /// Whether one of them is past the resolver's chain bound.
+    pub(crate) bounded: bool,
+}
 /// What a Rust module's named `pub` or `pub(crate)` re-export binds (#1712), by the key it
 /// spells below its file. One that the resolver could not prove for any reason but its
 /// chain bound is not kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Reexport {
-    /// The declarations, by document and syntax ID.
-    Proved(BTreeSet<(DocumentKey, String)>),
+    /// The declarations, by document and syntax ID, and the syntax IDs of this file's alias
+    /// declarations (`use a::B as C`) they stand for: a path names the target, not the
+    /// `use` that renames it.
+    Proved {
+        declarations: BTreeSet<(DocumentKey, String)>,
+        aliases: BTreeSet<String>,
+    },
     /// The chain passed the resolver's bound: a lookup it could answer refuses.
     Bounded,
 }
@@ -1976,7 +1994,7 @@ fn file_references<'a>(
             .as_mut()
             .and_then(|resolution| resolution.reexport.take())
         {
-            record_reexport(&mut found, reexport, docs, check)?;
+            record_reexport(&mut found, reexport, source, docs, check)?;
         }
         let Some((resolution, semantic)) = charged.effective(source) else {
             continue;
@@ -2062,20 +2080,40 @@ fn file_references<'a>(
 fn record_reexport(
     found: &mut SourceReferences,
     reexport: ReexportSite,
+    source: usize,
     docs: &[&DocumentInput],
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<()> {
-    let ReexportSite { suffix, resolution } = reexport;
+    let ReexportSite {
+        suffix,
+        alias,
+        resolution,
+    } = reexport;
     let resolution = match resolution {
         ReexportResolution::Unproved => return Ok(()),
         ReexportResolution::Bounded => Reexport::Bounded,
-        ReexportResolution::Proved(declarations) => {
-            let mut proved = BTreeSet::new();
-            for (document, sid) in declarations {
+        ReexportResolution::Proved(proved) => {
+            let mut declarations = BTreeSet::new();
+            for (document, sid) in proved {
                 check()?;
-                proved.insert((docs[document].key.clone(), sid));
+                declarations.insert((docs[document].key.clone(), sid));
             }
-            Reexport::Proved(proved)
+            let mut aliases = BTreeSet::new();
+            if let Some((start, end)) = alias {
+                for declaration in &docs[source].declarations {
+                    check()?;
+                    if declaration.kind == "alias"
+                        && declaration.range.start == start
+                        && declaration.range.end == end
+                    {
+                        aliases.insert(declaration.syntax_id.clone());
+                    }
+                }
+            }
+            Reexport::Proved {
+                declarations,
+                aliases,
+            }
         }
     };
     match found.reexports.entry(suffix) {
@@ -2084,9 +2122,21 @@ fn record_reexport(
         }
         std::collections::btree_map::Entry::Occupied(mut entry) => {
             match (entry.get_mut(), resolution) {
-                (Reexport::Proved(old), Reexport::Proved(new)) => old.extend(new),
+                (
+                    Reexport::Proved {
+                        declarations,
+                        aliases,
+                    },
+                    Reexport::Proved {
+                        declarations: more,
+                        aliases: renamed,
+                    },
+                ) => {
+                    declarations.extend(more);
+                    aliases.extend(renamed);
+                }
                 (old, Reexport::Bounded) => *old = Reexport::Bounded,
-                (Reexport::Bounded, Reexport::Proved(_)) => {}
+                (Reexport::Bounded, Reexport::Proved { .. }) => {}
             }
         }
     }

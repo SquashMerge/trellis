@@ -447,16 +447,13 @@ impl ArchitectureContext {
     }
 
     /// The declarations the derived keys of a Rust module path name through `pub use`
-    /// re-exports (#1712), by document and syntax ID, and whether one of those re-exports
-    /// is past the resolver's chain bound.
+    /// re-exports (#1712), by document and syntax ID, the alias declarations they stand
+    /// for, and whether one of those re-exports is past the resolver's chain bound.
     pub(crate) fn rust_reexported(
         &self,
         keys: &BTreeMap<String, BTreeSet<String>>,
         check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<(
-        BTreeMap<crate::native_records::DocumentKey, BTreeSet<String>>,
-        bool,
-    )> {
+    ) -> Result<crate::references::RustReexports> {
         self.core.rust_reexports(keys, check)
     }
 

@@ -867,14 +867,14 @@ impl ReferenceBase {
     /// What the derived keys of a Rust module path name through re-exports (#1712): `keys`
     /// by document path, as [`super::RustCrates::module_path_keys`] derives them. For each
     /// Rust source at such a path, every re-export whose key below its file is one of them:
-    /// its proved declarations, by document, and whether any is past its chain bound.
+    /// its proved declarations, by document, the alias declarations they stand for, and
+    /// whether any is past its chain bound.
     pub(crate) fn rust_reexports(
         &self,
         keys: &BTreeMap<String, BTreeSet<String>>,
         check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<(BTreeMap<DocumentKey, BTreeSet<String>>, bool)> {
-        let mut proved: BTreeMap<DocumentKey, BTreeSet<String>> = BTreeMap::new();
-        let mut bounded = false;
+    ) -> Result<super::RustReexports> {
+        let mut found = super::RustReexports::default();
         for (identity, source) in self.identities.iter().zip(&self.sources) {
             check()?;
             let (Some(source), Some(keys)) = (source, keys.get(&identity.path)) else {
@@ -892,21 +892,36 @@ impl ReferenceBase {
                     continue;
                 };
                 match source.reexports.get(suffix) {
-                    Some(Reexport::Proved(declarations)) => {
+                    Some(Reexport::Proved {
+                        declarations,
+                        aliases,
+                    }) => {
                         for (document, sid) in declarations {
                             check()?;
-                            proved
+                            found
+                                .declarations
                                 .entry(document.clone())
                                 .or_default()
                                 .insert(sid.clone());
                         }
+                        if !aliases.is_empty() {
+                            found
+                                .aliases
+                                .entry(DocumentKey {
+                                    source_set_id: identity.source_set_id.clone(),
+                                    language: identity.language.clone(),
+                                    path: identity.path.clone(),
+                                })
+                                .or_default()
+                                .extend(aliases.iter().cloned());
+                        }
                     }
-                    Some(Reexport::Bounded) => bounded = true,
+                    Some(Reexport::Bounded) => found.bounded = true,
                     None => {}
                 }
             }
         }
-        Ok((proved, bounded))
+        Ok(found)
     }
     pub(crate) fn rust_catalog_digest(&self) -> [u8; 32] {
         self.rust_catalog_digest
