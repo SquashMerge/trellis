@@ -16,4 +16,4 @@ The wait to acquire both permits is still limited to **10 seconds** from receipt
 - Relay outstanding-call limit: `Too many outstanding tool calls on this connection (limit 40)`
 - Expired wait: `Tool call exceeded the admission queue wait (limit 10 seconds)`
 
-Workspace Describe and its full output schema report the new per-connection concurrency limit of eight. `toolVersion` is **71**. Non-call limits are unchanged.
+Workspace Describe and its full output schema report the new per-connection concurrency limit of eight. `toolVersion` is **69**. Non-call limits are unchanged.
