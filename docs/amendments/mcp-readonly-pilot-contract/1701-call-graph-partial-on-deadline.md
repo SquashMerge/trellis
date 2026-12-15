@@ -6,7 +6,7 @@
 - **Ratification:** proposed, for ratification under the supervisor's delegation
 - **Amends:** [`trellis_call_graph` (#40)](../../mcp-readonly-pilot-contract.md#trellis_call_graph-40), [#1674 The summary](1674-answer-completeness.md#the-summary)
 
-`toolVersion` is **67** (previously 66, #1674).
+`toolVersion` is **68** (previously 67, #1703 by #1707).
 
 In the 2026-12-14 benchmark, a depth-1 caller graph of a declaration with 233 callers failed
 `deadline_exceeded` every time, while `trellis_incoming_calls` answered the same question in

@@ -789,7 +789,7 @@ fn resource_work_past_its_budget_is_a_typed_refusal() {
             &config,
             &base,
             &interfaces,
-            false,
+            None,
             &[],
             &mut instances,
             &mut tests,
@@ -819,17 +819,9 @@ fn declaration_groups_count_endpoint_calls_beyond_the_resource_sample() {
     );
     let shot = snapshot(&[("srv/app.js", SERVER), ("web/a.js", &source)]);
     let config = parse(&centralize("file", "any")).unwrap();
-    let refs = crate::rules::project_for_rules(
-        &[&config],
-        &shot,
-        &[],
-        None,
-        None,
-        &[],
-        crate::references::COMPLETE_EVIDENCE,
-        &mut || Ok(()),
-    )
-    .unwrap();
+    let refs =
+        crate::rules::project_for_rules(&[&config], &shot, &[], None, None, &[], 5, &mut || Ok(()))
+            .unwrap();
     let evaluated = crate::rules::evaluate(&config, &shot, &refs, &[], &mut || Ok(())).unwrap();
     let row = evaluated["instances"]
         .as_array()
@@ -837,16 +829,25 @@ fn declaration_groups_count_endpoint_calls_beyond_the_resource_sample() {
         .iter()
         .find(|row| row["rule"] == "one-owner")
         .unwrap();
-    let mut explained = crate::rules::explain(
-        evaluated.clone(),
-        "one-owner",
-        &row["target"],
-        Some(&row["destination"]),
-        &mut || Ok(()),
-    )
-    .unwrap();
-    crate::rules::group_declarations(&mut explained, &shot, 0, None, &mut || Ok(())).unwrap();
+    let args =
+        json!({"rule":"one-owner", "target":row["target"], "destination":row["destination"]});
+    let doc = shot.documents.iter().find(|doc| doc.key.path == "web/a.js");
+    let mut grouping = crate::rules::ExplanationGroups::new(&args, doc, 50_000);
+    let grouped =
+        crate::rules::evaluate_with_groups(&config, &shot, &refs, &[], &mut grouping, &mut || {
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(grouped, evaluated);
+    let explained = grouping.explain(grouped, None, &mut || Ok(())).unwrap();
     let summary = &explained["instances"][0]["declarationGroups"];
+    assert_eq!(
+        explained["instances"][0]["evidence"]
+            .as_array()
+            .unwrap()
+            .len(),
+        EVIDENCE
+    );
     assert_eq!(summary["referenceCount"], 65);
     assert_eq!(summary["totalGroups"], 1);
     assert_eq!(summary["groups"][0]["declaration"]["name"], "load");

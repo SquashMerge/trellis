@@ -484,6 +484,55 @@ fn per_path_counts_are_exact_past_the_sample() {
 }
 
 #[test]
+fn declaration_groups_follow_the_winning_path_class() {
+    let path = "src/domain/io.rs";
+    let glob = "use std::*;\n";
+    let matched = format!(
+        "{glob}pub fn unrelated() {{ std::io::stdin(); }}\npub fn read() {{ {} }}\n",
+        "std::fs::read(\"x\");".repeat(65)
+    );
+    let config = parse(&format!("{LAYERS}{NO_IO}")).unwrap();
+    for (text, status, owner, kind, total) in [
+        (glob, "unknown", Value::Null, "import", 1),
+        (matched.as_str(), "deviates", json!("read"), "call", 65),
+    ] {
+        let shot = crate_with(&[("io", text)], &[]);
+        let refs = project_for_rules_with_groups(
+            &[&config],
+            &shot,
+            &[],
+            None,
+            None,
+            &[],
+            5,
+            Some(path),
+            &mut || Ok(()),
+        )
+        .unwrap();
+        let plain = evaluate(&config, &shot, &refs, &[], &mut || Ok(())).unwrap();
+        let expected = row(&plain, RULE, path, "std");
+        let args =
+            json!({"rule":RULE,"target":expected["target"],"destination":expected["destination"]});
+        let doc = shot.documents.iter().find(|doc| doc.key.path == path);
+        let mut grouping = ExplanationGroups::new(&args, doc, 100_000);
+        let grouped =
+            evaluate_with_groups(&config, &shot, &refs, &[], &mut grouping, &mut || Ok(()))
+                .unwrap();
+        assert_eq!(grouped, plain);
+        let explained = grouping.explain(grouped, None, &mut || Ok(())).unwrap();
+        let row = &explained["instances"][0];
+        assert_eq!(row["status"], status);
+        assert_eq!(row["referenceCount"], total);
+        let summary = &row["declarationGroups"];
+        assert_eq!(summary["referenceCount"], total);
+        assert_eq!(summary["totalGroups"], 1);
+        assert_eq!(summary["groups"][0]["declaration"]["name"], owner);
+        assert_eq!(summary["groups"][0]["referenceCount"], total);
+        assert_eq!(summary["groups"][0]["kindCounts"][kind], total);
+    }
+}
+
+#[test]
 fn each_invalid_path_fails_at_its_key() {
     let rule = |select: &str, mode: &str| {
         format!("{LAYERS}[[access_rules]]\nid='a'\nselect=[{select}]\n{mode}\n")

@@ -78,6 +78,7 @@ impl SourceReferences {
             reading,
             edges,
             unresolved,
+            unresolved_owners,
             proof,
             packages,
             coverage,
@@ -92,6 +93,7 @@ impl SourceReferences {
                     semantic,
                     membership,
                     kinds,
+                    owners,
                     calls,
                     others,
                     call_facts,
@@ -111,15 +113,16 @@ impl SourceReferences {
                     "semantic": semantic,
                     "membership": membership,
                     "kinds": kinds,
+                    "owners": owners.canonical(),
                     "calls": calls.iter().map(Site::canonical).collect::<Vec<_>>(),
                     "others": others.iter().map(Site::canonical).collect::<Vec<_>>(),
                     "witnesses": witnesses.iter().map(Site::canonical).collect::<Vec<_>>(),
                     "callFacts": call_facts.iter().map(|fact| {
                         json!([fact.owner, fact.target.as_ref().map(|(key, sid)| json!([key, sid.as_ref()])),
-                            fact.anonymous, fact.ordinal])
+                            fact.anonymous, fact.ordinal, fact.attribution])
                     }).collect::<Vec<_>>(),
                     "paths": paths.iter().map(|(path, tally)| {
-                        json!([path.segments, path.star, tally.count, tally.kinds])
+                        json!([path.segments, path.star, tally.count, tally.kinds, tally.owners.canonical()])
                     }).collect::<Vec<_>>(),
                 })
             })
@@ -131,6 +134,10 @@ impl SourceReferences {
             "unresolved": unresolved
                 .iter()
                 .map(|(site, reason)| json!([site.canonical(), reason]))
+                .collect::<Vec<_>>(),
+            "unresolvedOwners": unresolved_owners
+                .iter()
+                .map(|((test, gates), owners)| json!([test, gates, owners.canonical()]))
                 .collect::<Vec<_>>(),
             "proof": proof,
             "membership": packages,
@@ -159,9 +166,8 @@ fn coverage_row(row: &SiteCoverage) -> Value {
 impl Site {
     /// The serialized site and the fields its JSON skips.
     fn canonical(&self) -> Value {
-        // Exhaustive, so a new field fails to compile until it is compared: the JSON carries
-        // every field but `gates`, `ordinal` and the metadata's stored basis, which are added
-        // here.
+        // Exhaustive, so a new field fails to compile until it is compared. Add the
+        // fields skipped by the public JSON, and the metadata's stored basis, here.
         let Self {
             owner_syntax_id: _,
             role: _,
@@ -181,6 +187,7 @@ impl Site {
             gates,
             ordinal,
             owner_index,
+            attribution,
             anonymous,
             target_declaration,
             item,
@@ -189,6 +196,7 @@ impl Site {
         value["gates"] = json!(gates);
         value["ordinal"] = json!(ordinal);
         value["ownerIndex"] = json!(owner_index);
+        value["attribution"] = json!(attribution);
         value["anonymous"] = json!(anonymous);
         value["targetDeclaration"] = json!(
             target_declaration
@@ -198,5 +206,11 @@ impl Site {
         value["item"] = json!(item.as_ref().map(|path| json!([path.segments, path.star])));
         value["basis"] = json!(semantic_metadata.basis_fields().map(|(basis, _)| basis));
         value
+    }
+}
+
+impl super::OwnerCounts {
+    fn canonical(&self) -> Value {
+        json!([self.lookup_work, self.kinds.iter().collect::<Vec<_>>()])
     }
 }
