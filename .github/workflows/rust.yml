@@ -98,8 +98,16 @@ jobs:
       # in its own target directory under the OS temp dir; the checks job
       # caches it with the workspace's dependencies.
       - name: Locate composition helper target
+        # On the self-hosted runner the OS temp directory is per job, so the
+        # helper would build cold every run (and overrun the cohort test's
+        # 180 s generator backstop under load); keep it in a persistent,
+        # runner-pruned target directory there instead.
         run: |
-          target=$(node -p 'require("node:path").join(require("node:os").tmpdir(), "trellis-synthetic-composition-cargo-target")')
+          if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
+            target="$HOME/ci-targets/trellis/composition"
+          else
+            target=$(node -p 'require("node:path").join(require("node:os").tmpdir(), "trellis-synthetic-composition-cargo-target")')
+          fi
           echo "COMPOSITION_TARGET=$target" >> "$GITHUB_ENV"
           echo "TRELLIS_COMPOSITION_TARGET=$target" >> "$GITHUB_ENV"
       # verify runs the Rust tests with nextest (one process per test).
