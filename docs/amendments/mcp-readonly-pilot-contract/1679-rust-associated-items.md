@@ -3,7 +3,7 @@
 - **Issue:** [#1679](https://github.com/SquashMerge/trellis/issues/1679)
 - **Owner ruling:** [#1679](https://github.com/SquashMerge/trellis/issues/1679) selects option A: reuse the Rust producer's impl self-type proof.
 - **Date:** 2026-12-13
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-15 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's #1679 option A ruling, resolving a Rust `Type::item` or `Trait::item` path through same-crate inherent impls with a proven binding or trait-declared items, with cfg variants returned as candidates, trait impls not followed and no lexical fallback, as confirmed in the supervisor's source review.
 - **Amends:** [#1671 Rust module paths](1671-lookup-text-module-paths.md#rust-module-paths)
 
 In addition to [#1671's module paths](1671-lookup-text-module-paths.md#rust-module-paths),
