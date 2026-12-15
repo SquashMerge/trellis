@@ -142,7 +142,7 @@ fn declaration_grouping_uses_complete_indexed_evidence_and_preserves_default() {
 }
 
 #[test]
-fn grouped_explain_attributes_test_path_import_to_the_file() {
+fn grouped_explain_attributes_test_path_import_to_its_mod_declaration() {
     use serde_json::json;
 
     let state = tempfile::tempdir().unwrap();
@@ -196,16 +196,26 @@ fn grouped_explain_attributes_test_path_import_to_the_file() {
         )
         .unwrap();
     let row = &grouped["testOnly"][0];
-    assert_eq!(
-        row["evidence"][0]["range"],
-        json!({"start":0,"end":attribute.len()})
-    );
+    // The published range and lines stay the attribute's.
+    let evidence = &row["evidence"][0];
+    assert_eq!(evidence["range"], json!({"start":0,"end":attribute.len()}));
+    assert_eq!(evidence["lines"], json!({"start":1,"end":1}));
     let groups = &row["declarationGroups"];
     assert_eq!(groups["totalGroups"], 1);
     assert_eq!(groups["referenceCount"], 1);
     let group = &groups["groups"][0];
-    assert_eq!(group["attribution"], "file");
-    assert_eq!(group["declaration"], serde_json::Value::Null);
+    // #1703: the group is the `mod` declaration, the evidence's public owner.
+    assert_eq!(group["attribution"], "declaration");
+    let mod_start = attribute.len() + "\n#[cfg(test)]\n".len();
+    assert_eq!(
+        group["declaration"]["range"],
+        json!({"start":mod_start,"end":mod_start + "mod helpers;".len()})
+    );
+    assert_eq!(group["declaration"]["name"], "helpers");
+    assert_eq!(
+        group["declaration"]["syntaxId"],
+        evidence["owner"]["syntaxId"]
+    );
     assert_eq!(group["document"]["path"], source);
     assert_eq!(
         group["kindCounts"],
