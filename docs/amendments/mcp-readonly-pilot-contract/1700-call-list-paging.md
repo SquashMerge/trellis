@@ -110,9 +110,10 @@ built by the same code.
 - **Unchanged.** Compact rows still carry no name hints and no site labels (#944).
   Everything else that #528, #944 and #1674 keep in compact data stays.
 
-`compact:false` answers are unchanged, apart from the new `data.page`. On #1672's
-60-caller fixture a compact incoming row is about 100 bytes, against about 640 in the
-benchmark.
+`compact:false` answers are unchanged, apart from the new `data.page`. On an index of
+this repository, a `limit:50` compact page of `src/mcp/tools.rs::failure`'s callers went
+from 608 to 137 bytes per row (37,093 to 9,535 bytes per response), the same rows as the
+Explore callers section.
 
 ## Catalog
 
