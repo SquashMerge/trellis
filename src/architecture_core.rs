@@ -356,8 +356,8 @@ impl ArchitectureCore {
             && self.dependencies.order.len() == self.dependencies.documents.len()
     }
 
-    pub(crate) fn document_keys(&self) -> Vec<DocumentKey> {
-        self.dependencies.order.to_vec()
+    pub(crate) fn document_keys(&self) -> &[DocumentKey] {
+        &self.dependencies.order
     }
 
     /// Every Rust document's proved crate root (#1274), for Rust module paths (#1671).

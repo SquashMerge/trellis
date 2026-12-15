@@ -1,5 +1,5 @@
-//! The inheritance exemption of `within` access rules (#1266): every call site is judged,
-//! exempt (a call to a member of a type in its caller's supertype closure) or unproven.
+//! Proof of Rust impl self types, and the inheritance exemption of `within` access rules
+//! (#1266): every call site is judged, exempt or unproven.
 use super::{parse_bases, visit_typed};
 use crate::native_evidence::Declaration;
 use crate::references::{
@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A type: its document's index in the snapshot and its declaration's index there.
-type TypeId = (u32, u32);
+pub(crate) type TypeId = (u32, u32);
 /// A byte range of a syntax leaf.
 type Leaf = (usize, usize);
 
@@ -169,18 +169,34 @@ enum Headers {
     None,
     /// The native base count of each type, `None` when its syntax is unknown.
     Bases(BTreeMap<u32, Option<usize>>),
-    /// Each Rust impl's self type and trait (`None` inherent, `Some(None)` a shape with no
-    /// one name), and each Rust trait's bound name leaves (`None` when unknown).
-    Rust {
-        impls: Vec<(u32, SelfType, Option<Option<Leaf>>)>,
-        traits: Vec<(u32, Option<Vec<Option<Leaf>>>)>,
-        /// Each type's number of generic parameters, when its syntax is known.
-        parameters: Vec<(u32, usize)>,
-    },
+    Rust(RustHeaders),
+}
+
+pub(crate) struct ImplHeader {
+    pub(crate) declaration: u32,
+    self_type: SelfType,
+    /// `None` for an inherent impl; `Some(None)` for a trait with no usable name leaf.
+    trait_leaf: Option<Option<Leaf>>,
+}
+
+impl ImplHeader {
+    pub(crate) fn is_inherent(&self) -> bool {
+        self.trait_leaf.is_none()
+    }
+}
+
+pub(crate) struct RustHeaders {
+    pub(crate) impls: Vec<ImplHeader>,
+    /// Each Rust trait's bound name leaves (`None` when the syntax is unknown).
+    pub(crate) traits: Vec<(u32, Option<Vec<Option<Leaf>>>)>,
+    /// Each type's number of generic parameters, when its syntax is known.
+    pub(crate) parameters: Vec<(u32, usize)>,
+    /// The requested associated item's direct syntax ranges by trait or impl.
+    pub(crate) members: BTreeMap<u32, Vec<Leaf>>,
 }
 
 /// Selected producer evidence that is current: not absent, and not a historical projection.
-fn usable(doc: &DocumentInput) -> bool {
+pub(crate) fn usable(doc: &DocumentInput) -> bool {
     doc.semantic.producer_id.is_some() && doc.semantic.projection.is_none()
 }
 
@@ -218,7 +234,11 @@ fn type_parameters<'s>(impl_node: tree_sitter::Node<'_>, source: &'s str) -> BTr
     names
 }
 
-fn self_type(impl_node: tree_sitter::Node<'_>, source: &str) -> SelfType {
+fn self_type(
+    impl_node: tree_sitter::Node<'_>,
+    source: &str,
+    anonymous_lifetimes: bool,
+) -> SelfType {
     let Some(node) = impl_node.child_by_field_name("type") else {
         return SelfType::Open;
     };
@@ -233,7 +253,10 @@ fn self_type(impl_node: tree_sitter::Node<'_>, source: &str) -> SelfType {
         return SelfType::Open;
     }
     name_leaf(node).map_or(SelfType::Open, |leaf| {
-        SelfType::Leaf(leaf, arguments(impl_node, node, source))
+        SelfType::Leaf(
+            leaf,
+            arguments(impl_node, node, source, anonymous_lifetimes),
+        )
     })
 }
 
@@ -242,6 +265,7 @@ fn arguments(
     impl_node: tree_sitter::Node<'_>,
     node: tree_sitter::Node<'_>,
     source: &str,
+    anonymous_lifetimes: bool,
 ) -> Arguments {
     let mut cursor = impl_node.walk();
     if impl_node
@@ -281,14 +305,20 @@ fn arguments(
     }
     let mut seen = BTreeSet::new();
     let mut cursor = arguments.walk();
+    let mut anonymous = 0;
     let all_free = arguments.named_children(&mut cursor).all(|argument| {
+        let name = source.get(argument.byte_range());
+        if anonymous_lifetimes && argument.kind() == "lifetime" && name == Some("'_") {
+            // Each placeholder is a separate anonymous lifetime, as in
+            // `impl Enrichment<'_, '_>`. Rules retain their existing named-parameter test.
+            anonymous += 1;
+            return true;
+        }
         matches!(argument.kind(), "type_identifier" | "lifetime")
-            && source
-                .get(argument.byte_range())
-                .is_some_and(|name| free.contains(name) && seen.insert(name))
+            && name.is_some_and(|name| free.contains(name) && seen.insert(name))
     });
     if all_free {
-        Arguments::Parameters(seen.len())
+        Arguments::Parameters(seen.len() + anonymous)
     } else {
         Arguments::Specific
     }
@@ -340,36 +370,85 @@ fn headers(
         }
         return Ok(Headers::Bases(counts));
     }
+    Ok(Headers::Rust(rust_headers(doc, &index, None, check)?))
+}
+
+/// Match measured Rust declarations to their bounded syntax. Rules use nominal types;
+/// Explore also admits actual type aliases (but not `use ... as ...` bindings).
+pub(crate) fn rust_headers(
+    doc: &DocumentInput,
+    index: &BTreeMap<&str, u32>,
+    member_name: Option<&str>,
+    check: &mut (impl FnMut() -> Result<()> + Send),
+) -> Result<RustHeaders> {
     let mut impls = Vec::new();
     let mut traits = Vec::new();
     let mut parameters = Vec::new();
-    visit_typed(doc, check, &mut |d: &Declaration, node, source| {
-        let Some(&i) = index.get(d.syntax_id.as_str()) else {
-            return Ok(());
-        };
-        if let ("type", Some(node)) = (d.kind.as_str(), node) {
-            parameters.push((i, generic_parameters(node)));
-        }
-        match (d.kind.as_str(), node) {
-            ("implementation", Some(node)) => impls.push((
-                i,
-                self_type(node, source),
-                node.child_by_field_name("trait").map(name_leaf),
-            )),
-            ("implementation", None) => impls.push((i, SelfType::Open, Some(None))),
-            ("type", Some(node)) if node.kind() == "trait_item" => {
-                traits.push((i, Some(trait_bounds(node, source))));
+    let mut members = BTreeMap::new();
+    visit_typed(
+        doc,
+        member_name.is_some(),
+        check,
+        &mut |d: &Declaration, node, source| {
+            let Some(&i) = index.get(d.syntax_id.as_str()) else {
+                return Ok(());
+            };
+            if let Some(node) = node
+                && (d.kind == "type" || (member_name.is_some() && node.kind() == "type_item"))
+            {
+                parameters.push((i, generic_parameters(node)));
             }
-            // A Rust type whose syntax is unknown may be a trait with unknown bounds.
-            ("type", None) => traits.push((i, None)),
-            _ => {}
-        }
-        Ok(())
-    })?;
-    Ok(Headers::Rust {
+            if let Some((node, name)) = node.zip(member_name)
+                && matches!(node.kind(), "trait_item" | "impl_item")
+                && let Some(body) = node.child_by_field_name("body")
+            {
+                let mut cursor = body.walk();
+                let found: Vec<_> = body
+                    .named_children(&mut cursor)
+                    .filter(|member| {
+                        matches!(
+                            member.kind(),
+                            "function_item"
+                                | "function_signature_item"
+                                | "const_item"
+                                | "type_item"
+                                | "associated_type"
+                        ) && member
+                            .child_by_field_name("name")
+                            .is_some_and(|leaf| source.get(leaf.byte_range()) == Some(name))
+                    })
+                    .map(|member| (member.start_byte(), member.end_byte()))
+                    .collect();
+                if !found.is_empty() {
+                    members.insert(i, found);
+                }
+            }
+            match (d.kind.as_str(), node) {
+                ("implementation", Some(node)) => impls.push(ImplHeader {
+                    declaration: i,
+                    self_type: self_type(node, source, member_name.is_some()),
+                    trait_leaf: node.child_by_field_name("trait").map(name_leaf),
+                }),
+                ("implementation", None) => impls.push(ImplHeader {
+                    declaration: i,
+                    self_type: SelfType::Open,
+                    trait_leaf: Some(None),
+                }),
+                ("type", Some(node)) if node.kind() == "trait_item" => {
+                    traits.push((i, Some(trait_bounds(node, source))));
+                }
+                // A Rust type whose syntax is unknown may be a trait with unknown bounds.
+                ("type", None) => traits.push((i, None)),
+                _ => {}
+            }
+            Ok(())
+        },
+    )?;
+    Ok(RustHeaders {
         impls,
         traits,
         parameters,
+        members,
     })
 }
 
@@ -417,6 +496,79 @@ enum Resolved {
     Type(TypeId),
     External,
     Missing,
+}
+
+/// Type-role bindings by exact leaf range. Conflicting outcomes prove neither target.
+pub(crate) struct TypeBindings<'a>(BTreeMap<Leaf, Option<&'a SemanticOutcome>>);
+
+impl<'a> TypeBindings<'a> {
+    pub(crate) fn new(doc: &'a DocumentInput) -> Self {
+        let mut leaves: BTreeMap<Leaf, Option<&SemanticOutcome>> = BTreeMap::new();
+        for anchor in doc.semantic.anchors.iter().filter(|a| a.type_role) {
+            let leaf = (anchor.range.start, anchor.range.end);
+            leaves
+                .entry(leaf)
+                .and_modify(|seen| {
+                    if seen.is_some_and(|seen| !same_outcome(seen, &anchor.outcome)) {
+                        *seen = None;
+                    }
+                })
+                .or_insert(Some(&anchor.outcome));
+        }
+        Self(leaves)
+    }
+
+    fn resolve(&self, leaf: Leaf, type_id: &impl Fn(usize, &str) -> Option<TypeId>) -> Resolved {
+        match self.0.get(&leaf).copied().flatten() {
+            Some(SemanticOutcome::Internal(target, sid)) => {
+                type_id(*target, sid).map_or(Resolved::Missing, Resolved::Type)
+            }
+            Some(SemanticOutcome::External) => Resolved::External,
+            _ => Resolved::Missing,
+        }
+    }
+
+    /// An inherent impl's owner, or no proof. The callers supply the set of eligible type
+    /// declarations, including the number of generic parameters proved for each.
+    pub(crate) fn impl_self(
+        &self,
+        header: &ImplHeader,
+        type_id: &impl Fn(usize, &str) -> Option<TypeId>,
+        parameters: &BTreeMap<TypeId, usize>,
+    ) -> Option<TypeId> {
+        let (id, applies_to_all) = self.prove_impl_self(header, type_id, parameters);
+        id.ok().flatten().filter(|_| applies_to_all)
+    }
+
+    /// Rules also need the distinction between an unproved binding, an external self type,
+    /// and an impl for only some instantiations (which leaves a type's closure incomplete).
+    fn prove_impl_self(
+        &self,
+        header: &ImplHeader,
+        type_id: &impl Fn(usize, &str) -> Option<TypeId>,
+        parameters: &BTreeMap<TypeId, usize>,
+    ) -> (Result<Option<TypeId>, ()>, bool) {
+        let self_id = match header.self_type {
+            SelfType::Leaf(leaf, _) => match self.resolve(leaf, type_id) {
+                Resolved::Type(t) => Ok(Some(t)),
+                Resolved::External => Ok(None),
+                Resolved::Missing => Err(()),
+            },
+            SelfType::Primitive => Ok(None),
+            SelfType::Open => Err(()),
+        };
+        // The impl applies to every instantiation only when its arguments name each of
+        // the type's parameters (#1474 review).
+        let applies_to_all = match (&header.self_type, self_id) {
+            (SelfType::Leaf(_, arguments), Ok(Some(x))) => match (arguments, parameters.get(&x)) {
+                (Arguments::Bare, Some(0)) => true,
+                (Arguments::Parameters(n), Some(declared)) => n == declared,
+                _ => false,
+            },
+            _ => false,
+        };
+        (self_id, applies_to_all)
+    }
 }
 
 /// Builds the oracle from every document of `snapshot`, charging `work`.
@@ -481,10 +633,10 @@ pub(super) fn build(
     // Every Rust type's number of generic parameters, before any impl is read.
     let mut parameters: BTreeMap<TypeId, usize> = BTreeMap::new();
     for (index, headers) in headers.iter().enumerate() {
-        if let Headers::Rust {
+        if let Headers::Rust(RustHeaders {
             parameters: declared,
             ..
-        } = headers
+        }) = headers
         {
             let doc_id = u32::try_from(index).context("bounded_work: access rule documents")?;
             parameters.extend(
@@ -537,60 +689,21 @@ pub(super) fn build(
                     }
                 }
             }
-            Headers::Rust { impls, traits, .. } => {
+            Headers::Rust(RustHeaders { impls, traits, .. }) => {
                 charge(doc.semantic.anchors.len() + impls.len() + traits.len())?;
-                // Type-role bindings by their exact leaf range.
-                let mut leaves: BTreeMap<Leaf, Option<&SemanticOutcome>> = BTreeMap::new();
-                for anchor in doc.semantic.anchors.iter().filter(|a| a.type_role) {
-                    let leaf = (anchor.range.start, anchor.range.end);
-                    leaves
-                        .entry(leaf)
-                        .and_modify(|seen| {
-                            if seen.is_some_and(|seen| !same_outcome(seen, &anchor.outcome)) {
-                                *seen = None;
-                            }
-                        })
-                        .or_insert(Some(&anchor.outcome));
-                }
-                let resolve = |leaf: Leaf| match leaves.get(&leaf).copied().flatten() {
-                    Some(SemanticOutcome::Internal(target, sid)) => {
-                        match id(*target, sid).filter(|&t| is_type(t)) {
-                            Some(t) => Resolved::Type(t),
-                            None => Resolved::Missing,
-                        }
-                    }
-                    Some(SemanticOutcome::External) => Resolved::External,
-                    _ => Resolved::Missing,
-                };
-                for (decl, self_type, trait_leaf) in impls {
-                    let self_id = match self_type {
-                        SelfType::Leaf(leaf, _) => match resolve(*leaf) {
-                            Resolved::Type(t) => Ok(Some(t)),
-                            Resolved::External => Ok(None),
-                            Resolved::Missing => Err(()),
-                        },
-                        SelfType::Primitive => Ok(None),
-                        SelfType::Open => Err(()),
-                    };
-                    // The impl applies to every instantiation of its self type only when its
-                    // arguments name each of the type's parameters (#1474 review).
-                    let applies_to_all = match (self_type, self_id) {
-                        (SelfType::Leaf(_, arguments), Ok(Some(x))) => {
-                            match (arguments, parameters.get(&x)) {
-                                (Arguments::Bare, Some(0)) => true,
-                                (Arguments::Parameters(n), Some(declared)) => n == declared,
-                                _ => false,
-                            }
-                        }
-                        _ => false,
-                    };
+                let bindings = TypeBindings::new(doc);
+                let type_id = |target, sid: &str| id(target, sid).filter(|&t| is_type(t));
+                let resolve = |leaf: Leaf| bindings.resolve(leaf, &type_id);
+                for header in impls {
+                    let (self_id, applies_to_all) =
+                        bindings.prove_impl_self(header, &type_id, &parameters);
                     // Members of an impl for only some instantiations belong to no proved
                     // type: their calls and callers are unproven, never the type's own.
                     impl_selves.insert(
-                        (doc_id, *decl),
+                        (doc_id, header.declaration),
                         self_id.ok().flatten().filter(|_| applies_to_all),
                     );
-                    let Some(trait_leaf) = trait_leaf else {
+                    let Some(trait_leaf) = header.trait_leaf else {
                         continue;
                     };
                     let trait_id = match trait_leaf.map(resolve) {

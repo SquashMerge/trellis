@@ -2314,12 +2314,15 @@ fn architecture_semantic_within(
     .map(|_| ())
 }
 
-pub(crate) enum ArchitectureSemanticSources {
+pub(crate) enum ArchitectureSemanticSources<'a> {
     All,
     Sources {
         keys: BTreeSet<DocumentKey>,
         retained: BTreeMap<DocumentKey, crate::architecture_identity::SemanticReadCounts>,
     },
+    /// Explore needs only current type-role references. Outcomes still address the core's
+    /// full inventory (including endpoints whose source is not needed by this lookup).
+    CurrentTypeReferences(&'a [DocumentKey]),
 }
 
 #[derive(Default, serde::Serialize)]
@@ -2333,7 +2336,7 @@ pub(crate) fn architecture_semantic_for_sources(
     db: &Connection,
     revision_key: &str,
     documents: &mut [crate::architecture_inputs::DocumentInput],
-    selection: ArchitectureSemanticSources,
+    selection: ArchitectureSemanticSources<'_>,
     check: &mut impl FnMut() -> Result<()>,
     metadata_limit: usize,
 ) -> Result<ArchitectureSemanticCounts> {
@@ -2364,13 +2367,26 @@ pub(crate) fn architecture_semantic_for_sources(
     );
     // Snapshot documents by language, then path.
     // A revision has one source set; its documents are keyed by language and path.
-    let mut index: HashMap<String, HashMap<String, usize>> = HashMap::new();
-    for (i, doc) in documents.iter().enumerate() {
+    let type_references_only = matches!(
+        selection,
+        ArchitectureSemanticSources::CurrentTypeReferences(_)
+    );
+    let inventory: std::borrow::Cow<'_, [DocumentKey]> = match &selection {
+        ArchitectureSemanticSources::CurrentTypeReferences(inventory) => {
+            std::borrow::Cow::Borrowed(inventory)
+        }
+        _ => std::borrow::Cow::Owned(documents.iter().map(|doc| doc.key.clone()).collect()),
+    };
+    let mut index: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
+    for (i, key) in inventory.iter().enumerate() {
+        if type_references_only {
+            check()?;
+        }
         ensure!(
             index
-                .entry(doc.key.language.clone())
+                .entry(&key.language)
                 .or_default()
-                .insert(doc.key.path.clone(), i)
+                .insert(&key.path, i)
                 .is_none(),
             SelectedIntegrity("duplicate architecture document".into())
         );
@@ -2478,11 +2494,10 @@ pub(crate) fn architecture_semantic_for_sources(
     let mut tuples = Vec::new();
     for (i, doc) in documents.iter_mut().enumerate() {
         match &selection {
-            ArchitectureSemanticSources::All => {}
             ArchitectureSemanticSources::Sources { keys, .. } if !keys.contains(&doc.key) => {
                 continue;
             }
-            ArchitectureSemanticSources::Sources { .. } => {}
+            _ => {}
         }
         let Some(producer) = defaults.producer(&doc.key.language) else {
             continue;
@@ -2496,6 +2511,9 @@ pub(crate) fn architecture_semantic_for_sources(
             &doc.key.path,
         )?;
         doc.semantic.projection = projection.clone();
+        if type_references_only && projection.is_some() {
+            continue;
+        }
         // Pending still selects the producer, but publishes no semantic rows.
         doc.semantic.producer_id = Some(producer.to_owned());
         if projection
@@ -2692,18 +2710,20 @@ pub(crate) fn architecture_semantic_for_sources(
          LEFT JOIN semantic_raw_proofs r ON r.capture_id=p.capture_id AND r.proof_id=p.derived_from_provenance_id
          LEFT JOIN semantic_coverage_freshness f ON f.revision_id=?5 AND f.tuple_id=?7 AND f.basis_id=p.basis_id
          WHERE b.payload_id=?1 AND b.call_id IS NOT NULL AND (?4 OR f.basis_id IS NULL OR f.freshness<>'stale')
-           AND b.join_document_language=?2 AND b.join_document_path=?3",
+            AND b.join_document_language=?2 AND b.join_document_path=?3 AND NOT ?8",
     )?;
     let mut references = db.prepare_cached(
         "SELECT r.start_byte,r.end_byte,r.resolution,r.declared_internal_syntax_id,
                 r.declared_internal_language,r.declared_internal_path,r.provenance_ordinal,
-                EXISTS(SELECT 1 FROM semantic_reference_roles o
-                       WHERE o.payload_id=r.payload_id AND o.reference_id=r.reference_id AND o.role='type'),r.reference_id,p.basis_id,r.declared_kind
+                 EXISTS(SELECT 1 FROM semantic_reference_roles o
+                        WHERE o.payload_id=r.payload_id AND o.reference_id=r.reference_id AND o.role='type') AS type_role,
+                 r.reference_id,p.basis_id,r.declared_kind
          FROM semantic_references r
          JOIN semantic_provenance p ON p.payload_id=r.payload_id AND p.ordinal=r.provenance_ordinal
          LEFT JOIN semantic_coverage_freshness f ON f.revision_id=?3 AND f.tuple_id=?4 AND f.basis_id=p.basis_id
          WHERE r.payload_id=?1 AND r.site='use' AND (?2 OR f.basis_id IS NULL OR f.freshness<>'stale')
-           AND (?2 OR (r.resolution='resolved' AND r.declared_kind='internal') OR r.resolution='external')",
+            AND (?2 OR (r.resolution='resolved' AND r.declared_kind='internal') OR r.resolution='external')
+            AND (NOT ?5 OR type_role)",
     )?;
     let mut relationships = db.prepare_cached(
         "SELECT t.kind,t.source_internal_syntax_id,t.target_kind,t.target_internal_syntax_id,
@@ -2715,7 +2735,7 @@ pub(crate) fn architecture_semantic_for_sources(
          JOIN semantic_provenance p ON p.payload_id=t.payload_id AND p.ordinal=t.provenance_ordinal
          LEFT JOIN semantic_coverage_freshness f ON f.revision_id=?3 AND f.tuple_id=?4 AND f.basis_id=p.basis_id
          WHERE t.payload_id=?1 AND (?2 OR f.basis_id IS NULL OR f.freshness<>'stale') AND t.source_kind='internal'
-           AND t.kind IN ('extends','implements')
+            AND t.kind IN ('extends','implements') AND NOT ?6
          ORDER BY t.ordinal",
     )?;
     let mut call_endpoints = db.prepare_cached(
@@ -2747,13 +2767,13 @@ pub(crate) fn architecture_semantic_for_sources(
                 let current = match known {
                     Some(current) => current,
                     None => {
-                        let doc = &documents[target];
+                        let doc = &inventory[target];
                         let current = super::native_first::endpoint_boundary(
                             db,
                             pin,
                             &producer,
-                            &doc.key.language,
-                            &doc.key.path,
+                            &doc.language,
+                            &doc.path,
                             basis,
                         )?
                         .is_none();
@@ -2798,7 +2818,14 @@ pub(crate) fn architecture_semantic_for_sources(
         // call without a binding.
         let mut by_call: BTreeMap<String, (RowKey, Option<SemanticAnchor>)> = BTreeMap::new();
         let mut cursor = calls.query(params![
-            payload, language, path, historical, key, native, tuple
+            payload,
+            language,
+            path,
+            historical,
+            key,
+            native,
+            tuple,
+            type_references_only
         ])?;
         while let Some(row) = cursor.next()? {
             admit(&mut *check)?;
@@ -2954,21 +2981,29 @@ pub(crate) fn architecture_semantic_for_sources(
             by_call.insert(call_id, (row_key, Some(anchor)));
         }
         drop(cursor);
-        architecture_alternative_endpoints(
-            db,
-            (&key, tuple, payload, historical),
-            &bindings,
-            &locate,
-            &mut endpoint_documents,
-            check,
-        )?;
+        if !type_references_only {
+            architecture_alternative_endpoints(
+                db,
+                (&key, tuple, payload, historical),
+                &bindings,
+                &locate,
+                &mut endpoint_documents,
+                check,
+            )?;
+        }
         drop(bindings);
         let mut anchors: Vec<SemanticAnchor> = by_call
             .into_values()
             .filter_map(|(_, anchor)| anchor)
             .collect();
         // Resolved and external use-site references: the names a site spells.
-        let mut cursor = references.query(params![payload, historical, key, tuple])?;
+        let mut cursor = references.query(params![
+            payload,
+            historical,
+            key,
+            tuple,
+            type_references_only
+        ])?;
         while let Some(row) = cursor.next()? {
             admit(&mut *check)?;
             // Import admits a declared internal target only on a `resolved` reference
@@ -3065,7 +3100,14 @@ pub(crate) fn architecture_semantic_for_sources(
         drop(cursor);
         order_anchors(&mut anchors);
         let mut found = Vec::new();
-        let mut cursor = relationships.query(params![payload, historical, key, tuple, native])?;
+        let mut cursor = relationships.query(params![
+            payload,
+            historical,
+            key,
+            tuple,
+            native,
+            type_references_only
+        ])?;
         while let Some(row) = cursor.next()? {
             admit(&mut *check)?;
             // The cursor selects internal sources only.
