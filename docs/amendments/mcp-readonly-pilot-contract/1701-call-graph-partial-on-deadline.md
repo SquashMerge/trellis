@@ -11,7 +11,8 @@
 In the 2026-12-14 benchmark, a depth-1 caller graph of a declaration with 233 callers failed
 `deadline_exceeded` every time, while `trellis_incoming_calls` answered the same question in
 well under a second. Agents then rebuilt the answer by grep. A depth-3 caller graph reported
-134 gap documents that the answer could not contain. This amendment makes a deadline cut a
+`partial`, with 139 unproven sites in 134 gap documents, while `trellis_incoming_calls` for its
+root reported `complete`, and agents did not trust it. This amendment makes a deadline cut a
 bounded answer, names what is unproven, and scopes the gap probe to the nodes searched.
 
 ## A deadline cut answers the graph built so far
@@ -60,15 +61,19 @@ unexpandedNodes:UInt
 
 ## Gap documents come from the nodes the graph searched
 
-#1674's `gapDocuments` for a call graph counted "every returned node but those cut at the
-requested depth", and it read a node as cut only when it had a `depth` frontier row. A node at
-the requested depth whose relation is empty has no such row, so its name or range was probed.
-Leaf callers at the depth bound, such as test functions, therefore added gap documents for
-sites one step past the answer. Now only the nodes whose relation the graph searched below the
-requested depth are probed. That excludes every node at the depth bound, a dispatch target
-admitted without expansion, and a node a deadline left unsearched. Both modes probe as #1674
-says. A node with a common name that the graph did expand, such as `build`, can still find
-gaps in many documents. `unproven` and the `gaps` sample show where.
+#1674's `gapDocuments` for a call graph counts "every returned node but those cut at the
+requested depth". The reader took a node as cut only when it had a `depth` frontier row. A node
+at the requested depth with no name-matched sites has no such row, so its name or range was
+probed, although its sites would lie one step past the answer. Now only the nodes whose
+relation the graph searched below the requested depth are probed. That excludes every node at
+the depth bound, a dispatch target admitted without expansion, and a node a deadline left
+unsearched. Both modes probe as #1674 says.
+
+The benchmark's gap documents were not caused by this. Its graph expanded nodes with common
+names, such as a `run` method, two `build` functions, `of` and `drop`. Unmeasured macro token
+trees across the repository spell those names, and those sites are unproven too. Under #1674's
+conservative name probe, those documents could hold a site of the answer. `unproven` now names
+these nodes, so an agent can check just them.
 
 ## Cost
 
