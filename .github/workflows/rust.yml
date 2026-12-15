@@ -128,6 +128,7 @@ jobs:
           MIMIR_HEAVY_LOCK_FILE: ${{ runner.os == 'macOS' && '/Users/Shared/mimir-heavy-locks/heavy.lock' || '' }}
           MIMIR_HEAVY_TIER: medium
           MIMIR_HEAVY_LOCK_TIMEOUT: 14400
+          MIMIR_HEAVY_LABEL: "gh:${{ github.repository }} ${{ github.job }}/${{ matrix.job }} #${{ github.run_number }}"
       - name: Show hung-test samples
         if: failure() && matrix.job == 'tests' && runner.os == 'macOS'
         run: |
