@@ -3,6 +3,144 @@ use serde_json::Value;
 use std::{fs, process::Command};
 use tempfile::TempDir;
 
+#[test]
+fn cli_architecture_references_producer_reference_lifecycle() {
+    use crate::semantic_batch_support::BatchFixture;
+    use protobuf::Message;
+    use trellis::store::topology::{TopologyRoots, WorkspaceIdentity};
+
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let _daemon = FixtureDaemon::new(&home);
+    let root = temp.path().join("checkout");
+    fs::create_dir_all(root.join("src")).unwrap();
+    let root = root.canonicalize().unwrap();
+    fs::write(root.join(".gitignore"), ".trellis-semantic-batch*/\n").unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        include_str!("../fixtures/scip-rust-analyzer-reference-gap/workspace/Cargo.toml"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        include_str!("../fixtures/scip-rust-analyzer-reference-gap/workspace/src/lib.rs")
+            .replace("fn target() {}", "fn unused() {}")
+            .replace("    target();\n", "\n"),
+    )
+    .unwrap();
+    fs::write(root.join("src/endpoint.rs"), "pub fn target() {}\n").unwrap();
+    crate::child::run_cli_json(
+        &mut command(&root, &home, "index"),
+        "index reference fixture",
+    );
+    let (cache, data) = if cfg!(target_os = "macos") {
+        (
+            home.join("Library/Caches/dev.squashmerge.trellis"),
+            home.join("Library/Application Support/dev.squashmerge.trellis"),
+        )
+    } else {
+        (
+            home.join(".cache/trellis"),
+            home.join(".local/share/trellis"),
+        )
+    };
+    let identity = WorkspaceIdentity::discover(Some(&root), &root).unwrap();
+    let db = TopologyRoots::isolated_for_tests(cache, data).index_db(&identity);
+    let batch = BatchFixture::from_published(&db, &root).reference("rust-analyzer");
+    let import = |with_reference: bool| {
+        let mut batch = batch.clone();
+        let docs = batch.paths("rust");
+        let mut index =
+            scip::types::Index::parse_from_bytes(&batch.scip_bytes("rust", &docs)).unwrap();
+        index.documents = scip::types::Index::parse_from_bytes(include_bytes!(
+            "../fixtures/scip-rust-analyzer-reference-gap/documents.scip"
+        ))
+        .unwrap()
+        .documents;
+        let source = &mut index.documents[0];
+        let mut target = source.occurrences.remove(
+            source
+                .occurrences
+                .iter()
+                .position(|row| row.range == [1, 7, 13] && row.symbol.ends_with(" target()."))
+                .unwrap(),
+        );
+        source.occurrences.retain(|row| {
+            row.range == [2, 7, 13]
+                || (with_reference && row.range == [3, 17, 23] && row.symbol == target.symbol)
+        });
+        let (symbols, remaining) = std::mem::take(&mut source.symbols)
+            .into_iter()
+            .partition(|symbol| symbol.symbol == target.symbol);
+        source.symbols = remaining;
+        target.range = vec![0, 7, 13];
+        target.enclosing_range = vec![0, 0, 18];
+        index.documents.push(scip::types::Document {
+            relative_path: "src/endpoint.rs".into(),
+            language: "rust".into(),
+            occurrences: vec![target],
+            symbols,
+            ..Default::default()
+        });
+        let ordinal = batch.artifact("rust", docs);
+        batch.override_artifact_raw(ordinal, index.write_to_bytes().unwrap());
+        let (descriptor, digest) =
+            batch.write(&root.join(format!(".trellis-semantic-batch-{with_reference}")));
+        crate::child::run_cli_json(
+            isolated_command(&home)
+                .args(["semantic", "import", "--workspace"])
+                .arg(&root)
+                .arg("--batch")
+                .arg(descriptor)
+                .args(["--batch-sha256", &digest]),
+            "import reference fixture",
+        )
+    };
+    let read = |path| {
+        crate::child::run_cli_json(
+            command(&root, &home, "references").args(["--path", path]),
+            "read references through daemon",
+        )["payload"]
+            .clone()
+    };
+    let sites = |payload: &Value| -> Vec<Value> {
+        payload["production"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|edge| edge["sites"].as_array().unwrap())
+            .filter(|site| site["target"]["document"]["path"] == "src/endpoint.rs")
+            .cloned()
+            .collect()
+    };
+    assert!(sites(&read("src/lib.rs")).is_empty());
+    let report = import(true);
+    let published = read("src/lib.rs");
+    let recovered = sites(&published);
+    assert_eq!(recovered.len(), 1, "{published}\n{report}");
+    let site = &recovered[0];
+    assert_eq!(site["relationKind"], "reference");
+    assert_eq!(site["callId"], Value::Null);
+    assert_eq!(site["mapping"], "semantic");
+    assert_eq!(site["basis"]["producerId"], "rust-analyzer");
+    assert_eq!(site["derivedFrom"]["recordKind"], "occurrence");
+    assert!(site["provenanceId"].is_string());
+    assert!(sites(&read("src/endpoint.rs")).is_empty());
+    import(false);
+    assert!(sites(&read("src/lib.rs")).is_empty());
+    let pin = format!(
+        "{}:{}",
+        published["indexGeneration"].as_str().unwrap(),
+        published["indexRevision"].as_u64().unwrap()
+    );
+    let historical = crate::child::run_cli_json(
+        command(&root, &home, "references").args(["--path", "src/lib.rs", "--pin", &pin]),
+        "read retained reference revision after replacement",
+    );
+    assert_eq!(sites(&historical["payload"]), recovered);
+}
+
 /// Only fixed startup markers are retained. Never copy arbitrary daemon stderr,
 /// filesystem paths, source text or the bearer into a failure artifact.
 fn readiness_stderr_category(sample: &[u8]) -> &'static str {

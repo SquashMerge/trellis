@@ -1,6 +1,83 @@
 use super::test_support::{pending_tiers, rust_semantic};
 use super::*;
 
+#[test]
+#[cfg(feature = "test-support")]
+fn producer_reference_sample_keeps_only_the_fitting_prefix_and_its_proofs() {
+    use crate::graph_query::GraphDirection;
+    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+
+    let fixture = ReferenceFixture::new();
+    let mut relation = fixture.relation(
+        fixture.pin,
+        GraphDirection::Callees,
+        &[&fixture.caller],
+        &Default::default(),
+    );
+    let original = relation.groups[0][0].clone();
+    // A second proof would require another large dependency in the proof table.
+    let mut other = original.clone();
+    other.fact.provenance_id.push_str("-second");
+    other.provenance.id.clone_from(&other.fact.provenance_id);
+    other.provenance.basis.as_mut().unwrap().lookup_dependencies =
+        vec!["x".repeat(super::super::wire::RESPONSE_BYTES)];
+    relation.groups[0].push(other);
+    let native = json!([{"callId":"native"}]);
+    let envelope = with_references(
+        "trellis_outgoing_calls",
+        json!({"requestId":1,"truncated":false,"data":{"calls":native}}),
+        true,
+        &relation,
+        None,
+    )
+    .unwrap();
+    let data = &envelope["data"];
+    assert_eq!(data["calls"], native);
+    let references = &data["references"];
+    assert_eq!(references["total"], 2);
+    assert_eq!(references["omitted"], 1);
+    assert_eq!(references["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        references["items"][0]["provenanceId"],
+        original.provenance.id
+    );
+    assert_eq!(references["provenance"], json!([original.provenance]));
+}
+
+#[test]
+#[cfg(feature = "test-support")]
+fn producer_reference_origin_is_only_the_authenticated_capture_origin() {
+    use crate::batch_descriptor::GenerationOrigin;
+    use crate::graph_query::GraphDirection::Callees;
+    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+
+    let fixture = ReferenceFixture::new();
+    let mut relation = fixture.relation(
+        fixture.pin,
+        Callees,
+        &[&fixture.caller],
+        &Default::default(),
+    );
+    let row = &mut relation.groups[0][0];
+    for (origin, expected) in [
+        (None, None),
+        (Some(GenerationOrigin::TrellisRun), Some("trellisRun")),
+        (Some(GenerationOrigin::OwnerPickup), Some("ownerPickup")),
+    ] {
+        row.origin = origin;
+        let mut page = ReferencePage::default();
+        page.push(row, None).unwrap();
+        assert_eq!(
+            page.items[0].get("origin").and_then(Value::as_str),
+            expected
+        );
+        assert_eq!(page.items[0]["provenanceId"], row.provenance.id);
+        if origin.is_none() {
+            assert!(page.items[0].get("origin").is_none());
+        }
+    }
+}
+
 /// #660: only the answer's pending languages are listed, in #22 order, and `[]` when none.
 #[test]
 fn semantic_status_lists_the_answers_pending_languages_in_order() {
@@ -140,7 +217,7 @@ fn describe_closed_ready_and_missing_head() {
     );
     assert_eq!(ready["evidenceBasis"], basis);
     assert_eq!(ready["data"]["watcherDegraded"], true);
-    assert_eq!(ready["data"]["toolVersion"], 66);
+    assert_eq!(ready["data"]["toolVersion"], 67);
     assert_eq!(
         ready["data"]["languages"][1]["coverage"],
         json!({

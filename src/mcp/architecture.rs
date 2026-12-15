@@ -72,6 +72,10 @@ pub fn entries() -> Vec<Value> {
     let mut entries: Vec<Value> =
         serde_json::from_str(ENTRIES).expect("static architecture catalog");
     for entry in &mut entries {
+        if entry["name"] == "trellis_references" {
+            entry["outputSchema"]["$defs"]["Site"]["properties"]["origin"] =
+                super::catalog::reference_origin_schema();
+        }
         if matches!(
             entry["name"].as_str(),
             Some("trellis_rules_check" | "trellis_rules_explain")
@@ -862,6 +866,46 @@ pub(crate) fn public_data(data: &mut Value) -> Option<Value> {
     // #1269: so are the manifests whose declarations were not judged.
     clear_internal_rule_fields(data);
     path_apps
+}
+
+pub(super) fn has_reference_proof(site: &Value) -> bool {
+    site["evidenceKind"] == "semanticReference"
+        && site["target"].is_object()
+        && site["callId"].is_null()
+        && site["provenanceId"].is_string()
+        && site["derivedFrom"].is_object()
+}
+
+/// Reference-group samples use the architecture display's inline proof. Lift it into
+/// a page-local table before compact projection removes the site's proof fields.
+pub(super) fn reference_provenance(rows: &[Value]) -> anyhow::Result<Option<Value>> {
+    let mut proofs = std::collections::BTreeMap::new();
+    for row in rows.iter().filter(|row| {
+        matches!(
+            row["type"].as_str(),
+            Some("reference_production" | "reference_test" | "observed_user")
+        )
+    }) {
+        let edge = &row["row"]["value"];
+        for site in edge["sites"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|site| has_reference_proof(site))
+        {
+            let id = site["provenanceId"].as_str().expect("reference proof ID");
+            let proof = json!({"id":id,"basis":site["basis"],"contentHash":site["historicalContentHash"],
+                "derivedFrom":site["derivedFrom"],"evidenceKind":site["evidenceKind"],
+                "freshness":site["historicalFreshness"]});
+            if let Some(previous) = proofs.insert(id, proof.clone()) {
+                anyhow::ensure!(
+                    previous == proof,
+                    "store_unavailable: conflicting reference proofs"
+                );
+            }
+        }
+    }
+    Ok((!proofs.is_empty()).then(|| json!(proofs.into_values().collect::<Vec<_>>())))
 }
 
 fn clear_internal_rule_fields(data: &mut Value) {

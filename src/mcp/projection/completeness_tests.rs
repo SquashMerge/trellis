@@ -4,6 +4,39 @@
 use super::*;
 use crate::store::mcp_read::explore_semantic_tests::{PRODUCER, PublishedFixture};
 
+#[test]
+#[cfg(feature = "test-support")]
+fn a_covered_zero_use_region_changes_only_reference_coverage() {
+    use crate::graph_query::GraphDirection::Callers;
+    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+
+    let fixture = ReferenceFixture::split();
+    let expr = fixture.endpoint("expr");
+    let absent = fixture.endpoint("absent");
+    let subjects = [&absent, &expr];
+    let calls = json!({"gapDocuments":1,"status":"partial","boundSites":0,"unprovenSites":0});
+    for (pin, uncovered) in [(fixture.native_pin, 1), (fixture.pin, 0)] {
+        let relation = fixture.relation(pin, Callers, &subjects, &Default::default());
+        let page = with_references(
+            "trellis_call_graph",
+            json!({"requestId":1,"truncated":false,"data":{"result":{"edges":[]},"completeness":calls}}),
+            true,
+            &relation,
+            Some(&subjects),
+        )
+        .unwrap();
+        assert_eq!(
+            page["data"]["referenceCoverage"],
+            json!({"gapDocuments":uncovered})
+        );
+        assert_eq!(page["data"]["completeness"], calls);
+        assert_eq!(
+            page["data"]["references"],
+            json!({"total":0,"omitted":0,"items":[],"provenance":[]})
+        );
+    }
+}
+
 /// The standalone incoming tool's read and projection of `Target` in `defs/target.rs`.
 fn incoming_page(
     fixture: &PublishedFixture,

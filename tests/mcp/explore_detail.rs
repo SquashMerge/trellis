@@ -12,6 +12,67 @@ use trellis::{
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_reference_only_sections_keep_page_local_proof_in_both_modes() {
+    use crate::graph_query_store::ReferenceCheckout;
+    use trellis::mcp::catalog::{OutputSchemas, advertised};
+    let ReferenceCheckout {
+        temp,
+        identity,
+        topology,
+        ..
+    } = ReferenceCheckout::publish(false);
+    let checkout = Checkout::published(temp, identity, topology).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let full = &advertised(OutputSchemas::Full, ToolSet::Explore)[0]["outputSchema"];
+    let mut pairs = Vec::new();
+    for detail in ["compact", "full"] {
+        for (target, aspect) in [
+            ("src/lib.rs::caller", "callees"),
+            ("src/endpoint.rs::target", "callers"),
+        ] {
+            let answer = session.explore(json!({"schemaVersion":1,"target":target,
+                "kind":"symbol","aspects":[aspect],"detail":detail}));
+            success(&answer);
+            pairs.push(
+                json!({"name":"trellis_explore","structuredContent":answer,"fullSchema":full}),
+            );
+            let page = section(&answer, aspect);
+            let references = rows(page, "references");
+            assert_eq!(references.len(), 1, "{page}");
+            assert_eq!(
+                page["page"],
+                json!({"offset":0,"total":1,"nextOffset":null})
+            );
+            assert_eq!(page["meta"]["referenceCoverage"]["gapDocuments"], 0);
+            let proofs = page["meta"]["referenceProvenance"].as_array().unwrap();
+            assert_eq!(proofs.len(), 1);
+            assert_eq!(references[0]["provenanceId"], proofs[0]["id"]);
+            assert_eq!(proofs[0]["producerId"], "rust-analyzer");
+        }
+        for (target, view) in [("src/lib.rs", "out"), ("src/endpoint.rs", "in")] {
+            let answer = session.explore(json!({"schemaVersion":1,"target":target,
+                "kind":"file","aspects":["references"],"detail":detail}));
+            success(&answer);
+            pairs.push(
+                json!({"name":"trellis_explore","structuredContent":answer,"fullSchema":full}),
+            );
+            let page = section(&answer, "references");
+            let edge = rows(page, "reference_production")
+                .into_iter()
+                .find(|row| row["view"] == view)
+                .expect("producer reference edge");
+            let site = &edge["value"]["sites"][0];
+            assert_eq!(site["relationKind"], "reference");
+            assert_eq!(
+                site["provenanceId"],
+                page["meta"]["referenceProvenance"][0]["id"]
+            );
+        }
+    }
+    crate::mcp_protocol::validate_structured_content(&pairs);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_detail_default_keeps_navigation_and_unresolved_status() {
     let checkout = Checkout::new().await;
     let mut session = checkout.session(ToolSet::Explore);

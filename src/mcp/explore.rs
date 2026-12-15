@@ -111,8 +111,8 @@ pub fn defaults(kind: &str, callable: bool) -> &'static [&'static str] {
     }
 }
 
-/// The advertisement deliberately describes only the closed outer wire objects.
-/// The amendment specifies the inherited DTOs and the finite tagged runtime rows.
+/// The full schema describes the outer wire objects and the producer-reference additions.
+/// The amendment specifies the inherited DTOs and the other tagged runtime rows.
 pub fn entry() -> Value {
     fn object(properties: Value, required: &[&str]) -> Value {
         json!({"type":"object","additionalProperties":false,
@@ -139,11 +139,46 @@ pub fn entry() -> Value {
     );
     input["if"] = json!({"required":["offset"]});
     input["then"] = json!({"required":["aspects"],"properties":{"aspects":{"maxItems":1}}});
+    // As for the other Explore rows, the inherited document, range, basis and
+    // projection DTOs are described by the contract. Close the added fields
+    // without repeating those nested schemas in the bounded Explore catalog.
+    let reference_item = json!({"type":"object","additionalProperties":false,
+        "properties":{
+            "ownerSyntaxId":{"type":["string","null"]},
+            "origin":{"enum":["trellisRun","ownerPickup"]},
+            "projection":{"type":["object","null"]},
+            "roles":{"type":"array","items":{"enum":super::catalog::REFERENCE_ROLES}}
+        },
+        "patternProperties":{
+            r"^(document|range|targetDocument)(?![\s\S])":{"type":"object"},
+            r"^(revisionId|targetSyntaxId|provenanceId)(?![\s\S])":{"type":"string"}
+        },
+        "required":["document","revisionId","range","targetDocument","targetSyntaxId",
+            "ownerSyntaxId","roles","provenanceId","projection"]});
+    let reference_proof = json!({"type":"object","additionalProperties":false,
+        "properties":{"evidenceKind":{"const":"semanticReference"},
+            "freshness":{"enum":["fresh","possiblyStale","stale"]}},
+        "patternProperties":{
+            r"^(id|contentHash|producerId|revisionId)(?![\s\S])":{"type":"string"},
+            r"^(basis|derivedFrom|document)(?![\s\S])":{"type":"object"}
+        },
+        "required":["id","basis","contentHash","derivedFrom","evidenceKind","freshness"]});
     let data = object(
         json!({"resolved":{"type":["object","null"]},
             "candidates":{"type":"array","items":{"type":"object"}},
-            "sections":{"type":"array","items":{"type":"object"},
-                "description":"In a compact section, a row (or a document or identity key in it) leaves out a field equal to its value in the section's meta.defaults; read the field from there."},
+            "sections":{"type":"array","items":{"type":"object","properties":{
+                "rows":{"type":"array","items":{"type":"object","if":{"required":["type"],
+                    "properties":{"type":{"const":"references"}}},"then":{"additionalProperties":false,
+                    "properties":{"type":{},"row":reference_item},"required":["row"]}}},
+                "meta":{"type":"object","properties":{
+                    "referenceCoverage":object(
+                        json!({"gapDocuments":{"$ref":"#/$defs/UInt",
+                            "description":"Documents still uncovered for this reference relation."}}),
+                        &["gapDocuments"]),
+                    "referenceProvenance":{"type":"array","items":reference_proof}
+                }}
+            }},
+                "description":"Compact rows, documents and identities inherit omitted fields from meta.defaults."},
             "omitted":{"type":"array","items":{"type":"object"}},"page":page}),
         &["resolved", "candidates", "sections", "omitted", "page"],
     );
@@ -207,7 +242,7 @@ pub fn entry() -> Value {
     error["alternative"] = selector(&["directory"]);
     error["tool"] = json!({"enum":["trellis_rules_check","trellis_rules_explain"]});
     json!({"name":NAME,
-        "description":"Resolve one literal indexed `target` (or Rust path `a::b::f`) and read its sections. Compact by default; `detail:\"full\"` adds proofs. An ambiguous target returns candidates; `offset` needs one explicit aspect. Caller rows' `callerLookupKey` is a target.",
+        "description":"Resolve an indexed target (or Rust path `a::b::f`). `detail:\"full\"` adds native proofs. Ambiguity returns candidates; `offset` needs one aspect. Callers/callees page calls then producer references. A `callerLookupKey` is a target.",
         "inputSchema":input,"outputSchema":{"type":"object","$defs":closure,
             "oneOf":[success,{"$ref":"#/$defs/Failure"}]},
         "annotations":{"destructiveHint":false,"idempotentHint":true,

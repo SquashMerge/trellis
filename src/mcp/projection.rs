@@ -4,6 +4,105 @@ use serde_json::{Value, json};
 pub mod completeness;
 pub mod native;
 
+use crate::store::mcp_read::McpProducerReference;
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+pub(super) struct ReferencePage {
+    pub items: Vec<Value>,
+    pub provenance: BTreeMap<String, Value>,
+}
+
+impl ReferencePage {
+    pub fn push(
+        &mut self,
+        reference: &McpProducerReference,
+        subject: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let fact = &reference.fact;
+        let proof = &reference.provenance;
+        if fact.provenance_id != proof.id {
+            return Err("store_unavailable: reference proof mismatch");
+        }
+        let mut row = json!({"document":fact.document,"revisionId":fact.revision_id,
+            "range":fact.range,"targetDocument":fact.target_document,
+            "targetSyntaxId":fact.target_syntax_id,"ownerSyntaxId":fact.owner_syntax_id,
+            "roles":fact.roles,"provenanceId":proof.id,"projection":reference.projection});
+        if let Some(origin) = reference.origin {
+            row["origin"] = json!(origin);
+        }
+        if let Some(subject) = subject {
+            row["subjectSyntaxId"] = json!(subject);
+        }
+        let value = json!(proof);
+        match self.provenance.entry(proof.id.clone()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(value);
+            }
+            std::collections::btree_map::Entry::Occupied(entry) if *entry.get() != value => {
+                return Err("store_unavailable: conflicting reference proofs");
+            }
+            _ => {}
+        }
+        self.items.push(row);
+        Ok(())
+    }
+
+    fn sidecar(&self, total: usize) -> Value {
+        json!({"total":total,"omitted":total - self.items.len(),"items":self.items,
+            "provenance":self.provenance.values().collect::<Vec<_>>()})
+    }
+}
+
+fn frame_fits(name: &str, envelope: &Value, modern: bool, cap: usize) -> bool {
+    let frame = json!({"jsonrpc":"2.0","id":envelope["requestId"],
+        "result":super::tools::result(name, envelope.clone(), modern)});
+    serde_json::to_vec(&frame).is_ok_and(|bytes| bytes.len() < cap)
+}
+
+fn fits_with_reference_reservation(name: &str, envelope: &Value, modern: bool, cap: usize) -> bool {
+    // Reserve all punctuation, field names and worst-case wire-safe counters before
+    // choosing a native prefix. Actual counts must not feed back into that choice.
+    let mut envelope = envelope.clone();
+    let max = super::wire::SAFE_INTEGER;
+    envelope["data"]["references"] = json!({"total":max,"omitted":max,"items":[],"provenance":[]});
+    envelope["data"]["referenceCoverage"] = completeness::reference_coverage(max as u64);
+    frame_fits(name, &envelope, modern, cap)
+}
+
+fn empty_reference_sidecar(mut envelope: Value) -> Value {
+    envelope["data"]["references"] = ReferencePage::default().sidecar(0);
+    envelope["data"]["referenceCoverage"] = completeness::reference_coverage(0);
+    envelope
+}
+
+pub(super) fn with_references(
+    name: &str,
+    mut envelope: Value,
+    modern: bool,
+    relation: &crate::store::mcp_read::McpReferenceRelation,
+    subjects: Option<&[&crate::native_records::Declaration]>,
+) -> Result<Value, &'static str> {
+    let total: usize = relation.groups.iter().map(Vec::len).sum();
+    envelope["data"]["referenceCoverage"] =
+        completeness::reference_coverage(relation.unmeasured.documents);
+    let mut page = ReferencePage::default();
+    envelope["data"]["references"] = page.sidecar(total);
+    for (index, group) in relation.groups.iter().enumerate() {
+        let subject = subjects.map(|subjects| subjects[index].syntax_id.as_str());
+        for reference in group {
+            page.push(reference, subject)?;
+            let previous =
+                std::mem::replace(&mut envelope["data"]["references"], page.sidecar(total));
+            if !frame_fits(name, &envelope, modern, super::wire::RESPONSE_BYTES) {
+                envelope["data"]["references"] = previous;
+                return Ok(envelope);
+            }
+        }
+    }
+    Ok(envelope)
+}
+
 /// Build refs from precisely the items that survive the wire byte budget.
 type DocumentKey = (usize, String, String, String);
 fn document_key(version: &crate::store::mcp_read::McpDocumentVersion) -> DocumentKey {
@@ -1077,9 +1176,7 @@ pub fn outgoing(
         .map(|projection| projection.envelope(id, result.owner.selected.pin, root, catching_up))
     };
     let fits = |envelope: &Value, cap| {
-        let frame = json!({"jsonrpc":"2.0","id":id,
-            "result":super::tools::result("trellis_outgoing_calls", envelope.clone(), modern)});
-        serde_json::to_vec(&frame).is_ok_and(|bytes| bytes.len() < cap)
+        fits_with_reference_reservation("trellis_outgoing_calls", envelope, modern, cap)
     };
     let mut count = 0;
     let mut shown = Vec::new();
@@ -1117,7 +1214,9 @@ pub fn outgoing(
             }
         }
     }
-    Ok(Some(build(count, &shown, compact)?))
+    Ok(Some(empty_reference_sidecar(build(
+        count, &shown, compact,
+    )?)))
 }
 
 /// Uncapped shared DTO builder. The standalone fitter and retained-facts projection
@@ -1446,9 +1545,12 @@ pub fn call_graph(
             )
         };
     let fits = |envelope: &Value| -> bool {
-        let frame = json!({"jsonrpc":"2.0","id":id,
-            "result":super::tools::result("trellis_call_graph", envelope.clone(), modern)});
-        serde_json::to_vec(&frame).is_ok_and(|bytes| bytes.len() < super::wire::RESPONSE_BYTES)
+        fits_with_reference_reservation(
+            "trellis_call_graph",
+            envelope,
+            modern,
+            super::wire::RESPONSE_BYTES,
+        )
     };
     fit_call_graph(
         build(full, false)?,
@@ -1461,6 +1563,7 @@ pub fn call_graph(
         },
         fits,
     )
+    .map(|envelope| envelope.map(empty_reference_sidecar))
 }
 
 /// #1674: a graph's call sites. Bound: edges the graph traversed or ended at an external
@@ -1729,9 +1832,12 @@ pub fn incoming(
         .map(|projection| projection.envelope(id, result.selected.selected.pin, root, catching_up))
     };
     let fits = |envelope: &Value| {
-        let frame = json!({"jsonrpc":"2.0","id":id,
-            "result":super::tools::result("trellis_incoming_calls", envelope.clone(), modern)});
-        serde_json::to_vec(&frame).is_ok_and(|bytes| bytes.len() < super::wire::RESPONSE_BYTES)
+        fits_with_reference_reservation(
+            "trellis_incoming_calls",
+            envelope,
+            modern,
+            super::wire::RESPONSE_BYTES,
+        )
     };
     if !fits(&build(0)?) {
         return Ok(None);
@@ -1743,7 +1849,7 @@ pub fn incoming(
     if count == 0 && !result.calls.is_empty() {
         return Ok(None);
     }
-    Ok(Some(build(count)?))
+    Ok(Some(empty_reference_sidecar(build(count)?)))
 }
 
 /// #1674: the callers in `range` proven here, and those, with the `pointsElsewhere` callers

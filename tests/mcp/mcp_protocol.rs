@@ -14,6 +14,120 @@ use std::{
 const REVIEWED_MODEL_NAME: &str = "voyageai/voyage-4-nano";
 const REVIEWED_MODEL_REVISION: &str = "5fb34e870f49f19e79c94d5e118f5ee730133279";
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn producer_reference_sidecars_keep_native_call_counts_and_graph_depth() {
+    use crate::explore_catalog::Checkout;
+    use crate::graph_query_store::ReferenceCheckout;
+    use trellis::mcp::catalog::ToolSet;
+
+    let mut pairs = Vec::new();
+    for with_native_call in [false, true] {
+        let ReferenceCheckout {
+            temp,
+            identity,
+            topology,
+            caller,
+            target,
+            entry,
+        } = ReferenceCheckout::publish(with_native_call);
+        let checkout = Checkout::published(temp, identity, topology).await;
+        let mut session = checkout.session(ToolSet::Default);
+        for compact in [false, true] {
+            for (name, direction, native, root) in [
+                ("trellis_outgoing_calls", "callees", "calls", &caller),
+                ("trellis_incoming_calls", "callers", "callers", &target),
+                ("trellis_call_graph", "callees", "edges", &caller),
+                ("trellis_call_graph", "callers", "edges", &target),
+            ] {
+                let mut args = json!({"schemaVersion":1,"symbolId":root,"compact":compact});
+                if name == "trellis_call_graph" {
+                    args["direction"] = json!(direction);
+                    args["depth"] = json!(1);
+                }
+                let reply = session.request("tools/call", json!({"name":name,"arguments":args}));
+                tool(&reply, None, true);
+                pairs.push(
+                    json!({"name":name,"structuredContent":reply["result"]["structuredContent"]}),
+                );
+                let data = &reply["result"]["structuredContent"]["data"];
+                let native_rows = if native == "edges" {
+                    &data["result"][native]
+                } else {
+                    &data[native]
+                };
+                assert_eq!(
+                    native_rows.as_array().unwrap().len(),
+                    usize::from(with_native_call),
+                    "{reply}"
+                );
+                let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+                assert!(
+                    text.starts_with(&format!("{name}: {} ", usize::from(with_native_call))),
+                    "{text}"
+                );
+                let references = &data["references"];
+                assert_eq!(references["total"], 1, "{reply}");
+                assert_eq!(references["omitted"], 0, "{reply}");
+                assert_eq!(references["items"][0]["ownerSyntaxId"], caller);
+                assert_eq!(references["items"][0]["targetSyntaxId"], target);
+                assert!(
+                    references["items"][0].get("origin").is_none(),
+                    "{references}"
+                );
+                assert_eq!(
+                    references["items"][0]["provenanceId"],
+                    references["provenance"][0]["id"]
+                );
+                assert_eq!(
+                    references["provenance"][0]["derivedFrom"]["recordKind"],
+                    "occurrence"
+                );
+                assert_eq!(data["referenceCoverage"]["gapDocuments"], 0);
+                if native == "edges" {
+                    assert_eq!(references["items"][0]["subjectSyntaxId"], *root);
+                    args["depth"] = json!(0);
+                    let depth_cut = session.ask(name, args);
+                    assert_eq!(depth_cut["data"]["references"]["total"], 0, "{depth_cut}");
+                    assert_eq!(depth_cut["data"]["references"]["provenance"], json!([]));
+                }
+            }
+            let graph = |session: &mut crate::explore_catalog::Session, depth| {
+                session.ask(
+                    "trellis_call_graph",
+                    json!({"schemaVersion":1,"symbolId":entry,
+                    "compact":compact,"direction":"callees","depth":depth}),
+                )
+            };
+            let leaf = graph(&mut session, 1);
+            assert_eq!(
+                leaf["data"]["result"]["nodes"][1]["declaration"]["syntaxId"],
+                caller
+            );
+            assert_eq!(leaf["data"]["references"]["total"], 0, "{leaf}");
+            let expanded = graph(&mut session, 2);
+            assert_eq!(expanded["data"]["references"]["total"], 1, "{expanded}");
+            assert_eq!(
+                expanded["data"]["references"]["items"][0]["subjectSyntaxId"],
+                caller
+            );
+        }
+        let display = session.ask("trellis_references", json!({"schemaVersion":1}));
+        pairs.push(json!({"name":"trellis_references","structuredContent":display}));
+        let recovered = display["data"]["production"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|edge| edge["sites"].as_array().unwrap())
+            .find(|site| site["spelling"] == "target" && site["lines"]["start"] == 4)
+            .expect("admitted macro reference missing from architecture display");
+        assert_eq!(recovered["relationKind"], "reference");
+        assert_eq!(recovered["callId"], Value::Null);
+        assert_eq!(recovered["mapping"], "semantic");
+        assert_eq!(recovered["target"]["syntaxId"], target);
+    }
+    validate_structured_content(&pairs);
+}
+
 fn emitted_document<'a>(data: &'a Value, item: &Value) -> &'a Value {
     let doc = item["doc"].as_u64().expect("emitted doc index") as usize;
     let documents = data["documents"].as_array().expect("document table");
@@ -7467,7 +7581,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 66,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 67,
             "{reply}"
         );
     }

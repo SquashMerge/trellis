@@ -2146,6 +2146,180 @@ fn import_scip_capture(home: &Path, root: &Path, index_db: &Path) {
     );
 }
 
+pub(super) struct ReferenceCheckout {
+    pub temp: tempfile::TempDir,
+    pub identity: trellis::store::topology::WorkspaceIdentity,
+    pub topology: trellis::store::topology::TopologyRoots,
+    pub caller: String,
+    pub target: String,
+    pub entry: String,
+}
+
+impl ReferenceCheckout {
+    pub(super) fn publish(with_native_call: bool) -> Self {
+        Self::publish_repeated(with_native_call, 1)
+    }
+
+    pub(super) fn publish_repeated(with_native_call: bool, references: u16) -> Self {
+        use protobuf::Message;
+        use std::{
+            fs,
+            sync::{Arc, atomic::AtomicBool},
+        };
+        use trellis::semantic_batch::{BatchLimits, testing};
+
+        const SOURCE: &str = "src/lib.rs";
+        const ENDPOINT: &str = "src/endpoint.rs";
+        const USE: &str = "    passthrough!(target());\n";
+        let extra = i32::from(references - 1);
+        let mut text =
+            include_str!("../fixtures/scip-rust-analyzer-reference-gap/workspace/src/lib.rs")
+                .replace("fn target() {}", "fn unused() {}")
+                .replace(USE, &USE.repeat(usize::from(references)));
+        if !with_native_call {
+            text = text.replace("    target();\n", "\n");
+        }
+        text.push_str("pub fn entry() { caller(); }\n");
+        let temp = tempfile::tempdir().unwrap();
+        let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(
+            temp.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    include_str!(
+                        "../fixtures/scip-rust-analyzer-reference-gap/workspace/Cargo.toml"
+                    ),
+                ),
+                (SOURCE, &text),
+                (ENDPOINT, "pub fn target() {}\n"),
+            ],
+        );
+        let root = &identity.root;
+        let store = Store::open(
+            topology.clone(),
+            trellis::store::topology::WorkspaceIdentity::discover(Some(root), root).unwrap(),
+        )
+        .unwrap();
+        let native = store.index_baseline().unwrap();
+        let mut batch = BatchFixture::from_published(&topology.index_db(&identity), root)
+            .reference("rust-analyzer");
+        let docs = batch.paths("rust");
+        let mut capture =
+            scip::types::Index::parse_from_bytes(&batch.scip_bytes("rust", &docs)).unwrap();
+        capture.documents = scip::types::Index::parse_from_bytes(include_bytes!(
+            "../fixtures/scip-rust-analyzer-reference-gap/documents.scip"
+        ))
+        .unwrap()
+        .documents;
+        // Split the captured target into another indexed file. Keep the original
+        // use and its byte offsets, including the measured call in the mixed case.
+        let source = &mut capture.documents[0];
+        let mut definition = source.occurrences.remove(
+            source
+                .occurrences
+                .iter()
+                .position(|row| row.range == [1, 7, 13] && row.symbol.ends_with(" target()."))
+                .unwrap(),
+        );
+        source.occurrences.retain(|row| {
+            row.range == [2, 7, 13]
+                || (row.symbol == definition.symbol
+                    && (with_native_call || row.range.first() != Some(&4)))
+        });
+        if extra != 0 {
+            // Scale just the captured in-macro use for a frame-boundary fixture.
+            let mut usage = None;
+            for row in &mut source.occurrences {
+                match row.range[0] {
+                    2 => {
+                        if let [_, _, end_line, _] = row.enclosing_range.as_mut_slice() {
+                            *end_line += extra;
+                        }
+                    }
+                    3 => usage = Some(row.clone()),
+                    4 => row.range[0] += extra,
+                    _ => unreachable!("captured witness range"),
+                }
+            }
+            let usage = usage.expect("captured macro reference");
+            source.occurrences.extend((1..=extra).map(|lines| {
+                let mut use_at = usage.clone();
+                use_at.range[0] += lines;
+                use_at
+            }));
+            source.occurrences.sort_by(|a, b| a.range.cmp(&b.range));
+        }
+        // A measured edge into the recovered use's owner, independent of that use.
+        let caller_symbol = source
+            .occurrences
+            .iter()
+            .find(|row| row.range == [2, 7, 13])
+            .unwrap()
+            .symbol
+            .clone();
+        source.occurrences.push(scip::types::Occurrence {
+            range: vec![6 + extra, 17, 23],
+            enclosing_range: vec![6 + extra, 17, 25],
+            symbol: caller_symbol,
+            ..Default::default()
+        });
+        let (symbols, retained) = std::mem::take(&mut source.symbols)
+            .into_iter()
+            .partition(|symbol| symbol.symbol == definition.symbol);
+        source.symbols = retained;
+        definition.range = vec![0, 7, 13];
+        definition.enclosing_range = vec![0, 0, 18];
+        capture.documents.push(scip::types::Document {
+            relative_path: ENDPOINT.into(),
+            language: "rust".into(),
+            symbols,
+            occurrences: vec![definition],
+            ..Default::default()
+        });
+        let ordinal = batch.artifact("rust", docs);
+        batch.override_artifact_raw(ordinal, capture.write_to_bytes().unwrap());
+        let dir = root.join(".trellis-semantic-batch");
+        let (descriptor, digest) = batch.write(&dir);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (mut admitted, joined, _) = testing::stage_and_join_admitted(
+            &store,
+            root,
+            &descriptor,
+            &digest,
+            &BatchLimits::PRODUCTION,
+            Default::default(),
+            &cancel,
+        )
+        .unwrap();
+        let writer = store.publication_for_tests().unwrap();
+        let pin = store
+            .publish_semantic_batch(&joined, admitted.stage_mut(), native, &writer, &cancel)
+            .unwrap();
+        let (snapshot, _) = store.retained_native_snapshot_at(pin).unwrap();
+        let id = |file, name| {
+            snapshot
+                .declarations
+                .iter()
+                .find(|row| row.document.path == file && row.name.as_deref() == Some(name))
+                .unwrap()
+                .syntax_id
+                .clone()
+        };
+        let caller = id(SOURCE, "caller");
+        let target = id(ENDPOINT, "target");
+        let entry = id(SOURCE, "entry");
+        fs::remove_dir_all(dir).unwrap();
+        Self {
+            temp,
+            identity,
+            topology,
+            caller,
+            target,
+            entry,
+        }
+    }
+}
+
 #[test]
 fn rejoined_binding_on_edited_workspace_is_a_stale_boundary_with_its_binding() {
     use trellis::store::topology::{TopologyRoots, WorkspaceIdentity};
