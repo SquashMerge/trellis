@@ -1435,9 +1435,14 @@ fn graph_records_serialize_as_contract_json() {
     req.depth = 1;
     let r = run(&mut facts, &req);
     let value = serde_json::to_value(&r).unwrap();
+    // The evaluation-only fields (#1701) are never on the wire.
+    assert_eq!(r.expanded, [sid(A)]);
     assert_eq!(
         serde_json::from_value::<GraphResult>(value.clone()).unwrap(),
-        r
+        GraphResult {
+            expanded: Vec::new(),
+            ..r.clone()
+        }
     );
     assert_eq!(value["resolvedRevisionId"], REV);
     assert_eq!(value["request"]["semanticProducerId"], PRODUCER);
@@ -1760,6 +1765,94 @@ fn cancellation_stops_without_a_result() {
     source.fail_at = 0;
     let r = evaluate(&request(A, true), &mut source).unwrap().unwrap();
     assert_eq!(source.checks, r.nodes.len());
+}
+
+/// Returns the expansion budget error on the n-th dequeued node (#1701).
+struct Budget {
+    inner: GraphFacts,
+    checks: usize,
+    exhaust_at: usize,
+}
+
+impl GraphSource for Budget {
+    fn snapshot(&self) -> &GraphSnapshot {
+        self.inner.snapshot()
+    }
+    fn producer_languages(&mut self, p: &str) -> Result<Option<BTreeSet<String>>> {
+        self.inner.producer_languages(p)
+    }
+    fn locate(&mut self, s: &str) -> Result<Option<DocumentKey>> {
+        self.inner.locate(s)
+    }
+    fn document(&mut self, k: &DocumentKey) -> Result<Arc<DocumentFacts>> {
+        self.inner.document(k)
+    }
+    fn history(&mut self, k: &DocumentKey, s: &str) -> Result<Option<Arc<HistoryFacts>>> {
+        self.inner.history(k, s)
+    }
+    fn check(&mut self) -> Result<()> {
+        self.checks += 1;
+        if self.checks >= self.exhaust_at {
+            return Err(trellis::graph_query::GraphBudget.into());
+        }
+        Ok(())
+    }
+}
+
+/// #1701: a budget cut answers the graph built so far. Its edges are exactly the first edges
+/// of the uncut answer, and the nodes it did not finish inspecting are named.
+#[test]
+fn a_budget_cut_answers_a_prefix_and_names_the_unexpanded_nodes() {
+    // A calls B and C; B calls D; C calls D. Depth 3 expands every node.
+    let calls = [(A, 10, B), (A, 11, C), (B, 20, D), (C, 30, D)];
+    let mut request = request(A, true);
+    request.depth = 3;
+    let full = run(&mut graph(&calls, true).build(), &request);
+    assert_eq!(full.interrupted, None);
+    assert_eq!(full.expanded, [A, B, C, D].map(sid));
+    for exhaust_at in 1..=4 {
+        let mut source = Budget {
+            inner: graph(&calls, true).build(),
+            checks: 0,
+            exhaust_at,
+        };
+        let cut = evaluate(&request, &mut source).unwrap().unwrap();
+        assert_eq!(source.checks, exhaust_at, "the expansion stops at the cut");
+        assert_eq!(cut.edges[..], full.edges[..cut.edges.len()], "{exhaust_at}");
+        let inspected = exhaust_at - 1;
+        let nodes: Vec<_> = full
+            .nodes
+            .iter()
+            .map(|n| &n.declaration.syntax_id)
+            .collect();
+        assert_eq!(
+            cut.interrupted.as_deref().unwrap(),
+            &cut.nodes[inspected..]
+                .iter()
+                .map(|n| n.declaration.syntax_id.clone())
+                .collect::<Vec<_>>()[..],
+            "{exhaust_at}"
+        );
+        assert_eq!(cut.expanded[..], full.expanded[..inspected]);
+        assert!(cut.nodes.len() <= nodes.len());
+    }
+    // The cut at the root answers the root alone, unexpanded.
+    let mut source = Budget {
+        inner: graph(&calls, true).build(),
+        checks: 0,
+        exhaust_at: 1,
+    };
+    let cut = evaluate(&request, &mut source).unwrap().unwrap();
+    assert_eq!(cut.nodes.len(), 1);
+    assert!(cut.edges.is_empty());
+    assert_eq!(cut.interrupted, Some(vec![sid(A)]));
+    // Any other check error still aborts without an answer.
+    let mut source = Cancel {
+        inner: graph(&calls, true).build(),
+        checks: 0,
+        fail_at: 2,
+    };
+    assert!(evaluate(&request, &mut source).is_err());
 }
 
 #[test]

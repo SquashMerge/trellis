@@ -27,6 +27,41 @@ use std::{
     sync::Arc,
 };
 
+/// The kinds of semantic tuple read a graph makes, counted in tests (#1701).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SemanticRead {
+    /// Every fact of a document's tuple.
+    Whole,
+    /// One call's bindings and their proofs.
+    Call,
+    /// One declaration's fact proofs.
+    Declaration,
+    /// The coverage alone.
+    Coverage,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SEMANTIC_READS: std::cell::RefCell<BTreeMap<SemanticRead, usize>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+#[cfg(test)]
+fn count_semantic_read(kind: SemanticRead) {
+    SEMANTIC_READS.with(|reads| *reads.borrow_mut().entry(kind).or_default() += 1);
+}
+
+/// The semantic tuple reads this thread made since the last call, by kind.
+#[cfg(test)]
+pub(crate) fn take_semantic_reads() -> BTreeMap<SemanticRead, usize> {
+    SEMANTIC_READS.with(|reads| std::mem::take(&mut *reads.borrow_mut()))
+}
+
+fn integrity_error(message: &str) -> anyhow::Error {
+    SelectedIntegrity(format!("store_unavailable: {message}")).into()
+}
+
 /// Corruption found by the engine fails like any other selected-read corruption (#261).
 fn engine_error(error: anyhow::Error) -> anyhow::Error {
     match error.downcast::<GraphIntegrity>() {
@@ -53,6 +88,10 @@ struct SnapshotGraphSource<'a> {
     check: &'a mut dyn FnMut() -> Result<()>,
     /// The read's automatic re-run labels, applied to the default's language notes (#1255).
     labels: &'a AutoRunLabels,
+    /// #1701: caller mode reads documents lean. A document's semantic evidence is its
+    /// coverage, the evidence of its proven caller sites ([`GraphSource::site_document`])
+    /// and, by key, its returned nodes' declaration-fact proofs, never all its facts.
+    lean: bool,
 }
 
 impl SnapshotGraphSource<'_> {
@@ -136,6 +175,8 @@ impl SnapshotGraphSource<'_> {
             .transpose()?
             .flatten();
         let semantic = match producer {
+            // The coverage alone: no call's evidence (#1701).
+            Some(producer) if self.lean => self.read_semantic_for(&producer, key, Some(&[]))?,
             Some(producer) => self.read_semantic(&producer, key)?,
             None => None,
         };
@@ -185,13 +226,32 @@ impl SnapshotGraphSource<'_> {
     }
 
     /// [`Self::read_semantic`], restricted to one call's bindings and their proofs when `call`
-    /// names one.
+    /// names one. An empty `call` names none: the coverage alone.
     fn read_semantic_for(
         &self,
         producer: &str,
         key: &DocumentKey,
         call: Option<&[u8]>,
     ) -> Result<Option<SemanticDocument>> {
+        self.read_semantic_restricted(producer, key, call, None)
+    }
+
+    /// The selected tuple's semantic evidence, restricted to one call (`call`) or to the
+    /// proofs of the declaration facts naming one declaration (`declaration`, no facts).
+    fn read_semantic_restricted(
+        &self,
+        producer: &str,
+        key: &DocumentKey,
+        call: Option<&[u8]>,
+        declaration: Option<&str>,
+    ) -> Result<Option<SemanticDocument>> {
+        #[cfg(test)]
+        count_semantic_read(match (call, declaration) {
+            (_, Some(_)) => SemanticRead::Declaration,
+            (Some([]), None) => SemanticRead::Coverage,
+            (Some(_), None) => SemanticRead::Call,
+            (None, None) => SemanticRead::Whole,
+        });
         let projection = native_first::semantic_projection_for(
             self.db,
             self.selected.pin,
@@ -214,8 +274,14 @@ impl SnapshotGraphSource<'_> {
             params![basis_key, producer, key.language, key.path], |r| r.get(0),
         ).optional()?;
         let tuple = tuple.context(SelectedIntegrity("missing producer coverage tuple".into()))?;
-        let snapshot =
-            read_semantic_tuple_for_call(self.db, &basis_key, Some(tuple), None, true, call)?;
+        let snapshot = read_semantic_tuple_for_call(
+            self.db,
+            &basis_key,
+            Some(tuple),
+            declaration,
+            true,
+            call,
+        )?;
         let [coverage] = <[_; 1]>::try_from(snapshot.coverage).map_err(|_| {
             SelectedIntegrity("incompatible_index: corrupt selected semantic coverage".into())
         })?;
@@ -411,6 +477,77 @@ impl GraphSource for SnapshotGraphSource<'_> {
         Ok(document)
     }
 
+    fn site_document(
+        &mut self,
+        site: &crate::call_selection::IncomingSite,
+    ) -> Result<Arc<DocumentFacts>> {
+        let document = self.document(&site.document)?;
+        let (Some(evidence), Some(semantic)) = (&site.semantic, &document.semantic) else {
+            return Ok(document);
+        };
+        if !self.lean
+            || semantic
+                .call_bindings
+                .iter()
+                .any(|binding| binding.call_id.as_deref() == Some(site.call_id.as_str()))
+        {
+            return Ok(document);
+        }
+        // Merge this call's bindings and their proofs, read once for the site, into the
+        // recorded document, so the facts replay without SQL.
+        drop(document);
+        let mut document = self
+            .facts
+            .documents
+            .remove(&site.document)
+            .expect("document recorded above");
+        let merged = Arc::make_mut(&mut document)
+            .semantic
+            .as_mut()
+            .expect("semantic evidence checked above");
+        ensure!(
+            merged.coverage == evidence.coverage,
+            SelectedIntegrity("caller site evidence from another tuple".into())
+        );
+        merged
+            .call_bindings
+            .extend(evidence.call_bindings.iter().cloned());
+        for (id, proof) in &evidence.provenance {
+            merged.provenance.insert(id.clone(), proof.clone());
+        }
+        self.facts
+            .documents
+            .insert(site.document.clone(), document.clone());
+        Ok(document)
+    }
+
+    fn declaration_proofs(
+        &mut self,
+        key: &DocumentKey,
+        syntax_id: &str,
+    ) -> Result<Option<Vec<sem::Provenance>>> {
+        if !self.lean {
+            return Ok(None);
+        }
+        let cache_key = (key.clone(), syntax_id.to_owned());
+        let recorded = self.facts.declaration_proofs.get_or_insert_default();
+        if let Some(proofs) = recorded.get(&cache_key) {
+            return Ok(Some(proofs.clone()));
+        }
+        let producer = self
+            .producer_for(&key.language)?
+            .ok_or_else(|| integrity_error("lean declaration proofs without a producer"))?;
+        let semantic = self
+            .read_semantic_restricted(&producer, key, None, Some(syntax_id))?
+            .ok_or_else(|| integrity_error("lean declaration proofs without evidence"))?;
+        let proofs: Vec<_> = semantic.provenance.into_values().collect();
+        self.facts
+            .declaration_proofs
+            .get_or_insert_default()
+            .insert(cache_key, proofs.clone());
+        Ok(Some(proofs))
+    }
+
     fn history(&mut self, key: &DocumentKey, syntax_id: &str) -> Result<Option<Arc<HistoryFacts>>> {
         let cache_key = (key.clone(), syntax_id.to_string());
         if let Some(history) = self.facts.history.get(&cache_key) {
@@ -579,6 +716,7 @@ pub(super) fn navigation_calls(
         facts: GraphFacts::memo(snapshot),
         check: &mut check,
         labels: &AutoRunLabels::default(),
+        lean: false,
     };
     let Some(languages) = source.producer_languages(producer)? else {
         return Err(crate::navigation::InvalidRequest(
@@ -757,6 +895,7 @@ pub(super) fn sequence_calls(
         facts: GraphFacts::memo(snapshot),
         check: &mut check,
         labels,
+        lean: false,
     };
     let key = source
         .locate(&view.seed.id)?
@@ -1618,6 +1757,24 @@ impl EvidenceResponse {
         expected: Option<IndexPin>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<GraphAnswer> {
+        self.graph_query_reading(
+            query,
+            direction,
+            expected,
+            check,
+            direction == GraphDirection::Callers,
+        )
+    }
+
+    /// [`Self::graph_query_directed`], reading documents lean or whole (#1701).
+    pub(crate) fn graph_query_reading(
+        &self,
+        query: &GraphQuery,
+        direction: GraphDirection,
+        expected: Option<IndexPin>,
+        check: &mut dyn FnMut() -> Result<()>,
+        lean: bool,
+    ) -> Result<GraphAnswer> {
         let selected = self.selected(None)?;
         ensure!(
             expected.is_none_or(|pin| pin == selected.pin),
@@ -1659,6 +1816,7 @@ impl EvidenceResponse {
             facts: GraphFacts::memo(snapshot),
             check,
             labels: self.auto_run_labels(),
+            lean,
         };
         let outcome = evaluate(&requested, &mut source).map_err(engine_error)?;
         Ok(GraphAnswer {
@@ -1723,6 +1881,7 @@ mod tests {
             facts: GraphFacts::memo(snapshot),
             check: &mut check,
             labels: &AutoRunLabels::default(),
+            lean: false,
         };
         assert_eq!(
             source.declaration_role(&key, &id).unwrap(),

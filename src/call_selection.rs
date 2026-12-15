@@ -195,6 +195,22 @@ pub trait GraphSource {
         Ok((!eligible).then(|| endpoint_reason(target.projection.as_ref())))
     }
     fn document(&mut self, key: &DocumentKey) -> Result<Arc<DocumentFacts>>;
+    /// The document of a proven caller `site`, holding at least that site's call evidence
+    /// (#1701). A source that reads caller documents lean merges the site's own evidence
+    /// into its document instead of reading every fact of the document.
+    fn site_document(&mut self, site: &IncomingSite) -> Result<Arc<DocumentFacts>> {
+        self.document(&site.document)
+    }
+    /// The provenance of the selected tuple's declaration facts (declaration bindings,
+    /// symbols and type relationships) that name `syntax_id` in `key`, when the source reads
+    /// documents lean (#1701). `None` means the document's own facts hold them.
+    fn declaration_proofs(
+        &mut self,
+        _key: &DocumentKey,
+        _syntax_id: &str,
+    ) -> Result<Option<Vec<sem::Provenance>>> {
+        Ok(None)
+    }
     /// The role of an exactly located declaration, without requiring its whole document.
     fn declaration_role(
         &mut self,
@@ -221,6 +237,20 @@ pub trait GraphSource {
         Ok(())
     }
 }
+
+/// The expansion's soft budget ran out (#1701). A check that returns it stops the expansion
+/// where it is, and the graph built so far is answered with the nodes whose relation it did
+/// not finish searching. Any other check error still aborts the query without an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphBudget;
+
+impl fmt::Display for GraphBudget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("call graph expansion budget exhausted")
+    }
+}
+
+impl std::error::Error for GraphBudget {}
 
 pub type IncomingFilter<'a> = dyn FnMut(&str, native::DeclarationRole) -> bool + 'a;
 pub type IncomingVisitor<'a> = dyn FnMut(&mut dyn GraphSource, &IncomingSite) -> Result<()> + 'a;

@@ -735,7 +735,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 66
+                  "const": 67
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -9368,6 +9368,76 @@
             "truncated": {
               "type": "boolean"
             },
+            "unexpanded": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "lookupKey": {
+                    "minLength": 1,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "syntaxId": {
+                    "$ref": "#/$defs/SyntaxId"
+                  }
+                },
+                "required": [
+                  "syntaxId",
+                  "lookupKey"
+                ],
+                "type": "object"
+              },
+              "maxItems": 5,
+              "type": "array"
+            },
+            "unexpandedNodes": {
+              "$ref": "#/$defs/UInt"
+            },
+            "unproven": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "lookupKey": {
+                    "minLength": 1,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "reason": {
+                    "enum": [
+                      "missingEvidence",
+                      "stale",
+                      "ambiguous",
+                      "unresolved",
+                      "external",
+                      "dispatch",
+                      "catchingUp",
+                      "needsReimport"
+                    ]
+                  },
+                  "sites": {
+                    "maximum": 9007199254740991,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "syntaxId": {
+                    "$ref": "#/$defs/SyntaxId"
+                  }
+                },
+                "required": [
+                  "syntaxId",
+                  "lookupKey",
+                  "reason",
+                  "sites"
+                ],
+                "type": "object"
+              },
+              "maxItems": 5,
+              "type": "array"
+            },
             "unprovenSites": {
               "$ref": "#/$defs/UInt"
             }
@@ -9380,7 +9450,10 @@
             "gapDocuments",
             "gaps",
             "limits",
-            "note"
+            "note",
+            "unproven",
+            "unexpanded",
+            "unexpandedNodes"
           ],
           "type": "object"
         },
@@ -10936,6 +11009,7 @@
               "enum": [
                 "response_bytes",
                 "limit",
+                "deadline",
                 null
               ]
             },
