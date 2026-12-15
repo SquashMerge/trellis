@@ -37,9 +37,11 @@ resolution of its own and no lexical guess. A two-hop chain
 resolves like a one-hop one.
 
 The proved declarations join the literal, module-path and associated-item matches
-before cardinality. One target resolves. Several, such as a struct and a function of
-one name re-exported from two modules, return candidates only. None is `not_found` with
-#1639's suggestions.
+before cardinality. One target resolves. Several return candidates only. That covers a
+struct and a function of one name re-exported from two modules. It also covers one
+import whose own resolution proves several declarations, such as a module and a
+function of one name, or two items a glob in the target module offers. None is
+`not_found` with #1639's suggestions.
 
 ## The chain bound
 
@@ -47,7 +49,9 @@ If the resolver stops at its 4-hop bound while resolving such an import, and the
 stays unproved, the re-export is past the chain bound. If the lookup then has no other
 target, it fails `bounded_work` ("Explore Rust re-export chain"), never with a partial
 answer. If it has another target, that answer stands: a re-export that the bound left
-unproved never turns a lookup that resolved before this amendment into a failure.
+unproved never turns a lookup that resolved before this amendment into a failure. Each
+import of a key counts on its own. When two imports of one name, in its two namespaces,
+are one proved and one past the bound, the proved target is the answer.
 
 ## Not followed
 
@@ -59,8 +63,10 @@ suggestions:
 - a `use` with restricted visibility (`pub(super)`, `pub(in path)`) or a `cfg` gate;
 - a glob `pub use a::*;`, which re-exports a set of names rather than one;
 - a `use` in a function body or other block, or in an inline module some block holds;
-- a re-export the resolver can't prove for another reason (macros, ambiguity, a
-  `#[path]` module on the way);
+- a re-export the resolver leaves unknown rather than proving its declarations: a
+  macro, a binding or glob it can't rule out, or a `#[path]` module on the way. A
+  resolution that proves several declarations is not unknown: they are candidates, as
+  above;
 - a re-export of another crate's item, whether through a package path, an
   `extern crate` or another workspace member;
 - a re-export as an intermediate segment (`m::alias::Item` through `pub use inner as

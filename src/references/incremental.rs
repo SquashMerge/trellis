@@ -891,33 +891,33 @@ impl ReferenceBase {
                 else {
                     continue;
                 };
-                match source.reexports.get(suffix) {
-                    Some(Reexport::Proved {
-                        declarations,
-                        aliases,
-                    }) => {
-                        for (document, sid) in declarations {
-                            check()?;
-                            found
-                                .declarations
-                                .entry(document.clone())
-                                .or_default()
-                                .insert(sid.clone());
-                        }
-                        if !aliases.is_empty() {
-                            found
-                                .aliases
-                                .entry(DocumentKey {
-                                    source_set_id: identity.source_set_id.clone(),
-                                    language: identity.language.clone(),
-                                    path: identity.path.clone(),
-                                })
-                                .or_default()
-                                .extend(aliases.iter().cloned());
-                        }
-                    }
-                    Some(Reexport::Bounded) => found.bounded = true,
-                    None => {}
+                let Some(Reexport {
+                    declarations,
+                    aliases,
+                    bounded,
+                }) = source.reexports.get(suffix)
+                else {
+                    continue;
+                };
+                found.bounded |= *bounded;
+                for (document, sid) in declarations {
+                    check()?;
+                    found
+                        .declarations
+                        .entry(document.clone())
+                        .or_default()
+                        .insert(sid.clone());
+                }
+                if !aliases.is_empty() {
+                    found
+                        .aliases
+                        .entry(DocumentKey {
+                            source_set_id: identity.source_set_id.clone(),
+                            language: identity.language.clone(),
+                            path: identity.path.clone(),
+                        })
+                        .or_default()
+                        .extend(aliases.iter().cloned());
                 }
             }
         }

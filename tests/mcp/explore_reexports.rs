@@ -17,7 +17,8 @@ fn files() -> Vec<(&'static str, &'static str)> {
         (
             "src/lib.rs",
             "extern crate alloc;\npub mod semantic_import;\npub mod semantic_batch;\n\
-             pub mod chains;\npub mod mixed;\npub mod spots;\n",
+             pub mod chains;\npub mod mixed;\npub mod spots;\npub mod shallow;\n\
+             pub mod twofold;\npub mod dual;\n",
         ),
         (
             "src/semantic_import.rs",
@@ -86,6 +87,18 @@ fn files() -> Vec<(&'static str, &'static str)> {
             "src/mixed.rs",
             "#[allow(non_snake_case)]\npub fn Far() {}\npub use crate::chains::c1::Far;\n",
         ),
+        // Two re-exports of `Far` at one key: a proved function, and a braced struct through a
+        // chain past the bound. rustc accepts both, in their two namespaces.
+        (
+            "src/shallow.rs",
+            "#[allow(non_snake_case)]\npub fn Far() {}\n",
+        ),
+        (
+            "src/twofold.rs",
+            "pub use crate::shallow::Far;\npub use crate::chains::c1::Far;\n",
+        ),
+        // One import of `thing` binds a module and a function, in their two namespaces.
+        ("src/dual.rs", "pub mod thing {}\npub fn thing() {}\n"),
         (
             "src/spots.rs",
             "mod types {\n    pub struct Item {\n        pub id: usize,\n    }\n}\n\
@@ -95,7 +108,8 @@ fn files() -> Vec<(&'static str, &'static str)> {
              pub mod inline {\n    pub use super::types::Item as Shared;\n}\n\
              pub fn holder(_: Private) {\n    #[allow(unused_imports)]\n    \
              pub use crate::spots::types::Item as Inner;\n}\n\
-             pub use std::collections::BTreeMap;\npub use alloc::vec::Vec;\n",
+             pub use std::collections::BTreeMap;\npub use alloc::vec::Vec;\n\
+             pub use crate::dual::thing;\n",
         ),
     ]
 }
@@ -166,6 +180,33 @@ async fn explore_module_path_follows_named_pub_use_reexports() {
     }
 }
 
+fn candidate_keys(answer: &Value) -> Vec<&str> {
+    let mut keys: Vec<&str> = answer["data"]["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|candidate| candidate["lookupKey"].as_str().unwrap())
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// One import that binds a module and a function of one name, in their two namespaces,
+/// reaches both declarations: candidates only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_module_path_through_one_reexport_of_two_declarations_returns_candidates() {
+    let checkout = Checkout::with_files(&files()).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let answer = session.explore(json!({"schemaVersion":1,"target":"spots::thing"}));
+    success(&answer);
+    assert!(answer["data"]["resolved"].is_null(), "{answer}");
+    assert_eq!(
+        candidate_keys(&answer),
+        ["src/dual.rs::thing", "src/dual.rs::thing"],
+        "{answer}"
+    );
+}
+
 /// Two re-exports of one name in different namespaces are two targets: candidates only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_through_two_reexports_returns_candidates() {
@@ -174,15 +215,8 @@ async fn explore_module_path_through_two_reexports_returns_candidates() {
     let answer = session.explore(json!({"schemaVersion":1,"target":"spots::Item"}));
     success(&answer);
     assert!(answer["data"]["resolved"].is_null(), "{answer}");
-    let mut keys: Vec<&str> = answer["data"]["candidates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|candidate| candidate["lookupKey"].as_str().unwrap())
-        .collect();
-    keys.sort_unstable();
     assert_eq!(
-        keys,
+        candidate_keys(&answer),
         ["src/spots.rs::funcs::Item", "src/spots.rs::types::Item"],
         "{answer}"
     );
@@ -190,7 +224,8 @@ async fn explore_module_path_through_two_reexports_returns_candidates() {
 
 /// A chain past the resolver's bound refuses with `bounded_work` when nothing else
 /// matches, and never overrides a target found otherwise: `mixed::Far` stays the function
-/// it resolved to before re-exports were followed.
+/// it resolved to before re-exports were followed, and `twofold::Far`, whose two imports
+/// share one key, names the function the other import proved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_past_the_chain_bound_refuses_without_other_targets() {
     let checkout = Checkout::with_files(&files()).await;
@@ -206,6 +241,10 @@ async fn explore_module_path_past_the_chain_bound_refuses_without_other_targets(
         session.explore(json!({"schemaVersion":1,"target":"mixed::Far","aspects":["declaration"]}));
     success(&answer);
     assert_eq!(resolved_key(&answer), "src/mixed.rs::Far", "{answer}");
+    let answer = session
+        .explore(json!({"schemaVersion":1,"target":"twofold::Far","aspects":["declaration"]}));
+    success(&answer);
+    assert_eq!(resolved_key(&answer), "src/shallow.rs::Far", "{answer}");
 }
 
 /// Not followed, so `not_found`: the original name of a renamed re-export, a private `use`,
