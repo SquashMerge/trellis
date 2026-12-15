@@ -157,7 +157,9 @@ pub(super) fn reference_proof_schema() -> Value {
         "document":{"$ref":"#/$defs/DocumentKey"},"revisionId":{"$ref":"#/$defs/Text"},
         "contentHash":{"$ref":"#/$defs/Hash"},"evidenceKind":{"const":"semanticReference"},
         "basis":{"$ref":"#/$defs/SemanticBasis"},"freshness":{"$ref":"#/$defs/Freshness"},
-        "derivedFrom":{"$ref":"#/$defs/DerivedFrom"}
+        "derivedFrom":{"type":"object","additionalProperties":false,"minProperties":3,
+            "properties":{"factDigest":{"$ref":"#/$defs/Hash"},"provenanceId":{"$ref":"#/$defs/Text"},
+                "recordKind":{"const":"occurrence"}}}
     },"required":["id","producerId","document","revisionId","contentHash","evidenceKind","basis",
         "freshness","derivedFrom"]})
 }
@@ -578,8 +580,11 @@ mod tests {
         let full = advertised(OutputSchemas::Full, ToolSet::Explore);
         let compact_bytes = size(&compact[0]);
         let full_bytes = size(&full[0]);
-        assert!(compact_bytes <= 3_072 && compact_bytes * 10 <= default_bytes);
-        assert!(full_bytes <= 8_192);
+        assert!(
+            compact_bytes <= 3_072 && compact_bytes * 10 <= default_bytes,
+            "{compact_bytes}"
+        );
+        assert!(full_bytes <= 8_192, "{full_bytes}");
     }
 
     /// Full schemas are opt-in, stay self-contained, and remain transport-bounded.

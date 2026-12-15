@@ -2486,7 +2486,10 @@ impl ReferenceFanout {
                 1 => ("src/a_test_branch.rs".into(), true),
                 _ => (format!("src/b{i:02}.rs"), false),
             };
-            let name = format!("b{i:02}_{}", "x".repeat(310));
+            // Keep a wide byte-cut boundary after the first production branch: the
+            // omitted native node must leave room for some of the retained references.
+            let width = if i == 3 { 33_000 } else { 310 };
+            let name = format!("b{i:02}_{}", "x".repeat(width));
             let length = i32::try_from(name.len()).unwrap();
             let branch = symbol(&name);
             entry.push_str(&format!("    {name}();\n"));

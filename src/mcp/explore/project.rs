@@ -730,7 +730,9 @@ impl Frame<'_> {
                 let omitted_aspect = |aspect| {
                     if aspect != section.aspect {
                         Some(json!({"aspect":aspect,"reason":"not_requested"}))
-                    } else if section.native_calls().is_some_and(|calls| offset >= calls)
+                    } else if section
+                        .native_calls()
+                        .is_some_and(|calls| next >= calls && calls < section.total())
                         && section.limit > 1
                         && next < section.total()
                     {
@@ -801,6 +803,121 @@ mod tests {
     #[cfg(feature = "test-support")]
     fn explore_measures_an_isolated_reference_with_its_continuation() {
         reference_frame_cases(true);
+    }
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn explore_measures_the_last_native_row_with_its_reference_continuation() {
+        use crate::graph_query::GraphDirection::Callees;
+        use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+
+        let fixture = ReferenceFixture::new();
+        let read = fixture.store.evidence_response().unwrap();
+        let mut check = || Ok(());
+        let facts = read
+            .mcp_native_outgoing(
+                &fixture.caller.syntax_id,
+                Some(fixture.pin),
+                None,
+                std::time::Instant::now() + crate::testing::HANG_BACKSTOP,
+                &mut check,
+            )
+            .unwrap()
+            .unwrap();
+        let offset = facts
+            .calls
+            .len()
+            .checked_sub(1)
+            .expect("native control call");
+        let relation = fixture.relation(
+            fixture.pin,
+            Callees,
+            &[&fixture.caller],
+            &Default::default(),
+        );
+        let frame = Frame {
+            id: &json!(1),
+            root: std::path::Path::new("/workspace"),
+            sampled: false,
+            pin: fixture.pin,
+            modern: true,
+            tiers: &Default::default(),
+        };
+        let omitted: Vec<_> = ASPECTS
+            .iter()
+            .filter(|&&aspect| aspect != "callees")
+            .map(|aspect| json!({"aspect":aspect,"reason":"not_requested"}))
+            .collect();
+        for compact in [false, true] {
+            let semantic = read
+                .mcp_native_call_semantics(
+                    None,
+                    &fixture.caller.document,
+                    facts.calls.iter().map(|row| &row.selected.call),
+                    std::iter::empty(),
+                    &mut check,
+                )
+                .unwrap();
+            let mut section = Section {
+                aspect: "callees",
+                rows: Rows::Outgoing {
+                    facts: Box::new(facts.clone()),
+                    semantic,
+                    references: McpReferenceRelation {
+                        groups: relation.groups.clone(),
+                        unmeasured: relation.unmeasured.clone(),
+                    },
+                },
+                meta: meta(),
+                compact,
+                offset,
+                limit: 1,
+                architecture: false,
+            };
+            let resolved = |padding: usize| {
+                json!({"kind":"symbol","path":fixture.caller.document.path,
+                "displayKey":"x".repeat(padding)})
+            };
+            let page = section.project(1, frame.tiers, 0).unwrap();
+            assert_eq!(page["rows"][0]["type"], "outgoing_call");
+            assert_eq!(page["page"]["nextOffset"], offset + 1);
+            assert_eq!(page["page"]["total"], offset + 2);
+            let first = frame
+                .envelope(
+                    json!({"resolved":resolved(0),"candidates":[],"sections":[page],
+                        "omitted":omitted,"page":{"offset":0,"nextOffset":null,"total":1}}),
+                    &[page],
+                )
+                .unwrap();
+            let bytes = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":frame.id,
+                "result":tools::result(NAME,first,frame.modern)}))
+            .unwrap()
+            .len();
+            let resolved = resolved(wire::RESPONSE_BYTES - 1 - bytes);
+            // At limit one the continuation carries no byte omission and fits.
+            assert!(
+                frame
+                    .sections(
+                        &resolved,
+                        std::slice::from_ref(&section),
+                        &omitted,
+                        &mut check
+                    )
+                    .is_ok()
+            );
+            section.limit = 2;
+            let error = match frame.sections(&resolved, &[section], &omitted, &mut check) {
+                Err(error) => error,
+                Ok(answer) => panic!(
+                    "expected a bounded refusal, got page {}",
+                    answer["data"]["sections"][0]["page"]
+                ),
+            };
+            assert_eq!(
+                error.to_string(),
+                "range_too_large: required explore row exceeds frame"
+            );
+        }
     }
 
     #[cfg(feature = "test-support")]

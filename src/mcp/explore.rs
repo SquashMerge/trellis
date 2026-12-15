@@ -131,7 +131,8 @@ pub fn entry() -> Value {
         "properties":{"indexGeneration":{"type":"string"},"indexRevision":uint},
         "required":["indexGeneration","indexRevision"]});
     let page = object(
-        json!({"offset":uint,"nextOffset":{"type":["integer","null"]},"total":uint}),
+        json!({"offset":{"$ref":"#/$defs/UInt"},"nextOffset":{"type":["integer","null"]},
+            "total":{"$ref":"#/$defs/UInt"}}),
         &["offset", "nextOffset", "total"],
     );
     let mut input = object(
@@ -156,7 +157,7 @@ pub fn entry() -> Value {
     let reference_item = json!({"type":"object","additionalProperties":false,
         "patternProperties":{
             r"^(document|targetDocument)(?![\s\S])":{"$ref":"#/$defs/Document"},
-            r"^(provenanceId|revisionId)(?![\s\S])":{"type":"string","minLength":1}
+            r"^(provenanceId|revisionId)(?![\s\S])":{"$ref":"#/$defs/Text"}
         },
         "properties":{
             "range":{"$ref":"#/$defs/Range"},
@@ -170,24 +171,26 @@ pub fn entry() -> Value {
         "required":["document","revisionId","range","targetDocument","targetSyntaxId",
             "ownerSyntaxId","roles","provenanceId","projection"]});
     let reference_proof = json!({"type":"object","additionalProperties":false,"minProperties":9,
-    "patternProperties":{r"^(id|producerId|revisionId)(?![\s\S])":{"type":"string","minLength":1}},
+    "patternProperties":{r"^(id|producerId|revisionId)(?![\s\S])":{"$ref":"#/$defs/Text"}},
     "properties":{
-        "document":{"$ref":"#/$defs/Document"},"contentHash":{"pattern":"^[0-9a-f]{64}$","type":"string"},
+        "document":{"$ref":"#/$defs/Document"},"contentHash":{"$ref":"#/$defs/Hash"},
         "evidenceKind":{"const":"semanticReference"},
         "freshness":{"enum":["fresh","possiblyStale","stale"]},
         "basis":{"type":"object","required":["producerId","producerVersion","producerHash","artifactHash",
             "language","sourceSetId","revisionId","sourceManifestHash","toolchainHash","configHash",
             "dependencyHash","lookupDependencies"],"maxProperties":12,
-            "patternProperties":{"Hash$":{"type":"string","pattern":"^[0-9a-f]{64}$"}},
+            "patternProperties":{"Hash$":{"$ref":"#/$defs/Hash"}},
             "properties":{"lookupDependencies":{"type":"array","items":{"type":"string"}}}},
         "derivedFrom":{"type":"object","additionalProperties":false,"minProperties":3,"properties":{
-            "factDigest":{"pattern":"^[0-9a-f]{64}$","type":"string"},
-            "provenanceId":{"type":"string","minLength":1},"recordKind":{"const":"occurrence"}}}
+            "factDigest":{"$ref":"#/$defs/Hash"},
+            "provenanceId":{"$ref":"#/$defs/Text"},"recordKind":{"const":"occurrence"}}}
     }});
     let data = object(
         json!({"resolved":{"type":["object","null"]},
             "candidates":{"type":"array","items":{"type":"object"}},
-            "sections":{"type":"array","items":{"type":"object",
+            "sections":{"type":"array",
+                "description":"In compact sections, omitted row fields and document or identity key fields take their value from the section's meta.defaults.",
+                "items":{"type":"object",
                 "properties":{
                     "rows":{"type":"array","items":{"type":"object","if":reference_tag,
                         "then":object(json!({"type":{},"row":{"$ref":"#/$defs/ReferenceItem"}}), &["row"])}},

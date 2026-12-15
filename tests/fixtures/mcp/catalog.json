@@ -6093,7 +6093,20 @@
                             "$ref": "#/$defs/Hash"
                           },
                           "derivedFrom": {
-                            "$ref": "#/$defs/DerivedFrom"
+                            "additionalProperties": false,
+                            "minProperties": 3,
+                            "properties": {
+                              "factDigest": {
+                                "$ref": "#/$defs/Hash"
+                              },
+                              "provenanceId": {
+                                "$ref": "#/$defs/Text"
+                              },
+                              "recordKind": {
+                                "const": "occurrence"
+                              }
+                            },
+                            "type": "object"
                           },
                           "document": {
                             "$ref": "#/$defs/DocumentKey"
@@ -8338,7 +8351,20 @@
                             "$ref": "#/$defs/Hash"
                           },
                           "derivedFrom": {
-                            "$ref": "#/$defs/DerivedFrom"
+                            "additionalProperties": false,
+                            "minProperties": 3,
+                            "properties": {
+                              "factDigest": {
+                                "$ref": "#/$defs/Hash"
+                              },
+                              "provenanceId": {
+                                "$ref": "#/$defs/Text"
+                              },
+                              "recordKind": {
+                                "const": "occurrence"
+                              }
+                            },
+                            "type": "object"
                           },
                           "document": {
                             "$ref": "#/$defs/DocumentKey"
@@ -10461,7 +10487,20 @@
                             "$ref": "#/$defs/Hash"
                           },
                           "derivedFrom": {
-                            "$ref": "#/$defs/DerivedFrom"
+                            "additionalProperties": false,
+                            "minProperties": 3,
+                            "properties": {
+                              "factDigest": {
+                                "$ref": "#/$defs/Hash"
+                              },
+                              "provenanceId": {
+                                "$ref": "#/$defs/Text"
+                              },
+                              "recordKind": {
+                                "const": "occurrence"
+                              }
+                            },
+                            "type": "object"
                           },
                           "document": {
                             "$ref": "#/$defs/DocumentKey"

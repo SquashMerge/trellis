@@ -18,8 +18,9 @@ const REVIEWED_MODEL_REVISION: &str = "5fb34e870f49f19e79c94d5e118f5ee730133279"
 async fn producer_reference_sidecars_keep_native_call_counts_and_graph_depth() {
     use crate::explore_catalog::Checkout;
     use crate::graph_query_store::ReferenceCheckout;
-    use trellis::mcp::catalog::ToolSet;
+    use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
 
+    let schemas = advertised(OutputSchemas::Full, ToolSet::Default);
     let mut pairs = Vec::new();
     for with_native_call in [false, true] {
         let ReferenceCheckout {
@@ -46,9 +47,14 @@ async fn producer_reference_sidecars_keep_native_call_counts_and_graph_depth() {
                 }
                 let reply = session.request("tools/call", json!({"name":name,"arguments":args}));
                 tool(&reply, None, true);
-                pairs.push(
-                    json!({"name":name,"structuredContent":reply["result"]["structuredContent"]}),
-                );
+                let envelope = &reply["result"]["structuredContent"];
+                let mut wrong_proof = envelope.clone();
+                wrong_proof["data"]["references"]["provenance"][0]["derivedFrom"]["recordKind"] =
+                    json!("relationship");
+                let schema =
+                    &schemas.iter().find(|entry| entry["name"] == name).unwrap()["outputSchema"];
+                pairs.push(json!({"name":name,"structuredContent":envelope,
+                    "fullSchema":schema,"invalidVariants":{"non-occurrence reference proof":wrong_proof}}));
                 let data = &reply["result"]["structuredContent"]["data"];
                 let native_rows = if native == "edges" {
                     &data["result"][native]
@@ -183,6 +189,10 @@ async fn graph_sidecars_count_only_retained_expanded_subjects() {
                 assert_eq!(sample["total"], reference_count);
                 assert_eq!(data["referenceCoverage"]["gapDocuments"], retained.len());
                 let items = sample["items"].as_array().unwrap();
+                assert!(
+                    !items.is_empty(),
+                    "no sample under native cut: {direction}, compact={compact}, scoped={scoped}"
+                );
                 assert_eq!(sample["omitted"], reference_count - items.len());
                 let used: BTreeSet<_> = items
                     .iter()
@@ -21319,6 +21329,7 @@ async fn call_graph_oversized_answer_is_byte_reduced_and_valid() {
         json!({"nodes":0,"edges":500 - k})
     );
     assert_eq!(*result, mcp.store_answer(&arguments, Some(k)));
+    assert_eq!(envelope["data"]["completeness"]["gapDocuments"], 0);
     assert!(
         result["frontier"]
             .as_array()
@@ -21331,16 +21342,44 @@ async fn call_graph_oversized_answer_is_byte_reduced_and_valid() {
         let mut candidate = envelope.clone();
         let result = mcp.store_answer(&arguments, Some(count));
         let edges = result["edges"].as_array().unwrap();
-        let (bound, unproven) = edges.iter().fold((0, 0), |(bound, unproven), edge| {
-            let sites = edge["callSiteCount"].as_u64().unwrap();
-            if matches!(edge["boundaryReason"].as_str(), Some("none" | "external")) {
-                (bound + sites, unproven)
-            } else {
-                (bound, unproven + sites)
-            }
-        });
+        let omitted_evidence = result["omitted"]["evidence"].as_u64().unwrap_or(0);
+        let (bound, unproven) =
+            edges
+                .iter()
+                .fold((0, omitted_evidence), |(bound, unproven), edge| {
+                    let sites = edge["callSiteCount"].as_u64().unwrap();
+                    match edge["boundaryReason"].as_str().unwrap() {
+                        "none" | "external" => (bound + sites, unproven),
+                        "nodeLimit" => (bound, unproven),
+                        _ => (bound, unproven + sites),
+                    }
+                });
         candidate["data"]["completeness"]["boundSites"] = json!(bound);
         candidate["data"]["completeness"]["unprovenSites"] = json!(unproven);
+        let bound_note = if count < 500 {
+            "more sites than fit in one response: ask with `compact:true` or a smaller `limit`"
+        } else {
+            "the graph's depth, node, call or filter bounds cut it (see frontier)"
+        };
+        let note = if unproven == 0 {
+            format!(
+                "{}{}",
+                bound_note[..1].to_ascii_uppercase(),
+                &bound_note[1..]
+            )
+        } else {
+            let sites = if unproven == 1 { "site" } else { "sites" };
+            format!("{unproven} unproven {sites}; {bound_note}")
+        };
+        candidate["data"]["completeness"]["note"] = json!(format!(
+            "{note}. Not seen: dynamic dispatch targets, implicit calls, procedural macro output."
+        ));
+        if count == k {
+            assert_eq!(
+                candidate["data"]["completeness"],
+                envelope["data"]["completeness"]
+            );
+        }
         candidate["data"]["responseOmitted"]["edges"] = result["omitted"]["responseBytes"].clone();
         candidate["truncated"] = result["truncated"].clone();
         candidate["truncationReason"] = if count < 500 {
