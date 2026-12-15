@@ -133,14 +133,14 @@ jobs:
       # shared heavy-run lease (one medium slot), so CI takes turns with local
       # builds instead of competing for the machine. Setup above stays outside it.
       - run: |
-          if [ "$RUNNER_OS" = macOS ]; then
+          if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
             exec ./tools/heavy_run.sh ./tools/verify ${{ matrix.lanes }}
           fi
           exec ./tools/verify ${{ matrix.lanes }}
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
           TRELLIS_BROWSER_SYSTEM_DEPS: ${{ runner.os == 'Linux' && '1' || '' }}
-          MIMIR_HEAVY_LOCK_FILE: ${{ runner.os == 'macOS' && '/Users/Shared/mimir-heavy-locks/heavy.lock' || '' }}
+          MIMIR_HEAVY_LOCK_FILE: ${{ runner.environment == 'self-hosted' && '/Users/Shared/mimir-heavy-locks/heavy.lock' || '' }}
           MIMIR_HEAVY_TIER: medium
           MIMIR_HEAVY_LOCK_TIMEOUT: 14400
           MIMIR_HEAVY_LABEL: "gh:${{ github.repository }} ${{ github.job }}/${{ matrix.job }} #${{ github.run_number }}"
