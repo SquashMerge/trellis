@@ -204,12 +204,14 @@ impl EvidenceResponse {
         // Current rows must reach a current declaration. A projection instead follows
         // the publisher's endpoint disposition for this producer at the same basis, in
         // addition to checking the endpoint's native version (Decision 0021 D4).
+        // Keep damaged rows visible to the decoder: as in semantic_projection_for, a
+        // current document covered by the projecting producer must have a disposition.
         let sql = format!(
             "WITH payloads AS (
                 SELECT d.vid,v.id AS version_id,v.content_hash,d.language,d.path,
                     n.source_set_id AS source_set,c.payload_id,c.tuple_id,c.producer_id,
                     c.revision_id AS reading,b.native_revision_id AS native,o.basis_pin,
-                    b.published_index_revision AS basis_revision
+                    b.published_index_revision AS basis_revision,pd.pending AS source_pending
                 FROM revision_documents d
                 JOIN native_revisions n ON n.id=d.revision_id
                 JOIN document_versions v ON v.vid=d.vid
@@ -220,9 +222,11 @@ impl EvidenceResponse {
                 JOIN semantic_coverage c ON c.revision_id=coalesce(o.basis_pin,d.revision_id)
                     AND c.producer_id=producer.value AND c.language=d.language AND c.path=d.path
                 JOIN native_revisions b ON b.id=c.revision_id AND b.source_set_id=n.source_set_id
-                JOIN semantic_payloads p ON p.payload_id=c.payload_id AND p.version_id=v.id
-                WHERE d.revision_id=?1 AND d.coverage_selected=1 AND c.selected=1
-                  AND c.state IN ('complete','partial') AND (o.basis_pin IS NULL OR pd.pending=0)
+                JOIN semantic_payloads p ON p.payload_id=c.payload_id
+                WHERE d.revision_id=?1 AND c.selected=1
+                  AND c.state IN ('complete','partial') AND pd.pending IS NOT 1
+                  AND ((d.coverage_selected=1 AND p.version_id=v.id)
+                    OR (o.basis_pin IS NOT NULL AND pd.pending IS NULL))
             ), matching AS ({filter})
             SELECT m.subject,m.version_id,m.content_hash,m.language,m.path,m.source_set,m.native,m.basis_pin,
                 r.body,r.start_byte,r.end_byte,r.target_language,r.target_path,r.target_id,r.owner_id,
@@ -231,12 +235,24 @@ impl EvidenceResponse {
                 b.language,b.source_set_id,b.captured_native_revision_id,b.source_manifest_hash,
                 b.toolchain_hash,b.config_hash,b.dependency_hash,
                 json_extract(CAST(batch.descriptor_bytes AS TEXT),'$.generation.origin'),
-                rd.language,rd.path,cap.capture_id,m.basis_revision
+                rd.language,rd.path,cap.capture_id,m.basis_revision,
+                m.basis_pin IS NOT NULL AND m.source_pending IS NULL,
+                target_language.language IS NOT NULL AND endpoint.pending IS NULL
             FROM matching m
             JOIN semantic_producer_references r ON r.rowid=m.fact_row
             LEFT JOIN native_version_declarations owner ON owner.vid=m.vid AND owner.syntax_id=r.owner_id
             LEFT JOIN revision_documents td ON td.revision_id=?1 AND td.language=r.target_language AND td.path=r.target_path
             LEFT JOIN native_version_declarations target ON target.vid=td.vid AND target.syntax_id=r.target_id
+            LEFT JOIN revision_documents old
+              ON old.revision_id=m.basis_pin AND old.language=td.language AND old.path=td.path AND old.vid=td.vid
+            LEFT JOIN semantic_projection_documents endpoint
+              ON m.basis_pin IS NOT NULL AND endpoint.revision_id=td.revision_id
+              AND endpoint.producer_id=m.producer_id AND endpoint.language=td.language AND endpoint.path=td.path
+            LEFT JOIN semantic_revision_producers target_producer
+              ON m.basis_pin IS NOT NULL AND target_producer.revision_id=td.revision_id AND target_producer.id=m.producer_id
+            LEFT JOIN semantic_producer_languages target_language
+              ON target_language.id=target_producer.id AND target_language.version=target_producer.version
+              AND target_language.language=td.language
             LEFT JOIN semantic_provenance p ON p.payload_id=r.payload_id AND p.ordinal=r.provenance_ordinal
             LEFT JOIN semantic_basis b ON b.payload_id=p.payload_id AND b.basis_id=p.basis_id
             LEFT JOIN semantic_coverage_freshness f ON f.revision_id=m.reading AND f.tuple_id=m.tuple_id AND f.basis_id=b.basis_id
@@ -246,17 +262,10 @@ impl EvidenceResponse {
                 AND cap.artifact_hash=b.artifact_hash AND cap.captured_revision=b.captured_native_revision_id
                 AND cap.producer_id=m.producer_id AND cap.source_set_id=m.source_set
             LEFT JOIN semantic_raw_batches batch ON batch.batch_id=cap.batch_id
-            WHERE (m.basis_pin IS NULL AND target.syntax_id IS NULL)
-              OR (f.freshness IS NOT 'stale'
-                AND (m.basis_pin IS NULL OR (target.syntax_id IS NOT NULL AND EXISTS (
-                    SELECT 1 FROM revision_documents old
-                    JOIN semantic_projection_documents endpoint
-                      ON endpoint.revision_id=td.revision_id AND endpoint.producer_id=m.producer_id
-                      AND endpoint.language=td.language AND endpoint.path=td.path AND endpoint.pending=0
-                    WHERE old.revision_id=m.basis_pin AND old.language=td.language
-                      AND old.path=td.path AND old.vid=td.vid
-                )))
-                AND NOT EXISTS (
+            WHERE (m.basis_pin IS NOT NULL AND m.source_pending IS NULL)
+              OR (target_language.language IS NOT NULL AND endpoint.pending IS NULL)
+              OR ((m.basis_pin IS NULL OR (old.vid IS NOT NULL AND endpoint.pending=0))
+                AND (target.syntax_id IS NULL OR (f.freshness IS NOT 'stale' AND NOT EXISTS (
                     SELECT 1 FROM semantic_references nr
                     JOIN native_version_references nv ON nv.vid=m.vid AND nv.id=nr.reference_id
                     JOIN semantic_provenance np ON np.payload_id=nr.payload_id AND np.ordinal=nr.provenance_ordinal
@@ -267,7 +276,7 @@ impl EvidenceResponse {
                       AND nr.start_byte=r.start_byte AND nr.end_byte=r.end_byte
                       AND nr.declared_internal_language=r.target_language AND nr.declared_internal_path=r.target_path
                       AND nr.declared_internal_syntax_id=r.target_id
-                ))
+                ))))
             ORDER BY m.subject,m.path,m.language,r.start_byte,r.end_byte,r.target_language,r.target_path,r.target_id"
         );
         let mut statement = self.db.prepare_cached(&sql)?;
@@ -279,6 +288,18 @@ impl EvidenceResponse {
         let mut bases = BTreeMap::<i64, sem::SemanticBasis>::new();
         while let Some(row) = rows.next()? {
             check()?;
+            ensure!(
+                !row.get::<_, bool>(40)?,
+                self.corrupt_evidence(
+                    "store_unavailable: source projection document disposition missing"
+                )
+            );
+            ensure!(
+                !row.get::<_, bool>(41)?,
+                self.corrupt_evidence(
+                    "store_unavailable: target projection document disposition missing"
+                )
+            );
             let target_role: String = row.get::<_, Option<_>>(16)?.ok_or_else(|| {
                 self.corrupt_evidence(
                     "store_unavailable: selected producer reference target absent",
@@ -4354,23 +4375,23 @@ pub(crate) mod producer_reference_tests {
         let head = fixture.advance();
         assert_ne!(head, fixture.pin);
         let scope = McpReferenceScope::default();
-        let rows = |pin| {
+        let try_rows = |pin, target: &Declaration| {
+            let read = fixture.store.evidence_response().unwrap();
+            let directional = |direction, subject| {
+                read.mcp_producer_references(pin, None, direction, &[subject], &scope, &mut || {
+                    Ok(())
+                })
+                .map(|mut relation| relation.groups.remove(0))
+            };
             (
-                fixture
-                    .relation(pin, GraphDirection::Callers, &[&fixture.target], &scope)
-                    .groups
-                    .remove(0),
-                fixture
-                    .relation(pin, GraphDirection::Callees, &[&fixture.caller], &scope)
-                    .groups
-                    .remove(0),
-                fixture
-                    .store
-                    .evidence_response()
-                    .unwrap()
-                    .architecture_producer_references(pin, |_, _| true, &mut || Ok(()))
-                    .unwrap(),
+                directional(GraphDirection::Callers, target),
+                directional(GraphDirection::Callees, &fixture.caller),
+                read.architecture_producer_references(pin, |_, _| true, &mut || Ok(())),
             )
+        };
+        let rows = |pin| {
+            let (incoming, outgoing, architecture) = try_rows(pin, &fixture.target);
+            (incoming.unwrap(), outgoing.unwrap(), architecture.unwrap())
         };
         let (incoming, outgoing, architecture) = rows(head);
         let (pinned_in, pinned_out, pinned_arch) = rows(fixture.pin);
@@ -4468,40 +4489,104 @@ pub(crate) mod producer_reference_tests {
         pending(PATH, 0);
         assert_eq!(rows(head).2.len(), 1);
 
-        // A later valid manifest really lacks the endpoint. Force only the source
-        // disposition eligible to exercise omission at the endpoint, not the earlier
-        // pending-source filter.
-        fs::remove_file(fixture._root.path().join(ENDPOINT)).unwrap();
-        let removed = fixture.serve(head);
+        let assert_corrupt = |target, message: &str| {
+            let (incoming, outgoing, architecture) = try_rows(head, target);
+            for result in [incoming, outgoing, architecture] {
+                let error = result.unwrap_err();
+                assert!(
+                    error.downcast_ref::<SelectedIntegrity>().is_some(),
+                    "{error:#}"
+                );
+                assert!(error.to_string().contains(message), "{error:#}");
+            }
+        };
+        for (path, message) in [
+            (PATH, "source projection document disposition missing"),
+            (ENDPOINT, "target projection document disposition missing"),
+        ] {
+            fixture.edit(&format!(
+                "DELETE FROM semantic_projection_documents
+                 WHERE revision_id='{}' AND producer_id='rust-analyzer' AND path='{path}'",
+                semantic_pin_key(head),
+            ));
+            assert_corrupt(&fixture.target, message);
+            fixture.edit(&format!(
+                "INSERT INTO semantic_projection_documents VALUES('{}','rust-analyzer','rust','{path}',0)",
+                semantic_pin_key(head),
+            ));
+            assert_eq!(rows(head).2.len(), 1);
+        }
+
+        // The endpoint version and disposition are still eligible. Break the selected
+        // fact's declaration link without damaging the admitted native manifest.
+        fixture.edit(
+            "UPDATE semantic_producer_references SET target_id=zeroblob(16),
+             body=json_set(body,'$.targetSyntaxId','sid:v1:00000000000000000000000000000000')",
+        );
+        let mut missing = fixture.target.clone();
+        missing.syntax_id = "sid:v1:00000000000000000000000000000000".into();
+        assert_corrupt(&missing, "selected producer reference target absent");
+        let target_hex = hex::encode(id_codec::encode_sid(&fixture.target.syntax_id).unwrap());
+        fixture.edit(&format!(
+            "UPDATE semantic_producer_references SET target_id=x'{target_hex}',
+             body=json_set(body,'$.targetSyntaxId','{}')",
+            fixture.target.syntax_id,
+        ));
+        assert_eq!(rows(head).2.len(), 1);
+
+        // Read real later manifests with a changed, then removed endpoint. Force only
+        // the source eligible to exercise the endpoint guard instead of source pending.
+        let force_source_eligible = |pin| {
+            fixture.edit(&format!(
+                "UPDATE semantic_projection_documents SET pending=0
+                 WHERE revision_id='{}' AND producer_id='rust-analyzer' AND path='{PATH}'",
+                semantic_pin_key(pin),
+            ));
+        };
+        let endpoint = fixture._root.path().join(ENDPOINT);
+        let text = fs::read_to_string(&endpoint).unwrap();
+        fs::write(&endpoint, format!("{text}// changed endpoint version\n")).unwrap();
+        let changed = fixture.serve(head);
+        force_source_eligible(changed);
+        // Even an eligible disposition cannot authorize an older endpoint version.
         fixture.edit(&format!(
             "UPDATE semantic_projection_documents SET pending=0
-             WHERE revision_id='{}' AND producer_id='rust-analyzer' AND path='{PATH}'",
-            semantic_pin_key(removed),
+             WHERE revision_id='{}' AND producer_id='rust-analyzer' AND path='{ENDPOINT}'",
+            semantic_pin_key(changed),
         ));
+        fs::remove_file(fixture._root.path().join(ENDPOINT)).unwrap();
+        let removed = fixture.serve(changed);
+        force_source_eligible(removed);
         let read = fixture.store.evidence_response().unwrap();
-        let source_version = |pin| {
-            v8_native_scope_for(
-                &read.db,
-                &fixture.caller.document,
-                &read.selected(Some(pin)).unwrap(),
-            )
-            .unwrap()
-            .unwrap()
-            .version_id
+        let version = |pin, document| {
+            v8_native_scope_for(&read.db, document, &read.selected(Some(pin)).unwrap())
+                .unwrap()
+                .map(|scope| scope.version_id)
         };
-        assert_eq!(source_version(removed), source_version(fixture.pin));
-        assert_eq!(
-            fixture
-                .store
-                .semantic_projection_at(removed, "rust-analyzer", "rust", PATH)
-                .unwrap()
-                .unwrap()
-                .semantic_status,
-            crate::model::SemanticStatus::OlderBasis,
+        let source = fixture.caller.document.as_ref();
+        let target = fixture.target.document.as_ref();
+        assert_eq!(version(changed, source), version(fixture.pin, source));
+        assert_eq!(version(removed, source), version(fixture.pin, source));
+        assert_ne!(
+            version(changed, target).unwrap(),
+            version(fixture.pin, target).unwrap()
         );
+        assert!(version(removed, target).is_none());
         drop(read);
-        let (incoming, outgoing, architecture) = rows(removed);
-        assert!(incoming.is_empty() && outgoing.is_empty() && architecture.is_empty());
+        for pin in [changed, removed] {
+            let projection = fixture
+                .store
+                .semantic_projection_at(pin, "rust-analyzer", "rust", PATH)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                projection.semantic_status,
+                crate::model::SemanticStatus::OlderBasis
+            );
+            assert_eq!(projection.semantic_basis_pin, fixture.pin);
+            let (incoming, outgoing, architecture) = rows(pin);
+            assert!(incoming.is_empty() && outgoing.is_empty() && architecture.is_empty());
+        }
         let (incoming, outgoing, architecture) = rows(fixture.pin);
         assert_eq!(
             (incoming.len(), outgoing.len(), architecture.len()),
