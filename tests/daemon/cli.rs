@@ -79,7 +79,7 @@ fn cli_architecture_references_producer_reference_lifecycle() {
                     ..Default::default()
                 },
                 scip::types::Occurrence {
-                    range: vec![6, 22, 39],
+                    range: vec![6, 19, 39],
                     symbol: target.symbol.clone(),
                     ..Default::default()
                 },
