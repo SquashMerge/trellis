@@ -735,7 +735,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 68
+                  "const": 69
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -4848,7 +4848,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Calls made inside one declaration (exactly one of `symbolId` or `lookupKey`), with semantic targets where a fresh producer covers the language, else name hints.",
+    "description": "Calls made inside one declaration (exactly one of `symbolId` or `lookupKey`), with semantic targets where a fresh producer covers the language, else name hints. Producer references are sampled separately.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -5284,6 +5284,65 @@
             "import",
             "alias"
           ]
+        },
+        "SemanticBasis": {
+          "additionalProperties": false,
+          "properties": {
+            "artifactHash": {
+              "$ref": "#/$defs/Hash"
+            },
+            "configHash": {
+              "$ref": "#/$defs/Hash"
+            },
+            "dependencyHash": {
+              "$ref": "#/$defs/Hash"
+            },
+            "language": {
+              "$ref": "#/$defs/Language"
+            },
+            "lookupDependencies": {
+              "items": {
+                "$ref": "#/$defs/Text"
+              },
+              "type": "array"
+            },
+            "producerHash": {
+              "$ref": "#/$defs/Hash"
+            },
+            "producerId": {
+              "$ref": "#/$defs/Text"
+            },
+            "producerVersion": {
+              "$ref": "#/$defs/Text"
+            },
+            "revisionId": {
+              "$ref": "#/$defs/Text"
+            },
+            "sourceManifestHash": {
+              "$ref": "#/$defs/Hash"
+            },
+            "sourceSetId": {
+              "$ref": "#/$defs/Text"
+            },
+            "toolchainHash": {
+              "$ref": "#/$defs/Hash"
+            }
+          },
+          "required": [
+            "producerId",
+            "producerVersion",
+            "producerHash",
+            "artifactHash",
+            "language",
+            "sourceSetId",
+            "revisionId",
+            "sourceManifestHash",
+            "toolchainHash",
+            "configHash",
+            "dependencyHash",
+            "lookupDependencies"
+          ],
+          "type": "object"
         },
         "SemanticProjection": {
           "additionalProperties": false,
@@ -6197,6 +6256,179 @@
                   },
                   "type": "array"
                 },
+                "referenceCoverage": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "gapDocuments": {
+                      "$ref": "#/$defs/UInt",
+                      "description": "Documents still uncovered for this reference relation after selected producer coverage."
+                    }
+                  },
+                  "required": [
+                    "gapDocuments"
+                  ],
+                  "type": "object"
+                },
+                "references": {
+                  "additionalProperties": false,
+                  "description": "Producer references, not calls. A counted sample with no continuation.",
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "document": {
+                            "$ref": "#/$defs/DocumentKey"
+                          },
+                          "origin": {
+                            "description": "Authenticated capture origin, when known.",
+                            "enum": [
+                              "trellisRun",
+                              "ownerPickup"
+                            ]
+                          },
+                          "ownerSyntaxId": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/SyntaxId"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "projection": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/SemanticProjection"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "provenanceId": {
+                            "$ref": "#/$defs/Text"
+                          },
+                          "range": {
+                            "$ref": "#/$defs/Range"
+                          },
+                          "revisionId": {
+                            "$ref": "#/$defs/Text"
+                          },
+                          "roles": {
+                            "items": {
+                              "enum": [
+                                "read",
+                                "write",
+                                "type",
+                                "import",
+                                "alias"
+                              ]
+                            },
+                            "type": "array"
+                          },
+                          "targetDocument": {
+                            "$ref": "#/$defs/DocumentKey"
+                          },
+                          "targetSyntaxId": {
+                            "$ref": "#/$defs/SyntaxId"
+                          }
+                        },
+                        "required": [
+                          "document",
+                          "revisionId",
+                          "range",
+                          "targetDocument",
+                          "targetSyntaxId",
+                          "ownerSyntaxId",
+                          "roles",
+                          "provenanceId",
+                          "projection"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "omitted": {
+                      "$ref": "#/$defs/UInt"
+                    },
+                    "provenance": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "basis": {
+                            "$ref": "#/$defs/SemanticBasis"
+                          },
+                          "contentHash": {
+                            "$ref": "#/$defs/Hash"
+                          },
+                          "derivedFrom": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "factDigest": {
+                                "$ref": "#/$defs/Hash"
+                              },
+                              "provenanceId": {
+                                "$ref": "#/$defs/Text"
+                              },
+                              "recordKind": {
+                                "const": "occurrence"
+                              }
+                            },
+                            "required": [
+                              "provenanceId",
+                              "recordKind",
+                              "factDigest"
+                            ],
+                            "type": "object"
+                          },
+                          "document": {
+                            "$ref": "#/$defs/DocumentKey"
+                          },
+                          "evidenceKind": {
+                            "const": "semanticReference"
+                          },
+                          "freshness": {
+                            "$ref": "#/$defs/Freshness"
+                          },
+                          "id": {
+                            "$ref": "#/$defs/Text"
+                          },
+                          "producerId": {
+                            "$ref": "#/$defs/Text"
+                          },
+                          "revisionId": {
+                            "$ref": "#/$defs/Text"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "producerId",
+                          "document",
+                          "revisionId",
+                          "contentHash",
+                          "evidenceKind",
+                          "basis",
+                          "freshness",
+                          "derivedFrom"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "total": {
+                      "$ref": "#/$defs/UInt"
+                    }
+                  },
+                  "required": [
+                    "total",
+                    "omitted",
+                    "items",
+                    "provenance"
+                  ],
+                  "type": "object"
+                },
                 "semanticBases": {
                   "items": {
                     "additionalProperties": false,
@@ -6309,7 +6541,9 @@
                 "stableLookupKey",
                 "semanticDocuments",
                 "completeness",
-                "page"
+                "page",
+                "references",
+                "referenceCoverage"
               ],
               "type": "object"
             },
@@ -6553,63 +6787,7 @@
                       "basis": {
                         "anyOf": [
                           {
-                            "additionalProperties": false,
-                            "properties": {
-                              "artifactHash": {
-                                "$ref": "#/$defs/Hash"
-                              },
-                              "configHash": {
-                                "$ref": "#/$defs/Hash"
-                              },
-                              "dependencyHash": {
-                                "$ref": "#/$defs/Hash"
-                              },
-                              "language": {
-                                "$ref": "#/$defs/Language"
-                              },
-                              "lookupDependencies": {
-                                "items": {
-                                  "$ref": "#/$defs/Text"
-                                },
-                                "type": "array"
-                              },
-                              "producerHash": {
-                                "$ref": "#/$defs/Hash"
-                              },
-                              "producerId": {
-                                "$ref": "#/$defs/Text"
-                              },
-                              "producerVersion": {
-                                "$ref": "#/$defs/Text"
-                              },
-                              "revisionId": {
-                                "$ref": "#/$defs/Text"
-                              },
-                              "sourceManifestHash": {
-                                "$ref": "#/$defs/Hash"
-                              },
-                              "sourceSetId": {
-                                "$ref": "#/$defs/Text"
-                              },
-                              "toolchainHash": {
-                                "$ref": "#/$defs/Hash"
-                              }
-                            },
-                            "required": [
-                              "producerId",
-                              "producerVersion",
-                              "producerHash",
-                              "artifactHash",
-                              "language",
-                              "sourceSetId",
-                              "revisionId",
-                              "sourceManifestHash",
-                              "toolchainHash",
-                              "configHash",
-                              "dependencyHash",
-                              "lookupDependencies"
-                            ],
-                            "type": "object"
+                            "$ref": "#/$defs/SemanticBasis"
                           },
                           {
                             "type": "null"
@@ -7034,7 +7212,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Call sites whose callee name matches one declaration (exactly one of `symbolId` or `lookupKey`). Only `bindingMatch:\"boundHere\"` is proof; `includeElsewhere:true` adds callers bound elsewhere.",
+    "description": "Call sites whose callee name matches one declaration (exactly one of `symbolId` or `lookupKey`). Only `bindingMatch:\"boundHere\"` is proof; `includeElsewhere:true` adds callers bound elsewhere. Producer references are sampled separately.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -7615,6 +7793,65 @@
             "import",
             "alias"
           ]
+        },
+        "SemanticBasis": {
+          "additionalProperties": false,
+          "properties": {
+            "artifactHash": {
+              "$ref": "#/$defs/Hash"
+            },
+            "configHash": {
+              "$ref": "#/$defs/Hash"
+            },
+            "dependencyHash": {
+              "$ref": "#/$defs/Hash"
+            },
+            "language": {
+              "$ref": "#/$defs/Language"
+            },
+            "lookupDependencies": {
+              "items": {
+                "$ref": "#/$defs/Text"
+              },
+              "type": "array"
+            },
+            "producerHash": {
+              "$ref": "#/$defs/Hash"
+            },
+            "producerId": {
+              "$ref": "#/$defs/Text"
+            },
+            "producerVersion": {
+              "$ref": "#/$defs/Text"
+            },
+            "revisionId": {
+              "$ref": "#/$defs/Text"
+            },
+            "sourceManifestHash": {
+              "$ref": "#/$defs/Hash"
+            },
+            "sourceSetId": {
+              "$ref": "#/$defs/Text"
+            },
+            "toolchainHash": {
+              "$ref": "#/$defs/Hash"
+            }
+          },
+          "required": [
+            "producerId",
+            "producerVersion",
+            "producerHash",
+            "artifactHash",
+            "language",
+            "sourceSetId",
+            "revisionId",
+            "sourceManifestHash",
+            "toolchainHash",
+            "configHash",
+            "dependencyHash",
+            "lookupDependencies"
+          ],
+          "type": "object"
         },
         "SemanticProjection": {
           "additionalProperties": false,
@@ -8587,6 +8824,179 @@
                   },
                   "type": "array"
                 },
+                "referenceCoverage": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "gapDocuments": {
+                      "$ref": "#/$defs/UInt",
+                      "description": "Documents still uncovered for this reference relation after selected producer coverage."
+                    }
+                  },
+                  "required": [
+                    "gapDocuments"
+                  ],
+                  "type": "object"
+                },
+                "references": {
+                  "additionalProperties": false,
+                  "description": "Producer references, not calls. A counted sample with no continuation.",
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "document": {
+                            "$ref": "#/$defs/DocumentKey"
+                          },
+                          "origin": {
+                            "description": "Authenticated capture origin, when known.",
+                            "enum": [
+                              "trellisRun",
+                              "ownerPickup"
+                            ]
+                          },
+                          "ownerSyntaxId": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/SyntaxId"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "projection": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/SemanticProjection"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "provenanceId": {
+                            "$ref": "#/$defs/Text"
+                          },
+                          "range": {
+                            "$ref": "#/$defs/Range"
+                          },
+                          "revisionId": {
+                            "$ref": "#/$defs/Text"
+                          },
+                          "roles": {
+                            "items": {
+                              "enum": [
+                                "read",
+                                "write",
+                                "type",
+                                "import",
+                                "alias"
+                              ]
+                            },
+                            "type": "array"
+                          },
+                          "targetDocument": {
+                            "$ref": "#/$defs/DocumentKey"
+                          },
+                          "targetSyntaxId": {
+                            "$ref": "#/$defs/SyntaxId"
+                          }
+                        },
+                        "required": [
+                          "document",
+                          "revisionId",
+                          "range",
+                          "targetDocument",
+                          "targetSyntaxId",
+                          "ownerSyntaxId",
+                          "roles",
+                          "provenanceId",
+                          "projection"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "omitted": {
+                      "$ref": "#/$defs/UInt"
+                    },
+                    "provenance": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "basis": {
+                            "$ref": "#/$defs/SemanticBasis"
+                          },
+                          "contentHash": {
+                            "$ref": "#/$defs/Hash"
+                          },
+                          "derivedFrom": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "factDigest": {
+                                "$ref": "#/$defs/Hash"
+                              },
+                              "provenanceId": {
+                                "$ref": "#/$defs/Text"
+                              },
+                              "recordKind": {
+                                "const": "occurrence"
+                              }
+                            },
+                            "required": [
+                              "provenanceId",
+                              "recordKind",
+                              "factDigest"
+                            ],
+                            "type": "object"
+                          },
+                          "document": {
+                            "$ref": "#/$defs/DocumentKey"
+                          },
+                          "evidenceKind": {
+                            "const": "semanticReference"
+                          },
+                          "freshness": {
+                            "$ref": "#/$defs/Freshness"
+                          },
+                          "id": {
+                            "$ref": "#/$defs/Text"
+                          },
+                          "producerId": {
+                            "$ref": "#/$defs/Text"
+                          },
+                          "revisionId": {
+                            "$ref": "#/$defs/Text"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "producerId",
+                          "document",
+                          "revisionId",
+                          "contentHash",
+                          "evidenceKind",
+                          "basis",
+                          "freshness",
+                          "derivedFrom"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "total": {
+                      "$ref": "#/$defs/UInt"
+                    }
+                  },
+                  "required": [
+                    "total",
+                    "omitted",
+                    "items",
+                    "provenance"
+                  ],
+                  "type": "object"
+                },
                 "scopeCoverage": {
                   "items": {
                     "$ref": "#/$defs/LanguageStatus"
@@ -8710,7 +9120,9 @@
                 "semanticDocuments",
                 "bindingMatches",
                 "completeness",
-                "page"
+                "page",
+                "references",
+                "referenceCoverage"
               ],
               "type": "object"
             },
@@ -8954,63 +9366,7 @@
                       "basis": {
                         "anyOf": [
                           {
-                            "additionalProperties": false,
-                            "properties": {
-                              "artifactHash": {
-                                "$ref": "#/$defs/Hash"
-                              },
-                              "configHash": {
-                                "$ref": "#/$defs/Hash"
-                              },
-                              "dependencyHash": {
-                                "$ref": "#/$defs/Hash"
-                              },
-                              "language": {
-                                "$ref": "#/$defs/Language"
-                              },
-                              "lookupDependencies": {
-                                "items": {
-                                  "$ref": "#/$defs/Text"
-                                },
-                                "type": "array"
-                              },
-                              "producerHash": {
-                                "$ref": "#/$defs/Hash"
-                              },
-                              "producerId": {
-                                "$ref": "#/$defs/Text"
-                              },
-                              "producerVersion": {
-                                "$ref": "#/$defs/Text"
-                              },
-                              "revisionId": {
-                                "$ref": "#/$defs/Text"
-                              },
-                              "sourceManifestHash": {
-                                "$ref": "#/$defs/Hash"
-                              },
-                              "sourceSetId": {
-                                "$ref": "#/$defs/Text"
-                              },
-                              "toolchainHash": {
-                                "$ref": "#/$defs/Hash"
-                              }
-                            },
-                            "required": [
-                              "producerId",
-                              "producerVersion",
-                              "producerHash",
-                              "artifactHash",
-                              "language",
-                              "sourceSetId",
-                              "revisionId",
-                              "sourceManifestHash",
-                              "toolchainHash",
-                              "configHash",
-                              "dependencyHash",
-                              "lookupDependencies"
-                            ],
-                            "type": "object"
+                            "$ref": "#/$defs/SemanticBasis"
                           },
                           {
                             "type": "null"
@@ -9734,7 +10090,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Bounded call graph from one declaration (exactly one of `symbolId` or `lookupKey`) over exact semantic bindings. `direction:\"callers\"` with `depth` N answers which functions reach X within N calls.",
+    "description": "Bounded call graph from one declaration (exactly one of `symbolId` or `lookupKey`) over exact semantic bindings. `direction:\"callers\"` with `depth` N answers which functions reach X within N calls. Producer references are sampled separately.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -10375,6 +10731,62 @@
             "alias"
           ]
         },
+        "SemanticBasis": {
+          "additionalProperties": false,
+          "properties": {
+            "artifactHash": {
+              "$ref": "#/$defs/Hash"
+            },
+            "configHash": {
+              "$ref": "#/$defs/Hash"
+            },
+            "dependencyHash": {
+              "$ref": "#/$defs/Hash"
+            },
+            "language": {
+              "$ref": "#/$defs/Language"
+            },
+            "lookupDependencies": {
+              "$ref": "#/$defs/Texts"
+            },
+            "producerHash": {
+              "$ref": "#/$defs/Hash"
+            },
+            "producerId": {
+              "$ref": "#/$defs/Text"
+            },
+            "producerVersion": {
+              "$ref": "#/$defs/Text"
+            },
+            "revisionId": {
+              "$ref": "#/$defs/Text"
+            },
+            "sourceManifestHash": {
+              "$ref": "#/$defs/Hash"
+            },
+            "sourceSetId": {
+              "$ref": "#/$defs/Text"
+            },
+            "toolchainHash": {
+              "$ref": "#/$defs/Hash"
+            }
+          },
+          "required": [
+            "producerId",
+            "producerVersion",
+            "producerHash",
+            "artifactHash",
+            "language",
+            "sourceSetId",
+            "revisionId",
+            "sourceManifestHash",
+            "toolchainHash",
+            "configHash",
+            "dependencyHash",
+            "lookupDependencies"
+          ],
+          "type": "object"
+        },
         "SemanticProjection": {
           "additionalProperties": false,
           "properties": {
@@ -10547,6 +10959,183 @@
                 "completeness": {
                   "$ref": "#/$defs/Completeness",
                   "description": "The answer's sites, unproven sites and the unmeasured source of the expanded nodes; the envelope `partial` follows it."
+                },
+                "referenceCoverage": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "gapDocuments": {
+                      "$ref": "#/$defs/UInt",
+                      "description": "Documents still uncovered for this reference relation after selected producer coverage."
+                    }
+                  },
+                  "required": [
+                    "gapDocuments"
+                  ],
+                  "type": "object"
+                },
+                "references": {
+                  "additionalProperties": false,
+                  "description": "Producer references, not calls. A counted sample with no continuation.",
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "document": {
+                            "$ref": "#/$defs/DocumentKey"
+                          },
+                          "origin": {
+                            "description": "Authenticated capture origin, when known.",
+                            "enum": [
+                              "trellisRun",
+                              "ownerPickup"
+                            ]
+                          },
+                          "ownerSyntaxId": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/SyntaxId"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "projection": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/SemanticProjection"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "provenanceId": {
+                            "$ref": "#/$defs/Text"
+                          },
+                          "range": {
+                            "$ref": "#/$defs/Range"
+                          },
+                          "revisionId": {
+                            "$ref": "#/$defs/Text"
+                          },
+                          "roles": {
+                            "items": {
+                              "enum": [
+                                "read",
+                                "write",
+                                "type",
+                                "import",
+                                "alias"
+                              ]
+                            },
+                            "type": "array"
+                          },
+                          "subjectSyntaxId": {
+                            "$ref": "#/$defs/SyntaxId"
+                          },
+                          "targetDocument": {
+                            "$ref": "#/$defs/DocumentKey"
+                          },
+                          "targetSyntaxId": {
+                            "$ref": "#/$defs/SyntaxId"
+                          }
+                        },
+                        "required": [
+                          "document",
+                          "revisionId",
+                          "range",
+                          "targetDocument",
+                          "targetSyntaxId",
+                          "ownerSyntaxId",
+                          "roles",
+                          "provenanceId",
+                          "projection",
+                          "subjectSyntaxId"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "omitted": {
+                      "$ref": "#/$defs/UInt"
+                    },
+                    "provenance": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "basis": {
+                            "$ref": "#/$defs/SemanticBasis"
+                          },
+                          "contentHash": {
+                            "$ref": "#/$defs/Hash"
+                          },
+                          "derivedFrom": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "factDigest": {
+                                "$ref": "#/$defs/Hash"
+                              },
+                              "provenanceId": {
+                                "$ref": "#/$defs/Text"
+                              },
+                              "recordKind": {
+                                "const": "occurrence"
+                              }
+                            },
+                            "required": [
+                              "provenanceId",
+                              "recordKind",
+                              "factDigest"
+                            ],
+                            "type": "object"
+                          },
+                          "document": {
+                            "$ref": "#/$defs/DocumentKey"
+                          },
+                          "evidenceKind": {
+                            "const": "semanticReference"
+                          },
+                          "freshness": {
+                            "$ref": "#/$defs/Freshness"
+                          },
+                          "id": {
+                            "$ref": "#/$defs/Text"
+                          },
+                          "producerId": {
+                            "$ref": "#/$defs/Text"
+                          },
+                          "revisionId": {
+                            "$ref": "#/$defs/Text"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "producerId",
+                          "document",
+                          "revisionId",
+                          "contentHash",
+                          "evidenceKind",
+                          "basis",
+                          "freshness",
+                          "derivedFrom"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "total": {
+                      "$ref": "#/$defs/UInt"
+                    }
+                  },
+                  "required": [
+                    "total",
+                    "omitted",
+                    "items",
+                    "provenance"
+                  ],
+                  "type": "object"
                 },
                 "requested": {
                   "$ref": "#/$defs/GraphRequest"
@@ -11457,7 +12046,9 @@
                 "result",
                 "stableLookupKey",
                 "responseOmitted",
-                "completeness"
+                "completeness",
+                "references",
+                "referenceCoverage"
               ],
               "type": "object"
             },
@@ -11710,60 +12301,7 @@
                       "basis": {
                         "anyOf": [
                           {
-                            "additionalProperties": false,
-                            "properties": {
-                              "artifactHash": {
-                                "$ref": "#/$defs/Hash"
-                              },
-                              "configHash": {
-                                "$ref": "#/$defs/Hash"
-                              },
-                              "dependencyHash": {
-                                "$ref": "#/$defs/Hash"
-                              },
-                              "language": {
-                                "$ref": "#/$defs/Language"
-                              },
-                              "lookupDependencies": {
-                                "$ref": "#/$defs/Texts"
-                              },
-                              "producerHash": {
-                                "$ref": "#/$defs/Hash"
-                              },
-                              "producerId": {
-                                "$ref": "#/$defs/Text"
-                              },
-                              "producerVersion": {
-                                "$ref": "#/$defs/Text"
-                              },
-                              "revisionId": {
-                                "$ref": "#/$defs/Text"
-                              },
-                              "sourceManifestHash": {
-                                "$ref": "#/$defs/Hash"
-                              },
-                              "sourceSetId": {
-                                "$ref": "#/$defs/Text"
-                              },
-                              "toolchainHash": {
-                                "$ref": "#/$defs/Hash"
-                              }
-                            },
-                            "required": [
-                              "producerId",
-                              "producerVersion",
-                              "producerHash",
-                              "artifactHash",
-                              "language",
-                              "sourceSetId",
-                              "revisionId",
-                              "sourceManifestHash",
-                              "toolchainHash",
-                              "configHash",
-                              "dependencyHash",
-                              "lookupDependencies"
-                            ],
-                            "type": "object"
+                            "$ref": "#/$defs/SemanticBasis"
                           },
                           {
                             "type": "null"
@@ -13099,6 +13637,13 @@
               "enum": [
                 "structural",
                 "semantic"
+              ]
+            },
+            "origin": {
+              "description": "Authenticated capture origin, when known.",
+              "enum": [
+                "trellisRun",
+                "ownerPickup"
               ]
             },
             "owner": {

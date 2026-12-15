@@ -38,6 +38,8 @@ Existing native call classifications, labels and text summaries still describe c
 **Known phase 1 limit:** the standalone relations are bounded samples. Neither a
 reference cursor nor reuse of a native continuation fetches omitted references.
 Explore provides continuation for its declaration callers/callees instead.
+[#1700](1700-call-list-paging.md)'s `offset` pages the native calls of the standalone
+lists only: every page carries the same bounded reference sample and coverage.
 
 ## Explore and architecture display
 
@@ -102,6 +104,13 @@ replace the native call and Find summary or create a second read-time tally.
 The closed compact and full output contracts add the reference fields and proof
 closure. Describe `gapDocuments` as documents still uncovered in the catalog.
 The envelope version, existing input shapes and byte bounds stay unchanged.
-The seed plans `toolVersion` 66 → 67. [#1682](https://github.com/SquashMerge/trellis/issues/1682)
-also plans 67; the later merge takes the next free version (`main` + 1) and
-re-blesses the catalog fixtures. The schema version binds separately at merge.
+Explore's full output schema types reference rows, `referenceCoverage` and
+`referenceProvenance` with the standalone tools' `ReferenceItem`, `ReferenceCoverage`
+and `ReferenceProof`. The resolved target's kind decides which call sections carry them:
+a declaration's callers and callees (an endpoint handler's callees included) always
+do, even on an empty or terminal page, and an endpoint's HTTP callers never do.
+
+`toolVersion` is 69 (`main` + 1 when this was written; the seed planned 66 → 67, which
+other changes took). Whichever of the in-flight catalog changes merges later takes the
+next free version and re-blesses the catalog fixtures. The schema version binds
+separately at merge.

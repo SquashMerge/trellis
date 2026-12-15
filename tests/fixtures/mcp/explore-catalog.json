@@ -6,7 +6,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Explore an indexed target or Rust path. Full detail adds native proofs. `offset` needs one aspect. Callers/callees page calls then producer references.",
+    "description": "Resolve one literal indexed `target` (or Rust path `a::b::f`) and read its sections. Compact by default; `detail:\"full\"` adds proofs. An ambiguous target returns candidates; `offset` needs one explicit aspect. Caller rows' `callerLookupKey` is a target.",
     "inputSchema": {
       "additionalProperties": false,
       "if": {
