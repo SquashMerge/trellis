@@ -1074,3 +1074,42 @@ fn a_call_graph_names_its_unproven_sites_within_the_bound() {
         assert_eq!(completeness["unexpandedNodes"], 0, "{page}");
     }
 }
+
+/// #1701 review: a returned caller node whose declaration fact names a missing proof row is a
+/// typed corrupt read in both readings, never an empty proof set. The caller's edge proof is
+/// intact, so only the node's own facts are dangling.
+#[test]
+fn a_dangling_declaration_proof_fails_typed_in_both_readings() {
+    let fixture = PublishedFixture::new(
+        &[
+            ("defs/target.rs", "fn Target() {}\n"),
+            ("src/a.rs", "fn A() { Target(); }\n"),
+        ],
+        &[("src/a.rs", "defs/target.rs")],
+    );
+    let caller = fixture.declaration("src/a.rs", "A").syntax_id.clone();
+    assert_eq!(fixture.drop_declaration_proofs(&caller), 1);
+    let read = fixture.store.evidence_response().unwrap();
+    let root = fixture.declaration("defs/target.rs", "Target");
+    let query = crate::mcp::tools::call_graph_query(&json!({"schemaVersion":1,
+        "symbolId":root.syntax_id,"semanticProducerId":PRODUCER,"direction":"callers"}));
+    for lean in [true, false] {
+        let error = read
+            .graph_query_reading(
+                &query,
+                crate::graph_query::GraphDirection::Callers,
+                Some(fixture.pin),
+                &mut || Ok(()),
+                lean,
+            )
+            .map(|answer| answer.outcome.map(|result| result.nodes.len()))
+            .unwrap_err();
+        let integrity = error
+            .downcast_ref::<crate::store::SelectedIntegrity>()
+            .unwrap_or_else(|| panic!("lean {lean}: untyped {error:#}"));
+        assert_eq!(
+            integrity.0, "incompatible_index: semantic fact without provenance",
+            "lean {lean}"
+        );
+    }
+}

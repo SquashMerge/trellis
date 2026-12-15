@@ -2862,3 +2862,103 @@ fn caller_traversal_cuts_older_basis_external_bindings_as_external() {
         assert_eq!(result.omitted.evidence, Some(1));
     }
 }
+
+/// Runs out of budget at the n-th visited caller row (#1701 review): inside a node's caller
+/// inspection, as the benchmark's 233-caller root does.
+struct BudgetCallers {
+    inner: Callers,
+    visits: usize,
+    exhaust_at: usize,
+}
+
+impl GraphSource for BudgetCallers {
+    fn visit_incoming(
+        &mut self,
+        target: &native::Declaration,
+        admit: &mut IncomingFilter<'_>,
+        visit: &mut IncomingVisitor<'_>,
+    ) -> Result<()> {
+        let (visits, exhaust_at) = (&mut self.visits, self.exhaust_at);
+        self.inner
+            .visit_incoming(target, admit, &mut |source, site| {
+                *visits += 1;
+                if *visits >= exhaust_at {
+                    return Err(trellis::graph_query::GraphBudget.into());
+                }
+                visit(source, site)
+            })
+    }
+    fn snapshot(&self) -> &GraphSnapshot {
+        self.inner.snapshot()
+    }
+    fn producer_languages(&mut self, id: &str) -> Result<Option<BTreeSet<String>>> {
+        self.inner.producer_languages(id)
+    }
+    fn default_producers(&mut self) -> Result<Option<DefaultProducers>> {
+        self.inner.default_producers()
+    }
+    fn locate(&mut self, id: &str) -> Result<Option<DocumentKey>> {
+        self.inner.locate(id)
+    }
+    fn document(&mut self, key: &DocumentKey) -> Result<Arc<DocumentFacts>> {
+        self.inner.document(key)
+    }
+    fn history(&mut self, key: &DocumentKey, id: &str) -> Result<Option<Arc<HistoryFacts>>> {
+        self.inner.history(key, id)
+    }
+    fn check(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// #1701 review: a budget cut while a node's caller rows are being visited keeps every edge
+/// already admitted, an exact prefix of the uncut answer, and names the interrupted node.
+#[test]
+fn a_budget_cut_during_a_caller_row_visit_keeps_the_admitted_prefix() {
+    // Root 1 has callers 2 and 3; caller 2 has callers 4 and 5. Depth 2 searches both levels.
+    let source = || {
+        let mut w = world(true);
+        w.decl(1, "src/lib.rs");
+        for (caller, call, path) in [
+            (2, 20, "src/a.rs"),
+            (3, 30, "src/b.rs"),
+            (4, 40, "src/c.rs"),
+            (5, 50, "src/d.rs"),
+        ] {
+            w.decl(caller, path);
+            w.call(caller, call, 0);
+        }
+        w.bind(20, direct(1));
+        w.bind(30, direct(1));
+        w.bind(40, direct(2));
+        w.bind(50, direct(2));
+        Callers {
+            facts: w.build(),
+            matches: BTreeMap::from([
+                (sid(1), vec![occ(20), occ(30)]),
+                (sid(2), vec![occ(40), occ(50)]),
+            ]),
+        }
+    };
+    let request = GraphRequest {
+        direction: GraphDirection::Callers,
+        depth: 2,
+        ..request(1, true)
+    };
+    let full = evaluate(&request, &mut source()).unwrap().unwrap();
+    assert_eq!(full.edges.len(), 4);
+    assert_eq!(full.interrupted, None);
+    // The root's two rows, then caller 2's first row: the cut lands inside caller 2's visit.
+    let mut cut_source = BudgetCallers {
+        inner: source(),
+        visits: 0,
+        exhaust_at: 4,
+    };
+    let cut = evaluate(&request, &mut cut_source).unwrap().unwrap();
+    assert!(!cut.edges.is_empty());
+    assert_eq!(cut.edges[..], full.edges[..cut.edges.len()]);
+    let interrupted = cut.interrupted.expect("the budget cut the expansion");
+    assert_eq!(interrupted.first(), Some(&sid(2)), "{interrupted:?}");
+    assert!(!cut.expanded.contains(&sid(2)));
+    assert!(cut.expanded.contains(&sid(1)));
+}

@@ -58,6 +58,47 @@ pub(crate) fn take_semantic_reads() -> BTreeMap<SemanticRead, usize> {
     SEMANTIC_READS.with(|reads| std::mem::take(&mut *reads.borrow_mut()))
 }
 
+/// How many distinct proof ordinals the selected tuple's declaration facts naming `syntax_id`
+/// refer to: its declaration bindings, the symbols that declare it and the type relationships
+/// whose source it is, selected as the keyed proof read selects them.
+fn declaration_proof_ordinals(
+    db: &Connection,
+    tuple: i64,
+    key: &DocumentKey,
+    syntax_id: &str,
+) -> Result<usize> {
+    let id = id_codec::encode_sid(syntax_id).ok_or_else(|| {
+        SelectedIntegrity("store_unavailable: invalid graph declaration identity".into())
+    })?;
+    let count: i64 = db
+        .prepare_cached(
+            "SELECT count(*) FROM (
+               SELECT provenance_ordinal FROM semantic_declaration_bindings
+                 WHERE payload_id=?1 AND syntax_id=?2
+               UNION SELECT s.provenance_ordinal FROM semantic_symbols s
+                 JOIN semantic_symbol_targets t ON t.symbol_id=s.symbol_id
+                 WHERE s.payload_id=?1 AND t.kind='internal' AND t.internal_syntax_id=?2
+                   AND t.internal_language=?3 AND t.internal_path=?4
+               UNION SELECT provenance_ordinal FROM semantic_type_relationships
+                 WHERE payload_id=?1 AND source_kind='internal' AND source_internal_syntax_id=?2
+                   AND source_internal_language=?3 AND source_internal_path=?4)",
+        )?
+        .query_row(
+            params![
+                db.query_row(
+                    "SELECT payload_id FROM semantic_coverage WHERE tuple_id=?1",
+                    [tuple],
+                    |row| row.get::<_, Option<i64>>(0),
+                )?,
+                id,
+                key.language,
+                key.path
+            ],
+            |row| row.get(0),
+        )?;
+    Ok(usize::try_from(count)?)
+}
+
 fn integrity_error(message: &str) -> anyhow::Error {
     SelectedIntegrity(format!("store_unavailable: {message}")).into()
 }
@@ -285,6 +326,16 @@ impl SnapshotGraphSource<'_> {
         let [coverage] = <[_; 1]>::try_from(snapshot.coverage).map_err(|_| {
             SelectedIntegrity("incompatible_index: corrupt selected semantic coverage".into())
         })?;
+        if let Some(declaration) = declaration {
+            // The keyed read selects proof rows by the ordinals the declaration's facts name,
+            // so a missing row would just be absent. Every named proof must be there, as the
+            // whole-tuple decoder requires of each fact it decodes (#1701 review).
+            let named = declaration_proof_ordinals(self.db, tuple, key, declaration)?;
+            ensure!(
+                named == snapshot.provenance.len(),
+                SelectedIntegrity("incompatible_index: semantic fact without provenance".into())
+            );
+        }
         Ok(Some(SemanticDocument {
             projection,
             coverage,

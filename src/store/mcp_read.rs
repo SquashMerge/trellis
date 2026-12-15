@@ -3788,6 +3788,23 @@ pub(crate) mod explore_semantic_tests {
                 .unwrap()
         }
 
+        /// Fixture-only corruption (#1701): drop the proof rows of the selected declaration
+        /// bindings naming `syntax_id`, through Store's cached writer, as a damaged index
+        /// would hold them. Returns how many rows went.
+        pub fn drop_declaration_proofs(&self, syntax_id: &str) -> usize {
+            let _writer = self.store.writer().unwrap();
+            let db = self.store.cache_write().unwrap();
+            db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            let dropped = db
+                .execute(
+                    "DELETE FROM semantic_provenance WHERE (payload_id,ordinal) IN (SELECT payload_id,provenance_ordinal FROM semantic_declaration_bindings WHERE syntax_id=?1)",
+                    [id_codec::encode_sid(syntax_id).unwrap()],
+                )
+                .unwrap();
+            db.pragma_update(None, "foreign_keys", "ON").unwrap();
+            dropped
+        }
+
         pub fn advance_native(&mut self) {
             std::fs::write(
                 self._root.path().join("unrelated.rs"),
