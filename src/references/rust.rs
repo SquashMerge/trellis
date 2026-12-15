@@ -109,6 +109,13 @@ struct Names {
     names: BTreeMap<Name, Bucket>,
     unknown_set: bool,
 }
+/// What a glob's path names, as its expansion read it (#1717): the one module, if any, and
+/// whether it is unproved, and whether the walk stopped at [`FOLLOW`].
+#[derive(Default)]
+struct StarSource {
+    module: Option<(usize, bool)>,
+    cut: bool,
+}
 #[derive(Clone)]
 struct Import {
     start: usize,
@@ -2749,13 +2756,20 @@ impl RustResolver<'_> {
         spelling: Option<&str>,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Names> {
+        let mut source = StarSource::default();
         self.expand_from(
-            scope, import, depth, route, context, spelling, &mut None, check,
+            scope,
+            import,
+            depth,
+            route,
+            context,
+            spelling,
+            &mut source,
+            check,
         )
     }
-    /// [`Self::expand`], also giving the one module the glob's path names in `source`, and
-    /// whether that module is unproved (#1717): what the glob's own resolution already
-    /// reads, with no further work.
+    /// [`Self::expand`], also giving what the glob's path names in `source` (#1717): what
+    /// the glob's own resolution already reads, with no further work.
     #[allow(clippy::too_many_arguments)] // `expand`'s inputs and the source it reads.
     fn expand_from(
         &mut self,
@@ -2765,7 +2779,7 @@ impl RustResolver<'_> {
         route: &mut Route,
         context: ResolveContext<'_, '_>,
         spelling: Option<&str>,
-        source: &mut Option<(usize, bool)>,
+        source: &mut StarSource,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Names> {
         self.step(check)?;
@@ -2780,6 +2794,7 @@ impl RustResolver<'_> {
         }
         // The glob's path resolves in its defining crate; the caller's context still filters
         // the names the target exports.
+        let cuts = self.execution.follow_cuts;
         let target = self.path(
             scope,
             &import.path,
@@ -2792,6 +2807,7 @@ impl RustResolver<'_> {
             },
             check,
         )?;
+        source.cut = self.execution.follow_cuts > cuts;
         let mut modules = Vec::new();
         let mut unknown = target.unknown_set;
         for ((namespace, _), bucket) in target.names {
@@ -2814,7 +2830,7 @@ impl RustResolver<'_> {
             });
         }
         let (module, mut proof, depth) = modules.pop().expect("one module");
-        *source = Some((module, unknown));
+        source.module = Some((module, unknown));
         proof.insert(self.scopes[module].document);
         let exported = self.exports(module, depth, route, context, check)?;
         let mut result = self.copy_names(&exported, spelling, check)?;
@@ -3458,8 +3474,7 @@ impl RustResolver<'_> {
                 return Ok(result);
             }
             if import.star {
-                let cuts = self.execution.follow_cuts;
-                let mut source = None;
+                let mut source = StarSource::default();
                 let names = self.star_names(
                     document,
                     scope,
@@ -3473,8 +3488,11 @@ impl RustResolver<'_> {
                     check,
                 )?;
                 let resolution = match source {
-                    Some((module, false)) => GlobResolution::Modules(BTreeSet::from([module])),
-                    _ if self.execution.follow_cuts > cuts => GlobResolution::Bounded,
+                    StarSource {
+                        module: Some((module, false)),
+                        ..
+                    } => GlobResolution::Modules(BTreeSet::from([module])),
+                    StarSource { cut: true, .. } => GlobResolution::Bounded,
                     _ => GlobResolution::Unproved,
                 };
                 glob = self.glob_site(scope, import, resolution, check)?;
@@ -4451,7 +4469,7 @@ impl RustResolver<'_> {
         context: ResolveContext<'_, '_>,
         shadowed: &mut bool,
         unused: &mut bool,
-        source: &mut Option<(usize, bool)>,
+        source: &mut StarSource,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Names> {
         let ResolveContext { docs, .. } = context;

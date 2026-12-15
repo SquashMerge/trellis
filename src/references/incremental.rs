@@ -984,7 +984,9 @@ impl ReferenceBase {
             }
             for key in keys {
                 check()?;
-                let Some(suffix) = key.strip_prefix(path).and_then(|rest| rest.strip_prefix("::"))
+                let Some(suffix) = key
+                    .strip_prefix(path)
+                    .and_then(|rest| rest.strip_prefix("::"))
                 else {
                     continue;
                 };
