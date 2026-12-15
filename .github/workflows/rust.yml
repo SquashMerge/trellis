@@ -63,6 +63,12 @@ jobs:
         with:
           node-version: 24
       - run: npm ci --prefix tests/mcp --ignore-scripts
+      # The self-hosted Mac's system python3 is 3.9; verify's Python tools need
+      # 3.11+ (tomllib). Hosted runners already provide 3.12.
+      - if: runner.os == 'macOS'
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
       # The self-hosted Mac's rustup comes from Homebrew, which keeps the rustc
       # and cargo proxies outside the job's PATH.
       - name: Put Homebrew rustup's proxies on PATH
