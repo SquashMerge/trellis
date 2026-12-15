@@ -2161,6 +2161,16 @@ impl ReferenceCheckout {
     }
 
     pub(super) fn publish_repeated(with_native_call: bool, references: u16) -> Self {
+        Self::prepare(with_native_call, references, None)
+    }
+
+    /// The same indexed bytes with no producer, a covered capture, or a capture
+    /// with an independent uncovered region. Only the generated import knows origin.
+    pub(super) fn coverage_case(publish: bool, mixed: bool) -> Self {
+        Self::prepare(true, 1, Some((publish, mixed)))
+    }
+
+    fn prepare(with_native_call: bool, references: u16, coverage: Option<(bool, bool)>) -> Self {
         use protobuf::Message;
         use std::{
             fs,
@@ -2180,20 +2190,36 @@ impl ReferenceCheckout {
             text = text.replace("    target();\n", "\n");
         }
         text.push_str("pub fn entry() { caller(); }\n");
+        if coverage.is_some() {
+            text.push_str("use crate::endpoint::target;\nmod endpoint;\n");
+        }
         let temp = tempfile::tempdir().unwrap();
-        let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(
-            temp.path(),
-            &[
+        let mut files = vec![
+            (
+                "Cargo.toml",
+                include_str!("../fixtures/scip-rust-analyzer-reference-gap/workspace/Cargo.toml"),
+            ),
+            (SOURCE, text.as_str()),
+            (ENDPOINT, "pub fn target() {}\n"),
+        ];
+        if coverage.is_some() {
+            files.extend([
                 (
-                    "Cargo.toml",
-                    include_str!(
-                        "../fixtures/scip-rust-analyzer-reference-gap/workspace/Cargo.toml"
-                    ),
+                    "src/uncovered.rs",
+                    "pub fn unchecked() { passthrough!(target()); }\n",
                 ),
-                (SOURCE, &text),
-                (ENDPOINT, "pub fn target() {}\n"),
-            ],
-        );
+                (
+                    "src/test_refs.rs",
+                    "#[test]\nfn test_ref() { passthrough!(target()); }\n",
+                ),
+                (
+                    ".trellis/rules.toml",
+                    "version = 1\n[layers.api]\norder = 1\npaths = [\"src/endpoint.rs\"]\n",
+                ),
+            ]);
+        }
+        let (identity, topology) =
+            crate::mcp_protocol::published_inactive_checkout(temp.path(), &files);
         let root = &identity.root;
         let store = Store::open(
             topology.clone(),
@@ -2263,12 +2289,47 @@ impl ReferenceCheckout {
             symbol: caller_symbol,
             ..Default::default()
         });
+        if coverage.is_some() {
+            source.occurrences.push(scip::types::Occurrence {
+                range: vec![7, 21, 27],
+                symbol: definition.symbol.clone(),
+                ..Default::default()
+            });
+        }
         let (symbols, retained) = std::mem::take(&mut source.symbols)
             .into_iter()
             .partition(|symbol| symbol.symbol == definition.symbol);
         source.symbols = retained;
         definition.range = vec![0, 7, 13];
         definition.enclosing_range = vec![0, 0, 18];
+        if let Some((_, mixed)) = coverage {
+            let occurrence = |line, start, symbol| scip::types::Occurrence {
+                range: vec![line, start, start + 6],
+                symbol,
+                ..Default::default()
+            };
+            let mut unproved = scip::types::Document {
+                relative_path: "src/uncovered.rs".into(),
+                language: "rust".into(),
+                ..Default::default()
+            };
+            if mixed {
+                unproved.occurrences.push(occurrence(
+                    0,
+                    34,
+                    "rust-analyzer cargo reference-gap 0.1.0 missing().".into(),
+                ));
+            }
+            capture.documents.extend([
+                unproved,
+                scip::types::Document {
+                    relative_path: "src/test_refs.rs".into(),
+                    language: "rust".into(),
+                    occurrences: vec![occurrence(1, 29, definition.symbol.clone())],
+                    ..Default::default()
+                },
+            ]);
+        }
         capture.documents.push(scip::types::Document {
             relative_path: ENDPOINT.into(),
             language: "rust".into(),
@@ -2276,25 +2337,91 @@ impl ReferenceCheckout {
             occurrences: vec![definition],
             ..Default::default()
         });
-        let ordinal = batch.artifact("rust", docs);
-        batch.override_artifact_raw(ordinal, capture.write_to_bytes().unwrap());
         let dir = root.join(".trellis-semantic-batch");
-        let (descriptor, digest) = batch.write(&dir);
         let cancel = Arc::new(AtomicBool::new(false));
-        let (mut admitted, joined, _) = testing::stage_and_join_admitted(
-            &store,
-            root,
-            &descriptor,
-            &digest,
-            &BatchLimits::PRODUCTION,
-            Default::default(),
-            &cancel,
-        )
-        .unwrap();
-        let writer = store.publication_for_tests().unwrap();
-        let pin = store
-            .publish_semantic_batch(&joined, admitted.stage_mut(), native, &writer, &cancel)
-            .unwrap();
+        let pin = match coverage {
+            Some((false, _)) => native,
+            Some((true, _)) => {
+                use trellis::{
+                    producer::batch::{self, BatchSpec},
+                    semantic_batch::{
+                        BatchCounters, StageInput, StageOwner, descriptor::GenerationOrigin,
+                        stage_batch,
+                    },
+                };
+                const ID: &str = "16840000000000000000000000000000";
+                fs::create_dir_all(dir.join("out")).unwrap();
+                fs::write(
+                    dir.join(batch::ARTIFACT_PATH),
+                    capture.write_to_bytes().unwrap(),
+                )
+                .unwrap();
+                let pin = trellis::scip_admission::pinned_producer_by_id("rust-analyzer").unwrap();
+                let written = store
+                    .with_native_reader(native, |reader| {
+                        batch::write_batch(
+                            reader,
+                            &BatchSpec {
+                                pin: &pin,
+                                languages: &["rust"],
+                                workspace: root,
+                                dir: &dir,
+                                generation: batch::pickup_generation(ID),
+                                snapshot: false,
+                                delta: None,
+                                nested: None,
+                            },
+                        )
+                    })
+                    .unwrap();
+                let input =
+                    StageInput::generated(root, GenerationOrigin::OwnerPickup, ID, &dir).unwrap();
+                let mut admitted = stage_batch(
+                    &store,
+                    &input,
+                    StageOwner {
+                        request_id: "1684",
+                        incarnation: "1",
+                    },
+                    &written.descriptor,
+                    &written.descriptor_sha256,
+                    &BatchLimits::PRODUCTION,
+                    &mut BatchCounters::default(),
+                    &cancel,
+                )
+                .unwrap();
+                let joined = testing::continue_staged_join(
+                    &mut admitted,
+                    &store,
+                    &BatchLimits::PRODUCTION,
+                    &cancel,
+                )
+                .unwrap();
+                let writer = store.publication_for_tests().unwrap();
+                store
+                    .publish_semantic_batch(&joined, admitted.stage_mut(), native, &writer, &cancel)
+                    .unwrap()
+            }
+            None => {
+                let ordinal = batch.artifact("rust", docs);
+                batch.override_artifact_raw(ordinal, capture.write_to_bytes().unwrap());
+                let (descriptor, digest) = batch.write(&dir);
+                let (mut admitted, joined, _) = testing::stage_and_join_admitted(
+                    &store,
+                    root,
+                    &descriptor,
+                    &digest,
+                    &BatchLimits::PRODUCTION,
+                    Default::default(),
+                    &cancel,
+                )
+                .unwrap();
+                let writer = store.publication_for_tests().unwrap();
+                store
+                    .publish_semantic_batch(&joined, admitted.stage_mut(), native, &writer, &cancel)
+                    .unwrap()
+            }
+        };
         let (snapshot, _) = store.retained_native_snapshot_at(pin).unwrap();
         let id = |file, name| {
             snapshot
@@ -2308,7 +2435,9 @@ impl ReferenceCheckout {
         let caller = id(SOURCE, "caller");
         let target = id(ENDPOINT, "target");
         let entry = id(SOURCE, "entry");
-        fs::remove_dir_all(dir).unwrap();
+        if dir.exists() {
+            fs::remove_dir_all(dir).unwrap();
+        }
         Self {
             temp,
             identity,
@@ -2318,6 +2447,175 @@ impl ReferenceCheckout {
             entry,
         }
     }
+}
+
+pub(super) struct ReferenceFanout {
+    pub temp: tempfile::TempDir,
+    pub identity: trellis::store::topology::WorkspaceIdentity,
+    pub topology: trellis::store::topology::TopologyRoots,
+    pub entry: String,
+    pub target: String,
+    pub branches: std::collections::BTreeMap<String, String>,
+}
+
+impl ReferenceFanout {
+    pub(super) fn publish() -> Self {
+        fn symbol(name: &str) -> String {
+            format!("rust-analyzer cargo reference-gap 0.1.0 {name}().")
+        }
+        const ENTRY: &str = "src/lib.rs";
+        let mut entry = "pub fn entry() {\n".to_owned();
+        let mut entry_doc = DocSpec::new(ENTRY)
+            .occurrence(&[0, 7, 12], &[], &symbol("entry"), 1)
+            .symbol(&symbol("entry"), 26, &[]);
+        let mut files = vec![
+            (
+                "Cargo.toml".to_owned(),
+                "[package]\nname = \"reference-gap\"\nversion = \"0.1.0\"\n".to_owned(),
+            ),
+            (
+                ".trellis/rules.toml".to_owned(),
+                "version = 1\n[apps.main]\nroots = [\"src\"]\n".to_owned(),
+            ),
+        ];
+        let mut docs = Vec::new();
+        let mut names = std::collections::BTreeMap::new();
+        for i in 0..96 {
+            let (path, is_test) = match i {
+                0 => ("outside/branch.rs".into(), false),
+                1 => ("src/a_test_branch.rs".into(), true),
+                _ => (format!("src/b{i:02}.rs"), false),
+            };
+            let name = format!("b{i:02}_{}", "x".repeat(310));
+            let length = i32::try_from(name.len()).unwrap();
+            let branch = symbol(&name);
+            entry.push_str(&format!("    {name}();\n"));
+            entry_doc = entry_doc.occurrence(&[1 + i, 4, 4 + length], &[], &branch, 0);
+            let mut source = format!(
+                "{}pub fn {name}() {{\n    target();\n    passthrough!(marker());\n    passthrough!(missing());\n}}\n\
+                pub fn witness() {{\n    passthrough!({name}());\n    passthrough!({name}());\n}}\n",
+                if is_test { "#[test]\n" } else { "" },
+            );
+            let line = i32::from(is_test);
+            let missing = symbol("missing");
+            let mut doc = DocSpec::new(&path)
+                .symbol(&branch, 26, &[])
+                .occurrence(&[line, 7, 7 + length], &[], &branch, 1)
+                .occurrence(&[line + 1, 4, 10], &[], &symbol("target"), 0)
+                .occurrence(&[line + 2, 17, 23], &[], &symbol("marker"), 0)
+                .occurrence(&[line + 3, 17, 24], &[], &missing, 0);
+            let witness_line = if i == 2 {
+                // These sites involve the retained production branch, but not
+                // a call edge; the sidecar itself must apply test and app scope.
+                let at = source.find("\n}\n").unwrap();
+                source.insert_str(
+                    at,
+                    "\n    passthrough!(outside());\n    passthrough!(test_only());",
+                );
+                doc = doc
+                    .occurrence(&[4, 17, 24], &[], &symbol("outside"), 0)
+                    .occurrence(&[5, 17, 26], &[], &symbol("test_only"), 0);
+                for (control_path, function, attribute) in [
+                    ("outside/control.rs", "outside", ""),
+                    ("src/scope_test.rs", "test_only", "#[test]\n"),
+                ] {
+                    let text = format!(
+                        "{attribute}pub fn {function}() {{\n    passthrough!({name}());\n}}\n"
+                    );
+                    let row = i32::from(!attribute.is_empty());
+                    let width = i32::try_from(function.len()).unwrap();
+                    docs.push(
+                        DocSpec::new(control_path)
+                            .occurrence(&[row, 7, 7 + width], &[], &symbol(function), 1)
+                            .symbol(&symbol(function), 26, &[])
+                            .occurrence(&[row + 1, 17, 17 + length], &[], &branch, 0),
+                    );
+                    files.push((control_path.into(), text));
+                }
+                line + 8
+            } else {
+                line + 6
+            };
+            docs.push(
+                doc.occurrence(&[witness_line, 17, 17 + length], &[], &branch, 0)
+                    .occurrence(&[witness_line + 1, 17, 17 + length], &[], &missing, 0),
+            );
+            names.insert(path.clone(), name);
+            files.push((path, source));
+        }
+        entry.push_str("}\npub fn target() {}\npub fn marker() {}\n");
+        docs.push(
+            entry_doc
+                .occurrence(&[98, 7, 13], &[], &symbol("target"), 1)
+                .symbol(&symbol("target"), 26, &[])
+                .occurrence(&[99, 7, 13], &[], &symbol("marker"), 1)
+                .symbol(&symbol("marker"), 26, &[]),
+        );
+        files.push((ENTRY.into(), entry));
+        let files: Vec<_> = files
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let (temp, identity, topology, snapshot) = publish_reference_docs(&files, docs);
+        let entry = syntax_id(&snapshot, "entry");
+        let target = syntax_id(&snapshot, "target");
+        let branches = names
+            .into_iter()
+            .map(|(path, name)| (path, syntax_id(&snapshot, &name)))
+            .collect();
+        Self {
+            temp,
+            identity,
+            topology,
+            entry,
+            target,
+            branches,
+        }
+    }
+}
+
+pub(super) fn publish_reference_docs(
+    files: &[(&str, &str)],
+    docs: Vec<DocSpec>,
+) -> (
+    tempfile::TempDir,
+    trellis::store::topology::WorkspaceIdentity,
+    trellis::store::topology::TopologyRoots,
+    trellis::native_records::Artifact,
+) {
+    use trellis::semantic_batch::{BatchLimits, testing};
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(temp.path(), files);
+    let root = &identity.root;
+    let store = Store::open(
+        topology.clone(),
+        trellis::store::topology::WorkspaceIdentity::discover(Some(root), root).unwrap(),
+    )
+    .unwrap();
+    let native = store.index_baseline().unwrap();
+    let mut batch = BatchFixture::from_published(&topology.index_db(&identity), root)
+        .reference("rust-analyzer");
+    batch.artifact("rust", docs);
+    let dir = root.join(".trellis-semantic-batch");
+    let (descriptor, digest) = batch.write(&dir);
+    let cancel = Default::default();
+    let (mut admitted, joined, _) = testing::stage_and_join_admitted(
+        &store,
+        root,
+        &descriptor,
+        &digest,
+        &BatchLimits::PRODUCTION,
+        Default::default(),
+        &cancel,
+    )
+    .unwrap();
+    let writer = store.publication_for_tests().unwrap();
+    let pin = store
+        .publish_semantic_batch(&joined, admitted.stage_mut(), native, &writer, &cancel)
+        .unwrap();
+    let (snapshot, _) = store.retained_native_snapshot_at(pin).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    (temp, identity, topology, snapshot)
 }
 
 #[test]

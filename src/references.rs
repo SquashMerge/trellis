@@ -2886,6 +2886,25 @@ impl ReferenceBase {
     }
 }
 
+pub(crate) const RECOVERED_DISPLAY_SITE: &str = "_recoveredDisplaySite";
+
+thread_local! {
+    static MARK_RECOVERED_DISPLAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Explore's synchronous display read needs to distinguish recovered sites before
+/// compacting them. Standalone display and shared rule reads never request the marker.
+pub(crate) fn mark_recovered_display_sites<T>(read: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MARK_RECOVERED_DISPLAY.set(self.0);
+        }
+    }
+    let _restore = Restore(MARK_RECOVERED_DISPLAY.replace(true));
+    read()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn producer_site(
     doc: &DocumentInput,
@@ -2952,6 +2971,16 @@ fn producer_site(
     metadata.insert("basis".into(), json!(row.provenance.basis));
     metadata.insert("derivedFrom".into(), json!(row.provenance.derived_from));
     metadata.insert("evidenceKind".into(), json!(row.provenance.evidence_kind));
+    if MARK_RECOVERED_DISPLAY.get() {
+        metadata.insert(
+            RECOVERED_DISPLAY_SITE.into(),
+            json!({
+                "producerId":row.provenance.producer_id,
+                "document":row.provenance.document,
+                "revisionId":row.provenance.revision_id,
+            }),
+        );
+    }
     if let Some(origin) = row.origin {
         metadata.insert("origin".into(), json!(origin));
     }

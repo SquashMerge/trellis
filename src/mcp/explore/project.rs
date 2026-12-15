@@ -463,7 +463,7 @@ impl Section {
             meta["labels"]["truncationReason"] = json!("limit");
         }
         if self.architecture
-            && let Some(proofs) = architecture::reference_provenance(&rows)?
+            && let Some(proofs) = architecture::reference_provenance(&mut rows, self.compact)?
         {
             meta["referenceProvenance"] = proofs;
         }
@@ -516,6 +516,16 @@ impl Section {
         Ok(self.architecture
             && count > 0
             && serde_json::to_vec(&trial)?.len() > architecture::PAGE_BYTES)
+    }
+
+    fn budget_omission(&self, page: &mut Value, next: usize) -> Value {
+        if self.native_calls().is_none_or(|calls| next < calls) {
+            page["meta"]["labels"]["partial"] = json!(true);
+            page["meta"]["labels"]["truncated"] = json!(true);
+            page["meta"]["labels"]["truncationReason"] = json!("response_bytes");
+        }
+        json!({"aspect":self.aspect,"reason":"over_budget","offset":next,
+            "count":self.total()-next})
     }
 }
 
@@ -675,16 +685,8 @@ impl Frame<'_> {
                     || (section.allows(counts[index])
                         && !section.page_limited(counts[index], self.tiers)?)
                 {
-                    let next = section.offset + counts[index];
-                    if section.native_calls().is_none_or(|calls| next < calls) {
-                        page["meta"]["labels"]["partial"] = json!(true);
-                        page["meta"]["labels"]["truncated"] = json!(true);
-                        page["meta"]["labels"]["truncationReason"] = json!("response_bytes");
-                    }
-                    omissions.push(
-                        json!({"aspect":section.aspect,"reason":"over_budget","offset":next,
-                        "count":section.total()-next}),
-                    );
+                    omissions
+                        .push(section.budget_omission(&mut page, section.offset + counts[index]));
                 }
                 projected.push(page);
             }
@@ -722,16 +724,23 @@ impl Frame<'_> {
                 }
                 counts[index] -= 1;
                 // Test the blocked prefix on its own, with the same page-local closure.
-                let row = section.project_range(
-                    section.offset + counts[index]..section.offset + counts[index] + 1,
-                    self.tiers,
-                    0,
-                )?;
-                let alone_omitted: Vec<_> = ASPECTS
-                    .iter()
-                    .filter(|aspect| **aspect != section.aspect)
-                    .map(|aspect| json!({"aspect":aspect,"reason":"not_requested"}))
-                    .collect();
+                let offset = section.offset + counts[index];
+                let next = offset + 1;
+                let mut row = section.project_range(offset..next, self.tiers, 0)?;
+                let omitted_aspect = |aspect| {
+                    if aspect != section.aspect {
+                        Some(json!({"aspect":aspect,"reason":"not_requested"}))
+                    } else if section.native_calls().is_some_and(|calls| offset >= calls)
+                        && section.limit > 1
+                        && next < section.total()
+                    {
+                        Some(section.budget_omission(&mut row, next))
+                    } else {
+                        None
+                    }
+                };
+                let alone_omitted: Vec<_> =
+                    ASPECTS.iter().copied().filter_map(omitted_aspect).collect();
                 let envelope = self.envelope(
                     json!({"resolved":resolved,"candidates":[],"sections":[row],
                     "omitted":alone_omitted,"page":{"offset":0,"nextOffset":null,"total":1}}),
@@ -785,6 +794,17 @@ mod tests {
     #[test]
     #[cfg(feature = "test-support")]
     fn explore_rejects_a_reference_page_when_the_first_proof_cannot_fit() {
+        reference_frame_cases(false);
+    }
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn explore_measures_an_isolated_reference_with_its_continuation() {
+        reference_frame_cases(true);
+    }
+
+    #[cfg(feature = "test-support")]
+    fn reference_frame_cases(near_cap: bool) {
         use crate::graph_query::GraphDirection::Callees;
         use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
 
@@ -801,19 +821,12 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        let mut references = fixture.relation(
+        let references = fixture.relation(
             fixture.pin,
             Callees,
             &[&fixture.caller],
             &Default::default(),
         );
-        references.groups[0][0]
-            .provenance
-            .basis
-            .as_mut()
-            .unwrap()
-            .lookup_dependencies
-            .push("x".repeat(wire::RESPONSE_BYTES));
         let offset = facts.calls.len();
         let frame = Frame {
             id: &json!(1),
@@ -834,7 +847,7 @@ mod tests {
                     &mut check,
                 )
                 .unwrap();
-            let section = Section {
+            let mut section = Section {
                 aspect: "callees",
                 rows: Rows::Outgoing {
                     facts: Box::new(facts.clone()),
@@ -847,16 +860,126 @@ mod tests {
                 meta: meta(),
                 compact,
                 offset,
-                limit: 1,
+                limit: if near_cap { 2 } else { 1 },
                 architecture: false,
             };
+            let padding = |section: &mut Section, bytes| {
+                let Rows::Outgoing { references, .. } = &mut section.rows else {
+                    unreachable!()
+                };
+                let dependencies = &mut references.groups[0][0]
+                    .provenance
+                    .basis
+                    .as_mut()
+                    .unwrap()
+                    .lookup_dependencies;
+                dependencies.last_mut().unwrap().clear();
+                dependencies
+                    .last_mut()
+                    .unwrap()
+                    .push_str(&"x".repeat(bytes));
+            };
+            let Rows::Outgoing { references, .. } = &mut section.rows else {
+                unreachable!()
+            };
+            if near_cap {
+                let mut second = references.groups[0][0].clone();
+                second.provenance.id.push_str("-second");
+                second.fact.provenance_id.push_str("-second");
+                references.groups[0].push(second);
+            }
+            references.groups[0][0]
+                .provenance
+                .basis
+                .as_mut()
+                .unwrap()
+                .lookup_dependencies
+                .push(String::new());
+            let not_requested: Vec<_> = ASPECTS
+                .iter()
+                .filter(|aspect| **aspect != "callees")
+                .map(|aspect| json!({"aspect":aspect,"reason":"not_requested"}))
+                .collect();
+            let first_without_omission = |section: &Section| {
+                let row = section.project(1, frame.tiers, 0).unwrap();
+                frame
+                    .envelope(
+                        json!({"resolved":resolved,"candidates":[],"sections":[row],
+                    "omitted":not_requested,"page":{"offset":0,"nextOffset":null,"total":1}}),
+                        &[row],
+                    )
+                    .unwrap()
+            };
+            let bytes_without_padding = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":frame.id,
+                "result":tools::result(NAME,first_without_omission(&section),frame.modern)}))
+            .unwrap()
+            .len();
+            padding(
+                &mut section,
+                if near_cap {
+                    wire::RESPONSE_BYTES - 1 - bytes_without_padding
+                } else {
+                    wire::RESPONSE_BYTES
+                },
+            );
+            if near_cap {
+                let alone = first_without_omission(&section);
+                assert!(frame.fits(&alone));
+                assert_eq!(
+                    alone["data"]["sections"][0]["page"]["nextOffset"],
+                    offset + 1
+                );
+            }
             let error = frame
-                .sections(&resolved, &[section], &[], &mut check)
+                .sections(
+                    &resolved,
+                    std::slice::from_ref(&section),
+                    &not_requested,
+                    &mut check,
+                )
                 .unwrap_err();
             assert_eq!(
                 error.to_string(),
                 "range_too_large: required explore row exceeds frame"
             );
+            if near_cap {
+                // Make the isolated continuation pageable, but leave insufficient space
+                // beside a requested source descriptor in a composite response.
+                padding(
+                    &mut section,
+                    wire::RESPONSE_BYTES - bytes_without_padding - 150,
+                );
+                let isolated = frame
+                    .sections(
+                        &resolved,
+                        std::slice::from_ref(&section),
+                        &not_requested,
+                        &mut check,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    isolated["data"]["sections"][0]["page"]["nextOffset"],
+                    offset + 1
+                );
+                let source = Section {
+                    aspect: "source",
+                    rows: Rows::Values(vec![]),
+                    meta: json!({"labels":labels(),"source":{"descriptor":"x".repeat(500)}}),
+                    compact,
+                    offset: 0,
+                    limit: 2,
+                    architecture: false,
+                };
+                let envelope = frame
+                    .sections(&resolved, &[section, source], &[], &mut check)
+                    .unwrap();
+                assert_eq!(envelope["data"]["sections"][0]["rows"], json!([]));
+                assert_eq!(
+                    envelope["data"]["sections"][0]["page"]["nextOffset"],
+                    offset
+                );
+                assert_eq!(envelope["data"]["omitted"][0]["reason"], "over_budget");
+            }
         }
     }
 

@@ -750,13 +750,16 @@ pub(super) fn attempt(
                 let context = context
                     .as_ref()
                     .context("store_unavailable: references context absent")?;
-                let (mut out, mut incoming) = context.display_references(
-                    response,
-                    &source_paths,
-                    &member_paths,
-                    limit.unwrap_or(5),
-                    check,
-                )?;
+                let (mut out, mut incoming) =
+                    crate::references::mark_recovered_display_sites(|| {
+                        context.display_references(
+                            response,
+                            &source_paths,
+                            &member_paths,
+                            limit.unwrap_or(5),
+                            check,
+                        )
+                    })?;
                 architecture::public_data(&mut out);
                 architecture::public_data(&mut incoming);
                 let removed = [
@@ -822,13 +825,16 @@ pub(super) fn attempt(
                         };
                         dependencies =
                             context.dependencies(layer, app, super::DEPENDENCY_ROWS, check)?;
-                        let (_, mut users) = context.display_references(
-                            response,
-                            &source_paths,
-                            &member_paths,
-                            limit.unwrap_or(5),
-                            check,
-                        )?;
+                        let (_, mut users) =
+                            crate::references::mark_recovered_display_sites(|| {
+                                context.display_references(
+                                    response,
+                                    &source_paths,
+                                    &member_paths,
+                                    limit.unwrap_or(5),
+                                    check,
+                                )
+                            })?;
                         architecture::public_data(&mut users);
                         meta["references"] = json!({"out":null,"in":null,"users":project::header(&users,
                             &["modules","externalPackages","production","tests","unresolved","groups","page"])});

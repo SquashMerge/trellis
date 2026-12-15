@@ -33,9 +33,39 @@ async fn explore_reference_only_sections_keep_page_local_proof_in_both_modes() {
             let answer = session.explore(json!({"schemaVersion":1,"target":target,
                 "kind":"symbol","aspects":[aspect],"detail":detail}));
             success(&answer);
-            pairs.push(
-                json!({"name":"trellis_explore","structuredContent":answer,"fullSchema":full}),
-            );
+            let mut invalid = serde_json::Map::new();
+            for field in ["referenceCoverage", "referenceProvenance"] {
+                let mut bad = answer.clone();
+                bad["data"]["sections"][0]["meta"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(field);
+                invalid.insert(format!("missing {field}"), bad);
+            }
+            for (path, bad_value) in [
+                ("/meta/referenceCoverage/gapDocuments", json!(-1)),
+                ("/meta/referenceProvenance/0/derivedFrom", json!({})),
+                (
+                    "/meta/referenceProvenance/0/derivedFrom/recordKind",
+                    json!("symbolInformation"),
+                ),
+                ("/meta/referenceProvenance/0/basis", json!({})),
+                ("/meta/referenceProvenance/0/document", json!({})),
+                ("/rows/0/row/range", json!({"start":1})),
+                ("/rows/0/row/projection", json!({})),
+                ("/rows/0/row/roles", json!(["call"])),
+            ] {
+                let mut bad = answer.clone();
+                *bad["data"]["sections"][0]
+                    .pointer_mut(path)
+                    .unwrap_or_else(|| panic!("missing mutation target {path}")) = bad_value;
+                invalid.insert(path.into(), bad);
+            }
+            let mut bad = answer.clone();
+            bad["data"]["sections"][0]["rows"][0]["row"]["origin"] = json!("expansion");
+            invalid.insert("invented origin".into(), bad);
+            pairs.push(json!({"name":"trellis_explore","structuredContent":answer,
+                "fullSchema":full,"invalidVariants":invalid}));
             let page = section(&answer, aspect);
             let references = rows(page, "references");
             assert_eq!(references.len(), 1, "{page}");
@@ -48,6 +78,19 @@ async fn explore_reference_only_sections_keep_page_local_proof_in_both_modes() {
             assert_eq!(proofs.len(), 1);
             assert_eq!(references[0]["provenanceId"], proofs[0]["id"]);
             assert_eq!(proofs[0]["producerId"], "rust-analyzer");
+
+            let terminal = session.explore(json!({"schemaVersion":1,"target":target,
+                "kind":"symbol","aspects":[aspect],"detail":detail,"offset":1}));
+            let page = section(&terminal, aspect);
+            assert_eq!(page["rows"], json!([]));
+            assert_eq!(page["meta"]["referenceProvenance"], json!([]));
+            let mut no_metadata = terminal.clone();
+            no_metadata["data"]["sections"][0]["meta"]
+                .as_object_mut()
+                .unwrap()
+                .remove("referenceCoverage");
+            pairs.push(json!({"name":"trellis_explore","structuredContent":terminal,
+                "fullSchema":full,"invalidVariants":{"terminal page without reference coverage":no_metadata}}));
         }
         for (target, view) in [("src/lib.rs", "out"), ("src/endpoint.rs", "in")] {
             let answer = session.explore(json!({"schemaVersion":1,"target":target,
@@ -67,6 +110,210 @@ async fn explore_reference_only_sections_keep_page_local_proof_in_both_modes() {
                 site["provenanceId"],
                 page["meta"]["referenceProvenance"][0]["id"]
             );
+        }
+    }
+    crate::mcp_protocol::validate_structured_content(&pairs);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn architecture_explore_distinguishes_recovered_and_native_joined_sites() {
+    use crate::graph_query_store::ReferenceCheckout;
+    use std::collections::BTreeSet;
+
+    let ReferenceCheckout {
+        temp,
+        identity,
+        topology,
+        ..
+    } = ReferenceCheckout::coverage_case(true, false);
+    let checkout = Checkout::published(temp, identity, topology).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let mut checks = Vec::new();
+    for detail in ["compact", "full"] {
+        for (kind, target, aspect, view) in [
+            ("file", "src/lib.rs", "references", "out"),
+            ("file", "src/endpoint.rs", "references", "in"),
+            ("layer", "api", "rules", ""),
+        ] {
+            let answer = session.explore(json!({"schemaVersion":1,"kind":kind,
+                "target":target,"aspects":[aspect],"detail":detail,"limit":20}));
+            success(&answer);
+            assert!(!answer.to_string().contains("_recoveredDisplaySite"));
+            let page = section(&answer, aspect);
+            let edges: Vec<_> = if aspect == "rules" {
+                rows(page, "observed_user")
+            } else {
+                rows(page, "reference_production")
+                    .into_iter()
+                    .chain(rows(page, "reference_test"))
+                    .filter(|edge| edge["view"] == view)
+                    .collect()
+            };
+            let mut recovered = BTreeSet::new();
+            let mut native = false;
+            let mut roles = BTreeSet::new();
+            for edge in &edges {
+                for site in edge["value"]["sites"].as_array().unwrap() {
+                    let line = if detail == "compact" {
+                        &site["line"]
+                    } else {
+                        &site["lines"]["start"]
+                    };
+                    if site["origin"] == "ownerPickup" {
+                        assert_eq!(site["relationKind"], "reference");
+                        assert!(site["range"].is_object());
+                        recovered.insert(site["provenanceId"].as_str().unwrap());
+                        if aspect == "rules" {
+                            roles.insert(edge["role"].as_str().unwrap());
+                        }
+                    } else if *line == 8
+                        && site["spelling"]
+                            .as_str()
+                            .is_some_and(|spelling| spelling.ends_with("target"))
+                        && site["mapping"] == "semantic"
+                    {
+                        native = true;
+                        if detail == "compact" {
+                            assert!(site.get("range").is_none());
+                            assert!(site.get("provenanceId").is_none());
+                        } else {
+                            assert_eq!(site["evidenceKind"], "semanticReference");
+                            assert!(site["callId"].is_null());
+                            assert!(
+                                !page["meta"]["referenceProvenance"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .any(|proof| proof["id"] == site["provenanceId"])
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(native, "{page}");
+            assert_eq!(recovered.len(), if view == "out" { 1 } else { 2 }, "{page}");
+            // The outbound view can share a page with inbound self-edges. Every
+            // proof must close over some emitted site, and the selected view's
+            // recovered sites must all appear in that table.
+            let proof_ids: BTreeSet<_> = page["meta"]["referenceProvenance"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|proof| proof["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(recovered, proof_ids);
+            if aspect == "rules" {
+                assert_eq!(roles, BTreeSet::from(["production", "test"]));
+                checks.push(page["meta"]["rules"]["check"]["counts"].clone());
+            }
+        }
+    }
+    assert_eq!(checks[0], checks[1]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn endpoint_explore_filters_references_to_the_handler_and_keeps_http_callers() {
+    use crate::{graph_query_store::publish_reference_docs, semantic_batch_support::DocSpec};
+    use trellis::mcp::catalog::{OutputSchemas, advertised};
+
+    const SOURCE: &str = r#"use axum::http::Method;
+enum Core { Inner, Outer }
+async fn core(m: Method, s: String) {
+    let route = Core::parse(&m, &s);
+    match route { _ => {} }
+}
+fn answer(route: Core) {
+    match route {
+        Core::Inner => { passthrough!(target()); }
+        Core::Outer => { passthrough!(target()); }
+    }
+}
+impl Core {
+    fn parse(method: &Method, suffix: &str) -> Option<Self> {
+        match (method, suffix) {
+            (&Method::GET, "inner") => Some(Self::Inner),
+            (&Method::GET, "outer") => Some(Self::Outer),
+            _ => None,
+        }
+    }
+}
+fn router() -> Router {
+    Router::new().route("/api/checkouts/:root_key/*suffix", get(core).post(core))
+}
+pub fn target() {}
+"#;
+    const SYMBOL: &str = "rust-analyzer cargo reference-gap 0.1.0 target().";
+    let files = [
+        ("src/lib.rs", SOURCE),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"reference-gap\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "web/app.js",
+            "export async function load() { await fetch('/api/checkouts/project/inner'); }\n",
+        ),
+        ("web/package.json", "{\"name\":\"web\"}\n"),
+        (
+            ".trellis/rules.toml",
+            "version = 1\n[apps.server]\nroots = [\"src\"]\n[apps.web]\nroots = [\"web\"]\n",
+        ),
+    ];
+    let mut baseline = None;
+    let schema = &advertised(OutputSchemas::Full, ToolSet::Explore)[0]["outputSchema"];
+    let mut pairs = Vec::new();
+    for recovered in [false, true] {
+        let mut doc = DocSpec::new("src/lib.rs").symbol(SYMBOL, 26, &[]);
+        for (line, text) in SOURCE.lines().enumerate() {
+            if (recovered || text.starts_with("pub fn target"))
+                && let Some(column) = text.find("target")
+            {
+                let line = line as i32;
+                let column = column as i32;
+                doc = doc.occurrence(
+                    &[line, column, column + 6],
+                    &[],
+                    SYMBOL,
+                    i32::from(text.starts_with("pub fn target")),
+                );
+            }
+        }
+        let (temp, identity, topology, _) = publish_reference_docs(&files, vec![doc]);
+        let checkout = Checkout::published(temp, identity, topology).await;
+        let mut session = checkout.session(ToolSet::Explore);
+        for detail in ["full", "compact"] {
+            let endpoint = session.explore(json!({"schemaVersion":1,"kind":"endpoint",
+                "target":"GET /api/checkouts/{root_key}/inner","aspects":["callers","callees"],"detail":detail}));
+            success(&endpoint);
+            pairs.push(
+                json!({"name":"trellis_explore","structuredContent":endpoint,"fullSchema":schema}),
+            );
+            let callers = section(&endpoint, "callers");
+            assert!(callers["meta"].get("referenceCoverage").is_none());
+            assert!(callers["meta"].get("referenceProvenance").is_none());
+            let sites = rows(callers, "endpoint_site");
+            assert_eq!(sites.len(), 1);
+            let http = sites[0]["site"]["caller"]["stableLookupKey"].clone();
+            assert_eq!(http, "web/app.js::load");
+            if let Some(prior) = &baseline {
+                assert_eq!(&http, prior);
+            } else {
+                baseline = Some(http);
+            }
+            let callees = section(&endpoint, "callees");
+            let selected = rows(callees, "references");
+            assert_eq!(selected.len(), usize::from(recovered), "{callees}");
+            if recovered {
+                let owner = session.explore(json!({"schemaVersion":1,"kind":"symbol",
+                    "target":"src/lib.rs::answer","aspects":["callees"],"detail":detail}));
+                let both = rows(section(&owner, "callees"), "references");
+                assert_eq!(both.len(), 2, "{owner}");
+                assert_eq!(selected[0], both[0], "the other arm shares the same owner");
+                assert_eq!(
+                    selected[0]["provenanceId"],
+                    callees["meta"]["referenceProvenance"][0]["id"]
+                );
+            }
         }
     }
     crate::mcp_protocol::validate_structured_content(&pairs);

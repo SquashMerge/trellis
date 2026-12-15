@@ -6,7 +6,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Resolve an indexed target (or Rust path `a::b::f`). `detail:\"full\"` adds native proofs. Ambiguity returns candidates; `offset` needs one aspect. Callers/callees page calls then producer references. A `callerLookupKey` is a target.",
+    "description": "Explore an indexed target or Rust path. Full detail adds native proofs. `offset` needs one aspect. Callers/callees page calls then producer references.",
     "inputSchema": {
       "additionalProperties": false,
       "if": {

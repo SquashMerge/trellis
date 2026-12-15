@@ -115,14 +115,21 @@ pub fn defaults(kind: &str, callable: bool) -> &'static [&'static str] {
 /// The amendment specifies the inherited DTOs and the other tagged runtime rows.
 pub fn entry() -> Value {
     fn object(properties: Value, required: &[&str]) -> Value {
+        // A closed object with no optional fields only needs to give the count.
+        if properties
+            .as_object()
+            .is_some_and(|fields| fields.len() == required.len())
+        {
+            return json!({"type":"object","additionalProperties":false,
+                "properties":properties,"minProperties":required.len()});
+        }
         json!({"type":"object","additionalProperties":false,
             "properties":properties,"required":required})
     }
     let uint = json!({"type":"integer","minimum":0,"maximum":9007199254740991_u64});
-    let basis = object(
-        json!({"indexGeneration":{"type":"string"},"indexRevision":uint}),
-        &["indexGeneration", "indexRevision"],
-    );
+    let basis = json!({"type":"object","additionalProperties":false,
+        "properties":{"indexGeneration":{"type":"string"},"indexRevision":uint},
+        "required":["indexGeneration","indexRevision"]});
     let page = object(
         json!({"offset":uint,"nextOffset":{"type":["integer","null"]},"total":uint}),
         &["offset", "nextOffset", "total"],
@@ -139,46 +146,58 @@ pub fn entry() -> Value {
     );
     input["if"] = json!({"required":["offset"]});
     input["then"] = json!({"required":["aspects"],"properties":{"aspects":{"maxItems":1}}});
-    // As for the other Explore rows, the inherited document, range, basis and
-    // projection DTOs are described by the contract. Close the added fields
-    // without repeating those nested schemas in the bounded Explore catalog.
+    let reference_tag = json!({"required":["type"],"properties":{"type":{"const":"references"}}});
+    let declaration_calls = json!({"anyOf":[
+        {"required":["meta"],"properties":{"meta":{"required":["native"],"properties":{
+            "native":{"type":"object","required":["kind"],"properties":{"kind":{"const":"calls"}}}
+        }}}},
+        {"required":["rows"],"properties":{"rows":{"contains":reference_tag}}}
+    ]});
     let reference_item = json!({"type":"object","additionalProperties":false,
-        "properties":{
-            "ownerSyntaxId":{"type":["string","null"]},
-            "origin":{"enum":["trellisRun","ownerPickup"]},
-            "projection":{"type":["object","null"]},
-            "roles":{"type":"array","items":{"enum":super::catalog::REFERENCE_ROLES}}
-        },
         "patternProperties":{
-            r"^(document|range|targetDocument)(?![\s\S])":{"type":"object"},
-            r"^(revisionId|targetSyntaxId|provenanceId)(?![\s\S])":{"type":"string"}
+            r"^(document|targetDocument)(?![\s\S])":{"$ref":"#/$defs/Document"},
+            r"^(provenanceId|revisionId)(?![\s\S])":{"type":"string","minLength":1}
+        },
+        "properties":{
+            "range":{"$ref":"#/$defs/Range"},
+            "targetSyntaxId":{"$ref":"#/$defs/Sid"},
+            "ownerSyntaxId":{"anyOf":[{"$ref":"#/$defs/Sid"},{"type":"null"}]},
+            "origin":{"enum":["trellisRun","ownerPickup"]},
+            "roles":{"type":"array","items":{"enum":super::catalog::REFERENCE_ROLES}},
+            "projection":{"type":["object","null"],"required":[
+                "currentPin","semanticBasisPin","basisNativeRevisionId","semanticStatus"],"maxProperties":4}
         },
         "required":["document","revisionId","range","targetDocument","targetSyntaxId",
             "ownerSyntaxId","roles","provenanceId","projection"]});
-    let reference_proof = json!({"type":"object","additionalProperties":false,
-        "properties":{"evidenceKind":{"const":"semanticReference"},
-            "freshness":{"enum":["fresh","possiblyStale","stale"]}},
-        "patternProperties":{
-            r"^(id|contentHash|producerId|revisionId)(?![\s\S])":{"type":"string"},
-            r"^(basis|derivedFrom|document)(?![\s\S])":{"type":"object"}
-        },
-        "required":["id","basis","contentHash","derivedFrom","evidenceKind","freshness"]});
+    let reference_proof = json!({"type":"object","additionalProperties":false,"minProperties":9,
+    "patternProperties":{r"^(id|producerId|revisionId)(?![\s\S])":{"type":"string","minLength":1}},
+    "properties":{
+        "document":{"$ref":"#/$defs/Document"},"contentHash":{"pattern":"^[0-9a-f]{64}$","type":"string"},
+        "evidenceKind":{"const":"semanticReference"},
+        "freshness":{"enum":["fresh","possiblyStale","stale"]},
+        "basis":{"type":"object","required":["producerId","producerVersion","producerHash","artifactHash",
+            "language","sourceSetId","revisionId","sourceManifestHash","toolchainHash","configHash",
+            "dependencyHash","lookupDependencies"],"maxProperties":12,
+            "patternProperties":{"Hash$":{"type":"string","pattern":"^[0-9a-f]{64}$"}},
+            "properties":{"lookupDependencies":{"type":"array","items":{"type":"string"}}}},
+        "derivedFrom":{"type":"object","additionalProperties":false,"minProperties":3,"properties":{
+            "factDigest":{"pattern":"^[0-9a-f]{64}$","type":"string"},
+            "provenanceId":{"type":"string","minLength":1},"recordKind":{"const":"occurrence"}}}
+    }});
     let data = object(
         json!({"resolved":{"type":["object","null"]},
             "candidates":{"type":"array","items":{"type":"object"}},
-            "sections":{"type":"array","items":{"type":"object","properties":{
-                "rows":{"type":"array","items":{"type":"object","if":{"required":["type"],
-                    "properties":{"type":{"const":"references"}}},"then":{"additionalProperties":false,
-                    "properties":{"type":{},"row":reference_item},"required":["row"]}}},
-                "meta":{"type":"object","properties":{
-                    "referenceCoverage":object(
-                        json!({"gapDocuments":{"$ref":"#/$defs/UInt",
-                            "description":"Documents still uncovered for this reference relation."}}),
-                        &["gapDocuments"]),
-                    "referenceProvenance":{"type":"array","items":reference_proof}
-                }}
-            }},
-                "description":"Compact rows, documents and identities inherit omitted fields from meta.defaults."},
+            "sections":{"type":"array","items":{"type":"object",
+                "properties":{
+                    "rows":{"type":"array","items":{"type":"object","if":reference_tag,
+                        "then":object(json!({"type":{},"row":{"$ref":"#/$defs/ReferenceItem"}}), &["row"])}},
+                    "meta":{"type":"object","properties":{"referenceCoverage":super::catalog::reference_coverage_schema(),
+                        "referenceProvenance":{"type":"array","items":reference_proof}}}
+                },
+                "if":declaration_calls,
+                "then":{"required":["aspect","meta"],"properties":{"aspect":{"enum":["callers","callees"]},
+                    "meta":{"required":["referenceCoverage","referenceProvenance"]}}},
+                "else":{"properties":{"meta":{"properties":{"referenceCoverage":false}}}}}},
             "omitted":{"type":"array","items":{"type":"object"}},"page":page}),
         &["resolved", "candidates", "sections", "omitted", "page"],
     );
@@ -209,7 +228,16 @@ pub fn entry() -> Value {
         .expect("rules check entry");
     let defs = &rules_check["outputSchema"]["$defs"];
     let mut closure = serde_json::Map::new();
-    let mut pending = vec!["Failure".to_owned()];
+    let mut failure = defs["Failure"].clone();
+    // The inherited failure details have their own wire contract. Keep their
+    // object/array boundaries here, rather than repeat their nested DTOs.
+    let error_fields = &mut failure["properties"]["error"]["properties"];
+    error_fields["attemptedWorkspace"] = json!({"type":"object","required":["kind"]});
+    error_fields["diagnostic"] = json!({"type":"object"});
+    error_fields["progress"] = json!({"type":["object","null"]});
+    let mut pending = Vec::new();
+    closure.insert("Failure".into(), failure);
+    pending.extend(["Basis", "UInt", "Text", "Hash", "RequestId"].map(str::to_owned));
     while let Some(name) = pending.pop() {
         if closure.contains_key(&name) {
             continue;
@@ -223,26 +251,28 @@ pub fn entry() -> Value {
         );
         closure.insert(name, definition);
     }
+    closure.insert("ReferenceItem".into(), reference_item);
+    closure.insert("Sid".into(), defs["SyntaxId"].clone());
+    closure.insert(
+        "Document".into(),
+        json!({"type":"object","required":["path","sourceSetId","language"],
+        "maxProperties":3,"patternProperties":{".":{"type":"string","minLength":1}}}),
+    );
+    closure.insert("Range".into(), defs["Range"].clone());
     let failure = closure.get_mut("Failure").expect("failure schema");
     let error = &mut failure["properties"]["error"]["properties"];
     error["code"]["enum"]
         .as_array_mut()
         .expect("failure codes")
         .push(json!("unsupported_target"));
-    let selector = |kinds: &[&str]| {
-        object(
-            json!({"kind":{"enum":kinds},"target":{"type":"string","minLength":1}}),
-            &["kind", "target"],
-        )
-    };
     error["acceptedKinds"] = json!({"const":KINDS});
     error["attemptedKind"] = json!({"enum":KINDS});
     error["candidates"] = json!({"type":"array","maxItems":lookup_failure::SUGGESTIONS,
-        "items":selector(&["symbol","file","layer"])});
-    error["alternative"] = selector(&["directory"]);
+        "items":{"type":"object","required":["kind","target"]}});
+    error["alternative"] = json!({"type":"object","required":["kind","target"]});
     error["tool"] = json!({"enum":["trellis_rules_check","trellis_rules_explain"]});
     json!({"name":NAME,
-        "description":"Resolve an indexed target (or Rust path `a::b::f`). `detail:\"full\"` adds native proofs. Ambiguity returns candidates; `offset` needs one aspect. Callers/callees page calls then producer references. A `callerLookupKey` is a target.",
+        "description":"Explore an indexed target or Rust path. Full detail adds native proofs. `offset` needs one aspect. Callers/callees page calls then producer references.",
         "inputSchema":input,"outputSchema":{"type":"object","$defs":closure,
             "oneOf":[success,{"$ref":"#/$defs/Failure"}]},
         "annotations":{"destructiveHint":false,"idempotentHint":true,

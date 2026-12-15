@@ -375,7 +375,7 @@ fn reference_site(site: &mut Value, edge_target: &Value) -> Freshness {
     for field in ["relationKind", "spelling", "mapping"] {
         slim.insert(field.to_owned(), source[field].clone());
     }
-    if super::super::architecture::has_reference_proof(&source) {
+    if source[crate::references::RECOVERED_DISPLAY_SITE].is_object() {
         for field in ["range", "provenanceId", "origin"] {
             if let Some(value) = source.get(field) {
                 slim.insert(field.to_owned(), value.clone());

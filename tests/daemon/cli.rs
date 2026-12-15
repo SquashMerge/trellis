@@ -26,7 +26,7 @@ fn cli_architecture_references_producer_reference_lifecycle() {
         root.join("src/lib.rs"),
         include_str!("../fixtures/scip-rust-analyzer-reference-gap/workspace/src/lib.rs")
             .replace("fn target() {}", "fn unused() {}")
-            .replace("    target();\n", "\n"),
+            + "pub fn unchecked() { passthrough!(target()); }\n",
     )
     .unwrap();
     fs::write(root.join("src/endpoint.rs"), "pub fn target() {}\n").unwrap();
@@ -48,7 +48,7 @@ fn cli_architecture_references_producer_reference_lifecycle() {
     let identity = WorkspaceIdentity::discover(Some(&root), &root).unwrap();
     let db = TopologyRoots::isolated_for_tests(cache, data).index_db(&identity);
     let batch = BatchFixture::from_published(&db, &root).reference("rust-analyzer");
-    let import = |with_reference: bool| {
+    let import = |with_reference: bool, mixed: bool| {
         let mut batch = batch.clone();
         let docs = batch.paths("rust");
         let mut index =
@@ -68,8 +68,23 @@ fn cli_architecture_references_producer_reference_lifecycle() {
         );
         source.occurrences.retain(|row| {
             row.range == [2, 7, 13]
-                || (with_reference && row.range == [3, 17, 23] && row.symbol == target.symbol)
+                || ((row.range == [4, 4, 10] || (with_reference && row.range == [3, 17, 23]))
+                    && row.symbol == target.symbol)
         });
+        if mixed {
+            source.occurrences.extend([
+                scip::types::Occurrence {
+                    range: vec![6, 34, 40],
+                    symbol: "rust-analyzer cargo reference-gap 0.1.0 missing().".into(),
+                    ..Default::default()
+                },
+                scip::types::Occurrence {
+                    range: vec![6, 22, 39],
+                    symbol: target.symbol.clone(),
+                    ..Default::default()
+                },
+            ]);
+        }
         let (symbols, remaining) = std::mem::take(&mut source.symbols)
             .into_iter()
             .partition(|symbol| symbol.symbol == target.symbol);
@@ -86,7 +101,7 @@ fn cli_architecture_references_producer_reference_lifecycle() {
         let ordinal = batch.artifact("rust", docs);
         batch.override_artifact_raw(ordinal, index.write_to_bytes().unwrap());
         let (descriptor, digest) =
-            batch.write(&root.join(format!(".trellis-semantic-batch-{with_reference}")));
+            batch.write(&root.join(format!(".trellis-semantic-batch-{with_reference}-{mixed}")));
         crate::child::run_cli_json(
             isolated_command(&home)
                 .args(["semantic", "import", "--workspace"])
@@ -110,12 +125,15 @@ fn cli_architecture_references_producer_reference_lifecycle() {
             .unwrap()
             .iter()
             .flat_map(|edge| edge["sites"].as_array().unwrap())
-            .filter(|site| site["target"]["document"]["path"] == "src/endpoint.rs")
+            .filter(|site| {
+                site["target"]["document"]["path"] == "src/endpoint.rs"
+                    && site["relationKind"] == "reference"
+            })
             .cloned()
             .collect()
     };
     assert!(sites(&read("src/lib.rs")).is_empty());
-    let report = import(true);
+    let report = import(true, false);
     let published = read("src/lib.rs");
     let recovered = sites(&published);
     assert_eq!(recovered.len(), 1, "{published}\n{report}");
@@ -126,8 +144,45 @@ fn cli_architecture_references_producer_reference_lifecycle() {
     assert_eq!(site["basis"]["producerId"], "rust-analyzer");
     assert_eq!(site["derivedFrom"]["recordKind"], "occurrence");
     assert!(site["provenanceId"].is_string());
+    assert!(site.get("_recoveredDisplaySite").is_none());
     assert!(sites(&read("src/endpoint.rs")).is_empty());
-    import(false);
+    // `api` sends this GET through the daemon's production browser router.
+    let status_route = format!("/api/checkouts/{}/status", identity.root_key);
+    let mut report = report;
+    for mixed in [false, true] {
+        if mixed {
+            report = import(true, true);
+        }
+        let language = &report["report"]["languages"][0];
+        let opaque = serde_json::json!({"macroInvocation":usize::from(mixed),
+            "attributeItem":0,"macroDefinition":0,"other":0});
+        assert_eq!(
+            language["partialReasons"]["unsupportedOccurrences"], opaque,
+            "{report}"
+        );
+        assert_eq!(language["skipped"], usize::from(mixed), "{report}");
+        assert_eq!(language["unsupported"], usize::from(mixed), "{report}");
+        let cli =
+            crate::child::run_cli_json(&mut command(&root, &home, "status"), "settled CLI status");
+        let browser = crate::child::run_cli_json(
+            isolated_command(&home).args(["api", "GET", &status_route]),
+            "settled HTTP status",
+        );
+        assert_eq!(cli["revision"], report["publishedRevision"]);
+        assert_eq!(browser["revision"], cli["revision"]);
+        let rust = &cli["semanticLanguages"][0];
+        assert_eq!(rust["language"], "rust");
+        assert_eq!(rust, &browser["semanticLanguages"][0]);
+        assert_eq!(
+            rust["sites"],
+            serde_json::json!({"bound":1,"unresolved":0,"noEvidence":0,"opaqueSkips":opaque})
+        );
+        assert_eq!(
+            rust["coverage"]["partialReasons"]["unsupportedOccurrences"],
+            opaque
+        );
+    }
+    import(false, false);
     assert!(sites(&read("src/lib.rs")).is_empty());
     let pin = format!(
         "{}:{}",

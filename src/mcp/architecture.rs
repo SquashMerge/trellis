@@ -1,4 +1,5 @@
 //! Closed architecture wire projections. Admission remains in the existing MCP worker.
+use anyhow::Context;
 use serde_json::{Value, json};
 
 pub const PROMPT_NAME: &str = "trellis_propose_rules";
@@ -868,40 +869,55 @@ pub(crate) fn public_data(data: &mut Value) -> Option<Value> {
     path_apps
 }
 
-pub(super) fn has_reference_proof(site: &Value) -> bool {
-    site["evidenceKind"] == "semanticReference"
-        && site["target"].is_object()
-        && site["callId"].is_null()
-        && site["provenanceId"].is_string()
-        && site["derivedFrom"].is_object()
-}
-
 /// Reference-group samples use the architecture display's inline proof. Lift it into
 /// a page-local table before compact projection removes the site's proof fields.
-pub(super) fn reference_provenance(rows: &[Value]) -> anyhow::Result<Option<Value>> {
+pub(super) fn reference_provenance(
+    rows: &mut [Value],
+    compact: bool,
+) -> anyhow::Result<Option<Value>> {
     let mut proofs = std::collections::BTreeMap::new();
-    for row in rows.iter().filter(|row| {
+    for row in rows.iter_mut().filter(|row| {
         matches!(
             row["type"].as_str(),
             Some("reference_production" | "reference_test" | "observed_user")
         )
     }) {
-        let edge = &row["row"]["value"];
-        for site in edge["sites"]
-            .as_array()
+        for site in row["row"]["value"]["sites"]
+            .as_array_mut()
             .into_iter()
             .flatten()
-            .filter(|site| has_reference_proof(site))
         {
-            let id = site["provenanceId"].as_str().expect("reference proof ID");
-            let proof = json!({"id":id,"basis":site["basis"],"contentHash":site["historicalContentHash"],
-                "derivedFrom":site["derivedFrom"],"evidenceKind":site["evidenceKind"],
-                "freshness":site["historicalFreshness"]});
-            if let Some(previous) = proofs.insert(id, proof.clone()) {
+            let Some(identity) = site[crate::references::RECOVERED_DISPLAY_SITE].as_object() else {
+                continue;
+            };
+            let id = site["provenanceId"]
+                .as_str()
+                .context("store_unavailable: recovered display proof ID absent")?;
+            let mut proof = identity.clone();
+            proof.extend(
+                [
+                    ("id", json!(id)),
+                    ("basis", site["basis"].clone()),
+                    ("contentHash", site["historicalContentHash"].clone()),
+                    ("derivedFrom", site["derivedFrom"].clone()),
+                    ("evidenceKind", site["evidenceKind"].clone()),
+                    ("freshness", site["historicalFreshness"].clone()),
+                ]
+                .map(|(key, value)| (key.to_owned(), value)),
+            );
+            let proof = Value::Object(proof);
+            if let Some(previous) = proofs.get(id) {
                 anyhow::ensure!(
-                    previous == proof,
+                    previous == &proof,
                     "store_unavailable: conflicting reference proofs"
                 );
+            } else {
+                proofs.insert(id.to_owned(), proof);
+            }
+            if !compact {
+                site.as_object_mut()
+                    .expect("display site")
+                    .remove(crate::references::RECOVERED_DISPLAY_SITE);
             }
         }
     }
