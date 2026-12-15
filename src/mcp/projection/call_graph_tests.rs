@@ -304,7 +304,10 @@ fn oversized_answer_fits_a_frozen_prefix_without_changing_limits() {
             value
         };
         assert_eq!(wire(big.prefix(k).unwrap()), *result);
-        let mut probe = envelope.clone();
+        // #1684: the native fit measures the reference sidecar at worst-case counters.
+        let reserved = super::test_support::with_reserved_references(envelope.clone());
+        assert!(frame_len(&reserved, modern) < crate::mcp::wire::RESPONSE_BYTES);
+        let mut probe = reserved;
         probe["data"]["result"] = wire(big.prefix(k + 1).unwrap());
         assert!(frame_len(&probe, modern) >= crate::mcp::wire::RESPONSE_BYTES);
         assert_eq!(project(&mut big, modern).unwrap(), envelope);

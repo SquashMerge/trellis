@@ -7,6 +7,22 @@ use crate::store::mcp_read::{
     McpOutgoingCall, McpOutgoingCallWithLines, McpOutgoingWithLines,
 };
 
+/// #1684: what a native fit measures in place of the emitted reference sidecar: the
+/// mandatory fields with empty arrays and every counter at its worst-case wire-safe value.
+pub(super) fn with_reserved_references(mut envelope: Value) -> Value {
+    let max = crate::mcp::wire::SAFE_INTEGER;
+    envelope["data"]["references"] = json!({"total":max,"omitted":max,"items":[],"provenance":[]});
+    envelope["data"]["referenceCoverage"] = json!({"gapDocuments":max});
+    envelope
+}
+
+/// #1684: the sidecar an answer with no producer references emits.
+pub(super) fn with_empty_references(mut envelope: Value) -> Value {
+    envelope["data"]["references"] = json!({"total":0,"omitted":0,"items":[],"provenance":[]});
+    envelope["data"]["referenceCoverage"] = json!({"gapDocuments":0});
+    envelope
+}
+
 /// Tiers whose listed languages (by name) are pending with the given status and reason.
 pub(super) fn pending_tiers(entries: &[(&str, crate::model::SemanticStatus, &str)]) -> Tiers {
     let mut tiers = Tiers::default();
