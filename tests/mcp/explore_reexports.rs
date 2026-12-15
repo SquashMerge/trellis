@@ -18,7 +18,7 @@ fn files() -> Vec<(&'static str, &'static str)> {
             "src/lib.rs",
             "extern crate alloc;\npub mod semantic_import;\npub mod semantic_batch;\n\
              pub mod chains;\npub mod mixed;\npub mod spots;\npub mod shallow;\n\
-             pub mod twofold;\npub mod dual;\n",
+             pub mod twofold;\npub mod swapped;\npub mod dual;\n",
         ),
         (
             "src/semantic_import.rs",
@@ -96,6 +96,11 @@ fn files() -> Vec<(&'static str, &'static str)> {
         (
             "src/twofold.rs",
             "pub use crate::shallow::Far;\npub use crate::chains::c1::Far;\n",
+        ),
+        // The same two imports, the cut one first.
+        (
+            "src/swapped.rs",
+            "pub use crate::chains::c1::Far;\npub use crate::shallow::Far;\n",
         ),
         // One import of `thing` binds a module and a function, in their two namespaces.
         ("src/dual.rs", "pub mod thing {}\npub fn thing() {}\n"),
@@ -224,8 +229,8 @@ async fn explore_module_path_through_two_reexports_returns_candidates() {
 
 /// A chain past the resolver's bound refuses with `bounded_work` when nothing else
 /// matches, and never overrides a target found otherwise: `mixed::Far` stays the function
-/// it resolved to before re-exports were followed, and `twofold::Far`, whose two imports
-/// share one key, names the function the other import proved.
+/// it resolved to before re-exports were followed. `twofold::Far` and `swapped::Far`, whose
+/// two imports share one key in either order, name the function the other import proved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_module_path_past_the_chain_bound_refuses_without_other_targets() {
     let checkout = Checkout::with_files(&files()).await;
@@ -241,10 +246,16 @@ async fn explore_module_path_past_the_chain_bound_refuses_without_other_targets(
         session.explore(json!({"schemaVersion":1,"target":"mixed::Far","aspects":["declaration"]}));
     success(&answer);
     assert_eq!(resolved_key(&answer), "src/mixed.rs::Far", "{answer}");
-    let answer = session
-        .explore(json!({"schemaVersion":1,"target":"twofold::Far","aspects":["declaration"]}));
-    success(&answer);
-    assert_eq!(resolved_key(&answer), "src/shallow.rs::Far", "{answer}");
+    for target in ["twofold::Far", "swapped::Far"] {
+        let answer =
+            session.explore(json!({"schemaVersion":1,"target":target,"aspects":["declaration"]}));
+        success(&answer);
+        assert_eq!(
+            resolved_key(&answer),
+            "src/shallow.rs::Far",
+            "{target}: {answer}"
+        );
+    }
 }
 
 /// Not followed, so `not_found`: the original name of a renamed re-export, a private `use`,

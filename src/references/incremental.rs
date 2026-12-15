@@ -869,57 +869,78 @@ impl ReferenceBase {
     /// Rust source at such a path, every re-export whose key below its file is one of them:
     /// its proved declarations, by document, the alias declarations they stand for, and
     /// whether any is past its chain bound.
+    ///
+    /// The identities are in document key order (source set, language, path), so each
+    /// derived path is found by binary search within each source set's run: the work is
+    /// the source sets times the derived paths times a logarithm, never every document.
     pub(crate) fn rust_reexports(
         &self,
         keys: &BTreeMap<String, BTreeSet<String>>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<super::RustReexports> {
         let mut found = super::RustReexports::default();
-        for (identity, source) in self.identities.iter().zip(&self.sources) {
+        check()?;
+        if keys.is_empty() {
+            return Ok(found);
+        }
+        let identities = &self.identities;
+        let mut start = 0;
+        while start < identities.len() {
             check()?;
-            let (Some(source), Some(keys)) = (source, keys.get(&identity.path)) else {
-                continue;
-            };
-            if identity.language != "rust" || source.reexports.is_empty() {
-                continue;
-            }
-            for key in keys {
+            let set = &identities[start].source_set_id;
+            let end = start
+                + identities[start..].partition_point(|identity| identity.source_set_id == *set);
+            let run = &identities[start..end];
+            for (path, keys) in keys {
                 check()?;
-                let Some(suffix) = key
-                    .strip_prefix(identity.path.as_str())
-                    .and_then(|rest| rest.strip_prefix("::"))
+                let at = run.partition_point(|identity| {
+                    (identity.language.as_str(), identity.path.as_str()) < ("rust", path.as_str())
+                });
+                let Some(identity) = run
+                    .get(at)
+                    .filter(|identity| identity.language == "rust" && identity.path == *path)
                 else {
                     continue;
                 };
-                let Some(Reexport {
-                    declarations,
-                    aliases,
-                    bounded,
-                }) = source.reexports.get(suffix)
-                else {
+                let Some(source) = self.sources[start + at].as_deref() else {
                     continue;
                 };
-                found.bounded |= *bounded;
-                for (document, sid) in declarations {
+                for key in keys {
                     check()?;
-                    found
-                        .declarations
-                        .entry(document.clone())
-                        .or_default()
-                        .insert(sid.clone());
-                }
-                if !aliases.is_empty() {
-                    found
-                        .aliases
-                        .entry(DocumentKey {
-                            source_set_id: identity.source_set_id.clone(),
-                            language: identity.language.clone(),
-                            path: identity.path.clone(),
-                        })
-                        .or_default()
-                        .extend(aliases.iter().cloned());
+                    let Some(Reexport {
+                        declarations,
+                        aliases,
+                        bounded,
+                    }) = key
+                        .strip_prefix(path.as_str())
+                        .and_then(|rest| rest.strip_prefix("::"))
+                        .and_then(|suffix| source.reexports.get(suffix))
+                    else {
+                        continue;
+                    };
+                    found.bounded |= *bounded;
+                    for (document, sid) in declarations {
+                        check()?;
+                        found
+                            .declarations
+                            .entry(document.clone())
+                            .or_default()
+                            .insert(sid.clone());
+                    }
+                    if !aliases.is_empty() {
+                        found
+                            .aliases
+                            .entry(DocumentKey {
+                                source_set_id: identity.source_set_id.clone(),
+                                language: identity.language.clone(),
+                                path: identity.path.clone(),
+                            })
+                            .or_default()
+                            .extend(aliases.iter().cloned());
+                    }
                 }
             }
+            start = end;
         }
         Ok(found)
     }

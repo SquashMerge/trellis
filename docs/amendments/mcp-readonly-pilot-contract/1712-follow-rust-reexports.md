@@ -36,12 +36,23 @@ resolution of its own and no lexical guess. A two-hop chain
 (`semantic_batch::RetainedStageContinuation` through `retained` to `continuation`)
 resolves like a one-hop one.
 
-The proved declarations join the literal, module-path and associated-item matches
-before cardinality. One target resolves. Several return candidates only. That covers a
-struct and a function of one name re-exported from two modules. It also covers one
-import whose own resolution proves several declarations, such as a module and a
-function of one name, or two items a glob in the target module offers. None is
-`not_found` with #1639's suggestions.
+Each import's resolution is either known or unresolved:
+
+- **Known:** every namespace it binds has only proved declarations and nothing unknown.
+  All of those declarations count, even when there are several. For example, one
+  `pub use dual::thing;` that reaches both a module and a function named `thing`
+  contributes both. These are known competing targets, not unresolved evidence.
+- **Unresolved:** anything unknown remains. Such an import contributes no declaration;
+  see "The chain bound" and "Not followed" below.
+
+The known declarations join the literal, module-path and associated-item matches before
+cardinality:
+
+- One target resolves.
+- Several return candidates only. This covers both the single import above and two
+  imports of one name in its two namespaces, such as a struct and a function re-exported
+  from two modules.
+- None is `not_found` with #1639's suggestions.
 
 ## The chain bound
 
@@ -63,10 +74,9 @@ suggestions:
 - a `use` with restricted visibility (`pub(super)`, `pub(in path)`) or a `cfg` gate;
 - a glob `pub use a::*;`, which re-exports a set of names rather than one;
 - a `use` in a function body or other block, or in an inline module some block holds;
-- a re-export the resolver leaves unknown rather than proving its declarations: a
-  macro, a binding or glob it can't rule out, or a `#[path]` module on the way. A
-  resolution that proves several declarations is not unknown: they are candidates, as
-  above;
+- an unresolved re-export other than one past the chain bound: a macro, a binding or
+  glob the resolver can't rule out, or a `#[path]` module on the way. Known competing
+  declarations are not in this group: they are candidates, as above;
 - a re-export of another crate's item, whether through a package path, an
   `extern crate` or another workspace member;
 - a re-export as an intermediate segment (`m::alias::Item` through `pub use inner as
