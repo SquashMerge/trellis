@@ -97,6 +97,7 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
 - **`truncated`**: the answer holds less than the relation. The `note` says how to get the
   rest: raise `limit`, ask with `compact:true` (response bytes), page an Explore section from
   its `nextOffset`, or see a graph's `frontier`.
+  *Amended by [#1700: completeness of a page](1700-call-list-paging.md#completeness-of-a-page): call lists page with `offset`, and a pinned last page counts the whole relation.*
 - **Incoming calls.** `boundSites` counts the listed `boundHere` callers. `unprovenSites`
   counts the listed `pointsHere` and `noTarget` callers, plus the `pointsElsewhere` callers,
   listed or left out by #1638, whose binding does not prove another target: a dispatch or

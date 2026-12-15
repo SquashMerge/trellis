@@ -987,6 +987,152 @@ fn compact_data(data: &mut Value, items: &str) {
     }
 }
 
+/// #1700: how a call-list projection relates to its whole relation.
+#[derive(Clone, Copy)]
+pub enum Paging<'a> {
+    /// An Explore section's page: its cursor and its whole relation's site counts.
+    Section(completeness::Section),
+    /// A standalone tool's page, from the relation's `offset`th call; for compact incoming
+    /// rows the callers' stable keys by syntax ID; and the request's arguments, which a cut
+    /// page's `nextCall` repeats.
+    Standalone {
+        offset: usize,
+        caller_keys: Option<&'a std::collections::BTreeMap<String, String>>,
+        arguments: Option<&'a serde_json::Map<String, Value>>,
+    },
+}
+
+/// The most calls one standalone page lists: the `limit` maximum.
+const CALL_MAX_LIMIT: usize = 50;
+
+impl Paging<'_> {
+    /// A standalone first page without its request's arguments.
+    pub(super) const FIRST: Self = Self::Standalone {
+        offset: 0,
+        caller_keys: None,
+        arguments: None,
+    };
+
+    /// A standalone page's `data.page`: its offset, the offset that continues it (null on the
+    /// last page), and then the ready-to-send continuation of `tool`, pinned to the answer's
+    /// basis so that a final page read at it can count the whole relation (#1700).
+    fn page(self, tool: &str, next: Option<usize>, pin: crate::model::IndexPin) -> Option<Value> {
+        let Self::Standalone {
+            offset, arguments, ..
+        } = self
+        else {
+            return None;
+        };
+        let mut page = json!({"offset":offset,"nextOffset":next});
+        if let (Some(next), Some(arguments)) = (next, arguments) {
+            let mut arguments = arguments.clone();
+            arguments.insert("offset".to_owned(), json!(next));
+            arguments.insert(
+                "expectedBasis".to_owned(),
+                json!({"indexGeneration":pin.index_generation.to_string(),
+                    "indexRevision":pin.index_revision}),
+            );
+            // A ready-to-send hint must be sendable: it is given only when its request frame
+            // fits the request cap (#1700 review). Otherwise `nextOffset` alone continues it,
+            // with the shorter `symbolId` in place of a long `lookupKey`.
+            if next_call_fits(tool, &arguments) {
+                page["nextCall"] = json!({"tool":tool,"arguments":arguments});
+            }
+        }
+        Some(page)
+    }
+
+    /// The site counts an answer reports, and the offset the counts start from: a section's
+    /// whole relation; a standalone page's own sites; or, on the last page of a relation read
+    /// at an `expectedBasis`, the whole relation's, with the sites `before` it (#1700).
+    fn sites(
+        self,
+        page: (u64, u64),
+        before: Option<(u64, u64)>,
+        next: Option<usize>,
+    ) -> (u64, u64, usize) {
+        match self {
+            Self::Section(section) => (section.whole.0, section.whole.1, 0),
+            Self::Standalone { offset, .. } => match before {
+                Some((bound, unproven)) if next.is_none() => (bound + page.0, unproven + page.1, 0),
+                _ => (page.0, page.1, offset),
+            },
+        }
+    }
+
+    /// The offset that continues a cut call list, and whether a larger `limit` would also
+    /// hold more: `bytes` says the response cap cut it, `limited` that `limit` did, and
+    /// `listed` how many calls the store read for the page.
+    fn next(
+        self,
+        count: usize,
+        bytes: bool,
+        limited: bool,
+        listed: usize,
+    ) -> (Option<usize>, bool) {
+        match self {
+            Self::Section(section) => (section.next, false),
+            Self::Standalone { offset, .. } => (
+                (bytes || limited).then_some(offset + count),
+                !bytes && limited && listed < CALL_MAX_LIMIT,
+            ),
+        }
+    }
+}
+
+/// Whether `tools/call` of `tool` with `arguments` fits the transport's request cap
+/// (`wire::REQUEST_BYTES`, without its LF), measured with the longest safe integer ID and the
+/// modern protocol's per-request `_meta` (#1700 review).
+fn next_call_fits(tool: &str, arguments: &serde_json::Map<String, Value>) -> bool {
+    let frame = json!({"jsonrpc":"2.0","id":super::wire::SAFE_INTEGER,"method":"tools/call",
+        "params":{"name":tool,"arguments":arguments,
+            "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities":{}}}});
+    serde_json::to_vec(&frame).is_ok_and(|bytes| bytes.len() <= super::wire::REQUEST_BYTES)
+}
+
+/// #1700: a compact standalone call list's rows are Explore's compact call rows (#1672): the
+/// location, the caller's key and the binding outcome, with the values the rows share once in
+/// `data.defaults`. The rows carry their paths, so the documents table goes.
+fn slim_calls(
+    data: &mut Value,
+    items: &str,
+    caller_keys: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<(), &'static str> {
+    let documents = data
+        .as_object_mut()
+        .and_then(|fields| fields.remove("documents"))
+        .unwrap_or(Value::Null);
+    let root = data["symbolId"].clone();
+    let mut rows = match data[items].take() {
+        Value::Array(rows) => rows,
+        _ => return Err("store_unavailable: call rows"),
+    };
+    let tag = if items == "callers" {
+        for row in &mut rows {
+            let owner = row["ownerSyntaxId"].as_str().unwrap_or_default().to_owned();
+            let key = caller_keys
+                .and_then(|keys| keys.get(&owner))
+                .cloned()
+                .unwrap_or(owner);
+            if let Some(fields) = row.as_object_mut() {
+                fields.remove("callerDisplayKey");
+                fields.insert("callerLookupKey".to_owned(), json!(key));
+            }
+        }
+        "incoming_call"
+    } else {
+        "outgoing_call"
+    };
+    let (rows, defaults) = super::explore::compact::call_rows(rows, tag, &documents, &root)
+        .map_err(|_| "store_unavailable: compact call rows")?;
+    data[items] = Value::Array(rows);
+    if !defaults.is_empty() {
+        data["defaults"] = Value::Object(defaults);
+    }
+    Ok(())
+}
+
 /// Warnings-v1 for the emitted calls (#467): coverage, stale evidence and targets, ambiguous
 /// bindings and, when no producer covers them, `syntaxOnly` carrying the producer note.
 /// `coverage` is the answer's scoped `coverageIncomplete` (#1674): document coverage states
@@ -1050,7 +1196,8 @@ fn call_warnings<'a>(
         .collect()
 }
 
-/// Calls have priority over optional hints in the complete structured-plus-summary wire budget.
+/// [`outgoing_page`]'s first page.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn outgoing(
     id: &Value,
@@ -1058,6 +1205,33 @@ pub fn outgoing(
     semantic: &crate::store::McpSemantic,
     tiers: &Tiers,
     compact: bool,
+    root: &std::path::Path,
+    catching_up: bool,
+    modern: bool,
+) -> Result<Option<Value>, &'static str> {
+    outgoing_page(
+        id,
+        result,
+        semantic,
+        tiers,
+        compact,
+        Paging::FIRST,
+        root,
+        catching_up,
+        modern,
+    )
+}
+
+/// Calls have priority over optional hints in the complete structured-plus-summary wire budget.
+/// The page starts at the relation's `offset`th call (#1700).
+#[allow(clippy::too_many_arguments)]
+pub fn outgoing_page(
+    id: &Value,
+    result: crate::store::mcp_read::McpOutgoingWithLines,
+    semantic: &crate::store::McpSemantic,
+    tiers: &Tiers,
+    compact: bool,
+    paging: Paging,
     root: &std::path::Path,
     catching_up: bool,
     modern: bool,
@@ -1071,6 +1245,7 @@ pub fn outgoing(
                 range: 0..count,
                 compact: compacted,
                 local_closure: false,
+                paging: Some(paging),
             },
             shown,
         )
@@ -1129,7 +1304,7 @@ fn project_outgoing(
     compact: bool,
     count: usize,
     shown: &[usize],
-    section: Option<completeness::Section>,
+    paging: Paging,
 ) -> Result<native::NativeProjection, &'static str> {
     use std::collections::BTreeMap;
     let owner_display = crate::references::display_key(&result.owner.selected.declaration);
@@ -1291,11 +1466,14 @@ fn project_outgoing(
     };
     // The callee-text clip shortens a shown spelling, not the list of calls. A section counts
     // its whole relation; a standalone answer counts its calls.
-    let next = section.and_then(|section| section.next);
-    let (bound_sites, unproven_sites) = section.map_or_else(
-        || outgoing_sites(semantic, 0..count),
-        |section| section.whole,
+    let (next, raise_limit) = paging.next(
+        count,
+        count < result.calls.len(),
+        limited,
+        result.calls.len(),
     );
+    let (bound_sites, unproven_sites, from) =
+        paging.sites(outgoing_sites(semantic, 0..count), result.before, next);
     // #1674: an external call `compact:true` left out still counts unless proven (#665).
     let unproven_sites = unproven_sites + result.external_unproven as u64;
     let sites = completeness::Sites {
@@ -1303,11 +1481,8 @@ fn project_outgoing(
         bound: bound_sites,
         unproven: unproven_sites,
         unmeasured: &result.unmeasured,
-        more: completeness::More::of(
-            count < result.calls.len() || limited,
-            next,
-            (count < result.calls.len()).then_some("response_bytes"),
-        ),
+        more: completeness::More::of(next, raise_limit),
+        offset: from,
         graph: None,
     };
     let warnings = call_warnings(
@@ -1323,6 +1498,13 @@ fn project_outgoing(
             "semanticDocuments":semantic.documents,"completeness":sites.value()});
     if let Some(omitted) = result.external_omitted {
         data["externalOmitted"] = json!(omitted);
+    }
+    // #1700: a standalone page and the offset that continues it, null on the last page.
+    if let Some(page) = paging.page("trellis_outgoing_calls", next, result.owner.selected.pin) {
+        data["page"] = page;
+        if compacted {
+            slim_calls(&mut data, "calls", None)?;
+        }
     }
     if compacted {
         compact_data(&mut data, "calls");
@@ -1593,6 +1775,7 @@ fn graph_sites<'a>(
         } else {
             completeness::More::None
         },
+        offset: 0,
         graph: Some(detail),
     }
 }
@@ -1789,8 +1972,8 @@ fn fit_call_graph(
     Ok(retained)
 }
 
-/// Project a name-matched reverse lookup. Each caller carries its own call's selected
-/// binding, if any; the name match itself establishes no binding.
+/// [`incoming_page`]'s first page, naming compact callers by their syntax IDs.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn incoming(
     id: &Value,
@@ -1798,6 +1981,35 @@ pub fn incoming(
     semantic: &crate::store::McpSemantic,
     tiers: &Tiers,
     compact: bool,
+    root: &std::path::Path,
+    catching_up: bool,
+    modern: bool,
+) -> Result<Option<Value>, &'static str> {
+    incoming_page(
+        id,
+        result,
+        semantic,
+        tiers,
+        compact,
+        Paging::FIRST,
+        root,
+        catching_up,
+        modern,
+    )
+}
+
+/// Project a name-matched reverse lookup. Each caller carries its own call's selected
+/// binding, if any; the name match itself establishes no binding. #1700: the page starts at
+/// the relation's `offset`th kept caller, and compact rows name their callers by the given
+/// stable keys.
+#[allow(clippy::too_many_arguments)]
+pub fn incoming_page(
+    id: &Value,
+    result: crate::store::mcp_read::McpIncomingWithLines,
+    semantic: &crate::store::McpSemantic,
+    tiers: &Tiers,
+    compact: bool,
+    paging: Paging,
     root: &std::path::Path,
     catching_up: bool,
     modern: bool,
@@ -1811,6 +2023,7 @@ pub fn incoming(
                 range: 0..count,
                 compact,
                 local_closure: false,
+                paging: Some(paging),
             },
             native::IncomingOmitted {
                 bound_elsewhere: result.bound_elsewhere_omitted,
@@ -1850,12 +2063,10 @@ pub(super) fn incoming_sites(
     let selected = &result.selected.selected.declaration.syntax_id;
     let (mut bound, mut unproven) = (0_u64, result.points_elsewhere_unproven);
     for index in range {
-        let call = semantic.call(index);
-        match BindingMatch::of(call, selected) {
-            BindingMatch::BoundHere => bound += 1,
-            BindingMatch::PointsElsewhere
-                if call.is_some_and(crate::store::CallSemantic::proves_target) => {}
-            _ => unproven += 1,
+        match BindingMatch::site(semantic.call(index), selected) {
+            Some(true) => bound += 1,
+            Some(false) => unproven += 1,
+            None => {}
         }
     }
     (bound, unproven)
@@ -1867,14 +2078,12 @@ pub(super) fn outgoing_sites(
     semantic: &crate::store::McpSemantic,
     range: std::ops::Range<usize>,
 ) -> (u64, u64) {
-    use crate::graph_query::BoundaryReason as B;
     let bound = range
         .clone()
         .filter(|index| {
-            semantic.call(*index).is_some_and(|bound| {
-                bound.effective_freshness == crate::semantic_evidence::Freshness::Fresh
-                    && matches!(bound.boundary_reason, B::None | B::External | B::Dispatch)
-            })
+            semantic
+                .call(*index)
+                .is_some_and(crate::store::CallSemantic::names_target)
         })
         .count() as u64;
     (bound, range.len() as u64 - bound)
@@ -1886,7 +2095,7 @@ fn project_incoming(
     tiers: &Tiers,
     compact: bool,
     count: usize,
-    section: Option<completeness::Section>,
+    paging: Paging,
 ) -> Result<native::NativeProjection, &'static str> {
     use crate::store::BindingMatch;
     use std::collections::BTreeMap;
@@ -2011,17 +2220,24 @@ fn project_incoming(
         None
     };
     // #1674: a section counts its whole relation; a standalone answer counts its callers.
-    let (bound_sites, unproven_sites) = section.map_or_else(
-        || incoming_sites(result, semantic, 0..count),
-        |section| section.whole,
+    let (next, raise_limit) = paging.next(
+        count,
+        count < result.calls.len(),
+        result.has_more,
+        result.calls.len(),
     );
-    let next = section.and_then(|section| section.next);
+    let page_sites = match paging {
+        Paging::Section(_) => (0, 0),
+        Paging::Standalone { .. } => incoming_sites(result, semantic, 0..count),
+    };
+    let (bound_sites, unproven_sites, from) = paging.sites(page_sites, result.before, next);
     let sites = completeness::Sites {
         relation: completeness::Relation::Callers,
         bound: bound_sites,
         unproven: unproven_sites,
         unmeasured: &result.unmeasured,
-        more: completeness::More::of(truncated, next, reason),
+        more: completeness::More::of(next, raise_limit),
+        offset: from,
         graph: None,
     };
     let warnings = call_warnings(
@@ -2064,6 +2280,13 @@ fn project_incoming(
     // #1638: `pointsElsewhere` callers left out by default. Present only when some were.
     if result.points_elsewhere_omitted > 0 {
         data["pointsElsewhereOmitted"] = json!(result.points_elsewhere_omitted);
+    }
+    // #1700: a standalone page and the offset that continues it, null on the last page.
+    if let Some(page) = paging.page("trellis_incoming_calls", next, owner.pin) {
+        data["page"] = page;
+        if compact && let Paging::Standalone { caller_keys, .. } = paging {
+            slim_calls(&mut data, "callers", caller_keys)?;
+        }
     }
     if compact {
         compact_data(&mut data, "callers");

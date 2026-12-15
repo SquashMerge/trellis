@@ -66,6 +66,8 @@ key (`src/lib.rs::S::method`) or a suggested syntax ID still resolves it. Resolv
 them is [#1679](https://github.com/SquashMerge/trellis/issues/1679). The literal stable
 key, which is lexical, and the syntax ID still name these declarations directly.
 
+*Proposed amendment [#1679: proved Rust associated items](1679-rust-associated-items.md) adds a terminal `Type::item` after the proved modules, using current Rust semantic evidence.*
+
 The matches join the literal's own exhaustive symbol matches before cardinality:
 one target resolves, several return candidates only, and none is `not_found` with
 #1639's suggestions. A document no proved chain reaches, a re-export, an `extern` crate

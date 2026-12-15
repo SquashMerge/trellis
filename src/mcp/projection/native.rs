@@ -7,10 +7,13 @@ use std::ops::Range;
 /// `range` indexes the complete, already scoped relation and its aligned semantics.
 /// Standalone tools keep their historical whole-answer semantic document labels.
 /// Composite callers set `local_closure` and use full (`compact: false`) DTOs.
-pub struct RetainedRows {
+pub struct RetainedRows<'a> {
     pub range: Range<usize>,
     pub compact: bool,
     pub local_closure: bool,
+    /// #1700: a standalone page's place in its relation (`Paging::Standalone`); `None` is
+    /// the first page. A section computes its own.
+    pub paging: Option<Paging<'a>>,
 }
 
 /// Uncapped DTO rows, their evidence tables and labels. No transport fitting occurs here.
@@ -188,6 +191,7 @@ pub fn outgoing_rows(
             external_omitted: facts.external_omitted,
             external_unproven: facts.external_unproven,
             unmeasured: facts.unmeasured.clone(),
+            before: None,
         };
         let next = (selection.range.end < facts.calls.len()).then_some(selection.range.end);
         let whole = outgoing_sites(whole_semantic, 0..facts.calls.len());
@@ -198,7 +202,7 @@ pub fn outgoing_rows(
             selection.compact,
             count,
             shown,
-            Some(completeness::Section { next, whole }),
+            Paging::Section(completeness::Section { next, whole }),
         )?
     } else {
         // Keep the complete relation's length for the legacy response_bytes distinction.
@@ -209,7 +213,7 @@ pub fn outgoing_rows(
             selection.compact,
             count,
             shown,
-            None,
+            selection.paging.unwrap_or(Paging::FIRST),
         )?
     };
     Ok(envelope)
@@ -265,6 +269,7 @@ pub fn incoming_rows(
             points_elsewhere_omitted: omitted.points_elsewhere,
             points_elsewhere_unproven: omitted.points_elsewhere_unproven,
             unmeasured: facts.unmeasured.clone(),
+            before: None,
         };
         let next = (selection.range.end < facts.calls.len()).then_some(selection.range.end);
         let whole = incoming_sites(facts, whole_semantic, 0..facts.calls.len());
@@ -274,10 +279,17 @@ pub fn incoming_rows(
             tiers,
             selection.compact,
             count,
-            Some(completeness::Section { next, whole }),
+            Paging::Section(completeness::Section { next, whole }),
         )?
     } else {
-        project_incoming(facts, &semantic, tiers, selection.compact, count, None)?
+        project_incoming(
+            facts,
+            &semantic,
+            tiers,
+            selection.compact,
+            count,
+            selection.paging.unwrap_or(Paging::FIRST),
+        )?
     };
     Ok(envelope)
 }
