@@ -185,9 +185,10 @@ impl EvidenceResponse {
                 }
                 let filter = match direction {
                     GraphDirection::Callers => "SELECT s.key AS subject, r.rowid AS fact_row, p.* FROM json_each(?3) s
-                        JOIN semantic_producer_references r ON r.target_id=unhex(s.value->>3)
+                        CROSS JOIN semantic_producer_references r INDEXED BY semantic_producer_references_target
+                          ON r.target_id=unhex(s.value->>3)
                           AND r.target_language=s.value->>1 AND r.target_path=s.value->>2
-                        JOIN payloads p ON p.payload_id=r.payload_id AND p.source_set=s.value->>0 AND p.language=s.value->>1",
+                        CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.source_set=s.value->>0 AND p.language=s.value->>1",
                     GraphDirection::Callees => "SELECT s.key AS subject, r.rowid AS fact_row, p.* FROM json_each(?3) s
                         JOIN payloads p ON p.source_set=s.value->>0 AND p.language=s.value->>1 AND p.path=s.value->>2
                         JOIN semantic_producer_references r ON r.payload_id=p.payload_id AND r.owner_id=unhex(s.value->>3)",
@@ -200,6 +201,9 @@ impl EvidenceResponse {
                 String::new(),
             ),
         };
+        // Current rows must reach a current declaration. A projection instead follows
+        // the publisher's endpoint disposition for this producer at the same basis, in
+        // addition to checking the endpoint's native version (Decision 0021 D4).
         let sql = format!(
             "WITH payloads AS (
                 SELECT d.vid,v.id AS version_id,v.content_hash,d.language,d.path,
@@ -231,8 +235,8 @@ impl EvidenceResponse {
             FROM matching m
             JOIN semantic_producer_references r ON r.rowid=m.fact_row
             LEFT JOIN native_version_declarations owner ON owner.vid=m.vid AND owner.syntax_id=r.owner_id
-            JOIN revision_documents td ON td.revision_id=?1 AND td.language=r.target_language AND td.path=r.target_path
-            JOIN native_version_declarations target ON target.vid=td.vid AND target.syntax_id=r.target_id
+            LEFT JOIN revision_documents td ON td.revision_id=?1 AND td.language=r.target_language AND td.path=r.target_path
+            LEFT JOIN native_version_declarations target ON target.vid=td.vid AND target.syntax_id=r.target_id
             LEFT JOIN semantic_provenance p ON p.payload_id=r.payload_id AND p.ordinal=r.provenance_ordinal
             LEFT JOIN semantic_basis b ON b.payload_id=p.payload_id AND b.basis_id=p.basis_id
             LEFT JOIN semantic_coverage_freshness f ON f.revision_id=m.reading AND f.tuple_id=m.tuple_id AND f.basis_id=b.basis_id
@@ -242,12 +246,16 @@ impl EvidenceResponse {
                 AND cap.artifact_hash=b.artifact_hash AND cap.captured_revision=b.captured_native_revision_id
                 AND cap.producer_id=m.producer_id AND cap.source_set_id=m.source_set
             LEFT JOIN semantic_raw_batches batch ON batch.batch_id=cap.batch_id
-            WHERE f.freshness IS NOT 'stale'
-                AND (m.basis_pin IS NULL OR EXISTS (
+            WHERE (m.basis_pin IS NULL AND target.syntax_id IS NULL)
+              OR (f.freshness IS NOT 'stale'
+                AND (m.basis_pin IS NULL OR (target.syntax_id IS NOT NULL AND EXISTS (
                     SELECT 1 FROM revision_documents old
+                    JOIN semantic_projection_documents endpoint
+                      ON endpoint.revision_id=td.revision_id AND endpoint.producer_id=m.producer_id
+                      AND endpoint.language=td.language AND endpoint.path=td.path AND endpoint.pending=0
                     WHERE old.revision_id=m.basis_pin AND old.language=td.language
                       AND old.path=td.path AND old.vid=td.vid
-                ))
+                )))
                 AND NOT EXISTS (
                     SELECT 1 FROM semantic_references nr
                     JOIN native_version_references nv ON nv.vid=m.vid AND nv.id=nr.reference_id
@@ -259,7 +267,7 @@ impl EvidenceResponse {
                       AND nr.start_byte=r.start_byte AND nr.end_byte=r.end_byte
                       AND nr.declared_internal_language=r.target_language AND nr.declared_internal_path=r.target_path
                       AND nr.declared_internal_syntax_id=r.target_id
-                )
+                ))
             ORDER BY m.subject,m.path,m.language,r.start_byte,r.end_byte,r.target_language,r.target_path,r.target_id"
         );
         let mut statement = self.db.prepare_cached(&sql)?;
@@ -271,6 +279,11 @@ impl EvidenceResponse {
         let mut bases = BTreeMap::<i64, sem::SemanticBasis>::new();
         while let Some(row) = rows.next()? {
             check()?;
+            let target_role: String = row.get::<_, Option<_>>(16)?.ok_or_else(|| {
+                self.corrupt_evidence(
+                    "store_unavailable: selected producer reference target absent",
+                )
+            })?;
             let corrupt =
                 || self.corrupt_evidence("store_unavailable: invalid selected producer reference");
             let mut fact: sem::ProducerReference =
@@ -389,7 +402,7 @@ impl EvidenceResponse {
                     projection,
                     source_test: owner_role.as_deref() == Some("test"),
                 },
-                row.get::<_, String>(16)? == "test",
+                target_role == "test",
             )?;
         }
         Ok(())
@@ -3905,6 +3918,7 @@ pub(crate) mod producer_reference_tests {
     use std::{fs, sync::atomic::AtomicBool};
 
     const PATH: &str = "src/lib.rs";
+    const ENDPOINT: &str = "src/endpoint.rs";
     const TEXT: &str =
         include_str!("../../tests/fixtures/scip-rust-analyzer-reference-gap/workspace/src/lib.rs");
 
@@ -3921,11 +3935,35 @@ pub(crate) mod producer_reference_tests {
 
     impl ReferenceFixture {
         pub(crate) fn new() -> Self {
+            Self::publish(false)
+        }
+
+        /// A synthetic two-document variant of the fixture. Move only the target's SCIP
+        /// definition; leave the source's measured call without a cross-document binding.
+        pub(crate) fn split() -> Self {
+            Self::publish(true)
+        }
+
+        fn publish(split: bool) -> Self {
             let state = tempfile::tempdir().unwrap();
             let root = tempfile::tempdir().unwrap();
             let physical = root.path().canonicalize().unwrap();
             fs::create_dir(physical.join("src")).unwrap();
-            fs::write(physical.join(PATH), TEXT).unwrap();
+            if split {
+                fs::write(
+                    physical.join(PATH),
+                    format!("{TEXT}use std::fmt;\nuse missing::Something;\n"),
+                )
+                .unwrap();
+                fs::write(
+                    physical.join(ENDPOINT),
+                    "pub fn target() {}\npub fn alternate() {}\npub fn expr() {}\npub fn absent() {}\n",
+                )
+                .unwrap();
+                fs::write(physical.join("extra.js"), "function unrelated() {}\n").unwrap();
+            } else {
+                fs::write(physical.join(PATH), TEXT).unwrap();
+            }
             fs::write(
                 physical.join("Cargo.toml"),
                 include_str!(
@@ -3974,6 +4012,40 @@ pub(crate) mod producer_reference_tests {
             artifact.extend_from_slice(include_bytes!(
                 "../../tests/fixtures/scip-rust-analyzer-reference-gap/documents.scip"
             ));
+            if split {
+                let mut index = scip::types::Index::parse_from_bytes(&artifact).unwrap();
+                let source = &mut index.documents[0];
+                let definition = source.occurrences.remove(
+                    source
+                        .occurrences
+                        .iter()
+                        .position(|row| {
+                            row.range == [1, 7, 13] && row.symbol.ends_with(" target().")
+                        })
+                        .unwrap(),
+                );
+                source
+                    .occurrences
+                    .retain(|row| !(row.range == [4, 4, 10] && row.symbol == definition.symbol));
+                let symbols = std::mem::take(&mut source.symbols);
+                let (moved, retained) = symbols
+                    .into_iter()
+                    .partition(|row| row.symbol == definition.symbol);
+                source.symbols = retained;
+                let endpoint = scip::types::Document {
+                    relative_path: ENDPOINT.into(),
+                    language: source.language.clone(),
+                    symbols: moved,
+                    occurrences: vec![scip::types::Occurrence {
+                        range: vec![0, 7, 13],
+                        enclosing_range: vec![0, 0, 18],
+                        ..definition
+                    }],
+                    ..Default::default()
+                };
+                index.documents.push(endpoint);
+                artifact = index.write_to_bytes().unwrap();
+            }
             let (descriptor, pages) =
                 testing::single_artifact_batch(&capture, "rust-analyzer", "rust", &artifact)
                     .unwrap();
@@ -4000,11 +4072,11 @@ pub(crate) mod producer_reference_tests {
                 .publish_semantic_batch(&joined, admitted.stage_mut(), native_pin, &writer, &cancel)
                 .unwrap();
             drop(writer);
-            let declaration = |name| {
+            let declaration = |path, name| {
                 native
                     .declarations
                     .iter()
-                    .find(|d| d.name.as_deref() == Some(name))
+                    .find(|d| d.document.path == path && d.name.as_deref() == Some(name))
                     .unwrap()
                     .clone()
             };
@@ -4014,8 +4086,8 @@ pub(crate) mod producer_reference_tests {
                 store,
                 pin,
                 native_pin,
-                caller: declaration("caller"),
-                target: declaration("target"),
+                caller: declaration(PATH, "caller"),
+                target: declaration(if split { ENDPOINT } else { PATH }, "target"),
                 module: native
                     .declarations
                     .iter()
@@ -4025,6 +4097,44 @@ pub(crate) mod producer_reference_tests {
                     .unwrap()
                     .clone(),
             }
+        }
+
+        pub(crate) fn advance(&self) -> IndexPin {
+            // Change the native inventory without changing the source or endpoint versions.
+            fs::write(
+                self._root.path().join("extra.js"),
+                "function unrelated() { return 1; }\n",
+            )
+            .unwrap();
+            self.serve(self.pin)
+        }
+
+        fn serve(&self, prior: IndexPin) -> IndexPin {
+            let root = self._root.path().canonicalize().unwrap();
+            crate::index_coordinator::IndexJobCoordinator::prepare_with_session(
+                &self.store,
+                Some(prior),
+                self.store.writer_session_for_tests().unwrap(),
+            )
+            .unwrap()
+            .run_serving(
+                &crate::model::IndexOptions::new(root),
+                &Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .unwrap()
+        }
+
+        pub(crate) fn endpoint(&self, name: &str) -> Declaration {
+            self.store
+                .evidence_response()
+                .unwrap()
+                .architecture_reference_document(self.pin, &self.target.document)
+                .unwrap()
+                .declarations
+                .into_iter()
+                .find(|decl| decl.name.as_deref() == Some(name))
+                .unwrap()
         }
 
         pub(crate) fn edit(&self, sql: &str) {
@@ -4075,6 +4185,23 @@ pub(crate) mod producer_reference_tests {
             Some(&row.fact.derived_from)
         );
         assert_eq!(row.origin, None);
+        let in_range = |range| {
+            relation(&McpReferenceScope {
+                range: Some(range),
+                ..Default::default()
+            })
+            .groups[0]
+                .len()
+        };
+        assert_eq!(in_range(&row.fact.range), 1, "an exact fit is included");
+        assert_eq!(
+            in_range(&crate::native_records::Range {
+                start: row.fact.range.start,
+                end: row.fact.range.end - 1,
+            }),
+            0,
+            "clipping only the end excludes the occurrence"
+        );
         let clipped = crate::native_records::Range {
             start: row.fact.range.start + 1,
             end: row.fact.range.end,
@@ -4219,6 +4346,225 @@ pub(crate) mod producer_reference_tests {
                  (SELECT target_id FROM semantic_producer_references) WHERE reference_id=zeroblob(16);",
         );
         assert_eq!(count(), 0, "an equivalent resolved native reference wins");
+    }
+
+    #[test]
+    fn selected_reference_requires_eligible_older_basis_endpoints() {
+        let fixture = ReferenceFixture::split();
+        let head = fixture.advance();
+        assert_ne!(head, fixture.pin);
+        let scope = McpReferenceScope::default();
+        let rows = |pin| {
+            (
+                fixture
+                    .relation(pin, GraphDirection::Callers, &[&fixture.target], &scope)
+                    .groups
+                    .remove(0),
+                fixture
+                    .relation(pin, GraphDirection::Callees, &[&fixture.caller], &scope)
+                    .groups
+                    .remove(0),
+                fixture
+                    .store
+                    .evidence_response()
+                    .unwrap()
+                    .architecture_producer_references(pin, |_, _| true, &mut || Ok(()))
+                    .unwrap(),
+            )
+        };
+        let (incoming, outgoing, architecture) = rows(head);
+        let (pinned_in, pinned_out, pinned_arch) = rows(fixture.pin);
+        for (historical, pinned) in [
+            (incoming, pinned_in),
+            (outgoing, pinned_out),
+            (architecture, pinned_arch),
+        ] {
+            let [historical] = historical.as_slice() else {
+                panic!("missing eligible historical fact")
+            };
+            let [pinned] = pinned.as_slice() else {
+                panic!("missing pinned fact")
+            };
+            let projection = historical.projection.as_ref().unwrap();
+            assert_eq!(projection.current_pin, head);
+            assert_eq!(projection.semantic_basis_pin, fixture.pin);
+            assert_eq!(
+                projection.semantic_status,
+                crate::model::SemanticStatus::OlderBasis
+            );
+            assert_eq!(
+                projection.effective_freshness(historical.provenance.freshness),
+                sem::Freshness::PossiblyStale
+            );
+            assert_eq!(historical.fact, pinned.fact);
+            assert_eq!(historical.version_id, pinned.version_id);
+            assert!(pinned.projection.is_none());
+        }
+        let display = |pin| {
+            let payload = fixture
+                .store
+                .evidence_response()
+                .unwrap()
+                .architecture_response(
+                    "references",
+                    &serde_json::json!({"expectedBasis":pin,"paths":[PATH]}),
+                    &mut || Ok(()),
+                )
+                .unwrap();
+            payload["production"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|edge| edge["sites"].as_array().unwrap())
+                .filter(|site| site["target"]["syntaxId"] == fixture.target.syntax_id)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let projected = display(head);
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0]["projection"]["semanticStatus"], "olderBasis");
+        assert_eq!(projected[0]["freshness"], "possiblyStale");
+        assert_eq!(display(fixture.pin).len(), 1);
+        assert!(display(fixture.pin)[0].get("projection").is_none());
+
+        let expr = fixture.endpoint("expr");
+        let count = |pin| {
+            fixture
+                .relation(pin, GraphDirection::Callers, &[&expr], &scope)
+                .unmeasured
+                .documents
+        };
+        assert_eq!(count(fixture.pin), 0);
+        assert_eq!(
+            count(head),
+            1,
+            "older-basis region proof cannot cover current source"
+        );
+
+        // Exercise a dependency-pending endpoint with an unchanged native version. The
+        // source remains eligible, and the exact same proof remains visible at its pin.
+        let pending = |path, pending| {
+            fixture.edit(&format!(
+                "UPDATE semantic_projection_documents SET pending={pending}
+             WHERE revision_id='{}' AND producer_id='rust-analyzer' AND path='{path}'",
+                semantic_pin_key(head),
+            ))
+        };
+        let assert_omitted = || {
+            let (a, b, c) = rows(head);
+            assert!(a.is_empty() && b.is_empty() && c.is_empty());
+            let (a, b, c) = rows(fixture.pin);
+            assert_eq!((a.len(), b.len(), c.len()), (1, 1, 1));
+        };
+        pending(ENDPOINT, 1);
+        assert_omitted();
+        assert!(display(head).is_empty());
+        pending(ENDPOINT, 0);
+        assert_eq!(rows(head).0.len(), 1);
+        pending(PATH, 1);
+        assert_omitted();
+        assert!(display(head).is_empty());
+        assert_eq!(count(head), 1);
+        pending(PATH, 0);
+        assert_eq!(rows(head).2.len(), 1);
+
+        // A later valid manifest really lacks the endpoint. Force only the source
+        // disposition eligible to exercise omission at the endpoint, not the earlier
+        // pending-source filter.
+        fs::remove_file(fixture._root.path().join(ENDPOINT)).unwrap();
+        let removed = fixture.serve(head);
+        fixture.edit(&format!(
+            "UPDATE semantic_projection_documents SET pending=0
+             WHERE revision_id='{}' AND producer_id='rust-analyzer' AND path='{PATH}'",
+            semantic_pin_key(removed),
+        ));
+        let read = fixture.store.evidence_response().unwrap();
+        let source_version = |pin| {
+            v8_native_scope_for(
+                &read.db,
+                &fixture.caller.document,
+                &read.selected(Some(pin)).unwrap(),
+            )
+            .unwrap()
+            .unwrap()
+            .version_id
+        };
+        assert_eq!(source_version(removed), source_version(fixture.pin));
+        assert_eq!(
+            fixture
+                .store
+                .semantic_projection_at(removed, "rust-analyzer", "rust", PATH)
+                .unwrap()
+                .unwrap()
+                .semantic_status,
+            crate::model::SemanticStatus::OlderBasis,
+        );
+        drop(read);
+        let (incoming, outgoing, architecture) = rows(removed);
+        assert!(incoming.is_empty() && outgoing.is_empty() && architecture.is_empty());
+        let (incoming, outgoing, architecture) = rows(fixture.pin);
+        assert_eq!(
+            (incoming.len(), outgoing.len(), architecture.len()),
+            (1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn missing_current_reference_target_returns_selected_integrity() {
+        for missing_document in [false, true] {
+            let fixture = ReferenceFixture::split();
+            assert_eq!(
+                fixture
+                    .relation(
+                        fixture.pin,
+                        GraphDirection::Callees,
+                        &[&fixture.caller],
+                        &McpReferenceScope::default(),
+                    )
+                    .groups[0]
+                    .len(),
+                1
+            );
+            // Break only the stored fact's endpoint, not the admitted native manifest.
+            if missing_document {
+                fixture.edit(
+                    "UPDATE semantic_producer_references SET target_path='src/missing.rs',
+                     body=json_set(body,'$.targetDocument.path','src/missing.rs')",
+                );
+            } else {
+                fixture.edit(
+                    "UPDATE semantic_producer_references SET target_id=zeroblob(16),
+                     body=json_set(body,'$.targetSyntaxId','sid:v1:00000000000000000000000000000000')",
+                );
+            }
+            let read = fixture.store.evidence_response().unwrap();
+            let directional = read
+                .mcp_producer_references(
+                    fixture.pin,
+                    None,
+                    GraphDirection::Callees,
+                    &[&fixture.caller],
+                    &McpReferenceScope::default(),
+                    &mut || Ok(()),
+                )
+                .err()
+                .unwrap();
+            let architecture = read
+                .architecture_producer_references(fixture.pin, |_, _| true, &mut || Ok(()))
+                .err()
+                .unwrap();
+            for error in [directional, architecture] {
+                assert!(
+                    error.downcast_ref::<SelectedIntegrity>().is_some(),
+                    "{error:#}"
+                );
+                assert!(
+                    error
+                        .to_string()
+                        .contains("selected producer reference target absent")
+                );
+            }
+        }
     }
 }
 

@@ -2248,3 +2248,124 @@ fn producer_reference_display_does_not_change_shared_architecture_inputs() {
         .unwrap();
     assert_eq!(sites(&scoped), rows);
 }
+
+#[cfg(all(test, feature = "test-support"))]
+#[test]
+fn producer_only_incoming_source_does_not_add_legacy_external_packages() {
+    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+    let fixture = ReferenceFixture::split();
+    let read = fixture.store.evidence_response().unwrap();
+    let configuration = read.capture_architecture_configuration(false).unwrap();
+    let core = Arc::new(
+        read.architecture_core_at(fixture.pin, None, false, &mut || Ok(()), &|_| {})
+            .unwrap(),
+    );
+    let context = ArchitectureContext::from_published(configuration, core, &mut || Ok(())).unwrap();
+    let sources = BTreeSet::from([fixture.caller.document.path.clone()]);
+    let members = BTreeSet::from([fixture.target.document.path.clone()]);
+    let (_, legacy) = context
+        .references(&sources, &members, 5, &mut || Ok(()))
+        .unwrap();
+    let (_, display) = context
+        .display_references(&read, &sources, &members, 5, &mut || Ok(()))
+        .unwrap();
+    let (outbound, _) = context
+        .references(&sources, &sources, 5, &mut || Ok(()))
+        .unwrap();
+    assert!(!outbound["externalPackages"].as_array().unwrap().is_empty());
+    assert!(legacy["production"].as_array().unwrap().is_empty());
+    let [edge] = display["production"].as_array().unwrap().as_slice() else {
+        panic!("the producer reference must admit this source into incoming display");
+    };
+    assert_eq!(edge["source"]["path"], fixture.caller.document.path);
+    assert_eq!(edge["target"]["path"], fixture.target.document.path);
+    assert_eq!(edge["kindCounts"]["reference"], 1);
+    assert_eq!(display["externalPackages"], legacy["externalPackages"]);
+}
+
+#[cfg(all(test, feature = "test-support"))]
+#[test]
+fn architecture_display_preserves_competing_native_sites_and_prefers_exact_native() {
+    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+    let fixture = ReferenceFixture::split();
+    let read = || {
+        fixture.store.evidence_response().unwrap().architecture_response(
+        "references",
+        &serde_json::json!({"expectedBasis": fixture.pin, "paths": [&fixture.caller.document.path]}),
+        &mut || Ok(()),
+    ).unwrap()
+    };
+    let matching = |data: &serde_json::Value| {
+        data["production"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|edge| edge["sites"].as_array().unwrap())
+            .filter(|site| site["target"]["document"]["path"] == fixture.target.document.path)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let baseline = matching(&read());
+    assert_eq!(baseline.len(), 1);
+    assert_eq!(baseline[0]["relationKind"], "reference");
+
+    // Give the structural reader a native-backed type site at a nearby span. The
+    // SQLite fixture exercises the display boundary, not measurement or publication.
+    fixture.edit(
+        "INSERT INTO native_version_references
+           SELECT d.vid,zeroblob(16),f.owner_id,1000,f.start_byte-1,f.end_byte,'target','target'
+           FROM semantic_producer_references f JOIN semantic_payloads p USING(payload_id)
+           JOIN document_versions d ON d.id=p.version_id;
+         INSERT INTO semantic_references(
+             payload_id,reference_id,ordinal,owner_id,start_byte,end_byte,spelling,lookup_key,
+             site,resolution,declared_kind,declared_internal_syntax_id,declared_internal_language,
+             declared_internal_path,provenance_ordinal)
+           SELECT payload_id,zeroblob(16),1000,owner_id,start_byte-1,end_byte,'target','target',
+             'use','resolved','internal',target_id,target_language,target_path,provenance_ordinal
+           FROM semantic_producer_references;
+         INSERT INTO semantic_reference_roles
+           SELECT payload_id,reference_id,0,'type' FROM semantic_references WHERE reference_id=zeroblob(16);",
+    );
+    let overlapping = matching(&read());
+    assert_eq!(
+        overlapping.len(),
+        2,
+        "native overlap must not consume the producer site"
+    );
+    assert!(overlapping.contains(&baseline[0]));
+    let alternate = fixture.endpoint("alternate");
+    fixture.edit(&format!(
+        "UPDATE native_version_references SET start_byte=start_byte+1 WHERE id=zeroblob(16);
+         UPDATE semantic_references SET start_byte=start_byte+1,
+           declared_internal_syntax_id=x'{}' WHERE reference_id=zeroblob(16);",
+        alternate.syntax_id.strip_prefix("sid:v1:").unwrap(),
+    ));
+    let differing = matching(&read());
+    assert_eq!(differing.len(), 2);
+    assert!(
+        differing
+            .iter()
+            .all(|site| site["range"] == baseline[0]["range"])
+    );
+    assert!(
+        differing
+            .iter()
+            .any(|site| site["target"]["syntaxId"] == alternate.syntax_id)
+    );
+    assert!(differing.contains(&baseline[0]));
+    fixture.edit(
+        "UPDATE semantic_references SET resolution='unresolved' WHERE reference_id=zeroblob(16);",
+    );
+    assert_eq!(matching(&read()), baseline);
+    fixture.edit(
+        "UPDATE semantic_references SET resolution='resolved',declared_internal_syntax_id=
+          (SELECT target_id FROM semantic_producer_references) WHERE reference_id=zeroblob(16);",
+    );
+    let exact = matching(&read());
+    assert_eq!(exact.len(), 1);
+    assert_eq!(
+        exact[0]["relationKind"], "type",
+        "only the resolved native site remains"
+    );
+    assert_eq!(exact[0]["target"], baseline[0]["target"]);
+}

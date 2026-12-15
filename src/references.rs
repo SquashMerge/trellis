@@ -2632,9 +2632,9 @@ impl ReferenceBase {
         let mut classified = classifier.map(|_| BTreeMap::new());
         let mut path_matches = BTreeMap::new();
         let (mut scanned, mut mapped, mut semantic_sites) = (0usize, 0usize, 0usize);
-        for (source, found) in self.sources.iter().enumerate() {
+        for (source, native) in self.sources.iter().enumerate() {
             check()?;
-            let Some(found) = display.get(&source).or(found.as_deref()) else {
+            let Some(found) = display.get(&source).or(native.as_deref()) else {
                 continue;
             };
             let path = &identities[source].path;
@@ -2688,7 +2688,23 @@ impl ReferenceBase {
                     total.semantic += row.semantic;
                 }
             }
-            for (identity, package) in self.external_packages.selected(source, &found.packages) {
+            // Incoming package descriptors belong to the legacy source membership, not
+            // to sources admitted only by a display-side internal relationship.
+            let mut legacy_member = destinations.is_none() || !display.contains_key(&source);
+            if !legacy_member && let Some(native) = native {
+                for ((target, _, _), edge) in &native.edges {
+                    check()?;
+                    if target_selected(target) && !edge.membership.is_empty() {
+                        legacy_member = true;
+                        break;
+                    }
+                }
+            }
+            let packages = legacy_member.then_some(&found.packages);
+            for (identity, package) in packages
+                .into_iter()
+                .flat_map(|packages| self.external_packages.selected(source, packages))
+            {
                 match external_packages.get_mut(identity) {
                     Some(existing) if existing.evidence != package.evidence => {
                         existing.evidence.extend(package.evidence.iter().cloned());
@@ -3893,6 +3909,86 @@ mod nested_workspace_tests;
 
 #[cfg(test)]
 mod read_pins_tests;
+
+#[cfg(all(test, feature = "test-support"))]
+#[test]
+fn producer_display_keeps_overlapping_structural_residuals_and_test_membership() {
+    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+    let fixture = ReferenceFixture::split();
+    let response = fixture.store.evidence_response().unwrap();
+    let mut snapshot = response
+        .architecture_snapshot(Some(fixture.pin), &mut || Ok(()))
+        .unwrap();
+    let selection = DisplaySelection {
+        paths: &[],
+        prefix: None,
+        files: None,
+        destinations: None,
+        test_features: &[],
+        sample_limit: 5,
+        checkout_partial_files: false,
+    };
+    let rows = response
+        .architecture_producer_references(fixture.pin, |_, _| true, &mut || Ok(()))
+        .unwrap();
+    let [row] = rows.as_slice() else {
+        panic!("expected the fixture's selected reference")
+    };
+    let owner = snapshot
+        .documents
+        .iter_mut()
+        .find(|doc| doc.key == row.fact.document)
+        .unwrap()
+        .declarations
+        .iter_mut()
+        .find(|decl| Some(&decl.syntax_id) == row.fact.owner_syntax_id.as_ref())
+        .unwrap();
+    owner.role = DeclarationRole::Test;
+    let baseline = project_display(&snapshot, &selection, vec![], &mut || Ok(()))
+        .unwrap()
+        .data;
+    let residual = baseline["unresolved"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["site"]["spelling"]
+                .as_str()
+                .is_some_and(|s| s.contains("Something"))
+        })
+        .expect("the independent structural residual");
+    // At the display boundary, put a producer site on the same bytes as that
+    // structural residual. It has no proved declaration owner at this span.
+    let mut overlapping = row.clone();
+    overlapping.fact.range = serde_json::from_value(residual["site"]["range"].clone()).unwrap();
+    overlapping.fact.owner_syntax_id = None;
+    let display = project_display(
+        &snapshot,
+        &selection,
+        vec![row.clone(), overlapping],
+        &mut || Ok(()),
+    )
+    .unwrap()
+    .data;
+    assert_eq!(display["unresolved"], baseline["unresolved"]);
+    let target_sites = |field: &str| {
+        display[field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|edge| edge["sites"].as_array().unwrap())
+            .filter(|site| site["target"]["syntaxId"] == fixture.target.syntax_id)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let production = target_sites("production");
+    let tests = target_sites("tests");
+    assert_eq!(production.len(), 1);
+    assert_eq!(production[0]["range"], residual["site"]["range"]);
+    assert_eq!(tests.len(), 1);
+    assert_eq!(tests[0]["role"], "test");
+    assert_eq!(tests[0]["range"], json!(row.fact.range));
+}
 
 #[test]
 fn explore_context_source_direction_deduplicates_unsampled_membership() {

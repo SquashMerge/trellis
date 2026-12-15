@@ -875,8 +875,12 @@ mod tests {
             graph_query::GraphDirection::{Callees, Callers},
             store::mcp_read::{McpReferenceScope, producer_reference_tests::ReferenceFixture},
         };
-        let fixture = ReferenceFixture::new();
-        let scope = McpReferenceScope::default();
+        let fixture = ReferenceFixture::split();
+        let sources = BTreeSet::from([(*fixture.caller.document).clone()]);
+        let scope = McpReferenceScope {
+            documents: Some(&sources),
+            ..Default::default()
+        };
         let published = fixture
             .store
             .producer_reference_evidence_for_tests(fixture.pin, "rust-analyzer")
@@ -902,6 +906,17 @@ mod tests {
                 .relation(pin, direction, subjects, &scope)
                 .unmeasured
         };
+        let expr = fixture.endpoint("expr");
+        let absent = fixture.endpoint("absent");
+        let before = counts(fixture.native_pin, Callers, &[&expr]);
+        assert_eq!(before.documents, 1);
+        assert_eq!(counts(fixture.native_pin, Callers, &[&absent]).documents, 0);
+        assert_eq!(
+            counts(fixture.native_pin, Callers, &[&absent, &expr]),
+            before
+        );
+        assert_eq!(counts(fixture.pin, Callers, &[&expr]).documents, 0);
+        assert_eq!(counts(fixture.pin, Callers, &[&absent, &expr]).documents, 0);
         assert_eq!(
             counts(fixture.native_pin, Callers, &[&fixture.target]).documents,
             1
@@ -939,6 +954,8 @@ mod tests {
 
         fixture.edit("UPDATE semantic_coverage_freshness SET freshness='possiblyStale'");
         assert_eq!(within(fixture.pin, &covered.range).documents, 1);
+        assert_eq!(counts(fixture.pin, Callers, &[&expr]).documents, 1);
+        assert_eq!(counts(fixture.pin, Callers, &[&absent, &expr]), before);
         assert_eq!(
             counts(fixture.pin, Callers, &[&fixture.target]).documents,
             1
@@ -964,42 +981,23 @@ mod tests {
             counts(fixture.pin, Callees, &[&fixture.caller]).documents,
             1
         );
-    }
-
-    #[cfg(feature = "test-support")]
-    #[test]
-    fn pending_producer_selection_cannot_credit_a_published_reference_region() {
-        use crate::{
-            graph_query::GraphDirection::{Callees, Callers},
-            store::mcp_read::{McpReferenceScope, producer_reference_tests::ReferenceFixture},
-        };
-        let fixture = ReferenceFixture::new();
-        let published = fixture
-            .store
-            .producer_reference_evidence_for_tests(fixture.pin, "rust-analyzer")
-            .unwrap();
-        let scope = McpReferenceScope {
-            range: Some(&published.regions[0].range),
-            ..Default::default()
-        };
-        let covered = || fixture.relation(fixture.pin, Callees, &[&fixture.module], &scope);
-        let read = || {
-            fixture.relation(
-                fixture.pin,
-                Callers,
-                &[&fixture.target],
-                &McpReferenceScope::default(),
-            )
-        };
-        assert_eq!(read().groups[0].len(), 1);
-        assert_eq!(covered().unmeasured.documents, 0);
+        assert_eq!(counts(fixture.pin, Callers, &[&absent]).documents, 0);
+        // The unread diagnostic stands for absent bytes, not the spelling in the stored
+        // placeholder. Even a name the available bytes did not contain may occur.
         fixture.edit(&format!(
-            "INSERT INTO semantic_projection_origins VALUES('{}','rust-analyzer','{}');
-             INSERT INTO semantic_projection_documents VALUES('{}','rust-analyzer','rust','src/lib.rs',1);",
-            semantic_pin_key(fixture.pin), semantic_pin_key(fixture.native_pin), semantic_pin_key(fixture.pin),
+            "UPDATE revision_documents SET coverage_diagnostic='{}' WHERE path='src/lib.rs'",
+            crate::skipped_source::Skip::NotUtf8.diagnostic(),
         ));
-        let pending = read();
-        assert!(pending.groups[0].is_empty());
-        assert_eq!(covered().unmeasured.documents, 1);
+        let unread = counts(fixture.pin, Callers, &[&absent]);
+        assert_eq!(unread.documents, 1);
+        assert_eq!(
+            unread.samples,
+            [UnmeasuredPlace {
+                path: "src/lib.rs".into(),
+                line: 1
+            }]
+        );
+        assert_eq!(counts(fixture.pin, Callers, &[&absent, &expr]), unread);
+        assert_eq!(within(fixture.pin, &covered.range), unread);
     }
 }
