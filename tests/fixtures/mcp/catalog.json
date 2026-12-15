@@ -6094,7 +6094,6 @@
                           },
                           "derivedFrom": {
                             "additionalProperties": false,
-                            "minProperties": 3,
                             "properties": {
                               "factDigest": {
                                 "$ref": "#/$defs/Hash"
@@ -6106,6 +6105,11 @@
                                 "const": "occurrence"
                               }
                             },
+                            "required": [
+                              "provenanceId",
+                              "recordKind",
+                              "factDigest"
+                            ],
                             "type": "object"
                           },
                           "document": {
@@ -8352,7 +8356,6 @@
                           },
                           "derivedFrom": {
                             "additionalProperties": false,
-                            "minProperties": 3,
                             "properties": {
                               "factDigest": {
                                 "$ref": "#/$defs/Hash"
@@ -8364,6 +8367,11 @@
                                 "const": "occurrence"
                               }
                             },
+                            "required": [
+                              "provenanceId",
+                              "recordKind",
+                              "factDigest"
+                            ],
                             "type": "object"
                           },
                           "document": {
@@ -10488,7 +10496,6 @@
                           },
                           "derivedFrom": {
                             "additionalProperties": false,
-                            "minProperties": 3,
                             "properties": {
                               "factDigest": {
                                 "$ref": "#/$defs/Hash"
@@ -10500,6 +10507,11 @@
                                 "const": "occurrence"
                               }
                             },
+                            "required": [
+                              "provenanceId",
+                              "recordKind",
+                              "factDigest"
+                            ],
                             "type": "object"
                           },
                           "document": {
