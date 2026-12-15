@@ -51,6 +51,11 @@ jobs:
             lanes: --lane lint --lane semantic --lane cohorts --lane checks
             workspaces: . -> target
     # A fork's pull request keeps the hosted macos-latest label, which has no runner.
+    # The self-hosted runner's ~/.rustup is shared with other repositories' jobs,
+    # which change its default toolchain; pin this job's (and the lease child's)
+    # toolchain explicitly, including for builds outside the checkout.
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1
     runs-on: ${{ (matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","macOS","ARM64","trellis-local"]') || matrix.os }}
     steps:
       - uses: actions/checkout@v7
