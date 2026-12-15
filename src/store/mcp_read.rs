@@ -1109,17 +1109,20 @@ impl EvidenceResponse {
              JOIN revision_documents m ON m.vid=d.vid AND m.revision_id=?1
              JOIN document_versions v ON v.vid=d.vid",
         )?;
-        let mut rows = statement.query(params![
-            selected.key,
-            literal,
-            id_codec::encode_sid(literal)
-        ])?;
-        while let Some(row) = rows.next()? {
-            check()?;
-            hits.insert((
-                row.get::<_, String>(0)?,
-                id_codec::decode_sid(&row.get::<_, Vec<u8>>(1)?)?,
-            ));
+        // An empty literal matches nothing: only `keys` and `associated` are read (#1717).
+        if !literal.is_empty() {
+            let mut rows = statement.query(params![
+                selected.key,
+                literal,
+                id_codec::encode_sid(literal)
+            ])?;
+            while let Some(row) = rows.next()? {
+                check()?;
+                hits.insert((
+                    row.get::<_, String>(0)?,
+                    id_codec::decode_sid(&row.get::<_, Vec<u8>>(1)?)?,
+                ));
+            }
         }
         for (version, document) in &scope.scopes {
             check()?;

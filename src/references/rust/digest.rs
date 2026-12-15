@@ -115,6 +115,7 @@ impl Encoder {
                 public,
                 crate_only,
                 uncertain,
+                conditional,
             } = import;
             self.position(document, *start);
             self.position(document, *end);
@@ -128,6 +129,7 @@ impl Encoder {
             self.flag(*public);
             self.flag(*crate_only);
             self.flag(*uncertain);
+            self.flag(*conditional);
         }
         self.word(named.len());
         for (name, indices) in named {
@@ -533,6 +535,7 @@ mod tests {
             public: true,
             crate_only: false,
             uncertain: false,
+            conditional: false,
         });
         Catalog {
             scopes: vec![Scope {

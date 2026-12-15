@@ -58,6 +58,9 @@ suggestions:
   under #1671);
 - a `use` with restricted visibility (`pub(super)`, `pub(in path)`) or a `cfg` gate;
 - a glob `pub use a::*;`, which re-exports a set of names rather than one;
+
+  *Proposed amendment [#1717: Explore follows Rust `pub use` glob re-exports](1717-follow-rust-glob-reexports.md#globs) follows a module's `pub` and `pub(crate)` globs at lookup time, from each glob's recorded source module.*
+
 - a `use` in a function body or other block, or in an inline module some block holds;
 - a re-export the resolver can't prove for another reason (macros, ambiguity, a
   `#[path]` module on the way);

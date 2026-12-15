@@ -25,6 +25,8 @@ mod javascript;
 mod js_workspace;
 mod package_parts;
 use package_parts::{ExternalPackageTable, SourcePackageDescriptors};
+#[cfg(all(test, feature = "test-support"))]
+mod glob_reexport_tests;
 mod incremental;
 #[cfg(all(test, feature = "test-support"))]
 mod incremental_tests;
@@ -47,7 +49,7 @@ mod shared;
 pub mod tsconfig;
 pub(crate) mod work;
 
-const FOLLOW: usize = 4;
+pub(crate) const FOLLOW: usize = 4;
 
 const SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const TOTAL_BYTES: usize = 256 * 1024 * 1024;
@@ -357,6 +359,10 @@ struct SourceReferences {
     /// A Rust module's named `pub` and `pub(crate)` re-exports (#1712), by the key each
     /// spells below this file, from its import site's structural resolution.
     reexports: BTreeMap<String, Reexport>,
+    /// A Rust module's `pub` and `pub(crate)` glob re-exports (#1717), by the module's key
+    /// below this file, from each glob site's structural resolution: never the names a
+    /// glob passes on, which a lookup reads from the source module on demand.
+    globs: BTreeMap<String, ModuleGlobs>,
 }
 #[cfg(all(test, feature = "test-support"))]
 impl ReferenceBase {
@@ -607,6 +613,40 @@ struct SiteResolution {
     item: Option<ItemPath>,
     /// For a Rust module's named `pub` or `pub(crate)` import, what it re-exports (#1712).
     reexport: Option<ReexportSite>,
+    /// For a Rust module's `pub` or `pub(crate)` glob import, its source module (#1717).
+    glob_reexport: Option<GlobSite>,
+}
+/// A Rust module's `pub` or `pub(crate)` glob import (#1717), as its own site's resolution
+/// proved it: the module's key below its file (`""`, or `inline` inside inline modules),
+/// the names that module binds without a declaration of its own, and the glob's source.
+struct GlobSite {
+    suffix: String,
+    named: BTreeSet<String>,
+    resolution: GlobResolution<(usize, String)>,
+}
+/// What a glob's path names (#1717).
+enum GlobResolution<T> {
+    /// Its source modules, all in the importing crate: one, or one per `cfg` variant.
+    Modules(BTreeSet<T>),
+    /// Unknown after the resolver stopped at its [`FOLLOW`] bound.
+    Bounded,
+    /// Unknown for any other reason, or reaching another crate: not followed.
+    Unproved,
+}
+/// A Rust module's glob re-exports (#1717): the names it binds without a declaration of its
+/// own, which shadow every glob's, and each glob's source.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ModuleGlobs {
+    pub(crate) named: BTreeSet<String>,
+    pub(crate) sources: BTreeSet<GlobSource>,
+}
+/// Where a Rust glob re-export reads its names (#1717).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum GlobSource {
+    /// A module: its document and its key below that file.
+    Module(DocumentKey, String),
+    /// The glob's path passed the resolver's chain bound.
+    Bounded,
 }
 /// A Rust module's named `pub` or `pub(crate)` import (#1712), as its own site's resolution
 /// proved it: the key it spells below its file (`B`, or `inline::B` inside inline modules)
@@ -635,6 +675,16 @@ pub(crate) struct RustReexports {
     /// the path names the target instead.
     pub(crate) aliases: BTreeMap<DocumentKey, BTreeSet<String>>,
     /// Whether one of them is past the resolver's chain bound.
+    pub(crate) bounded: bool,
+    /// The keys a named re-export binds, proved or not (#1717): no glob item shadows them.
+    pub(crate) keys: BTreeSet<String>,
+}
+/// One hop of Rust glob re-exports from the derived keys of a module path (#1717).
+#[derive(Default)]
+pub(crate) struct RustGlobStep {
+    /// The keys the followed globs spell in their source modules, by document path.
+    pub(crate) keys: BTreeMap<String, BTreeSet<String>>,
+    /// Whether one of those globs' paths is past the resolver's chain bound.
     pub(crate) bounded: bool,
 }
 /// What a Rust module's named `pub` or `pub(crate)` re-export binds (#1712), by the key it
@@ -1949,6 +1999,7 @@ fn file_references<'a>(
         mapped: 0,
         semantic: 0,
         reexports: BTreeMap::new(),
+        globs: BTreeMap::new(),
     };
     let mut source_packages = SourcePackageDescriptors::new();
     // Whether a site carries semantic metadata, which a later core rebases (#1310).
@@ -1995,6 +2046,13 @@ fn file_references<'a>(
             .and_then(|resolution| resolution.reexport.take())
         {
             record_reexport(&mut found, reexport, source, docs, check)?;
+        }
+        if let Some(glob) = charged
+            .structural
+            .as_mut()
+            .and_then(|resolution| resolution.glob_reexport.take())
+        {
+            record_glob(&mut found, glob, docs, check)?;
         }
         let Some((resolution, semantic)) = charged.effective(source) else {
             continue;
@@ -2140,6 +2198,38 @@ fn record_reexport(
             }
         }
     }
+    Ok(())
+}
+
+/// A Rust module's glob re-export into its source's (#1717): the globs of one module join,
+/// so a source past the chain bound sits beside the proved ones. An unproved glob is not
+/// kept.
+fn record_glob(
+    found: &mut SourceReferences,
+    glob: GlobSite,
+    docs: &[&DocumentInput],
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let GlobSite {
+        suffix,
+        named,
+        resolution,
+    } = glob;
+    let sources = match resolution {
+        GlobResolution::Unproved => return Ok(()),
+        GlobResolution::Bounded => BTreeSet::from([GlobSource::Bounded]),
+        GlobResolution::Modules(modules) => {
+            let mut sources = BTreeSet::new();
+            for (document, key) in modules {
+                check()?;
+                sources.insert(GlobSource::Module(docs[document].key.clone(), key));
+            }
+            sources
+        }
+    };
+    let module = found.globs.entry(suffix).or_default();
+    module.named.extend(named);
+    module.sources.extend(sources);
     Ok(())
 }
 

@@ -85,6 +85,7 @@ impl SourceReferences {
             mapped,
             semantic,
             reexports,
+            globs,
         } = self;
         let edges: Vec<Value> = edges
             .iter()
@@ -157,6 +158,20 @@ impl SourceReferences {
                         aliases,
                     } => json!([suffix, declarations, aliases]),
                     super::Reexport::Bounded => json!([suffix, "bounded"]),
+                })
+                .collect::<Vec<_>>(),
+            "globs": globs
+                .iter()
+                .map(|(suffix, module)| {
+                    let sources: Vec<Value> = module
+                        .sources
+                        .iter()
+                        .map(|source| match source {
+                            super::GlobSource::Module(document, key) => json!([document, key]),
+                            super::GlobSource::Bounded => json!("bounded"),
+                        })
+                        .collect();
+                    json!([suffix, module.named, sources])
                 })
                 .collect::<Vec<_>>(),
         })

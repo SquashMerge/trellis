@@ -891,6 +891,9 @@ impl ReferenceBase {
                 else {
                     continue;
                 };
+                if source.reexports.contains_key(suffix) {
+                    found.keys.insert(key.clone());
+                }
                 match source.reexports.get(suffix) {
                     Some(Reexport::Proved {
                         declarations,
@@ -918,6 +921,63 @@ impl ReferenceBase {
                     }
                     Some(Reexport::Bounded) => found.bounded = true,
                     None => {}
+                }
+            }
+        }
+        Ok(found)
+    }
+    /// One hop of Rust glob re-exports (#1717): `keys` by document path, each
+    /// `<path>::<module>::Name` with `<module>` the inline modules below the file. For each
+    /// Rust source at such a path whose module there has `pub` or `pub(crate)` globs and
+    /// binds `Name` by no named import, the key each glob's source module spells for `Name`,
+    /// and whether a glob is past its chain bound. Whether a source module defines or
+    /// re-exports `Name` is the caller's next read: nothing here lists a module's names.
+    pub(crate) fn rust_glob_step(
+        &self,
+        keys: &BTreeMap<String, BTreeSet<String>>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<super::RustGlobStep> {
+        let mut found = super::RustGlobStep::default();
+        for (identity, source) in self.identities.iter().zip(&self.sources) {
+            check()?;
+            let (Some(source), Some(keys)) = (source, keys.get(&identity.path)) else {
+                continue;
+            };
+            if identity.language != "rust" || source.globs.is_empty() {
+                continue;
+            }
+            for key in keys {
+                check()?;
+                let Some(suffix) = key
+                    .strip_prefix(identity.path.as_str())
+                    .and_then(|rest| rest.strip_prefix("::"))
+                else {
+                    continue;
+                };
+                let (module, name) = suffix.rsplit_once("::").unwrap_or(("", suffix));
+                let Some(globs) = source.globs.get(module) else {
+                    continue;
+                };
+                if globs.named.contains(name) {
+                    continue;
+                }
+                for glob in &globs.sources {
+                    check()?;
+                    match glob {
+                        super::GlobSource::Module(document, below) => {
+                            let key = if below.is_empty() {
+                                format!("{}::{name}", document.path)
+                            } else {
+                                format!("{}::{below}::{name}", document.path)
+                            };
+                            found
+                                .keys
+                                .entry(document.path.clone())
+                                .or_default()
+                                .insert(key);
+                        }
+                        super::GlobSource::Bounded => found.bounded = true,
+                    }
                 }
             }
         }
