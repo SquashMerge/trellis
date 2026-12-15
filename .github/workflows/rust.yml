@@ -64,15 +64,15 @@ jobs:
           node-version: 24
       - run: npm ci --prefix tests/mcp --ignore-scripts
       # The self-hosted Mac's system python3 is 3.9; verify's Python tools need
-      # 3.11+ (tomllib). Hosted runners already provide 3.12.
-      # Its installer writes to /Users/runner/hostedtoolcache unless told the
-      # runner's own tool cache.
+      # 3.11+ (tomllib). setup-python's macOS builds only install under the hosted
+      # runner's /Users/runner, so take a relocatable 3.12 from uv, as mimir's
+      # workflows do. Hosted runners already provide 3.12.
       - if: runner.os == 'macOS'
-        uses: actions/setup-python@v7
-        env:
-          AGENT_TOOLSDIRECTORY: ${{ runner.tool_cache }}
-        with:
-          python-version: '3.12'
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - if: runner.os == 'macOS'
+        run: |
+          uv python install 3.12
+          dirname "$(uv python find 3.12)" >> "$GITHUB_PATH"
       # The self-hosted Mac's rustup comes from Homebrew, which keeps the rustc
       # and cargo proxies outside the job's PATH.
       - name: Put Homebrew rustup's proxies on PATH
