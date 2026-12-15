@@ -220,3 +220,66 @@ async fn classic_lookup_key_miss_carries_labelled_candidates() {
     assert!(failure["error"].get("candidates").is_none(), "{failure}");
     assert_eq!(text, "trellis_declaration failed: not_found: Not found");
 }
+
+/// The type-member lookup is exact, so it runs at any admissible length; only #1639's
+/// similarity ranking stops at its 256-byte cutoff. A key over the cutoff still gets its one
+/// member, and one with no such member gets no fuzzy candidates, even where a shorter
+/// literal with the same leaf would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn type_member_lookup_runs_past_the_fuzzy_cutoff() {
+    let path = format!("src/{}/{}/long.rs", "a".repeat(120), "b".repeat(120));
+    let mut files: Vec<(&str, &str)> = files();
+    files.push((
+        &path,
+        "pub struct Long;\nimpl Long { pub fn open_long() {} }\n",
+    ));
+    let checkout = Checkout::with_files(&files).await;
+    let mut explore = checkout.session(ToolSet::Explore);
+    let mut all = checkout.session(ToolSet::All);
+
+    let key = format!("{path}::open_long");
+    assert!(key.len() > 256, "{}", key.len());
+    let (failure, text) = miss(
+        &mut explore,
+        "trellis_explore",
+        json!({"schemaVersion":1,"target":key}),
+    );
+    let candidates = failure["error"]["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1, "{failure}");
+    assert_eq!(
+        candidates[0]["label"],
+        format!("{path}::Long::open_long"),
+        "{failure}"
+    );
+    assert!(text.contains(&candidates[0].to_string()), "{text}");
+    let (classic, _) = miss(
+        &mut all,
+        "trellis_declaration",
+        json!({"schemaVersion":1,"lookupKey":key}),
+    );
+    assert_eq!(
+        classic["error"]["candidates"],
+        json!(candidates),
+        "{classic}"
+    );
+
+    // A typo of the same leaf, under the cutoff, is suggested; over it, nothing is.
+    let (short, _) = miss(
+        &mut explore,
+        "trellis_explore",
+        json!({"schemaVersion":1,"target":"open_lng"}),
+    );
+    assert_eq!(
+        labels(&short),
+        [format!("{path}::Long::open_long")],
+        "{short}"
+    );
+    let typo = format!("{path}::open_lng");
+    let (failure, text) = miss(
+        &mut explore,
+        "trellis_explore",
+        json!({"schemaVersion":1,"target":typo}),
+    );
+    assert_eq!(failure["error"]["candidates"], json!([]), "{failure}");
+    assert_eq!(text, "trellis_explore failed: not_found: Not found");
+}

@@ -27,7 +27,8 @@ pub(crate) struct Inventories<'a> {
 }
 
 /// The candidates for a missed `literal`, in order: the one type member a file-qualified
-/// key missing only its type names (#1702), then #1639's ranked suggestions, at most
+/// key missing only its type names (#1702), at any length, then #1639's ranked suggestions
+/// (none for a literal over [`tools::FIND_QUERY_BYTES`]), at most
 /// [`SUGGESTIONS`] distinct targets in all. Each symbol candidate carries its stable lookup
 /// key as `label` when it has one.
 pub(crate) fn candidates(
@@ -37,13 +38,15 @@ pub(crate) fn candidates(
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Vec<Value>> {
     let mut candidates = Vec::new();
-    // Longer literals still resolve exactly; only similarity work is skipped.
-    if literal.len() > tools::FIND_QUERY_BYTES {
-        return Ok(candidates);
-    }
+    // The member lookup is exact and bounded by document path and name, so it runs at any
+    // admissible length; only #1639's similarity ranking stops at the cutoff below.
     let member = response.mcp_type_member_candidate(literal, check)?;
     if let Some((id, key)) = &member {
         candidates.push(json!({"kind":"symbol","target":id,"label":key}));
+    }
+    // Longer literals still resolve exactly; only similarity work is skipped.
+    if literal.len() > tools::FIND_QUERY_BYTES {
+        return Ok(candidates);
     }
     let (ranked, versions) = suggestions(literal, response, inventories, check)?;
     let ranked: Vec<_> = ranked

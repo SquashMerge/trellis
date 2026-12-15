@@ -35,6 +35,10 @@ document path the literal starts with is considered; two or more such members, i
 document or across them, give no such candidate. #1639's ranked suggestions follow, without
 repeating that member, to at most five in all. The order is deterministic.
 
+This member lookup is exact, by document path and name, so it runs for every admissible
+literal, at any length. #1639's similarity ranking keeps its cutoff: a literal over 256
+UTF-8 bytes gets no ranked suggestions, so its only possible candidate is this member.
+
 ## Failure text
 
 #1671's text summary is unchanged in form and bound: each candidate is still its whole
