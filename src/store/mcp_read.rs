@@ -1494,18 +1494,53 @@ impl EvidenceResponse {
         expected: Option<IndexPin>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<McpFindWithLines> {
-        self.mcp_resolve_native_with(literal, &BTreeMap::new(), expected, check)
+        self.mcp_resolve_native_with(literal, &BTreeMap::new(), &BTreeMap::new(), expected, check)
+    }
+
+    /// Documents that could contribute the type or member of a Rust associated-item path.
+    /// Use the name index to avoid loading the crate's unrelated documents.
+    pub(crate) fn rust_named_item_documents(
+        &self,
+        pin: IndexPin,
+        name: &str,
+        types: bool,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<BTreeSet<crate::native_records::DocumentKey>> {
+        check()?;
+        let selected = self.selected(Some(pin))?;
+        let mut statement = self.db.prepare_cached(
+            "SELECT r.source_set_id, m.path
+             FROM native_version_declarations d
+             CROSS JOIN revision_documents m ON m.vid=d.vid AND m.revision_id=?1
+             JOIN native_revisions r ON r.id=m.revision_id
+             WHERE d.name=?2 AND m.language='rust' AND
+                 (d.kind='alias' OR (?3 AND d.kind='type')
+                                 OR (NOT ?3 AND d.kind IN ('method','variable')))",
+        )?;
+        let mut rows = statement.query(params![selected.key, name, types])?;
+        let mut documents = BTreeSet::new();
+        while let Some(row) = rows.next()? {
+            check()?;
+            documents.insert(crate::native_records::DocumentKey {
+                source_set_id: row.get(0)?,
+                language: "rust".into(),
+                path: row.get(1)?,
+            });
+        }
+        Ok(documents)
     }
 
     /// [`Self::mcp_resolve_native`], also matching each of `keys`, by the exact document
     /// path it was derived for, as a complete stable lookup key of a declaration in that
     /// document whose every ancestor is a module (#1671: the keys a Rust module path spells
     /// through the proved module tree). Only those paths are looked up; a derived key is
-    /// never split into prefixes.
-    pub fn mcp_resolve_native_with(
+    /// never split into prefixes. Associated-item proofs already identify individual
+    /// declarations, so match those by full document identity and syntax ID.
+    pub(crate) fn mcp_resolve_native_with(
         &self,
         literal: &str,
         keys: &BTreeMap<String, BTreeSet<String>>,
+        associated: &BTreeMap<crate::native_records::DocumentKey, BTreeSet<String>>,
         expected: Option<IndexPin>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<McpFindWithLines> {
@@ -1542,6 +1577,9 @@ impl EvidenceResponse {
         }
         for (version, document) in &scope.scopes {
             check()?;
+            if let Some(ids) = associated.get(&document.key) {
+                hits.extend(ids.iter().map(|id| (version.clone(), id.clone())));
+            }
             let path = document.key.path.as_str();
             // The literal is compared against every path prefix, since a stored path may
             // itself contain `::`; derived keys are looked up by their own document path.
@@ -5528,10 +5566,16 @@ mod enriched_read_tests {
             let mut checks = 0;
             super::DERIVED_PATH_PROBES.with(|probes| probes.set(0));
             let found = read
-                .mcp_resolve_native_with(literal, &by_document, Some(pin), &mut || {
-                    checks += 1;
-                    Ok(())
-                })
+                .mcp_resolve_native_with(
+                    literal,
+                    &by_document,
+                    &BTreeMap::new(),
+                    Some(pin),
+                    &mut || {
+                        checks += 1;
+                        Ok(())
+                    },
+                )
                 .unwrap();
             let probes = super::DERIVED_PATH_PROBES.with(std::cell::Cell::get);
             let paths: Vec<String> = found

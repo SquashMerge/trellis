@@ -1189,6 +1189,7 @@ fn a_reused_callers_classes_follow_a_changed_supertype_document() {
                 SiteRules {
                     calls: Some(oracle.as_ref()),
                     paths: &[],
+                    group_path: None,
                 },
                 &mut || Ok(()),
             )

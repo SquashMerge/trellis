@@ -21,12 +21,12 @@ mod diff;
 mod evaluate;
 mod explanation_groups;
 mod glob_language;
-mod inheritance;
+pub(crate) mod inheritance;
 pub mod output;
 mod parse;
 mod patch;
 mod rules_for;
-pub(crate) use explanation_groups::{attach_declaration_groups, group_declarations};
+pub(crate) use explanation_groups::ExplanationGroups;
 
 pub(crate) use apps::{
     AppAssignment, AppScope, PATH_APPS, UNKNOWN_APP, app_candidates, file_apps, hidden_layer,
@@ -47,7 +47,8 @@ pub(crate) use diff::{DiffSide, diff};
 #[cfg(feature = "test-support")]
 pub use evaluate::evaluate_with_workers;
 pub(crate) use evaluate::{
-    UNJUDGED_CALLS, UNRESOLVED_ENDPOINT_CALLS, evaluate_prepared, evaluate_with_layers, prepare,
+    UNJUDGED_CALLS, UNRESOLVED_ENDPOINT_CALLS, evaluate_prepared, evaluate_prepared_with_groups,
+    evaluate_with_groups, evaluate_with_layers, prepare, project_for_rules_with_groups,
 };
 pub use evaluate::{evaluate, explain, project_for_rules};
 #[cfg(test)]
@@ -681,7 +682,7 @@ fn parse_bases(
         .iter()
         .map(|d| (d.syntax_id.clone(), Bases::none()))
         .collect();
-    visit_typed(doc, check, &mut |d, node, source| {
+    visit_typed(doc, false, check, &mut |d, node, source| {
         let bases = node.map_or_else(Bases::default, |n| node_bases(&doc.key.language, n, source));
         result.insert(d.syntax_id.clone(), bases);
         Ok(())
@@ -696,6 +697,7 @@ type TypedVisit<'v> =
 /// or impl is not parsed.
 fn visit_typed(
     doc: &crate::references::DocumentInput,
+    aliases: bool,
     check: &mut (impl FnMut() -> Result<()> + Send),
     visit: &mut TypedVisit<'_>,
 ) -> Result<()> {
@@ -705,8 +707,10 @@ fn visit_typed(
     // snapshot's document bound (#1321), is not parsed: every row's bases are empty, and the
     // parse bound below does not apply to it.
     let typed = |d: &crate::native_evidence::Declaration| {
-        matches!(d.kind.as_str(), "type" | "implementation")
+        matches!(d.kind.as_str(), "type" | "implementation") || (aliases && d.kind == "alias")
     };
+    let header_syntax =
+        |node: tree_sitter::Node<'_>| has_bases(node) || (aliases && node.kind() == "type_item");
     if !doc.declarations.iter().any(typed) {
         return Ok(());
     }
@@ -737,7 +741,7 @@ fn visit_typed(
     let mut types = BTreeMap::new();
     // A type past the walk's bounds is unknown here, and references report its file.
     crate::references::walk(tree.root_node(), check, &mut |node, _check| {
-        if has_bases(node) {
+        if header_syntax(node) {
             types.insert((node.start_byte(), node.end_byte()), node);
         }
         Ok(false)
@@ -760,7 +764,9 @@ fn visit_typed(
                 .root_for(tree.root_node(), d.range.start, d.range.end)
                 .descendant_for_byte_range(d.range.start, d.range.end)
                 .filter(|n| {
-                    has_bases(*n) && n.start_byte() == d.range.start && n.end_byte() == d.range.end
+                    header_syntax(*n)
+                        && n.start_byte() == d.range.start
+                        && n.end_byte() == d.range.end
                 });
         }
         visit(d, node, source)?;
@@ -893,6 +899,10 @@ pub(crate) struct DocumentRuleRows {
 }
 
 impl RulesBase {
+    pub(crate) fn work_limit(&self) -> usize {
+        self.limit
+    }
+
     /// Set the evaluation's work allowance, for a budget-boundary test.
     #[cfg(test)]
     pub(crate) fn set_limit_for_tests(&mut self, limit: usize) {
@@ -956,6 +966,7 @@ impl RulesBase {
         crate::references::SiteRules {
             calls: self.call_classifier(),
             paths: &self.path_selections,
+            group_path: None,
         }
     }
 

@@ -50,7 +50,8 @@ def packed(b):
 
 def load(path):
     """Return (order, {path: document bytes}, external_symbol_bytes list, metadata bytes)."""
-    b = open(path, "rb").read()
+    with open(path, "rb") as stream:
+        b = stream.read()
     order, docs, ext, meta = [], {}, [], b""
     for f, v in fields(b):
         if f == 1:

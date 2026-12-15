@@ -109,15 +109,18 @@ fn resolve(
     let mut targets = Vec::new();
     let wanted = |name| kind.is_none_or(|kind| kind == name);
     if wanted("symbol") {
-        // A Rust module path also names the stable keys it spells through the proved
-        // module tree (#1671); those keys still match only exactly.
-        let keys = match rust_module_path(literal) {
-            Some(path) => context
-                .context("store_unavailable: architecture context absent")?
-                .rust_module_path_keys(path, &mut *check)?,
-            None => BTreeMap::new(),
+        // Keep all literal matches, plus the proved module-path and associated-item matches.
+        let (keys, associated) = match rust_module_path(literal) {
+            Some(path) => {
+                let context = context.context("store_unavailable: architecture context absent")?;
+                (
+                    context.rust_module_path_keys(path, &mut *check)?,
+                    context.rust_associated_items(response, path, literal != path, check)?,
+                )
+            }
+            None => Default::default(),
         };
-        let found = response.mcp_resolve_native_with(literal, &keys, None, check)?;
+        let found = response.mcp_resolve_native_with(literal, &keys, &associated, None, check)?;
         let mut seen = BTreeSet::new();
         for found in found.symbols {
             check()?;

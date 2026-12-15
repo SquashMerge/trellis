@@ -628,6 +628,58 @@ fn within_forbids_judged_calls_between_files_of_one_layer() {
 }
 
 #[test]
+fn declaration_groups_count_only_calls_judged_by_within() {
+    let path = "src/listeners/a.rs";
+    let source = format!(
+        "use super::b::Event;\npub fn handle(_: Event) {{ {} }}\n\
+         #[cfg(feature=\"test-fixture\")]\npub fn fixture() {{ super::b::run(); }}",
+        "super::b::run();".repeat(65)
+    );
+    let shot = snapshot(&[
+        ("src/lib.rs", "pub mod listeners;"),
+        ("src/listeners/mod.rs", "pub mod a; pub mod b;"),
+        (path, &source),
+        ("src/listeners/b.rs", "pub struct Event; pub fn run() {}"),
+    ]);
+    let config = parse(&format!(
+        "test_features=['test-fixture']\n{LISTENERS}[[access_rules]]\n\
+         id='quiet'\nselect=[{{layer='listeners'}}]\nwithin='forbid_calls'\n"
+    ))
+    .unwrap();
+    let refs = project_for_rules_with_groups(
+        &[&config],
+        &shot,
+        &[],
+        None,
+        None,
+        config.test_features(),
+        5,
+        Some(path),
+        &mut || Ok(()),
+    )
+    .unwrap();
+    let plain = evaluate(&config, &shot, &refs, &[], &mut || Ok(())).unwrap();
+    let expected = row(&plain, "quiet", path, "src/listeners/b.rs");
+    let args =
+        json!({"rule":"quiet","target":expected["target"],"destination":expected["destination"]});
+    let doc = shot.documents.iter().find(|doc| doc.key.path == path);
+    let mut grouping = ExplanationGroups::new(&args, doc, 100_000);
+    let grouped =
+        evaluate_with_groups(&config, &shot, &refs, &[], &mut grouping, &mut || Ok(())).unwrap();
+    assert_eq!(grouped, plain);
+    let explained = grouping.explain(grouped, None, &mut || Ok(())).unwrap();
+    for (field, name, total) in [("instances", "handle", 65), ("testOnly", "fixture", 1)] {
+        let row = &explained[field][0];
+        let summary = &row["declarationGroups"];
+        assert_eq!(summary["referenceCount"], row["referenceCount"]);
+        assert_eq!(summary["referenceCount"], total);
+        assert_eq!(summary["totalGroups"], 1);
+        assert_eq!(summary["groups"][0]["declaration"]["name"], name);
+        assert_eq!(summary["groups"][0]["kindCounts"]["call"], total);
+    }
+}
+
+#[test]
 fn a_two_layer_select_routes_within_and_between_layers() {
     let data = check(
         &format!(

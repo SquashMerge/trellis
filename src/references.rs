@@ -16,6 +16,8 @@ mod canonical;
 mod cargo_workspace;
 mod catalog_digest;
 mod charge_plan;
+pub(crate) mod declaration_owners;
+use declaration_owners::{Attribution, OwnerCounts};
 pub mod external;
 pub(crate) mod item_path;
 use item_path::{EdgePaths, ItemPath, PathMatch, PathSelection, PathTallies};
@@ -51,9 +53,6 @@ const FOLLOW: usize = 4;
 const SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const TOTAL_BYTES: usize = 256 * 1024 * 1024;
 const SITES: usize = 250_000;
-/// Internal, unsampled projection for declaration-grouped rule evidence. Still subject
-/// to the ordinary per-source site and request work budgets; not a caller sample limit.
-pub(crate) const COMPLETE_EVIDENCE: usize = SITES;
 
 pub use crate::architecture_inputs::{
     DocumentInput, DocumentSemantic, SemanticAnchor, SemanticMetadata, SemanticOutcome,
@@ -62,8 +61,9 @@ pub use crate::architecture_inputs::{
 #[derive(Debug)]
 pub struct Projection {
     pub data: Value,
-    /// Only the opt-in explanation replay retains complete evidence.
-    pub(crate) complete_evidence: bool,
+    /// Owner counts for the grouped explain's source, by (test, edge index).
+    pub(crate) owners: BTreeMap<(bool, usize), OwnerCounts>,
+    pub(crate) unresolved_owners: [OwnerCounts; 2],
     // Rules assign layers across the full snapshot, whatever the source filter selects.
     pub(crate) modules: Vec<Value>,
     /// Exact reference-site coverage per source path and role (test = true):
@@ -249,6 +249,7 @@ pub(crate) struct EdgeCalls {
     /// Judged call sites in site order, at most the read's sample limit, from the call
     /// sites the base keeps for the edge.
     pub(crate) sites: Vec<Value>,
+    pub(crate) owners: OwnerCounts,
 }
 
 /// One call site of an edge to a module (#1266), as a `within` access rule classifies it.
@@ -266,6 +267,7 @@ pub(crate) struct CallFact {
     pub(crate) anonymous: bool,
     /// The site's position among its source's sites.
     ordinal: u32,
+    attribution: Attribution,
 }
 
 /// The class of one call site under a `within` access rule (#1266).
@@ -294,6 +296,8 @@ pub(crate) struct SiteRules<'a> {
     pub(crate) calls: Option<&'a dyn CallClassifier>,
     /// Sorted and distinct.
     pub(crate) paths: &'a [PathSelection],
+    /// Only a grouped explain carries the selected source's owner counts into the projection.
+    pub(crate) group_path: Option<&'a str>,
 }
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct SiteCoverage {
@@ -343,6 +347,7 @@ struct SourceReferences {
     /// By target, stored role (test = true) and the sites' feature gates.
     edges: BTreeMap<(Target, bool, Vec<String>), EdgeSites>,
     unresolved: Vec<(Site, &'static str)>,
+    unresolved_owners: BTreeMap<(bool, Vec<String>), OwnerCounts>,
     /// Modules that prove this source's mapped sites.
     proof: BTreeSet<usize>,
     packages: BTreeSet<external::ExternalIdentity>,
@@ -417,6 +422,7 @@ struct EdgeSites {
     /// Reverse selection unions these facts rather than double-counting multi-target sites.
     membership: Vec<(u32, bool)>,
     kinds: KindCounts,
+    owners: OwnerCounts,
     calls: Vec<Site>,
     others: Vec<Site>,
     /// Every call site of an edge to a module, unsampled (#1266).
@@ -445,7 +451,7 @@ type WitnessKey = (Option<u32>, Option<(Arc<DocumentKey>, Arc<str>)>, bool);
 /// What a site is: the closed `relationKind` vocabulary.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum RelationKind {
+pub(crate) enum RelationKind {
     Reference,
     Import,
     Call,
@@ -466,7 +472,7 @@ impl RelationKind {
     }
 }
 /// Exact site counts per relation kind of one edge or aggregated row.
-#[derive(Clone, Copy, Default, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize)]
 pub(crate) struct KindCounts {
     call: usize,
     r#type: usize,
@@ -474,6 +480,10 @@ pub(crate) struct KindCounts {
     reference: usize,
 }
 impl KindCounts {
+    pub(crate) fn total(self) -> usize {
+        self.call + self.r#type + self.import + self.reference
+    }
+
     fn merge(&mut self, other: &Self) {
         self.call += other.call;
         self.r#type += other.r#type;
@@ -549,6 +559,8 @@ struct Site {
     /// The index of `owner_syntax_id` among the source's declarations (#1266).
     #[serde(skip)]
     owner_index: Option<u32>,
+    #[serde(skip)]
+    attribution: Attribution,
     /// The site is inside a Java anonymous class body (#1266).
     #[serde(skip)]
     anonymous: bool,
@@ -694,7 +706,7 @@ pub(crate) fn project_classified(
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<Projection> {
     ensure!(
-        (1..=MAX_SAMPLE_LIMIT).contains(&sample_limit) || sample_limit == COMPLETE_EVIDENCE,
+        (1..=MAX_SAMPLE_LIMIT).contains(&sample_limit),
         "invalid_request: reference sample limit"
     );
     let sources = Sources {
@@ -705,14 +717,8 @@ pub(crate) fn project_classified(
     };
     let request = parallel_check::RequestCheck::new(check);
     let workers = crate::parallel::default_workers().clamp(1, crate::parallel::MAX_WORKERS);
-    let result = resolve(
-        snapshot,
-        sources,
-        MAX_SAMPLE_LIMIT.max(sample_limit),
-        workers,
-        &request,
-    )
-    .and_then(|base| base.select_inner(sources, sample_limit, rules, &mut request.worker()));
+    let result = resolve(snapshot, sources, MAX_SAMPLE_LIMIT, workers, &request)
+        .and_then(|base| base.select_inner(sources, sample_limit, rules, &mut request.worker()));
     request.result(result)
 }
 
@@ -989,7 +995,7 @@ fn resolve_keeping(
 ) -> Result<(ReferenceBase, Option<incremental::KeptSyntax>)> {
     let check = &mut request.worker();
     ensure!(
-        (1..=MAX_SAMPLE_LIMIT).contains(&sample_limit) || sample_limit == COMPLETE_EVIDENCE,
+        (1..=MAX_SAMPLE_LIMIT).contains(&sample_limit),
         "invalid_request: reference sample limit"
     );
     let globs = path_globs(sources.paths, check)?;
@@ -1931,12 +1937,12 @@ fn file_references<'a>(
     // #1271: a crate root's Cargo path dependencies are sites of its own, after its syntax.
     let mut sites = sites;
     if doc.key.language == "rust" {
-        sites.extend(cargo_sites(
-            doc,
-            catalogs
-                .packages
-                .path_dependencies(&doc.key.source_set_id, &doc.key.path),
-        ));
+        let dependencies = catalogs
+            .packages
+            .path_dependencies(&doc.key.source_set_id, &doc.key.path);
+        if !dependencies.is_empty() {
+            sites.extend(cargo_sites(doc, dependencies, check)?);
+        }
     }
     #[cfg(feature = "test-support")]
     crate::architecture_core::architecture_execution_event(
@@ -1962,6 +1968,7 @@ fn file_references<'a>(
         reading: None,
         edges: BTreeMap::new(),
         unresolved: Vec::new(),
+        unresolved_owners: BTreeMap::new(),
         proof: BTreeSet::new(),
         packages: BTreeSet::new(),
         coverage: BTreeMap::new(),
@@ -2093,17 +2100,23 @@ fn file_references<'a>(
 fn cargo_sites(
     doc: &DocumentInput,
     dependencies: &[cargo_workspace::PathDependency],
-) -> Vec<PreparedSite> {
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Vec<PreparedSite>> {
     let Some(index) = doc
         .declarations
         .iter()
         .position(|d| d.kind == "module" && d.ancestors.is_empty())
     else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let module = &doc.declarations[index];
     let range = crate::native_evidence::Range { start: 0, end: 0 };
-    dependencies
+    // These synthetic sites share one range; its lookup is charged to each site
+    // only if the explain selects it, just like a source reference.
+    let mut work = Work::new(usize::MAX);
+    let ranges = RangeIndex::new(doc.declarations.iter().map(|d| &d.range), &mut work, check)?;
+    let attribution = Attribution::at(doc, &ranges, Some(&range), &mut work, check)?;
+    Ok(dependencies
         .iter()
         .map(|dependency| PreparedSite {
             raw: Some(RawSite {
@@ -2142,6 +2155,7 @@ fn cargo_sites(
                 gates: Vec::new(),
                 ordinal: 0,
                 owner_index: u32::try_from(index).ok(),
+                attribution,
                 anonymous: false,
                 target_declaration: None,
                 // A Cargo path dependency reaches a native module, never an external
@@ -2150,7 +2164,7 @@ fn cargo_sites(
             },
             anchor: None,
         })
-        .collect()
+        .collect())
 }
 
 /// The lookup admission shared by output construction and compact charge replay.
@@ -2234,6 +2248,7 @@ fn record_site(
                 .push((u32::try_from(site.ordinal)?, semantic));
         }
         edge.kinds.add(site.relation_kind);
+        edge.owners.record(site.attribution, site.relation_kind);
         // #1270: a site of a Rust package edge is tallied by the path it names; it carries
         // the edge's shared copy of that path.
         let mut site_item = None;
@@ -2246,6 +2261,7 @@ fn record_site(
                 let tally = edge.paths.entry(key.clone()).or_default();
                 tally.count += 1;
                 tally.kinds.add(site.relation_kind);
+                tally.owners.record(site.attribution, site.relation_kind);
                 let seen = edge
                     .path_counts
                     .entry((key.clone(), site.relation_kind == RelationKind::Call))
@@ -2263,6 +2279,7 @@ fn record_site(
                 target: site.target_declaration.clone(),
                 anonymous: site.anonymous,
                 ordinal: u32::try_from(site.ordinal).unwrap_or(u32::MAX),
+                attribution: site.attribution,
             });
         }
         let call = site.relation_kind == RelationKind::Call;
@@ -2300,6 +2317,11 @@ fn record_site(
         }
     }
     if let Some(reason) = resolution.residual {
+        found
+            .unresolved_owners
+            .entry((test, site.gates.clone()))
+            .or_default()
+            .record(site.attribution, site.relation_kind);
         found.unresolved.push((site, reason));
     }
     Ok(())
@@ -2631,6 +2653,8 @@ impl ReferenceBase {
         let mut unresolved = Vec::new();
         let mut classified = classifier.map(|_| BTreeMap::new());
         let mut path_matches = BTreeMap::new();
+        let mut owners = BTreeMap::new();
+        let mut unresolved_owners = [OwnerCounts::default(), OwnerCounts::default()];
         let (mut scanned, mut mapped, mut semantic_sites) = (0usize, 0usize, 0usize);
         for (source, native) in self.sources.iter().enumerate() {
             check()?;
@@ -2641,6 +2665,7 @@ impl ReferenceBase {
             if !sources.selects(&globs, path) {
                 continue;
             }
+            let grouped = rules.group_path == Some(path.as_str());
             let selected_sites: BTreeMap<u32, (bool, bool)> = if destinations.is_some() {
                 let mut sites = BTreeMap::new();
                 for ((target, test, gates), edge) in &found.edges {
@@ -2686,6 +2711,11 @@ impl ReferenceBase {
                     total.mapped += row.mapped;
                     total.unresolved += row.unresolved;
                     total.semantic += row.semantic;
+                }
+            }
+            if grouped {
+                for ((test, gates), counts) in &found.unresolved_owners {
+                    unresolved_owners[usize::from(*test || gated(gates))].merge(counts);
                 }
             }
             // Incoming package descriptors belong to the legacy source membership, not
@@ -2773,6 +2803,13 @@ impl ReferenceBase {
                     edge["projection"] = json!(projection);
                 }
                 let rows = if *test { &mut tests } else { &mut production };
+                if grouped {
+                    let mut counts = OwnerCounts::default();
+                    for part in parts {
+                        counts.merge(&part.owners);
+                    }
+                    owners.insert((*test, rows.len()), counts);
+                }
                 if let (Some(classifier), Some(classified)) = (classifier, classified.as_mut())
                     && parts.iter().any(|part| !part.call_facts.is_empty())
                 {
@@ -2786,6 +2823,9 @@ impl ReferenceBase {
                                 CallClass::Judged => {
                                     calls.judged += 1;
                                     judged.insert(fact.ordinal as usize);
+                                    if grouped {
+                                        calls.owners.record(fact.attribution, RelationKind::Call);
+                                    }
                                 }
                                 CallClass::Inherited => calls.inherited += 1,
                                 CallClass::Unproven => calls.unproven += 1,
@@ -2811,7 +2851,8 @@ impl ReferenceBase {
                             continue;
                         }
                         check()?;
-                        if let Some(paths) = edge_paths(parts, selection, sample_limit, &site_json)
+                        if let Some(paths) =
+                            edge_paths(parts, selection, sample_limit, grouped, &site_json)
                         {
                             path_matches.insert((*test, rows.len(), index), paths);
                         }
@@ -2863,7 +2904,8 @@ impl ReferenceBase {
             .collect();
         check()?;
         Ok(Projection {
-            complete_evidence: sample_limit == COMPLETE_EVIDENCE,
+            owners,
+            unresolved_owners,
             data: json!({
                 "referencesVersion":"references:v2","indexGeneration":self.pin.index_generation.to_string(),
                 "indexRevision":self.pin.index_revision,"evidenceTier":if semantic_sites > 0 { "mixed" } else { "syntax" },"semanticComplete":false,
@@ -3019,6 +3061,8 @@ fn producer_site(
         anonymous: false,
         target_declaration: None,
         item: None,
+        // Display-only: a grouped explanation (#1703) never reads producer sites.
+        attribution: Attribution::default(),
     })
 }
 
@@ -3053,23 +3097,29 @@ fn edge_paths(
     parts: &[&EdgeSites],
     selection: &PathSelection,
     sample_limit: usize,
+    grouped: bool,
     site_json: &impl Fn(&Site) -> Value,
 ) -> Option<EdgePaths> {
     let mut matched = (0usize, KindCounts::default());
     let mut unknown = (0usize, KindCounts::default());
+    let mut matched_owners = OwnerCounts::default();
+    let mut unknown_owners = OwnerCounts::default();
     let mut classes: BTreeMap<&ItemPath, PathMatch> = BTreeMap::new();
     for part in parts {
         for (path, tally) in &part.paths {
             let class = *classes
                 .entry(path.as_ref())
                 .or_insert_with(|| selection.classify(path));
-            let into = match class {
-                PathMatch::Match => &mut matched,
-                PathMatch::Unknown => &mut unknown,
+            let (into, owners) = match class {
+                PathMatch::Match => (&mut matched, &mut matched_owners),
+                PathMatch::Unknown => (&mut unknown, &mut unknown_owners),
                 PathMatch::None => continue,
             };
             into.0 += tally.count;
             into.1.merge(&tally.kinds);
+            if grouped {
+                owners.merge(&tally.owners);
+            }
         }
     }
     if matched.0 == 0 && unknown.0 == 0 {
@@ -3110,6 +3160,11 @@ fn edge_paths(
         unknown: unknown.0,
         unknown_kinds: json!(unknown.1),
         unknown_sites,
+        owners: if matched.0 > 0 {
+            matched_owners
+        } else {
+            unknown_owners
+        },
         reasons: if unknown.0 > 0 {
             BTreeSet::from([item_path::THROUGH_GLOB])
         } else {
@@ -3248,11 +3303,22 @@ impl SiteContext<'_> {
         kind: &'static str,
         spelling: String,
         call_id: Option<String>,
+        published: Option<(usize, usize)>,
         work: &mut Work,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Site> {
         let doc = self.doc;
-        let owner_index = owner(doc, self.declarations.enclosing(start, end, work, check)?);
+        let before = work.used;
+        let candidates = self.declarations.enclosing(start, end, work, check)?;
+        let (published_start, published_end) = published.unwrap_or((start, end));
+        let published_range = crate::native_evidence::Range {
+            start: published_start,
+            end: published_end,
+        };
+        // A `#[path]` import is grouped under the `mod` item that gives it its owner and
+        // role (#1703), though its published range is the attribute's.
+        let attribution = Attribution::of(doc, &candidates, work.used - before)?;
+        let owner_index = owner(doc, candidates);
         let owner = owner_index.map(|index| &doc.declarations[index]);
         let site_owner = owner.map(|d| {
             let file_module = d.kind == "module" && d.ancestors.is_empty();
@@ -3325,8 +3391,9 @@ impl SiteContext<'_> {
             caller_reason,
             owner_syntax_id: owner.map(|d| d.syntax_id.clone()),
             role,
-            range: crate::native_evidence::Range { start, end },
-            lines: (!doc.file.text.is_empty()).then(|| lines_of(&self.newlines, start, end)),
+            range: published_range,
+            lines: (!doc.file.text.is_empty())
+                .then(|| lines_of(&self.newlines, published_start, published_end)),
             relation_kind,
             spelling,
             call_id,
@@ -3336,6 +3403,7 @@ impl SiteContext<'_> {
             gates,
             ordinal: 0,
             owner_index: owner_index.and_then(|index| u32::try_from(index).ok()),
+            attribution,
             anonymous: doc.key.language == "java" && java_anonymous_body(self.tree, start, end),
             target_declaration: None,
             item: None,
@@ -3428,26 +3496,17 @@ fn prepare_file(
             continue;
         }
         // #1271: a `#[path]` site takes the role of the `mod` item its attribute is on.
-        let attributed = item.attributed;
-        let (start, end) = attributed.unwrap_or((item.start, item.end));
-        let mut site = context.site(
+        let (start, end) = item.attributed.unwrap_or((item.start, item.end));
+        let site = context.site(
             start,
             end,
             item.kind,
             item.spelling.clone(),
             None,
+            item.attributed.map(|_| (item.start, item.end)),
             &mut work,
             check,
         )?;
-        if attributed.is_some() {
-            site.range = crate::native_evidence::Range {
-                start: item.start,
-                end: item.end,
-            };
-            site.lines = site
-                .lines
-                .map(|_| lines_of(&context.newlines, item.start, item.end));
-        }
         // A path reach is structural: no semantic anchor binds it, and it consumes none.
         if rust::reach::is_reach(item.kind) {
             sites.push(PreparedSite {
@@ -3523,6 +3582,7 @@ fn prepare_file(
                 if calls_first { "call" } else { "type" },
                 doc.file.text[anchor.range.start..anchor.range.end].to_owned(),
                 anchor.call_id.clone(),
+                None,
                 &mut work,
                 check,
             )?;
@@ -4053,6 +4113,7 @@ fn explore_context_source_direction_deduplicates_unsampled_membership() {
     found.edges.clear();
     found.coverage.clear();
     found.unresolved.clear();
+    found.unresolved_owners.clear();
     found.mapped = 0;
     found.semantic = 0;
     let mut work = Work::new(10_000);

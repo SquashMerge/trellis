@@ -1559,7 +1559,7 @@ impl DaemonState {
         check()?;
         let limit = input.reference_limit(check)?;
         let core = ArchitectureCore::compute(&self.store, input, config, true, check, progress)?;
-        record.semantic_sources = core.document_keys();
+        record.semantic_sources = core.document_keys().to_vec();
         *record.references.lock().unwrap() = core.full_reference_trace(limit);
         Ok(core)
     }
