@@ -453,6 +453,22 @@ impl ArchitectureCore {
         )
     }
 
+    pub(crate) fn display_references(
+        &self,
+        response: &EvidenceResponse,
+        selection: &crate::references::DisplaySelection<'_>,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<Projection> {
+        let keep = selection.source_filter(check)?;
+        let rows = response.architecture_producer_references(self.pin, keep, check)?;
+        self.references.select_display(
+            selection,
+            rows,
+            |key| response.architecture_reference_document(self.pin, key),
+            check,
+        )
+    }
+
     /// The rules part for exactly this file.
     pub(crate) fn rules(&self, config: &Config) -> Result<&RulesBase> {
         match &self.rules {

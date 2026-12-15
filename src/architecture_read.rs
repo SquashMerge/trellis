@@ -474,6 +474,46 @@ impl ArchitectureContext {
         Ok((file_mode(out), file_mode(incoming)))
     }
 
+    /// Explore reference and observed-user sections may opt in; rule and endpoint
+    /// projections still use only the core's shared structural/bound-native relation.
+    pub fn display_references(
+        &self,
+        response: &EvidenceResponse,
+        sources: &BTreeSet<String>,
+        members: &BTreeSet<String>,
+        sample_limit: usize,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<(serde_json::Value, serde_json::Value)> {
+        let selected = sources.intersection(members).cloned().collect();
+        let test_features = self
+            .configuration
+            .config
+            .as_ref()
+            .map_or(&[][..], crate::rules::Config::test_features);
+        let mut selection = crate::references::DisplaySelection {
+            paths: &[],
+            prefix: None,
+            files: Some(&selected),
+            destinations: None,
+            test_features,
+            sample_limit,
+            checkout_partial_files: true,
+        };
+        let mut out = self
+            .core
+            .display_references(response, &selection, check)?
+            .data;
+        selection.files = Some(sources);
+        selection.destinations = Some(members);
+        let mut incoming = self
+            .core
+            .display_references(response, &selection, check)?
+            .data;
+        out["groupBy"] = serde_json::json!("file");
+        incoming["groupBy"] = serde_json::json!("file");
+        Ok((out, incoming))
+    }
+
     /// The authoritative checker, with exact source selection and whole-checkout
     /// assignment/resource ownership. Callers page instances separately from support rows.
     pub fn rules(
@@ -838,6 +878,7 @@ impl EvidenceResponse {
             Some(config),
             core,
             config.test_features(),
+            None,
             check,
         )
     }
@@ -964,6 +1005,7 @@ impl EvidenceResponse {
             config,
             core,
             &test_features,
+            (kind == "references").then_some(self),
             check,
         )?;
         if grouped {
@@ -979,7 +1021,8 @@ impl EvidenceResponse {
     }
 
     /// [`Self::architecture_response_at`] with the read's test features, apart from endpoints
-    /// and a grouped explanation's replay. It reads no index.
+    /// and a grouped explanation's replay. Only the optional reference display reads the index.
+    #[allow(clippy::too_many_arguments)]
     fn architecture_response_with(
         kind: &str,
         arguments: &serde_json::Value,
@@ -987,6 +1030,7 @@ impl EvidenceResponse {
         config: Option<&crate::rules::Config>,
         core: &ArchitectureCore,
         test_features: &[String],
+        display: Option<&Self>,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<serde_json::Value> {
         // #851: an `app` filter assigns files as an unfiltered check does.
@@ -1004,7 +1048,23 @@ impl EvidenceResponse {
             }
             _ => None,
         };
-        let references = core.references_in(parsed, app_files.as_ref(), test_features, check)?;
+        let references = if let Some(response) = display {
+            core.display_references(
+                response,
+                &crate::references::DisplaySelection {
+                    paths: &parsed.paths,
+                    prefix: parsed.prefix.as_deref(),
+                    files: app_files.as_ref(),
+                    destinations: None,
+                    test_features,
+                    sample_limit: parsed.sample_limit,
+                    checkout_partial_files: false,
+                },
+                check,
+            )?
+        } else {
+            core.references_in(parsed, app_files.as_ref(), test_features, check)?
+        };
         let apps = if kind == "prompt" {
             Some(crate::rules::prompt_apps(
                 config,
@@ -1485,25 +1545,54 @@ impl EvidenceResponse {
         } else {
             None
         };
-        let references = crate::rules::project_for_rules(
-            &config.into_iter().collect::<Vec<_>>(),
-            &snapshot,
-            &parsed.paths,
-            parsed.prefix.as_deref(),
-            grouped_files.as_ref().or_else(|| {
-                assigned
-                    .as_ref()
-                    .filter(|_| kind == "references")
-                    .map(|(_, _, files)| files)
-            }),
-            &self.test_features(config),
-            if kind == "explain" && arguments["groupBy"] == "declaration" {
-                crate::references::COMPLETE_EVIDENCE
-            } else {
-                parsed.sample_limit
-            },
-            check,
-        )?;
+        let files = grouped_files.as_ref().or_else(|| {
+            assigned
+                .as_ref()
+                .filter(|_| kind == "references")
+                .map(|(_, _, files)| files)
+        });
+        let test_features = self.test_features(config);
+        let display = crate::references::DisplaySelection {
+            paths: &parsed.paths,
+            prefix: parsed.prefix.as_deref(),
+            files,
+            destinations: None,
+            test_features: &test_features,
+            sample_limit: parsed.sample_limit,
+            checkout_partial_files: false,
+        };
+        let rows = if kind == "references" {
+            let keep = display.source_filter(check)?;
+            self.architecture_producer_references(snapshot.pin, keep, check)?
+        } else {
+            Vec::new()
+        };
+        let native_projection = |check: &mut _| {
+            crate::rules::project_for_rules(
+                &config.into_iter().collect::<Vec<_>>(),
+                &snapshot,
+                &parsed.paths,
+                parsed.prefix.as_deref(),
+                files,
+                &test_features,
+                if kind == "explain" && arguments["groupBy"] == "declaration" {
+                    crate::references::COMPLETE_EVIDENCE
+                } else {
+                    parsed.sample_limit
+                },
+                check,
+            )
+        };
+        let native_for_apps = if parsed.apps && config.is_some() && !rows.is_empty() {
+            Some(native_projection(check)?)
+        } else {
+            None
+        };
+        let references = if rows.is_empty() {
+            native_projection(check)?
+        } else {
+            crate::references::project_display(&snapshot, &display, rows, check)?
+        };
         let apps = if kind == "prompt" {
             let candidates = crate::rules::app_candidates(&snapshot, check)?;
             Some(crate::rules::prompt_apps(config, &candidates, check)?)
@@ -1516,12 +1605,13 @@ impl EvidenceResponse {
             (false, _) => None,
             (true, Some(config)) => {
                 let base = crate::rules::prepare(config, &snapshot, &mut *check)?;
+                let native = native_for_apps.as_ref().unwrap_or(&references);
                 let interfaces =
-                    crate::rules::extract_interfaces(config, &base, &snapshot, &references, check)?;
+                    crate::rules::extract_interfaces(config, &base, &snapshot, native, check)?;
                 let evaluated = crate::rules::evaluate_prepared(
                     config,
                     &base,
-                    &references,
+                    native,
                     interfaces.as_ref(),
                     &[],
                     check,
@@ -2093,3 +2183,68 @@ thread_local! {
 #[cfg(test)]
 #[path = "architecture_read_diff_tests.rs"]
 mod diff_tests;
+
+#[cfg(all(test, feature = "test-support"))]
+#[test]
+fn producer_reference_display_does_not_change_shared_architecture_inputs() {
+    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+    let fixture = ReferenceFixture::new();
+    let response = fixture.store.evidence_response().unwrap();
+    let arguments = serde_json::json!({"expectedBasis": fixture.pin});
+    let mut check = || Ok(());
+    let configuration = response.capture_architecture_configuration(false).unwrap();
+    let core = Arc::new(
+        response
+            .architecture_core_at(fixture.pin, None, false, &mut check, &|_| {})
+            .unwrap(),
+    );
+    let context = ArchitectureContext::from_published(configuration, core, &mut check).unwrap();
+    let files = BTreeSet::from([fixture.caller.document.path.clone()]);
+    let shared = context.references(&files, &files, 5, &mut check).unwrap();
+    let display = context
+        .display_references(&response, &files, &files, 5, &mut check)
+        .unwrap();
+    let sites = |value: &serde_json::Value| {
+        value["production"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|edge| edge["sites"].as_array().unwrap())
+            .filter(|site| site["relationKind"] == "reference" && site["derivedFrom"].is_object())
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert!(sites(&shared.0).is_empty());
+    let rows = sites(&display.0);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows, sites(&display.1));
+    assert_eq!(rows[0]["target"]["syntaxId"], fixture.target.syntax_id);
+    assert!(rows[0]["callId"].is_null());
+    assert!(rows[0]["provenanceId"].is_string());
+    assert!(rows[0].get("origin").is_none());
+    for field in [
+        "unresolved",
+        "externalPackages",
+        "partialFiles",
+        "semanticDocumentStatus",
+    ] {
+        assert_eq!(display.0[field], shared.0[field], "{field}");
+    }
+    assert_eq!(
+        context.references(&files, &files, 5, &mut check).unwrap(),
+        shared
+    );
+    let selected = response
+        .architecture_response("references", &arguments, &mut check)
+        .unwrap();
+    assert_eq!(sites(&selected), rows);
+    let prompt = response
+        .architecture_response("prompt", &arguments, &mut check)
+        .unwrap();
+    assert!(sites(&prompt["references"]).is_empty());
+    let parsed = EvidenceResponse::architecture_arguments("references", &arguments).unwrap();
+    let scoped = response
+        .architecture_response_scoped("references", &arguments, &parsed, None, &mut check)
+        .unwrap();
+    assert_eq!(sites(&scoped), rows);
+}
