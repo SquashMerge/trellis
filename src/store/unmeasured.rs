@@ -262,6 +262,20 @@ impl EvidenceResponse {
         gaps: &[(i64, i64)],
     ) -> Result<DocumentRegions> {
         let ranges = ranges(recorded, length, gaps)?;
+        self.read_region_bytes(blob, vid, length, path, language, recorded, ranges)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_region_bytes<'b>(
+        &'b self,
+        blob: &mut Option<rusqlite::blob::Blob<'b>>,
+        vid: i64,
+        length: usize,
+        path: &str,
+        language: &str,
+        recorded: bool,
+        ranges: Vec<(usize, usize)>,
+    ) -> Result<DocumentRegions> {
         let handle = match blob {
             Some(handle) => {
                 handle.reopen(vid)?;
@@ -451,6 +465,169 @@ impl EvidenceResponse {
             visit(&key, &regions)?;
         }
         Ok(())
+    }
+}
+
+impl EvidenceResponse {
+    /// Probe the union of reference-relevant documents for the subjects actually retained
+    /// by the display. A single subject uses exactly the same inventory and proof read.
+    pub(super) fn mcp_reference_unmeasured(
+        &self,
+        selected: &ReadRevision,
+        producers: &str,
+        direction: crate::graph_query::GraphDirection,
+        subjects: &[&crate::native_records::Declaration],
+        scope: &super::mcp_read::McpReferenceScope<'_>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Unmeasured> {
+        use crate::{graph_query::GraphDirection, native_records::DeclarationRole};
+        let mut names = BTreeMap::<_, Vec<_>>::new();
+        let mut owners = BTreeMap::<_, Vec<_>>::new();
+        for subject in subjects {
+            check()?;
+            match direction {
+                GraphDirection::Callers => {
+                    if let Some(name) = subject.lookup_key.as_deref() {
+                        names
+                            .entry((
+                                subject.document.source_set_id.as_str(),
+                                subject.document.language.as_str(),
+                            ))
+                            .or_default()
+                            .push(Probe::Name(name));
+                    }
+                }
+                GraphDirection::Callees => {
+                    if (!scope.include_tests
+                        && subject.role == DeclarationRole::Test
+                        && scope.test_root != Some(subject.syntax_id.as_str()))
+                        || scope
+                            .owners
+                            .is_some_and(|owners| !owners.contains(&subject.syntax_id))
+                    {
+                        continue;
+                    }
+                    let mut start = subject.range.start;
+                    let mut end = subject.range.end;
+                    if let Some(range) = scope.range {
+                        start = start.max(range.start);
+                        end = end.min(range.end);
+                    }
+                    if start < end {
+                        owners
+                            .entry(subject.document.as_ref())
+                            .or_default()
+                            .push(Probe::Within(start, end));
+                    }
+                }
+            }
+        }
+        let mut unmeasured = Unmeasured::default();
+        if names.is_empty() && owners.is_empty() {
+            return Ok(unmeasured);
+        }
+        let candidates = match direction {
+            GraphDirection::Callers => scope.documents.map(|keys| keys.iter().collect::<Vec<_>>()),
+            GraphDirection::Callees => Some(owners.keys().copied().collect()),
+        };
+        let candidates = candidates
+            .map(|keys| serde_json::to_string(&keys))
+            .transpose()?;
+        let mut statement = self.db.prepare_cached(
+            "SELECT n.source_set_id,m.language,m.path,m.vid,v.byte_length,m.coverage_state,
+                    m.coverage_diagnostic,f.available,
+                    EXISTS(SELECT 1 FROM native_version_capability_gaps known WHERE known.vid=m.vid),
+                    g.start_byte,g.end_byte,proof.start_byte IS NOT NULL
+             FROM revision_documents m
+             JOIN native_revisions n ON n.id=m.revision_id
+             JOIN document_versions v ON v.vid=m.vid
+             LEFT JOIN native_version_capability_families f ON f.vid=m.vid AND f.kind='reference'
+             LEFT JOIN native_version_capability_gaps g ON g.vid=m.vid AND g.kind='reference'
+             LEFT JOIN json_each(?2) producer ON producer.key=m.language
+             LEFT JOIN semantic_coverage c ON c.revision_id=m.revision_id AND c.producer_id=producer.value
+                AND c.language=m.language AND c.path=m.path AND c.requested=1 AND c.selected=1
+                AND c.state IN ('complete','partial')
+             LEFT JOIN semantic_payloads p ON p.payload_id=c.payload_id AND p.version_id=v.id
+             LEFT JOIN semantic_reference_regions proof ON proof.payload_id=p.payload_id
+                AND proof.start_byte=g.start_byte AND proof.end_byte=g.end_byte
+                AND NOT EXISTS (
+                    SELECT 1 FROM semantic_projection_origins o
+                    WHERE o.revision_id=c.revision_id AND o.producer_id=c.producer_id
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM semantic_coverage_freshness cf
+                    WHERE cf.revision_id=c.revision_id AND cf.tuple_id=c.tuple_id AND cf.freshness<>'fresh'
+                )
+             WHERE m.revision_id=?1 AND m.coverage_selected=1
+               AND (m.coverage_state IN ('partial','failed') OR f.available IS NOT 1 OR g.vid IS NOT NULL)
+               AND (?3 IS NULL OR (m.language,m.path) IN
+                   (SELECT value->>'language',value->>'path' FROM json_each(?3)
+                    WHERE value->>'sourceSetId'=n.source_set_id))
+             ORDER BY m.path,m.language,g.start_byte,g.end_byte",
+        )?;
+        let mut rows = statement.query(params![selected.key, producers, candidates])?;
+        let mut next = rows.next()?;
+        let mut blob = None;
+        while let Some(first) = next {
+            check()?;
+            let key = crate::native_records::DocumentKey {
+                source_set_id: first.get(0)?,
+                language: first.get(1)?,
+                path: first.get(2)?,
+            };
+            let vid: i64 = first.get(3)?;
+            let length = usize::try_from(first.get::<_, i64>(4)?)?;
+            let state: String = first.get(5)?;
+            let diagnostic: Option<String> = first.get(6)?;
+            let available: Option<bool> = first.get(7)?;
+            let has_inventory: bool = first.get(8)?;
+            let recorded = available == Some(true)
+                && (state == "complete"
+                    || (has_inventory && recorded_only(&state, diagnostic.as_deref())));
+            let probes = match direction {
+                GraphDirection::Callers => {
+                    names.get(&(key.source_set_id.as_str(), key.language.as_str()))
+                }
+                GraphDirection::Callees => owners.get(&key),
+            };
+            let mut gaps = Vec::new();
+            while let Some(row) = next {
+                if row.get::<_, i64>(3)? != vid {
+                    break;
+                }
+                check()?;
+                // The published region row is the settlement seal, including Covered input,
+                // scope, exclusions and authenticated inheritance. A tuple's state alone is
+                // not a seal, and only that exact native gap is discharged by it.
+                if recorded
+                    && probes.is_some()
+                    && !row.get::<_, bool>(11)?
+                    && let Some(start) = row.get::<_, Option<i64>>(9)?
+                {
+                    gaps.push((start, row.get(10)?));
+                }
+                next = rows.next()?;
+            }
+            let Some(probes) = probes else { continue };
+            let unread = unread(diagnostic.as_deref());
+            let regions = if recorded && gaps.is_empty() && !unread {
+                continue;
+            } else {
+                ranges(recorded, length, &gaps)?
+            };
+            let mut document = self.read_region_bytes(
+                &mut blob,
+                vid,
+                length,
+                &key.path,
+                &key.language,
+                recorded,
+                regions,
+            )?;
+            document.unread = unread;
+            self.mcp_probe_any(&document, probes, &mut unmeasured)?;
+        }
+        Ok(unmeasured)
     }
 }
 
@@ -689,5 +866,138 @@ mod tests {
             first_match(b"oPen", "rust", true, Probe::Contains("OPEN")),
             Some(0)
         );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn reference_coverage_uses_the_same_selected_regions_for_single_and_grouped_probes() {
+        use crate::{
+            graph_query::GraphDirection::{Callees, Callers},
+            store::mcp_read::{McpReferenceScope, producer_reference_tests::ReferenceFixture},
+        };
+        let fixture = ReferenceFixture::split();
+        let sources = BTreeSet::from([(*fixture.caller.document).clone()]);
+        let scope = McpReferenceScope {
+            documents: Some(&sources),
+            ..Default::default()
+        };
+        let published = fixture
+            .store
+            .producer_reference_evidence_for_tests(fixture.pin, "rust-analyzer")
+            .unwrap();
+        let [covered] = published.regions.as_slice() else {
+            panic!("expected only the zero-use macro definition region to be covered");
+        };
+        let within = |pin, range| {
+            fixture
+                .relation(
+                    pin,
+                    Callees,
+                    &[&fixture.module],
+                    &McpReferenceScope {
+                        range: Some(range),
+                        ..Default::default()
+                    },
+                )
+                .unmeasured
+        };
+        let counts = |pin, direction, subjects: &[&crate::native_records::Declaration]| {
+            fixture
+                .relation(pin, direction, subjects, &scope)
+                .unmeasured
+        };
+        let expr = fixture.endpoint("expr");
+        let absent = fixture.endpoint("absent");
+        let before = counts(fixture.native_pin, Callers, &[&expr]);
+        assert_eq!(before.documents, 1);
+        assert_eq!(counts(fixture.native_pin, Callers, &[&absent]).documents, 0);
+        assert_eq!(
+            counts(fixture.native_pin, Callers, &[&absent, &expr]),
+            before
+        );
+        assert_eq!(counts(fixture.pin, Callers, &[&expr]).documents, 0);
+        assert_eq!(counts(fixture.pin, Callers, &[&absent, &expr]).documents, 0);
+        assert_eq!(
+            counts(fixture.native_pin, Callers, &[&fixture.target]).documents,
+            1
+        );
+        assert_eq!(
+            counts(fixture.pin, Callers, &[&fixture.target]).documents,
+            1,
+            "the recovered use shares its region with an independent skip"
+        );
+        assert_eq!(within(fixture.native_pin, &covered.range).documents, 1);
+        assert_eq!(within(fixture.pin, &covered.range).documents, 0);
+
+        // A reference-only region with no settlement seal. Its name could matter to
+        // `caller` but not `target`, while the enclosing owner's outgoing probe has no
+        // name or parenthesis requirement.
+        let name = fixture.caller.name_range.as_ref().unwrap();
+        fixture.edit(&format!(
+            "INSERT INTO native_version_capability_gaps(vid,kind,ordinal,start_byte,end_byte,diagnostic)
+             SELECT vid,'reference',1000,{},{},'synthetic unproved reference region'
+             FROM document_versions WHERE path='src/lib.rs'",
+            name.start, name.end,
+        ));
+        let target = counts(fixture.pin, Callers, &[&fixture.target]);
+        let caller = counts(fixture.pin, Callers, &[&fixture.caller]);
+        assert_eq!(
+            target.documents, 1,
+            "the invocation still has a reference-relevant skip"
+        );
+        assert_eq!(caller.documents, 1);
+        let grouped = counts(fixture.pin, Callers, &[&fixture.target, &fixture.caller]);
+        assert_eq!(grouped.documents, 1, "each document counts only once");
+        assert_eq!(grouped.samples, caller.samples, "the earliest match wins");
+        assert_eq!(within(fixture.pin, name).documents, 1);
+        assert_eq!(within(fixture.pin, &covered.range).documents, 0);
+
+        fixture.edit("UPDATE semantic_coverage_freshness SET freshness='possiblyStale'");
+        assert_eq!(within(fixture.pin, &covered.range).documents, 1);
+        assert_eq!(counts(fixture.pin, Callers, &[&expr]).documents, 1);
+        assert_eq!(counts(fixture.pin, Callers, &[&absent, &expr]), before);
+        assert_eq!(
+            counts(fixture.pin, Callers, &[&fixture.target]).documents,
+            1
+        );
+        assert_eq!(
+            counts(fixture.pin, Callers, &[&fixture.target, &fixture.caller]).documents,
+            1
+        );
+
+        // Removing just the reference family gaps does not remove the independent native
+        // call inventory. Conversely, an unknown family falls back to the whole document.
+        fixture.edit("DELETE FROM native_version_capability_gaps WHERE kind='reference'");
+        assert_eq!(
+            counts(fixture.pin, Callers, &[&fixture.target, &fixture.caller]).documents,
+            0
+        );
+        fixture.edit("DELETE FROM native_version_capability_families WHERE kind='reference'");
+        assert_eq!(
+            counts(fixture.pin, Callers, &[&fixture.target]).documents,
+            1
+        );
+        assert_eq!(
+            counts(fixture.pin, Callees, &[&fixture.caller]).documents,
+            1
+        );
+        assert_eq!(counts(fixture.pin, Callers, &[&absent]).documents, 0);
+        // The unread diagnostic stands for absent bytes, not the spelling in the stored
+        // placeholder. Even a name the available bytes did not contain may occur.
+        fixture.edit(&format!(
+            "UPDATE revision_documents SET coverage_diagnostic='{}' WHERE path='src/lib.rs'",
+            crate::skipped_source::Skip::NotUtf8.diagnostic(),
+        ));
+        let unread = counts(fixture.pin, Callers, &[&absent]);
+        assert_eq!(unread.documents, 1);
+        assert_eq!(
+            unread.samples,
+            [UnmeasuredPlace {
+                path: "src/lib.rs".into(),
+                line: 1
+            }]
+        );
+        assert_eq!(counts(fixture.pin, Callers, &[&absent, &expr]), unread);
+        assert_eq!(within(fixture.pin, &covered.range), unread);
     }
 }
