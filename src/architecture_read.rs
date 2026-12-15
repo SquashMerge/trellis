@@ -4,6 +4,8 @@
 //! Moved up from `store.rs` (S5, #1045). The methods are still `impl EvidenceResponse`
 //! blocks, so they run in the same read transaction and behind the same fence as before.
 //! Storage keeps the one real read, `architecture_snapshot_regions`.
+mod rust_items;
+
 use crate::architecture_core::{
     self, ArchitectureArguments, ArchitectureCore, ArchitectureProgress, ArchitectureView,
 };
@@ -257,7 +259,7 @@ impl ArchitectureContext {
             memberships.push(ArchitectureMembership {
                 app: assignment.file(&document.path),
                 layer,
-                document,
+                document: document.clone(),
             });
         }
         memberships.sort_by(|left, right| left.document.cmp(&right.document));
