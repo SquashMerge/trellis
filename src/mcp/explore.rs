@@ -111,28 +111,20 @@ pub fn defaults(kind: &str, callable: bool) -> &'static [&'static str] {
     }
 }
 
-/// The full schema describes the outer wire objects and the producer-reference additions.
+/// The full schema closes the outer wire objects and the producer-reference additions.
 /// The amendment specifies the inherited DTOs and the other tagged runtime rows.
 pub fn entry() -> Value {
     fn object(properties: Value, required: &[&str]) -> Value {
-        // A closed object with no optional fields only needs to give the count.
-        if properties
-            .as_object()
-            .is_some_and(|fields| fields.len() == required.len())
-        {
-            return json!({"type":"object","additionalProperties":false,
-                "properties":properties,"minProperties":required.len()});
-        }
         json!({"type":"object","additionalProperties":false,
             "properties":properties,"required":required})
     }
     let uint = json!({"type":"integer","minimum":0,"maximum":9007199254740991_u64});
-    let basis = json!({"type":"object","additionalProperties":false,
-        "properties":{"indexGeneration":{"type":"string"},"indexRevision":uint},
-        "required":["indexGeneration","indexRevision"]});
+    let basis = object(
+        json!({"indexGeneration":{"type":"string"},"indexRevision":uint}),
+        &["indexGeneration", "indexRevision"],
+    );
     let page = object(
-        json!({"offset":{"$ref":"#/$defs/UInt"},"nextOffset":{"type":["integer","null"]},
-            "total":{"$ref":"#/$defs/UInt"}}),
+        json!({"offset":uint,"nextOffset":{"type":["integer","null"]},"total":uint}),
         &["offset", "nextOffset", "total"],
     );
     let mut input = object(
@@ -147,63 +139,39 @@ pub fn entry() -> Value {
     );
     input["if"] = json!({"required":["offset"]});
     input["then"] = json!({"required":["aspects"],"properties":{"aspects":{"maxItems":1}}});
+    // #1684: producer references in declaration callers/callees. Every section types its
+    // reference rows, coverage and proofs with the standalone tools' DTOs. A declaration's
+    // callers/callees always carry coverage and proofs, even on an empty or terminal page;
+    // an endpoint's HTTP callers never carry either. The resolved target's kind, not the
+    // page's rows or optional native metadata, tells the two apart.
     let reference_tag = json!({"required":["type"],"properties":{"type":{"const":"references"}}});
-    let declaration_calls = json!({"anyOf":[
-        {"required":["meta"],"properties":{"meta":{"required":["native"],"properties":{
-            "native":{"type":"object","required":["kind"],"properties":{"kind":{"const":"calls"}}}
-        }}}},
-        {"required":["rows"],"properties":{"rows":{"contains":reference_tag}}}
-    ]});
-    let reference_item = json!({"type":"object","additionalProperties":false,
-        "patternProperties":{
-            r"^(document|targetDocument)(?![\s\S])":{"$ref":"#/$defs/Document"},
-            r"^(provenanceId|revisionId)(?![\s\S])":{"$ref":"#/$defs/Text"}
-        },
-        "properties":{
-            "range":{"$ref":"#/$defs/Range"},
-            "targetSyntaxId":{"$ref":"#/$defs/Sid"},
-            "ownerSyntaxId":{"anyOf":[{"$ref":"#/$defs/Sid"},{"type":"null"}]},
-            "origin":{"enum":["trellisRun","ownerPickup"]},
-            "roles":{"type":"array","items":{"enum":super::catalog::REFERENCE_ROLES}},
-            "projection":{"type":["object","null"],"required":[
-                "currentPin","semanticBasisPin","basisNativeRevisionId","semanticStatus"],"maxProperties":4}
-        },
-        "required":["document","revisionId","range","targetDocument","targetSyntaxId",
-            "ownerSyntaxId","roles","provenanceId","projection"]});
-    let reference_proof = json!({"type":"object","additionalProperties":false,"minProperties":9,
-    "patternProperties":{r"^(id|producerId|revisionId)(?![\s\S])":{"$ref":"#/$defs/Text"}},
-    "properties":{
-        "document":{"$ref":"#/$defs/Document"},"contentHash":{"$ref":"#/$defs/Hash"},
-        "evidenceKind":{"const":"semanticReference"},
-        "freshness":{"enum":["fresh","possiblyStale","stale"]},
-        "basis":{"type":"object","required":["producerId","producerVersion","producerHash","artifactHash",
-            "language","sourceSetId","revisionId","sourceManifestHash","toolchainHash","configHash",
-            "dependencyHash","lookupDependencies"],"maxProperties":12,
-            "patternProperties":{"Hash$":{"$ref":"#/$defs/Hash"}},
-            "properties":{"lookupDependencies":{"type":"array","items":{"type":"string"}}}},
-        "derivedFrom":{"type":"object","additionalProperties":false,"minProperties":3,"properties":{
-            "factDigest":{"$ref":"#/$defs/Hash"},
-            "provenanceId":{"$ref":"#/$defs/Text"},"recordKind":{"const":"occurrence"}}}
-    }});
-    let data = object(
-        json!({"resolved":{"type":["object","null"]},
+    let calls = json!({"properties":{"aspect":{"enum":["callers","callees"]}}});
+    let call_meta = json!({"required":["meta"],
+        "properties":{"meta":{"required":["referenceCoverage","referenceProvenance"]}}});
+    let http_callers = json!({"properties":{
+        "rows":{"not":{"contains":reference_tag}},
+        "meta":{"properties":{"referenceCoverage":false,"referenceProvenance":false}}}});
+    let mut data = object(
+        json!({"resolved":{"type":["object","null"],"required":["kind"],"properties":{"kind":{"enum":KINDS}}},
             "candidates":{"type":"array","items":{"type":"object"}},
-            "sections":{"type":"array",
-                "description":"In compact sections, omitted row fields and document or identity key fields take their value from the section's meta.defaults.",
-                "items":{"type":"object",
+            "sections":{"type":"array","items":{"type":"object",
                 "properties":{
                     "rows":{"type":"array","items":{"type":"object","if":reference_tag,
-                        "then":object(json!({"type":{},"row":{"$ref":"#/$defs/ReferenceItem"}}), &["row"])}},
-                    "meta":{"type":"object","properties":{"referenceCoverage":super::catalog::reference_coverage_schema(),
-                        "referenceProvenance":{"type":"array","items":reference_proof}}}
+                        "then":object(json!({"type":{},"row":{"$ref":"#/$defs/ReferenceItem"}}), &["type","row"])}},
+                    "meta":{"type":"object","properties":{
+                        "referenceCoverage":{"$ref":"#/$defs/ReferenceCoverage"},
+                        "referenceProvenance":{"type":"array","items":{"$ref":"#/$defs/ReferenceProof"}}}}
                 },
-                "if":declaration_calls,
-                "then":{"required":["aspect","meta"],"properties":{"aspect":{"enum":["callers","callees"]},
-                    "meta":{"required":["referenceCoverage","referenceProvenance"]}}},
-                "else":{"properties":{"meta":{"properties":{"referenceCoverage":false}}}}}},
+                "if":calls,"else":{"properties":{"meta":{"properties":{"referenceCoverage":false}}}}},
+                "description":"In a compact section, a row (or a document or identity key in it) leaves out a field equal to its value in the section's meta.defaults; read the field from there."},
             "omitted":{"type":"array","items":{"type":"object"}},"page":page}),
         &["resolved", "candidates", "sections", "omitted", "page"],
     );
+    data["if"] = json!({"properties":{"resolved":{"type":"object","properties":{"kind":{"const":"endpoint"}}}}});
+    data["then"] = json!({"properties":{"sections":{"items":{
+        "if":{"properties":{"aspect":{"const":"callers"}}},"then":http_callers,
+        "else":{"if":calls,"then":call_meta}}}}});
+    data["else"] = json!({"properties":{"sections":{"items":{"if":calls,"then":call_meta}}}});
     let success = object(
         json!({"schemaVersion":{"const":1},"requestId":{},"workspace":{"type":"string"},
             "catchingUp":{"type":"boolean"},"basis":{"$ref":"#/$defs/Basis"},"data":data,
@@ -229,53 +197,34 @@ pub fn entry() -> Value {
         .into_iter()
         .find(|entry| entry["name"] == "trellis_rules_check")
         .expect("rules check entry");
-    let defs = &rules_check["outputSchema"]["$defs"];
-    let mut closure = serde_json::Map::new();
-    let mut failure = defs["Failure"].clone();
-    // The inherited failure details have their own wire contract. Keep their
-    // object/array boundaries here, rather than repeat their nested DTOs.
-    let error_fields = &mut failure["properties"]["error"]["properties"];
-    error_fields["attemptedWorkspace"] = json!({"type":"object","required":["kind"]});
-    error_fields["diagnostic"] = json!({"type":"object"});
-    error_fields["progress"] = json!({"type":["object","null"]});
-    let mut pending = Vec::new();
-    closure.insert("Failure".into(), failure);
-    pending.extend(["Basis", "UInt", "Text", "Hash", "RequestId"].map(str::to_owned));
-    while let Some(name) = pending.pop() {
-        if closure.contains_key(&name) {
-            continue;
-        }
-        let definition = defs[&name].clone();
-        let text = definition.to_string();
-        pending.extend(
-            text.match_indices("#/$defs/")
-                .map(|(at, prefix)| &text[at + prefix.len()..])
-                .map(|rest| rest[..rest.find('"').unwrap_or(rest.len())].to_owned()),
-        );
-        closure.insert(name, definition);
+    let defs = rules_check["outputSchema"]["$defs"]
+        .as_object()
+        .expect("rules check definitions");
+    let mut closure = super::catalog::definition_closure(defs, ["Failure"]);
+    for (name, definition) in super::catalog::reference_definitions() {
+        let shared = closure.entry(name.clone()).or_insert(definition.clone());
+        assert_eq!(*shared, definition, "{name} differs between tools");
     }
-    closure.insert("ReferenceItem".into(), reference_item);
-    closure.insert("Sid".into(), defs["SyntaxId"].clone());
-    closure.insert(
-        "Document".into(),
-        json!({"type":"object","required":["path","sourceSetId","language"],
-        "maxProperties":3,"patternProperties":{".":{"type":"string","minLength":1}}}),
-    );
-    closure.insert("Range".into(), defs["Range"].clone());
     let failure = closure.get_mut("Failure").expect("failure schema");
     let error = &mut failure["properties"]["error"]["properties"];
     error["code"]["enum"]
         .as_array_mut()
         .expect("failure codes")
         .push(json!("unsupported_target"));
+    let selector = |kinds: &[&str]| {
+        object(
+            json!({"kind":{"enum":kinds},"target":{"type":"string","minLength":1}}),
+            &["kind", "target"],
+        )
+    };
     error["acceptedKinds"] = json!({"const":KINDS});
     error["attemptedKind"] = json!({"enum":KINDS});
     error["candidates"] = json!({"type":"array","maxItems":lookup_failure::SUGGESTIONS,
-        "items":{"type":"object","required":["kind","target"]}});
-    error["alternative"] = json!({"type":"object","required":["kind","target"]});
+        "items":selector(&["symbol","file","layer"])});
+    error["alternative"] = selector(&["directory"]);
     error["tool"] = json!({"enum":["trellis_rules_check","trellis_rules_explain"]});
     json!({"name":NAME,
-        "description":"Explore an indexed target or Rust path. Full detail adds native proofs. `offset` needs one aspect. Callers/callees page calls then producer references.",
+        "description":"Resolve one literal indexed `target` (or Rust path `a::b::f`) and read its sections. Compact by default; `detail:\"full\"` adds proofs. An ambiguous target returns candidates; `offset` needs one explicit aspect. Caller rows' `callerLookupKey` is a target.",
         "inputSchema":input,"outputSchema":{"type":"object","$defs":closure,
             "oneOf":[success,{"$ref":"#/$defs/Failure"}]},
         "annotations":{"destructiveHint":false,"idempotentHint":true,

@@ -11,6 +11,88 @@ use trellis::{
     store::topology::{TopologyRoots, WorkspaceIdentity},
 };
 
+#[test]
+fn explore_full_schema_retains_typed_failures_and_lookup_selectors() {
+    use trellis::mcp::catalog::{OutputSchemas, advertised};
+    let tools = advertised(OutputSchemas::Full, ToolSet::Explore);
+    let schema = &tools[0]["outputSchema"];
+    let envelope = |code: &str, details: Value| {
+        let mut error = json!({"code":code,"message":"failed","retryable":false,
+            "currentBasis":null,"currentContentHash":null});
+        error
+            .as_object_mut()
+            .unwrap()
+            .extend(details.as_object().unwrap().clone());
+        json!({"schemaVersion":1,"requestId":"failure","error":error})
+    };
+    let cases = [
+        (
+            envelope(
+                "workspace_selection_failed",
+                json!({"attemptedWorkspace":{"kind":"invalid_type","jsonType":"array"}}),
+            ),
+            vec![
+                ("/attemptedWorkspace/kind", json!("invented")),
+                ("/attemptedWorkspace/jsonType", json!("path")),
+                ("/attemptedWorkspace", json!({"kind":"path","extra":true})),
+            ],
+        ),
+        (
+            envelope(
+                "invalid_rules",
+                json!({"diagnostic":{"code":"invalid_rules","kind":"toml","path":".trellis/rules.toml",
+                    "range":{"start":0,"end":1},"line":1,"column":1,"attribution":"token","message":"bad rule"}}),
+            ),
+            vec![("/diagnostic", json!({})), ("/diagnostic/line", json!(-1))],
+        ),
+        (
+            envelope(
+                "building",
+                json!({"retryable":true,"currentBasis":{"indexGeneration":"123e4567-e89b-42d3-a456-426614174000","indexRevision":7},
+                    "retryAfterMs":250,"progress":{"phase":"reading","completed":1,"total":2}}),
+            ),
+            vec![("/progress", json!({})), ("/progress/total", json!("two"))],
+        ),
+        (
+            envelope(
+                "unsupported_target",
+                json!({"candidates":[{"kind":"symbol","target":"lookup"}],
+                    "alternative":{"kind":"directory","target":"src"}}),
+            ),
+            vec![
+                ("/candidates/0/kind", json!("directory")),
+                ("/candidates/0/target", json!(false)),
+                (
+                    "/candidates/0",
+                    json!({"kind":"file","target":"src/lib.rs","extra":true}),
+                ),
+                ("/alternative/kind", json!("file")),
+                ("/alternative/target", json!("")),
+                (
+                    "/alternative",
+                    json!({"kind":"directory","target":"src","extra":true}),
+                ),
+            ],
+        ),
+    ];
+    let checks: Vec<_> = cases
+        .into_iter()
+        .map(|(answer, mutations)| {
+            let invalid: serde_json::Map<_, _> = mutations
+                .into_iter()
+                .map(|(path, value)| {
+                    let mut bad = answer.clone();
+                    *bad["error"].pointer_mut(path).unwrap() = value;
+                    (path.to_owned(), bad)
+                })
+                .collect();
+            json!({"name":"trellis_explore","structuredContent":answer,
+                "fullSchema":schema,"invalidVariants":invalid})
+        })
+        .collect();
+    crate::mcp_protocol::validate_structured_content(&checks);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_reference_only_sections_keep_page_local_proof_in_both_modes() {
     use crate::graph_query_store::ReferenceCheckout;
@@ -51,8 +133,31 @@ async fn explore_reference_only_sections_keep_page_local_proof_in_both_modes() {
                 ),
                 ("/meta/referenceProvenance/0/basis", json!({})),
                 ("/meta/referenceProvenance/0/document", json!({})),
+                (
+                    "/meta/referenceProvenance/0/basis/producerHash",
+                    json!("not a hash"),
+                ),
+                (
+                    "/meta/referenceProvenance/0/basis/language",
+                    json!("invented"),
+                ),
+                (
+                    "/meta/referenceProvenance/0/document/language",
+                    json!("invented"),
+                ),
+                (
+                    "/meta/referenceProvenance/0/document/path",
+                    json!("../escape.rs"),
+                ),
                 ("/rows/0/row/range", json!({"start":1})),
                 ("/rows/0/row/projection", json!({})),
+                (
+                    "/rows/0/row/projection",
+                    json!({
+                        "currentPin":true,"semanticBasisPin":false,
+                        "basisNativeRevisionId":false,"semanticStatus":true
+                    }),
+                ),
                 ("/rows/0/row/roles", json!(["call"])),
             ] {
                 let mut bad = answer.clone();
@@ -85,20 +190,19 @@ async fn explore_reference_only_sections_keep_page_local_proof_in_both_modes() {
             assert_eq!(page["rows"], json!([]));
             assert_eq!(page["meta"]["referenceProvenance"], json!([]));
             let mut no_metadata = terminal.clone();
-            no_metadata["data"]["sections"][0]["meta"]
+            let meta = no_metadata["data"]["sections"][0]["meta"]
                 .as_object_mut()
-                .unwrap()
-                .remove("referenceCoverage");
+                .unwrap();
+            for key in ["native", "referenceCoverage", "referenceProvenance"] {
+                meta.remove(key);
+            }
             pairs.push(json!({"name":"trellis_explore","structuredContent":terminal,
-                "fullSchema":full,"invalidVariants":{"terminal page without reference coverage":no_metadata}}));
+                "fullSchema":full,"invalidVariants":{"terminal page without native or reference metadata":no_metadata}}));
         }
         for (target, view) in [("src/lib.rs", "out"), ("src/endpoint.rs", "in")] {
             let answer = session.explore(json!({"schemaVersion":1,"target":target,
                 "kind":"file","aspects":["references"],"detail":detail}));
             success(&answer);
-            pairs.push(
-                json!({"name":"trellis_explore","structuredContent":answer,"fullSchema":full}),
-            );
             let page = section(&answer, "references");
             let edge = rows(page, "reference_production")
                 .into_iter()
@@ -110,6 +214,11 @@ async fn explore_reference_only_sections_keep_page_local_proof_in_both_modes() {
                 site["provenanceId"],
                 page["meta"]["referenceProvenance"][0]["id"]
             );
+            let mut invalid = answer.clone();
+            invalid["data"]["sections"][0]["meta"]["referenceProvenance"][0]["derivedFrom"]["recordKind"] =
+                json!("relationship");
+            pairs.push(json!({"name":"trellis_explore","structuredContent":answer,
+                "fullSchema":full,"invalidVariants":{"non-occurrence architecture proof":invalid}}));
         }
     }
     crate::mcp_protocol::validate_structured_content(&pairs);
@@ -285,8 +394,47 @@ pub fn target() {}
             let endpoint = session.explore(json!({"schemaVersion":1,"kind":"endpoint",
                 "target":"GET /api/checkouts/{root_key}/inner","aspects":["callers","callees"],"detail":detail}));
             success(&endpoint);
+            let caller_index = endpoint["data"]["sections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|page| page["aspect"] == "callers")
+                .unwrap();
+            let mut invalid = serde_json::Map::new();
+            for (key, value) in [
+                ("referenceCoverage", json!({"gapDocuments":0})),
+                ("referenceProvenance", json!([])),
+            ] {
+                let mut bad = endpoint.clone();
+                bad["data"]["sections"][caller_index]["meta"][key] = value;
+                invalid.insert(format!("HTTP callers with {key}"), bad);
+            }
+            let mut bad = endpoint.clone();
+            bad["data"]["sections"][caller_index]["rows"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type":"references","row":{}}));
+            invalid.insert("HTTP callers with a reference row".into(), bad);
+            // The handler's callees are a declaration's callees: coverage and proofs stay
+            // required, whatever the page's rows and native metadata.
+            let callee_index = endpoint["data"]["sections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|page| page["aspect"] == "callees")
+                .unwrap();
+            for key in ["referenceCoverage", "referenceProvenance"] {
+                let mut bad = endpoint.clone();
+                let meta = bad["data"]["sections"][callee_index]["meta"]
+                    .as_object_mut()
+                    .unwrap();
+                meta.remove("native");
+                meta.remove(key);
+                invalid.insert(format!("handler callees without {key}"), bad);
+            }
             pairs.push(
-                json!({"name":"trellis_explore","structuredContent":endpoint,"fullSchema":schema}),
+                json!({"name":"trellis_explore","structuredContent":endpoint,
+                "fullSchema":schema,"invalidVariants":invalid}),
             );
             let callers = section(&endpoint, "callers");
             assert!(callers["meta"].get("referenceCoverage").is_none());
