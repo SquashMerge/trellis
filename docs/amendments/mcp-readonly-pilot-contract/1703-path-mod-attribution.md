@@ -3,7 +3,7 @@
 - **Issue:** [#1703](https://github.com/SquashMerge/trellis/issues/1703)
 - **Owner ruling:** the owner ruled in [#1703](https://github.com/SquashMerge/trellis/issues/1703) on 2026-12-14 that grouped explain attributes a Rust `#[path]` module site to its `mod` declaration, consistently with the evidence `owner`
 - **Date:** 2026-12-14
-- **Ratification:** proposed
+- **Ratification:** Ratified by the supervisor on 2026-12-15 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's #1703 ruling (2026-12-14), grouping a Rust `#[path]` module site under its `mod` declaration consistently with the evidence `owner`, with the attribute's published range and lines unchanged, as confirmed in the supervisor's and Prime's source reviews.
 - **Amends:** [Group explanation references by declaration (#990)](990-explain-group-by-declaration.md#group-explanation-references-by-declaration)
 
 `toolVersion` is **67** (previously 66, #1674 by #1693). The catalog text and schemas
