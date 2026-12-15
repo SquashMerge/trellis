@@ -75,6 +75,8 @@ name or a package name as the first segment is not followed. Resolving a module 
 needs the core, so an explicit `kind:"symbol"` with a module-path literal captures the
 configuration strictly and waits for the core as an unrestricted lookup does.
 
+*Proposed amendment [#1712: Explore follows Rust `pub use` re-exports](1712-follow-rust-reexports.md#re-exports) follows a module's named `pub` and `pub(crate)` re-exports as the final segment, through the references core's bounded chains.*
+
 ## Caller lookup keys
 
 In a compact `incoming_call` row, `callerLookupKey` replaces `callerDisplayKey`. It is

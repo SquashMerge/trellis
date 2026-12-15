@@ -21,6 +21,7 @@ mod explore_module_paths;
 mod explore_oracle;
 mod explore_paging;
 mod explore_parity;
+mod explore_reexports;
 mod explore_replay;
 mod explore_resolution;
 mod explore_row_bytes;

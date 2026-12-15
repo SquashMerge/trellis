@@ -354,6 +354,9 @@ struct SourceReferences {
     coverage: BTreeMap<(bool, Vec<String>), SiteCoverage>,
     mapped: usize,
     semantic: usize,
+    /// A Rust module's named `pub` and `pub(crate)` re-exports (#1712), by the key each
+    /// spells below this file, from its import site's structural resolution.
+    reexports: BTreeMap<String, Reexport>,
 }
 #[cfg(all(test, feature = "test-support"))]
 impl ReferenceBase {
@@ -602,6 +605,34 @@ struct SiteResolution {
     /// For a Rust site that reaches an external package, the path it names below the
     /// package root (#1270).
     item: Option<ItemPath>,
+    /// For a Rust module's named `pub` or `pub(crate)` import, what it re-exports (#1712).
+    reexport: Option<ReexportSite>,
+}
+/// A Rust module's named `pub` or `pub(crate)` import (#1712), as its own site's resolution
+/// proved it: the key it spells below its file (`B`, or `inline::B` inside inline modules)
+/// and what that binds.
+struct ReexportSite {
+    suffix: String,
+    resolution: ReexportResolution,
+}
+enum ReexportResolution {
+    /// Every declaration the import binds, in either namespace, by document and syntax ID,
+    /// all in the importing crate.
+    Proved(BTreeSet<(usize, String)>),
+    /// Unknown after the resolver stopped at its [`FOLLOW`] bound.
+    Bounded,
+    /// Unknown for any other reason, or reaching another crate: not followed.
+    Unproved,
+}
+/// What a Rust module's named `pub` or `pub(crate)` re-export binds (#1712), by the key it
+/// spells below its file. One that the resolver could not prove for any reason but its
+/// chain bound is not kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Reexport {
+    /// The declarations, by document and syntax ID.
+    Proved(BTreeSet<(DocumentKey, String)>),
+    /// The chain passed the resolver's bound: a lookup it could answer refuses.
+    Bounded,
 }
 impl SiteResolution {
     fn unknown(reason: &'static str) -> Self {
@@ -1899,6 +1930,7 @@ fn file_references<'a>(
         coverage: BTreeMap::new(),
         mapped: 0,
         semantic: 0,
+        reexports: BTreeMap::new(),
     };
     let mut source_packages = SourcePackageDescriptors::new();
     // Whether a site carries semantic metadata, which a later core rebases (#1310).
@@ -1939,6 +1971,13 @@ fn file_references<'a>(
         incremental::resolution_endpoints(&mut endpoints, &charged);
         charge.glob = charged.glob.take();
         plan.push(read, charge)?;
+        if let Some(reexport) = charged
+            .structural
+            .as_mut()
+            .and_then(|resolution| resolution.reexport.take())
+        {
+            record_reexport(&mut found, reexport, docs, check)?;
+        }
         let Some((resolution, semantic)) = charged.effective(source) else {
             continue;
         };
@@ -2016,6 +2055,42 @@ fn file_references<'a>(
             eligibility,
         },
     })
+}
+
+/// A Rust module's re-export into its source's (#1712): two imports of one key in either
+/// namespace join, and a chain past its bound is kept over anything proved.
+fn record_reexport(
+    found: &mut SourceReferences,
+    reexport: ReexportSite,
+    docs: &[&DocumentInput],
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let ReexportSite { suffix, resolution } = reexport;
+    let resolution = match resolution {
+        ReexportResolution::Unproved => return Ok(()),
+        ReexportResolution::Bounded => Reexport::Bounded,
+        ReexportResolution::Proved(declarations) => {
+            let mut proved = BTreeSet::new();
+            for (document, sid) in declarations {
+                check()?;
+                proved.insert((docs[document].key.clone(), sid));
+            }
+            Reexport::Proved(proved)
+        }
+    };
+    match found.reexports.entry(suffix) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(resolution);
+        }
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+            match (entry.get_mut(), resolution) {
+                (Reexport::Proved(old), Reexport::Proved(new)) => old.extend(new),
+                (old, Reexport::Bounded) => *old = Reexport::Bounded,
+                (Reexport::Bounded, Reexport::Proved(_)) => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The Cargo `path` dependency sites of a crate root (#1271): one structural `import` site

@@ -1,0 +1,69 @@
+# Amendment (#1712): Explore follows Rust `pub use` re-exports
+
+- **Issue:** [#1712](https://github.com/SquashMerge/trellis/issues/1712)
+- **Owner ruling:** [#1712](https://github.com/SquashMerge/trellis/issues/1712) approves, on 2026-12-15, resolving a Rust module path through `pub use` re-exports with the references core's bounded import and re-export chains, exact cardinality, a typed refusal past the bound and no lexical fallback; `#[path]` modules, `extern crate` and package-name first segments stay out.
+- **Date:** 2026-12-15
+- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Amends:** [#1671 Rust module paths](1671-lookup-text-module-paths.md#rust-module-paths)
+
+This supersedes #1671's "a re-export … is not followed" for the re-exports below. Where
+[#1702's re-exported module paths](https://github.com/SquashMerge/trellis/issues/1702)
+says such a path stays a miss, this amendment supersedes that too. Everything else in
+#1671, #1679 and #1702 is unchanged. `toolVersion`, the tool descriptions and the output
+shapes do not change.
+
+## Re-exports
+
+The final segment of a Rust module path can also name an item through a re-export. When
+the segments before it reach a proved module (#1671: a file, or an inline `mod` in one),
+and that module has a named `pub` or `pub(crate)` `use` that binds the final segment, the
+path names whatever that import binds. This works for `pub use a::B;`, for a renamed
+`pub use a::B as C;` (it binds `C`, not `B`), and for each leaf of a `use` list. Only the
+name the import binds counts: through `pub use a::B as C`, the path `m::B` names nothing.
+
+An import's target is what the references core's structural Rust resolution proved for
+that import's own site. That resolution follows bounded import and re-export chains: a
+named import in the target module, a glob there, `crate::`, `self::` and `super::`
+paths, up to 4 hops. Its existing work budget is charged for it. Explore does no
+resolution of its own and no lexical guess. A two-hop chain
+(`semantic_batch::RetainedStageContinuation` through `retained` to `continuation`)
+resolves like a one-hop one.
+
+The proved declarations join the literal, module-path and associated-item matches
+before cardinality. One target resolves. Several, such as a struct and a function of
+one name re-exported from two modules, return candidates only. None is `not_found` with
+#1639's suggestions.
+
+## The chain bound
+
+If the resolver stops at its 4-hop bound while resolving such an import, and the import
+stays unproved, the re-export is past the chain bound. If the lookup then has no other
+target, it fails `bounded_work` ("Explore Rust re-export chain"), never with a partial
+answer. If it has another target, that answer stands: a re-export that the bound left
+unproved never turns a lookup that resolved before this amendment into a failure.
+
+## Not followed
+
+These are still not followed, so on their own they are `not_found` with #1639's
+suggestions:
+
+- a private `use`;
+- a `use` with restricted visibility (`pub(super)`, `pub(in path)`) or a `cfg` gate;
+- a glob `pub use a::*;`, which re-exports a set of names rather than one;
+- a `use` in a function body or other block, or in an inline module some block holds;
+- a re-export the resolver can't prove for another reason (macros, ambiguity, a
+  `#[path]` module on the way);
+- a re-export of another crate's item, whether through a package path, an
+  `extern crate` or another workspace member;
+- a re-export as an intermediate segment (`m::alias::Item` through `pub use inner as
+  alias`), and as the type segment of #1679's `Type::item`;
+- a package name or an `extern crate` name as the literal's first segment.
+
+A site whose current resolution comes only from a historical semantic projection has no
+structural resolution, so its re-export is not followed until that source is current.
+
+On Trellis's own tree, `semantic_batch::RetainedStageContinuation` stays a miss. Its
+second hop is `#[path = "retained_continuation.rs"] mod continuation;` in
+`src/semantic_batch/retained.rs`. #1702's defining-key label on its suggestion still
+names `src/semantic_batch/retained_continuation.rs::RetainedStageContinuation`, which
+resolves.

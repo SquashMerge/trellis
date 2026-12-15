@@ -863,6 +863,51 @@ impl ReferenceBase {
     pub(crate) fn rust_crates(&self) -> &Arc<super::RustCrates> {
         &self.rust_crates
     }
+
+    /// What the derived keys of a Rust module path name through re-exports (#1712): `keys`
+    /// by document path, as [`super::RustCrates::module_path_keys`] derives them. For each
+    /// Rust source at such a path, every re-export whose key below its file is one of them:
+    /// its proved declarations, by document, and whether any is past its chain bound.
+    pub(crate) fn rust_reexports(
+        &self,
+        keys: &BTreeMap<String, BTreeSet<String>>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<(BTreeMap<DocumentKey, BTreeSet<String>>, bool)> {
+        let mut proved: BTreeMap<DocumentKey, BTreeSet<String>> = BTreeMap::new();
+        let mut bounded = false;
+        for (identity, source) in self.identities.iter().zip(&self.sources) {
+            check()?;
+            let (Some(source), Some(keys)) = (source, keys.get(&identity.path)) else {
+                continue;
+            };
+            if identity.language != "rust" || source.reexports.is_empty() {
+                continue;
+            }
+            for key in keys {
+                check()?;
+                let Some(suffix) = key
+                    .strip_prefix(identity.path.as_str())
+                    .and_then(|rest| rest.strip_prefix("::"))
+                else {
+                    continue;
+                };
+                match source.reexports.get(suffix) {
+                    Some(Reexport::Proved(declarations)) => {
+                        for (document, sid) in declarations {
+                            check()?;
+                            proved
+                                .entry(document.clone())
+                                .or_default()
+                                .insert(sid.clone());
+                        }
+                    }
+                    Some(Reexport::Bounded) => bounded = true,
+                    None => {}
+                }
+            }
+        }
+        Ok((proved, bounded))
+    }
     pub(crate) fn rust_catalog_digest(&self) -> [u8; 32] {
         self.rust_catalog_digest
     }
