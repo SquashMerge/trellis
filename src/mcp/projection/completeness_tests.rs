@@ -16,6 +16,7 @@ fn incoming_page(
     let found = read
         .mcp_incoming_excluding_bound_elsewhere(
             &root.syntax_id,
+            0,
             limit,
             Some(fixture.pin),
             Some(PRODUCER),
@@ -65,8 +66,10 @@ fn outgoing_page_with(
     let found = read
         .mcp_outgoing_with_lines_excluding(
             &root.syntax_id,
+            0,
             50,
             omit_external.then_some(Some(PRODUCER)),
+            None,
             Some(fixture.pin),
             &std::time::Instant::now,
             deadline,
@@ -280,6 +283,7 @@ fn a_javascript_unicode_escape_could_spell_the_name() {
     let found = read
         .mcp_incoming_excluding_bound_elsewhere(
             &root.syntax_id,
+            0,
             50,
             Some(pin),
             None,
@@ -683,6 +687,7 @@ fn native_incoming(
     let found = read
         .mcp_incoming_excluding_bound_elsewhere(
             &root.syntax_id,
+            0,
             50,
             Some(pin),
             None,
@@ -822,6 +827,315 @@ fn a_left_out_external_call_counts_unless_its_binding_proves_it() {
                 assert_eq!(page["data"]["calls"].as_array().unwrap().len(), 1, "{page}");
                 assert_eq!(completeness["boundSites"], u64::from(!stale), "{page}");
             }
+        }
+    }
+}
+
+/// #1701: a call graph's answer from `arguments` over `root`, read lean or whole, with the
+/// reader's unmeasured probe, its stable node keys and both projections, and the semantic
+/// tuple reads it made.
+struct GraphRun {
+    answer: crate::graph_query::GraphAnswer,
+    full: Value,
+    compact: Value,
+    reads: std::collections::BTreeMap<crate::graph_read::SemanticRead, usize>,
+}
+
+fn graph_run(
+    fixture: &PublishedFixture,
+    root: (&str, &str),
+    extra: Value,
+    lean: Option<bool>,
+) -> GraphRun {
+    let read = fixture.store.evidence_response().unwrap();
+    let root = fixture.declaration(root.0, root.1);
+    let mut arguments = json!({"schemaVersion":1,"symbolId":root.syntax_id,
+        "semanticProducerId":PRODUCER});
+    for (key, value) in extra.as_object().unwrap() {
+        arguments[key] = value.clone();
+    }
+    let direction = if arguments["direction"] == "callers" {
+        crate::graph_query::GraphDirection::Callers
+    } else {
+        crate::graph_query::GraphDirection::Callees
+    };
+    let query = crate::mcp::tools::call_graph_query(&arguments);
+    crate::graph_read::take_semantic_reads();
+    let mut answer = match lean {
+        Some(lean) => {
+            read.graph_query_reading(&query, direction, Some(fixture.pin), &mut || Ok(()), lean)
+        }
+        None => read.graph_query_directed(&query, direction, Some(fixture.pin), &mut || Ok(())),
+    }
+    .unwrap();
+    let reads = crate::graph_read::take_semantic_reads();
+    let result = answer.outcome.as_ref().unwrap();
+    let unmeasured = read
+        .mcp_graph_unmeasured(result, answer.basis, &mut || Ok(()))
+        .unwrap();
+    let keys = read
+        .mcp_stable_lookup_keys(
+            result.nodes.iter().map(|node| &node.declaration),
+            answer.basis,
+        )
+        .unwrap();
+    let mut page = |compact: bool| {
+        let page = call_graph(
+            &json!(1),
+            &mut answer,
+            &unmeasured,
+            None,
+            &keys,
+            &Default::default(),
+            compact,
+            std::path::Path::new("/workspace"),
+            false,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        super::size_tests::assert_catalog_valid("trellis_call_graph", &[&page]);
+        page
+    };
+    let (full, compact) = (page(false), page(true));
+    GraphRun {
+        answer,
+        full,
+        compact,
+        reads,
+    }
+}
+
+/// #1701: a caller graph reads its documents lean: their coverage, each proven site's own
+/// call evidence and each returned node's declaration-fact proofs, never a document's whole
+/// semantic tuple. Its answer, its byte-fitted prefixes and both projections are exactly the
+/// whole-document reading's. The read counts are the regression guard: one coverage read per
+/// document, one call read per name-matched site and one declaration read per returned node.
+#[test]
+fn a_caller_graph_reads_documents_lean_with_identical_answers() {
+    use crate::graph_read::SemanticRead::*;
+    let fixture = PublishedFixture::new(
+        &[
+            (
+                "defs/target.rs",
+                "fn Target() {}\nfn Near() { Target(); }\n",
+            ),
+            (
+                "src/a.rs",
+                "fn A1() { Target(); Target(); }\nfn A2() { Target(); }\n",
+            ),
+            ("src/b.rs", "fn B() { A1(); A2(); Target(); }\n"),
+            ("src/c.rs", "fn C() { Target(); A1(); }\n"),
+            ("tests/t.rs", "#[test]\nfn t() { A2(); Target(); }\n"),
+        ],
+        &[
+            ("defs/target.rs", "defs/target.rs"),
+            ("src/a.rs", "defs/target.rs"),
+            ("tests/t.rs", "defs/target.rs"),
+        ],
+    );
+    for extra in [
+        json!({"direction":"callers"}),
+        json!({"direction":"callers","depth":1}),
+        json!({"direction":"callers","depth":3,"includeTests":true}),
+        json!({"direction":"callers","maxCalls":2}),
+    ] {
+        let whole = graph_run(
+            &fixture,
+            ("defs/target.rs", "Target"),
+            extra.clone(),
+            Some(false),
+        );
+        let lean = graph_run(&fixture, ("defs/target.rs", "Target"), extra.clone(), None);
+        let (whole_result, lean_result) = (
+            whole.answer.outcome.as_ref().unwrap(),
+            lean.answer.outcome.as_ref().unwrap(),
+        );
+        assert_eq!(lean_result, whole_result, "{extra}");
+        assert_eq!(lean.full, whole.full, "{extra}");
+        assert_eq!(lean.compact, whole.compact, "{extra}");
+        for edges in 0..whole_result.edges.len() {
+            assert_eq!(
+                lean.answer.prefix(edges).unwrap(),
+                whole.answer.prefix(edges).unwrap(),
+                "{extra} prefix {edges}"
+            );
+        }
+        let documents = lean.answer.facts.documents.len();
+        let nodes = lean_result.nodes.len();
+        assert_eq!(lean.reads.get(&Whole), None, "{extra}: {:?}", lean.reads);
+        assert_eq!(lean.reads.get(&Coverage), Some(&documents), "{extra}");
+        assert_eq!(lean.reads.get(&Declaration), Some(&nodes), "{extra}");
+        assert_eq!(
+            lean.reads.get(&Call),
+            whole.reads.get(&Call),
+            "the sites' own reads are unchanged: {extra}"
+        );
+        assert_eq!(whole.reads.get(&Whole), Some(&documents), "{extra}");
+    }
+}
+
+/// #1701: a caller graph's gap probe covers only the nodes it searched below the depth
+/// bound. A caller at the bound has no searched relation, so a gap spelling its name lies
+/// past the answer.
+#[test]
+fn a_caller_at_the_depth_bound_is_not_probed() {
+    let fixture = PublishedFixture::new(
+        &[
+            ("defs/target.rs", "fn Target() {}\n"),
+            ("src/a.rs", "fn A() { Target(); }\n"),
+            ("src/hidden.rs", "fn H() {\n    wrap!(A());\n}\n"),
+        ],
+        &[("src/a.rs", "defs/target.rs")],
+    );
+    for (depth, gaps) in [
+        (1, json!([])),
+        (2, json!([{"path":"src/hidden.rs","line":2}])),
+    ] {
+        let run = graph_run(
+            &fixture,
+            ("defs/target.rs", "Target"),
+            json!({"direction":"callers","depth":depth}),
+            None,
+        );
+        let completeness = &run.compact["data"]["completeness"];
+        assert_eq!(completeness["gaps"], gaps, "{depth}: {}", run.compact);
+        assert_eq!(
+            completeness["status"],
+            if depth == 1 { "complete" } else { "partial" },
+            "{depth}: {}",
+            run.compact
+        );
+    }
+}
+
+/// #1701: completeness names the unproven sites by node and reason, largest first (ties in
+/// node order) and at most five, with each node's stable lookup key.
+#[test]
+fn a_call_graph_names_its_unproven_sites_within_the_bound() {
+    let fixture = PublishedFixture::new(
+        &[
+            ("defs/target.rs", "fn Target() {}\n"),
+            (
+                "src/a.rs",
+                "fn A1() { Target(); }\nfn A2() { Target(); }\nfn A3() { Target(); }\nfn A4() { Target(); }\nfn A5() { Target(); }\nfn A6() { Target(); }\n",
+            ),
+            (
+                "src/u.rs",
+                "fn U() { A3(); A3(); A3(); A1(); A2(); A4(); A5(); A6(); A6(); Target(); }\n",
+            ),
+        ],
+        &[("src/a.rs", "defs/target.rs")],
+    );
+    let run = graph_run(
+        &fixture,
+        ("defs/target.rs", "Target"),
+        json!({"direction":"callers"}),
+        None,
+    );
+    for page in [&run.full, &run.compact] {
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["unprovenSites"], 10, "{page}");
+        let unproven = completeness["unproven"].as_array().unwrap();
+        let named: Vec<_> = unproven
+            .iter()
+            .map(|group| {
+                (
+                    group["lookupKey"].as_str().unwrap(),
+                    group["sites"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        // Ties take node order: the root, then the first two one-site callers admitted.
+        let ties: Vec<_> = run
+            .answer
+            .outcome
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .filter_map(|node| node.declaration.name.as_deref())
+            .filter(|name| ["A1", "A2", "A4", "A5"].contains(name))
+            .take(2)
+            .map(|name| (format!("src/a.rs::{name}"), 1))
+            .collect();
+        let mut expected = vec![
+            ("src/a.rs::A3".to_owned(), 3),
+            ("src/a.rs::A6".to_owned(), 2),
+            ("defs/target.rs::Target".to_owned(), 1),
+        ];
+        expected.extend(ties);
+        let named: Vec<_> = named
+            .into_iter()
+            .map(|(key, sites)| (key.to_owned(), sites))
+            .collect();
+        assert_eq!(named, expected, "{page}");
+        assert!(
+            unproven
+                .iter()
+                .all(|group| group["reason"] == unproven[0]["reason"])
+        );
+        assert_eq!(completeness["unexpanded"], json!([]), "{page}");
+        assert_eq!(completeness["unexpandedNodes"], 0, "{page}");
+    }
+}
+
+/// #1701 review: a returned caller node whose declaration facts name a missing proof row is a
+/// typed corrupt read in both readings, never a short or empty proof set. Its only proof
+/// dropped, or one of its two proofs missing beside a present one (a mixed set), fails the
+/// same way. The caller's edge proof is intact, so only the node's own facts are dangling.
+#[test]
+fn a_dangling_declaration_proof_fails_typed_in_both_readings() {
+    for mixed in [false, true] {
+        let fixture = PublishedFixture::new(
+            &[
+                ("defs/target.rs", "fn Target() {}\n"),
+                ("src/a.rs", "fn A() { Target(); }\n"),
+            ],
+            &[("src/a.rs", "defs/target.rs")],
+        );
+        let caller = fixture.declaration("src/a.rs", "A").syntax_id.clone();
+        let root = fixture.declaration("defs/target.rs", "Target");
+        let query = crate::mcp::tools::call_graph_query(&json!({"schemaVersion":1,
+            "symbolId":root.syntax_id,"semanticProducerId":PRODUCER,"direction":"callers"}));
+        // Intact, both readings return the same proofs. The read ends before the corruption.
+        {
+            let read = fixture.store.evidence_response().unwrap();
+            let proofs = |lean: bool| {
+                read.graph_query_reading(
+                    &query,
+                    crate::graph_query::GraphDirection::Callers,
+                    Some(fixture.pin),
+                    &mut || Ok(()),
+                    lean,
+                )
+                .unwrap()
+                .outcome
+                .unwrap()
+                .provenance
+            };
+            assert_eq!(proofs(true), proofs(false));
+        }
+        assert_eq!(fixture.dangle_declaration_proof(&caller, mixed), 1);
+        let read = fixture.store.evidence_response().unwrap();
+        for lean in [true, false] {
+            let error = read
+                .graph_query_reading(
+                    &query,
+                    crate::graph_query::GraphDirection::Callers,
+                    Some(fixture.pin),
+                    &mut || Ok(()),
+                    lean,
+                )
+                .map(|answer| answer.outcome.map(|result| result.nodes.len()))
+                .unwrap_err();
+            let integrity = error
+                .downcast_ref::<crate::store::SelectedIntegrity>()
+                .unwrap_or_else(|| panic!("mixed {mixed} lean {lean}: untyped {error:#}"));
+            assert_eq!(
+                integrity.0, "incompatible_index: semantic fact without provenance",
+                "mixed {mixed} lean {lean}"
+            );
         }
     }
 }

@@ -7467,7 +7467,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 67,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 69,
             "{reply}"
         );
     }
@@ -19782,13 +19782,18 @@ async fn compact_outgoing_drops_the_full_answers_hints_but_keeps_its_completenes
     let calls = |v: &Value| v["data"]["calls"].as_array().unwrap().clone();
     assert_eq!(calls(&full).len(), 6, "{full}");
     assert_eq!(calls(&compact).len(), 6, "{compact}");
-    let ids = |v: &Value| {
+    // #1700: a compact call is located by its line; full calls carry their IDs and lines.
+    let lines = |v: &Value| {
         calls(v)
             .iter()
-            .map(|c| c["callId"].clone())
+            .map(|c| {
+                c.get("line")
+                    .cloned()
+                    .unwrap_or(c["lines"]["start"].clone())
+            })
             .collect::<Vec<_>>()
     };
-    assert_eq!(ids(&full), ids(&compact));
+    assert_eq!(lines(&full), lines(&compact));
     for call in calls(&full) {
         assert!(
             call["displayKey"].as_str().unwrap().contains("@byte:"),
@@ -19805,14 +19810,14 @@ async fn compact_outgoing_drops_the_full_answers_hints_but_keeps_its_completenes
     );
     assert!(full["data"]["documents"].as_array().unwrap().len() > 1);
     for call in calls(&compact) {
-        assert!(call.get("displayKey").is_none(), "{call}");
-        assert!(call.get("nativeCandidates").is_none(), "{call}");
-        assert_eq!(call["doc"], 0);
-        assert!(call["lines"].is_object() && call["calleeText"] == "foo");
+        for field in ["displayKey", "nativeCandidates", "doc", "callId", "lines"] {
+            assert!(call.get(field).is_none(), "{field}: {call}");
+        }
+        assert!(call["line"].is_number() && call["calleeText"] == "foo");
     }
-    let documents = compact["data"]["documents"].as_array().unwrap();
-    assert_eq!(documents.len(), 1, "{compact}");
-    assert_eq!(documents[0]["document"]["path"], "src/lib.rs");
+    // #1700: compact calls name their path, here the section default, not a document table.
+    assert!(compact["data"].get("documents").is_none(), "{compact}");
+    assert_eq!(compact["data"]["defaults"]["path"], "src/lib.rs");
     assert_eq!(full["warnings"], compact["warnings"]);
     assert_eq!(full["partial"], compact["partial"]);
     mcp.finish();
@@ -19842,12 +19847,17 @@ async fn compact_incoming_lists_only_the_searched_languages_scope_row() {
     assert_eq!(rows(&compact), [full_rows[1].clone()], "{compact}");
     assert_eq!(full_rows[1]["language"], "rust");
     assert!(full_rows[1]["coverage"]["selected"].as_u64().unwrap() > 0);
+    // #1700: a compact caller is located by its line; a full one also carries its call ID.
     let callers = |v: &Value| {
         v["data"]["callers"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|c| c["callId"].clone())
+            .map(|c| {
+                c.get("line")
+                    .cloned()
+                    .unwrap_or(c["lines"]["start"].clone())
+            })
             .collect::<Vec<_>>()
     };
     assert_eq!(callers(&full).len(), 2, "{full}");
@@ -21224,6 +21234,66 @@ fn call_graph_deadline_child() {
             let reply = next_reply(&mut mcp.reader);
             assert_eq!(reply["id"], id);
             tool(&reply, Some("deadline_exceeded"), true);
+            mcp.record(&reply);
+            mcp.finish();
+        });
+}
+
+/// #1701: past the expansion's budget but before the call deadline, the graph answers what it
+/// built: a typed partial success naming the node it left unsearched, not `deadline_exceeded`.
+#[test]
+fn call_graph_budget_at_node_hook_answers_partial() {
+    run_hook_child("call_graph_budget_child");
+}
+
+#[test]
+#[ignore = "runs only as the child of call_graph_budget_at_node_hook_answers_partial"]
+fn call_graph_budget_child() {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let listener = bind_phase_socket();
+            let mut mcp = GraphMcp::start(1701, &[hook_spec()], Default::default()).await;
+            let arguments = mcp.args(
+                "hk_a",
+                json!({"semanticProducerId":graph_fixtures::PRODUCER}),
+            );
+            let id = mcp.send(arguments);
+            // The root is inspected within the budget; the deadline cuts at its callee.
+            let mut gate = hold_at_node_hook(&listener);
+            gate.write_all(b"!").unwrap();
+            let mut gate = hold_at_node_hook(&listener);
+            mcp.runtime
+                .advance_mcp_clock_for_tests(Duration::from_millis(4000));
+            gate.write_all(b"!").unwrap();
+            let reply = next_reply(&mut mcp.reader);
+            assert_eq!(reply["id"], id);
+            tool(&reply, None, true);
+            let envelope = &reply["result"]["structuredContent"];
+            assert_eq!(envelope["truncated"], true, "{envelope}");
+            assert_eq!(envelope["truncationReason"], "deadline", "{envelope}");
+            assert_eq!(envelope["partial"], true, "{envelope}");
+            let result = &envelope["data"]["result"];
+            assert_eq!(result["nodes"].as_array().unwrap().len(), 2, "{envelope}");
+            assert_eq!(result["edges"].as_array().unwrap().len(), 1, "{envelope}");
+            let completeness = &envelope["data"]["completeness"];
+            assert_eq!(completeness["status"], "partial", "{envelope}");
+            assert_eq!(completeness["truncated"], true, "{envelope}");
+            assert_eq!(completeness["unexpandedNodes"], 1, "{envelope}");
+            assert_eq!(
+                completeness["unexpanded"][0]["syntaxId"],
+                json!(mcp.id_of("hk_b")),
+                "{envelope}"
+            );
+            assert!(
+                completeness["note"].as_str().unwrap().starts_with(
+                    "The call deadline cut the expansion: 1 node's relation was not searched"
+                ),
+                "{envelope}"
+            );
             mcp.record(&reply);
             mcp.finish();
         });

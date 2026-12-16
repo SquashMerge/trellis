@@ -18,25 +18,27 @@ pub enum Relation {
 pub enum More {
     /// The whole relation is here.
     None,
-    /// `limit` cut it: raise the limit.
-    Limit,
-    /// The response byte cap cut it.
+    /// A `limit` below the maximum cut it: raise the limit, or continue from this offset.
+    Limit(usize),
+    /// The response byte cap cut a graph.
     Bytes,
-    /// A page cut it: continue from this offset.
+    /// A page cut it (a section's cursor, a call list at the maximum `limit` or cut by the
+    /// response bytes): continue from this offset (#1700).
     Offset(usize),
     /// The graph's own bounds (depth, nodes, calls, filters) cut it.
     Bounds,
+    /// #1701: the call deadline cut the graph's expansion; `unexpanded` names what it left.
+    Deadline,
 }
 
 impl More {
-    /// How a call list holds less than its relation: `next` is a section's page cursor, and
-    /// `reason` the standalone tool's truncation reason.
-    pub fn of(truncated: bool, next: Option<usize>, reason: Option<&str>) -> Self {
-        match (truncated, next, reason) {
-            (false, ..) => Self::None,
-            (true, Some(offset), _) => Self::Offset(offset),
-            (true, None, Some("response_bytes")) => Self::Bytes,
-            (true, None, _) => Self::Limit,
+    /// How a call list holds less than its relation: `next` is the offset that continues it,
+    /// and `raise_limit` whether a larger `limit` would also hold more (#1700).
+    pub fn of(next: Option<usize>, raise_limit: bool) -> Self {
+        match next {
+            None => Self::None,
+            Some(offset) if raise_limit => Self::Limit(offset),
+            Some(offset) => Self::Offset(offset),
         }
     }
 }
@@ -59,6 +61,45 @@ pub struct Sites<'a> {
     pub unproven: u64,
     pub unmeasured: &'a Unmeasured,
     pub more: More,
+    /// #1700: where the counted sites start: a standalone page's offset, whose earlier sites
+    /// are on earlier pages, so it is not the whole relation; 0 for a whole relation.
+    pub offset: usize,
+    /// #1701: a call graph's named unproven sites and unexpanded nodes; `None` elsewhere.
+    pub graph: Option<GraphDetail>,
+}
+
+/// How many unproven groups and unexpanded nodes a call graph's completeness names.
+pub const NAMED: usize = 5;
+
+/// One node of a call graph, as its completeness names it: its syntax ID and, when it has
+/// one, its stable lookup key for a follow-up call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedNode {
+    pub syntax_id: String,
+    pub lookup_key: Option<String>,
+}
+
+/// The unproven sites of one node of a call graph that share one boundary reason: the
+/// sites of its relation (its callers, or its own calls) whose binding does not prove it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnprovenGroup {
+    pub node: NamedNode,
+    pub reason: crate::graph_query::BoundaryReason,
+    pub sites: u64,
+}
+
+/// What a call graph's completeness names (#1701), each list largest first and at most
+/// [`NAMED`] long.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GraphDetail {
+    pub unproven: Vec<UnprovenGroup>,
+    /// The nodes whose relation a deadline left unsearched, and how many there are in all.
+    pub unexpanded: Vec<NamedNode>,
+    pub unexpanded_nodes: u64,
+}
+
+fn named(node: &NamedNode) -> Value {
+    json!({"syntaxId":node.syntax_id,"lookupKey":node.lookup_key})
 }
 
 const CALLER_LIMITS: [&str; 6] = [
@@ -73,7 +114,10 @@ const CALLEE_LIMITS: [&str; 3] = ["dynamicDispatch", "implicitCalls", "procMacro
 
 impl Sites<'_> {
     pub fn complete(&self) -> bool {
-        self.more == More::None && self.unproven == 0 && self.unmeasured.documents == 0
+        self.more == More::None
+            && self.offset == 0
+            && self.unproven == 0
+            && self.unmeasured.documents == 0
     }
 
     /// The closed `completeness` object, a few hundred bytes whatever the answer's size.
@@ -122,9 +166,22 @@ impl Sites<'_> {
                     }
                 ));
             }
+            if self.offset > 0 {
+                clauses.push(format!(
+                    "the sites before offset {} are on earlier pages",
+                    self.offset
+                ));
+                // The last page counts the whole relation only when every page was read at
+                // one basis.
+                if self.more == More::None {
+                    clauses.push("pass expectedBasis to prove the whole set".into());
+                }
+            }
             match self.more {
                 More::None => {}
-                More::Limit => clauses.push("more sites past the limit: raise `limit`".into()),
+                More::Limit(offset) => clauses.push(format!(
+                    "more sites past the limit: raise `limit` or page with offset {offset}"
+                )),
                 More::Bytes => clauses.push(
                     "more sites than fit in one response: ask with `compact:true` or a smaller `limit`"
                         .into(),
@@ -135,13 +192,22 @@ impl Sites<'_> {
                 More::Bounds => clauses.push(
                     "the graph's depth, node, call or filter bounds cut it (see frontier)".into(),
                 ),
+                More::Deadline => clauses.push(format!(
+                    "the call deadline cut the expansion: {} {} not searched (see unexpanded); ask with a smaller depth, maxNodes or root",
+                    self.graph.as_ref().map_or(0, |graph| graph.unexpanded_nodes),
+                    if self.graph.as_ref().map_or(0, |graph| graph.unexpanded_nodes) == 1 {
+                        "node's relation was"
+                    } else {
+                        "nodes' relations were"
+                    }
+                )),
             }
         }
         let mut note = clauses.join("; ");
         if let Some(first) = note.get_mut(..1) {
             first.make_ascii_uppercase();
         }
-        json!({
+        let mut value = json!({
             "status":if self.complete() {"complete"} else {"partial"},
             "truncated":self.more != More::None,
             "boundSites":self.bound,
@@ -152,7 +218,22 @@ impl Sites<'_> {
                 .collect::<Vec<_>>(),
             "limits":limits,
             "note":format!("{note}. {unseen}"),
-        })
+        });
+        if let Some(graph) = &self.graph {
+            value["unproven"] = graph
+                .unproven
+                .iter()
+                .map(|group| {
+                    let mut entry = named(&group.node);
+                    entry["reason"] = json!(group.reason);
+                    entry["sites"] = json!(group.sites);
+                    entry
+                })
+                .collect();
+            value["unexpanded"] = graph.unexpanded.iter().map(named).collect();
+            value["unexpandedNodes"] = json!(graph.unexpanded_nodes);
+        }
+        value
     }
 
     /// The scoped `coverageIncomplete` warning (warnings-v1): present only when unmeasured

@@ -7,13 +7,16 @@ description: >-
 runs:
   using: composite
   steps:
-    # The version in both cache keys must match every `tool:` below.
+    # The version in both cache keys must match every `tool:` below. The key
+    # includes runner.environment because actions/cache stores `~` relative to
+    # the workspace, which sits at a different depth on the self-hosted runner,
+    # so a hosted runner's entry would restore outside $HOME there.
     - name: Restore cargo-nextest
       id: cache
       uses: actions/cache/restore@v6
       with:
         path: ~/.cache/trellis-ci/nextest
-        key: cargo-nextest-0.9.150-${{ runner.os }}-${{ runner.arch }}
+        key: cargo-nextest-0.9.150-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}
     - name: Use the cached cargo-nextest
       if: steps.cache.outputs.cache-hit == 'true'
       shell: bash
@@ -67,4 +70,4 @@ runs:
       uses: actions/cache/save@v6
       with:
         path: ~/.cache/trellis-ci/nextest
-        key: cargo-nextest-0.9.150-${{ runner.os }}-${{ runner.arch }}
+        key: cargo-nextest-0.9.150-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}

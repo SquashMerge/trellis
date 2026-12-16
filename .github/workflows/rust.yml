@@ -28,6 +28,11 @@ jobs:
       # One job's failure must not cancel the others' results.
       fail-fast: false
       matrix:
+        # macOS jobs run on the self-hosted runner on the maintainer's Mac
+        # (labels self-hosted, macOS, ARM64, trellis-local); hosted macOS runners
+        # aren't paid for. The matrix value keeps the name `macos-latest`, so the
+        # check names (and tools/ci-verify.sh) are unchanged. A pull request from a
+        # fork never runs on the self-hosted runner (see runs-on).
         os: [ubuntu-latest, macos-latest]
         job: [browser, tests, checks]
         include:
@@ -45,18 +50,42 @@ jobs:
           - job: checks
             lanes: --lane lint --lane semantic --lane cohorts --lane checks
             workspaces: . -> target
-    runs-on: ${{ matrix.os }}
+    # A fork's pull request keeps the hosted macos-latest label, which has no runner.
+    # The self-hosted runner's ~/.rustup is shared with other repositories' jobs,
+    # which change its default toolchain; pin this job's (and the lease child's)
+    # toolchain explicitly, including for builds outside the checkout.
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1
+    runs-on: ${{ (matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","macOS","ARM64","trellis-local"]') || matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: 24
       - run: npm ci --prefix tests/mcp --ignore-scripts
+      # The self-hosted Mac's system python3 is 3.9; verify's Python tools need
+      # 3.11+ (tomllib). setup-python's macOS builds only install under the hosted
+      # runner's /Users/runner, so take a relocatable 3.12 from uv, as mimir's
+      # workflows do. Hosted runners already provide 3.12.
+      - if: runner.os == 'macOS'
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - if: runner.os == 'macOS'
+        run: |
+          uv python install 3.12
+          dirname "$(uv python find 3.12)" >> "$GITHUB_PATH"
+      # The self-hosted Mac's rustup comes from Homebrew, which keeps the rustc
+      # and cargo proxies outside the job's PATH.
+      - name: Put Homebrew rustup's proxies on PATH
+        if: runner.os == 'macOS'
+        run: |
+          if [ -x /opt/homebrew/opt/rustup/bin/rustc ]; then
+            echo /opt/homebrew/opt/rustup/bin >> "$GITHUB_PATH"
+          fi
       # Keep in step with rust-toolchain.toml, which every local build uses.
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
-          components: rustfmt, clippy
+          components: rustfmt, clippy, rust-src
       # Linux links with mold, which is much faster than the default linker on
       # the large test and debug binaries. macOS keeps its default linker. The
       # action sets Rust's linker flags before rust-cache, so they are part of
@@ -69,8 +98,16 @@ jobs:
       # in its own target directory under the OS temp dir; the checks job
       # caches it with the workspace's dependencies.
       - name: Locate composition helper target
+        # On the self-hosted runner the OS temp directory is per job, so the
+        # helper would build cold every run (and overrun the cohort test's
+        # 180 s generator backstop under load); keep it in a persistent,
+        # runner-pruned target directory there instead.
         run: |
-          target=$(node -p 'require("node:path").join(require("node:os").tmpdir(), "trellis-synthetic-composition-cargo-target")')
+          if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
+            target="$HOME/ci-targets/trellis/composition"
+          else
+            target=$(node -p 'require("node:path").join(require("node:os").tmpdir(), "trellis-synthetic-composition-cargo-target")')
+          fi
           echo "COMPOSITION_TARGET=$target" >> "$GITHUB_ENV"
           echo "TRELLIS_COMPOSITION_TARGET=$target" >> "$GITHUB_ENV"
       # verify runs the Rust tests with nextest (one process per test).
@@ -100,10 +137,21 @@ jobs:
       # On Linux the browser job also checks Chromium's system libraries and
       # layout font in the background, and installs them with apt only if one is missing, since
       # only the browser suite at its end needs them (#244).
-      - run: ./tools/verify ${{ matrix.lanes }}
+      # On the self-hosted macOS runner, verify waits its turn on the host's
+      # shared heavy-run lease (one medium slot), so CI takes turns with local
+      # builds instead of competing for the machine. Setup above stays outside it.
+      - run: |
+          if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
+            exec ./tools/heavy_run.sh ./tools/verify ${{ matrix.lanes }}
+          fi
+          exec ./tools/verify ${{ matrix.lanes }}
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
           TRELLIS_BROWSER_SYSTEM_DEPS: ${{ runner.os == 'Linux' && '1' || '' }}
+          MIMIR_HEAVY_LOCK_FILE: ${{ runner.environment == 'self-hosted' && '/Users/Shared/mimir-heavy-locks/heavy.lock' || '' }}
+          MIMIR_HEAVY_TIER: medium
+          MIMIR_HEAVY_LOCK_TIMEOUT: 14400
+          MIMIR_HEAVY_LABEL: "gh:${{ github.repository }} ${{ github.job }}/${{ matrix.job }} #${{ github.run_number }}"
       - name: Show hung-test samples
         if: failure() && matrix.job == 'tests' && runner.os == 'macOS'
         run: |

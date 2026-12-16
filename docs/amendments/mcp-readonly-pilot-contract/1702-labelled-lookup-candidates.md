@@ -6,7 +6,7 @@
 - **Ratification:** proposed, for ratification under the supervisor's delegation
 - **Amends:** [#1639 lookup failures](1639-explore-lookup-failures.md#lookup-failures), [#1671 failure text](1671-lookup-text-module-paths.md#failure-text), [#1671 Rust module paths](1671-lookup-text-module-paths.md#rust-module-paths), [Amendment (#593): stable declaration lookup keys](../../mcp-readonly-pilot-contract.md#amendment-593-stable-declaration-lookup-keys)
 
-`toolVersion` is **67** (previously 66), because lookup failures carry new fields. Tool
+`toolVersion` is **69** (previously 68), because lookup failures carry new fields. Tool
 descriptions, the default advertised output envelopes, the tool sets, their entries and
 their order are unchanged. Resolution is unchanged: no candidate resolves a miss, and no
 literal resolves that did not before.
@@ -63,9 +63,11 @@ the closed `error.candidates`; their advertised envelopes are unchanged.
 
 ## Re-exported module paths
 
-A module path that names an item only through a `pub use` re-export
-(`semantic_import::DestinationMutations`, defined in `src/semantic_import/rejoin.rs`)
-remains a miss: #1671 does not follow re-exports, and this amendment does not change
-that. It is not `cfg` gating. Its suggestion, when the leaf name is close enough, is the
-defining declaration, now labelled with its key
-(`src/semantic_import/rejoin.rs::DestinationMutations`), which resolves.
+A module path that names an item only through a `pub use` re-export that neither
+[#1712](1712-follow-rust-reexports.md#not-followed) nor
+[#1717](1717-follow-rust-glob-reexports.md) follows (for example, one with a package name
+as its first segment, `srv::DestinationMutations`, defined in `src/rejoin.rs`) remains a
+miss; this amendment does not change which re-exports are followed. It is not `cfg`
+gating. Its suggestion, when the leaf name is close enough, is the defining declaration,
+now labelled with its key (`src/rejoin.rs::DestinationMutations`), which resolves. A
+re-export that #1712 or #1717 follows resolves and is not a miss.

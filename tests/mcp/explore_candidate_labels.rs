@@ -145,30 +145,35 @@ async fn explore_miss_offers_the_one_type_member_first() {
     );
 }
 
-/// The single-candidate module-path miss of the 2026-12-14 benchmark: a plain module path
-/// that names an item only through a `pub use` re-export, which #1671 does not follow. Its
-/// one candidate is labelled with the defining file's key, which resolves. The package name
-/// as the first segment is not followed either.
+/// The single-candidate module-path miss of the 2026-12-14 benchmark: a module path that
+/// names an item only through a `pub use` re-export that #1712 does not follow (a package
+/// name as the first segment). Its one candidate is labelled with the defining file's key,
+/// which resolves. The same re-export through `crate::` is followed (#1712) and resolves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_reexported_module_path_miss_labels_the_defining_key() {
     let checkout = Checkout::with_files(&files()).await;
     let mut session = checkout.session(ToolSet::Explore);
-    for target in ["crate::DestinationMutations", "srv::DestinationMutations"] {
-        let (failure, text) = miss(
-            &mut session,
-            "trellis_explore",
-            json!({"schemaVersion":1,"target":target}),
-        );
-        assert_eq!(
-            labels(&failure),
-            ["src/rejoin.rs::DestinationMutations"],
-            "{target}: {failure}"
-        );
-        assert!(
-            text.contains("src/rejoin.rs::DestinationMutations"),
-            "{text}"
-        );
-    }
+    let followed = session.explore(json!({"schemaVersion":1,
+        "target":"crate::DestinationMutations","aspects":["declaration"]}));
+    success(&followed);
+    assert_eq!(
+        followed["data"]["resolved"]["lookupKey"], "src/rejoin.rs::DestinationMutations",
+        "{followed}"
+    );
+    let (failure, text) = miss(
+        &mut session,
+        "trellis_explore",
+        json!({"schemaVersion":1,"target":"srv::DestinationMutations"}),
+    );
+    assert_eq!(
+        labels(&failure),
+        ["src/rejoin.rs::DestinationMutations"],
+        "{failure}"
+    );
+    assert!(
+        text.contains("src/rejoin.rs::DestinationMutations"),
+        "{text}"
+    );
     let answer = session.explore(json!({"schemaVersion":1,
         "target":"src/rejoin.rs::DestinationMutations","aspects":["declaration"]}));
     success(&answer);
