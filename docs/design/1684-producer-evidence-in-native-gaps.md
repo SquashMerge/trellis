@@ -1,6 +1,6 @@
 # Design proposal: producer references inside native capability gaps (#1684)
 
-**Status:** Draft for explicit supervisor approval at `docs/design/1684-producer-evidence-in-native-gaps.md`. Planning review is not approval and does not authorize code, fixture blessing, or rebuild.
+**Status:** Approved for implementation by the supervisor at gate 2 (2026-12-14), under the owner's 2026-12-13 rulings for #1684 phase 1. The contract amendments it names are proposed, for ratification after review.
 
 ## Admission and publication
 
