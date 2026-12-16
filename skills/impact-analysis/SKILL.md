@@ -46,8 +46,12 @@ The list is a **name match, not proof**. Read each caller's `bindingMatch`:
   as possibly affected until the source shows otherwise: a stale binding can point
   elsewhere, so never rule a caller out on `pointsElsewhere` alone. Use the returned
   paths and lines to check the callers with your own file-reading tool.
-- `truncated:true`, or a count above your limit, means there are more callers, and the
-  list is incomplete. Narrow the question rather than assume the rest look the same.
+- A non-null `page.nextOffset` means there are more callers. Send `page.nextCall` as
+  given until `nextOffset` is null. It carries the answer's `expectedBasis`, so the last
+  request recounts every caller at that basis, and its `completeness` covers them all.
+  When a hint would be too large to send, `nextCall` is absent: repeat the request with
+  `symbolId`, `offset:nextOffset` and that `expectedBasis`. A compact row that leaves out a field has
+  its value in `data.defaults`.
 
 Name matching misses calls through function values, trait objects, callbacks,
 reflection and macros. For dynamic dispatch, also look at the trait or interface methods

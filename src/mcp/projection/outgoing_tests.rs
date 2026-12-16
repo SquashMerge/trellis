@@ -115,6 +115,7 @@ fn explore_native_closure_outgoing_keeps_only_shown_hints_and_required_root() {
             range: 1..2,
             compact: false,
             local_closure: true,
+            paging: None,
         },
         &[1],
     )
@@ -146,6 +147,7 @@ fn explore_native_closure_outgoing_keeps_only_shown_hints_and_required_root() {
             range: 2..2,
             compact: false,
             local_closure: true,
+            paging: None,
         },
         &[],
     )
@@ -239,6 +241,7 @@ fn explore_native_closure_published_hint_statuses_are_captured_and_retained() {
             range: 1..2,
             compact: false,
             local_closure: true,
+            paging: None,
         },
         &[1],
     )
@@ -278,6 +281,7 @@ fn explore_native_closure_published_hint_statuses_are_captured_and_retained() {
             range: 2..2,
             compact: false,
             local_closure: true,
+            paging: None,
         },
         &[],
     )

@@ -16,6 +16,7 @@ fn incoming_page(
     let found = read
         .mcp_incoming_excluding_bound_elsewhere(
             &root.syntax_id,
+            0,
             limit,
             Some(fixture.pin),
             Some(PRODUCER),
@@ -65,8 +66,10 @@ fn outgoing_page_with(
     let found = read
         .mcp_outgoing_with_lines_excluding(
             &root.syntax_id,
+            0,
             50,
             omit_external.then_some(Some(PRODUCER)),
+            None,
             Some(fixture.pin),
             &std::time::Instant::now,
             deadline,
@@ -280,6 +283,7 @@ fn a_javascript_unicode_escape_could_spell_the_name() {
     let found = read
         .mcp_incoming_excluding_bound_elsewhere(
             &root.syntax_id,
+            0,
             50,
             Some(pin),
             None,
@@ -771,6 +775,7 @@ fn native_incoming(
     let found = read
         .mcp_incoming_excluding_bound_elsewhere(
             &root.syntax_id,
+            0,
             50,
             Some(pin),
             None,

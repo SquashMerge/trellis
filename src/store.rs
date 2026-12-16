@@ -1781,6 +1781,50 @@ impl EvidenceResponse {
             .map(|(snapshot, _)| snapshot)
     }
 
+    /// The one captured source and declaration table a grouped explanation renders.
+    pub(crate) fn explanation_document(
+        &self,
+        pin: IndexPin,
+        path: &str,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Option<crate::architecture_inputs::DocumentInput>> {
+        check()?;
+        let selected = self.selected(Some(pin))?;
+        let check = std::cell::RefCell::new(check);
+        let failure = std::cell::RefCell::new(None);
+        let expired = || match (*check.borrow_mut())() {
+            Ok(()) => false,
+            Err(error) => {
+                *failure.borrow_mut() = Some(error);
+                true
+            }
+        };
+        let read = (|| {
+            let header =
+                self.store
+                    .fetch_selected_header(&self.db, path, &selected, Some(&expired))?;
+            // Read A uses only a file module for an oversized document. It has no sites.
+            if header.bytes.max(0) as u64 > ArchitectureByteLimits::current().document {
+                return Ok(None);
+            }
+            let key = header.scope.key.clone();
+            let fetched =
+                self.store
+                    .fetch_selected_rows(&self.db, header, &selected, Some(&expired))?;
+            Ok(Some(crate::architecture_inputs::DocumentInput {
+                key,
+                file: fetched.file,
+                declarations: fetched.declarations,
+                calls: Vec::new(),
+                semantic: Default::default(),
+            }))
+        })();
+        failure.into_inner().map_or_else(
+            || read.map_err(|error| self.store.report_index_failure(error)),
+            Err,
+        )
+    }
+
     /// The snapshot and each document's control regions, in snapshot order: read A, then
     /// read B, in this one transaction.
     pub(crate) fn architecture_snapshot_regions(
@@ -1818,7 +1862,7 @@ impl EvidenceResponse {
     pub(crate) fn architecture_semantic_for_sources(
         &self,
         snapshot: &mut crate::architecture_inputs::Snapshot,
-        sources: semantic_display::ArchitectureSemanticSources,
+        sources: semantic_display::ArchitectureSemanticSources<'_>,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<ArchitectureSemanticCounts> {
         let selected = self.selected(Some(snapshot.pin))?;
@@ -1865,7 +1909,7 @@ impl EvidenceResponse {
             mut snapshot,
             regions,
             tables,
-        } = self.architecture_native_read(pin, kept.as_deref_mut(), check, progress)?;
+        } = self.architecture_native_read(pin, kept.as_deref_mut(), None, check, progress)?;
         match self.architecture_fingerprints(&mut snapshot, &tables, check) {
             Ok(fingerprints) => Ok((snapshot, regions, fingerprints, tables)),
             Err(error) => {
@@ -2003,8 +2047,32 @@ impl EvidenceResponse {
     )> {
         let NativeRead {
             snapshot, regions, ..
-        } = self.architecture_native_read(pin, None, check, progress)?;
+        } = self.architecture_native_read(pin, None, None, check, progress)?;
         Ok((snapshot, regions))
+    }
+
+    /// Reopen the relevant Rust documents of a published core at its exact pin. The
+    /// inventory still includes every endpoint identity, so conflicting anchors in a
+    /// selected document cannot disappear just because their targets were not opened.
+    pub(crate) fn architecture_rust_item_inputs(
+        &self,
+        pin: IndexPin,
+        needed: &BTreeSet<crate::native_records::DocumentKey>,
+        inventory: &[crate::native_records::DocumentKey],
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<Vec<crate::architecture_inputs::DocumentInput>> {
+        let result = (|| {
+            let mut snapshot = self
+                .architecture_native_read(Some(pin), None, Some(needed), check, &|_, _| {})?
+                .snapshot;
+            self.architecture_semantic_for_sources(
+                &mut snapshot,
+                semantic_display::ArchitectureSemanticSources::CurrentTypeReferences(inventory),
+                check,
+            )?;
+            Ok(snapshot.documents)
+        })();
+        result.map_err(|error| self.store.report_index_failure(error))
     }
 
     /// Read A's native documents. A document `kept` holds with the same stored identity is
@@ -2013,6 +2081,7 @@ impl EvidenceResponse {
         &self,
         pin: Option<IndexPin>,
         mut kept: Option<&mut KeptNative>,
+        needed: Option<&BTreeSet<crate::native_records::DocumentKey>>,
         check: &mut (impl FnMut() -> Result<()> + Send),
         progress: &dyn Fn(usize, usize),
     ) -> Result<NativeRead> {
@@ -2083,6 +2152,9 @@ impl EvidenceResponse {
                 language: row.get(1)?,
                 path: row.get(2)?,
             };
+            if needed.is_some_and(|needed| !needed.contains(&key)) {
+                continue;
+            }
             let diagnostic: Option<String> = row.get(3)?;
             let identity = match (
                 row.get::<_, Option<String>>(4)?,
@@ -2241,7 +2313,10 @@ impl EvidenceResponse {
                 "retained_config",
                 "incompatible_index: invalid retained config length",
             ),
-        ] {
+        ]
+        .into_iter()
+        .filter(|_| needed.is_none())
+        {
             let length: i64 = self.db.query_row(
                 &format!("SELECT length(CAST({column} AS BLOB)) FROM native_revisions WHERE id=?1"),
                 [&selected.key],
@@ -2264,8 +2339,11 @@ impl EvidenceResponse {
             return Err(failure);
         }
         // Retained manifests belong to this selected row and this admitted transaction.
-        let (manifests, root_tsconfig) =
-            self.retained_manifests(&selected.key, &|_| true, &mut *check)?;
+        let (manifests, root_tsconfig) = if needed.is_none() {
+            self.retained_manifests(&selected.key, &|_| true, &mut *check)?
+        } else {
+            Default::default()
+        };
         // Every fallible step is done: only now are kept documents taken, so a read that
         // stops or fails anywhere leaves them where they were (#1315). The rest of the kept
         // set is superseded by this read.
