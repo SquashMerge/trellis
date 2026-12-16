@@ -1563,17 +1563,20 @@ impl EvidenceResponse {
              JOIN revision_documents m ON m.vid=d.vid AND m.revision_id=?1
              JOIN document_versions v ON v.vid=d.vid",
         )?;
-        let mut rows = statement.query(params![
-            selected.key,
-            literal,
-            id_codec::encode_sid(literal)
-        ])?;
-        while let Some(row) = rows.next()? {
-            check()?;
-            hits.insert((
-                row.get::<_, String>(0)?,
-                id_codec::decode_sid(&row.get::<_, Vec<u8>>(1)?)?,
-            ));
+        // An empty literal matches nothing: only `keys` and `associated` are read (#1717).
+        if !literal.is_empty() {
+            let mut rows = statement.query(params![
+                selected.key,
+                literal,
+                id_codec::encode_sid(literal)
+            ])?;
+            while let Some(row) = rows.next()? {
+                check()?;
+                hits.insert((
+                    row.get::<_, String>(0)?,
+                    id_codec::decode_sid(&row.get::<_, Vec<u8>>(1)?)?,
+                ));
+            }
         }
         for (version, document) in &scope.scopes {
             check()?;
@@ -5100,6 +5103,27 @@ pub(crate) mod explore_semantic_tests {
                     declaration.document.path == path && declaration.name.as_deref() == Some(name)
                 })
                 .unwrap()
+        }
+
+        /// Fixture-only corruption (#1701): leave the selected declaration facts naming
+        /// `syntax_id` with a missing proof row, through Store's cached writer, as a damaged
+        /// index would hold them. `mixed` keeps the existing proof and adds a second
+        /// declaration binding whose proof row is absent; otherwise the existing proof row is
+        /// dropped. Returns how many rows changed.
+        pub fn dangle_declaration_proof(&self, syntax_id: &str, mixed: bool) -> usize {
+            let _writer = self.store.writer().unwrap();
+            let db = self.store.cache_write().unwrap();
+            db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            let sql = if mixed {
+                "INSERT INTO semantic_declaration_bindings(payload_id,ordinal,syntax_id,provenance_ordinal,join_document_language,join_document_path,join_native_revision_id,join_content_hash,join_start,join_end,join_kind,join_status,join_diagnostic) SELECT payload_id,(SELECT max(b.ordinal)+1 FROM semantic_declaration_bindings b WHERE b.payload_id=d.payload_id),syntax_id,(SELECT max(p.ordinal)+1000 FROM semantic_provenance p WHERE p.payload_id=d.payload_id),join_document_language,join_document_path,join_native_revision_id,join_content_hash,join_start,join_end,join_kind,join_status,join_diagnostic FROM semantic_declaration_bindings d WHERE syntax_id=?1"
+            } else {
+                "DELETE FROM semantic_provenance WHERE (payload_id,ordinal) IN (SELECT payload_id,provenance_ordinal FROM semantic_declaration_bindings WHERE syntax_id=?1)"
+            };
+            let changed = db
+                .execute(sql, [id_codec::encode_sid(syntax_id).unwrap()])
+                .unwrap();
+            db.pragma_update(None, "foreign_keys", "ON").unwrap();
+            changed
         }
 
         pub fn advance_native(&mut self) {

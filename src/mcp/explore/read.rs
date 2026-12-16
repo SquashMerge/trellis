@@ -97,6 +97,76 @@ pub(super) fn rust_module_path(literal: &str) -> Option<&str> {
     Some(path)
 }
 
+/// A found symbol as a target, once per declaration, unless it is the alias declaration of a
+/// renaming re-export that names its target instead (#1712).
+fn push_symbol(
+    targets: &mut Vec<Target>,
+    seen: &mut BTreeSet<(std::sync::Arc<DocumentKey>, String)>,
+    aliases: &BTreeMap<DocumentKey, BTreeSet<String>>,
+    found: crate::store::mcp_read::McpFindSymbolWithLines,
+) {
+    let declaration = found.symbol.declaration;
+    if !seen.insert((declaration.document.clone(), declaration.syntax_id.clone()))
+        || aliases
+            .get(&*declaration.document)
+            .is_some_and(|ids| ids.contains(&*declaration.syntax_id))
+    {
+        return;
+    }
+    let key = found
+        .source
+        .stable_lookup_key
+        .as_deref()
+        .unwrap_or(&declaration.syntax_id);
+    targets.push(Target {
+        candidate: candidate(
+            "symbol",
+            &declaration.document.path,
+            key,
+            json!({"document":declaration.document,"syntaxId":declaration.syntax_id}),
+        ),
+        symbol: Some(declaration.syntax_id),
+        document: Some((*declaration.document).clone()),
+        ordinal: None,
+    });
+}
+
+/// The derived key, of those by document path, that a found symbol's stable key spells.
+fn spelled(
+    found: &crate::store::mcp_read::McpFindSymbolWithLines,
+    keys: &BTreeMap<String, BTreeSet<String>>,
+) -> Option<String> {
+    let key = found.source.stable_lookup_key.as_ref()?;
+    keys.get(&found.symbol.declaration.document.path)?
+        .contains(key)
+        .then(|| key.clone())
+}
+
+/// The derived keys, by document path, that nothing in `named` names (#1717).
+fn unnamed(
+    keys: BTreeMap<String, BTreeSet<String>>,
+    named: &BTreeSet<String>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    keys.into_iter()
+        .filter_map(|(path, keys)| {
+            let keys: BTreeSet<String> = keys
+                .into_iter()
+                .filter(|key| !named.contains(key))
+                .collect();
+            (!keys.is_empty()).then_some((path, keys))
+        })
+        .collect()
+}
+
+/// Whether a Rust declaration is `pub` or `pub(crate)`: what a glob import brings in from a
+/// module that is not its ancestor (#1717).
+fn exported(declaration: &crate::native_records::Declaration) -> bool {
+    declaration.header.modifiers.iter().any(|modifier| {
+        let modifier: String = modifier.chars().filter(|c| !c.is_whitespace()).collect();
+        modifier == "pub" || modifier == "pub(crate)"
+    })
+}
+
 fn resolve(
     literal: &str,
     kind: Option<&str>,
@@ -115,6 +185,7 @@ fn resolve(
     if wanted("symbol") {
         // Keep all literal matches, plus the proved module-path, associated-item and
         // re-export matches.
+        let mut named = BTreeSet::new();
         let (keys, associated) = match rust_module_path(literal) {
             Some(path) => {
                 let context = context.context("store_unavailable: architecture context absent")?;
@@ -127,6 +198,7 @@ fn resolve(
                 let reexported = context.rust_reexported(&keys, &mut *check)?;
                 bounded = reexported.bounded;
                 aliases = reexported.aliases;
+                named = reexported.keys;
                 for (document, ids) in reexported.declarations {
                     check()?;
                     associated.entry(document).or_default().extend(ids);
@@ -139,30 +211,58 @@ fn resolve(
         let mut seen = BTreeSet::new();
         for found in found.symbols {
             check()?;
-            let declaration = found.symbol.declaration;
-            if !seen.insert((declaration.document.clone(), declaration.syntax_id.clone()))
-                || aliases
-                    .get(&*declaration.document)
-                    .is_some_and(|ids: &BTreeSet<String>| ids.contains(&*declaration.syntax_id))
-            {
-                continue;
+            if let Some(key) = spelled(&found, &keys) {
+                named.insert(key);
             }
-            let key = found
-                .source
-                .stable_lookup_key
-                .as_deref()
-                .unwrap_or(&declaration.syntax_id);
-            targets.push(Target {
-                candidate: candidate(
-                    "symbol",
-                    &declaration.document.path,
-                    key,
-                    json!({"document":declaration.document,"syntaxId":declaration.syntax_id}),
-                ),
-                symbol: Some(declaration.syntax_id),
-                document: Some((*declaration.document).clone()),
-                ordinal: None,
-            });
+            push_symbol(&mut targets, &mut seen, &aliases, found);
+        }
+        // #1717: a derived key that names nothing, not even through a named re-export,
+        // names what its module's `pub` globs bring in, hop by hop.
+        let mut frontier = unnamed(keys, &named);
+        let mut hop = 0;
+        while !frontier.is_empty() {
+            let context = context.context("store_unavailable: architecture context absent")?;
+            let step = context.rust_glob_step(&frontier, &mut *check)?;
+            bounded |= step.bounded;
+            if step.keys.is_empty() {
+                break;
+            }
+            hop += 1;
+            if hop > crate::references::FOLLOW {
+                bounded = true;
+                break;
+            }
+            let reexported = context.rust_reexported(&step.keys, &mut *check)?;
+            bounded |= reexported.bounded;
+            let mut named = reexported.keys;
+            for (document, ids) in reexported.aliases {
+                check()?;
+                aliases.entry(document).or_default().extend(ids);
+            }
+            let found = response.mcp_resolve_native_with(
+                "",
+                &step.keys,
+                &reexported.declarations,
+                None,
+                check,
+            )?;
+            for found in found.symbols {
+                check()?;
+                let declaration = &found.symbol.declaration;
+                let target = reexported
+                    .declarations
+                    .get(&*declaration.document)
+                    .is_some_and(|ids| ids.contains(&declaration.syntax_id));
+                let key = spelled(&found, &step.keys);
+                // Any item of that name shadows the source module's own globs; a glob
+                // brings in only the `pub` and `pub(crate)` ones.
+                let visible = key.is_some() && exported(declaration);
+                named.extend(key);
+                if target || visible {
+                    push_symbol(&mut targets, &mut seen, &aliases, found);
+                }
+            }
+            frontier = unnamed(step.keys, &named);
         }
     }
     if wanted("file") {

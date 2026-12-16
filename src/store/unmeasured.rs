@@ -696,29 +696,25 @@ impl EvidenceResponse {
 
 impl EvidenceResponse {
     /// #1674: the documents whose unmeasured source could hold a site of a node the graph
-    /// expanded (every returned node but those cut at the requested depth). Callee mode
-    /// probes each node's own range for a call; caller mode probes the node's searched scope
-    /// (its source set and language) for a call spelled with its name. Each document counts
-    /// once, however many nodes it could hold a site of.
+    /// expanded: the nodes whose relation it searched below the requested depth (#1701), never
+    /// a node at the depth bound, whose sites would lie past it, or one a deadline left
+    /// unsearched. Callee mode probes each node's own range for a call; caller mode probes the
+    /// node's searched scope (its source set and language) for a call spelled with its name.
+    /// Each document counts once, however many nodes it could hold a site of.
     pub fn mcp_graph_unmeasured(
         &self,
         result: &crate::graph_query::GraphResult,
         pin: IndexPin,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Unmeasured> {
-        use crate::graph_query::{FrontierReason, GraphDirection};
+        use crate::graph_query::GraphDirection;
         let selected = self.selected(Some(pin))?;
-        let unexpanded: BTreeSet<&str> = result
-            .frontier
-            .iter()
-            .filter(|row| row.reason == FrontierReason::Depth)
-            .map(|row| row.node_id.as_str())
-            .collect();
+        let searched: BTreeSet<&str> = result.expanded.iter().map(String::as_str).collect();
         let expanded = result
             .nodes
             .iter()
             .map(|node| &node.declaration)
-            .filter(|declaration| !unexpanded.contains(declaration.syntax_id.as_str()));
+            .filter(|declaration| searched.contains(declaration.syntax_id.as_str()));
         let mut unmeasured = Unmeasured::default();
         match result.request.direction {
             GraphDirection::Callees => {

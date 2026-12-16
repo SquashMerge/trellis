@@ -1121,6 +1121,7 @@ A separate tool for the rooted graph capability ([Decision 0012](semantic-eviden
 
 *Amended by [#1674: completeness per answer, not per document](amendments/mcp-readonly-pilot-contract/1674-answer-completeness.md).*
 *Amended by [#1684: add `data.references` and `data.referenceCoverage` beside `data.result`](amendments/mcp-readonly-pilot-contract/1684-producer-references-in-native-gaps.md#directional-lists-and-graphs).*
+*Amended by [#1701: call graphs answer what they built by the deadline, and name what is unproven](amendments/mcp-readonly-pilot-contract/1701-call-graph-partial-on-deadline.md).*
 
 **Producer scope (D8).** A selected producer applies only to documents in a language it declares. Under the per-language default (#483), each language's producer is its scope. A document outside that scope is answered from syntax evidence: its calls are `missingEvidence`, with no producer coverage row and no warning. A document in scope that lacks the producer's coverage row is corruption, which fails as `store_unavailable`, never a partial result.
 

@@ -1582,6 +1582,7 @@ fn project_outgoing(
         unmeasured: &result.unmeasured,
         more: completeness::More::of(next, raise_limit),
         offset: from,
+        graph: None,
     };
     let warnings = call_warnings(
         sites.warning(),
@@ -1648,7 +1649,11 @@ pub fn call_graph(
         "indexRevision":answer.basis.index_revision});
     let build =
         |result: &crate::graph_query::GraphResult, reduced: bool| -> Result<Value, &'static str> {
-            let reason = if reduced {
+            // #1701: a deadline cut is named first; it also leaves the relation unsearched.
+            let interrupted = result.interrupted.is_some();
+            let reason = if interrupted {
+                Some("deadline")
+            } else if reduced {
                 Some("response_bytes")
             } else if result.truncated {
                 Some("limit")
@@ -1696,7 +1701,7 @@ pub fn call_graph(
             }
             // #1674: the MCP envelope's `partial` and `coverageIncomplete` follow the answer's
             // completeness; `result` keeps the contract-v1 GraphResult labels unchanged.
-            let sites = graph_sites(result, unmeasured, reduced);
+            let sites = graph_sites(result, unmeasured, reduced, node_keys);
             data["completeness"] = sites.value();
             let warnings: Vec<Value> = sites
                 .warning()
@@ -1722,7 +1727,7 @@ pub fn call_graph(
             Ok(
                 json!({"schemaVersion":1,"requestId":id,"workspace":root,"catchingUp":catching_up,
             "evidenceBasis":basis,"data":data,
-            "warnings":warnings,"partial":partial,"truncated":result.truncated,
+            "warnings":warnings,"partial":partial,"truncated":result.truncated || interrupted,
             "truncationReason":reason,"semanticStatus":semantic_status}),
             )
         };
@@ -1748,6 +1753,28 @@ pub fn call_graph(
     .map(|envelope| envelope.map(empty_reference_sidecar))
 }
 
+/// #1701: the nodes a graph's completeness could name (unproven sites, unexpanded nodes),
+/// whose stable lookup keys it gives.
+pub fn graph_named_nodes(
+    result: &crate::graph_query::GraphResult,
+) -> std::collections::BTreeSet<&str> {
+    use crate::graph_query::BoundaryReason as B;
+    result
+        .edges
+        .iter()
+        .filter(|edge| !matches!(edge.boundary_reason, B::None | B::External | B::NodeLimit))
+        .map(|edge| result.request.direction.owner(edge))
+        .chain(
+            result
+                .frontier
+                .iter()
+                .filter(|row| row.reason == crate::graph_query::FrontierReason::Evidence)
+                .map(|row| row.node_id.as_str()),
+        )
+        .chain(result.interrupted.iter().flatten().map(String::as_str))
+        .collect()
+}
+
 /// #1674: a graph's call sites. Bound: edges the graph traversed or ended at an external
 /// target. Unproven: edges cut by missing, unresolved, ambiguous, dispatch, stale or pending
 /// evidence, and in caller mode the counted candidate sites an evidence cut left unread. The
@@ -1756,17 +1783,79 @@ fn graph_sites<'a>(
     result: &crate::graph_query::GraphResult,
     unmeasured: &'a crate::store::unmeasured::Unmeasured,
     reduced: bool,
+    node_keys: &std::collections::BTreeMap<String, String>,
 ) -> completeness::Sites<'a> {
     use crate::graph_query::BoundaryReason as B;
     let (mut bound, mut unproven) = (0_u64, result.omitted.evidence.unwrap_or(0));
     let mut node_limit = false;
+    // #1701: unproven sites by (node, reason). A caller graph's unproven sites are the
+    // evidence frontier of the node they would call; a callee graph's are its owners' edges.
+    let mut groups: std::collections::BTreeMap<(String, u8), (B, u64)> = Default::default();
+    let mut group = |node: &str, reason: B, sites: u64| {
+        if sites > 0 {
+            groups
+                .entry((node.to_owned(), reason as u8))
+                .or_insert((reason, 0))
+                .1 += sites;
+        }
+    };
     for edge in &result.edges {
         match edge.boundary_reason {
             B::None | B::External => bound += edge.call_site_count,
             B::NodeLimit => node_limit = true,
-            _ => unproven += edge.call_site_count,
+            reason => {
+                unproven += edge.call_site_count;
+                group(
+                    result.request.direction.owner(edge),
+                    reason,
+                    edge.call_site_count,
+                );
+            }
         }
     }
+    for row in &result.frontier {
+        if row.reason == crate::graph_query::FrontierReason::Evidence
+            && let Some(reason) = row.boundary_reason
+        {
+            group(&row.node_id, reason, row.omitted_calls);
+        }
+    }
+    let order: std::collections::BTreeMap<&str, usize> = result
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| (node.declaration.syntax_id.as_str(), index))
+        .collect();
+    let name = |id: &str| completeness::NamedNode {
+        syntax_id: id.to_owned(),
+        lookup_key: node_keys.get(id).cloned(),
+    };
+    let mut ranked: Vec<_> = groups.into_iter().collect();
+    ranked.sort_by_key(|((node, reason), (_, sites))| {
+        (
+            std::cmp::Reverse(*sites),
+            order.get(node.as_str()).copied().unwrap_or(usize::MAX),
+            *reason,
+        )
+    });
+    let unexpanded = result.interrupted.as_deref().unwrap_or_default();
+    let detail = completeness::GraphDetail {
+        unproven: ranked
+            .into_iter()
+            .take(completeness::NAMED)
+            .map(|((node, _), (reason, sites))| completeness::UnprovenGroup {
+                node: name(&node),
+                reason,
+                sites,
+            })
+            .collect(),
+        unexpanded: unexpanded
+            .iter()
+            .take(completeness::NAMED)
+            .map(|id| name(id))
+            .collect(),
+        unexpanded_nodes: unexpanded.len() as u64,
+    };
     let bounded = result.truncated
         || node_limit
         || result.omitted.filtered > 0
@@ -1780,7 +1869,9 @@ fn graph_sites<'a>(
         bound,
         unproven,
         unmeasured,
-        more: if reduced {
+        more: if result.interrupted.is_some() {
+            completeness::More::Deadline
+        } else if reduced {
             completeness::More::Bytes
         } else if bounded {
             completeness::More::Bounds
@@ -1788,6 +1879,7 @@ fn graph_sites<'a>(
             completeness::More::None
         },
         offset: 0,
+        graph: Some(detail),
     }
 }
 
@@ -2252,6 +2344,7 @@ fn project_incoming(
         unmeasured: &result.unmeasured,
         more: completeness::More::of(next, raise_limit),
         offset: from,
+        graph: None,
     };
     let warnings = call_warnings(
         sites.warning(),
