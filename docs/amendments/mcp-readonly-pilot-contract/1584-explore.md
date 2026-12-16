@@ -34,6 +34,8 @@ UInt, workspace, basis and typed failures retain the parent contract.
 
 *Proposed amendment [#1640: compact Explore sections](1640-explore-compact-sections.md) adds optional `detail`.*
 
+*Proposed amendment [#1705: Explore answers rules and rule instances](1705-explore-rule-targets.md#rule-targets) adds kind `rule` and optional `instance`.*
+
 Resolve exhaustively before cardinality, never through a ranked first page. Paths never
 filter resolution. Zero matches is `not_found`; one resolves with no candidates; more
 than one returns candidates only, full total and bounded continuation, no sections.
@@ -53,6 +55,8 @@ not false uniqueness. Selected-key errors are failures, not absence.
 | app | existing name or manifest selector | `{ordinal:UInt,configuration:ConfigDescriptor|null}` |
 
 *Proposed amendment [#1671: Rust module paths](1671-lookup-text-module-paths.md#rust-module-paths) also matches the stable keys a crate-relative Rust module path spells.*
+
+*Proposed amendment [#1705: rule targets](1705-explore-rule-targets.md#rule-targets) adds the `rule` kind, its selectors and its identity.*
 
 `ConfigDescriptor={path:".trellis/rules.toml",source:"checkout-config",contentHash:Hash}`;
 null means captured absence. Ordinals precede filtering: complete route extraction then
@@ -83,6 +87,8 @@ canonical identity JSON; arrays keep their order. Duplicate lookup keys are allo
 Defaults: function/method symbols declaration/callers/callees; other symbols declaration;
 files/directories declaration/references/rules; layers/apps rules; endpoints endpoints.
 Expand once after resolution. Explicit calls on nonfunctions retain native reader semantics.
+
+*Proposed amendment [#1705: rule targets](1705-explore-rule-targets.md#rule-targets): a rule answers only `rules`, its default.*
 
 ## Closed output and rows
 
