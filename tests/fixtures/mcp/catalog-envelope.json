@@ -528,6 +528,10 @@
         "lookupKey": {
           "type": "string"
         },
+        "offset": {
+          "default": 0,
+          "type": "integer"
+        },
         "schemaVersion": {
           "const": 1
         },
@@ -663,6 +667,10 @@
         },
         "lookupKey": {
           "type": "string"
+        },
+        "offset": {
+          "default": 0,
+          "type": "integer"
         },
         "schemaVersion": {
           "const": 1

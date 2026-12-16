@@ -307,10 +307,10 @@ fn valid_calls(tool: &str) -> Vec<Value> {
         }
         "trellis_declaration" => selectors(json!({"includeBody":true})),
         "trellis_outgoing_calls" => selectors(
-            json!({"limit":5,"semanticProducerId":"scip","compact":true,"includeExternal":true}),
+            json!({"limit":5,"offset":3,"semanticProducerId":"scip","compact":true,"includeExternal":true}),
         ),
         "trellis_incoming_calls" => selectors(
-            json!({"limit":5,"semanticProducerId":"scip","compact":true,"includeElsewhere":true}),
+            json!({"limit":5,"offset":3,"semanticProducerId":"scip","compact":true,"includeElsewhere":true}),
         ),
         "trellis_read_source" => vec![with(json!({"path":"src/a.rs","startLine":1,"endLine":2,
             "expectedContentHash":"a".repeat(64)}))],

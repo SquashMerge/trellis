@@ -863,6 +863,163 @@ impl ReferenceBase {
     pub(crate) fn rust_crates(&self) -> &Arc<super::RustCrates> {
         &self.rust_crates
     }
+
+    /// Each Rust source at one of `keys`' document paths, with that path and its keys.
+    ///
+    /// The identities are in document key order (source set, language, path), so each
+    /// derived path is found by binary search within each source set's run: the work is
+    /// the source sets times the derived paths times a logarithm, never every document.
+    fn each_rust_source(
+        &self,
+        keys: &BTreeMap<String, BTreeSet<String>>,
+        check: &mut dyn FnMut() -> Result<()>,
+        mut visit: impl FnMut(
+            &super::Identity,
+            &super::SourceReferences,
+            &str,
+            &BTreeSet<String>,
+            &mut dyn FnMut() -> Result<()>,
+        ) -> Result<()>,
+    ) -> Result<()> {
+        check()?;
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let identities = &self.identities;
+        let mut start = 0;
+        while start < identities.len() {
+            check()?;
+            let set = &identities[start].source_set_id;
+            let end = start
+                + identities[start..].partition_point(|identity| identity.source_set_id == *set);
+            let run = &identities[start..end];
+            for (path, keys) in keys {
+                check()?;
+                let at = run.partition_point(|identity| {
+                    (identity.language.as_str(), identity.path.as_str()) < ("rust", path.as_str())
+                });
+                let Some(identity) = run
+                    .get(at)
+                    .filter(|identity| identity.language == "rust" && identity.path == *path)
+                else {
+                    continue;
+                };
+                let Some(source) = self.sources[start + at].as_deref() else {
+                    continue;
+                };
+                visit(identity, source, path, keys, check)?;
+            }
+            start = end;
+        }
+        Ok(())
+    }
+
+    /// What the derived keys of a Rust module path name through re-exports (#1712): `keys`
+    /// by document path, as [`super::RustCrates::module_path_keys`] derives them. For each
+    /// Rust source at such a path, every re-export whose key below its file is one of them:
+    /// its proved declarations, by document, the alias declarations they stand for, and
+    /// whether any is past its chain bound.
+    pub(crate) fn rust_reexports(
+        &self,
+        keys: &BTreeMap<String, BTreeSet<String>>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<super::RustReexports> {
+        let mut found = super::RustReexports::default();
+        self.each_rust_source(keys, check, |identity, source, path, keys, check| {
+            for key in keys {
+                check()?;
+                let Some(Reexport {
+                    declarations,
+                    aliases,
+                    bounded,
+                }) = key
+                    .strip_prefix(path)
+                    .and_then(|rest| rest.strip_prefix("::"))
+                    .and_then(|suffix| source.reexports.get(suffix))
+                else {
+                    continue;
+                };
+                // #1717: a named re-export, proved or past its bound, shadows every glob's item.
+                found.keys.insert(key.clone());
+                found.bounded |= *bounded;
+                for (document, sid) in declarations {
+                    check()?;
+                    found
+                        .declarations
+                        .entry(document.clone())
+                        .or_default()
+                        .insert(sid.clone());
+                }
+                if !aliases.is_empty() {
+                    found
+                        .aliases
+                        .entry(DocumentKey {
+                            source_set_id: identity.source_set_id.clone(),
+                            language: identity.language.clone(),
+                            path: identity.path.clone(),
+                        })
+                        .or_default()
+                        .extend(aliases.iter().cloned());
+                }
+            }
+            Ok(())
+        })?;
+        Ok(found)
+    }
+    /// One hop of Rust glob re-exports (#1717): `keys` by document path, each
+    /// `<path>::<module>::Name` with `<module>` the inline modules below the file. For each
+    /// Rust source at such a path whose module there has `pub` or `pub(crate)` globs and
+    /// binds `Name` by no named import, the key each glob's source module spells for `Name`,
+    /// and whether a glob is past its chain bound. Whether a source module defines or
+    /// re-exports `Name` is the caller's next read: nothing here lists a module's names.
+    pub(crate) fn rust_glob_step(
+        &self,
+        keys: &BTreeMap<String, BTreeSet<String>>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<super::RustGlobStep> {
+        let mut found = super::RustGlobStep::default();
+        self.each_rust_source(keys, check, |_, source, path, keys, check| {
+            if source.globs.is_empty() {
+                return Ok(());
+            }
+            for key in keys {
+                check()?;
+                let Some(suffix) = key
+                    .strip_prefix(path)
+                    .and_then(|rest| rest.strip_prefix("::"))
+                else {
+                    continue;
+                };
+                let (module, name) = suffix.rsplit_once("::").unwrap_or(("", suffix));
+                let Some(globs) = source.globs.get(module) else {
+                    continue;
+                };
+                if globs.named.contains(name) {
+                    continue;
+                }
+                for glob in &globs.sources {
+                    check()?;
+                    match glob {
+                        super::GlobSource::Module(document, below) => {
+                            let key = if below.is_empty() {
+                                format!("{}::{name}", document.path)
+                            } else {
+                                format!("{}::{below}::{name}", document.path)
+                            };
+                            found
+                                .keys
+                                .entry(document.path.clone())
+                                .or_default()
+                                .insert(key);
+                        }
+                        super::GlobSource::Bounded => found.bounded = true,
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(found)
+    }
     pub(crate) fn rust_catalog_digest(&self) -> [u8; 32] {
         self.rust_catalog_digest
     }

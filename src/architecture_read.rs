@@ -4,6 +4,8 @@
 //! Moved up from `store.rs` (S5, #1045). The methods are still `impl EvidenceResponse`
 //! blocks, so they run in the same read transaction and behind the same fence as before.
 //! Storage keeps the one real read, `architecture_snapshot_regions`.
+mod rust_items;
+
 use crate::architecture_core::{
     self, ArchitectureArguments, ArchitectureCore, ArchitectureProgress, ArchitectureView,
 };
@@ -250,7 +252,7 @@ impl ArchitectureContext {
             memberships.push(ArchitectureMembership {
                 app: assignment.file(&document.path),
                 layer,
-                document,
+                document: document.clone(),
             });
         }
         memberships.sort_by(|left, right| left.document.cmp(&right.document));
@@ -442,6 +444,28 @@ impl ArchitectureContext {
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<BTreeMap<String, BTreeSet<String>>> {
         self.core.rust_crates().module_path_keys(path, check)
+    }
+
+    /// The declarations the derived keys of a Rust module path name through `pub use`
+    /// re-exports (#1712), by document and syntax ID, the alias declarations they stand
+    /// for, and whether one of those re-exports is past the resolver's chain bound.
+    pub(crate) fn rust_reexported(
+        &self,
+        keys: &BTreeMap<String, BTreeSet<String>>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<crate::references::RustReexports> {
+        self.core.rust_reexports(keys, check)
+    }
+
+    /// The keys the derived keys of a Rust module path reach through one hop of `pub use`
+    /// glob re-exports (#1717), by document path, and whether a glob is past the resolver's
+    /// chain bound.
+    pub(crate) fn rust_glob_step(
+        &self,
+        keys: &BTreeMap<String, BTreeSet<String>>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<crate::references::RustGlobStep> {
+        self.core.rust_glob_step(keys, check)
     }
 
     /// Complete outgoing M∩S and incoming S→M projections. Exact native source membership
@@ -952,12 +976,43 @@ impl EvidenceResponse {
         core: &ArchitectureCore,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<serde_json::Value> {
-        let grouped = kind == "explain" && arguments["groupBy"] == "declaration";
         if kind == "endpoints" {
             return Self::endpoints_at(parsed, config, core, check);
         }
         let test_features = self.test_features(config);
-        let mut payload = Self::architecture_response_with(
+        if kind == "explain" && arguments["groupBy"] == "declaration" {
+            let config = config.expect("checked rules presence");
+            let target = &arguments["target"];
+            let path = target["path"].as_str();
+            let refs = core.references_in(parsed, None, &test_features, path, check)?;
+            let base = core.rules(config)?;
+            // Only a native module row has reference sites to group. The target must
+            // actually name that module before the request may read its document.
+            let doc = match path.filter(|_| refs.modules.iter().any(|m| m["identity"] == *target)) {
+                Some(path) => self.explanation_document(core.pin, path, check)?,
+                None => None,
+            };
+            let mut grouping =
+                crate::rules::ExplanationGroups::new(arguments, doc.as_ref(), base.work_limit());
+            let evaluated = crate::rules::evaluate_prepared_with_groups(
+                config,
+                base,
+                &refs,
+                core.rules_interfaces(config)?,
+                &parsed.paths,
+                Some(&mut grouping),
+                check,
+            )?;
+            let mut payload = grouping.explain(
+                evaluated.data,
+                arguments.get("limit").map(|_| parsed.sample_limit),
+                check,
+            )?;
+            Self::stamp_revision(&mut payload, core.pin);
+            check()?;
+            return Ok(payload);
+        }
+        Self::architecture_response_with(
             kind,
             arguments,
             parsed,
@@ -965,21 +1020,11 @@ impl EvidenceResponse {
             core,
             &test_features,
             check,
-        )?;
-        if grouped {
-            // Keep the default explain authoritative for every non-group field. The
-            // target-only replay cannot, for example, see all package manifest witnesses.
-            let mut pinned = parsed.clone();
-            pinned.pin = Some(core.pin);
-            let mut replay =
-                self.architecture_response_scoped(kind, arguments, &pinned, config, check)?;
-            crate::rules::attach_declaration_groups(&mut payload, &mut replay, check)?;
-        }
-        Ok(payload)
+        )
     }
 
-    /// [`Self::architecture_response_at`] with the read's test features, apart from endpoints
-    /// and a grouped explanation's replay. It reads no index.
+    /// [`Self::architecture_response_at`] with the read's test features, for operations
+    /// that need no further index reads.
     fn architecture_response_with(
         kind: &str,
         arguments: &serde_json::Value,
@@ -1004,7 +1049,8 @@ impl EvidenceResponse {
             }
             _ => None,
         };
-        let references = core.references_in(parsed, app_files.as_ref(), test_features, check)?;
+        let references =
+            core.references_in(parsed, app_files.as_ref(), test_features, None, check)?;
         let apps = if kind == "prompt" {
             Some(crate::rules::prompt_apps(
                 config,
@@ -1476,34 +1522,49 @@ impl EvidenceResponse {
             }
             None => None,
         };
-        // Replay only the selected source, retaining the full snapshot for
-        // resolution, module/layer assignment and destination identity.
-        let grouped_files = if kind == "explain" && arguments["groupBy"] == "declaration" {
-            arguments["target"]["path"]
-                .as_str()
-                .map(|path| BTreeSet::from([path.to_owned()]))
-        } else {
-            None
-        };
-        let references = crate::rules::project_for_rules(
+        let grouped = kind == "explain" && arguments["groupBy"] == "declaration";
+        let target = &arguments["target"];
+        let group_path = grouped.then(|| target["path"].as_str()).flatten();
+        let references = crate::rules::project_for_rules_with_groups(
             &config.into_iter().collect::<Vec<_>>(),
             &snapshot,
             &parsed.paths,
             parsed.prefix.as_deref(),
-            grouped_files.as_ref().or_else(|| {
-                assigned
-                    .as_ref()
-                    .filter(|_| kind == "references")
-                    .map(|(_, _, files)| files)
-            }),
+            assigned
+                .as_ref()
+                .filter(|_| kind == "references")
+                .map(|(_, _, files)| files),
             &self.test_features(config),
-            if kind == "explain" && arguments["groupBy"] == "declaration" {
-                crate::references::COMPLETE_EVIDENCE
-            } else {
-                parsed.sample_limit
-            },
+            parsed.sample_limit,
+            group_path,
             check,
         )?;
+        if grouped {
+            let config = config.expect("checked rules presence");
+            let doc =
+                group_path.and_then(|path| snapshot.documents.iter().find(|d| d.key.path == path));
+            let limit = crate::references::work::rules_limit(
+                snapshot.documents.len(),
+                crate::references::work::snapshot_bytes(&snapshot, check)?,
+            );
+            let mut grouping = crate::rules::ExplanationGroups::new(arguments, doc, limit);
+            let evaluated = crate::rules::evaluate_with_groups(
+                config,
+                &snapshot,
+                &references,
+                &parsed.paths,
+                &mut grouping,
+                check,
+            )?;
+            let mut payload = grouping.explain(
+                evaluated,
+                arguments.get("limit").map(|_| parsed.sample_limit),
+                check,
+            )?;
+            Self::stamp_revision(&mut payload, snapshot.pin);
+            check()?;
+            return Ok(payload);
+        }
         let apps = if kind == "prompt" {
             let candidates = crate::rules::app_candidates(&snapshot, check)?;
             Some(crate::rules::prompt_apps(config, &candidates, check)?)
@@ -1561,18 +1622,6 @@ impl EvidenceResponse {
             &mut evaluate,
             check,
         )?;
-        if kind == "explain" && arguments["groupBy"] == "declaration" {
-            let offset = arguments.get("offset").map_or(Ok(0), |value| {
-                crate::json_integer::uint(value).context("invalid_request: offset")
-            })?;
-            crate::rules::group_declarations(
-                &mut payload,
-                &snapshot,
-                offset,
-                arguments.get("limit").map(|_| parsed.sample_limit),
-                check,
-            )?;
-        }
         if let Some(apps) = apps {
             payload["apps"] = serde_json::Value::Array(apps);
         }

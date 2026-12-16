@@ -17,8 +17,8 @@ use std::{
 };
 
 pub use crate::call_selection::{
-    DefaultProducers, DocumentFacts, GraphIntegrity, GraphSnapshot, GraphSource, HistoryFacts,
-    IncomingFilter, IncomingSite, IncomingVisitor, LANGUAGE_NOTE, NO_PRODUCER_NOTE,
+    DefaultProducers, DocumentFacts, GraphBudget, GraphIntegrity, GraphSnapshot, GraphSource,
+    HistoryFacts, IncomingFilter, IncomingSite, IncomingVisitor, LANGUAGE_NOTE, NO_PRODUCER_NOTE,
     SemanticDocument, multiple_producers_note,
 };
 pub(crate) use crate::call_selection::{call_disposition, valid_producer_id};
@@ -116,7 +116,7 @@ pub enum GraphDirection {
 
 impl GraphDirection {
     /// The endpoint being expanded (not necessarily the caller of this call).
-    fn owner(self, edge: &GraphEdge) -> &str {
+    pub(crate) fn owner(self, edge: &GraphEdge) -> &str {
         match self {
             Self::Callees => &edge.from,
             Self::Callers => edge.to.as_deref().expect("incoming edge's known callee"),
@@ -299,6 +299,14 @@ pub struct GraphResult {
     pub semantic_projections: Vec<crate::model::SemanticProjection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub semantic_documents: Vec<crate::model::DocumentSemanticStatus>,
+    /// Evaluation-only (#1701): the nodes whose relation the expansion searched below the
+    /// depth bound, in node order. Only their sites belong to the answer.
+    #[serde(skip)]
+    pub expanded: Vec<String>,
+    /// Evaluation-only (#1701): `Some` when the expansion's budget ran out, with the nodes
+    /// whose relation it did not finish searching, in node order.
+    #[serde(skip)]
+    pub interrupted: Option<Vec<String>>,
 }
 
 /// In-memory record of every fact one query read.
@@ -321,6 +329,9 @@ pub struct GraphFacts {
     /// Each ranked boundary call's [`GraphSource::names_declaration`], by call ID (#778).
     /// In complete mode an absent call names nothing.
     pub named_calls: BTreeMap<String, bool>,
+    /// #1701: `Some` when the documents were read lean, with each returned node's
+    /// [`GraphSource::declaration_proofs`]. A lookup it lacks is a facts miss.
+    pub declaration_proofs: Option<BTreeMap<(DocumentKey, String), Vec<sem::Provenance>>>,
 }
 
 impl GraphFacts {
@@ -335,6 +346,7 @@ impl GraphFacts {
             history: BTreeMap::new(),
             projection_endpoints: BTreeMap::new(),
             named_calls: BTreeMap::new(),
+            declaration_proofs: None,
         }
     }
 
@@ -423,6 +435,21 @@ impl GraphSource for &GraphFacts {
         }
     }
 
+    fn declaration_proofs(
+        &mut self,
+        key: &DocumentKey,
+        syntax_id: &str,
+    ) -> Result<Option<Vec<sem::Provenance>>> {
+        let Some(proofs) = &self.declaration_proofs else {
+            return Ok(None);
+        };
+        proofs
+            .get(&(key.clone(), syntax_id.to_owned()))
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| anyhow!(FACTS_MISS))
+    }
+
     fn check(&mut self) -> Result<()> {
         Ok(())
     }
@@ -457,6 +484,13 @@ impl GraphSource for GraphFacts {
     }
     fn names_declaration(&mut self, call: &native::Call) -> Result<bool> {
         (&*self).names_declaration(call)
+    }
+    fn declaration_proofs(
+        &mut self,
+        key: &DocumentKey,
+        syntax_id: &str,
+    ) -> Result<Option<Vec<sem::Provenance>>> {
+        (&*self).declaration_proofs(key, syntax_id)
     }
     fn check(&mut self) -> Result<()> {
         Ok(())
@@ -527,7 +561,7 @@ impl GraphAnswer {
                 (defaults.as_ref().map(DefaultProducers::languages), defaults)
             }
         };
-        finish(
+        let mut result = finish(
             &self.requested,
             &mut facts,
             languages.as_ref(),
@@ -540,8 +574,22 @@ impl GraphAnswer {
                 .filter(|(owner, _)| retained.contains(*owner))
                 .map(|(owner, hints)| (owner.clone(), hints.clone()))
                 .collect(),
-        )
+        )?;
+        result.expanded = retained_ids(&full.expanded, &retained);
+        result.interrupted = full
+            .interrupted
+            .as_deref()
+            .map(|ids| retained_ids(ids, &retained));
+        Ok(result)
     }
+}
+
+/// The IDs of `ids` that a prefix retains, in order.
+fn retained_ids(ids: &[String], retained: &BTreeSet<String>) -> Vec<String> {
+    ids.iter()
+        .filter(|id| retained.contains(*id))
+        .cloned()
+        .collect()
 }
 
 fn language_name(language: sem::Language) -> &'static str {
@@ -687,7 +735,20 @@ pub fn evaluate(
     let mut expansion = Expansion::new(request, root);
     expansion.run(request, source, scope)?;
     shortest_depths(&mut expansion.nodes, &expansion.edges, request.direction);
-    Ok(Ok(finish(
+    let in_order = |set: &BTreeSet<String>, member: bool| -> Vec<String> {
+        expansion
+            .nodes
+            .iter()
+            .map(|node| &node.declaration.syntax_id)
+            .filter(|id| set.contains(*id) == member)
+            .cloned()
+            .collect()
+    };
+    let expanded = in_order(&expansion.expanded, true);
+    let interrupted = expansion
+        .interrupted
+        .then(|| in_order(&expansion.inspected, false));
+    let mut result = finish(
         request,
         source,
         scope,
@@ -696,7 +757,10 @@ pub fn evaluate(
         expansion.edges,
         expansion.frontier,
         expansion.filtered_hints,
-    )?))
+    )?;
+    result.expanded = expanded;
+    result.interrupted = interrupted;
+    Ok(Ok(result))
 }
 
 /// The working state of one bounded best-first expansion from the root.
@@ -711,6 +775,12 @@ struct Expansion {
     pending: Vec<Candidate>,
     /// The next node of `nodes` to inspect.
     head: usize,
+    /// The nodes whose inspection finished (#1701).
+    inspected: BTreeSet<String>,
+    /// The inspected nodes whose relation was searched below the depth bound (#1701).
+    expanded: BTreeSet<String>,
+    /// Whether the expansion's budget ran out (#1701).
+    interrupted: bool,
 }
 
 impl Expansion {
@@ -727,11 +797,42 @@ impl Expansion {
             filtered_hints: BTreeMap::new(),
             pending: Vec::new(),
             head: 0,
+            inspected: BTreeSet::new(),
+            expanded: BTreeSet::new(),
+            interrupted: false,
+        }
+    }
+
+    /// [`Self::expand`], stopped where it is when the source's budget runs out (#1701). Every
+    /// admission follows the inspection of every admitted node, so the edges admitted by then
+    /// are exactly the first edges of the uncut answer; pending candidates are dropped.
+    fn run(
+        &mut self,
+        request: &GraphRequest,
+        source: &mut dyn GraphSource,
+        scope: Option<&BTreeSet<String>>,
+    ) -> Result<()> {
+        match self.expand(request, source, scope) {
+            Err(error) if error.is::<GraphBudget>() => {
+                self.interrupted = true;
+                self.pending.clear();
+                Ok(())
+            }
+            outcome => outcome,
+        }
+    }
+
+    /// Marks the node being inspected as finished, and as expanded when its relation was
+    /// searched below the depth bound.
+    fn inspected(&mut self, node_id: &str, expanded: bool) {
+        self.inspected.insert(node_id.to_owned());
+        if expanded {
+            self.expanded.insert(node_id.to_owned());
         }
     }
 
     /// Inspects every admitted owner, then admits the best pending candidate, until none is left.
-    fn run(
+    fn expand(
         &mut self,
         request: &GraphRequest,
         source: &mut dyn GraphSource,
@@ -767,6 +868,7 @@ impl Expansion {
         let node_depth = node.depth;
         self.head += 1;
         if self.declared_only.contains(&node_id) {
+            self.inspected(&node_id, false);
             return Ok(());
         }
         let doc = source.document(&node.declaration.document)?;
@@ -792,6 +894,7 @@ impl Expansion {
                     local.len() as u64,
                 );
             }
+            self.inspected(&node_id, false);
             return Ok(());
         }
         let owner_test = node_id != request.root_syntax_id
@@ -850,6 +953,7 @@ impl Expansion {
                 request.direction,
             );
         }
+        self.inspected(&node_id, true);
         Ok(())
     }
 
@@ -899,6 +1003,7 @@ impl Expansion {
             )?;
             self.filter_removed(request, target_id, removed);
             add_omission(&mut self.frontier, target_id, FrontierReason::Depth, sites);
+            self.inspected(target_id, false);
             return Ok(());
         }
         let doc = source.document(&target.document)?;
@@ -965,9 +1070,9 @@ impl Expansion {
                 self.cut_evidence(target_id, reason, 1);
                 return Ok(());
             }
-            // A proven caller: its document is read in full for the node, the edge and the
-            // returned evidence.
-            let doc = source.document(&site.document)?;
+            // A proven caller: its document holds the node, the edge and, merged into it by a
+            // lean source, this call's evidence (#1701).
+            let doc = source.site_document(site)?;
             let caller = doc.declarations.get(&site.caller_id);
             let call = doc
                 .calls
@@ -1023,6 +1128,7 @@ impl Expansion {
             Ok(())
         })?;
         self.filter_removed(request, target_id, removed);
+        self.inspected(target_id, true);
         Ok(())
     }
 
@@ -1522,6 +1628,8 @@ fn finish(
         filtered_hints,
         semantic_projections,
         semantic_documents,
+        expanded: Vec::new(),
+        interrupted: None,
     })
 }
 
@@ -1606,6 +1714,23 @@ fn select_evidence(
                 }
             }
         } else if semantic.coverage.selected {
+            // #1701: a lean source reads each node's declaration-fact proofs by key; the
+            // document then holds none of its facts to scan.
+            let mut lean = Vec::new();
+            for id in ids {
+                if let Some(proofs) = source.declaration_proofs(key, id)? {
+                    lean.push(proofs);
+                }
+            }
+            if !lean.is_empty() {
+                if lean.len() != ids.len() {
+                    return Err(integrity("lean declaration proofs incomplete"));
+                }
+                for proof in lean.iter().flatten() {
+                    add_proof(proof);
+                }
+                continue;
+            }
             let internal_here = |target: &Target| match target {
                 Target::Internal {
                     syntax_id,

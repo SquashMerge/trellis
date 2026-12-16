@@ -114,6 +114,61 @@ fn bind_type(snapshot: &mut Snapshot, path: &str, leaf: &str, nth: usize, to: (&
         .push(anchor(range, None, outcome));
 }
 
+#[test]
+fn rust_impl_self_requires_an_exact_consistent_type_role_anchor() {
+    use super::inheritance::{TypeBindings, rust_headers};
+    let path = "src/lib.rs";
+    let source = "struct S<'a, 'b>(&'a &'b ());\nstruct Other;\nimpl S<'_, '_> { fn item() {} }\n";
+    let mut snapshot = snapshot(&[(path, source)]);
+    bind_type(&mut snapshot, path, "S", 1, (path, "S"));
+    let other = target(&snapshot, path, "Other");
+    let doc = &mut snapshot.documents[0];
+    let index: BTreeMap<_, _> = doc
+        .declarations
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.syntax_id.as_str(), i as u32))
+        .collect();
+    let headers = rust_headers(doc, &index, Some("item"), &mut || Ok(())).unwrap();
+    let parameters = headers
+        .parameters
+        .into_iter()
+        .map(|(i, count)| ((0, i), count))
+        .collect();
+    let type_id = |document, sid: &str| Some((document as u32, *index.get(sid)?));
+    let proof = |doc: &crate::references::DocumentInput| {
+        TypeBindings::new(doc).impl_self(&headers.impls[0], &type_id, &parameters)
+    };
+    assert!(proof(doc).is_some());
+    let rules_headers = rust_headers(doc, &index, None, &mut || Ok(())).unwrap();
+    assert_eq!(
+        TypeBindings::new(doc).impl_self(&rules_headers.impls[0], &type_id, &parameters),
+        None,
+        "Rules still treats impls with anonymous lifetimes as unproved"
+    );
+
+    let mut unproved = BTreeMap::new();
+    doc.semantic.anchors[0].type_role = false;
+    unproved.insert("not a type role", proof(doc));
+    doc.semantic.anchors[0].type_role = true;
+    doc.semantic.anchors[0].range.end += 1;
+    unproved.insert("not the exact leaf", proof(doc));
+    doc.semantic.anchors[0].range.end -= 1;
+    let mut competing = doc.semantic.anchors[0].clone();
+    doc.semantic.anchors.push(competing.clone());
+    assert!(
+        proof(doc).is_some(),
+        "a duplicate agrees with the first proof"
+    );
+    competing.outcome = other;
+    doc.semantic.anchors.push(competing);
+    unproved.insert("conflicting targets", proof(doc));
+    assert!(
+        unproved.values().all(Option::is_none),
+        "unproved anchors cannot supply an impl owner: {unproved:?}"
+    );
+}
+
 /// An `extends`/`implements` relationship of `source` in `path` to `to`.
 pub(crate) fn relate(
     snapshot: &mut Snapshot,

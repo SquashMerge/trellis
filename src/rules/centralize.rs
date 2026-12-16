@@ -284,10 +284,10 @@ fn evidence(module: &Value, site: &Site<'_>) -> Value {
 
 /// What resource evaluation reads besides the rules: each file's module and layer, by path,
 /// computed once and charged.
-struct Files<'a, 'b> {
-    evidence_limit: usize,
+struct Files<'a, 'b, 'd> {
     config: &'a Config,
     base: &'b RulesBase,
+    grouping: Option<&'b mut super::ExplanationGroups<'d>>,
     matcher: LayerMatcher<'a>,
     layers: BTreeMap<String, Option<&'a str>>,
     /// The directories that hold an indexed Rust file, when a `module` owner needs them.
@@ -295,7 +295,7 @@ struct Files<'a, 'b> {
     owners: BTreeMap<(Owner, String), String>,
 }
 
-impl<'a> Files<'a, '_> {
+impl<'a> Files<'a, '_, '_> {
     fn module(&self, path: &str) -> Result<&Value> {
         self.base
             .file_modules
@@ -404,7 +404,7 @@ pub(super) fn evaluate(
     config: &Config,
     base: &RulesBase,
     interfaces: &Extraction,
-    complete_evidence: bool,
+    grouping: Option<&mut super::ExplanationGroups<'_>>,
     filter: &[GlobSet],
     instances: &mut Vec<Value>,
     test_only: &mut Vec<Value>,
@@ -455,13 +455,9 @@ pub(super) fn evaluate(
         BUDGET
     );
     let mut files = Files {
-        evidence_limit: if complete_evidence {
-            usize::MAX
-        } else {
-            EVIDENCE
-        },
         config,
         base,
+        grouping,
         matcher: LayerMatcher::new(config),
         layers: BTreeMap::new(),
         rust_directories: None,
@@ -486,7 +482,7 @@ pub(super) fn evaluate(
 fn centralize(
     rule: &CentralizeRule,
     sites: &[Site<'_>],
-    files: &mut Files<'_, '_>,
+    files: &mut Files<'_, '_, '_>,
     filter: &[GlobSet],
     instances: &mut Vec<Value>,
     test_only: &mut Vec<Value>,
@@ -533,8 +529,16 @@ fn centralize(
             }
         }
         let status = if count >= 2 { "deviates" } else { "conforms" };
-        let mut row = row(&rule.id, files, path, &found, test, work, check)?;
-        row["destination"] = destination(identity);
+        let mut row = row(
+            &rule.id,
+            destination(identity),
+            files,
+            path,
+            &found,
+            test,
+            work,
+            check,
+        )?;
         row["status"] = json!(status);
         row["owners"] = json!(count);
         if test {
@@ -549,7 +553,16 @@ fn centralize(
         if !glob_matches(filter, path) {
             continue;
         }
-        let mut row = row(&rule.id, files, path, &found, test, work, check)?;
+        let mut row = row(
+            &rule.id,
+            Value::Null,
+            files,
+            path,
+            &found,
+            test,
+            work,
+            check,
+        )?;
         let mut reasons: Vec<&str> = ["endpoint_unreadable", "endpoint_unmatched"]
             .into_iter()
             .filter(|reason| found.iter().any(|site| site.unresolved() == *reason))
@@ -569,10 +582,12 @@ fn centralize(
 }
 
 /// The fields every resource row shares: its rule, its source file, its sites as evidence and
-/// their count. Its destination is null and its status `unknown` until the caller sets them.
+/// their count. Its status is `unknown` until the caller sets it.
+#[allow(clippy::too_many_arguments)]
 fn row(
     rule: &str,
-    files: &mut Files<'_, '_>,
+    destination: Value,
+    files: &mut Files<'_, '_, '_>,
     path: &str,
     found: &[&Site<'_>],
     test: bool,
@@ -581,18 +596,20 @@ fn row(
 ) -> Result<Value> {
     let layer = files.layer(path, work, check)?;
     let module = files.module(path)?;
-    ensure!(work.charge(found.len().min(files.evidence_limit)), BUDGET);
+    ensure!(work.charge(found.len().min(EVIDENCE)), BUDGET);
     let evidence: Vec<Value> = found
         .iter()
-        .take(files.evidence_limit)
+        .take(EVIDENCE)
         .map(|site| evidence(module, site))
         .collect();
     let unresolved: Vec<&str> = if test { vec!["test_only"] } else { vec![] };
-    Ok(
-        json!({"rule":rule,"target":module["identity"],"destination":null,"sourceLayer":layer,
-        "destinationLayer":null,"status":"unknown","excepted":false,"exceptionReason":null,"constraints":[],
-        "evidence":evidence,"unresolved":unresolved,"referenceCount":found.len()}),
-    )
+    let row = json!({"rule":rule,"target":module["identity"],"destination":destination,"sourceLayer":layer,
+         "destinationLayer":null,"status":"unknown","excepted":false,"exceptionReason":null,"constraints":[],
+         "evidence":evidence,"unresolved":unresolved,"referenceCount":found.len()});
+    if let Some(grouping) = files.grouping.as_deref_mut() {
+        grouping.record_calls(test, &row, found.iter().map(|site| &site.call.range), check)?;
+    }
+    Ok(row)
 }
 
 /// The access rules' endpoint instances: one per rule, source file and selected endpoint,
@@ -600,7 +617,7 @@ fn row(
 /// with no proved endpoint, as `[{target, calls}]`.
 fn access(
     sites: &[Site<'_>],
-    files: &mut Files<'_, '_>,
+    files: &mut Files<'_, '_, '_>,
     filter: &[GlobSet],
     instances: &mut Vec<Value>,
     test_only: &mut Vec<Value>,
@@ -645,8 +662,16 @@ fn access(
         } else {
             "conforms"
         };
-        let mut row = row(&rule.id, files, path, &found, test, work, check)?;
-        row["destination"] = destination(identity);
+        let mut row = row(
+            &rule.id,
+            destination(identity),
+            files,
+            path,
+            &found,
+            test,
+            work,
+            check,
+        )?;
         row["status"] = json!(status);
         if test {
             &mut *test_only

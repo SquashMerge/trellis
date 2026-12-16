@@ -206,6 +206,7 @@ fn incoming(callers: usize) -> (McpIncomingWithLines, crate::store::McpSemantic)
             points_elsewhere_omitted: 0,
             points_elsewhere_unproven: 0,
             unmeasured: Default::default(),
+            before: None,
         },
         crate::store::McpSemantic {
             documents: vec![],
@@ -269,6 +270,7 @@ fn explore_native_closure_incoming_rebases_offset_rows_counts_proofs_and_own_sta
                 range,
                 compact: false,
                 local_closure: true,
+                paging: None,
             },
             super::native::IncomingOmitted {
                 bound_elsewhere: 7,
@@ -332,7 +334,8 @@ fn explore_native_closure_incoming_rebases_offset_rows_counts_proofs_and_own_sta
             RetainedRows {
                 range: 7..7,
                 compact: false,
-                local_closure: true
+                local_closure: true,
+                paging: None,
             },
             Default::default()
         )
@@ -354,6 +357,7 @@ fn explore_native_closure_incoming_keeps_root_coverage_outside_the_searched_scop
             range: 0..0,
             compact: false,
             local_closure: true,
+            paging: None,
         },
         Default::default(),
     )
@@ -440,7 +444,7 @@ fn default_semantic_caller_page_stays_under_26_kib() {
 
 #[test]
 fn the_basis_table_keeps_the_emitted_caller_prefix_inside_the_response_cap() {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
     let requested = 20;
     let page = project(requested, false);
     let callers = page["data"]["callers"].as_array().unwrap();
@@ -479,75 +483,49 @@ fn the_basis_table_keeps_the_emitted_caller_prefix_inside_the_response_cap() {
         .collect();
     assert_eq!(actual_proofs, expected_proofs);
 
-    // Compact projection supplies the exact prefix items, document refs and
-    // disclosure. Restore its omitted full evidence from this Rust-only fixture.
+    // The full answer for exactly the emitted callers, with the byte cut's disclosure: the
+    // same items, document refs, basis table and proofs (#1700: compact rows are slim, so
+    // the prefix is the full projection of the shorter relation).
     let full_prefix = |count: usize| {
-        let mut prefix = project(count, true);
-        assert_eq!(prefix["data"]["callers"].as_array().unwrap().len(), count);
-        let mut coverage = BTreeMap::new();
-        let mut proofs = BTreeMap::new();
-        for row in &fixture.selected.selected.coverage {
-            coverage.insert(
-                (row.producer_id.clone(), row.document_path.clone()),
-                row.clone(),
-            );
-        }
-        for proof in &fixture.selected.selected.provenance {
-            proofs.insert(proof.id.clone(), proof.clone());
-        }
-        for (index, caller) in prefix["data"]["callers"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .enumerate()
-        {
-            let item = &fixture.calls[index];
-            let bound = semantic.call(index).unwrap();
-            caller["binding"] = json!(bound.binding);
-            caller["semanticBasis"] = json!(bound.provenance.basis);
-            coverage.insert(
-                (
-                    item.coverage.producer_id.clone(),
-                    item.coverage.document_path.clone(),
-                ),
-                item.coverage.clone(),
-            );
-            let tuple: crate::native_evidence::Coverage = wire_row(&bound.coverage).unwrap();
-            coverage.insert(
-                (tuple.producer_id.clone(), tuple.document_path.clone()),
-                tuple,
-            );
-            proofs.insert(item.provenance.id.clone(), item.provenance.clone());
-            for proof in &bound.proofs {
-                proofs.insert(proof.id.clone(), wire_row(proof).unwrap());
-            }
-        }
-        let (bases, mut proofs) = intern_bases(
-            prefix["data"]["callers"].as_array_mut().unwrap(),
-            proofs.into_values(),
+        let (facts, semantic) = incoming(requested);
+        let mut prefix = super::native::incoming_rows(
+            &facts,
+            &semantic,
+            &super::test_support::rust_semantic("fresh", [326, 14, 312, 0, 29]),
+            super::native::RetainedRows {
+                range: 0..count,
+                compact: false,
+                local_closure: false,
+                paging: None,
+            },
+            Default::default(),
         )
-        .unwrap();
-        label_projected_proofs(&mut proofs, &semantic, count).unwrap();
-        prefix["data"]["semanticBases"] = json!(bases);
-        prefix["data"]["coverage"] = json!(coverage.into_values().collect::<Vec<_>>());
-        prefix["data"]["provenance"] = json!(proofs);
-        // #944: compact lists only the searched language's scope row; the full answer
-        // lists all five, whatever the prefix.
-        prefix["data"]["scopeCoverage"] = page["data"]["scopeCoverage"].clone();
+        .unwrap()
+        .envelope(
+            &json!(1),
+            facts.selected.selected.pin,
+            std::path::Path::new("/Users/someone/projects/trellis"),
+            false,
+        );
+        assert_eq!(prefix["data"]["callers"].as_array().unwrap().len(), count);
         prefix["truncationReason"] = json!("response_bytes");
-        // #1674: the byte cut, not a limit, made this page short.
+        // #1674, #1700: the byte cut, not a limit, made this page short.
         prefix["data"]["completeness"] = page["data"]["completeness"].clone();
+        prefix["data"]["page"] = page["data"]["page"].clone();
         prefix
     };
     let completeness = &page["data"]["completeness"];
     assert_eq!(completeness["truncated"], true);
     assert_eq!(completeness["unprovenSites"], emitted as u64);
+    // #1700: a byte cut continues from the first caller left out.
     assert!(
         completeness["note"]
             .as_str()
             .unwrap()
-            .contains("more sites than fit in one response")
+            .contains(&format!("more sites: page with offset {emitted}")),
+        "{completeness}"
     );
+    assert_eq!(page["data"]["page"]["nextOffset"], emitted);
     assert_eq!(full_prefix(emitted), page);
     assert!(
         frame_bytes(&full_prefix(emitted + 1)) > super::super::wire::RESPONSE_BYTES,
@@ -628,12 +606,21 @@ fn compact_fits_twenty_semantic_callers_under_25_kib() {
     for field in ["coverage", "provenance", "semanticBases"] {
         assert!(!data.contains_key(field), "{field}");
     }
+    // #1700: the slim rows share their outcome once, in `data.defaults`.
+    let defaults = &page["data"]["defaults"];
+    assert_eq!(defaults["disposition"], "resolved");
+    assert_eq!(defaults["evidenceTier"], "semantic");
     for caller in page["data"]["callers"].as_array().unwrap() {
-        assert!(caller.get("binding").is_none());
-        assert!(caller.get("semanticBasisRef").is_none());
-        assert_eq!(caller["disposition"], "resolved");
-        assert_eq!(caller["evidenceTier"], "semantic");
-        assert!(caller["targetId"].is_string());
+        for field in [
+            "binding",
+            "semanticBasisRef",
+            "callId",
+            "doc",
+            "disposition",
+        ] {
+            assert!(caller.get(field).is_none(), "{field}: {caller}");
+        }
+        assert!(caller["callerLookupKey"].is_string() && caller["path"].is_string());
     }
     // Completeness and warnings are those of the full answer.
     let full = project(20, false);
@@ -1881,6 +1868,7 @@ fn outgoing_answer(calls: usize) -> crate::store::mcp_read::McpOutgoingWithLines
         external_omitted: None,
         external_unproven: 0,
         unmeasured: Default::default(),
+        before: None,
     }
 }
 
@@ -1899,10 +1887,9 @@ fn project_outgoing(calls: usize, compact: bool) -> Value {
     .unwrap()
 }
 
-/// #944: per field, compact outgoing calls leave out the byte-offset site label and the
-/// optional name hints the full answer carries; everything else about each call, the
-/// warnings and completeness are the full answer's, and the document table lists only
-/// the calls' own document.
+/// #944, #1700: compact outgoing calls are Explore's slim rows: no byte-offset site label,
+/// name hints, IDs or document table; the shared path and outcome are written once in
+/// `data.defaults`; the warnings and completeness are the full answer's.
 #[test]
 fn compact_outgoing_drops_site_labels_and_name_hints() {
     for calls in [crate::mcp::CALL_DEFAULT_LIMIT, 50] {
@@ -1912,6 +1899,8 @@ fn compact_outgoing_drops_site_labels_and_name_hints() {
         let compact_calls = compact["data"]["calls"].as_array().unwrap();
         assert_eq!(full_calls.len(), calls);
         assert_eq!(compact_calls.len(), calls);
+        let defaults = &compact["data"]["defaults"];
+        assert_eq!(defaults["path"], "src/mcp/projection.rs", "{defaults}");
         for (full_call, compact_call) in full_calls.iter().zip(compact_calls) {
             let label = full_call["displayKey"].as_str().unwrap();
             assert!(
@@ -1919,26 +1908,26 @@ fn compact_outgoing_drops_site_labels_and_name_hints() {
                 "{label}"
             );
             assert!(full_call["nativeCandidates"].is_object());
-            let mut kept = full_call.as_object().unwrap().clone();
+            assert_eq!(compact_call["line"], full_call["lines"]["start"]);
+            for field in ["calleeText", "disposition", "boundaryReason", "freshness"] {
+                let value = compact_call.get(field).unwrap_or(&defaults[field]);
+                assert_eq!(value, &full_call[field], "{field}");
+            }
             for field in [
                 "displayKey",
                 "nativeCandidates",
                 "doc",
+                "callId",
+                "ownerSyntaxId",
+                "range",
                 "binding",
                 "semanticBasisRef",
+                "path",
             ] {
-                kept.remove(field);
+                assert!(compact_call.get(field).is_none(), "{field}: {compact_call}");
             }
-            let mut compact_fields = compact_call.as_object().unwrap().clone();
-            assert_eq!(compact_fields.remove("doc"), Some(json!(0)));
-            assert_eq!(compact_fields, kept, "calls={calls}");
         }
-        assert_eq!(
-            compact["data"]["documents"],
-            json!([{"ref":0,"document":document("src/mcp/projection.rs"),
-                "revisionId":REVISION,"contentHash":hex(7, 64),
-                "provenanceId":format!("native-proof:v1:{}", hex(7, 64))}])
-        );
+        assert!(compact["data"].get("documents").is_none());
         for field in [
             "warnings",
             "partial",

@@ -6,9 +6,9 @@
 - **Ratification:** proposed, for ratification under the supervisor's delegation
 - **Amends:** [Protocol, negotiation and transport](../../mcp-readonly-pilot-contract.md#protocol-negotiation-and-transport), [Amendment (#1590): small advertised output schemas](1590-small-output-schemas.md#amendment-1590-small-advertised-output-schemas), [Amendment (#1673): short descriptions, visible selectors and a flat `data` envelope](1673-short-descriptions.md#amendment-1673-short-descriptions-visible-selectors-and-a-flat-data-envelope)
 
-`toolVersion` is **67** (previously 66), because the catalog changes. No tool accepts or
+`toolVersion` is **69** (previously 68, #1700 by #1715), because the catalog changes. No tool accepts or
 returns anything different: the server validates every call exactly as before, with the same
-codes and messages, and describe's `toolVersion` is the constant 67.
+codes and messages, and describe's `toolVersion` is the constant 69.
 
 - **Why.** After #1673, OpenCode code mode's discovery of the default catalog was 18,474
   bytes, resent on every later turn. The rendered input signatures were about 10 KB of it,
@@ -63,11 +63,12 @@ codes and messages, and describe's `toolVersion` is the constant 67.
   schemas too, within #1673's description budgets.
 - **The full schemas.** `trellis mcp --full-output-schemas` advertises each tool's full input
   schema as well as its full output schema, for clients that validate with them or generate
-  code from them. The flag keeps its name. With it, the catalog differs from `toolVersion`
-  66's only in the descriptions above and the `toolVersion` constant.
+  code from them. The flag keeps its name. With it, the catalog differs from the one
+  without this change only in the descriptions above.
 - **Measurements.** Discovery as OpenCode code mode renders it (`search({namespace:"trellis"})`,
   UTF-8 bytes, `tests/codemode-signature.mjs`): the default catalog goes from 18,474 to
-  15,326 bytes, and `--tools explore` from 1,256 to 1,160. A test allows up to
+  15,326 bytes, and `--tools explore` from 1,256 to 1,160 (measured at `toolVersion` 67; against
+  main with #1700's `offset`, the default goes from 18,604 to 15,434). A test allows up to
   15,872 and 1,216 bytes. The modern default `tools/list` frame with the largest
   request ID goes from 29,123 to 25,295 bytes (budget 65,536), and the full catalog's, with
   the new descriptions, from 248,378 to 248,815 bytes (cap 262,144); the per-entry budgets

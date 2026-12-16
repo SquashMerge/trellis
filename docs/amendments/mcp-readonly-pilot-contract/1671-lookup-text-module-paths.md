@@ -66,12 +66,16 @@ key (`src/lib.rs::S::method`) or a suggested syntax ID still resolves it. Resolv
 them is [#1679](https://github.com/SquashMerge/trellis/issues/1679). The literal stable
 key, which is lexical, and the syntax ID still name these declarations directly.
 
+*Proposed amendment [#1679: proved Rust associated items](1679-rust-associated-items.md) adds a terminal `Type::item` after the proved modules, using current Rust semantic evidence.*
+
 The matches join the literal's own exhaustive symbol matches before cardinality:
 one target resolves, several return candidates only, and none is `not_found` with
 #1639's suggestions. A document no proved chain reaches, a re-export, an `extern` crate
 name or a package name as the first segment is not followed. Resolving a module path
 needs the core, so an explicit `kind:"symbol"` with a module-path literal captures the
 configuration strictly and waits for the core as an unrestricted lookup does.
+
+*Proposed amendment [#1712: Explore follows Rust `pub use` re-exports](1712-follow-rust-reexports.md#re-exports) follows a module's named `pub` and `pub(crate)` re-exports as the final segment, through the references core's bounded chains.*
 
 ## Caller lookup keys
 

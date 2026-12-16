@@ -298,6 +298,13 @@ pub(super) fn declaration_read<'a>(
     }))
 }
 
+/// A call list's validated `offset` (#1700); a safe UInt beyond `usize` is past any end.
+fn call_offset(args: &serde_json::Map<String, serde_json::Value>) -> usize {
+    args.get("offset")
+        .and_then(wire::uint)
+        .map_or(0, |offset| usize::try_from(offset).unwrap_or(usize::MAX))
+}
+
 /// `trellis_outgoing_calls`: a declaration's calls with their semantic evidence.
 pub(super) fn outgoing_read<'a>(
     cx: ReadCx<'a>,
@@ -316,6 +323,8 @@ pub(super) fn outgoing_read<'a>(
     let limit = args.get("limit").map_or(CALL_DEFAULT_LIMIT, |v| {
         wire::uint(v).expect("validated limit") as usize
     });
+    // #1700: a page continues from `offset`, a previous answer's `page.nextOffset`.
+    let offset = call_offset(args);
     let compact = args.get("compact").and_then(|v| v.as_bool()) == Some(true);
     // #665: compact leaves external calls out unless `includeExternal`.
     let include_external = args
@@ -346,8 +355,10 @@ pub(super) fn outgoing_read<'a>(
         };
         let found = match response.mcp_outgoing_with_lines_excluding(
             symbol_id,
+            offset,
             limit,
             (!include_external).then_some(producer),
+            producer,
             expected,
             &|| runtime.mcp_hint_clock_now(accepted),
             deadline,
@@ -370,12 +381,17 @@ pub(super) fn outgoing_read<'a>(
             }
             semantic => semantic?,
         };
-        Ok(projection::outgoing(
+        Ok(projection::outgoing_page(
             id,
             found,
             &semantic,
             &response.mcp_language_tiers()?,
             compact,
+            projection::Paging::Standalone {
+                offset,
+                caller_keys: None,
+                arguments: Some(args),
+            },
             root,
             sampled,
             modern,
@@ -403,6 +419,8 @@ pub(super) fn incoming_read<'a>(
     let limit = args.get("limit").map_or(CALL_DEFAULT_LIMIT, |v| {
         wire::uint(v).expect("validated limit") as usize
     });
+    // #1700: a page continues from `offset`, a previous answer's `page.nextOffset`.
+    let offset = call_offset(args);
     let compact = args.get("compact").and_then(|v| v.as_bool()) == Some(true);
     // #1638 (owner ruling 2026-12-10): `pointsElsewhere` callers are left out unless asked.
     let include_elsewhere = args.get("includeElsewhere").and_then(|v| v.as_bool()) == Some(true);
@@ -440,6 +458,7 @@ pub(super) fn incoming_read<'a>(
         };
         let found = match response.mcp_incoming_excluding_bound_elsewhere(
             symbol_id,
+            offset,
             limit,
             expected,
             producer,
@@ -464,12 +483,26 @@ pub(super) fn incoming_read<'a>(
             }
             semantic => semantic?,
         };
-        Ok(projection::incoming(
+        // #1671, #1700: a compact caller row names its caller by the key Explore accepts.
+        let keys = if compact {
+            response.mcp_stable_lookup_keys(
+                found.calls.iter().map(|call| &call.caller),
+                found.selected.selected.pin,
+            )?
+        } else {
+            Default::default()
+        };
+        Ok(projection::incoming_page(
             id,
             found,
             &semantic,
             &response.mcp_language_tiers()?,
             compact,
+            projection::Paging::Standalone {
+                offset,
+                caller_keys: Some(&keys),
+                arguments: Some(args),
+            },
             root,
             sampled,
             modern,
@@ -478,6 +511,10 @@ pub(super) fn incoming_read<'a>(
         .unwrap_or_else(|| tools::failure(id, "range_too_large")))
     }))
 }
+
+/// The part of a call graph's deadline kept back from its expansion (#1701): the node proofs,
+/// the unmeasured probe and the projection run in it after a budget cut.
+const GRAPH_RESERVE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// `trellis_call_graph`: the rooted call graph, optionally within an app's files.
 pub(super) fn call_graph_read<'a>(
@@ -532,6 +569,21 @@ pub(super) fn call_graph_read<'a>(
                 Err(envelope) => return Ok(envelope),
             };
         }
+        // #1701: the expansion stops at a soft budget, leaving the reserve for the proofs,
+        // the unmeasured probe and the projection, and answers the graph built so far.
+        // Cancellation and the call deadline still abort it.
+        let budget = deadline.checked_sub(GRAPH_RESERVE).unwrap_or(deadline);
+        let mut expand = || {
+            let now = runtime.mcp_clock_now();
+            if cancel.load(std::sync::atomic::Ordering::Acquire) || now >= deadline {
+                anyhow::bail!("deadline_exceeded: MCP call graph deadline");
+            }
+            if now >= budget {
+                return Err(crate::graph_query::GraphBudget.into());
+            }
+            Ok(())
+        };
+        let mut answer = response.graph_query_directed(&query, direction, expected, &mut expand)?;
         let mut check = || {
             if cancel.load(std::sync::atomic::Ordering::Acquire)
                 || runtime.mcp_clock_now() >= deadline
@@ -540,18 +592,25 @@ pub(super) fn call_graph_read<'a>(
             }
             Ok(())
         };
-        let mut answer = response.graph_query_directed(&query, direction, expected, &mut check)?;
         if let Err(error) = &answer.outcome {
             return Ok(call_graph_failure(id, error));
         }
         let stable_lookup_key = response.mcp_stable_lookup_key(&query.root_syntax_id, expected)?;
-        // #715: compact nodes keep their stable lookup keys.
+        // #715: compact nodes keep their stable lookup keys; #1701: so do the nodes the
+        // completeness names.
         let node_keys = match &answer.outcome {
-            Ok(result) if compact => response.mcp_stable_lookup_keys(
-                result.nodes.iter().map(|node| &node.declaration),
-                answer.basis,
-            )?,
-            _ => Default::default(),
+            Ok(result) => {
+                let named = projection::graph_named_nodes(result);
+                response.mcp_stable_lookup_keys(
+                    result
+                        .nodes
+                        .iter()
+                        .map(|node| &node.declaration)
+                        .filter(|node| compact || named.contains(node.syntax_id.as_str())),
+                    answer.basis,
+                )?
+            }
+            Err(_) => Default::default(),
         };
         // #1674: unmeasured source that could hold a site of an expanded node.
         let unmeasured = match &answer.outcome {

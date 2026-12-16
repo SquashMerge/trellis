@@ -584,6 +584,7 @@
         },
         "includeExternal": true,
         "limit": 5,
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "scip",
         "symbolId": "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -603,6 +604,7 @@
         },
         "includeExternal": true,
         "limit": 5,
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "scip",
         "symbolId": "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -622,6 +624,7 @@
         },
         "includeExternal": true,
         "limit": 5,
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "scip",
         "symbolId": "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -641,6 +644,7 @@
         },
         "includeExternal": true,
         "limit": 0,
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "scip",
         "symbolId": "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -660,6 +664,7 @@
         },
         "includeExternal": true,
         "limit": 51,
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "scip",
         "symbolId": "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -680,6 +685,7 @@
         "includeExternal": true,
         "limit": 5,
         "lookupKey": "",
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "scip",
         "workspace": "/checkout"
@@ -698,6 +704,47 @@
         },
         "includeExternal": true,
         "limit": 5,
+        "offset": -1,
+        "schemaVersion": 1,
+        "semanticProducerId": "scip",
+        "symbolId": "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "workspace": "/checkout"
+      },
+      "code": "invalid_request",
+      "keyword": "minimum",
+      "pointer": "/properties/offset/minimum",
+      "tool": "trellis_outgoing_calls"
+    },
+    {
+      "arguments": {
+        "compact": true,
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "includeExternal": true,
+        "limit": 5,
+        "offset": 9007199254740992,
+        "schemaVersion": 1,
+        "semanticProducerId": "scip",
+        "symbolId": "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "workspace": "/checkout"
+      },
+      "code": "invalid_request",
+      "keyword": "maximum",
+      "pointer": "/properties/offset/maximum",
+      "tool": "trellis_outgoing_calls"
+    },
+    {
+      "arguments": {
+        "compact": true,
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "includeExternal": true,
+        "limit": 5,
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "",
         "symbolId": "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -717,6 +764,7 @@
         },
         "includeExternal": true,
         "limit": 5,
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": {
           "$repeat": [
@@ -741,6 +789,7 @@
         },
         "includeExternal": true,
         "limit": 5,
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "scip",
         "symbolId": "sid:v1:zz",
@@ -760,6 +809,7 @@
         },
         "includeExternal": true,
         "limit": 5,
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "scip",
         "symbolId": "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -784,6 +834,7 @@
         },
         "includeElsewhere": true,
         "limit": 5,
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "scip",
         "symbolId": "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -803,6 +854,7 @@
         },
         "includeElsewhere": true,
         "limit": 5,
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "scip",
         "symbolId": "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -822,6 +874,7 @@
         },
         "includeElsewhere": true,
         "limit": 5,
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "scip",
         "symbolId": "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -841,6 +894,7 @@
         },
         "includeElsewhere": true,
         "limit": 0,
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "scip",
         "symbolId": "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -860,6 +914,7 @@
         },
         "includeElsewhere": true,
         "limit": 51,
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "scip",
         "symbolId": "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -880,6 +935,7 @@
         "includeElsewhere": true,
         "limit": 5,
         "lookupKey": "",
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "scip",
         "workspace": "/checkout"
@@ -898,6 +954,47 @@
         },
         "includeElsewhere": true,
         "limit": 5,
+        "offset": -1,
+        "schemaVersion": 1,
+        "semanticProducerId": "scip",
+        "symbolId": "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "workspace": "/checkout"
+      },
+      "code": "invalid_request",
+      "keyword": "minimum",
+      "pointer": "/properties/offset/minimum",
+      "tool": "trellis_incoming_calls"
+    },
+    {
+      "arguments": {
+        "compact": true,
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "includeElsewhere": true,
+        "limit": 5,
+        "offset": 9007199254740992,
+        "schemaVersion": 1,
+        "semanticProducerId": "scip",
+        "symbolId": "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "workspace": "/checkout"
+      },
+      "code": "invalid_request",
+      "keyword": "maximum",
+      "pointer": "/properties/offset/maximum",
+      "tool": "trellis_incoming_calls"
+    },
+    {
+      "arguments": {
+        "compact": true,
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "includeElsewhere": true,
+        "limit": 5,
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "",
         "symbolId": "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -917,6 +1014,7 @@
         },
         "includeElsewhere": true,
         "limit": 5,
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": {
           "$repeat": [
@@ -941,6 +1039,7 @@
         },
         "includeElsewhere": true,
         "limit": 5,
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "scip",
         "symbolId": "sid:v1:zz",
@@ -960,6 +1059,7 @@
         },
         "includeElsewhere": true,
         "limit": 5,
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "scip",
         "symbolId": "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -5801,6 +5901,10 @@
           "lookupKey": {
             "type": "string"
           },
+          "offset": {
+            "default": 0,
+            "type": "integer"
+          },
           "schemaVersion": {
             "const": 1
           },
@@ -5898,6 +6002,12 @@
           "lookupKey": {
             "minLength": 1,
             "type": "string"
+          },
+          "offset": {
+            "default": 0,
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
           },
           "schemaVersion": {
             "const": 1
@@ -6235,6 +6345,10 @@
           "lookupKey": {
             "type": "string"
           },
+          "offset": {
+            "default": 0,
+            "type": "integer"
+          },
           "schemaVersion": {
             "const": 1
           },
@@ -6332,6 +6446,12 @@
           "lookupKey": {
             "minLength": 1,
             "type": "string"
+          },
+          "offset": {
+            "default": 0,
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
           },
           "schemaVersion": {
             "const": 1
@@ -8416,6 +8536,7 @@
         },
         "includeExternal": true,
         "limit": 5,
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "scip",
         "symbolId": "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -8433,6 +8554,7 @@
         "includeExternal": true,
         "limit": 5,
         "lookupKey": "src/a.rs::f",
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "scip",
         "workspace": "/checkout"
@@ -8448,6 +8570,7 @@
         },
         "includeElsewhere": true,
         "limit": 5,
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "scip",
         "symbolId": "sid:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -8465,6 +8588,7 @@
         "includeElsewhere": true,
         "limit": 5,
         "lookupKey": "src/a.rs::f",
+        "offset": 3,
         "schemaVersion": 1,
         "semanticProducerId": "scip",
         "workspace": "/checkout"

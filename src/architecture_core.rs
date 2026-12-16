@@ -356,13 +356,32 @@ impl ArchitectureCore {
             && self.dependencies.order.len() == self.dependencies.documents.len()
     }
 
-    pub(crate) fn document_keys(&self) -> Vec<DocumentKey> {
-        self.dependencies.order.to_vec()
+    pub(crate) fn document_keys(&self) -> &[DocumentKey] {
+        &self.dependencies.order
     }
 
     /// Every Rust document's proved crate root (#1274), for Rust module paths (#1671).
     pub(crate) fn rust_crates(&self) -> &crate::references::RustCrates {
         self.references.rust_crates()
+    }
+
+    /// What the derived keys of a Rust module path name through `pub use` re-exports
+    /// (#1712), as the reference resolution proved them.
+    pub(crate) fn rust_reexports(
+        &self,
+        keys: &BTreeMap<String, std::collections::BTreeSet<String>>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<crate::references::RustReexports> {
+        self.references.rust_reexports(keys, check)
+    }
+
+    /// One hop of Rust glob re-exports from the derived keys of a module path (#1717).
+    pub(crate) fn rust_glob_step(
+        &self,
+        keys: &BTreeMap<String, std::collections::BTreeSet<String>>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<crate::references::RustGlobStep> {
+        self.references.rust_glob_step(keys, check)
     }
 
     pub(crate) fn full_reference_trace(
@@ -413,6 +432,7 @@ impl ArchitectureCore {
         parsed: &ArchitectureArguments,
         files: Option<&std::collections::BTreeSet<String>>,
         test_features: &[String],
+        group_path: Option<&str>,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<Projection> {
         self.references.select_classified(
@@ -421,7 +441,10 @@ impl ArchitectureCore {
             files,
             test_features,
             parsed.sample_limit,
-            self.site_rules(),
+            crate::references::SiteRules {
+                group_path,
+                ..self.site_rules()
+            },
             check,
         )
     }

@@ -1,7 +1,8 @@
 //! Rule evaluation: preparation, the policy join over references, and `explain`.
 //! `RulesBase` stays in `rules.rs`.
 use super::{
-    Config, DocumentEvaluation, ExceptionKind, ExternalSelector, RulesBase, Targets,
+    Config, DocumentEvaluation, ExceptionKind, ExplanationGroups, ExternalSelector, RulesBase,
+    Targets,
     apps::{
         AppScope, LayerMatcher, Scopes, authored_roots, detect_under, effective_apps, validate_apps,
     },
@@ -309,6 +310,7 @@ pub(crate) fn evaluate_with_layers<'a>(
         snapshot,
         refs,
         paths,
+        None,
         check,
         crate::parallel::default_workers(),
     )
@@ -323,7 +325,27 @@ pub fn evaluate_with_workers(
     workers: usize,
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<Value> {
-    Ok(evaluate_with_layers_workers(config, snapshot, refs, paths, check, workers)?.data)
+    Ok(evaluate_with_layers_workers(config, snapshot, refs, paths, None, check, workers)?.data)
+}
+
+pub(crate) fn evaluate_with_groups(
+    config: &Config,
+    snapshot: &Snapshot,
+    refs: &Projection,
+    paths: &[String],
+    grouping: &mut ExplanationGroups<'_>,
+    check: &mut (impl FnMut() -> Result<()> + Send),
+) -> Result<Value> {
+    Ok(evaluate_with_layers_workers(
+        config,
+        snapshot,
+        refs,
+        paths,
+        Some(grouping),
+        check,
+        crate::parallel::default_workers(),
+    )?
+    .data)
 }
 
 fn evaluate_with_layers_workers<'a>(
@@ -331,13 +353,22 @@ fn evaluate_with_layers_workers<'a>(
     snapshot: &Snapshot,
     refs: &'a Projection,
     paths: &[String],
+    grouping: Option<&mut ExplanationGroups<'_>>,
     check: &mut (impl FnMut() -> Result<()> + Send),
     workers: usize,
 ) -> Result<Evaluation<'a>> {
     let base = prepare_with_workers(config, snapshot, paths, check, workers)?;
     // #1273: a resource rule reads the snapshot's interfaces, extracted for this request.
     let interfaces = super::centralize::extract(config, &base, snapshot, refs, check)?;
-    evaluate_prepared(config, &base, refs, interfaces.as_ref(), paths, check)
+    evaluate_prepared_with_groups(
+        config,
+        &base,
+        refs,
+        interfaces.as_ref(),
+        paths,
+        grouping,
+        check,
+    )
 }
 
 /// The references of `snapshot` that the evaluation of each of `configs` can use: with every
@@ -354,6 +385,31 @@ pub fn project_for_rules(
     sample_limit: usize,
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<Projection> {
+    project_for_rules_with_groups(
+        configs,
+        snapshot,
+        paths,
+        prefix,
+        files,
+        test_features,
+        sample_limit,
+        None,
+        check,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_for_rules_with_groups(
+    configs: &[&Config],
+    snapshot: &Snapshot,
+    paths: &[String],
+    prefix: Option<&str>,
+    files: Option<&BTreeSet<String>>,
+    test_features: &[String],
+    sample_limit: usize,
+    group_path: Option<&str>,
+    check: &mut (impl FnMut() -> Result<()> + Send),
+) -> Result<Projection> {
     // #1270: the paths of every file's access rules, matched at each site before sampling.
     let selections: Vec<_> = configs
         .iter()
@@ -362,7 +418,7 @@ pub fn project_for_rules(
         .into_iter()
         .collect();
     let within = configs.iter().any(|config| config.has_within());
-    if !within && selections.is_empty() && sample_limit != crate::references::COMPLETE_EVIDENCE {
+    if !within && selections.is_empty() && group_path.is_none() {
         return crate::references::project_where(
             snapshot,
             paths,
@@ -399,6 +455,7 @@ pub fn project_for_rules(
                 .as_ref()
                 .map(|oracle| oracle as &dyn crate::references::CallClassifier),
             paths: &selections,
+            group_path,
         },
         check,
     )
@@ -549,8 +606,20 @@ pub(crate) fn evaluate_prepared<'a>(
     paths: &[String],
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<Evaluation<'a>> {
+    evaluate_prepared_with_groups(config, base, refs, interfaces, paths, None, check)
+}
+
+pub(crate) fn evaluate_prepared_with_groups<'a>(
+    config: &'a Config,
+    base: &RulesBase,
+    refs: &'a Projection,
+    interfaces: Option<&crate::interfaces::Extraction>,
+    paths: &[String],
+    grouping: Option<&mut ExplanationGroups<'_>>,
+    check: &mut (impl FnMut() -> Result<()> + Send),
+) -> Result<Evaluation<'a>> {
     let filter = path_filter(config, paths)?;
-    evaluate_filtered(config, base, refs, interfaces, filter, check)
+    evaluate_filtered(config, base, refs, interfaces, filter, grouping, check)
 }
 
 impl Config {
@@ -575,7 +644,15 @@ impl Config {
                     .build()?,
             );
         }
-        evaluate_filtered(self, base, refs, interfaces, vec![builder.build()?], check)
+        evaluate_filtered(
+            self,
+            base,
+            refs,
+            interfaces,
+            vec![builder.build()?],
+            None,
+            check,
+        )
     }
 }
 
@@ -585,6 +662,7 @@ fn evaluate_filtered<'a>(
     refs: &'a Projection,
     interfaces: Option<&crate::interfaces::Extraction>,
     filter: Vec<GlobSet>,
+    mut grouping: Option<&mut ExplanationGroups<'_>>,
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<Evaluation<'a>> {
     ensure!(
@@ -674,6 +752,7 @@ fn evaluate_filtered<'a>(
                     calls,
                     paths: EdgePathMatches { refs, test, index },
                 },
+                grouping.as_deref_mut(),
                 rows,
                 &mut unjudged,
                 &mut work,
@@ -682,7 +761,13 @@ fn evaluate_filtered<'a>(
         }
     }
     if !config.layers.is_empty() || !Scopes::new(base.apps()).is_empty() {
-        join.unresolved_rows(refs, &mut instances, &mut test_only, check)?;
+        join.unresolved_rows(
+            refs,
+            grouping.as_deref_mut(),
+            &mut instances,
+            &mut test_only,
+            check,
+        )?;
     }
     // #1273: resource instances, beside `$layers`, `$external` and the access rules.
     let unresolved_endpoints = match interfaces.filter(|_| config.has_resource_rules()) {
@@ -690,7 +775,7 @@ fn evaluate_filtered<'a>(
             config,
             base,
             interfaces,
-            refs.complete_evidence,
+            grouping,
             &filter,
             &mut instances,
             &mut test_only,
@@ -981,6 +1066,7 @@ impl PolicyJoin<'_, '_> {
     fn edge_rows(
         &self,
         input: EdgeInput<'_>,
+        mut grouping: Option<&mut ExplanationGroups<'_>>,
         rows: &mut Vec<Value>,
         unjudged: &mut BTreeMap<String, (Value, usize)>,
         work: &mut Work,
@@ -1062,6 +1148,7 @@ impl PolicyJoin<'_, '_> {
             check()?;
             evidence.push(reference_evidence(module, site));
         }
+        let owners = paths.refs.owners.get(&(test, paths.index));
         if layered {
             let (status, mut unresolved) = layer_status(config, scope, source_layer, target_layer);
             if test {
@@ -1074,12 +1161,19 @@ impl PolicyJoin<'_, '_> {
                 "bounded_work: exception match budget"
             );
             decorate(config, source_set, &mut row);
+            if let Some(grouping) = grouping.as_deref_mut() {
+                grouping.record_row(test, &row, owners);
+            }
             rows.push(row);
         }
         if denied {
             let unresolved = if test { vec!["test_only"] } else { vec![] };
-            rows.push(json!({"rule":"$external","target":source,"destination":target,"sourceLayer":source_layer,"destinationLayer":target_layer,"status":"deviates",
-                "excepted":false,"exceptionReason":null,"constraints":[],"evidence":&evidence,"unresolved":unresolved,"referenceCount":edge["count"],"kindCounts":edge["kindCounts"],"projection":edge["projection"]}));
+            let row = json!({"rule":"$external","target":source,"destination":target,"sourceLayer":source_layer,"destinationLayer":target_layer,"status":"deviates",
+                "excepted":false,"exceptionReason":null,"constraints":[],"evidence":&evidence,"unresolved":unresolved,"referenceCount":edge["count"],"kindCounts":edge["kindCounts"],"projection":edge["projection"]});
+            if let Some(grouping) = grouping.as_deref_mut() {
+                grouping.record_row(test, &row, owners);
+            }
+            rows.push(row);
         }
         let same_layer = target_layer.is_some() && source_layer == target_layer;
         let other_file = external.is_none() && target["path"] != source["path"];
@@ -1088,7 +1182,7 @@ impl PolicyJoin<'_, '_> {
         for position in access {
             let rule = &config.access_rules[position];
             let unresolved = if test { vec!["test_only"] } else { vec![] };
-            let row = if same_layer {
+            let (mut row, owners) = if same_layer {
                 // Calls within a layer: between different files, only judged calls count.
                 if !rule.within || !other_file {
                     continue;
@@ -1121,9 +1215,10 @@ impl PolicyJoin<'_, '_> {
                     .iter()
                     .map(|site| reference_evidence(module, site))
                     .collect();
-                json!({"rule":rule.id,"target":source,"destination":target,"sourceLayer":source_layer,"destinationLayer":target_layer,"status":"deviates",
+                let row = json!({"rule":rule.id,"target":source,"destination":target,"sourceLayer":source_layer,"destinationLayer":target_layer,"status":"deviates",
                     "excepted":false,"exceptionReason":null,"constraints":[],"evidence":evidence,"unresolved":unresolved,"referenceCount":calls.judged,
-                    "kindCounts":{"call":calls.judged,"type":0,"import":0,"reference":0},"projection":edge["projection"]})
+                    "kindCounts":{"call":calls.judged,"type":0,"import":0,"reference":0},"projection":edge["projection"]});
+                (row, Some(&calls.owners))
             } else if let Some(selection) = external
                 .as_ref()
                 .and_then(|package| rule.paths.get(package))
@@ -1169,9 +1264,10 @@ impl PolicyJoin<'_, '_> {
                     .iter()
                     .map(|site| reference_evidence(module, site))
                     .collect();
-                json!({"rule":rule.id,"target":source,"destination":target,"sourceLayer":source_layer,"destinationLayer":target_layer,"status":status,
+                let row = json!({"rule":rule.id,"target":source,"destination":target,"sourceLayer":source_layer,"destinationLayer":target_layer,"status":status,
                     "excepted":false,"exceptionReason":null,"constraints":[],"evidence":evidence,"unresolved":unresolved,"referenceCount":count,
-                    "kindCounts":kinds,"projection":edge["projection"]})
+                    "kindCounts":kinds,"projection":edge["projection"]});
+                (row, Some(&found.owners))
             } else {
                 let Some(mode) = &rule.mode else {
                     continue;
@@ -1190,15 +1286,18 @@ impl PolicyJoin<'_, '_> {
                 } else {
                     "conforms"
                 };
-                json!({"rule":rule.id,"target":source,"destination":target,"sourceLayer":source_layer,"destinationLayer":target_layer,"status":status,
-                    "excepted":false,"exceptionReason":null,"constraints":[],"evidence":&evidence,"unresolved":unresolved,"referenceCount":edge["count"],"kindCounts":edge["kindCounts"],"projection":edge["projection"]})
+                let row = json!({"rule":rule.id,"target":source,"destination":target,"sourceLayer":source_layer,"destinationLayer":target_layer,"status":status,
+                    "excepted":false,"exceptionReason":null,"constraints":[],"evidence":&evidence,"unresolved":unresolved,"referenceCount":edge["count"],"kindCounts":edge["kindCounts"],"projection":edge["projection"]});
+                (row, owners)
             };
             ensure!(
                 work.charge(1 + config.exceptions.len()),
                 "bounded_work: exception match budget"
             );
-            let mut row = row;
             decorate(config, source_set, &mut row);
+            if let Some(grouping) = grouping.as_deref_mut() {
+                grouping.record_row(test, &row, owners);
+            }
             rows.push(row);
         }
         Ok(())
@@ -1209,6 +1308,7 @@ impl PolicyJoin<'_, '_> {
     fn unresolved_rows(
         &self,
         refs: &Projection,
+        mut grouping: Option<&mut ExplanationGroups<'_>>,
         instances: &mut Vec<Value>,
         test_only: &mut Vec<Value>,
         check: &mut impl FnMut() -> Result<()>,
@@ -1266,6 +1366,13 @@ impl PolicyJoin<'_, '_> {
                 merge_unresolved(&mut rows[index], &row, module, site);
             } else {
                 unresolved_positions.insert(key, rows.len());
+                if let Some(grouping) = grouping.as_deref_mut() {
+                    grouping.record_row(
+                        test,
+                        &row,
+                        Some(&refs.unresolved_owners[usize::from(test)]),
+                    );
+                }
                 rows.push(row);
             }
         }

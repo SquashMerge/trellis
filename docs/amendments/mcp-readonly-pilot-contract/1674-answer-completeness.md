@@ -97,6 +97,7 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
 - **`truncated`**: the answer holds less than the relation. The `note` says how to get the
   rest: raise `limit`, ask with `compact:true` (response bytes), page an Explore section from
   its `nextOffset`, or see a graph's `frontier`.
+  *Amended by [#1700: completeness of a page](1700-call-list-paging.md#completeness-of-a-page): call lists page with `offset`, and a pinned last page counts the whole relation.*
 - **Incoming calls.** `boundSites` counts the listed `boundHere` callers. `unprovenSites`
   counts the listed `pointsHere` and `noTarget` callers, plus the `pointsElsewhere` callers,
   listed or left out by #1638, whose binding does not prove another target: a dispatch or
@@ -130,6 +131,8 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
   `implicitCalls`, `procMacros`. The note ends with one fixed sentence that names them.
   `match.limitations` on incoming calls is unchanged. Opaque macros are no longer a blind
   limit: their token trees are probed.
+
+*Amended by [#1701: call graphs answer what they built by the deadline, and name what is unproven](1701-call-graph-partial-on-deadline.md).*
 
 ## Labels
 
