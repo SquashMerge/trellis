@@ -432,6 +432,7 @@ mod tests {
                     residual: Some("reason"),
                     item: None,
                     reexport: None,
+                    glob_reexport: None,
                 },
             )]),
         }
