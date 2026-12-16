@@ -7,7 +7,8 @@
 //! After a catalog change, or to settle a merge conflict in them, run
 //! `tools/bless-mcp-fixtures`: it sets `TRELLIS_BLESS_MCP_CATALOG=1` for
 //! `exact_full_catalog_and_bounds`, which rewrites the fixtures (pretty-printed, keys sorted,
-//! trailing newline). Review the diff.
+//! trailing newline). Review the diff. `TOOL_VERSION` is bumped once per merge batch, not once
+//! per PR: see "Version bumps" in `docs/amendments/README.md`.
 use serde_json::{Value, json};
 
 /// Keep the full catalog in this module; the separately reviewed fixture checks the exact value.

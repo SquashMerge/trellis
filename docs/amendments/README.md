@@ -56,6 +56,21 @@ one has to say how it relates to the first.
 An amendment wins over the text that links to it, as an in-file amendment section did.
 It says what it supersedes, including an older amendment it changes.
 
+## Version bumps: once per merge batch
+
+An amendment that changes the MCP catalog or a response states the `toolVersion` it ships
+at. By owner ruling (2026-12-16), `toolVersion`, and any schema version derived with it,
+is bumped once per merge batch, not once per PR:
+
+- Every PR in the current batch carries the same value: live main's plus one at the
+  batch's start. The supervisor assigns it.
+- When one batch member lands, the others keep their approved heads, with no rebind to a
+  new number. Identical version edits merge cleanly.
+- The batch closes when its last PR lands, and the next batch takes the following number.
+
+So an amendment says "`toolVersion` is **N** (previously M)", where M is live main's value
+at the batch's start, even when another member of the batch lands first.
+
 ## The index and the check
 
 There is no committed index, because every new amendment would add a line at its end.
