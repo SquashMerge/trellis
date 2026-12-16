@@ -7,12 +7,31 @@ mod read;
 use serde_json::{Value, json};
 
 pub const NAME: &str = "trellis_explore";
-pub const KINDS: [&str; 6] = ["symbol", "file", "directory", "endpoint", "layer", "app"];
+pub const KINDS: [&str; 7] = [
+    "symbol",
+    "file",
+    "directory",
+    "endpoint",
+    "layer",
+    "app",
+    "rule",
+];
+/// The checker's built-in rule names. An authored rule's name comes from the rules file.
+pub(super) const BUILT_IN_RULES: [&str; 5] = [
+    "$layers",
+    "$external",
+    "$non_production",
+    "$unassigned",
+    crate::rules::DECLARATIONS,
+];
 pub(super) const DETAILS: [&str; 2] = ["compact", "full"];
 /// Configured dependency rows one rules section may enumerate before it fails
 /// `bounded_work`. Each layer with apps contributes one context per app, so a pair of
 /// shared layers yields a product.
 pub const DEPENDENCY_ROWS: usize = 100_000;
+/// Evidence entries an explained rule instance keeps without a `limit`, as
+/// `trellis_rules_explain`'s default (#1705).
+pub(super) const EXPLAIN_EVIDENCE: usize = 5;
 pub const ASPECTS: [&str; 7] = [
     "declaration",
     "callers",
@@ -76,7 +95,8 @@ pub(super) fn reader<'a>(
                 let failure = super::architecture::failure(cx.id, &error);
                 if matches!(
                     failure["error"]["code"].as_str(),
-                    Some("invalid_rules" | "rules_not_found" | "bounded_work")
+                    // #1705: `not_found` is an explained rule instance that does not exist.
+                    Some("invalid_rules" | "rules_not_found" | "bounded_work" | "not_found")
                 ) {
                     failure
                 } else {
@@ -89,7 +109,42 @@ pub(super) fn reader<'a>(
     }))
 }
 
+/// #1705: each rules row's `nextCall` names the Explore call that explains its instance, as
+/// the session lists only Explore. The arguments carry the explain call's rule, instance,
+/// `limit` and pin, so the call answers what `trellis_rules_explain` would.
+pub(super) fn next_calls(payload: &mut Value) {
+    for field in ["instances", "testOnly"] {
+        for item in payload
+            .get_mut(field)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let Some(call) = item.get_mut("nextCall") else {
+                continue;
+            };
+            let explain = &call["arguments"];
+            let mut instance = json!({"target":explain["target"]});
+            if let Some(destination) = explain.get("destination") {
+                instance["destination"] = destination.clone();
+            }
+            let mut arguments = json!({"schemaVersion":1,"target":explain["rule"],
+                "kind":"rule","instance":instance});
+            for field in ["limit", "workspace", "expectedBasis"] {
+                if let Some(value) = explain.get(field) {
+                    arguments[field] = value.clone();
+                }
+            }
+            *call = json!({"tool":NAME,"arguments":arguments});
+        }
+    }
+}
+
 pub fn applicable(kind: &str, aspect: &str, handler: bool) -> bool {
+    // #1705: a rule answers only its rules section.
+    if kind == "rule" {
+        return aspect == "rules";
+    }
     match aspect {
         "declaration" | "rules" | "endpoints" => true,
         "callers" => matches!(kind, "symbol" | "endpoint"),
@@ -106,7 +161,7 @@ pub fn defaults(kind: &str, callable: bool) -> &'static [&'static str] {
         "symbol" => &["declaration"],
         "file" | "directory" => &["declaration", "references", "rules"],
         "endpoint" => &["endpoints"],
-        "layer" | "app" => &["rules"],
+        "layer" | "app" | "rule" => &["rules"],
         _ => &[],
     }
 }
@@ -134,7 +189,9 @@ pub fn entry() -> Value {
             "paths":{"type":"array","items":{"type":"string"}},
             "detail":{"type":"string","enum":DETAILS,"default":"compact"},
             "limit":{"type":"integer","minimum":1,"maximum":50},
-            "offset":uint,"expectedBasis":basis}),
+            "offset":uint,"expectedBasis":basis,
+            // #1705: a rules row's `nextCall` carries the instance; the server checks it.
+            "instance":{"type":"object"}}),
         &["schemaVersion", "target"],
     );
     input["if"] = json!({"required":["offset"]});
@@ -203,9 +260,8 @@ pub fn entry() -> Value {
     error["acceptedKinds"] = json!({"const":KINDS});
     error["attemptedKind"] = json!({"enum":KINDS});
     error["candidates"] = json!({"type":"array","maxItems":lookup_failure::SUGGESTIONS,
-        "items":selector(&["symbol","file","layer"])});
-    error["alternative"] = selector(&["directory"]);
-    error["tool"] = json!({"enum":["trellis_rules_check","trellis_rules_explain"]});
+        "items":selector(&["symbol","file","layer","rule"])});
+    error["alternative"] = selector(&["directory", "rule"]);
     json!({"name":NAME,
         "description":"Resolve one literal indexed `target` (or Rust path `a::b::f`) and read its sections. Compact (default) answers: keys, locations, binding, freshness. `detail:\"full\"` is only for provenance or proofs. `offset` needs one aspect; `callerLookupKey` is a target.",
         "inputSchema":input,"outputSchema":{"type":"object","$defs":closure,

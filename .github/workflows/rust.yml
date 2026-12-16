@@ -12,12 +12,20 @@ on:
   pull_request:
 permissions:
   contents: read
-# A new push to a pull request cancels that pull request's older run (#1691). Every
-# other run (main, feature-*, qualify/**) gets a group of its own, its run id,
-# so it is never cancelled, and never replaced while pending by a newer run.
+# Concurrency cancels on group admission: a run that joins a group cancels the
+# group's in-progress run and replaces its pending one. A new push to a pull
+# request cancels that pull request's older run (#1691). The first attempt of a
+# main push shares one group too, so a newer main run cancels an older one still
+# in progress: only the newest main push needs a result, and the one self-hosted
+# macOS runner shouldn't spend hours on a superseded one. A rerun of a main run
+# (run_attempt above 1; the context gives it as a string, and == 1 compares it
+# as a number) gets its run id's group instead, so it never cancels the current
+# main run and is never cancelled. Every other run (feature-*, qualify/**) gets a
+# group of its own, its run id, so it is never cancelled, and never replaced
+# while pending by a newer run: each qualifier must finish.
 concurrency:
-  group: rust-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: rust-${{ (github.event_name == 'pull_request' || (github.ref == 'refs/heads/main' && github.run_attempt == 1)) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.ref == 'refs/heads/main' && github.run_attempt == 1) }}
 jobs:
   # verify's lanes run as separate jobs, so the slowest lane, not their sum on
   # one runner, sets the wall time. Every lane runs on both platforms; locally,
@@ -95,16 +103,63 @@ jobs:
         if: runner.os == 'Linux'
         uses: ./.github/actions/setup-mold
       # The synthetic-cohorts composition helper builds its tree-sitter grammars
-      # in its own target directory under the OS temp dir; the checks job
-      # caches it with the workspace's dependencies.
-      - name: Locate composition helper target
-        # On the self-hosted runner the OS temp directory is per job, so the
-        # helper would build cold every run (and overrun the cohort test's
-        # 180 s generator backstop under load); keep it in a persistent,
-        # runner-pruned target directory there instead.
+      # in its own target directory under the OS temp dir; on hosted runners
+      # the checks job caches it with the workspace's dependencies.
+      - name: Locate target directories
+        # The self-hosted runner keeps its build output between jobs instead of
+        # restoring it from the Actions cache: each matrix job builds in its own
+        # persistent target directory under ~/ci-targets/trellis (verify's tests
+        # lane appends -test-support to it), and so does the composition helper,
+        # whose per-job OS temp directory would otherwise build cold every run
+        # (and overrun the cohort test's 180 s generator backstop under load).
+        # The runner's job-completed hook prunes these directories when one
+        # passes 40 GB or the host runs short of disk. Hosted runners keep
+        # cargo's default `target`: an empty CARGO_TARGET_DIR is a cargo error,
+        # so it is only ever set here.
+        # CARGO_INCREMENTAL=0 keeps the mode rust-cache set on these jobs before:
+        # it bounds the persistent directories' growth, and sccache can cache
+        # only non-incremental compilations.
+        # While the job runs, each persistent directory it builds in holds an
+        # `.in-use` marker, a regular file with a `pid=<n>` line naming the
+        # Runner.Worker ancestor (a step shell dies with its step; the worker
+        # lives for the whole job) and informational run_id, run_attempt and job
+        # lines. The runner's prune hook skips a directory whose marker names a
+        # live pid. The last step removes the markers. Creating a directory here
+        # means cargo won't tag it, so this step also writes the CACHEDIR.TAG
+        # cargo would have written, which is how the hook finds target roots.
         run: |
           if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
+            cargo_target="$HOME/ci-targets/trellis/${{ matrix.job }}"
             target="$HOME/ci-targets/trellis/composition"
+            echo "CARGO_TARGET_DIR=$cargo_target" >> "$GITHUB_ENV"
+            echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+            # The directories this job's lanes build in: verify's tests lane
+            # appends -test-support to CARGO_TARGET_DIR, and the checks job's
+            # cohorts lane builds the composition helper.
+            in_use=$cargo_target
+            case "${{ matrix.job }}" in
+              tests) in_use="$in_use $cargo_target-test-support" ;;
+              checks) in_use="$in_use $target" ;;
+            esac
+            worker=$PPID
+            for _ in 1 2 3 4 5 6 7 8; do
+              name=$(ps -o comm= -p "$worker" 2>/dev/null) || break
+              [ "${name##*/}" = Runner.Worker ] && break
+              worker=$(ps -o ppid= -p "$worker" | tr -d ' ')
+            done
+            [ "${name##*/}" = Runner.Worker ] || { echo "::error::no Runner.Worker ancestor for the .in-use marker"; exit 1; }
+            for dir in $in_use; do
+              mkdir -p "$dir"
+              [ -e "$dir/CACHEDIR.TAG" ] || printf '%s\n' \
+                'Signature: 8a477f597d28d172789f06886806bc55' \
+                '# This file is a cache directory tag created by cargo.' \
+                '# For information about cache directory tags see https://bford.info/cachedir/' \
+                > "$dir/CACHEDIR.TAG"
+              rm -f "$dir/.in-use"
+              printf 'pid=%s\nrun_id=%s\nrun_attempt=%s\njob=%s\n' "$worker" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "${{ matrix.job }}" > "$dir/.in-use"
+            done
+            echo "TRELLIS_CI_IN_USE=$in_use" >> "$GITHUB_ENV"
+            echo "TRELLIS_CI_IN_USE_PID=$worker" >> "$GITHUB_ENV"
           else
             target=$(node -p 'require("node:path").join(require("node:os").tmpdir(), "trellis-synthetic-composition-cargo-target")')
           fi
@@ -113,12 +168,26 @@ jobs:
       # verify runs the Rust tests with nextest (one process per test).
       - if: matrix.job == 'tests' || matrix.job == 'checks'
         uses: ./.github/actions/install-nextest
+      # On the self-hosted runner, verify compiles through the host's sccache
+      # daemon (see the verify step). Fail here, before verify waits for the
+      # heavy-run lease, if sccache isn't on the runner's PATH.
+      - name: Check sccache on the self-hosted runner
+        if: runner.environment == 'self-hosted'
+        run: |
+          if ! command -v sccache > /dev/null; then
+            echo "::error::sccache is not on PATH ($PATH); the self-hosted runner compiles through it"
+            exit 1
+          fi
+          sccache --version
       # Each job caches only the target directory its lanes build, under its
       # own key, so the jobs never evict each other's caches.
       # Caches are saved only from pushes to the long-lived branches, so a pull
       # request restores its base branch's warm cache and never evicts it
       # (GitHub scopes a PR's cache reads to its own, base and default branch).
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The self-hosted runner skips it: its persistent target directories and
+      # sccache replace the cache there.
+      - if: runner.environment != 'self-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.job }}
           workspaces: ${{ matrix.workspaces }}
@@ -140,6 +209,10 @@ jobs:
       # On the self-hosted macOS runner, verify waits its turn on the host's
       # shared heavy-run lease (one medium slot), so CI takes turns with local
       # builds instead of competing for the machine. Setup above stays outside it.
+      # There, rustc also runs through ghrunner's sccache daemon, addressed by
+      # the socket it listens on (its cache is /Users/ghrunner/Library/Caches/
+      # sccache-ci). On hosted runners both variables are empty, and cargo
+      # treats an empty RUSTC_WRAPPER as no wrapper.
       - run: |
           if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
             exec ./tools/heavy_run.sh ./tools/verify ${{ matrix.lanes }}
@@ -152,6 +225,8 @@ jobs:
           MIMIR_HEAVY_TIER: medium
           MIMIR_HEAVY_LOCK_TIMEOUT: 14400
           MIMIR_HEAVY_LABEL: "gh:${{ github.repository }} ${{ github.job }}/${{ matrix.job }} #${{ github.run_number }}"
+          RUSTC_WRAPPER: ${{ runner.environment == 'self-hosted' && 'sccache' || '' }}
+          SCCACHE_SERVER_UDS: ${{ runner.environment == 'self-hosted' && '/Users/ghrunner/.sccache/server.sock' || '' }}
       - name: Show hung-test samples
         if: failure() && matrix.job == 'tests' && runner.os == 'macOS'
         run: |
@@ -184,3 +259,13 @@ jobs:
             echo "mold linked all $count ELF files built in this job, e.g. $example:"
             readelf -p .comment "$example"
           fi
+      # Remove this job's .in-use markers, whatever the outcome; a marker that
+      # another job has since rewritten (another pid) is left alone.
+      - name: Release the persistent target directories
+        if: always() && runner.environment == 'self-hosted' && env.TRELLIS_CI_IN_USE != ''
+        run: |
+          for dir in $TRELLIS_CI_IN_USE; do
+            if [ -f "$dir/.in-use" ] && grep -qx "pid=$TRELLIS_CI_IN_USE_PID" "$dir/.in-use"; then
+              rm -f "$dir/.in-use"
+            fi
+          done

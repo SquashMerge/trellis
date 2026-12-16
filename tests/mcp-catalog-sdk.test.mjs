@@ -866,8 +866,9 @@ test("a selector choice wrapped in allOf validates as the bare oneOf did", () =>
 // `--tools explore`, in UTF-8 bytes. It was 29,304 and 1,560 bytes at toolVersion 62, and
 // 18,474 and 1,187 at toolVersion 63 (#1673). #1698 names `data`'s top-level keys except the
 // bookkeeping ones (+3,126 bytes for 131 keys) and #1699 rewrites Explore's description:
-// 18,604 and 1,256 at toolVersion 68, 21,730 and 1,369 at toolVersion 69. The default pin
-// leaves 256 bytes of headroom.
+// 18,604 and 1,256 at toolVersion 68, 21,730 and 1,369 at toolVersion 69. #1705 adds
+// Explore's `rule` kind and `instance` (+29): 21,730 and 1,398. The default pin leaves 256
+// bytes of headroom.
 const DISCOVERY_BYTES = 21_986;
 const EXPLORE_DISCOVERY_BYTES = 1_408;
 test("code-mode discovery of the default and explore catalogs stays small", () => {
