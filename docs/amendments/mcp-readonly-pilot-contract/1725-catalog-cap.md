@@ -3,7 +3,7 @@
 - **Issue:** [#1725](https://github.com/SquashMerge/trellis/issues/1725)
 - **Owner ruling:** raise `CATALOG_BYTES`, the one-frame cap on a `tools/list` response, from 262,144 to 524,288 bytes (512 KiB), and add a full-catalog headroom test ([#1725](https://github.com/SquashMerge/trellis/issues/1725), owner, 2026-12-16)
 - **Date:** 2026-12-16
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-16 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-16 ruling on #1725 (raise `CATALOG_BYTES` to 524,288 bytes with a full-catalog headroom test at the cap minus 16 KiB, after the client message-size check the #1455 ruling requires), as confirmed in Prime's source review of #1726 (issuecomment-7782075176).
 - **Amends:** [Result completeness, bounds and failure precedence](../../mcp-readonly-pilot-contract.md#result-completeness-bounds-and-failure-precedence), [Architecture references and reviewed rules (#129)](../../mcp-readonly-pilot-contract.md#architecture-references-and-reviewed-rules-129), [#989 Frame fitting and preservation](989-ranked-callable-metrics.md#frame-fitting-and-preservation), [#1590 Budget](1590-small-output-schemas.md#amendment-1590-small-advertised-output-schemas), [#1455 Budget](1455-catalog-budget.md#amendment-1455-the-catalog-budget-is-the-named-headroom), [Decision 0011](../../semantic-evidence/decisions/0011-test-production-declaration-role.md#decision)
 
 `toolVersion` is unchanged. The cap is not advertised: neither the catalog text nor
