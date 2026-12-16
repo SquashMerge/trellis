@@ -3,7 +3,7 @@
 - **Issue:** [#1684](https://github.com/SquashMerge/trellis/issues/1684), [#1455](https://github.com/SquashMerge/trellis/issues/1455)
 - **Owner ruling:** output schemas cost no model context; when a tool needs catalog room, raise the self-imposed budget rather than contort schemas, and don't drop or reshape the shared `Failure` ([#1455](https://github.com/SquashMerge/trellis/issues/1455), owner, 2026-12-01). Applied to Explore by the supervisor's ruling of 2026-12-15 for #1684 phase 1.
 - **Date:** 2026-12-15
-- **Ratification:** proposed, for ratification by the supervisor as matching the owner's #1455 ruling
+- **Ratification:** Ratified by the supervisor on 2026-12-16 under the owner's amendment-ratification delegation (2026-11-08); it applies the owner's #1455 catalog ruling (2026-12-01: output schemas cost no model context; raise the self-imposed budget rather than reshape Failure), raising the --full-output-schemas Explore entry cap to 12,288 bytes with Failure unchanged, per the supervisor's 2026-12-15 ruling, as confirmed in Prime's source review of #1721.
 - **Amends:** [#1584 admission, hints and fit](1584-explore.md#admission-hints-and-fit)
 
 With `--full-output-schemas`, the `trellis_explore` entry is at most **12,288** UTF-8

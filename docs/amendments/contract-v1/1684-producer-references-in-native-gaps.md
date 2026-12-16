@@ -3,7 +3,7 @@
 - **Issue:** [#1684](https://github.com/SquashMerge/trellis/issues/1684)
 - **Owner ruling:** Build [#1684](https://github.com/SquashMerge/trellis/issues/1684) phase 1: admit and report proved references without inferring calls, and use a disclosed synthetic TypeScript fixture when native measurement already covers the use.
 - **Date:** 2026-12-13
-- **Ratification:** proposed, for ratification after review
+- **Ratification:** Ratified by the supervisor on 2026-12-16 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's #1684 rulings (2026-12-13) admitting validated producer references inside native capability gaps as ordinary references on every relevant surface, through the gate-2-approved brief, as confirmed in Prime's source review of #1721.
 - **Amends:** [Measured anchor joins](../../semantic-evidence/contract-v1.md#measured-anchor-joins), [Coverage reasons (#520)](../../semantic-evidence/contract-v1.md#coverage-reasons-520), [Publication-time rejoin](../../semantic-evidence/contract-v1.md#publication-time-rejoin-of-captured-scip-evidence-11a), [Shared semantic payloads](../../semantic-evidence/contract-v1.md#shared-semantic-payloads-680), [#1656 delta copy eligibility and records](1656-delta-copies-unaffected.md#amendment-1656-a-delta-copies-its-unaffected-inherited-documents-from-the-head)
 
 ## Admission and proof
