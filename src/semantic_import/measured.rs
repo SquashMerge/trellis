@@ -521,7 +521,7 @@ impl RangeIndex {
     }
 
     /// An index of the rows of `rows()` that are `Some`, for a metered caller: `inspect` runs
-    /// once per row, kept or not, before anything is allocated, and `reserve` admits the
+    /// once per row in each pass, kept or not, and `reserve` admits the
     /// index's exact storage before it is allocated. `rows` is walked twice, to count and to
     /// fill, so the storage is allocated once at its final capacity.
     pub(super) fn charged<'r, I>(
@@ -538,8 +538,15 @@ impl RangeIndex {
             count += usize::from(row.is_some());
         }
         reserve(Self::bytes(count))?;
+        // The fill pass is charged and checks cancellation per row, as the count pass does.
         let mut ranges = Vec::with_capacity(count);
-        ranges.extend(rows().flatten().map(|range| (range.start, range.end)));
+        for row in rows() {
+            inspect()?;
+            if let Some(range) = row {
+                ensure!(ranges.len() < count, "blocking rows changed while indexed");
+                ranges.push((range.start, range.end));
+            }
+        }
         ensure!(ranges.len() == count, "blocking rows changed while indexed");
         Ok(Self::from_vec(ranges))
     }
@@ -926,7 +933,11 @@ mod range_index_tests {
                 },
             )
             .unwrap();
-            assert_eq!(inspected, count, "every row is charged, kept or not");
+            assert_eq!(
+                inspected,
+                2 * count,
+                "every row is charged in both passes, kept or not"
+            );
             assert_eq!(index.len(), (0..count).filter(|i| blocking(*i)).count());
             assert!(
                 reserved >= index.heap_bytes(),
@@ -945,6 +956,45 @@ mod range_index_tests {
             assert!(refused.is_err());
             assert_eq!(refused_inspections, count);
         }
+    }
+
+    /// #1721 review (trellisbot): cancellation that arrives after the count pass stops the
+    /// fill pass within one row; it does not scan every row and build the index anyway.
+    #[test]
+    fn blocker_index_fill_pass_stops_on_cancellation() {
+        let rows = ranges(7, 64);
+        let cancelled = std::cell::Cell::new(false);
+        let filled = std::cell::Cell::new(0);
+        let result = RangeIndex::charged(
+            || {
+                rows.iter().map(|row| {
+                    if cancelled.get() {
+                        filled.set(filled.get() + 1);
+                    }
+                    Some(row)
+                })
+            },
+            || {
+                if cancelled.get() {
+                    anyhow::bail!("cancelled");
+                }
+                Ok(())
+            },
+            |_| {
+                // The count pass is over: cancellation arrives before the fill pass.
+                cancelled.set(true);
+                Ok(())
+            },
+        );
+        assert!(
+            result.is_err(),
+            "a cancelled fill pass must not build the index"
+        );
+        assert!(
+            filled.get() <= 1,
+            "the fill pass inspected {} rows",
+            filled.get()
+        );
     }
 
     /// #1721 review: the owner query matches the declaration scan, allocates only the owner
