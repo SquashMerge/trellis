@@ -6260,8 +6260,7 @@
                   "additionalProperties": false,
                   "properties": {
                     "gapDocuments": {
-                      "$ref": "#/$defs/UInt",
-                      "description": "Documents still uncovered for this reference relation after selected producer coverage."
+                      "$ref": "#/$defs/UInt"
                     }
                   },
                   "required": [
@@ -6271,7 +6270,6 @@
                 },
                 "references": {
                   "additionalProperties": false,
-                  "description": "Producer references, not calls. A counted sample with no continuation.",
                   "properties": {
                     "items": {
                       "items": {
@@ -6281,7 +6279,6 @@
                             "$ref": "#/$defs/DocumentKey"
                           },
                           "origin": {
-                            "description": "Authenticated capture origin, when known.",
                             "enum": [
                               "trellisRun",
                               "ownerPickup"
@@ -8828,8 +8825,7 @@
                   "additionalProperties": false,
                   "properties": {
                     "gapDocuments": {
-                      "$ref": "#/$defs/UInt",
-                      "description": "Documents still uncovered for this reference relation after selected producer coverage."
+                      "$ref": "#/$defs/UInt"
                     }
                   },
                   "required": [
@@ -8839,7 +8835,6 @@
                 },
                 "references": {
                   "additionalProperties": false,
-                  "description": "Producer references, not calls. A counted sample with no continuation.",
                   "properties": {
                     "items": {
                       "items": {
@@ -8849,7 +8844,6 @@
                             "$ref": "#/$defs/DocumentKey"
                           },
                           "origin": {
-                            "description": "Authenticated capture origin, when known.",
                             "enum": [
                               "trellisRun",
                               "ownerPickup"
@@ -11037,8 +11031,7 @@
                   "additionalProperties": false,
                   "properties": {
                     "gapDocuments": {
-                      "$ref": "#/$defs/UInt",
-                      "description": "Documents still uncovered for this reference relation after selected producer coverage."
+                      "$ref": "#/$defs/UInt"
                     }
                   },
                   "required": [
@@ -11048,7 +11041,6 @@
                 },
                 "references": {
                   "additionalProperties": false,
-                  "description": "Producer references, not calls. A counted sample with no continuation.",
                   "properties": {
                     "items": {
                       "items": {
@@ -11058,7 +11050,6 @@
                             "$ref": "#/$defs/DocumentKey"
                           },
                           "origin": {
-                            "description": "Authenticated capture origin, when known.",
                             "enum": [
                               "trellisRun",
                               "ownerPickup"
@@ -13714,7 +13705,6 @@
               ]
             },
             "origin": {
-              "description": "Authenticated capture origin, when known.",
               "enum": [
                 "trellisRun",
                 "ownerPickup"

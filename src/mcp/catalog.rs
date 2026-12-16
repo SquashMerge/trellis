@@ -87,8 +87,7 @@ pub fn authored() -> Vec<Value> {
                 "total":{"$ref":"#/$defs/UInt"},"omitted":{"$ref":"#/$defs/UInt"},
                 "items":{"type":"array","items":{"$ref":"#/$defs/ReferenceItem"}},
                 "provenance":{"type":"array","items":{"$ref":"#/$defs/ReferenceProof"}}
-            },"required":["total","omitted","items","provenance"],
-            "description":"Producer references, not calls. A counted sample with no continuation."});
+            },"required":["total","omitted","items","provenance"]});
         for envelope in schema["oneOf"]
             .as_array_mut()
             .expect("call output alternatives")
@@ -117,14 +116,12 @@ pub fn authored() -> Vec<Value> {
 }
 
 pub(super) fn reference_origin_schema() -> Value {
-    json!({"enum":["trellisRun","ownerPickup"],
-        "description":"Authenticated capture origin, when known."})
+    json!({"enum":["trellisRun","ownerPickup"]})
 }
 
 pub(super) fn reference_coverage_schema() -> Value {
     json!({"type":"object","additionalProperties":false,"properties":{
-        "gapDocuments":{"$ref":"#/$defs/UInt",
-            "description":"Documents still uncovered for this reference relation after selected producer coverage."}
+        "gapDocuments":{"$ref":"#/$defs/UInt"}
     },"required":["gapDocuments"]})
 }
 
