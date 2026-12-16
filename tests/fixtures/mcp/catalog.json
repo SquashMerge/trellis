@@ -735,7 +735,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 67
+                  "const": 68
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -4928,6 +4928,12 @@
           "minLength": 1,
           "type": "string"
         },
+        "offset": {
+          "default": 0,
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
         "schemaVersion": {
           "const": 1
         },
@@ -5307,6 +5313,40 @@
           ],
           "type": "object"
         },
+        "SymbolKey": {
+          "additionalProperties": false,
+          "properties": {
+            "document": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DocumentKey"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "scheme": {
+              "const": "scip"
+            },
+            "scope": {
+              "enum": [
+                "global",
+                "document"
+              ]
+            },
+            "symbol": {
+              "$ref": "#/$defs/Text"
+            }
+          },
+          "required": [
+            "scheme",
+            "symbol",
+            "scope",
+            "document"
+          ],
+          "type": "object"
+        },
         "SyntaxId": {
           "pattern": "^sid:v1:[0-9a-f]{32}$",
           "type": "string"
@@ -5344,38 +5384,7 @@
                   "const": "external"
                 },
                 "symbol": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "document": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/$defs/DocumentKey"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "scheme": {
-                      "const": "scip"
-                    },
-                    "scope": {
-                      "enum": [
-                        "global",
-                        "document"
-                      ]
-                    },
-                    "symbol": {
-                      "$ref": "#/$defs/Text"
-                    }
-                  },
-                  "required": [
-                    "scheme",
-                    "symbol",
-                    "scope",
-                    "document"
-                  ],
-                  "type": "object"
+                  "$ref": "#/$defs/SymbolKey"
                 }
               },
               "required": [
@@ -5454,359 +5463,489 @@
               "properties": {
                 "calls": {
                   "items": {
-                    "additionalProperties": false,
-                    "properties": {
-                      "binding": {
-                        "anyOf": [
-                          {
-                            "additionalProperties": false,
-                            "properties": {
-                              "callId": {
-                                "anyOf": [
-                                  {
-                                    "pattern": "^occ:v2:[0-9a-f]{32}$",
-                                    "type": "string"
-                                  },
-                                  {
-                                    "type": "null"
-                                  }
-                                ]
-                              },
-                              "candidates": {
-                                "items": {
-                                  "$ref": "#/$defs/Target"
-                                },
-                                "type": "array"
-                              },
-                              "declaredTarget": {
-                                "anyOf": [
-                                  {
-                                    "$ref": "#/$defs/Target"
-                                  },
-                                  {
-                                    "type": "null"
-                                  }
-                                ]
-                              },
-                              "dispatch": {
-                                "enum": [
-                                  "direct",
-                                  "constructor",
-                                  "virtual",
-                                  "interface",
-                                  "dynamic",
-                                  "unknown"
-                                ]
-                              },
-                              "join": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "binding": {
+                            "anyOf": [
+                              {
                                 "additionalProperties": false,
                                 "properties": {
-                                  "anchor": {
-                                    "additionalProperties": false,
-                                    "properties": {
-                                      "contentHash": {
-                                        "$ref": "#/$defs/Hash"
+                                  "callId": {
+                                    "anyOf": [
+                                      {
+                                        "pattern": "^occ:v2:[0-9a-f]{32}$",
+                                        "type": "string"
                                       },
-                                      "document": {
-                                        "$ref": "#/$defs/DocumentKey"
-                                      },
-                                      "kind": {
-                                        "enum": [
-                                          "declarationName",
-                                          "callee",
-                                          "invocation",
-                                          "reference"
-                                        ]
-                                      },
-                                      "range": {
-                                        "$ref": "#/$defs/Range"
-                                      },
-                                      "revisionId": {
-                                        "$ref": "#/$defs/Text"
+                                      {
+                                        "type": "null"
                                       }
-                                    },
-                                    "required": [
-                                      "document",
-                                      "revisionId",
-                                      "contentHash",
-                                      "range",
-                                      "kind"
-                                    ],
-                                    "type": "object"
+                                    ]
                                   },
-                                  "candidateIds": {
+                                  "candidates": {
                                     "items": {
-                                      "oneOf": [
-                                        {
-                                          "$ref": "#/$defs/SyntaxId"
-                                        },
-                                        {
-                                          "pattern": "^occ:v2:[0-9a-f]{32}$",
-                                          "type": "string"
-                                        }
-                                      ]
+                                      "$ref": "#/$defs/Target"
                                     },
                                     "type": "array"
                                   },
-                                  "diagnostic": {
-                                    "$ref": "#/$defs/TextOrNull"
+                                  "declaredTarget": {
+                                    "anyOf": [
+                                      {
+                                        "$ref": "#/$defs/Target"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
                                   },
-                                  "status": {
+                                  "dispatch": {
                                     "enum": [
-                                      "exact",
+                                      "direct",
+                                      "constructor",
+                                      "virtual",
+                                      "interface",
+                                      "dynamic",
+                                      "unknown"
+                                    ]
+                                  },
+                                  "join": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "anchor": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "contentHash": {
+                                            "$ref": "#/$defs/Hash"
+                                          },
+                                          "document": {
+                                            "$ref": "#/$defs/DocumentKey"
+                                          },
+                                          "kind": {
+                                            "enum": [
+                                              "declarationName",
+                                              "callee",
+                                              "invocation",
+                                              "reference"
+                                            ]
+                                          },
+                                          "range": {
+                                            "$ref": "#/$defs/Range"
+                                          },
+                                          "revisionId": {
+                                            "$ref": "#/$defs/Text"
+                                          }
+                                        },
+                                        "required": [
+                                          "document",
+                                          "revisionId",
+                                          "contentHash",
+                                          "range",
+                                          "kind"
+                                        ],
+                                        "type": "object"
+                                      },
+                                      "candidateIds": {
+                                        "items": {
+                                          "oneOf": [
+                                            {
+                                              "$ref": "#/$defs/SyntaxId"
+                                            },
+                                            {
+                                              "pattern": "^occ:v2:[0-9a-f]{32}$",
+                                              "type": "string"
+                                            }
+                                          ]
+                                        },
+                                        "type": "array"
+                                      },
+                                      "diagnostic": {
+                                        "$ref": "#/$defs/TextOrNull"
+                                      },
+                                      "status": {
+                                        "enum": [
+                                          "exact",
+                                          "ambiguous",
+                                          "unmatched",
+                                          "unsupported"
+                                        ]
+                                      }
+                                    },
+                                    "required": [
+                                      "anchor",
+                                      "status",
+                                      "candidateIds",
+                                      "diagnostic"
+                                    ],
+                                    "type": "object"
+                                  },
+                                  "possibleDispatch": {
+                                    "items": {
+                                      "$ref": "#/$defs/Target"
+                                    },
+                                    "type": "array"
+                                  },
+                                  "possibleDispatchComplete": {
+                                    "const": false
+                                  },
+                                  "provenanceId": {
+                                    "$ref": "#/$defs/Text"
+                                  },
+                                  "resolution": {
+                                    "enum": [
+                                      "resolved",
+                                      "external",
                                       "ambiguous",
-                                      "unmatched",
-                                      "unsupported"
+                                      "unresolved"
+                                    ]
+                                  },
+                                  "staleTarget": {
+                                    "anyOf": [
+                                      {
+                                        "type": "boolean"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
                                     ]
                                   }
                                 },
                                 "required": [
-                                  "anchor",
-                                  "status",
-                                  "candidateIds",
-                                  "diagnostic"
+                                  "callId",
+                                  "join",
+                                  "resolution",
+                                  "declaredTarget",
+                                  "candidates",
+                                  "dispatch",
+                                  "possibleDispatch",
+                                  "possibleDispatchComplete",
+                                  "staleTarget",
+                                  "provenanceId"
                                 ],
                                 "type": "object"
                               },
-                              "possibleDispatch": {
-                                "items": {
-                                  "$ref": "#/$defs/Target"
-                                },
-                                "type": "array"
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "boundaryReason": {
+                            "enum": [
+                              "none",
+                              "external",
+                              "unresolved",
+                              "ambiguous",
+                              "dispatch",
+                              "stale",
+                              "nodeLimit",
+                              "missingEvidence",
+                              "catchingUp",
+                              "needsReimport"
+                            ]
+                          },
+                          "callId": {
+                            "pattern": "^occ:v2:[0-9a-f]{32}$",
+                            "type": "string"
+                          },
+                          "calleeRange": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/Range"
                               },
-                              "possibleDispatchComplete": {
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "calleeText": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "calleeTextTruncated": {
+                            "type": "boolean"
+                          },
+                          "displayKey": {
+                            "$ref": "#/$defs/Text"
+                          },
+                          "disposition": {
+                            "enum": [
+                              "resolved",
+                              "external",
+                              "ambiguous",
+                              "unresolved",
+                              "unsupported",
+                              "dynamic",
+                              "declarationOnly",
+                              "staleTarget"
+                            ]
+                          },
+                          "doc": {
+                            "$ref": "#/$defs/UInt"
+                          },
+                          "evidenceTier": {
+                            "enum": [
+                              "syntax",
+                              "semantic"
+                            ]
+                          },
+                          "freshness": {
+                            "enum": [
+                              "fresh",
+                              "possiblyStale",
+                              "stale",
+                              "unavailable"
+                            ]
+                          },
+                          "historicalFreshness": {
+                            "enum": [
+                              "fresh",
+                              "possiblyStale",
+                              "stale",
+                              null
+                            ]
+                          },
+                          "lines": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/Range"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "nativeCandidates": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "complete": {
                                 "const": false
                               },
-                              "provenanceId": {
-                                "$ref": "#/$defs/Text"
-                              },
-                              "resolution": {
-                                "enum": [
-                                  "resolved",
-                                  "external",
-                                  "ambiguous",
-                                  "unresolved"
-                                ]
-                              },
-                              "staleTarget": {
-                                "anyOf": [
-                                  {
-                                    "type": "boolean"
+                              "items": {
+                                "items": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "doc": {
+                                      "$ref": "#/$defs/UInt"
+                                    },
+                                    "name": {
+                                      "$ref": "#/$defs/Text"
+                                    },
+                                    "range": {
+                                      "$ref": "#/$defs/Range"
+                                    },
+                                    "syntaxId": {
+                                      "$ref": "#/$defs/SyntaxId"
+                                    }
                                   },
-                                  {
-                                    "type": "null"
-                                  }
-                                ]
+                                  "required": [
+                                    "syntaxId",
+                                    "name",
+                                    "range",
+                                    "doc"
+                                  ],
+                                  "type": "object"
+                                },
+                                "maxItems": 8,
+                                "type": "array"
+                              },
+                              "omitted": {
+                                "$ref": "#/$defs/UIntOrNull"
                               }
                             },
                             "required": [
-                              "callId",
-                              "join",
-                              "resolution",
-                              "declaredTarget",
-                              "candidates",
-                              "dispatch",
-                              "possibleDispatch",
-                              "possibleDispatchComplete",
-                              "staleTarget",
-                              "provenanceId"
+                              "items",
+                              "omitted",
+                              "complete"
                             ],
                             "type": "object"
                           },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "boundaryReason": {
-                        "enum": [
-                          "none",
-                          "external",
-                          "unresolved",
-                          "ambiguous",
-                          "dispatch",
-                          "stale",
-                          "nodeLimit",
-                          "missingEvidence",
-                          "catchingUp",
-                          "needsReimport"
-                        ]
-                      },
-                      "callId": {
-                        "pattern": "^occ:v2:[0-9a-f]{32}$",
-                        "type": "string"
-                      },
-                      "calleeRange": {
-                        "anyOf": [
-                          {
-                            "$ref": "#/$defs/Range"
+                          "ordinal": {
+                            "$ref": "#/$defs/UInt"
                           },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "calleeText": {
-                        "type": [
-                          "string",
-                          "null"
-                        ]
-                      },
-                      "calleeTextTruncated": {
-                        "type": "boolean"
-                      },
-                      "displayKey": {
-                        "$ref": "#/$defs/Text"
-                      },
-                      "disposition": {
-                        "enum": [
-                          "resolved",
-                          "external",
-                          "ambiguous",
-                          "unresolved",
-                          "unsupported",
-                          "dynamic",
-                          "declarationOnly",
-                          "staleTarget"
-                        ]
-                      },
-                      "doc": {
-                        "$ref": "#/$defs/UInt"
-                      },
-                      "evidenceTier": {
-                        "enum": [
-                          "syntax",
-                          "semantic"
-                        ]
-                      },
-                      "freshness": {
-                        "enum": [
-                          "fresh",
-                          "possiblyStale",
-                          "stale",
-                          "unavailable"
-                        ]
-                      },
-                      "historicalFreshness": {
-                        "enum": [
-                          "fresh",
-                          "possiblyStale",
-                          "stale",
-                          null
-                        ]
-                      },
-                      "lines": {
-                        "anyOf": [
-                          {
-                            "$ref": "#/$defs/Range"
+                          "ownerSyntaxId": {
+                            "$ref": "#/$defs/SyntaxId"
                           },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "nativeCandidates": {
-                        "additionalProperties": false,
-                        "properties": {
-                          "complete": {
-                            "const": false
-                          },
-                          "items": {
-                            "items": {
-                              "additionalProperties": false,
-                              "properties": {
-                                "doc": {
-                                  "$ref": "#/$defs/UInt"
-                                },
-                                "name": {
-                                  "$ref": "#/$defs/Text"
-                                },
-                                "range": {
-                                  "$ref": "#/$defs/Range"
-                                },
-                                "syntaxId": {
-                                  "$ref": "#/$defs/SyntaxId"
-                                }
+                          "projection": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/SemanticProjection"
                               },
-                              "required": [
-                                "syntaxId",
-                                "name",
-                                "range",
-                                "doc"
-                              ],
-                              "type": "object"
-                            },
-                            "maxItems": 8,
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "range": {
+                            "$ref": "#/$defs/Range"
+                          },
+                          "semanticBasisRef": {
+                            "$ref": "#/$defs/UIntOrNull"
+                          },
+                          "staleBecause": {
+                            "maxItems": 0,
                             "type": "array"
                           },
-                          "omitted": {
-                            "$ref": "#/$defs/UIntOrNull"
+                          "targetId": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/SyntaxId"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
                           }
                         },
                         "required": [
-                          "items",
-                          "omitted",
-                          "complete"
+                          "callId",
+                          "ownerSyntaxId",
+                          "ordinal",
+                          "range",
+                          "calleeRange",
+                          "calleeText",
+                          "calleeTextTruncated",
+                          "disposition",
+                          "targetId",
+                          "boundaryReason",
+                          "evidenceTier",
+                          "freshness",
+                          "staleBecause",
+                          "doc",
+                          "lines",
+                          "projection",
+                          "historicalFreshness"
                         ],
                         "type": "object"
                       },
-                      "ordinal": {
-                        "$ref": "#/$defs/UInt"
-                      },
-                      "ownerSyntaxId": {
-                        "$ref": "#/$defs/SyntaxId"
-                      },
-                      "projection": {
-                        "anyOf": [
-                          {
-                            "$ref": "#/$defs/SemanticProjection"
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "boundaryReason": {
+                            "enum": [
+                              "none",
+                              "external",
+                              "unresolved",
+                              "ambiguous",
+                              "dispatch",
+                              "stale",
+                              "nodeLimit",
+                              "missingEvidence",
+                              "catchingUp",
+                              "needsReimport"
+                            ]
                           },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "range": {
-                        "$ref": "#/$defs/Range"
-                      },
-                      "semanticBasisRef": {
-                        "$ref": "#/$defs/UIntOrNull"
-                      },
-                      "staleBecause": {
-                        "maxItems": 0,
-                        "type": "array"
-                      },
-                      "targetId": {
-                        "anyOf": [
-                          {
+                          "calleeText": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "calleeTextTruncated": {
+                            "const": true
+                          },
+                          "disposition": {
+                            "enum": [
+                              "resolved",
+                              "external",
+                              "ambiguous",
+                              "unresolved",
+                              "unsupported",
+                              "dynamic",
+                              "declarationOnly",
+                              "staleTarget"
+                            ]
+                          },
+                          "evidenceTier": {
+                            "enum": [
+                              "syntax",
+                              "semantic"
+                            ]
+                          },
+                          "freshness": {
+                            "enum": [
+                              "fresh",
+                              "possiblyStale",
+                              "stale",
+                              "unavailable"
+                            ]
+                          },
+                          "language": {
+                            "$ref": "#/$defs/Language"
+                          },
+                          "line": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/UInt"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "path": {
+                            "$ref": "#/$defs/Path"
+                          },
+                          "sourceSetId": {
+                            "$ref": "#/$defs/Text"
+                          },
+                          "target": {
+                            "oneOf": [
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "kind": {
+                                    "const": "internal"
+                                  },
+                                  "language": {
+                                    "$ref": "#/$defs/Language"
+                                  },
+                                  "path": {
+                                    "$ref": "#/$defs/Path"
+                                  },
+                                  "sourceSetId": {
+                                    "$ref": "#/$defs/Text"
+                                  },
+                                  "syntaxId": {
+                                    "$ref": "#/$defs/SyntaxId"
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "syntaxId",
+                                  "path"
+                                ],
+                                "type": "object"
+                              },
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "kind": {
+                                    "const": "external"
+                                  },
+                                  "symbol": {
+                                    "$ref": "#/$defs/SymbolKey"
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "symbol"
+                                ],
+                                "type": "object"
+                              }
+                            ]
+                          },
+                          "targetId": {
                             "$ref": "#/$defs/SyntaxId"
-                          },
-                          {
-                            "type": "null"
                           }
-                        ]
+                        },
+                        "required": [
+                          "line"
+                        ],
+                        "type": "object"
                       }
-                    },
-                    "required": [
-                      "callId",
-                      "ownerSyntaxId",
-                      "ordinal",
-                      "range",
-                      "calleeRange",
-                      "calleeText",
-                      "calleeTextTruncated",
-                      "disposition",
-                      "targetId",
-                      "boundaryReason",
-                      "evidenceTier",
-                      "freshness",
-                      "staleBecause",
-                      "doc",
-                      "lines",
-                      "projection",
-                      "historicalFreshness"
-                    ],
-                    "type": "object"
+                    ]
                   },
                   "type": "array"
                 },
@@ -5820,6 +5959,51 @@
                   },
                   "type": "array"
                 },
+                "defaults": {
+                  "additionalProperties": false,
+                  "description": "compact:true only. A row, or its target, that leaves out one of these fields has this value.",
+                  "properties": {
+                    "boundaryReason": {
+                      "enum": [
+                        "none",
+                        "external",
+                        "unresolved",
+                        "ambiguous",
+                        "dispatch",
+                        "stale",
+                        "nodeLimit",
+                        "missingEvidence",
+                        "catchingUp",
+                        "needsReimport"
+                      ]
+                    },
+                    "evidenceTier": {
+                      "enum": [
+                        "syntax",
+                        "semantic"
+                      ]
+                    },
+                    "freshness": {
+                      "enum": [
+                        "fresh",
+                        "possiblyStale",
+                        "stale",
+                        "unavailable"
+                      ]
+                    },
+                    "language": {
+                      "$ref": "#/$defs/Language"
+                    },
+                    "path": {
+                      "$ref": "#/$defs/Path"
+                    },
+                    "sourceSetId": {
+                      "$ref": "#/$defs/Text"
+                    }
+                  },
+                  "required": [],
+                  "type": "object"
+                },
                 "displayKey": {
                   "$ref": "#/$defs/Text"
                 },
@@ -5831,6 +6015,93 @@
                 },
                 "externalOmitted": {
                   "$ref": "#/$defs/UInt"
+                },
+                "page": {
+                  "additionalProperties": false,
+                  "description": "nextCall asks for the next page at this basis, when it fits a request; else repeat the request with symbolId, offset:nextOffset and that expectedBasis. nextOffset is null on the last page.",
+                  "properties": {
+                    "nextCall": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "arguments": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "compact": {
+                              "type": "boolean"
+                            },
+                            "expectedBasis": {
+                              "$ref": "#/$defs/Basis",
+                              "type": "object"
+                            },
+                            "includeExternal": {
+                              "type": "boolean"
+                            },
+                            "limit": {
+                              "maximum": 50,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "lookupKey": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "offset": {
+                              "maximum": 9007199254740991,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "schemaVersion": {
+                              "const": 1
+                            },
+                            "semanticProducerId": {
+                              "maxLength": 512,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "symbolId": {
+                              "$ref": "#/$defs/SyntaxId"
+                            },
+                            "workspace": {
+                              "maxLength": 4096,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "schemaVersion",
+                            "offset",
+                            "expectedBasis"
+                          ],
+                          "type": "object"
+                        },
+                        "tool": {
+                          "const": "trellis_outgoing_calls"
+                        }
+                      },
+                      "required": [
+                        "tool",
+                        "arguments"
+                      ],
+                      "type": "object"
+                    },
+                    "nextOffset": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/UInt"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "offset": {
+                      "$ref": "#/$defs/UInt"
+                    }
+                  },
+                  "required": [
+                    "offset",
+                    "nextOffset"
+                  ],
+                  "type": "object"
                 },
                 "provenance": {
                   "items": {
@@ -6035,10 +6306,10 @@
                 "symbolId",
                 "displayKey",
                 "calls",
-                "documents",
                 "stableLookupKey",
                 "semanticDocuments",
-                "completeness"
+                "completeness",
+                "page"
               ],
               "type": "object"
             },
@@ -6843,6 +7114,12 @@
           "minLength": 1,
           "type": "string"
         },
+        "offset": {
+          "default": 0,
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
         "schemaVersion": {
           "const": 1
         },
@@ -7367,6 +7644,40 @@
           ],
           "type": "object"
         },
+        "SymbolKey": {
+          "additionalProperties": false,
+          "properties": {
+            "document": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DocumentKey"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "scheme": {
+              "const": "scip"
+            },
+            "scope": {
+              "enum": [
+                "global",
+                "document"
+              ]
+            },
+            "symbol": {
+              "$ref": "#/$defs/Text"
+            }
+          },
+          "required": [
+            "scheme",
+            "symbol",
+            "scope",
+            "document"
+          ],
+          "type": "object"
+        },
         "SyntaxId": {
           "pattern": "^sid:v1:[0-9a-f]{32}$",
           "type": "string"
@@ -7404,38 +7715,7 @@
                   "const": "external"
                 },
                 "symbol": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "document": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/$defs/DocumentKey"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "scheme": {
-                      "const": "scip"
-                    },
-                    "scope": {
-                      "enum": [
-                        "global",
-                        "document"
-                      ]
-                    },
-                    "symbol": {
-                      "$ref": "#/$defs/Text"
-                    }
-                  },
-                  "required": [
-                    "scheme",
-                    "symbol",
-                    "scope",
-                    "document"
-                  ],
-                  "type": "object"
+                  "$ref": "#/$defs/SymbolKey"
                 }
               },
               "required": [
@@ -7531,317 +7811,464 @@
                 },
                 "callers": {
                   "items": {
-                    "additionalProperties": false,
-                    "properties": {
-                      "binding": {
-                        "anyOf": [
-                          {
-                            "additionalProperties": false,
-                            "properties": {
-                              "callId": {
-                                "anyOf": [
-                                  {
-                                    "pattern": "^occ:v2:[0-9a-f]{32}$",
-                                    "type": "string"
-                                  },
-                                  {
-                                    "type": "null"
-                                  }
-                                ]
-                              },
-                              "candidates": {
-                                "items": {
-                                  "$ref": "#/$defs/Target"
-                                },
-                                "type": "array"
-                              },
-                              "declaredTarget": {
-                                "anyOf": [
-                                  {
-                                    "$ref": "#/$defs/Target"
-                                  },
-                                  {
-                                    "type": "null"
-                                  }
-                                ]
-                              },
-                              "dispatch": {
-                                "enum": [
-                                  "direct",
-                                  "constructor",
-                                  "virtual",
-                                  "interface",
-                                  "dynamic",
-                                  "unknown"
-                                ]
-                              },
-                              "join": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "binding": {
+                            "anyOf": [
+                              {
                                 "additionalProperties": false,
                                 "properties": {
-                                  "anchor": {
-                                    "additionalProperties": false,
-                                    "properties": {
-                                      "contentHash": {
-                                        "$ref": "#/$defs/Hash"
+                                  "callId": {
+                                    "anyOf": [
+                                      {
+                                        "pattern": "^occ:v2:[0-9a-f]{32}$",
+                                        "type": "string"
                                       },
-                                      "document": {
-                                        "$ref": "#/$defs/DocumentKey"
-                                      },
-                                      "kind": {
-                                        "enum": [
-                                          "declarationName",
-                                          "callee",
-                                          "invocation",
-                                          "reference"
-                                        ]
-                                      },
-                                      "range": {
-                                        "$ref": "#/$defs/Range"
-                                      },
-                                      "revisionId": {
-                                        "$ref": "#/$defs/Text"
+                                      {
+                                        "type": "null"
                                       }
-                                    },
-                                    "required": [
-                                      "document",
-                                      "revisionId",
-                                      "contentHash",
-                                      "range",
-                                      "kind"
-                                    ],
-                                    "type": "object"
+                                    ]
                                   },
-                                  "candidateIds": {
+                                  "candidates": {
                                     "items": {
-                                      "oneOf": [
-                                        {
-                                          "$ref": "#/$defs/SyntaxId"
-                                        },
-                                        {
-                                          "pattern": "^occ:v2:[0-9a-f]{32}$",
-                                          "type": "string"
-                                        }
-                                      ]
+                                      "$ref": "#/$defs/Target"
                                     },
                                     "type": "array"
                                   },
-                                  "diagnostic": {
-                                    "$ref": "#/$defs/TextOrNull"
+                                  "declaredTarget": {
+                                    "anyOf": [
+                                      {
+                                        "$ref": "#/$defs/Target"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
                                   },
-                                  "status": {
+                                  "dispatch": {
                                     "enum": [
-                                      "exact",
+                                      "direct",
+                                      "constructor",
+                                      "virtual",
+                                      "interface",
+                                      "dynamic",
+                                      "unknown"
+                                    ]
+                                  },
+                                  "join": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "anchor": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "contentHash": {
+                                            "$ref": "#/$defs/Hash"
+                                          },
+                                          "document": {
+                                            "$ref": "#/$defs/DocumentKey"
+                                          },
+                                          "kind": {
+                                            "enum": [
+                                              "declarationName",
+                                              "callee",
+                                              "invocation",
+                                              "reference"
+                                            ]
+                                          },
+                                          "range": {
+                                            "$ref": "#/$defs/Range"
+                                          },
+                                          "revisionId": {
+                                            "$ref": "#/$defs/Text"
+                                          }
+                                        },
+                                        "required": [
+                                          "document",
+                                          "revisionId",
+                                          "contentHash",
+                                          "range",
+                                          "kind"
+                                        ],
+                                        "type": "object"
+                                      },
+                                      "candidateIds": {
+                                        "items": {
+                                          "oneOf": [
+                                            {
+                                              "$ref": "#/$defs/SyntaxId"
+                                            },
+                                            {
+                                              "pattern": "^occ:v2:[0-9a-f]{32}$",
+                                              "type": "string"
+                                            }
+                                          ]
+                                        },
+                                        "type": "array"
+                                      },
+                                      "diagnostic": {
+                                        "$ref": "#/$defs/TextOrNull"
+                                      },
+                                      "status": {
+                                        "enum": [
+                                          "exact",
+                                          "ambiguous",
+                                          "unmatched",
+                                          "unsupported"
+                                        ]
+                                      }
+                                    },
+                                    "required": [
+                                      "anchor",
+                                      "status",
+                                      "candidateIds",
+                                      "diagnostic"
+                                    ],
+                                    "type": "object"
+                                  },
+                                  "possibleDispatch": {
+                                    "items": {
+                                      "$ref": "#/$defs/Target"
+                                    },
+                                    "type": "array"
+                                  },
+                                  "possibleDispatchComplete": {
+                                    "const": false
+                                  },
+                                  "provenanceId": {
+                                    "$ref": "#/$defs/Text"
+                                  },
+                                  "resolution": {
+                                    "enum": [
+                                      "resolved",
+                                      "external",
                                       "ambiguous",
-                                      "unmatched",
-                                      "unsupported"
+                                      "unresolved"
+                                    ]
+                                  },
+                                  "staleTarget": {
+                                    "anyOf": [
+                                      {
+                                        "type": "boolean"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
                                     ]
                                   }
                                 },
                                 "required": [
-                                  "anchor",
-                                  "status",
-                                  "candidateIds",
-                                  "diagnostic"
+                                  "callId",
+                                  "join",
+                                  "resolution",
+                                  "declaredTarget",
+                                  "candidates",
+                                  "dispatch",
+                                  "possibleDispatch",
+                                  "possibleDispatchComplete",
+                                  "staleTarget",
+                                  "provenanceId"
                                 ],
                                 "type": "object"
                               },
-                              "possibleDispatch": {
-                                "items": {
-                                  "$ref": "#/$defs/Target"
-                                },
-                                "type": "array"
-                              },
-                              "possibleDispatchComplete": {
-                                "const": false
-                              },
-                              "provenanceId": {
-                                "$ref": "#/$defs/Text"
-                              },
-                              "resolution": {
-                                "enum": [
-                                  "resolved",
-                                  "external",
-                                  "ambiguous",
-                                  "unresolved"
-                                ]
-                              },
-                              "staleTarget": {
-                                "anyOf": [
-                                  {
-                                    "type": "boolean"
-                                  },
-                                  {
-                                    "type": "null"
-                                  }
-                                ]
+                              {
+                                "type": "null"
                               }
-                            },
-                            "required": [
-                              "callId",
-                              "join",
-                              "resolution",
-                              "declaredTarget",
-                              "candidates",
+                            ]
+                          },
+                          "bindingMatch": {
+                            "enum": [
+                              "boundHere",
+                              "pointsHere",
+                              "pointsElsewhere",
+                              "noTarget"
+                            ]
+                          },
+                          "boundaryReason": {
+                            "enum": [
+                              "none",
+                              "external",
+                              "unresolved",
+                              "ambiguous",
                               "dispatch",
-                              "possibleDispatch",
-                              "possibleDispatchComplete",
-                              "staleTarget",
-                              "provenanceId"
-                            ],
-                            "type": "object"
+                              "stale",
+                              "nodeLimit",
+                              "missingEvidence",
+                              "catchingUp",
+                              "needsReimport"
+                            ]
                           },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "bindingMatch": {
-                        "enum": [
-                          "boundHere",
-                          "pointsHere",
-                          "pointsElsewhere",
-                          "noTarget"
-                        ]
-                      },
-                      "boundaryReason": {
-                        "enum": [
-                          "none",
-                          "external",
-                          "unresolved",
-                          "ambiguous",
-                          "dispatch",
-                          "stale",
-                          "nodeLimit",
-                          "missingEvidence",
-                          "catchingUp",
-                          "needsReimport"
-                        ]
-                      },
-                      "callId": {
-                        "pattern": "^occ:v2:[0-9a-f]{32}$",
-                        "type": "string"
-                      },
-                      "calleeRange": {
-                        "$ref": "#/$defs/Range"
-                      },
-                      "calleeText": {
-                        "type": "string"
-                      },
-                      "callerDisplayKey": {
-                        "$ref": "#/$defs/Text"
-                      },
-                      "callerRole": {
-                        "enum": [
-                          "test",
-                          "production"
-                        ]
-                      },
-                      "disposition": {
-                        "enum": [
-                          "resolved",
-                          "external",
-                          "ambiguous",
-                          "unresolved",
-                          "unsupported",
-                          "dynamic",
-                          "declarationOnly",
-                          "staleTarget"
-                        ]
-                      },
-                      "doc": {
-                        "$ref": "#/$defs/UInt"
-                      },
-                      "evidenceTier": {
-                        "enum": [
-                          "syntax",
-                          "semantic"
-                        ]
-                      },
-                      "freshness": {
-                        "enum": [
-                          "fresh",
-                          "possiblyStale",
-                          "stale",
-                          "unavailable"
-                        ]
-                      },
-                      "historicalFreshness": {
-                        "enum": [
-                          "fresh",
-                          "possiblyStale",
-                          "stale",
-                          null
-                        ]
-                      },
-                      "lines": {
-                        "$ref": "#/$defs/Range"
-                      },
-                      "matchedBy": {
-                        "const": "name"
-                      },
-                      "ownerSyntaxId": {
-                        "$ref": "#/$defs/SyntaxId"
-                      },
-                      "projection": {
-                        "anyOf": [
-                          {
-                            "$ref": "#/$defs/SemanticProjection"
+                          "callId": {
+                            "pattern": "^occ:v2:[0-9a-f]{32}$",
+                            "type": "string"
                           },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "range": {
-                        "$ref": "#/$defs/Range"
-                      },
-                      "semanticBasisRef": {
-                        "anyOf": [
-                          {
+                          "calleeRange": {
+                            "$ref": "#/$defs/Range"
+                          },
+                          "calleeText": {
+                            "type": "string"
+                          },
+                          "callerDisplayKey": {
+                            "$ref": "#/$defs/Text"
+                          },
+                          "callerRole": {
+                            "enum": [
+                              "test",
+                              "production"
+                            ]
+                          },
+                          "disposition": {
+                            "enum": [
+                              "resolved",
+                              "external",
+                              "ambiguous",
+                              "unresolved",
+                              "unsupported",
+                              "dynamic",
+                              "declarationOnly",
+                              "staleTarget"
+                            ]
+                          },
+                          "doc": {
                             "$ref": "#/$defs/UInt"
                           },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
-                      "staleBecause": {
-                        "maxItems": 0,
-                        "type": "array"
-                      },
-                      "targetId": {
-                        "anyOf": [
-                          {
+                          "evidenceTier": {
+                            "enum": [
+                              "syntax",
+                              "semantic"
+                            ]
+                          },
+                          "freshness": {
+                            "enum": [
+                              "fresh",
+                              "possiblyStale",
+                              "stale",
+                              "unavailable"
+                            ]
+                          },
+                          "historicalFreshness": {
+                            "enum": [
+                              "fresh",
+                              "possiblyStale",
+                              "stale",
+                              null
+                            ]
+                          },
+                          "lines": {
+                            "$ref": "#/$defs/Range"
+                          },
+                          "matchedBy": {
+                            "const": "name"
+                          },
+                          "ownerSyntaxId": {
                             "$ref": "#/$defs/SyntaxId"
                           },
-                          {
-                            "type": "null"
+                          "projection": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/SemanticProjection"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "range": {
+                            "$ref": "#/$defs/Range"
+                          },
+                          "semanticBasisRef": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/UInt"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "staleBecause": {
+                            "maxItems": 0,
+                            "type": "array"
+                          },
+                          "targetId": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/SyntaxId"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
                           }
-                        ]
+                        },
+                        "required": [
+                          "callId",
+                          "ownerSyntaxId",
+                          "callerDisplayKey",
+                          "callerRole",
+                          "doc",
+                          "lines",
+                          "range",
+                          "calleeRange",
+                          "calleeText",
+                          "matchedBy",
+                          "disposition",
+                          "targetId",
+                          "boundaryReason",
+                          "evidenceTier",
+                          "freshness",
+                          "staleBecause",
+                          "projection",
+                          "historicalFreshness",
+                          "bindingMatch"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "bindingMatch": {
+                            "enum": [
+                              "boundHere",
+                              "pointsHere",
+                              "pointsElsewhere",
+                              "noTarget"
+                            ]
+                          },
+                          "boundaryReason": {
+                            "enum": [
+                              "none",
+                              "external",
+                              "unresolved",
+                              "ambiguous",
+                              "dispatch",
+                              "stale",
+                              "nodeLimit",
+                              "missingEvidence",
+                              "catchingUp",
+                              "needsReimport"
+                            ]
+                          },
+                          "calleeText": {
+                            "type": "string"
+                          },
+                          "calleeTextTruncated": {
+                            "const": true
+                          },
+                          "callerLookupKey": {
+                            "$ref": "#/$defs/Text"
+                          },
+                          "callerRole": {
+                            "enum": [
+                              "test",
+                              "production"
+                            ]
+                          },
+                          "disposition": {
+                            "enum": [
+                              "resolved",
+                              "external",
+                              "ambiguous",
+                              "unresolved",
+                              "unsupported",
+                              "dynamic",
+                              "declarationOnly",
+                              "staleTarget"
+                            ]
+                          },
+                          "evidenceTier": {
+                            "enum": [
+                              "syntax",
+                              "semantic"
+                            ]
+                          },
+                          "freshness": {
+                            "enum": [
+                              "fresh",
+                              "possiblyStale",
+                              "stale",
+                              "unavailable"
+                            ]
+                          },
+                          "language": {
+                            "$ref": "#/$defs/Language"
+                          },
+                          "line": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/UInt"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "path": {
+                            "$ref": "#/$defs/Path"
+                          },
+                          "sourceSetId": {
+                            "$ref": "#/$defs/Text"
+                          },
+                          "target": {
+                            "oneOf": [
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "kind": {
+                                    "const": "internal"
+                                  },
+                                  "language": {
+                                    "$ref": "#/$defs/Language"
+                                  },
+                                  "path": {
+                                    "$ref": "#/$defs/Path"
+                                  },
+                                  "sourceSetId": {
+                                    "$ref": "#/$defs/Text"
+                                  },
+                                  "syntaxId": {
+                                    "$ref": "#/$defs/SyntaxId"
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "syntaxId",
+                                  "path"
+                                ],
+                                "type": "object"
+                              },
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "kind": {
+                                    "const": "external"
+                                  },
+                                  "symbol": {
+                                    "$ref": "#/$defs/SymbolKey"
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "symbol"
+                                ],
+                                "type": "object"
+                              }
+                            ]
+                          },
+                          "targetId": {
+                            "$ref": "#/$defs/SyntaxId"
+                          }
+                        },
+                        "required": [
+                          "path",
+                          "line",
+                          "callerLookupKey",
+                          "bindingMatch"
+                        ],
+                        "type": "object"
                       }
-                    },
-                    "required": [
-                      "callId",
-                      "ownerSyntaxId",
-                      "callerDisplayKey",
-                      "callerRole",
-                      "doc",
-                      "lines",
-                      "range",
-                      "calleeRange",
-                      "calleeText",
-                      "matchedBy",
-                      "disposition",
-                      "targetId",
-                      "boundaryReason",
-                      "evidenceTier",
-                      "freshness",
-                      "staleBecause",
-                      "projection",
-                      "historicalFreshness",
-                      "bindingMatch"
-                    ],
-                    "type": "object"
+                    ]
                   },
                   "type": "array"
                 },
@@ -7854,6 +8281,69 @@
                     "$ref": "#/$defs/Coverage"
                   },
                   "type": "array"
+                },
+                "defaults": {
+                  "additionalProperties": false,
+                  "description": "compact:true only. A row, or its target, that leaves out one of these fields has this value.",
+                  "properties": {
+                    "boundaryReason": {
+                      "enum": [
+                        "none",
+                        "external",
+                        "unresolved",
+                        "ambiguous",
+                        "dispatch",
+                        "stale",
+                        "nodeLimit",
+                        "missingEvidence",
+                        "catchingUp",
+                        "needsReimport"
+                      ]
+                    },
+                    "calleeText": {
+                      "type": "string"
+                    },
+                    "callerRole": {
+                      "enum": [
+                        "test",
+                        "production"
+                      ]
+                    },
+                    "disposition": {
+                      "enum": [
+                        "resolved",
+                        "external",
+                        "ambiguous",
+                        "unresolved",
+                        "unsupported",
+                        "dynamic",
+                        "declarationOnly",
+                        "staleTarget"
+                      ]
+                    },
+                    "evidenceTier": {
+                      "enum": [
+                        "syntax",
+                        "semantic"
+                      ]
+                    },
+                    "freshness": {
+                      "enum": [
+                        "fresh",
+                        "possiblyStale",
+                        "stale",
+                        "unavailable"
+                      ]
+                    },
+                    "language": {
+                      "$ref": "#/$defs/Language"
+                    },
+                    "sourceSetId": {
+                      "$ref": "#/$defs/Text"
+                    }
+                  },
+                  "required": [],
+                  "type": "object"
                 },
                 "displayKey": {
                   "$ref": "#/$defs/Text"
@@ -7903,6 +8393,93 @@
                     "basis",
                     "sameNameDeclarations",
                     "limitations"
+                  ],
+                  "type": "object"
+                },
+                "page": {
+                  "additionalProperties": false,
+                  "description": "nextCall asks for the next page at this basis, when it fits a request; else repeat the request with symbolId, offset:nextOffset and that expectedBasis. nextOffset is null on the last page.",
+                  "properties": {
+                    "nextCall": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "arguments": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "compact": {
+                              "type": "boolean"
+                            },
+                            "expectedBasis": {
+                              "$ref": "#/$defs/Basis",
+                              "type": "object"
+                            },
+                            "includeElsewhere": {
+                              "type": "boolean"
+                            },
+                            "limit": {
+                              "maximum": 50,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "lookupKey": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "offset": {
+                              "maximum": 9007199254740991,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "schemaVersion": {
+                              "const": 1
+                            },
+                            "semanticProducerId": {
+                              "maxLength": 512,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "symbolId": {
+                              "$ref": "#/$defs/SyntaxId"
+                            },
+                            "workspace": {
+                              "maxLength": 4096,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "schemaVersion",
+                            "offset",
+                            "expectedBasis"
+                          ],
+                          "type": "object"
+                        },
+                        "tool": {
+                          "const": "trellis_incoming_calls"
+                        }
+                      },
+                      "required": [
+                        "tool",
+                        "arguments"
+                      ],
+                      "type": "object"
+                    },
+                    "nextOffset": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/UInt"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "offset": {
+                      "$ref": "#/$defs/UInt"
+                    }
+                  },
+                  "required": [
+                    "offset",
+                    "nextOffset"
                   ],
                   "type": "object"
                 },
@@ -8128,12 +8705,12 @@
                 "displayKey",
                 "match",
                 "callers",
-                "documents",
                 "scopeCoverage",
                 "stableLookupKey",
                 "semanticDocuments",
                 "bindingMatches",
-                "completeness"
+                "completeness",
+                "page"
               ],
               "type": "object"
             },

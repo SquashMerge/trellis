@@ -189,6 +189,16 @@ impl CallSemantic {
                 BoundaryReason::None | BoundaryReason::External
             )
     }
+
+    /// #1674: an outgoing call whose fresh binding names its target, direct, external or a
+    /// dispatch call's trait method, is a bound site; any other is unproven.
+    pub fn names_target(&self) -> bool {
+        self.effective_freshness == sem::Freshness::Fresh
+            && matches!(
+                self.boundary_reason,
+                BoundaryReason::None | BoundaryReason::External | BoundaryReason::Dispatch
+            )
+    }
 }
 
 /// #994 (owner ruling 2026-11-26): what an incoming caller's selected binding says about the
@@ -224,6 +234,16 @@ impl BindingMatch {
             }
             Some(_) => Self::PointsElsewhere,
             None => Self::NoTarget,
+        }
+    }
+
+    /// #1674: how a listed caller counts in an answer's completeness: a bound site (`true`),
+    /// an unproven one (`false`), or neither, when its fresh binding proves another target.
+    pub fn site(bound: Option<&CallSemantic>, selected: &str) -> Option<bool> {
+        match Self::of(bound, selected) {
+            Self::BoundHere => Some(true),
+            Self::PointsElsewhere if bound.is_some_and(CallSemantic::proves_target) => None,
+            _ => Some(false),
         }
     }
 
