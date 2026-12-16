@@ -390,6 +390,7 @@ mod tests {
                     residual: Some("reason"),
                     item: None,
                     reexport: None,
+                    glob_reexport: None,
                 },
             )]),
             packages: BTreeMap::from([((1, package.identity.clone()), package)]),

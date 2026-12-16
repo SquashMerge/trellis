@@ -601,6 +601,7 @@ fn bucket_resolution(
         residual: None,
         item: None,
         reexport: None,
+        glob_reexport: None,
     })
 }
 fn standard_library(

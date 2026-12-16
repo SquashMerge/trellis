@@ -86,6 +86,7 @@ impl Encoder {
             crate_only,
             restricted,
             uncertain,
+            conditional,
             own_crate,
         } = binding;
         self.flag(candidate.is_some());
@@ -99,6 +100,7 @@ impl Encoder {
             self.strings(restricted);
         }
         self.flag(*uncertain);
+        self.flag(*conditional);
         self.flag(*own_crate);
     }
     fn imports(&mut self, document: usize, imports: &Imports) {
@@ -115,6 +117,7 @@ impl Encoder {
                 public,
                 crate_only,
                 uncertain,
+                conditional,
             } = import;
             self.position(document, *start);
             self.position(document, *end);
@@ -128,6 +131,7 @@ impl Encoder {
             self.flag(*public);
             self.flag(*crate_only);
             self.flag(*uncertain);
+            self.flag(*conditional);
         }
         self.word(named.len());
         for (name, indices) in named {
@@ -533,6 +537,7 @@ mod tests {
             public: true,
             crate_only: false,
             uncertain: false,
+            conditional: false,
         });
         Catalog {
             scopes: vec![Scope {
@@ -550,6 +555,7 @@ mod tests {
                         crate_only: false,
                         restricted: Some(vec!["crate".into()]),
                         uncertain: false,
+                        conditional: false,
                         own_crate: false,
                     }],
                 )]),
@@ -654,6 +660,7 @@ mod tests {
             |c| binding(c).restricted = None,
             |c| binding(c).restricted.as_mut().unwrap().push("inner".into()),
             |c| binding(c).uncertain = true,
+            |c| binding(c).conditional = true,
             |c| binding(c).own_crate = true,
             |c| candidate(c).module = None,
             |c| candidate(c).follow += 1,
@@ -674,6 +681,7 @@ mod tests {
             |c| c.scopes[0].imports.all[0].public = false,
             |c| c.scopes[0].imports.all[0].crate_only = true,
             |c| c.scopes[0].imports.all[0].uncertain = true,
+            |c| c.scopes[0].imports.all[0].conditional = true,
             |c| c.scopes[0].imports.named.clear(),
             |c| c.scopes[0].imports.named.get_mut("g").unwrap().push(1),
             |c| c.scopes[0].imports.stars.push(0),
