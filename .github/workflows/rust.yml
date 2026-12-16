@@ -119,7 +119,9 @@ jobs:
         # Runner.Worker ancestor (a step shell dies with its step; the worker
         # lives for the whole job) and informational run_id, run_attempt and job
         # lines. The runner's prune hook skips a directory whose marker names a
-        # live pid. The last step removes the markers.
+        # live pid. The last step removes the markers. Creating a directory here
+        # means cargo won't tag it, so this step also writes the CACHEDIR.TAG
+        # cargo would have written, which is how the hook finds target roots.
         run: |
           if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
             cargo_target="$HOME/ci-targets/trellis/${{ matrix.job }}"
@@ -143,6 +145,11 @@ jobs:
             [ "${name##*/}" = Runner.Worker ] || { echo "::error::no Runner.Worker ancestor for the .in-use marker"; exit 1; }
             for dir in $in_use; do
               mkdir -p "$dir"
+              [ -e "$dir/CACHEDIR.TAG" ] || printf '%s\n' \
+                'Signature: 8a477f597d28d172789f06886806bc55' \
+                '# This file is a cache directory tag created by cargo.' \
+                '# For information about cache directory tags see https://bford.info/cachedir/' \
+                > "$dir/CACHEDIR.TAG"
               rm -f "$dir/.in-use"
               printf 'pid=%s\nrun_id=%s\nrun_attempt=%s\njob=%s\n' "$worker" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "${{ matrix.job }}" > "$dir/.in-use"
             done
