@@ -16,7 +16,8 @@ const at = (schema, pointer) => pointer.split("/").slice(1).reduce((node, key) =
 const SYMBOL = "/oneOf/0/properties/data/properties/symbols/items/anyOf/0";
 const SEARCH_HIT = "/oneOf/0/properties/data/properties/hits/items/anyOf/0";
 const SEARCH_INDEX = "/oneOf/0/properties/data/properties/searchIndex";
-const CALL_ITEM = "/oneOf/0/properties/data/properties/calls/items";
+// #1700: a call list's items are the full item or the slim compact row; this is the full one.
+const CALL_ITEM = "/oneOf/0/properties/data/properties/calls/items/anyOf/0";
 
 test("the MCP catalog is a valid tools/list result for the MCP SDK", () => {
   for (const result of [{ tools }, { resultType: "complete", ttlMs: 0, cacheScope: "private", tools }]) {
@@ -345,6 +346,42 @@ test("native coverage labels do not claim the selected semantic tier", () => {
     { const: "syntax" });
   assert.deepEqual(at(tools[4].outputSchema, CALL_ITEM).properties.evidenceTier.enum,
     ["syntax", "semantic"]);
+});
+
+// #1700: call lists page with `offset`; compact rows are Explore's slim call rows, with the
+// page's shared values in `data.defaults`.
+test("call lists accept offset and validate slim compact rows and the page", () => {
+  for (const name of ["trellis_incoming_calls", "trellis_outgoing_calls"]) {
+    const tool = tools.find(tool => tool.name === name);
+    const input = ajv.compile(tool.inputSchema);
+    const valid = { schemaVersion: 1, lookupKey: "src/a.rs::f" };
+    assert.ok(input({ ...valid, offset: 0, limit: 50 }), JSON.stringify(input.errors));
+    for (const offset of [-1, 1.5, "50", null]) assert.equal(input({ ...valid, offset }), false, `${name} ${offset}`);
+    const data = tool.outputSchema.oneOf[0].properties.data;
+    const items = data.properties[name === "trellis_incoming_calls" ? "callers" : "calls"];
+    const item = ajv.compile({ $defs: tool.outputSchema.$defs, ...items.items });
+    const slim = { path: "src/b.rs", line: 4, calleeText: "f", disposition: "resolved" };
+    if (name === "trellis_incoming_calls") Object.assign(slim, { callerLookupKey: "src/b.rs::g", bindingMatch: "boundHere" });
+    assert.ok(item(slim), JSON.stringify(item.errors));
+    assert.ok(item({ ...slim, target: { kind: "internal", syntaxId: `sid:v1:${"c".repeat(32)}`, path: "src/c.rs" } }),
+      JSON.stringify(item.errors));
+    assert.equal(item({ ...slim, callId: `occ:v2:${"b".repeat(32)}` }), false);
+    assert.equal(item({ ...slim, target: { kind: "internal", syntaxId: `sid:v1:${"c".repeat(32)}` } }), false);
+    const page = ajv.compile({ $defs: tool.outputSchema.$defs, ...data.properties.page });
+    assert.ok(page({ offset: 50, nextOffset: null }), JSON.stringify(page.errors));
+    const expectedBasis = { indexGeneration: "123e4567-e89b-42d3-a456-426614174000", indexRevision: 7 };
+    assert.ok(page({ offset: 0, nextOffset: 50, nextCall: { tool: name, arguments: { ...valid, offset: 50, expectedBasis } } }),
+      JSON.stringify(page.errors));
+    assert.equal(page({ offset: 0, nextOffset: 50, nextCall: { tool: name, arguments: { ...valid, offset: 50 } } }), false);
+    assert.equal(page({ offset: 0, nextOffset: 50,
+      nextCall: { tool: name, arguments: { ...valid, offset: 50, expectedBasis, view: "x" } } }), false);
+    assert.equal(page({ offset: 0 }), false);
+    assert.equal(page({ offset: 0, nextOffset: 50, nextCall: { tool: "trellis_call_graph", arguments: {} } }), false);
+    assert.ok(data.required.includes("page") && !data.required.includes("documents"), name);
+    const defaults = ajv.compile({ $defs: tool.outputSchema.$defs, ...data.properties.defaults });
+    assert.ok(defaults({ freshness: "fresh", evidenceTier: "semantic", language: "rust" }), JSON.stringify(defaults.errors));
+    assert.equal(defaults({ callId: "x" }), false);
+  }
 });
 
 test("search accepts only its closed public input", () => {

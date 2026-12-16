@@ -14,6 +14,7 @@ mod graph_fixtures;
 mod semantic_batch_support;
 
 mod apps_endpoints;
+mod call_paging;
 mod declaration_rules;
 mod explore_catalog;
 mod explore_detail;
@@ -21,6 +22,7 @@ mod explore_module_paths;
 mod explore_oracle;
 mod explore_paging;
 mod explore_parity;
+mod explore_reexports;
 mod explore_replay;
 mod explore_resolution;
 mod explore_row_bytes;

@@ -27,6 +27,8 @@ struct ExportTrace {
 struct ExportMemo {
     names: std::sync::Arc<Names>,
     consulted: Route,
+    /// Its computation stopped at [`FOLLOW`] somewhere (#1712), reported again on a hit.
+    cut: bool,
 }
 #[derive(Clone)]
 struct ScopeIndex {
@@ -270,6 +272,9 @@ pub(super) struct RustExecution {
     /// `import_target`'s answers, by the import's scope and start and the imports followed
     /// (#1270).
     import_targets: BTreeMap<(usize, usize, usize), Option<ExternalPath>>,
+    /// How many lookups stopped at [`FOLLOW`] (#1712): a re-export whose chain is unknown
+    /// after a cut is past the chain bound, not otherwise unproved.
+    follow_cuts: usize,
     pub(super) work: Work,
 }
 
@@ -351,6 +356,7 @@ impl RustExecution {
             glob: None,
             imported: None,
             import_targets: BTreeMap::new(),
+            follow_cuts: 0,
             work,
         }
     }
@@ -2032,6 +2038,7 @@ impl RustResolver<'_> {
         self.step(check)?;
         let mut result = Names::default();
         if depth > FOLLOW {
+            self.execution.follow_cuts += 1;
             result.unknown_set = true;
             return Ok(result);
         }
@@ -2355,6 +2362,9 @@ impl RustResolver<'_> {
     ) -> Result<Names> {
         self.step(check)?;
         if depth > FOLLOW || path.is_empty() || self.root(scope).is_none() {
+            if depth > FOLLOW {
+                self.execution.follow_cuts += 1;
+            }
             return Ok(Names {
                 unknown_set: true,
                 ..Names::default()
@@ -2729,6 +2739,9 @@ impl RustResolver<'_> {
     ) -> Result<Names> {
         self.step(check)?;
         if import.uncertain || import.global || depth > FOLLOW {
+            if depth > FOLLOW {
+                self.execution.follow_cuts += 1;
+            }
             return Ok(Names {
                 unknown_set: true,
                 ..Names::default()
@@ -2882,6 +2895,7 @@ impl RustResolver<'_> {
     ) -> Result<std::sync::Arc<Names>> {
         self.step(check)?;
         if depth > FOLLOW {
+            self.execution.follow_cuts += 1;
             return Ok(std::sync::Arc::new(Names {
                 unknown_set: true,
                 ..Names::default()
@@ -2893,6 +2907,7 @@ impl RustResolver<'_> {
         if let Some(memo) = self.execution.export_memo.get(&key).cloned() {
             self.charge(memo.consulted.len(), check)?;
             if memo.consulted.is_disjoint(route) {
+                self.execution.follow_cuts += usize::from(memo.cut);
                 for consulted in &memo.consulted {
                     self.charge(self.execution.export_traces.len(), check)?;
                     for trace in &mut self.execution.export_traces {
@@ -2903,6 +2918,7 @@ impl RustResolver<'_> {
             }
         }
         self.execution.export_traces.push(ExportTrace::default());
+        let cuts = self.execution.follow_cuts;
         let route_key = (module, "*".to_owned());
         let already_visiting = route.contains(&route_key);
         let resolved = (|| {
@@ -2927,6 +2943,7 @@ impl RustResolver<'_> {
                 std::sync::Arc::new(ExportMemo {
                     names: names.clone(),
                     consulted: trace.consulted,
+                    cut: self.execution.follow_cuts > cuts,
                 }),
             );
         }
@@ -3397,6 +3414,7 @@ impl RustResolver<'_> {
         let mut route = BTreeSet::new();
         let mut shadowed = false;
         let mut unused = false;
+        let mut reexport = None;
         let names = if let Some(import) = &import {
             if import.uncertain {
                 return Ok(SiteResolution::unknown("rust_conditional_export"));
@@ -3414,7 +3432,11 @@ impl RustResolver<'_> {
                     check,
                 )?
             } else {
-                self.path(scope, &import.path, true, 1, &mut route, context, check)?
+                let cuts = self.execution.follow_cuts;
+                let names = self.path(scope, &import.path, true, 1, &mut route, context, check)?;
+                let cut = self.execution.follow_cuts > cuts;
+                reexport = self.reexport_site(document, scope, import, &names, cut);
+                names
             }
         } else {
             match &path {
@@ -3423,6 +3445,7 @@ impl RustResolver<'_> {
             }
         };
         let mut result = self.publish_names(site, &import, names, shadowed, unused, check)?;
+        result.reexport = reexport;
         // #1270: a path the resolver could not settle may reach a package through a glob, a
         // macro's expansion or a re-export; it stays unknown, under that named reason.
         if result.targets.is_empty()
@@ -3438,6 +3461,72 @@ impl RustResolver<'_> {
             }
         }
         Ok(result)
+    }
+    /// What a module's named `pub` or `pub(crate)` import re-exports (#1712), from the names
+    /// its own path resolved to, `cut` when that walk stopped at [`FOLLOW`]. `None` for any
+    /// other import, and for one outside a module's own scope: in a block, or in an inline
+    /// module some block holds, no path reaches it. The key it spells below its file is the
+    /// inline modules from the file down, then the name it binds (its alias, if any).
+    fn reexport_site(
+        &self,
+        document: usize,
+        scope: usize,
+        import: &Import,
+        names: &Names,
+        cut: bool,
+    ) -> Option<ReexportSite> {
+        if !import.public || import.star || import.uncertain || import.global {
+            return None;
+        }
+        let mut suffix = vec![import.binding_name()?.to_owned()];
+        // A file's scope has its parent module's as its parent, so the walk stops there.
+        let file = *self.files.get(&document)?;
+        let mut current = scope;
+        while current != file {
+            let here = &self.scopes[current];
+            if here.module != current {
+                return None;
+            }
+            // An inline module's directory is its parent's, then its own name.
+            suffix.push(here.directory.rsplit('/').next()?.to_owned());
+            current = here.parent?;
+        }
+        suffix.reverse();
+        let unknown = names.unknown_set || names.names.values().any(|bucket| bucket.unknown);
+        let resolution = if unknown {
+            if cut {
+                ReexportResolution::Bounded
+            } else {
+                ReexportResolution::Unproved
+            }
+        } else {
+            let root = self.root(scope);
+            let mut declarations = BTreeSet::new();
+            let mut foreign = false;
+            for candidate in names
+                .names
+                .values()
+                .flat_map(|bucket| bucket.candidates.values())
+            {
+                let target = &candidate.declaration;
+                foreign |= self
+                    .files
+                    .get(&target.document)
+                    .and_then(|&file| self.root(file))
+                    != root;
+                declarations.insert((target.document, target.sid.clone()));
+            }
+            if foreign || declarations.is_empty() {
+                ReexportResolution::Unproved
+            } else {
+                ReexportResolution::Proved(declarations)
+            }
+        };
+        Some(ReexportSite {
+            suffix: suffix.join("::"),
+            alias: import.alias.is_some().then_some((import.start, import.end)),
+            resolution,
+        })
     }
     /// The package a path that starts with `::` names (#1270): its first segment read in the
     /// extern prelude alone, where no local name can take its place. Edition 2015 reads such
@@ -5482,6 +5571,37 @@ mod cache_tests {
                 assert!(names.names.is_empty());
             }
         }
+    }
+
+    /// #1712: an export set computed past [`FOLLOW`] reports its cut again on a memo hit, so
+    /// whether a re-export chain is past its bound never depends on what resolved first.
+    #[test]
+    fn export_memo_hits_report_the_follow_cut_again() {
+        let packages = external::RustPackages::default();
+        let mut forwarding = scope(0, 0);
+        forwarding.parent = Some(1);
+        forwarding.imports.push(star(&["super"]));
+        let mut origin = scope(1, 1);
+        bind(&mut origin, VALUE, "f", candidate(1, None, &[1]));
+        let (mut semantic, mut execution) = catalog(vec![forwarding, origin]);
+        let mut resolver = semantic.resolver(&mut execution);
+        resolver
+            .file_declarations
+            .insert(1, candidate(1, Some(1), &[1]).declaration);
+        let context = ResolveContext {
+            packages: &packages,
+            docs: &[],
+            waive_external: false,
+            foreign: false,
+        };
+        for expected in [1, 2] {
+            let names = resolver
+                .exports(0, FOLLOW, &mut Route::new(), context, &mut || Ok(()))
+                .unwrap();
+            assert!(names.unknown_set);
+            assert_eq!(resolver.execution.follow_cuts, expected);
+        }
+        assert_eq!(resolver.execution.export_memo.len(), 1);
     }
 
     #[test]
