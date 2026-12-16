@@ -600,6 +600,7 @@ fn bucket_resolution(
         proof: BTreeSet::from([declaration.document]),
         residual: None,
         item: None,
+        reexport: None,
     })
 }
 fn standard_library(

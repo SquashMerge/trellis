@@ -860,6 +860,7 @@ mod tests {
             Arc::new(ExportMemo {
                 names,
                 consulted: Route::from([(0, "cached".into())]),
+                cut: false,
             }),
         );
         execution.export_traces.push(ExportTrace {
