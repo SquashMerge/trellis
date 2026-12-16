@@ -354,6 +354,9 @@ struct SourceReferences {
     coverage: BTreeMap<(bool, Vec<String>), SiteCoverage>,
     mapped: usize,
     semantic: usize,
+    /// A Rust module's named `pub` and `pub(crate)` re-exports (#1712), by the key each
+    /// spells below this file, from its import site's structural resolution.
+    reexports: BTreeMap<String, Reexport>,
 }
 #[cfg(all(test, feature = "test-support"))]
 impl ReferenceBase {
@@ -602,6 +605,52 @@ struct SiteResolution {
     /// For a Rust site that reaches an external package, the path it names below the
     /// package root (#1270).
     item: Option<ItemPath>,
+    /// For a Rust module's named `pub` or `pub(crate)` import, what it re-exports (#1712).
+    reexport: Option<ReexportSite>,
+}
+/// A Rust module's named `pub` or `pub(crate)` import (#1712), as its own site's resolution
+/// proved it: the key it spells below its file (`B`, or `inline::B` inside inline modules)
+/// and what that binds.
+struct ReexportSite {
+    suffix: String,
+    /// The import's range, when it renames (`as C`): its alias is a declaration too.
+    alias: Option<(usize, usize)>,
+    resolution: ReexportResolution,
+}
+enum ReexportResolution {
+    /// Every declaration the import binds, in either namespace, by document and syntax ID,
+    /// all in the importing crate.
+    Proved(BTreeSet<(usize, String)>),
+    /// Unknown after the resolver stopped at its [`FOLLOW`] bound.
+    Bounded,
+    /// Unknown for any other reason, or reaching another crate: not followed.
+    Unproved,
+}
+/// What the derived keys of a Rust module path name through re-exports (#1712).
+#[derive(Default)]
+pub(crate) struct RustReexports {
+    /// The proved declarations, by document and syntax ID.
+    pub(crate) declarations: BTreeMap<DocumentKey, BTreeSet<String>>,
+    /// The alias declarations (`use a::B as C`) those stand for, by document and syntax ID:
+    /// the path names the target instead.
+    pub(crate) aliases: BTreeMap<DocumentKey, BTreeSet<String>>,
+    /// Whether one of them is past the resolver's chain bound.
+    pub(crate) bounded: bool,
+}
+/// What a Rust module's named `pub` and `pub(crate)` re-exports of one key bind (#1712), by
+/// the key they spell below their file. Each import counts on its own: one proved, one past
+/// the chain bound, both kept. An import the resolver could not prove for any other reason
+/// adds nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Reexport {
+    /// The proved declarations, by document and syntax ID.
+    pub(crate) declarations: BTreeSet<(DocumentKey, String)>,
+    /// The syntax IDs of this file's alias declarations (`use a::B as C`) that proved
+    /// imports stand for: a path names the target, not the `use` that renames it.
+    pub(crate) aliases: BTreeSet<String>,
+    /// One of the imports passed the resolver's chain bound: a lookup with no other target
+    /// refuses.
+    pub(crate) bounded: bool,
 }
 impl SiteResolution {
     fn unknown(reason: &'static str) -> Self {
@@ -1899,6 +1948,7 @@ fn file_references<'a>(
         coverage: BTreeMap::new(),
         mapped: 0,
         semantic: 0,
+        reexports: BTreeMap::new(),
     };
     let mut source_packages = SourcePackageDescriptors::new();
     // Whether a site carries semantic metadata, which a later core rebases (#1310).
@@ -1939,6 +1989,13 @@ fn file_references<'a>(
         incremental::resolution_endpoints(&mut endpoints, &charged);
         charge.glob = charged.glob.take();
         plan.push(read, charge)?;
+        if let Some(reexport) = charged
+            .structural
+            .as_mut()
+            .and_then(|resolution| resolution.reexport.take())
+        {
+            record_reexport(&mut found, reexport, source, docs, check)?;
+        }
         let Some((resolution, semantic)) = charged.effective(source) else {
             continue;
         };
@@ -2016,6 +2073,47 @@ fn file_references<'a>(
             eligibility,
         },
     })
+}
+
+/// A Rust module's re-export into its source's (#1712): imports of one key join, each
+/// adding its proved declarations and alias, or its chain cut, alongside the others'.
+fn record_reexport(
+    found: &mut SourceReferences,
+    reexport: ReexportSite,
+    source: usize,
+    docs: &[&DocumentInput],
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let ReexportSite {
+        suffix,
+        alias,
+        resolution,
+    } = reexport;
+    match resolution {
+        ReexportResolution::Unproved => {}
+        ReexportResolution::Bounded => found.reexports.entry(suffix).or_default().bounded = true,
+        ReexportResolution::Proved(proved) => {
+            let record = found.reexports.entry(suffix).or_default();
+            for (document, sid) in proved {
+                check()?;
+                record
+                    .declarations
+                    .insert((docs[document].key.clone(), sid));
+            }
+            if let Some((start, end)) = alias {
+                for declaration in &docs[source].declarations {
+                    check()?;
+                    if declaration.kind == "alias"
+                        && declaration.range.start == start
+                        && declaration.range.end == end
+                    {
+                        record.aliases.insert(declaration.syntax_id.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The Cargo `path` dependency sites of a crate root (#1271): one structural `import` site

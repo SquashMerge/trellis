@@ -132,6 +132,7 @@ impl Encoder {
             proof,
             residual,
             item,
+            reexport: _,
         } = resolution;
         self.word(document);
         self.position(document, start);

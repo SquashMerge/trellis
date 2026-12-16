@@ -144,7 +144,7 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 70);
+  assert.equal(describe.toolVersion.const, 69);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -866,7 +866,7 @@ test("a selector choice wrapped in allOf validates as the bare oneOf did", () =>
 // `--tools explore`, in UTF-8 bytes. It was 29,304 and 1,560 bytes at toolVersion 62, and
 // 18,474 and 1,187 at toolVersion 63 (#1673). #1698 names `data`'s top-level keys except the
 // bookkeeping ones (+3,126 bytes for 131 keys) and #1699 rewrites Explore's description:
-// 18,604 and 1,256 at toolVersion 68, 21,730 and 1,369 at toolVersion 70. The default pin
+// 18,604 and 1,256 at toolVersion 68, 21,730 and 1,369 at toolVersion 69. The default pin
 // leaves 256 bytes of headroom.
 const DISCOVERY_BYTES = 21_986;
 const EXPLORE_DISCOVERY_BYTES = 1_408;

@@ -6,7 +6,7 @@
 - **Ratification:** proposed, for ratification under the supervisor's delegation
 - **Amends:** [Amendment (#1673): short descriptions, visible selectors and a flat `data` envelope](1673-short-descriptions.md#amendment-1673-short-descriptions-visible-selectors-and-a-flat-data-envelope), [Amendment (#1590): small advertised output schemas](1590-small-output-schemas.md#amendment-1590-small-advertised-output-schemas), [#1640 failures, partial results, paging and bounds](1640-explore-compact-sections.md#failures-partial-results-paging-and-bounds)
 
-`toolVersion` is **70** (previously 68), because the advertised catalog changes. That is
+`toolVersion` is **69** (previously 68), because the advertised catalog changes. That is
 the one change to what a successful call returns, apart from where a full-detail Explore
 page is cut (below). No tool accepts anything different, and the full output schemas
 (`--full-output-schemas`) are unchanged apart from that constant.
