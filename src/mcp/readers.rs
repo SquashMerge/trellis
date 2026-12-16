@@ -9,7 +9,7 @@ use super::{
 };
 use crate::graph_query::GraphDirection;
 use crate::store::mcp_read::McpReferenceScope;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// `trellis_metrics`: one selected-pin query inside the admitted read.
 pub(super) fn metrics_read<'a>(
