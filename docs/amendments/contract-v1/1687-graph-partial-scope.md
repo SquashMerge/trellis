@@ -6,7 +6,8 @@
 - **Ratification:** Ratified by the owner on 2026-12-15 (relayed by the supervisor): contract-v1 `GraphResult.partial` and `coverageIncomplete` take #1674's answer-scoped rule, so a failed or partial semantic tuple, or a zero-site evidence row, no longer marks a graph partial on its own, while unmeasured candidate source, unproven sites and edges, graph bounds and a deadline cut still do.
 - **Amends:** [Rooted graph answers](../../semantic-evidence/contract-v1.md#rooted-graph-answers), [Warning completeness (warnings-v1)](../../semantic-evidence/contract-v1.md#warning-completeness-warnings-v1), [Worked warning checks](../../semantic-evidence/contract-v1.md#worked-warning-checks), [Historical evidence scope](../../semantic-evidence/contract-v1.md#historical-evidence-scope), [`trellis_call_graph` (#40)](../../mcp-readonly-pilot-contract.md#trellis_call_graph-40), [#1674 Labels](../mcp-readonly-pilot-contract/1674-answer-completeness.md#labels), [#1701 A deadline cut answers the graph built so far](../mcp-readonly-pilot-contract/1701-call-graph-partial-on-deadline.md#a-deadline-cut-answers-the-graph-built-so-far), [#1598 bounded caller traversal](../mcp-readonly-pilot-contract/1598-call-graph-callers.md#amendment-1598-bounded-caller-traversal)
 
-`toolVersion` is **68** (previously 67, #1701). No schema changes. What changes is the meaning
+`toolVersion` is **69**, the value #1701 also takes: under the owner's 2026-12-16 rule,
+`toolVersion` is bumped once per merge batch. No schema changes. What changes is the meaning
 of `data.result.partial` and `data.result.warnings`, and the envelope's `warnings`.
 
 #1674 scoped the call graph envelope's `partial` and `coverageIncomplete` to the answer's own
