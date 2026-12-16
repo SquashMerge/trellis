@@ -133,7 +133,15 @@ async fn explore_resolution_unknown_and_wrong_kind_fail_typed() {
         assert!(answer.get("data").is_none());
         assert_eq!(
             answer["error"]["acceptedKinds"],
-            json!(["symbol", "file", "directory", "endpoint", "layer", "app"])
+            json!([
+                "symbol",
+                "file",
+                "directory",
+                "endpoint",
+                "layer",
+                "app",
+                "rule"
+            ])
         );
         assert_eq!(answer["error"].get("attemptedKind"), arguments.get("kind"));
         assert_eq!(
@@ -171,26 +179,30 @@ async fn explore_lookup_unsupported_targets_do_not_override_exact_resolution() {
     files.push(("src/tools.rs", "pub fn trellis_show() {}\n"));
     let checkout = Checkout::with_files(&files).await;
     let mut session = checkout.session(ToolSet::Explore);
-    for (target, tool) in [
-        ("$layers", Some("trellis_rules_explain")),
-        ("$external", Some("trellis_rules_explain")),
-        ("$non_production", Some("trellis_rules_explain")),
-        ("$unassigned", Some("trellis_rules_explain")),
-        ("$declarations", Some("trellis_rules_explain")),
-        ("no-calls", Some("trellis_rules_explain")),
-        (".trellis/rules.toml", Some("trellis_rules_check")),
-        ("./.trellis/rules.toml", Some("trellis_rules_check")),
-        ("trellis_read_source", None),
-        ("trellis_explore", None),
+    // #1705: a rule name resolves as a rule; the rules file and tool names name no tool.
+    for target in [
+        "$layers",
+        "$external",
+        "$non_production",
+        "$unassigned",
+        "$declarations",
+        "no-calls",
+    ] {
+        let answer = session.explore(json!({"schemaVersion":1,"target":target}));
+        success(&answer);
+        assert_eq!(answer["data"]["resolved"]["kind"], "rule", "{answer}");
+    }
+    for target in [
+        ".trellis/rules.toml",
+        "./.trellis/rules.toml",
+        "trellis_read_source",
+        "trellis_explore",
     ] {
         let answer = session.explore(json!({"schemaVersion":1,"target":target}));
         assert_eq!(answer["error"]["code"], "unsupported_target", "{answer}");
         assert_eq!(answer["error"]["retryable"], false);
         assert!(answer.get("data").is_none());
-        assert_eq!(answer["error"]["tool"].as_str(), tool);
-        if let Some(tool) = tool {
-            assert!(answer["error"]["message"].as_str().unwrap().contains(tool));
-        }
+        assert!(answer["error"].get("tool").is_none(), "{answer}");
     }
     for target in ["trellis_show", "caller"] {
         let answer = session.explore(json!({"schemaVersion":1,"target":target}));

@@ -2,6 +2,7 @@
 //! `trellis_explore` and the classic lookup-key tools. Candidates never resolve the miss.
 use crate::architecture_read::ArchitectureConfiguration;
 use crate::daemon::registry::CheckoutEvidence;
+use crate::mcp::explore::BUILT_IN_RULES;
 use crate::mcp::tools;
 use crate::native_records::DocumentKey;
 use anyhow::Result;
@@ -19,7 +20,7 @@ pub(crate) fn schema(kinds: &[&str]) -> Value {
         "required":["kind","target"]}})
 }
 
-/// What a miss may suggest besides symbols: Explore's file and layer inventories. A classic
+/// What a miss may suggest besides symbols: Explore's file, layer and rule inventories. A classic
 /// tool takes only symbols.
 pub(crate) struct Inventories<'a> {
     pub documents: &'a [DocumentKey],
@@ -165,6 +166,12 @@ fn suggestions(
         }
         for name in configuration.layer_names() {
             consider("layer", &leaf, leaf_bounds, name, name)?;
+        }
+        // #1705: a rule name is compared whole, as a layer's is.
+        let rule = literal.to_ascii_lowercase();
+        let rule_bounds = bounds(&rule);
+        for name in BUILT_IN_RULES.into_iter().chain(configuration.rule_names()) {
+            consider("rule", &rule, rule_bounds, name, name)?;
         }
     }
     let ranked = best

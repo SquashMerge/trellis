@@ -19,8 +19,8 @@ a stable lookup key carries it as `label` (`src/store.rs::Store::read`), derived
 and a classic `lookupKey` that names, among possibly others, the same declaration as
 `target`; `target` stays the syntax ID that names exactly that declaration. A symbol
 without a stable key, or whose document's keys are refused for its bounds or encoding,
-has no `label`; that refusal never fails the miss. `file` and `layer` candidates are
-already their readable selector and have no `label`.
+has no `label`; that refusal never fails the miss. `file`, `layer` and `rule` (#1705)
+candidates are already their readable selector and have no `label`.
 
 Labels are derived only for the at most five candidates returned. #1639's ranking, its
 bounds and its five-candidate limit are unchanged.

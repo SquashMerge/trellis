@@ -1,5 +1,5 @@
 //! Guidance after exhaustive literal resolution found no target.
-use super::KINDS;
+use super::{BUILT_IN_RULES, KINDS};
 use crate::architecture_read::ArchitectureConfiguration;
 use crate::daemon::registry::CheckoutEvidence;
 use crate::mcp::lookup_candidates::{self, Inventories};
@@ -48,16 +48,13 @@ fn unsupported(
     let mut result = tools::failure(id, "unsupported_target");
     let error = &mut result["error"];
     let directory = literal.trim_end_matches('/');
+    // #1705: guidance names only Explore targets, the one tool an Explore session lists.
     let message = if literal.strip_prefix("./").unwrap_or(literal) == crate::rules::RULES_PATH {
-        error["tool"] = json!("trellis_rules_check");
-        "For the rules configuration, use trellis_rules_check in a default or all tool session"
-    } else if matches!(
-        literal,
-        "$layers" | "$external" | "$non_production" | "$unassigned" | crate::rules::DECLARATIONS
-    ) || configuration.has_rule_name(literal)
-    {
-        error["tool"] = json!("trellis_rules_explain");
-        "For a rule instance, use trellis_rules_explain with the rule and instance target in a default or all tool session; trellis_rules_check lists instances"
+        "For the rules configuration, explore a rule (kind \"rule\", such as $layers), a layer or an app; each answers its rules section"
+    } else if BUILT_IN_RULES.contains(&literal) || configuration.has_rule_name(literal) {
+        // Only an explicit other kind misses a rule's name.
+        error["alternative"] = json!({"kind":"rule","target":literal});
+        "For a rule, pass kind \"rule\""
     } else if catalog::known(literal) {
         "This is an MCP tool name; call it by name in a session that lists it"
     } else if directory != literal
