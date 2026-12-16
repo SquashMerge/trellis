@@ -653,9 +653,6 @@ fn classify_producer_use<S: JoinStore, I: DocumentJoinState>(
         });
     }
     let owner = store.reference_owner(doc, &anchor.range, operation)?;
-    store.reserve_operation(operation, || {
-        Ok(owner.as_deref().map_or(0, staged::sizes::text))
-    })?;
     let Some(semantic::Target::Internal {
         document: target,
         syntax_id,

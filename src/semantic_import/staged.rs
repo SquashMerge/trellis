@@ -1207,11 +1207,13 @@ impl JoinFacts for StagedSide<'_> {
         let gaps = match group.reference_gaps.get() {
             Some(gaps) => gaps,
             None => {
-                let built = family.map(super::measured::RangeIndex::of_gaps);
-                self.charge_reference_work(built.as_ref().map_or(0, |gaps| gaps.len()))?;
-                group
-                    .reference_gaps
-                    .get_or_init(|| built.unwrap_or_default())
+                // Charged before it is built; its bytes are prepaid in the group's charge.
+                self.charge_reference_work(family.map_or(0, |family| family.gaps.len()))?;
+                group.reference_gaps.get_or_init(|| {
+                    family
+                        .map(super::measured::RangeIndex::of_gaps)
+                        .unwrap_or_default()
+                })
             }
         };
         self.charge_reference_work(1)?;
@@ -1263,30 +1265,33 @@ impl JoinFacts for StagedSide<'_> {
         &self,
         document: &native::DocumentKey,
         range: &native::Range,
-        _operation: &mut Self::Operation,
+        operation: &mut Self::Operation,
     ) -> Result<Option<String>> {
         let Some(group) = self.borrowed_group(document)? else {
             return Ok(None);
         };
         // Indexed once per loaded group: a scan of every declaration per producer reference
-        // grew with declarations times references (#1721).
+        // grew with declarations times references (#1721). Charged before it is built; its
+        // bytes are prepaid in the group's charge.
         let spans = match group.declaration_spans.get() {
             Some(spans) => spans,
             None => {
-                let built = super::measured::ContainmentIndex::new(
-                    group.native.declarations.iter().map(|d| &d.range),
-                );
-                self.charge_reference_work(built.len())?;
-                group.declaration_spans.get_or_init(|| built)
+                self.charge_reference_work(group.native.declarations.len())?;
+                group.declaration_spans.get_or_init(|| {
+                    super::measured::ContainmentIndex::new(
+                        group.native.declarations.iter().map(|d| &d.range),
+                    )
+                })
             }
         };
-        let declarations = &group.native.declarations;
-        let containing: Vec<&native::Declaration> = spans
-            .containing(range, || self.charge_reference_work(1))?
-            .into_iter()
-            .map(|index| &declarations[index])
-            .collect();
-        Ok(super::measured::innermost(&containing).map(|d| d.syntax_id.clone()))
+        // The query streams the containing declarations; the owner ID it returns is the only
+        // allocation, admitted into the operation first.
+        spans.owner(
+            &group.native.declarations,
+            range,
+            || self.charge_reference_work(1),
+            |bytes| operation.grow(bytes),
+        )
     }
 
     fn declaration_of(

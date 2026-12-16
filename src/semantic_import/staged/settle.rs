@@ -282,16 +282,14 @@ impl StagedJoin<'_> {
             }
             if blockers.is_none() {
                 // An unrecovered captured reference, or an omitted native reference.
-                let unrecovered =
-                    captured
-                        .producer_uses
-                        .iter()
-                        .filter_map(|(raw, item)| match item {
-                            ProducerUse::Reference(row) if !recovered.contains(raw.as_str()) => {
-                                Some(&row.range)
-                            }
-                            _ => None,
-                        });
+                let unrecovered = || {
+                    captured.producer_uses.iter().map(|(raw, item)| match item {
+                        ProducerUse::Reference(row) if !recovered.contains(raw.as_str()) => {
+                            Some(&row.range)
+                        }
+                        _ => None,
+                    })
+                };
                 blockers = Some(self.region_blockers(unrecovered, captured, None, accepted)?);
             }
             let (index, _) = blockers.as_ref().expect("blockers just built");
@@ -378,12 +376,17 @@ impl StagedJoin<'_> {
         {
             return Ok(());
         }
-        let blocking = captured
-            .producer_uses
-            .iter()
-            .chain(&destination.producer_uses)
-            .filter(|(id, claim)| claim.blocks_region(recovered.contains(id.as_str())))
-            .map(|(_, claim)| claim.site().1);
+        let blocking = || {
+            captured
+                .producer_uses
+                .iter()
+                .chain(&destination.producer_uses)
+                .map(|(id, claim)| {
+                    claim
+                        .blocks_region(recovered.contains(id.as_str()))
+                        .then_some(claim.site().1)
+                })
+        };
         let (blockers, _reservation) =
             self.region_blockers(blocking, captured, Some(destination), accepted)?;
         for gap in &family.gaps {
@@ -407,37 +410,46 @@ impl StagedJoin<'_> {
     /// outcomes; only survival in the final native reference settlement clears a located
     /// reference skip. Checking each region against the index is one lookup, where a scan of
     /// every use and claim per region grew with regions times claims (#1721).
-    fn region_blockers<'r>(
+    ///
+    /// Every inspected use and claim is charged, kept or not, and the index's exact storage is
+    /// reserved before it is allocated; the caller keeps the reservation through its last
+    /// region query.
+    fn region_blockers<'r, U>(
         &self,
-        uses: impl Iterator<Item = &'r native::Range>,
-        captured: &SettledFacts,
-        destination: Option<&SettledFacts>,
+        uses: impl Fn() -> U,
+        captured: &'r SettledFacts,
+        destination: Option<&'r SettledFacts>,
         accepted: &BTreeMap<String, String>,
-    ) -> Result<(RangeIndex, Reservation)> {
-        let mut spans = Vec::new();
-        let mut reservation = self.ctx.live.reserve(0)?;
-        let mut push = |spans: &mut Vec<(usize, usize)>, range: &native::Range| -> Result<()> {
-            self.ctx.charge(1)?;
-            self.ctx.check_cancel()?;
-            reservation.grow(RangeIndex::bytes(1))?;
-            spans.push((range.start, range.end));
-            Ok(())
+    ) -> Result<(RangeIndex, Reservation)>
+    where
+        U: Iterator<Item = Option<&'r native::Range>>,
+    {
+        let rows = || {
+            let omitted = captured
+                .reference_claims
+                .iter()
+                .chain(
+                    destination
+                        .into_iter()
+                        .flat_map(|facts| &facts.reference_claims),
+                )
+                .map(|(raw, row)| {
+                    (!accepted.contains_key(raw)
+                        && row.site != semantic::ReferenceSite::Declaration)
+                        .then_some(&row.range)
+                });
+            uses().chain(omitted)
         };
-        for range in uses {
-            push(&mut spans, range)?;
-        }
-        for (raw, row) in captured.reference_claims.iter().chain(
-            destination
-                .into_iter()
-                .flat_map(|facts| &facts.reference_claims),
-        ) {
-            if !accepted.contains_key(raw) && row.site != semantic::ReferenceSite::Declaration {
-                push(&mut spans, &row.range)?;
-            } else {
+        let mut reservation = self.ctx.live.reserve(0)?;
+        let index = RangeIndex::charged(
+            rows,
+            || {
                 self.ctx.charge(1)?;
-            }
-        }
-        Ok((RangeIndex::new(spans), reservation))
+                self.ctx.check_cancel()
+            },
+            |bytes| reservation.grow(bytes),
+        )?;
+        Ok((index, reservation))
     }
 
     /// A basis's freshness at the destination: stale when the document's captured bytes

@@ -86,7 +86,7 @@ pub(super) trait JoinFacts {
         operation: &mut Self::Operation,
     ) -> Result<Vec<Cow<'_, native::Declaration>>>;
     /// The syntax ID of the unique innermost measured declaration containing `range`, the
-    /// owner a producer reference records.
+    /// owner a producer reference records, admitted into `operation` before it is cloned.
     fn reference_owner(
         &self,
         document: &native::DocumentKey,
@@ -99,7 +99,11 @@ pub(super) trait JoinFacts {
             .map(|declaration| &**declaration)
             .filter(|d| d.range.start <= range.start && range.end <= d.range.end)
             .collect();
-        Ok(super::measured::innermost(&containing).map(|d| d.syntax_id.clone()))
+        let Some(owner) = super::measured::innermost(&containing) else {
+            return Ok(None);
+        };
+        self.reserve_operation(operation, || Ok(owner.syntax_id.len() as u64))?;
+        Ok(Some(owner.syntax_id.clone()))
     }
     fn declaration_of(
         &self,

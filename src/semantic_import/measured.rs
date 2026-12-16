@@ -517,7 +517,41 @@ pub(super) struct RangeIndex {
 
 impl RangeIndex {
     pub(super) fn new(ranges: impl IntoIterator<Item = (usize, usize)>) -> Self {
-        let mut ranges: Vec<(usize, usize)> = ranges.into_iter().collect();
+        Self::from_vec(ranges.into_iter().collect())
+    }
+
+    /// An index of the rows of `rows()` that are `Some`, for a metered caller: `inspect` runs
+    /// once per row, kept or not, before anything is allocated, and `reserve` admits the
+    /// index's exact storage before it is allocated. `rows` is walked twice, to count and to
+    /// fill, so the storage is allocated once at its final capacity.
+    pub(super) fn charged<'r, I>(
+        rows: impl Fn() -> I,
+        mut inspect: impl FnMut() -> Result<()>,
+        reserve: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<Self>
+    where
+        I: Iterator<Item = Option<&'r native::Range>>,
+    {
+        let mut count = 0usize;
+        for row in rows() {
+            inspect()?;
+            count += usize::from(row.is_some());
+        }
+        reserve(Self::bytes(count))?;
+        let mut ranges = Vec::with_capacity(count);
+        ranges.extend(rows().flatten().map(|range| (range.start, range.end)));
+        ensure!(ranges.len() == count, "blocking rows changed while indexed");
+        Ok(Self::from_vec(ranges))
+    }
+
+    /// The heap bytes the index actually holds, from its vectors' capacities.
+    #[cfg(test)]
+    pub(super) fn heap_bytes(&self) -> u64 {
+        (self.ranges.capacity() * std::mem::size_of::<(usize, usize)>()
+            + self.max_end.capacity() * std::mem::size_of::<usize>()) as u64
+    }
+
+    fn from_vec(mut ranges: Vec<(usize, usize)>) -> Self {
         ranges.sort_unstable();
         let mut max_end = Vec::with_capacity(ranges.len());
         let mut running = 0;
@@ -609,36 +643,82 @@ impl ContainmentIndex {
             .saturating_add((tree as u64).saturating_mul(std::mem::size_of::<usize>() as u64))
     }
 
-    pub(super) fn len(&self) -> usize {
-        self.spans.len()
-    }
-
-    /// The indexes of the declarations whose range contains `span`, charging one unit per
-    /// tree node visited.
-    pub(super) fn containing(
+    /// Calls `visit` with the position of each range that contains `span`, charging one unit
+    /// per tree node visited. The traversal stack is a fixed array: a depth-first walk of a
+    /// complete binary tree holds at most one pending sibling per level, and a `usize`-indexed
+    /// tree has at most 64 levels below its root.
+    pub(super) fn for_each_containing(
         &self,
         span: &native::Range,
-        mut charge: impl FnMut() -> Result<()>,
-    ) -> Result<Vec<usize>> {
+        charge: &mut impl FnMut() -> Result<()>,
+        mut visit: impl FnMut(usize),
+    ) -> Result<()> {
+        const DEPTH: usize = usize::BITS as usize + 2;
         let prefix = self
             .spans
             .partition_point(|(start, _, _)| *start <= span.start);
-        let mut found = Vec::new();
-        let mut stack = vec![(1, 0, self.tree.len() / 2)];
-        while let Some((node, low, high)) = stack.pop() {
+        let mut stack = [(0usize, 0usize, 0usize); DEPTH];
+        stack[0] = (1, 0, self.tree.len() / 2);
+        let mut depth = 1;
+        while depth > 0 {
+            depth -= 1;
+            let (node, low, high) = stack[depth];
             charge()?;
             if low >= prefix || self.tree[node] < span.end {
                 continue;
             }
             if high - low == 1 {
-                found.push(self.spans[low].2);
+                visit(self.spans[low].2);
                 continue;
             }
+            ensure!(depth + 2 <= DEPTH, "declaration containment index too deep");
             let middle = low + (high - low) / 2;
-            stack.push((2 * node + 1, middle, high));
-            stack.push((2 * node, low, middle));
+            stack[depth] = (2 * node + 1, middle, high);
+            stack[depth + 1] = (2 * node, low, middle);
+            depth += 2;
         }
-        Ok(found)
+        Ok(())
+    }
+
+    /// The syntax ID of the unique innermost of `declarations`, the ranges this index was
+    /// built from, that contains `span`: strict containing ancestors are discarded, and equal
+    /// or incomparable innermost candidates leave no owner. The containing declarations are
+    /// streamed twice rather than collected; the only allocation is the returned ID, which
+    /// `reserve` admits first.
+    pub(super) fn owner(
+        &self,
+        declarations: &[native::Declaration],
+        span: &native::Range,
+        mut charge: impl FnMut() -> Result<()>,
+        reserve: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<Option<String>> {
+        let range = |index: usize| &declarations[index].range;
+        let length = |index: usize| range(index).end - range(index).start;
+        let mut candidate: Option<usize> = None;
+        self.for_each_containing(span, &mut charge, |index| {
+            if candidate.is_none_or(|current| length(index) < length(current)) {
+                candidate = Some(index);
+            }
+        })?;
+        let Some(candidate) = candidate else {
+            return Ok(None);
+        };
+        let inner = range(candidate);
+        let mut unique = true;
+        self.for_each_containing(span, &mut charge, |index| {
+            let outer = range(index);
+            if index != candidate
+                && !(outer.start <= inner.start && inner.end <= outer.end && outer != inner)
+            {
+                unique = false;
+            }
+        })?;
+        if !unique {
+            return Ok(None);
+        }
+        let id = &declarations[candidate].syntax_id;
+        reserve(id.len() as u64)?;
+        Ok(Some(id.clone()))
     }
 }
 
@@ -733,8 +813,44 @@ pub(crate) fn compose_join(
 
 #[cfg(test)]
 mod range_index_tests {
-    use super::{ContainmentIndex, RangeIndex, intersects};
-    use crate::native_evidence::Range;
+    use super::{ContainmentIndex, RangeIndex, innermost, intersects};
+    use crate::native_evidence::{Declaration, DeclarationRole, DocumentKey, Header, Key, Range};
+    use std::sync::Arc;
+
+    fn declaration(index: usize, range: &Range) -> Declaration {
+        Declaration {
+            role: DeclarationRole::Production,
+            syntax_id: format!("sid:v1:{index}"),
+            document: Arc::new(DocumentKey {
+                source_set_id: "source".into(),
+                language: "rust".into(),
+                path: "a.rs".into(),
+            }),
+            revision_id: "revision".into(),
+            kind: "function".into(),
+            name: None,
+            lookup_key: None,
+            ancestors: vec![],
+            key: Key {
+                kind: "function".into(),
+                name: None,
+                signature: None,
+                ordinal: index,
+            },
+            range: range.clone(),
+            name_range: None,
+            header: Header {
+                kind: "function".into(),
+                name: None,
+                modifiers: vec![],
+                type_parameters: vec![],
+                parameters: vec![],
+                result_type: None,
+                bases: vec![],
+            },
+            provenance_id: "proof".into(),
+        }
+    }
 
     /// Deterministic pseudo-random ranges, nested and overlapping, some empty.
     fn ranges(seed: u64, count: usize) -> Vec<Range> {
@@ -769,12 +885,111 @@ mod range_index_tests {
                     gaps.intersects(&span),
                     indexed.iter().any(|r| intersects(r, &span))
                 );
-                let mut found = declarations.containing(&span, || Ok(())).unwrap();
+                let mut found = Vec::new();
+                declarations
+                    .for_each_containing(&span, &mut || Ok(()), |index| found.push(index))
+                    .unwrap();
                 found.sort_unstable();
                 let expected: Vec<usize> = (0..indexed.len())
                     .filter(|&index| contains(&indexed[index]))
                     .collect();
                 assert_eq!(found, expected, "seed {seed}, span {span:?}");
+            }
+        }
+    }
+
+    /// #1721 review: a blocker index is charged its retained capacity before it allocates,
+    /// and every inspected row is charged, kept or not. Charging one row's bytes per push
+    /// let a growing Vec keep up to about twice what was charged (40,968 B for 24,600 B at
+    /// 1,025 blockers).
+    #[test]
+    fn blocker_index_reserves_its_retained_capacity_before_allocating() {
+        for count in [0, 1, 2, 3, 17, 1025] {
+            let rows = ranges(count as u64, count);
+            let blocking = |index: usize| index % 3 != 1;
+            let rows_of = || {
+                rows.iter()
+                    .enumerate()
+                    .map(|(index, row)| blocking(index).then_some(row))
+            };
+            let mut inspected = 0;
+            let mut reserved = 0;
+            let index = RangeIndex::charged(
+                rows_of,
+                || {
+                    inspected += 1;
+                    Ok(())
+                },
+                |bytes| {
+                    reserved += bytes;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(inspected, count, "every row is charged, kept or not");
+            assert_eq!(index.len(), (0..count).filter(|i| blocking(*i)).count());
+            assert!(
+                reserved >= index.heap_bytes(),
+                "{count} rows: reserved {reserved} B, retained {} B",
+                index.heap_bytes()
+            );
+            let mut refused_inspections = 0;
+            let refused = RangeIndex::charged(
+                rows_of,
+                || {
+                    refused_inspections += 1;
+                    Ok(())
+                },
+                |_| anyhow::bail!("live budget exhausted"),
+            );
+            assert!(refused.is_err());
+            assert_eq!(refused_inspections, count);
+        }
+    }
+
+    /// #1721 review: the owner query matches the declaration scan, allocates only the owner
+    /// ID, and reserves that ID through the caller before cloning it.
+    #[test]
+    fn owner_query_agrees_with_the_scan_and_reserves_only_the_owner_id() {
+        for seed in 0..64 {
+            let declarations: Vec<Declaration> = ranges(seed, (seed as usize) % 40)
+                .iter()
+                .enumerate()
+                .map(|(index, range)| declaration(index, range))
+                .collect();
+            let index = ContainmentIndex::new(declarations.iter().map(|d| &d.range));
+            for span in ranges(seed + 1000, 80) {
+                let containing: Vec<&Declaration> = declarations
+                    .iter()
+                    .filter(|d| d.range.start <= span.start && span.end <= d.range.end)
+                    .collect();
+                let expected = innermost(&containing).map(|d| d.syntax_id.clone());
+                let mut reserved = Vec::new();
+                let owner = index
+                    .owner(
+                        &declarations,
+                        &span,
+                        || Ok(()),
+                        |bytes| {
+                            reserved.push(bytes);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(owner, expected, "seed {seed}, span {span:?}");
+                assert_eq!(
+                    reserved,
+                    owner.iter().map(|id| id.len() as u64).collect::<Vec<_>>(),
+                );
+                if owner.is_some() {
+                    let refused = index.owner(
+                        &declarations,
+                        &span,
+                        || Ok(()),
+                        |_| anyhow::bail!("live budget exhausted"),
+                    );
+                    assert!(refused.is_err(), "an unadmitted owner ID is not cloned");
+                }
             }
         }
     }
