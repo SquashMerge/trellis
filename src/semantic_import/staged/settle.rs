@@ -282,14 +282,16 @@ impl StagedJoin<'_> {
             }
             if blockers.is_none() {
                 // An unrecovered captured reference, or an omitted native reference.
-                let unrecovered = captured.producer_uses.iter().filter_map(|(raw, item)| {
-                    match item {
-                        ProducerUse::Reference(row) if !recovered.contains(raw.as_str()) => {
-                            Some(&row.range)
-                        }
-                        _ => None,
-                    }
-                });
+                let unrecovered =
+                    captured
+                        .producer_uses
+                        .iter()
+                        .filter_map(|(raw, item)| match item {
+                            ProducerUse::Reference(row) if !recovered.contains(raw.as_str()) => {
+                                Some(&row.range)
+                            }
+                            _ => None,
+                        });
                 blockers = Some(self.region_blockers(unrecovered, captured, None, accepted)?);
             }
             let (index, _) = blockers.as_ref().expect("blockers just built");
@@ -424,11 +426,11 @@ impl StagedJoin<'_> {
         for range in uses {
             push(&mut spans, range)?;
         }
-        for (raw, row) in captured
-            .reference_claims
-            .iter()
-            .chain(destination.into_iter().flat_map(|facts| &facts.reference_claims))
-        {
+        for (raw, row) in captured.reference_claims.iter().chain(
+            destination
+                .into_iter()
+                .flat_map(|facts| &facts.reference_claims),
+        ) {
             if !accepted.contains_key(raw) && row.site != semantic::ReferenceSite::Declaration {
                 push(&mut spans, &row.range)?;
             } else {

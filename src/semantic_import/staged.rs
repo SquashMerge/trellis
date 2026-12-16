@@ -1209,7 +1209,9 @@ impl JoinFacts for StagedSide<'_> {
             None => {
                 let built = family.map(super::measured::RangeIndex::of_gaps);
                 self.charge_reference_work(built.as_ref().map_or(0, |gaps| gaps.len()))?;
-                group.reference_gaps.get_or_init(|| built.unwrap_or_default())
+                group
+                    .reference_gaps
+                    .get_or_init(|| built.unwrap_or_default())
             }
         };
         self.charge_reference_work(1)?;

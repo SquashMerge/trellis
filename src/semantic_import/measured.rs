@@ -620,7 +620,9 @@ impl ContainmentIndex {
         span: &native::Range,
         mut charge: impl FnMut() -> Result<()>,
     ) -> Result<Vec<usize>> {
-        let prefix = self.spans.partition_point(|(start, _, _)| *start <= span.start);
+        let prefix = self
+            .spans
+            .partition_point(|(start, _, _)| *start <= span.start);
         let mut found = Vec::new();
         let mut stack = vec![(1, 0, self.tree.len() / 2)];
         while let Some((node, low, high)) = stack.pop() {
@@ -647,10 +649,13 @@ pub(super) fn innermost<'d>(
     containing: &[&'d native::Declaration],
 ) -> Option<&'d native::Declaration> {
     let length = |d: &native::Declaration| d.range.end - d.range.start;
-    let candidate = containing
-        .iter()
-        .copied()
-        .reduce(|current, d| if length(d) < length(current) { d } else { current })?;
+    let candidate = containing.iter().copied().reduce(|current, d| {
+        if length(d) < length(current) {
+            d
+        } else {
+            current
+        }
+    })?;
     let contains = |outer: &native::Range, inner: &native::Range| {
         outer.start <= inner.start && inner.end <= outer.end
     };

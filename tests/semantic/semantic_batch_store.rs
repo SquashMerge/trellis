@@ -10090,7 +10090,9 @@ fn omitted_native_reference_blocks_only_the_intersected_region() {
 /// Producer-reference admission's lookup steps over one document with `uses` functions,
 /// each holding a `reference` gap around a use of `target` and followed by a use outside any
 /// gap, and the producer references the join recovered.
-fn gap_dense_admission(uses: usize) -> (u64, trellis::semantic_evidence::ProducerReferenceEvidence) {
+fn gap_dense_admission(
+    uses: usize,
+) -> (u64, trellis::semantic_evidence::ProducerReferenceEvidence) {
     use trellis::native_evidence::{Artifact, MeasurementGap, MeasurementKind, Range};
 
     let lines: Vec<String> = (0..uses)
