@@ -652,34 +652,10 @@ fn classify_producer_use<S: JoinStore, I: DocumentJoinState>(
             gap_kind: semantic::CoverageReasons::gap_kind(reference.diagnostic.as_deref()),
         });
     }
-    let declarations = store.document_declarations(doc, operation)?;
-    let mut inner: Option<&native::Declaration> = None;
-    for declaration in &declarations {
-        store.charge_reference_work(1)?;
-        if contains(&declaration.range, &anchor.range)
-            && inner.is_none_or(|current| {
-                declaration.range.end - declaration.range.start
-                    < current.range.end - current.range.start
-            })
-        {
-            inner = Some(declaration);
-        }
-    }
-    if let Some(candidate) = inner {
-        for declaration in &declarations {
-            store.charge_reference_work(1)?;
-            if !std::ptr::eq(&**declaration, candidate)
-                && contains(&declaration.range, &anchor.range)
-                && (!contains(&declaration.range, &candidate.range)
-                    || declaration.range == candidate.range)
-            {
-                inner = None;
-                break;
-            }
-        }
-    }
-    let owner = inner.map(|d| d.syntax_id.as_str());
-    store.reserve_operation(operation, || Ok(owner.map_or(0, staged::sizes::text)))?;
+    let owner = store.reference_owner(doc, &anchor.range, operation)?;
+    store.reserve_operation(operation, || {
+        Ok(owner.as_deref().map_or(0, staged::sizes::text))
+    })?;
     let Some(semantic::Target::Internal {
         document: target,
         syntax_id,
@@ -714,7 +690,7 @@ fn classify_producer_use<S: JoinStore, I: DocumentJoinState>(
         range: anchor.range.clone(),
         target_document: target.clone(),
         target_syntax_id: syntax_id.clone(),
-        owner_syntax_id: owner.map(str::to_owned),
+        owner_syntax_id: owner,
         roles: roles.into_iter().collect(),
         provenance_id: super::rejoin_provenance_id(
             &claim.captured_proof_id,
@@ -728,10 +704,6 @@ fn classify_producer_use<S: JoinStore, I: DocumentJoinState>(
         },
         matched_claims: 1,
     }))
-}
-
-fn contains(outer: &native::Range, inner: &native::Range) -> bool {
-    outer.start <= inner.start && inner.end <= outer.end
 }
 
 /// The occurrence's symbol key and the targets it asserts.

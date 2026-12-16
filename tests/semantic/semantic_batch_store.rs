@@ -10087,6 +10087,101 @@ fn omitted_native_reference_blocks_only_the_intersected_region() {
     }
 }
 
+/// Producer-reference admission's lookup steps over one document with `uses` functions,
+/// each holding a `reference` gap around a use of `target` and followed by a use outside any
+/// gap, and the producer references the join recovered.
+fn gap_dense_admission(uses: usize) -> (u64, trellis::semantic_evidence::ProducerReferenceEvidence) {
+    use trellis::native_evidence::{Artifact, MeasurementGap, MeasurementKind, Range};
+
+    let lines: Vec<String> = (0..uses)
+        .map(|index| format!("function f{index}(){{ /* target */ }} // target\n"))
+        .collect();
+    let source = lines.concat();
+    let mut gaps = Vec::new();
+    let mut doc = DocSpec::new("src/A.js");
+    let mut offset = 0;
+    for (line, text) in lines.iter().enumerate() {
+        let comment = text.find("/* target */").unwrap();
+        gaps.push(Range {
+            start: offset + comment,
+            end: offset + comment + "/* target */".len(),
+        });
+        let inside = (comment + 3) as i32;
+        let outside = text.rfind("target").unwrap() as i32;
+        doc = doc
+            .occurrence(&[line as i32, inside, inside + 6], &[], "pkg target.", 0)
+            .occurrence(&[line as i32, outside, outside + 6], &[], "pkg target.", 0);
+        offset += text.len();
+    }
+    let add_gaps = |artifact: &mut Artifact| {
+        let family = artifact
+            .capability_reports
+            .iter_mut()
+            .find(|report| report.document.path == "src/A.js")
+            .unwrap()
+            .families
+            .iter_mut()
+            .find(|family| family.kind == MeasurementKind::Reference)
+            .unwrap();
+        family.gaps.extend(gaps.iter().map(|range| MeasurementGap {
+            range: range.clone(),
+            diagnostic: "synthetic_reference_gap".into(),
+        }));
+    };
+    let state = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    write_files(&root, &[("src/A.js", &source), ("src/B.js", DEFINITIONS_B)]);
+    let world = world_over(state, temp, root, false, add_gaps);
+    let mut fixture = world.fixture().reference("scip-typescript");
+    fixture.artifact("javascript", vec![doc, definitions_docs().1]);
+    let descriptor = world.write(&fixture);
+    let mut counters = BatchCounters::default();
+    let mut admitted = world
+        .stage(&descriptor, &BatchLimits::PRODUCTION, &mut counters)
+        .unwrap();
+    let mut budget = LookupBudget::new(&BatchLimits::PRODUCTION);
+    join_staged(
+        &mut admitted,
+        &world.store,
+        world.store.index_baseline().unwrap(),
+        &BatchLimits::PRODUCTION,
+        &mut budget,
+        &mut counters,
+        DestinationMutations::default(),
+        &world.cancel,
+    )
+    .unwrap();
+    let (_, evidence) = testing::staged_publication_with_references(&mut admitted).unwrap();
+    (budget.used(), evidence)
+}
+
+/// #1721: eligibility and settlement index a document's gaps and declarations once, so
+/// admission work grows with gaps plus uses, not their product. Scanning every gap per use
+/// and every declaration per recovered reference made this repository's rust-analyzer import
+/// exceed the production lookup budget.
+#[test]
+fn producer_reference_admission_work_grows_linearly_with_gaps_and_uses() {
+    let (small, small_evidence) = gap_dense_admission(64);
+    let (large, large_evidence) = gap_dense_admission(512);
+    for (uses, evidence) in [(64, &small_evidence), (512, &large_evidence)] {
+        assert_eq!(evidence.references.len(), uses);
+        assert!(
+            evidence
+                .references
+                .iter()
+                .all(|row| row.owner_syntax_id.is_some()),
+            "every recovered use has its function as owner"
+        );
+    }
+    // Eight times the gaps, uses and declarations: linear work is about eight times as
+    // much, while a scan per use or per reference is about sixty-four times.
+    assert!(
+        large <= 12 * small,
+        "lookup steps grew from {small} to {large} for 8x the input"
+    );
+}
+
 #[test]
 fn pinned_rust_reference_stage_and_selected_payload_agree() {
     let (world, descriptor) = pinned_rust_reference_world();

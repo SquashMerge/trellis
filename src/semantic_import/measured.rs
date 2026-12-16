@@ -60,15 +60,12 @@ impl<'a> MeasuredFacts<'a> {
             .documents
             .get(&anchor.document)
             .context("missing reference gap source")?;
-        reference_gap(
-            &self.native.revision.id,
-            document,
-            self.support
-                .get(&(anchor.document.clone(), semantic::JoinKind::Reference))
-                .copied(),
-            anchor,
-            || Ok(()),
-        )
+        let family = self
+            .support
+            .get(&(anchor.document.clone(), semantic::JoinKind::Reference))
+            .copied();
+        let gaps = family.map(RangeIndex::of_gaps).unwrap_or_default();
+        reference_gap(&self.native.revision.id, document, family, &gaps, anchor)
     }
 
     pub fn new(
@@ -475,12 +472,15 @@ pub(super) enum ReferenceGap {
     Crossing,
 }
 
+/// How a reference anchor relates to the document's `reference` gaps: contained in one
+/// actual gap, else crossing at least one, else neither. One binary search over `gaps`, the
+/// family's prebuilt index, rather than a scan per anchor (#1721).
 pub(super) fn reference_gap(
     revision: &str,
     document: &native::Document,
     family: Option<&native::MeasurementSupport>,
+    gaps: &RangeIndex,
     anchor: &semantic::MeasuredAnchor,
-    mut charge: impl FnMut() -> Result<()>,
 ) -> Result<ReferenceGap> {
     ensure!(
         anchor.kind == semantic::JoinKind::Reference
@@ -490,25 +490,177 @@ pub(super) fn reference_gap(
         "reference gap anchor differs from the measured source version"
     );
     let family = family.context("missing native reference measurement family")?;
-    let span = &anchor.range;
     if !family.available {
         return Ok(ReferenceGap::None);
     }
-    let mut relation = ReferenceGap::None;
-    for gap in &family.gaps {
-        charge()?;
-        if gap.range.start <= span.start && span.end <= gap.range.end {
-            return Ok(ReferenceGap::Contained);
+    ensure!(
+        gaps.len() == family.gaps.len(),
+        "reference gap index differs from its family"
+    );
+    let span = &anchor.range;
+    Ok(if gaps.contains(span) {
+        ReferenceGap::Contained
+    } else if gaps.intersects(span) {
+        ReferenceGap::Crossing
+    } else {
+        ReferenceGap::None
+    })
+}
+
+/// Ranges sorted by start, with the running maximum end, so whether any of them contains or
+/// intersects a span is one binary search instead of a scan of every range.
+#[derive(Clone, Debug, Default)]
+pub(super) struct RangeIndex {
+    ranges: Vec<(usize, usize)>,
+    max_end: Vec<usize>,
+}
+
+impl RangeIndex {
+    pub(super) fn new(ranges: impl IntoIterator<Item = (usize, usize)>) -> Self {
+        let mut ranges: Vec<(usize, usize)> = ranges.into_iter().collect();
+        ranges.sort_unstable();
+        let mut max_end = Vec::with_capacity(ranges.len());
+        let mut running = 0;
+        for &(_, end) in &ranges {
+            running = running.max(end);
+            max_end.push(running);
         }
-        if intersects(&gap.range, span) {
-            relation = ReferenceGap::Crossing;
-        }
+        Self { ranges, max_end }
     }
-    Ok(relation)
+
+    pub(super) fn of_gaps(family: &native::MeasurementSupport) -> Self {
+        Self::new(
+            family
+                .gaps
+                .iter()
+                .map(|gap| (gap.range.start, gap.range.end)),
+        )
+    }
+
+    /// The bytes an index of `count` ranges holds: the sorted ranges and their running ends.
+    pub(super) fn bytes(count: usize) -> u64 {
+        (count as u64).saturating_mul(
+            (std::mem::size_of::<(usize, usize)>() + std::mem::size_of::<usize>()) as u64,
+        )
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    /// The greatest end among the ranges whose start satisfies `before`, a prefix predicate.
+    fn max_end_where(&self, before: impl FnMut(&(usize, usize)) -> bool) -> Option<usize> {
+        let prefix = self.ranges.partition_point(before);
+        prefix.checked_sub(1).map(|last| self.max_end[last])
+    }
+
+    /// Some range `r` has `r.start <= span.start && span.end <= r.end`.
+    pub(super) fn contains(&self, span: &native::Range) -> bool {
+        self.max_end_where(|(start, _)| *start <= span.start)
+            .is_some_and(|end| span.end <= end)
+    }
+
+    /// Some range `r` has `intersects(r, span)`.
+    pub(super) fn intersects(&self, span: &native::Range) -> bool {
+        self.max_end_where(|(start, _)| *start < span.end)
+            .is_some_and(|end| span.start < end)
+    }
 }
 
 pub(super) fn intersects(a: &native::Range, b: &native::Range) -> bool {
     a.start < b.end && b.start < a.end
+}
+
+/// Declaration ranges sorted by start over a max-end segment tree, so the declarations that
+/// contain a span are found in time proportional to their number, not to the document's.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ContainmentIndex {
+    /// `(start, end, declaration index)`, sorted.
+    spans: Vec<(usize, usize, usize)>,
+    /// Max end per node of a complete binary tree whose leaves are `spans`, root at 1.
+    tree: Vec<usize>,
+}
+
+impl ContainmentIndex {
+    /// Indexes `ranges`; `containing` reports a range by its position here.
+    pub(super) fn new<'r>(ranges: impl IntoIterator<Item = &'r native::Range>) -> Self {
+        let mut spans: Vec<(usize, usize, usize)> = ranges
+            .into_iter()
+            .enumerate()
+            .map(|(index, range)| (range.start, range.end, index))
+            .collect();
+        spans.sort_unstable();
+        let leaves = spans.len().max(1).next_power_of_two();
+        let mut tree = vec![0; 2 * leaves];
+        for (slot, span) in tree[leaves..].iter_mut().zip(&spans) {
+            *slot = span.1;
+        }
+        for node in (1..leaves).rev() {
+            tree[node] = tree[2 * node].max(tree[2 * node + 1]);
+        }
+        Self { spans, tree }
+    }
+
+    /// The bytes an index over `count` declarations holds.
+    pub(super) fn bytes(count: usize) -> u64 {
+        let tree = 2 * count.max(1).next_power_of_two();
+        (count as u64)
+            .saturating_mul(std::mem::size_of::<(usize, usize, usize)>() as u64)
+            .saturating_add((tree as u64).saturating_mul(std::mem::size_of::<usize>() as u64))
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    /// The indexes of the declarations whose range contains `span`, charging one unit per
+    /// tree node visited.
+    pub(super) fn containing(
+        &self,
+        span: &native::Range,
+        mut charge: impl FnMut() -> Result<()>,
+    ) -> Result<Vec<usize>> {
+        let prefix = self.spans.partition_point(|(start, _, _)| *start <= span.start);
+        let mut found = Vec::new();
+        let mut stack = vec![(1, 0, self.tree.len() / 2)];
+        while let Some((node, low, high)) = stack.pop() {
+            charge()?;
+            if low >= prefix || self.tree[node] < span.end {
+                continue;
+            }
+            if high - low == 1 {
+                found.push(self.spans[low].2);
+                continue;
+            }
+            let middle = low + (high - low) / 2;
+            stack.push((2 * node + 1, middle, high));
+            stack.push((2 * node, low, middle));
+        }
+        Ok(found)
+    }
+}
+
+/// The unique innermost of `containing`, declarations that each contain one span: strict
+/// containing ancestors are discarded, and equal or incomparable innermost candidates leave
+/// no owner.
+pub(super) fn innermost<'d>(
+    containing: &[&'d native::Declaration],
+) -> Option<&'d native::Declaration> {
+    let length = |d: &native::Declaration| d.range.end - d.range.start;
+    let candidate = containing
+        .iter()
+        .copied()
+        .reduce(|current, d| if length(d) < length(current) { d } else { current })?;
+    let contains = |outer: &native::Range, inner: &native::Range| {
+        outer.start <= inner.start && inner.end <= outer.end
+    };
+    containing
+        .iter()
+        .all(|d| {
+            std::ptr::eq(*d, candidate)
+                || contains(&d.range, &candidate.range) && d.range != candidate.range
+        })
+        .then_some(candidate)
 }
 
 /// Classifies one anchor from its measured candidates. Shared by the in-memory facts and the
@@ -572,4 +724,53 @@ pub(crate) fn compose_join(
         candidate_ids: ids,
         diagnostic,
     })
+}
+
+#[cfg(test)]
+mod range_index_tests {
+    use super::{ContainmentIndex, RangeIndex, intersects};
+    use crate::native_evidence::Range;
+
+    /// Deterministic pseudo-random ranges, nested and overlapping, some empty.
+    fn ranges(seed: u64, count: usize) -> Vec<Range> {
+        let mut state = seed;
+        let mut next = |bound: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) % bound) as usize
+        };
+        (0..count)
+            .map(|_| {
+                let start = next(64);
+                Range {
+                    start,
+                    end: start + next(24),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn range_and_containment_indexes_agree_with_a_scan() {
+        for seed in 0..64 {
+            let indexed = ranges(seed, (seed as usize) % 40);
+            let gaps = RangeIndex::new(indexed.iter().map(|r| (r.start, r.end)));
+            let declarations = ContainmentIndex::new(&indexed);
+            for span in ranges(seed + 1000, 80) {
+                let contains = |r: &Range| r.start <= span.start && span.end <= r.end;
+                assert_eq!(gaps.contains(&span), indexed.iter().any(contains));
+                assert_eq!(
+                    gaps.intersects(&span),
+                    indexed.iter().any(|r| intersects(r, &span))
+                );
+                let mut found = declarations.containing(&span, || Ok(())).unwrap();
+                found.sort_unstable();
+                let expected: Vec<usize> = (0..indexed.len())
+                    .filter(|&index| contains(&indexed[index]))
+                    .collect();
+                assert_eq!(found, expected, "seed {seed}, span {span:?}");
+            }
+        }
+    }
 }

@@ -459,6 +459,12 @@ struct DocGroup {
     /// Declarations by canonical key bytes, built on first use (only Java method owners ask).
     /// Its bytes are part of the group's build reservation either way.
     declaration_keys: std::cell::OnceCell<BTreeMap<Vec<u8>, Vec<usize>>>,
+    /// The `reference` family's gaps as a range index, built on first use (only a producer
+    /// reference's eligibility asks). Its bytes are prepaid in the group's retained charge.
+    reference_gaps: std::cell::OnceCell<super::measured::RangeIndex>,
+    /// The declarations' ranges as a containment index, built on first use (only a producer
+    /// reference's owner asks). Its bytes are prepaid in the group's retained charge.
+    declaration_spans: std::cell::OnceCell<super::measured::ContainmentIndex>,
     declaration_names: BTreeSet<(usize, usize, String)>,
     call_ids: BTreeMap<String, Vec<usize>>,
     reference_ids: BTreeMap<String, Vec<usize>>,
@@ -534,6 +540,8 @@ impl DocGroup {
             native: mini,
             declaration_ids,
             declaration_keys: std::cell::OnceCell::new(),
+            reference_gaps: std::cell::OnceCell::new(),
+            declaration_spans: std::cell::OnceCell::new(),
             declaration_names,
             call_ids,
             reference_ids,
@@ -1193,13 +1201,19 @@ impl JoinFacts for StagedSide<'_> {
         anchor: &semantic::MeasuredAnchor,
     ) -> Result<super::measured::ReferenceGap> {
         let group = self.require_group(&anchor.document)?;
-        super::measured::reference_gap(
-            self.revision_id(),
-            &group.document,
-            group.support.get(&semantic::JoinKind::Reference),
-            anchor,
-            || self.charge_reference_work(1),
-        )
+        let family = group.support.get(&semantic::JoinKind::Reference);
+        // The document's gaps are indexed once per loaded group, and each anchor is one
+        // lookup: a scan of every gap per anchor grew with gaps times uses (#1721).
+        let gaps = match group.reference_gaps.get() {
+            Some(gaps) => gaps,
+            None => {
+                let built = family.map(super::measured::RangeIndex::of_gaps);
+                self.charge_reference_work(built.as_ref().map_or(0, |gaps| gaps.len()))?;
+                group.reference_gaps.get_or_init(|| built.unwrap_or_default())
+            }
+        };
+        self.charge_reference_work(1)?;
+        super::measured::reference_gap(self.revision_id(), &group.document, family, gaps, anchor)
     }
 
     fn charge_reference_work(&self, units: usize) -> Result<()> {
@@ -1241,6 +1255,36 @@ impl JoinFacts for StagedSide<'_> {
         let mut result = Vec::with_capacity(count);
         result.extend(group.native.declarations.iter().map(Cow::Borrowed));
         Ok(result)
+    }
+
+    fn reference_owner(
+        &self,
+        document: &native::DocumentKey,
+        range: &native::Range,
+        _operation: &mut Self::Operation,
+    ) -> Result<Option<String>> {
+        let Some(group) = self.borrowed_group(document)? else {
+            return Ok(None);
+        };
+        // Indexed once per loaded group: a scan of every declaration per producer reference
+        // grew with declarations times references (#1721).
+        let spans = match group.declaration_spans.get() {
+            Some(spans) => spans,
+            None => {
+                let built = super::measured::ContainmentIndex::new(
+                    group.native.declarations.iter().map(|d| &d.range),
+                );
+                self.charge_reference_work(built.len())?;
+                group.declaration_spans.get_or_init(|| built)
+            }
+        };
+        let declarations = &group.native.declarations;
+        let containing: Vec<&native::Declaration> = spans
+            .containing(range, || self.charge_reference_work(1))?
+            .into_iter()
+            .map(|index| &declarations[index])
+            .collect();
+        Ok(super::measured::innermost(&containing).map(|d| d.syntax_id.clone()))
     }
 
     fn declaration_of(

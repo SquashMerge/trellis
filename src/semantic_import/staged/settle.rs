@@ -9,7 +9,7 @@ use super::*;
 use crate::semantic_import::{
     join::SettledFacts,
     join::{ProducerUse, destination_reference, prefer_producer_proof},
-    measured::intersects,
+    measured::RangeIndex,
 };
 use crate::store::staging::codec;
 
@@ -254,6 +254,7 @@ impl StagedJoin<'_> {
             .basis
             .basis_for(doc)?
             .context("missing witnessed region basis")?;
+        let mut blockers = None;
         for mut proof in regions {
             self.ctx.charge(1)?;
             anyhow::ensure!(
@@ -279,25 +280,21 @@ impl StagedJoin<'_> {
             {
                 continue;
             }
-            let mut blocked = false;
-            for (raw, item) in &captured.producer_uses {
-                self.ctx.charge(1)?;
-                if let ProducerUse::Reference(row) = item
-                    && !recovered.contains(raw.as_str())
-                    && intersects(&row.range, &proof.range)
-                {
-                    blocked = true;
-                    break;
-                }
+            if blockers.is_none() {
+                // An unrecovered captured reference, or an omitted native reference.
+                let unrecovered = captured.producer_uses.iter().filter_map(|(raw, item)| {
+                    match item {
+                        ProducerUse::Reference(row) if !recovered.contains(raw.as_str()) => {
+                            Some(&row.range)
+                        }
+                        _ => None,
+                    }
+                });
+                blockers = Some(self.region_blockers(unrecovered, captured, None, accepted)?);
             }
-            if !blocked
-                && !self.omitted_native_reference_intersects(
-                    captured,
-                    captured,
-                    accepted,
-                    &proof.range,
-                )?
-            {
+            let (index, _) = blockers.as_ref().expect("blockers just built");
+            self.ctx.charge(1)?;
+            if !index.intersects(&proof.range) {
                 proof.revision_id = self.destination_id().to_owned();
                 self.emit_region(&proof)?;
             }
@@ -379,32 +376,17 @@ impl StagedJoin<'_> {
         {
             return Ok(());
         }
+        let blocking = captured
+            .producer_uses
+            .iter()
+            .chain(&destination.producer_uses)
+            .filter(|(id, claim)| claim.blocks_region(recovered.contains(id.as_str())))
+            .map(|(_, claim)| claim.site().1);
+        let (blockers, _reservation) =
+            self.region_blockers(blocking, captured, Some(destination), accepted)?;
         for gap in &family.gaps {
             self.ctx.charge(1)?;
-            let mut blocked = false;
-            for (id, claim) in captured
-                .producer_uses
-                .iter()
-                .chain(&destination.producer_uses)
-            {
-                self.ctx.charge(1)?;
-                if !claim.blocks_region(recovered.contains(id.as_str())) {
-                    continue;
-                }
-                let (_, range) = claim.site();
-                if intersects(range, &gap.range) {
-                    blocked = true;
-                    break;
-                }
-            }
-            if !blocked
-                && !self.omitted_native_reference_intersects(
-                    captured,
-                    destination,
-                    accepted,
-                    &gap.range,
-                )?
-            {
+            if !blockers.intersects(&gap.range) {
                 let proof = semantic::ReferenceRegionProof {
                     document: document.key.clone(),
                     revision_id: self.destination_id().to_owned(),
@@ -418,30 +400,42 @@ impl StagedJoin<'_> {
         Ok(())
     }
 
-    // Calls have their own outcomes. Only survival in the final native
-    // reference settlement can clear a located reference skip.
-    fn omitted_native_reference_intersects(
+    /// The spans that block a reference region, indexed once per document settlement: the
+    /// blocking producer-use sites, and every omitted native reference. Calls have their own
+    /// outcomes; only survival in the final native reference settlement clears a located
+    /// reference skip. Checking each region against the index is one lookup, where a scan of
+    /// every use and claim per region grew with regions times claims (#1721).
+    fn region_blockers<'r>(
         &self,
+        uses: impl Iterator<Item = &'r native::Range>,
         captured: &SettledFacts,
-        destination: &SettledFacts,
+        destination: Option<&SettledFacts>,
         accepted: &BTreeMap<String, String>,
-        gap: &native::Range,
-    ) -> Result<bool> {
+    ) -> Result<(RangeIndex, Reservation)> {
+        let mut spans = Vec::new();
+        let mut reservation = self.ctx.live.reserve(0)?;
+        let mut push = |spans: &mut Vec<(usize, usize)>, range: &native::Range| -> Result<()> {
+            self.ctx.charge(1)?;
+            self.ctx.check_cancel()?;
+            reservation.grow(RangeIndex::bytes(1))?;
+            spans.push((range.start, range.end));
+            Ok(())
+        };
+        for range in uses {
+            push(&mut spans, range)?;
+        }
         for (raw, row) in captured
             .reference_claims
             .iter()
-            .chain(&destination.reference_claims)
+            .chain(destination.into_iter().flat_map(|facts| &facts.reference_claims))
         {
-            self.ctx.charge(1)?;
-            self.ctx.check_cancel()?;
-            if !accepted.contains_key(raw)
-                && row.site != semantic::ReferenceSite::Declaration
-                && intersects(&row.range, gap)
-            {
-                return Ok(true);
+            if !accepted.contains_key(raw) && row.site != semantic::ReferenceSite::Declaration {
+                push(&mut spans, &row.range)?;
+            } else {
+                self.ctx.charge(1)?;
             }
         }
-        Ok(false)
+        Ok((RangeIndex::new(spans), reservation))
     }
 
     /// A basis's freshness at the destination: stale when the document's captured bytes

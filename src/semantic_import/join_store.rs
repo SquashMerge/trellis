@@ -85,6 +85,22 @@ pub(super) trait JoinFacts {
         document: &native::DocumentKey,
         operation: &mut Self::Operation,
     ) -> Result<Vec<Cow<'_, native::Declaration>>>;
+    /// The syntax ID of the unique innermost measured declaration containing `range`, the
+    /// owner a producer reference records.
+    fn reference_owner(
+        &self,
+        document: &native::DocumentKey,
+        range: &native::Range,
+        operation: &mut Self::Operation,
+    ) -> Result<Option<String>> {
+        let declarations = self.document_declarations(document, operation)?;
+        let containing: Vec<&native::Declaration> = declarations
+            .iter()
+            .map(|declaration| &**declaration)
+            .filter(|d| d.range.start <= range.start && range.end <= d.range.end)
+            .collect();
+        Ok(super::measured::innermost(&containing).map(|d| d.syntax_id.clone()))
+    }
     fn declaration_of(
         &self,
         document: &native::DocumentKey,
