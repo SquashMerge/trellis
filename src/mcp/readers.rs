@@ -583,7 +583,14 @@ pub(super) fn call_graph_read<'a>(
             }
             Ok(())
         };
-        let mut answer = response.graph_query_directed(&query, direction, expected, &mut expand)?;
+        // #1687: the unscoped answer; `projection::call_graph` scopes it with the probe below.
+        let mut answer = response.graph_query_reading(
+            &query,
+            direction,
+            expected,
+            &mut expand,
+            direction == crate::graph_query::GraphDirection::Callers,
+        )?;
         let mut check = || {
             if cancel.load(std::sync::atomic::Ordering::Acquire)
                 || runtime.mcp_clock_now() >= deadline

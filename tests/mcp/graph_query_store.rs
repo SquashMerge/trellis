@@ -500,6 +500,95 @@ fn sequence_coverage_warning_is_scoped_to_the_bodies_it_searched() {
     }
 }
 
+/// The opaque call-shaped gap in the seed `a` that the #1687 tests below share.
+const SEED_GAP: &str = "fn a() { b(); wrap!(c()); }\nfn b() {}\nfn c() {}\n";
+
+/// #1687: a Sequence view that keeps syntax still probes its seed. With no producer, or a
+/// selected producer and no fresh binding, the seed's opaque call-shaped gap warns exactly
+/// as it does when a fresh binding enriches the view, and the fallback keeps its reason.
+#[test]
+fn sequence_syntax_fallback_still_probes_the_seed() {
+    let warning =
+        "Unmeasured source in 1 searched document could hold a call of this view; first at a.rs:1";
+    for mode in ["fresh", "unbound", "no producer"] {
+        let (state, root) = workspace();
+        let mut publisher = Publisher::open(state.path(), root.path());
+        let mut spec = match mode {
+            "no producer" => Spec::syntax_only(&[("a.rs", SEED_GAP)]),
+            _ => Spec::new(&[("a.rs", SEED_GAP)]),
+        };
+        if mode == "fresh" {
+            spec.bindings = vec![bind("a", 0, "b")];
+        }
+        let pin = publisher.publish(&spec);
+        let seed = syntax_id(publisher.native(), "a");
+        let view = publisher
+            .store
+            .sequence_at(&seed, pin, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            view.semantic.tier,
+            if mode == "fresh" {
+                trellis::behavior::EvidenceTier::Semantic
+            } else {
+                trellis::behavior::EvidenceTier::Syntax
+            },
+            "{mode}"
+        );
+        assert_eq!(view.semantic.reason.is_some(), mode != "fresh", "{mode}");
+        let coverage: Vec<_> = view
+            .semantic_warnings
+            .iter()
+            .filter(|warning| warning.code == WarningCode::CoverageIncomplete)
+            .map(|warning| warning.message.as_str())
+            .collect();
+        assert_eq!(coverage, [warning], "{mode}");
+        assert_eq!(
+            view.warnings.iter().filter(|w| *w == warning).count(),
+            1,
+            "{mode}"
+        );
+    }
+}
+
+/// #1687: the selected store's `graph_query` returns the record the engine scoped with the
+/// store's probe: an opaque call-shaped gap in an expanded node makes the answer `partial`
+/// and adds `coverageIncomplete`, even with every measured call bound.
+#[test]
+fn store_graph_query_scopes_partial_to_a_proved_gap() {
+    let (state, root) = workspace();
+    let mut publisher = Publisher::open(state.path(), root.path());
+    let mut spec = Spec::new(&[("a.rs", SEED_GAP)]);
+    spec.bindings = vec![bind("a", 0, "b")];
+    publisher.publish(&spec);
+    let seed = syntax_id(publisher.native(), "a");
+    let graph = result(run(&publisher.store, &query(&seed, true)).unwrap());
+    assert_eq!(graph.expanded.len(), 2);
+    assert!(graph.partial);
+    assert_eq!(
+        graph
+            .warnings
+            .iter()
+            .filter(|warning| warning.code == WarningCode::CoverageIncomplete)
+            .map(|warning| warning.message.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Unmeasured source in 1 searched document could hold a site of this answer; first at a.rs:1"
+        ]
+    );
+    // A graph with no gap keeps the engine's labels.
+    let (state, root) = workspace();
+    let mut publisher = Publisher::open(state.path(), root.path());
+    let mut spec = Spec::new(&[("a.rs", CHAIN)]);
+    spec.bindings = vec![bind("a", 0, "b"), bind("b", 0, "c")];
+    publisher.publish(&spec);
+    let seed = syntax_id(publisher.native(), "a");
+    let graph = result(run(&publisher.store, &query(&seed, true)).unwrap());
+    assert!(!graph.partial);
+    assert!(graph.warnings.is_empty(), "{:?}", graph.warnings);
+}
+
 #[test]
 fn sequence_without_fresh_bindings_falls_back_to_syntax_with_its_reason() {
     for (mode, reason) in [
@@ -2058,7 +2147,8 @@ fn check_closure_runs_for_nodes_and_local_calls_and_its_error_aborts() {
             },
         )
         .unwrap();
-    assert_eq!(calls, 5); // Three nodes and two scanned local calls.
+    // Three nodes, two scanned local calls, and the #1687 probe of the one expanded document.
+    assert_eq!(calls, 6);
     assert_eq!(result(answer).nodes.len(), 3);
 
     let mut calls = 0;

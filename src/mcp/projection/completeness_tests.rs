@@ -428,8 +428,10 @@ fn graph_page_in(
     let mut query = crate::mcp::tools::call_graph_query(&arguments);
     query.app_paths =
         app.map(|files| std::sync::Arc::new(files.iter().map(|file| (*file).to_owned()).collect()));
+    // The unscoped answer the MCP read projects (#1687).
+    let lean = direction == crate::graph_query::GraphDirection::Callers;
     let mut answer = read
-        .graph_query_directed(&query, direction, Some(fixture.pin), &mut || Ok(()))
+        .graph_query_reading(&query, direction, Some(fixture.pin), &mut || Ok(()), lean)
         .unwrap();
     let unmeasured = match &answer.outcome {
         Ok(result) => read
@@ -949,13 +951,11 @@ fn graph_run(
     };
     let query = crate::mcp::tools::call_graph_query(&arguments);
     crate::graph_read::take_semantic_reads();
-    let mut answer = match lean {
-        Some(lean) => {
-            read.graph_query_reading(&query, direction, Some(fixture.pin), &mut || Ok(()), lean)
-        }
-        None => read.graph_query_directed(&query, direction, Some(fixture.pin), &mut || Ok(())),
-    }
-    .unwrap();
+    // The unscoped answer the MCP read projects (#1687), lean for callers by default.
+    let lean = lean.unwrap_or(direction == crate::graph_query::GraphDirection::Callers);
+    let mut answer = read
+        .graph_query_reading(&query, direction, Some(fixture.pin), &mut || Ok(()), lean)
+        .unwrap();
     let reads = crate::graph_read::take_semantic_reads();
     let result = answer.outcome.as_ref().unwrap();
     let unmeasured = read

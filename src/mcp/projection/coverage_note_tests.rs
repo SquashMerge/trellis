@@ -121,8 +121,9 @@ impl Checkout {
                 .map(|w| w["message"].as_str().unwrap().to_owned())
         };
 
+        // The unscoped answer the MCP read projects (#1687).
         let mut answer = response
-            .graph_query(
+            .graph_query_reading(
                 &crate::graph_query::GraphQuery {
                     root_syntax_id: a.clone(),
                     semantic_producer_id: None,
@@ -133,8 +134,10 @@ impl Checkout {
                     include_tests: true,
                     app_paths: None,
                 },
+                crate::graph_query::GraphDirection::Callees,
                 None,
                 &mut || Ok(()),
+                false,
             )
             .unwrap();
         let graph = call_graph(
