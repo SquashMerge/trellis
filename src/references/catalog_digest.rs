@@ -133,6 +133,7 @@ impl Encoder {
             residual,
             item,
             reexport: _,
+            glob_reexport: _,
         } = resolution;
         self.word(document);
         self.position(document, start);

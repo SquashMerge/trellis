@@ -21281,6 +21281,66 @@ fn call_graph_deadline_child() {
         });
 }
 
+/// #1701: past the expansion's budget but before the call deadline, the graph answers what it
+/// built: a typed partial success naming the node it left unsearched, not `deadline_exceeded`.
+#[test]
+fn call_graph_budget_at_node_hook_answers_partial() {
+    run_hook_child("call_graph_budget_child");
+}
+
+#[test]
+#[ignore = "runs only as the child of call_graph_budget_at_node_hook_answers_partial"]
+fn call_graph_budget_child() {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let listener = bind_phase_socket();
+            let mut mcp = GraphMcp::start(1701, &[hook_spec()], Default::default()).await;
+            let arguments = mcp.args(
+                "hk_a",
+                json!({"semanticProducerId":graph_fixtures::PRODUCER}),
+            );
+            let id = mcp.send(arguments);
+            // The root is inspected within the budget; the deadline cuts at its callee.
+            let mut gate = hold_at_node_hook(&listener);
+            gate.write_all(b"!").unwrap();
+            let mut gate = hold_at_node_hook(&listener);
+            mcp.runtime
+                .advance_mcp_clock_for_tests(Duration::from_millis(4000));
+            gate.write_all(b"!").unwrap();
+            let reply = next_reply(&mut mcp.reader);
+            assert_eq!(reply["id"], id);
+            tool(&reply, None, true);
+            let envelope = &reply["result"]["structuredContent"];
+            assert_eq!(envelope["truncated"], true, "{envelope}");
+            assert_eq!(envelope["truncationReason"], "deadline", "{envelope}");
+            assert_eq!(envelope["partial"], true, "{envelope}");
+            let result = &envelope["data"]["result"];
+            assert_eq!(result["nodes"].as_array().unwrap().len(), 2, "{envelope}");
+            assert_eq!(result["edges"].as_array().unwrap().len(), 1, "{envelope}");
+            let completeness = &envelope["data"]["completeness"];
+            assert_eq!(completeness["status"], "partial", "{envelope}");
+            assert_eq!(completeness["truncated"], true, "{envelope}");
+            assert_eq!(completeness["unexpandedNodes"], 1, "{envelope}");
+            assert_eq!(
+                completeness["unexpanded"][0]["syntaxId"],
+                json!(mcp.id_of("hk_b")),
+                "{envelope}"
+            );
+            assert!(
+                completeness["note"].as_str().unwrap().starts_with(
+                    "The call deadline cut the expansion: 1 node's relation was not searched"
+                ),
+                "{envelope}"
+            );
+            mcp.record(&reply);
+            mcp.finish();
+        });
+}
+
 #[test]
 fn call_graph_cancel_at_node_hook_is_suppressed() {
     run_hook_child("call_graph_cancel_child");
