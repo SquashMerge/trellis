@@ -849,7 +849,6 @@ async fn explore_detail_compact_next_calls_work_as_given() {
     ])
     .await;
     let mut explore = checkout.session(ToolSet::Explore);
-    let mut all = checkout.session(ToolSet::All);
     let mut hints = 0;
     for (kind, target) in [("layer", "lib"), ("layer", "app"), ("file", "lib_000.js")] {
         let answer = explore
@@ -860,13 +859,16 @@ async fn explore_detail_compact_next_calls_work_as_given() {
                 continue;
             };
             hints += 1;
-            let target = &next["arguments"]["target"];
+            // #1705: the hint is an Explore call, in the session that has only Explore.
+            assert_eq!(next["tool"], "trellis_explore", "{next}");
+            let target = &next["arguments"]["instance"]["target"];
             assert!(
                 target.get("sourceSetId").is_some() && target.get("language").is_some(),
                 "{next}"
             );
-            let explained = all.ask(next["tool"].as_str().unwrap(), next["arguments"].clone());
-            assert!(explained.get("error").is_none(), "{next}: {explained}");
+            let explained = explore.explore(next["arguments"].clone());
+            success(&explained);
+            assert_eq!(explained["data"]["resolved"]["kind"], "rule", "{explained}");
         }
     }
     assert!(hints > 0, "no compact checker row carried a nextCall");

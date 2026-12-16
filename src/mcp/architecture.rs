@@ -664,6 +664,16 @@ fn intern_rule_bases(items: &mut [(&str, Value)]) -> Vec<Value> {
 /// Every proposed composite fit gets its own evidence sample and local basis table.
 /// Whole-checkout and selected-relation header counters remain those of `header`.
 pub fn retained_check(header: &Value, rows: &[(&str, Value)]) -> Value {
+    retained_rules(header, rows, true)
+}
+
+/// [`retained_check`] for an explained instance's rows (#1705): its evidence is already the
+/// explain sample, with its `omittedEvidence`, and an explained instance has no `nextCall`.
+pub fn retained_explain(header: &Value, rows: &[(&str, Value)]) -> Value {
+    retained_rules(header, rows, false)
+}
+
+fn retained_rules(header: &Value, rows: &[(&str, Value)], check: bool) -> Value {
     let mut data = retained_header(
         header,
         &[
@@ -686,9 +696,11 @@ pub fn retained_check(header: &Value, rows: &[(&str, Value)]) -> Value {
             items.push(row.clone());
         }
     }
-    sample_evidence(&mut data, CHECK_EVIDENCE_SAMPLE);
-    next_calls(&mut data);
-    retain_valid_next_calls(&mut data);
+    if check {
+        sample_evidence(&mut data, CHECK_EVIDENCE_SAMPLE);
+        next_calls(&mut data);
+        retain_valid_next_calls(&mut data);
+    }
     let mut instances = Vec::new();
     for field in ["instances", "testOnly"] {
         if let Some(items) = data[field].as_array_mut() {

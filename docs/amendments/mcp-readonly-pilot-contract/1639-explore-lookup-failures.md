@@ -43,6 +43,8 @@ admission, index availability and basis failures retain their usual behavior.
   of an indexed directory reports `error.alternative:{kind:"directory",target}` with
   that canonical selector. An unknown directory remains a lookup miss.
 
+*Proposed amendment [#1705: Explore answers rules and rule instances](1705-explore-rule-targets.md#lookup-failures) routes rule names to rule targets and drops `error.tool`.*
+
 The full Explore schema extends the shared failure envelope with these fields and
 `unsupported_target`. The advertised Explore envelope remains loose and unchanged in
 shape. `toolVersion` is **60**; the default and all tool sets and their entry order

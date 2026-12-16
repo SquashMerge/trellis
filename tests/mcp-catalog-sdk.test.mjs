@@ -869,9 +869,9 @@ test("a selector choice wrapped in allOf validates as the bare oneOf did", () =>
 
 // #1673: what `search({namespace:"trellis"})` returns for the whole default catalog, and for
 // `--tools explore`, in UTF-8 bytes. It was 29,304 and 1,560 bytes at toolVersion 62, and is
-// 18,474 and 1,187 at toolVersion 63.
+// 18,474 and 1,187 at toolVersion 63. #1705 adds Explore's `rule` kind and `instance` (+29).
 const DISCOVERY_BYTES = 18_944;
-const EXPLORE_DISCOVERY_BYTES = 1_280;
+const EXPLORE_DISCOVERY_BYTES = 1_296;
 test("code-mode discovery of the default and explore catalogs stays small", () => {
   const bytes = catalog => Buffer.byteLength(discovery("trellis", catalog));
   assert.ok(bytes(envelopes) <= DISCOVERY_BYTES, `default discovery is ${bytes(envelopes)} bytes`);

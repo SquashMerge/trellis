@@ -78,6 +78,13 @@ impl ArchitectureConfiguration {
             .is_some_and(|config| config.has_rule_name(name))
     }
 
+    /// The authored rule names [`Self::has_rule_name`] matches.
+    pub(crate) fn rule_names(&self) -> impl Iterator<Item = &str> {
+        self.config
+            .iter()
+            .flat_map(crate::rules::Config::rule_names)
+    }
+
     /// The same authored names used by the effective checker layer inventory.
     pub(crate) fn layer_names(&self) -> impl Iterator<Item = &str> {
         self.config
@@ -593,6 +600,32 @@ impl ArchitectureContext {
         );
         assignment.check_relation_counts(&mut data, check)?;
         Ok(data)
+    }
+
+    /// #1705: one rule instance explained as `trellis_rules_explain` explains it, from this
+    /// attempt's captured rules file and published core. `arguments` are explain's (`rule`,
+    /// `target`, `destination`, `limit`); nothing reloads the file or asks for a core.
+    pub fn explain(
+        &self,
+        arguments: &serde_json::Value,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<serde_json::Value> {
+        let config = self
+            .configuration
+            .config
+            .as_ref()
+            .context("rules_not_found")?;
+        let parsed = EvidenceResponse::architecture_arguments("explain", arguments)?;
+        EvidenceResponse::architecture_response_with(
+            "explain",
+            arguments,
+            &parsed,
+            Some(config),
+            &self.core,
+            config.test_features(),
+            None,
+            check,
+        )
     }
 
     /// Full per-file GovernanceData under this capture, without the public tool's path cap.
