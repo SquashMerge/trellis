@@ -512,6 +512,10 @@ pub(super) fn incoming_read<'a>(
     }))
 }
 
+/// The part of a call graph's deadline kept back from its expansion (#1701): the node proofs,
+/// the unmeasured probe and the projection run in it after a budget cut.
+const GRAPH_RESERVE: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// `trellis_call_graph`: the rooted call graph, optionally within an app's files.
 pub(super) fn call_graph_read<'a>(
     cx: ReadCx<'a>,
@@ -565,6 +569,21 @@ pub(super) fn call_graph_read<'a>(
                 Err(envelope) => return Ok(envelope),
             };
         }
+        // #1701: the expansion stops at a soft budget, leaving the reserve for the proofs,
+        // the unmeasured probe and the projection, and answers the graph built so far.
+        // Cancellation and the call deadline still abort it.
+        let budget = deadline.checked_sub(GRAPH_RESERVE).unwrap_or(deadline);
+        let mut expand = || {
+            let now = runtime.mcp_clock_now();
+            if cancel.load(std::sync::atomic::Ordering::Acquire) || now >= deadline {
+                anyhow::bail!("deadline_exceeded: MCP call graph deadline");
+            }
+            if now >= budget {
+                return Err(crate::graph_query::GraphBudget.into());
+            }
+            Ok(())
+        };
+        let mut answer = response.graph_query_directed(&query, direction, expected, &mut expand)?;
         let mut check = || {
             if cancel.load(std::sync::atomic::Ordering::Acquire)
                 || runtime.mcp_clock_now() >= deadline
@@ -573,18 +592,25 @@ pub(super) fn call_graph_read<'a>(
             }
             Ok(())
         };
-        let mut answer = response.graph_query_directed(&query, direction, expected, &mut check)?;
         if let Err(error) = &answer.outcome {
             return Ok(call_graph_failure(id, error));
         }
         let stable_lookup_key = response.mcp_stable_lookup_key(&query.root_syntax_id, expected)?;
-        // #715: compact nodes keep their stable lookup keys.
+        // #715: compact nodes keep their stable lookup keys; #1701: so do the nodes the
+        // completeness names.
         let node_keys = match &answer.outcome {
-            Ok(result) if compact => response.mcp_stable_lookup_keys(
-                result.nodes.iter().map(|node| &node.declaration),
-                answer.basis,
-            )?,
-            _ => Default::default(),
+            Ok(result) => {
+                let named = projection::graph_named_nodes(result);
+                response.mcp_stable_lookup_keys(
+                    result
+                        .nodes
+                        .iter()
+                        .map(|node| &node.declaration)
+                        .filter(|node| compact || named.contains(node.syntax_id.as_str())),
+                    answer.basis,
+                )?
+            }
+            Err(_) => Default::default(),
         };
         // #1674: unmeasured source that could hold a site of an expanded node.
         let unmeasured = match &answer.outcome {
