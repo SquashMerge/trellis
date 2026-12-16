@@ -30,7 +30,8 @@ for the glob's own site, while it already resolves that site: one module in the 
 crate. It is recorded as that module's file and inline modules, beside #1712's re-export
 records and under the same invalidation. Nothing a glob passes on is recorded or computed
 when the index is built. A module whose items a macro call or a cut walk leaves open could
-bind any name, so its globs are not followed.
+bind any name, so its globs are not followed, not even to refuse: a glob there whose own
+path passed the chain bound is not followed either.
 
 The lookup follows the module's globs hop by hop. In each source module, the name is
 whatever a declaration of that key, or a named `pub` or `pub(crate)` re-export there
@@ -48,8 +49,13 @@ structural resolution reads through `cfg`. The glob's path must start with `self
 module. Each of its names is then read only through linked `mod` items, whatever their
 `cfg`. No named import of the name may exist in the scope, and no macro call or cut walk
 may leave the scope open. Each `mod` the path reaches, one per `cfg` variant, is one
-source. A `#[path]` module is not linked, so it is not reached. A `#[cfg_attr]` on such
-a `mod` is not read.
+source. A `#[path]` module is not linked, so it is not reached. Nor is a `mod` with a
+`#[cfg_attr(..)]` or any other attribute that makes it uncertain, besides its own outer
+`#[cfg(..)]`: a `#[cfg_attr(unix, path = "..")]` could give it another file than the
+default one it is linked to, and `cfg_attr` is not evaluated. Such a glob is not followed,
+so a name it would bring in is `not_found`, never the default file's item. Which file an
+enclosing inline module's `#[path]` or `#[cfg_attr(.., path = ..)]` gives a nested `mod`
+stays the documented `#[path]` aliasing limit (#1165).
 
 ## Cardinality and the bound
 

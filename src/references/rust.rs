@@ -173,6 +173,9 @@ struct Binding {
     /// visible in, read from the item's own module (#1209).
     restricted: Option<Vec<String>>,
     uncertain: bool,
+    /// Uncertain only through the item's own outer `#[cfg(..)]` attributes (#1717): not a
+    /// `#[cfg_attr(..)]`, which could give a `mod` another file, or anything else.
+    conditional: bool,
     /// An `extern crate name;` that keeps the crate's own name (#1166).
     own_crate: bool,
 }
@@ -1113,6 +1116,7 @@ impl RustResolver<'_> {
                             crate_only: false,
                             restricted: None,
                             uncertain: true,
+                            conditional: false,
                             own_crate: false,
                         });
                 }
@@ -1353,6 +1357,7 @@ impl RustResolver<'_> {
                             .and_then(|bindings| bindings.get_mut(at))
                         {
                             binding.uncertain = true;
+                            binding.conditional = false;
                         }
                     }
                 }
@@ -1737,6 +1742,7 @@ impl RustResolver<'_> {
                     crate_only: false,
                     restricted: None,
                     uncertain: true,
+                    conditional: false,
                     own_crate: child.child_by_field_name("alias").is_none(),
                 });
         }
@@ -1794,6 +1800,7 @@ impl RustResolver<'_> {
             scope,
             child,
             item_uncertain,
+            item_conditional,
             item_custom,
             ..
         } = item;
@@ -1821,6 +1828,7 @@ impl RustResolver<'_> {
             .filter(|v| *v != "pub" && !crate_only)
             .map(restriction_path);
         let unread = restricted.as_ref().is_some_and(Option::is_none);
+        let test = declaration.is_some_and(|d| d.role == DeclarationRole::Test);
         for &namespace in namespaces {
             self.step(check)?;
             self.scopes[scope]
@@ -1832,10 +1840,8 @@ impl RustResolver<'_> {
                     public,
                     crate_only,
                     restricted: restricted.clone().flatten(),
-                    uncertain: item_uncertain
-                        || unread
-                        || item_custom
-                        || declaration.is_some_and(|d| d.role == DeclarationRole::Test),
+                    uncertain: item_uncertain || unread || item_custom || test,
+                    conditional: item_conditional && !unread && !item_custom && !test,
                     own_crate: false,
                 });
         }
@@ -1968,6 +1974,7 @@ impl RustResolver<'_> {
                                 crate_only: false,
                                 restricted: None,
                                 uncertain: true,
+                                conditional: false,
                                 own_crate: false,
                             });
                     }
@@ -3573,7 +3580,8 @@ impl RustResolver<'_> {
         };
         let here = &self.scopes[scope];
         let resolution = match resolution {
-            GlobResolution::Modules(_) if here.opaque || here.cut => GlobResolution::Unproved,
+            // An open module's globs are not followed, whatever their source (#1717).
+            _ if here.opaque || here.cut => GlobResolution::Unproved,
             GlobResolution::Modules(modules) => {
                 let root = self.root(scope);
                 let mut keys = BTreeSet::new();
@@ -3625,7 +3633,8 @@ impl RustResolver<'_> {
     /// the one place the resolver reads through `cfg`. The path is `self`, `super`, `crate`
     /// or, in a crate proved to be of edition 2018 or later, a name in the glob's own
     /// module, then names each of which every scope on the way binds in the type namespace
-    /// only by linked `mod` items, whatever their `cfg`: no named import of it, and no
+    /// only by linked `mod` items, whatever their `cfg` but with no other attribute that
+    /// makes them uncertain, such as a `#[cfg_attr(..)]`: no named import of it, and no
     /// macro call or cut walk that could bind it.
     fn conditional_glob_modules(
         &mut self,
@@ -3676,9 +3685,15 @@ impl RustResolver<'_> {
                 let Some(bindings) = here.explicit.get(&(TYPE, segment.clone())) else {
                     return unproved;
                 };
+                // Only `cfg` may make the `mod` uncertain: a `#[cfg_attr(..)]` could give it
+                // another file than the one it is linked to, so it is not reached.
                 let modules: Vec<_> = bindings
                     .iter()
-                    .map(|binding| binding.candidate.as_ref().and_then(|c| c.module))
+                    .map(|binding| {
+                        (!binding.uncertain || binding.conditional)
+                            .then(|| binding.candidate.as_ref().and_then(|c| c.module))
+                            .flatten()
+                    })
                     .collect();
                 self.charge(modules.len(), check)?;
                 for module in modules {
@@ -5581,6 +5596,7 @@ mod cache_tests {
                 crate_only: false,
                 restricted: None,
                 uncertain: false,
+                conditional: false,
                 own_crate: false,
             }],
         );

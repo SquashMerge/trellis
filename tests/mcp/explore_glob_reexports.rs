@@ -199,3 +199,100 @@ async fn explore_module_path_does_not_follow_hidden_glob_items() {
         assert_eq!(answer["error"]["code"], "not_found", "{target}: {answer}");
     }
 }
+
+/// Prime's #1720 wire repros, each accepted by `rustc` on Unix with
+/// `fn witness(_: sys::Real, _: cycle::a::B, _: cycle::b::A, _: pathcut::Deep, ..)`.
+fn hold_files() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "Cargo.toml",
+            "[package]\nname = \"holds\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod sys;\npub mod pathcut;\npub mod opaque;\npub mod cycle;\n",
+        ),
+        // `imp` is `sys/real.rs` on Unix: the default `sys/imp.rs` it is linked to may not
+        // be its file, so the glob is not followed.
+        (
+            "src/sys.rs",
+            "#[cfg_attr(unix, path = \"sys/real.rs\")]\nmod imp;\n\
+             #[cfg(unix)]\npub use self::imp::*;\n",
+        ),
+        ("src/sys/real.rs", "pub struct Real;\n"),
+        ("src/sys/imp.rs", "pub struct Fake;\n"),
+        // The module `Export` is carried through six named re-exports, so the glob's own
+        // path passes the chain bound.
+        (
+            "src/pathcut.rs",
+            "pub mod m {\n    #[allow(non_snake_case)]\n    pub mod Export {\n        \
+             pub struct Deep;\n    }\n}\n\
+             pub mod s5 {\n    pub use super::m::Export;\n}\n\
+             pub mod s4 {\n    pub use super::s5::Export;\n}\n\
+             pub mod s3 {\n    pub use super::s4::Export;\n}\n\
+             pub mod s2 {\n    pub use super::s3::Export;\n}\n\
+             pub mod s1 {\n    pub use super::s2::Export;\n}\n\
+             pub mod s0 {\n    pub use super::s1::Export;\n}\n\
+             pub use crate::pathcut::s0::Export::*;\n",
+        ),
+        // The same over-bound glob in a module a macro call leaves open.
+        (
+            "src/opaque.rs",
+            "macro_rules! make {\n    () => {\n        pub struct Made;\n    };\n}\nmake!();\n\
+             pub use crate::pathcut::s0::Export::*;\n",
+        ),
+        // Two modules glob each other.
+        ("src/cycle.rs", "pub mod a;\npub mod b;\n"),
+        ("src/cycle/a.rs", "pub use super::b::*;\npub struct A;\n"),
+        ("src/cycle/b.rs", "pub use super::a::*;\npub struct B;\n"),
+    ]
+}
+
+/// A `mod` whose file a `#[cfg_attr(.., path = ..)]` may choose is not reached by a
+/// `cfg` glob: the default file's item is never claimed, and the real one is not proved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_module_path_does_not_follow_a_glob_into_a_cfg_attr_module() {
+    let checkout = Checkout::with_files(&hold_files()).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for target in ["sys::Fake", "sys::Real"] {
+        let answer = session.explore(json!({"schemaVersion":1,"target":target}));
+        assert_eq!(answer["error"]["code"], "not_found", "{target}: {answer}");
+    }
+}
+
+/// A genuinely over-bound glob refuses `bounded_work` in a transparent module, but a
+/// module a macro call leaves open has its globs not followed, bounded or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_module_path_does_not_follow_an_open_modules_bounded_glob() {
+    let checkout = Checkout::with_files(&hold_files()).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let answer = session.explore(json!({"schemaVersion":1,"target":"pathcut::Absent"}));
+    assert_eq!(answer["error"]["code"], "bounded_work", "{answer}");
+    let answer = session.explore(json!({"schemaVersion":1,"target":"opaque::Absent"}));
+    assert_eq!(answer["error"]["code"], "not_found", "{answer}");
+}
+
+/// Two modules that glob each other resolve each other's names; a name neither has
+/// revisits the cycle until the hop bound, so it refuses `bounded_work`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_module_path_through_a_glob_cycle() {
+    let checkout = Checkout::with_files(&hold_files()).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for (target, key) in [
+        ("cycle::a::A", "src/cycle/a.rs::A"),
+        ("cycle::a::B", "src/cycle/b.rs::B"),
+        ("cycle::b::A", "src/cycle/a.rs::A"),
+    ] {
+        let answer =
+            session.explore(json!({"schemaVersion":1,"target":target,"aspects":["declaration"]}));
+        success(&answer);
+        assert_eq!(resolved_key(&answer), key, "{target}: {answer}");
+        assert_eq!(
+            answer["data"]["candidates"],
+            json!([]),
+            "{target}: {answer}"
+        );
+    }
+    let answer = session.explore(json!({"schemaVersion":1,"target":"cycle::a::Never"}));
+    assert_eq!(answer["error"]["code"], "bounded_work", "{answer}");
+}
