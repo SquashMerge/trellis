@@ -1874,7 +1874,8 @@ impl EvidenceResponse {
 
     /// The selected store's rooted call graph in `direction` (#1687): the engine's answer,
     /// scoped by the store's probe of the unmeasured source that could hold a site of a node
-    /// it expanded. `check` runs during the expansion and the probe.
+    /// it expanded. Its prefixes reuse that probe. `check` runs during the expansion and the
+    /// probe.
     pub fn graph_query_directed(
         &self,
         query: &GraphQuery,
@@ -1891,7 +1892,8 @@ impl EvidenceResponse {
         )?;
         if let Ok(result) = &mut answer.outcome {
             let unmeasured = self.mcp_graph_unmeasured(result, answer.basis, check)?;
-            result.scope_to_sites(&(&unmeasured).into());
+            answer.gaps = (&unmeasured).into();
+            result.scope_to_sites(&answer.gaps);
         }
         Ok(answer)
     }
@@ -1958,6 +1960,7 @@ impl EvidenceResponse {
             requested,
             outcome,
             facts: source.facts,
+            gaps: Default::default(),
         })
     }
 }

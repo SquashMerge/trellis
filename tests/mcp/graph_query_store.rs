@@ -589,6 +589,42 @@ fn store_graph_query_scopes_partial_to_a_proved_gap() {
     assert!(graph.warnings.is_empty(), "{:?}", graph.warnings);
 }
 
+/// #1687: a shorter prefix of the store's scoped answer reuses the uncut answer's probe, as a
+/// response-bytes prefix does: `a → b → c`, both calls bound, with an opaque call-shaped gap
+/// in `b`. The prefix that keeps only `a → b` still expands `b` and warns exactly once.
+#[test]
+fn store_graph_prefix_keeps_the_uncut_probe() {
+    let (state, root) = workspace();
+    let mut publisher = Publisher::open(state.path(), root.path());
+    let mut spec = Spec::new(&[(
+        "a.rs",
+        "fn a() { b(); }\nfn b() { c(); opaque!(c()); }\nfn c() {}\n",
+    )]);
+    spec.bindings = vec![bind("a", 0, "b"), bind("b", 0, "c")];
+    publisher.publish(&spec);
+    let seed = syntax_id(publisher.native(), "a");
+    let b = syntax_id(publisher.native(), "b");
+    let answer = run(&publisher.store, &query(&seed, true)).unwrap();
+    let warning = "Unmeasured source in 1 searched document could hold a site of this answer; first at a.rs:2";
+    let coverage = |graph: &GraphResult| -> Vec<String> {
+        graph
+            .warnings
+            .iter()
+            .filter(|warning| warning.code == WarningCode::CoverageIncomplete)
+            .map(|warning| warning.message.clone())
+            .collect()
+    };
+    let full = answer.outcome.as_ref().unwrap();
+    assert_eq!(full.edges.len(), 2);
+    assert_eq!(coverage(full), [warning]);
+    for count in [1, 2] {
+        let prefix = answer.prefix(count).unwrap();
+        assert!(prefix.expanded.contains(&b), "{count}");
+        assert!(prefix.partial, "{count}");
+        assert_eq!(coverage(&prefix), [warning], "{count}");
+    }
+}
+
 #[test]
 fn sequence_without_fresh_bindings_falls_back_to_syntax_with_its_reason() {
     for (mode, reason) in [

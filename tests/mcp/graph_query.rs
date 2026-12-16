@@ -463,6 +463,7 @@ fn default_producers_select_per_language_and_name_conflicts() {
         requested: request(A, false),
         outcome: Ok(r.clone()),
         facts: facts.clone(),
+        gaps: Default::default(),
     };
     let prefix = answer.prefix(1).unwrap();
     assert_eq!(edges(&prefix), edges(&r)[..1]);
@@ -1443,6 +1444,7 @@ fn memo_replay_records_negative_lookups() {
         requested: req.clone(),
         outcome: Ok(full.clone()),
         facts: memo,
+        gaps: Default::default(),
     };
     assert_eq!(full.edges.len(), 5);
     for k in 0..=full.edges.len() {
@@ -2151,6 +2153,7 @@ fn graph_answer(req: GraphRequest, result: GraphResult, facts: GraphFacts) -> Gr
         requested: req,
         outcome: Ok(result),
         facts,
+        gaps: Default::default(),
     }
 }
 

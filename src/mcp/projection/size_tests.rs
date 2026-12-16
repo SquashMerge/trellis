@@ -843,6 +843,7 @@ fn graph(fanout: usize, max_nodes: u64, max_calls: u64) -> crate::graph_query::G
         requested,
         outcome,
         facts,
+        gaps: Default::default(),
     }
 }
 

@@ -504,6 +504,9 @@ pub struct GraphAnswer {
     pub requested: GraphRequest,
     pub outcome: std::result::Result<GraphResult, GraphError>,
     pub facts: GraphFacts,
+    /// #1687: the store probe `outcome` is scoped with, frozen for its prefixes. It is empty
+    /// on the unscoped intermediate, whose reader applies its own probe.
+    pub gaps: SiteGaps,
 }
 
 impl GraphAnswer {
@@ -581,6 +584,8 @@ impl GraphAnswer {
             .as_deref()
             .map(|ids| retained_ids(ids, &retained));
         result.partial |= result.interrupted.is_some();
+        // #1687: a prefix reuses the uncut answer's probe.
+        result.scope_to_sites(&self.gaps);
         Ok(result)
     }
 }
