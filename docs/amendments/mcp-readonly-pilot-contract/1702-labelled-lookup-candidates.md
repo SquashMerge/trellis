@@ -3,7 +3,7 @@
 - **Issue:** [#1702](https://github.com/SquashMerge/trellis/issues/1702)
 - **Owner ruling:** [#1702](https://github.com/SquashMerge/trellis/issues/1702) requests a stable-key label next to each lookup candidate's syntax ID within #1671's text bound, a first candidate for a file-qualified key missing only its impl type, no fuzzy resolution, and (in the [owner's comment](https://github.com/SquashMerge/trellis/issues/1702)) the same labelled candidates for every lookup-taking classic tool.
 - **Date:** 2026-12-14
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-16 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's #1702 request and comment (labelled candidates within #1671's text bound, the type-member candidate, no fuzzy resolution, and the same candidates on the classic lookup tools), as confirmed in Prime's composition review of #1708 (issuecomment-7777906957).
 - **Amends:** [#1639 lookup failures](1639-explore-lookup-failures.md#lookup-failures), [#1671 failure text](1671-lookup-text-module-paths.md#failure-text), [#1671 Rust module paths](1671-lookup-text-module-paths.md#rust-module-paths), [Amendment (#593): stable declaration lookup keys](../../mcp-readonly-pilot-contract.md#amendment-593-stable-declaration-lookup-keys)
 
 `toolVersion` is **69** (previously 68), because lookup failures carry new fields. Tool
@@ -70,4 +70,5 @@ as its first segment, `srv::DestinationMutations`, defined in `src/rejoin.rs`) r
 miss; this amendment does not change which re-exports are followed. It is not `cfg`
 gating. Its suggestion, when the leaf name is close enough, is the defining declaration,
 now labelled with its key (`src/rejoin.rs::DestinationMutations`), which resolves. A
-re-export that #1712 or #1717 follows resolves and is not a miss.
+re-export that #1712 or #1717 follows is handled by their lookup, including their
+cardinality and bounded-chain outcomes; this amendment changes neither.

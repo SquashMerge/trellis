@@ -79,7 +79,7 @@ configuration strictly and waits for the core as an unrestricted lookup does.
 
 *Proposed amendment [#1712: Explore follows Rust `pub use` re-exports](1712-follow-rust-reexports.md#re-exports) follows a module's named `pub` and `pub(crate)` re-exports as the final segment, through the references core's bounded chains.*
 
-*Amended by [#1702: labelled lookup candidates](1702-labelled-lookup-candidates.md#re-exported-module-paths): a re-exported path that #1712 does not follow stays a miss; its suggestion is labelled with the defining key.*
+*Amended by [#1702: labelled lookup candidates](1702-labelled-lookup-candidates.md#re-exported-module-paths): a re-exported path that still returns `not_found` (one that neither #1712 nor #1717 follows) has its suggestion labelled with the defining key; #1712 and #1717 lookup and cardinality are unchanged.*
 
 ## Caller lookup keys
 
