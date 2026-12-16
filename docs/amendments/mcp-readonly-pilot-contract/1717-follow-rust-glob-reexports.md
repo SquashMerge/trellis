@@ -3,7 +3,7 @@
 - **Issue:** [#1717](https://github.com/SquashMerge/trellis/issues/1717)
 - **Owner ruling:** [#1717](https://github.com/SquashMerge/trellis/issues/1717) approves, on 2026-12-15, following Rust glob re-exports (`pub use a::*;`, `pub(crate)` too) in a module path at lookup time: each glob site records only its source module, a lookup reads the source module on demand within the same 4-hop bound with a typed refusal past it, a named item shadows a glob item, and cardinality stays exact, with `cfg` variants as candidates.
 - **Date:** 2026-12-15
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-16 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's #1717 approval (2026-12-15) and keeps `#[path]`/`cfg_attr(path)` aliasing as the owner's #1165 documented limit, as confirmed in Prime's source review of #1720 (issuecomment-7761952706).
 - **Amends:** [#1712 Not followed](1712-follow-rust-reexports.md#not-followed)
 
 This supersedes #1712's "a glob `pub use a::*;` … is not followed" for the globs below.
