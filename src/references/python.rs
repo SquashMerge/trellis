@@ -1117,6 +1117,7 @@ impl Catalog {
                     residual: None,
                     item: None,
                     reexport: None,
+                    glob_reexport: None,
                 })
             }
             Err(reason) => {

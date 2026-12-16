@@ -27,6 +27,8 @@ pub enum More {
     Offset(usize),
     /// The graph's own bounds (depth, nodes, calls, filters) cut it.
     Bounds,
+    /// #1701: the call deadline cut the graph's expansion; `unexpanded` names what it left.
+    Deadline,
 }
 
 impl More {
@@ -62,6 +64,42 @@ pub struct Sites<'a> {
     /// #1700: where the counted sites start: a standalone page's offset, whose earlier sites
     /// are on earlier pages, so it is not the whole relation; 0 for a whole relation.
     pub offset: usize,
+    /// #1701: a call graph's named unproven sites and unexpanded nodes; `None` elsewhere.
+    pub graph: Option<GraphDetail>,
+}
+
+/// How many unproven groups and unexpanded nodes a call graph's completeness names.
+pub const NAMED: usize = 5;
+
+/// One node of a call graph, as its completeness names it: its syntax ID and, when it has
+/// one, its stable lookup key for a follow-up call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedNode {
+    pub syntax_id: String,
+    pub lookup_key: Option<String>,
+}
+
+/// The unproven sites of one node of a call graph that share one boundary reason: the
+/// sites of its relation (its callers, or its own calls) whose binding does not prove it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnprovenGroup {
+    pub node: NamedNode,
+    pub reason: crate::graph_query::BoundaryReason,
+    pub sites: u64,
+}
+
+/// What a call graph's completeness names (#1701), each list largest first and at most
+/// [`NAMED`] long.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GraphDetail {
+    pub unproven: Vec<UnprovenGroup>,
+    /// The nodes whose relation a deadline left unsearched, and how many there are in all.
+    pub unexpanded: Vec<NamedNode>,
+    pub unexpanded_nodes: u64,
+}
+
+fn named(node: &NamedNode) -> Value {
+    json!({"syntaxId":node.syntax_id,"lookupKey":node.lookup_key})
 }
 
 const CALLER_LIMITS: [&str; 6] = [
@@ -154,13 +192,22 @@ impl Sites<'_> {
                 More::Bounds => clauses.push(
                     "the graph's depth, node, call or filter bounds cut it (see frontier)".into(),
                 ),
+                More::Deadline => clauses.push(format!(
+                    "the call deadline cut the expansion: {} {} not searched (see unexpanded); ask with a smaller depth, maxNodes or root",
+                    self.graph.as_ref().map_or(0, |graph| graph.unexpanded_nodes),
+                    if self.graph.as_ref().map_or(0, |graph| graph.unexpanded_nodes) == 1 {
+                        "node's relation was"
+                    } else {
+                        "nodes' relations were"
+                    }
+                )),
             }
         }
         let mut note = clauses.join("; ");
         if let Some(first) = note.get_mut(..1) {
             first.make_ascii_uppercase();
         }
-        json!({
+        let mut value = json!({
             "status":if self.complete() {"complete"} else {"partial"},
             "truncated":self.more != More::None,
             "boundSites":self.bound,
@@ -171,7 +218,22 @@ impl Sites<'_> {
                 .collect::<Vec<_>>(),
             "limits":limits,
             "note":format!("{note}. {unseen}"),
-        })
+        });
+        if let Some(graph) = &self.graph {
+            value["unproven"] = graph
+                .unproven
+                .iter()
+                .map(|group| {
+                    let mut entry = named(&group.node);
+                    entry["reason"] = json!(group.reason);
+                    entry["sites"] = json!(group.sites);
+                    entry
+                })
+                .collect();
+            value["unexpanded"] = graph.unexpanded.iter().map(named).collect();
+            value["unexpandedNodes"] = json!(graph.unexpanded_nodes);
+        }
+        value
     }
 
     /// The scoped `coverageIncomplete` warning (warnings-v1): present only when unmeasured
