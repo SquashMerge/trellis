@@ -51,6 +51,7 @@ unchanged.
   #1376 253,952-byte frame budget still bounds the full catalog, and the 262,144-byte
   `CATALOG_BYTES` cap is unchanged.
   *Amended by [#989: ranked callable metrics](989-ranked-callable-metrics.md): the opt-in full catalog is bounded by `CATALOG_BYTES`, not the 253,952-byte budget; default budgets are unchanged.*
+  *Amended by [#1725: a 512 KiB catalog cap with a named full-catalog headroom](1725-catalog-cap.md): `CATALOG_BYTES` is 524,288 bytes, and the full catalog keeps a 16,384-byte headroom under it.*
 - **Sizes.** The default catalog is 43,317 bytes, against 245,607 for the full one (compact
   JSON); its output schemas are 12,130 bytes against 214,420. The modern `tools/list` frame
   with the largest request ID is 43,690 bytes by default (legacy 43,633), and 245,980 (legacy

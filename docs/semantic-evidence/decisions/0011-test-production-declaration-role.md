@@ -14,6 +14,7 @@
 6. #24 returns `role` on find `Symbol` and the declaration result, as a required `test | production` value distinct from #22 evidence `Role`. Keep the catalog under 256 KiB and passing its 16 KiB headroom test. #167 outgoing hints use stored caller and candidate declaration roles: omit a test candidate for a production caller, including inline Rust test declarations. The path predicate is only a producer classification rule, not an outgoing-hint read rule. `NativeCandidate` gains no field.
 
    *Amended by [#1376: `trellis_rules_for`, and a 253,952-byte catalog budget](../../amendments/mcp-readonly-pilot-contract/1376-rules-for.md): the headroom test keeps 8 KiB under the 256 KiB cap.*
+   *Amended by [#1725: a 512 KiB catalog cap with a named full-catalog headroom](../../amendments/mcp-readonly-pilot-contract/1725-catalog-cap.md): the catalog cap is 512 KiB, and the full catalog keeps a 16 KiB headroom under it.*
 
 7. Implement this ruling through the #168 Factory run. The documentation slice records the contract; producer, index, MCP, catalog, semantic fixtures and verification follow in later slices.
 

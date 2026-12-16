@@ -421,7 +421,7 @@ mod tests {
             }
         }
     }
-    /// The opt-in full catalog must fit the unchanged transport cap in both protocols.
+    /// The opt-in full catalog must fit the transport cap in both protocols.
     #[test]
     fn full_catalog_frames_fit_transport_cap() {
         for modern in [false, true] {
@@ -430,6 +430,23 @@ mod tests {
                 wire.len() <= CATALOG_BYTES,
                 "full tools/list frame (modern={modern}) is {} bytes; the catalog cap is {CATALOG_BYTES}",
                 wire.len(),
+            );
+        }
+    }
+    /// #1725 (owner ruling 2026-12-16): the opt-in full catalog keeps a named 16 KiB of
+    /// headroom under `CATALOG_BYTES`, so growth fails here before it reaches the cap.
+    #[test]
+    fn full_catalog_keeps_16_kib_headroom_under_catalog_cap() {
+        const HEADROOM: usize = 16 * 1024;
+        for modern in [false, true] {
+            let wire = largest_frame(modern, OutputSchemas::Full, ToolSet::All);
+            assert!(
+                wire.len() <= CATALOG_BYTES - HEADROOM,
+                "catalog headroom ran out: the full tools/list frame (modern={modern}) is {} \
+                 bytes, over the {}-byte line ({CATALOG_BYTES}-byte cap minus {HEADROOM} bytes \
+                 of headroom); raising the cap or the line needs an owner ruling (#1725)",
+                wire.len(),
+                CATALOG_BYTES - HEADROOM,
             );
         }
     }
@@ -450,7 +467,7 @@ mod tests {
     /// context, output schema included. Each default entry (name, description, annotations,
     /// input schema and envelope) is at most 4 KiB. `trellis_rules_explain` gets 6 KiB: its
     /// input schema, which #1590 leaves unchanged, is 3,966 bytes on its own. The default
-    /// frame is at most 64 KiB, a quarter of the unchanged 262,144-byte `CATALOG_BYTES`.
+    /// frame is at most 64 KiB, an eighth of the 524,288-byte `CATALOG_BYTES` (#1725).
     #[test]
     fn advertised_entries_keep_the_per_entry_budget() {
         const ENTRY: usize = 4_096;
@@ -477,7 +494,7 @@ mod tests {
                 wire.len()
             );
         }
-        assert_eq!(CATALOG_BYTES, 262_144);
+        assert_eq!(CATALOG_BYTES, 524_288);
     }
 
     #[test]
