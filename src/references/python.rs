@@ -1116,6 +1116,7 @@ impl Catalog {
                     proof: layout.proof,
                     residual: None,
                     item: None,
+                    reexport: None,
                 })
             }
             Err(reason) => {

@@ -446,6 +446,17 @@ impl ArchitectureContext {
         self.core.rust_crates().module_path_keys(path, check)
     }
 
+    /// The declarations the derived keys of a Rust module path name through `pub use`
+    /// re-exports (#1712), by document and syntax ID, the alias declarations they stand
+    /// for, and whether one of those re-exports is past the resolver's chain bound.
+    pub(crate) fn rust_reexported(
+        &self,
+        keys: &BTreeMap<String, BTreeSet<String>>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<crate::references::RustReexports> {
+        self.core.rust_reexports(keys, check)
+    }
+
     /// Complete outgoing M∩S and incoming S→M projections. Exact native source membership
     /// is supplied by the admitted reader; it never changes the destination map.
     pub fn references(

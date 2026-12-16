@@ -9,7 +9,7 @@ use crate::graph_query::GraphDirection;
 use crate::mcp::{architecture, readers::ReadCx};
 use crate::native_records::DocumentKey;
 use crate::store::mcp_read::{McpDeclaration, McpDeclarationWithLines, McpReferenceScope};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -108,15 +108,30 @@ fn resolve(
 ) -> Result<Vec<Target>> {
     let mut targets = Vec::new();
     let wanted = |name| kind.is_none_or(|kind| kind == name);
+    // A `pub use` re-export the module path names whose chain passed the resolver's bound.
+    let mut bounded = false;
+    // The `use a::B as C` alias declarations a proved re-export stands for.
+    let mut aliases = BTreeMap::new();
     if wanted("symbol") {
-        // Keep all literal matches, plus the proved module-path and associated-item matches.
+        // Keep all literal matches, plus the proved module-path, associated-item and
+        // re-export matches.
         let (keys, associated) = match rust_module_path(literal) {
             Some(path) => {
                 let context = context.context("store_unavailable: architecture context absent")?;
-                (
-                    context.rust_module_path_keys(path, &mut *check)?,
-                    context.rust_associated_items(response, path, literal != path, check)?,
-                )
+                let keys = context.rust_module_path_keys(path, &mut *check)?;
+                let mut associated =
+                    context.rust_associated_items(response, path, literal != path, check)?;
+                // #1712: a derived key a module's `pub use` binds names the declarations
+                // its import proved, by document and syntax ID like an associated item, in
+                // place of the alias declaration of a renaming import.
+                let reexported = context.rust_reexported(&keys, &mut *check)?;
+                bounded = reexported.bounded;
+                aliases = reexported.aliases;
+                for (document, ids) in reexported.declarations {
+                    check()?;
+                    associated.entry(document).or_default().extend(ids);
+                }
+                (keys, associated)
             }
             None => Default::default(),
         };
@@ -125,7 +140,11 @@ fn resolve(
         for found in found.symbols {
             check()?;
             let declaration = found.symbol.declaration;
-            if !seen.insert((declaration.document.clone(), declaration.syntax_id.clone())) {
+            if !seen.insert((declaration.document.clone(), declaration.syntax_id.clone()))
+                || aliases
+                    .get(&*declaration.document)
+                    .is_some_and(|ids: &BTreeSet<String>| ids.contains(&*declaration.syntax_id))
+            {
                 continue;
             }
             let key = found
@@ -284,6 +303,12 @@ fn resolve(
             serde_json::to_string(&value["identity"]).expect("JSON identity"),
         )
     });
+    // A chain past its bound could name what the lookup would otherwise miss; it never
+    // overrides a target found by other means (#1712).
+    ensure!(
+        !bounded || !targets.is_empty(),
+        "bounded_work: Explore Rust re-export chain"
+    );
     Ok(targets)
 }
 

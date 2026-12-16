@@ -431,6 +431,7 @@ mod tests {
                     proof: BTreeSet::from([1]),
                     residual: Some("reason"),
                     item: None,
+                    reexport: None,
                 },
             )]),
         }
