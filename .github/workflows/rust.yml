@@ -12,15 +12,20 @@ on:
   pull_request:
 permissions:
   contents: read
-# A new push to a pull request cancels that pull request's older run (#1691), and
-# a new main tip cancels the older main runs: only the newest main commit needs
-# a result, and the one self-hosted macOS runner shouldn't spend hours on a
-# superseded one. Every other run (feature-*, qualify/**) gets a group of its
-# own, its run id, so it is never cancelled, and never replaced while pending by
-# a newer run: each qualifier must finish.
+# Concurrency cancels on group admission: a run that joins a group cancels the
+# group's in-progress run and replaces its pending one. A new push to a pull
+# request cancels that pull request's older run (#1691). The first attempt of a
+# main push shares one group too, so a newer main run cancels an older one still
+# in progress: only the newest main push needs a result, and the one self-hosted
+# macOS runner shouldn't spend hours on a superseded one. A rerun of a main run
+# (run_attempt above 1; the context gives it as a string, and == 1 compares it
+# as a number) gets its run id's group instead, so it never cancels the current
+# main run and is never cancelled. Every other run (feature-*, qualify/**) gets a
+# group of its own, its run id, so it is never cancelled, and never replaced
+# while pending by a newer run: each qualifier must finish.
 concurrency:
-  group: rust-${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
+  group: rust-${{ (github.event_name == 'pull_request' || (github.ref == 'refs/heads/main' && github.run_attempt == 1)) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.ref == 'refs/heads/main' && github.run_attempt == 1) }}
 jobs:
   # verify's lanes run as separate jobs, so the slowest lane, not their sum on
   # one runner, sets the wall time. Every lane runs on both platforms; locally,
