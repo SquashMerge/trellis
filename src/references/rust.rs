@@ -27,6 +27,8 @@ struct ExportTrace {
 struct ExportMemo {
     names: std::sync::Arc<Names>,
     consulted: Route,
+    /// Its computation stopped at [`FOLLOW`] somewhere (#1712), reported again on a hit.
+    cut: bool,
 }
 #[derive(Clone)]
 struct ScopeIndex {
@@ -107,6 +109,13 @@ struct Names {
     names: BTreeMap<Name, Bucket>,
     unknown_set: bool,
 }
+/// What a glob's path names, as its expansion read it (#1717): the one module, if any, and
+/// whether it is unproved, and whether the walk stopped at [`FOLLOW`].
+#[derive(Default)]
+struct StarSource {
+    module: Option<(usize, bool)>,
+    cut: bool,
+}
 #[derive(Clone)]
 struct Import {
     start: usize,
@@ -120,6 +129,8 @@ struct Import {
     /// `pub(crate)`: visible in its own crate only.
     crate_only: bool,
     uncertain: bool,
+    /// Uncertain only through the `use` item's own outer `#[cfg(..)]` attributes (#1717).
+    conditional: bool,
 }
 /// A scope's imports in source order. Named imports are also indexed by binding name and star
 /// imports listed, so a name lookup reads only the imports that can bind it (#894).
@@ -162,6 +173,9 @@ struct Binding {
     /// visible in, read from the item's own module (#1209).
     restricted: Option<Vec<String>>,
     uncertain: bool,
+    /// Uncertain only through the item's own outer `#[cfg(..)]` attributes (#1717): not a
+    /// `#[cfg_attr(..)]`, which could give a `mod` another file, or anything else.
+    conditional: bool,
     /// An `extern crate name;` that keeps the crate's own name (#1166).
     own_crate: bool,
 }
@@ -270,6 +284,9 @@ pub(super) struct RustExecution {
     /// `import_target`'s answers, by the import's scope and start and the imports followed
     /// (#1270).
     import_targets: BTreeMap<(usize, usize, usize), Option<ExternalPath>>,
+    /// How many lookups stopped at [`FOLLOW`] (#1712): a re-export whose chain is unknown
+    /// after a cut is past the chain bound, not otherwise unproved.
+    follow_cuts: usize,
     pub(super) work: Work,
 }
 
@@ -351,6 +368,7 @@ impl RustExecution {
             glob: None,
             imported: None,
             import_targets: BTreeMap::new(),
+            follow_cuts: 0,
             work,
         }
     }
@@ -923,11 +941,13 @@ impl RustResolver<'_> {
             };
             let Pending {
                 uncertain,
+                unconditional,
                 custom_path: item_custom,
                 known,
                 ..
             } = std::mem::take(&mut pending);
             let mut item_uncertain = uncertain || scope_uncertain;
+            let mut item_conditional = uncertain && !unconditional && !scope_uncertain;
             // A known attribute macro keeps the scope transparent only on an item its
             // expansion is read for, and only until its proof fails after the scan.
             let mut proof = None;
@@ -942,6 +962,7 @@ impl RustResolver<'_> {
                 } else {
                     self.scopes[scope].opaque = true;
                     item_uncertain = true;
+                    item_conditional = false;
                 }
             }
             let item = Item {
@@ -950,6 +971,7 @@ impl RustResolver<'_> {
                 scope,
                 child,
                 item_uncertain,
+                item_conditional,
                 item_custom,
             };
             if child.kind() == "extern_crate_declaration" {
@@ -1094,6 +1116,7 @@ impl RustResolver<'_> {
                             crate_only: false,
                             restricted: None,
                             uncertain: true,
+                            conditional: false,
                             own_crate: false,
                         });
                 }
@@ -1209,11 +1232,11 @@ impl RustResolver<'_> {
         self.shadows.decl_macro |= inner && spells_identifier(&attribute, "decl_macro");
         if attribute.starts_with("#![cfg(") || attribute.starts_with("#![cfg_attr(") {
             *scope_uncertain = true;
-        } else if attribute.starts_with("#[cfg(")
-            || attribute.starts_with("#[cfg_attr(")
-            || attribute == "#[test]"
-        {
+        } else if attribute.starts_with("#[cfg(") {
             pending.uncertain = true;
+        } else if attribute.starts_with("#[cfg_attr(") || attribute == "#[test]" {
+            pending.uncertain = true;
+            pending.unconditional = true;
         } else if attribute.starts_with("#[path=") {
             pending.custom_path = true;
         } else if !inner && attribute.starts_with("#[derive(") {
@@ -1231,6 +1254,7 @@ impl RustResolver<'_> {
             // function, which then exists in test builds only, as under `#[test]`.
             if matches!(known, KnownMacro::Tokio { test: true, .. }) {
                 pending.uncertain = true;
+                pending.unconditional = true;
             }
             pending.known.push(known);
         } else if !(INERT_ATTRIBUTES.contains(&name)
@@ -1243,6 +1267,7 @@ impl RustResolver<'_> {
                 *scope_uncertain = true;
             } else {
                 pending.uncertain = true;
+                pending.unconditional = true;
             }
         }
     }
@@ -1332,6 +1357,7 @@ impl RustResolver<'_> {
                             .and_then(|bindings| bindings.get_mut(at))
                         {
                             binding.uncertain = true;
+                            binding.conditional = false;
                         }
                     }
                 }
@@ -1716,6 +1742,7 @@ impl RustResolver<'_> {
                     crate_only: false,
                     restricted: None,
                     uncertain: true,
+                    conditional: false,
                     own_crate: child.child_by_field_name("alias").is_none(),
                 });
         }
@@ -1731,6 +1758,7 @@ impl RustResolver<'_> {
             scope,
             child,
             item_uncertain,
+            item_conditional,
             ..
         } = item;
         let public = visibility(doc, child).is_some();
@@ -1747,7 +1775,8 @@ impl RustResolver<'_> {
             )?;
             // Indexed once here; a name lookup then reads only its matches (#894).
             self.charge(imports.len(), check)?;
-            for import in imports {
+            for mut import in imports {
+                import.conditional = item_conditional && !restricted;
                 self.scopes[scope].imports.push(import);
             }
             // A skipped import could bind any name, so nothing here is proved absent.
@@ -1771,7 +1800,9 @@ impl RustResolver<'_> {
             scope,
             child,
             item_uncertain,
+            item_conditional,
             item_custom,
+            ..
         } = item;
         let name = plain_name(doc, name);
         let declaration = declarations
@@ -1797,6 +1828,7 @@ impl RustResolver<'_> {
             .filter(|v| *v != "pub" && !crate_only)
             .map(restriction_path);
         let unread = restricted.as_ref().is_some_and(Option::is_none);
+        let test = declaration.is_some_and(|d| d.role == DeclarationRole::Test);
         for &namespace in namespaces {
             self.step(check)?;
             self.scopes[scope]
@@ -1808,10 +1840,8 @@ impl RustResolver<'_> {
                     public,
                     crate_only,
                     restricted: restricted.clone().flatten(),
-                    uncertain: item_uncertain
-                        || unread
-                        || item_custom
-                        || declaration.is_some_and(|d| d.role == DeclarationRole::Test),
+                    uncertain: item_uncertain || unread || item_custom || test,
+                    conditional: item_conditional && !unread && !item_custom && !test,
                     own_crate: false,
                 });
         }
@@ -1944,6 +1974,7 @@ impl RustResolver<'_> {
                                 crate_only: false,
                                 restricted: None,
                                 uncertain: true,
+                                conditional: false,
                                 own_crate: false,
                             });
                     }
@@ -2032,6 +2063,7 @@ impl RustResolver<'_> {
         self.step(check)?;
         let mut result = Names::default();
         if depth > FOLLOW {
+            self.execution.follow_cuts += 1;
             result.unknown_set = true;
             return Ok(result);
         }
@@ -2355,6 +2387,9 @@ impl RustResolver<'_> {
     ) -> Result<Names> {
         self.step(check)?;
         if depth > FOLLOW || path.is_empty() || self.root(scope).is_none() {
+            if depth > FOLLOW {
+                self.execution.follow_cuts += 1;
+            }
             return Ok(Names {
                 unknown_set: true,
                 ..Names::default()
@@ -2717,6 +2752,7 @@ impl RustResolver<'_> {
         names
     }
     #[allow(clippy::too_many_arguments)] // Select a spelling without copying the full export set.
+    #[allow(clippy::too_many_arguments)] // `expand` with no source wanted.
     fn expand(
         &mut self,
         scope: usize,
@@ -2727,8 +2763,37 @@ impl RustResolver<'_> {
         spelling: Option<&str>,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Names> {
+        let mut source = StarSource::default();
+        self.expand_from(
+            scope,
+            import,
+            depth,
+            route,
+            context,
+            spelling,
+            &mut source,
+            check,
+        )
+    }
+    /// [`Self::expand`], also giving what the glob's path names in `source` (#1717): what
+    /// the glob's own resolution already reads, with no further work.
+    #[allow(clippy::too_many_arguments)] // `expand`'s inputs and the source it reads.
+    fn expand_from(
+        &mut self,
+        scope: usize,
+        import: &Import,
+        depth: usize,
+        route: &mut Route,
+        context: ResolveContext<'_, '_>,
+        spelling: Option<&str>,
+        source: &mut StarSource,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Names> {
         self.step(check)?;
         if import.uncertain || import.global || depth > FOLLOW {
+            if depth > FOLLOW {
+                self.execution.follow_cuts += 1;
+            }
             return Ok(Names {
                 unknown_set: true,
                 ..Names::default()
@@ -2736,6 +2801,7 @@ impl RustResolver<'_> {
         }
         // The glob's path resolves in its defining crate; the caller's context still filters
         // the names the target exports.
+        let cuts = self.execution.follow_cuts;
         let target = self.path(
             scope,
             &import.path,
@@ -2748,6 +2814,7 @@ impl RustResolver<'_> {
             },
             check,
         )?;
+        source.cut = self.execution.follow_cuts > cuts;
         let mut modules = Vec::new();
         let mut unknown = target.unknown_set;
         for ((namespace, _), bucket) in target.names {
@@ -2770,6 +2837,7 @@ impl RustResolver<'_> {
             });
         }
         let (module, mut proof, depth) = modules.pop().expect("one module");
+        source.module = Some((module, unknown));
         proof.insert(self.scopes[module].document);
         let exported = self.exports(module, depth, route, context, check)?;
         let mut result = self.copy_names(&exported, spelling, check)?;
@@ -2882,6 +2950,7 @@ impl RustResolver<'_> {
     ) -> Result<std::sync::Arc<Names>> {
         self.step(check)?;
         if depth > FOLLOW {
+            self.execution.follow_cuts += 1;
             return Ok(std::sync::Arc::new(Names {
                 unknown_set: true,
                 ..Names::default()
@@ -2893,6 +2962,7 @@ impl RustResolver<'_> {
         if let Some(memo) = self.execution.export_memo.get(&key).cloned() {
             self.charge(memo.consulted.len(), check)?;
             if memo.consulted.is_disjoint(route) {
+                self.execution.follow_cuts += usize::from(memo.cut);
                 for consulted in &memo.consulted {
                     self.charge(self.execution.export_traces.len(), check)?;
                     for trace in &mut self.execution.export_traces {
@@ -2903,6 +2973,7 @@ impl RustResolver<'_> {
             }
         }
         self.execution.export_traces.push(ExportTrace::default());
+        let cuts = self.execution.follow_cuts;
         let route_key = (module, "*".to_owned());
         let already_visiting = route.contains(&route_key);
         let resolved = (|| {
@@ -2927,6 +2998,7 @@ impl RustResolver<'_> {
                 std::sync::Arc::new(ExportMemo {
                     names: names.clone(),
                     consulted: trace.consulted,
+                    cut: self.execution.follow_cuts > cuts,
                 }),
             );
         }
@@ -3397,12 +3469,20 @@ impl RustResolver<'_> {
         let mut route = BTreeSet::new();
         let mut shadowed = false;
         let mut unused = false;
+        let mut reexport = None;
+        let mut glob = None;
         let names = if let Some(import) = &import {
             if import.uncertain {
-                return Ok(SiteResolution::unknown("rust_conditional_export"));
+                let mut result = SiteResolution::unknown("rust_conditional_export");
+                if import.conditional {
+                    let modules = self.conditional_glob_modules(scope, import, check)?;
+                    result.glob_reexport = self.glob_site(scope, import, modules, check)?;
+                }
+                return Ok(result);
             }
             if import.star {
-                self.star_names(
+                let mut source = StarSource::default();
+                let names = self.star_names(
                     document,
                     scope,
                     import,
@@ -3411,10 +3491,25 @@ impl RustResolver<'_> {
                     context,
                     &mut shadowed,
                     &mut unused,
+                    &mut source,
                     check,
-                )?
+                )?;
+                let resolution = match source {
+                    StarSource {
+                        module: Some((module, false)),
+                        ..
+                    } => GlobResolution::Modules(BTreeSet::from([module])),
+                    StarSource { cut: true, .. } => GlobResolution::Bounded,
+                    _ => GlobResolution::Unproved,
+                };
+                glob = self.glob_site(scope, import, resolution, check)?;
+                names
             } else {
-                self.path(scope, &import.path, true, 1, &mut route, context, check)?
+                let cuts = self.execution.follow_cuts;
+                let names = self.path(scope, &import.path, true, 1, &mut route, context, check)?;
+                let cut = self.execution.follow_cuts > cuts;
+                reexport = self.reexport_site(document, scope, import, &names, cut);
+                names
             }
         } else {
             match &path {
@@ -3423,6 +3518,8 @@ impl RustResolver<'_> {
             }
         };
         let mut result = self.publish_names(site, &import, names, shadowed, unused, check)?;
+        result.reexport = reexport;
+        result.glob_reexport = glob;
         // #1270: a path the resolver could not settle may reach a package through a glob, a
         // macro's expansion or a re-export; it stays unknown, under that named reason.
         if result.targets.is_empty()
@@ -3438,6 +3535,236 @@ impl RustResolver<'_> {
             }
         }
         Ok(result)
+    }
+    /// The document of a module's own scope and the inline modules from its file down to it
+    /// (#1712), so `<document path>::<those>::Name` is the key of its item `Name`. `None`
+    /// for any other scope: a block, or an inline module some block holds, which no path
+    /// reaches.
+    fn module_key(&self, scope: usize) -> Option<(usize, Vec<String>)> {
+        let document = self.scopes[scope].document;
+        // A file's scope has its parent module's as its parent, so the walk stops there.
+        let file = *self.files.get(&document)?;
+        let mut suffix = Vec::new();
+        let mut current = scope;
+        while current != file {
+            let here = &self.scopes[current];
+            if here.module != current {
+                return None;
+            }
+            // An inline module's directory is its parent's, then its own name.
+            suffix.push(here.directory.rsplit('/').next()?.to_owned());
+            current = here.parent?;
+        }
+        suffix.reverse();
+        Some((document, suffix))
+    }
+    /// A module's `pub` or `pub(crate)` glob re-export (#1717): its module's key below its
+    /// file, the names that module binds without a declaration of its own (its named
+    /// imports, of any visibility, and bindings such as `extern crate`), which shadow any
+    /// glob's, and the glob's source modules, as keys below their files. `None` for any
+    /// other import, and for one outside a module's own scope. A module a macro call or a
+    /// cut walk leaves open could bind any name, so its globs are unproved; so is a source
+    /// in another crate.
+    fn glob_site(
+        &mut self,
+        scope: usize,
+        import: &Import,
+        resolution: GlobResolution<usize>,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Option<GlobSite>> {
+        if !import.public || !import.star || import.global {
+            return Ok(None);
+        }
+        let Some((_, suffix)) = self.module_key(scope) else {
+            return Ok(None);
+        };
+        let here = &self.scopes[scope];
+        let resolution = match resolution {
+            // An open module's globs are not followed, whatever their source (#1717).
+            _ if here.opaque || here.cut => GlobResolution::Unproved,
+            GlobResolution::Modules(modules) => {
+                let root = self.root(scope);
+                let mut keys = BTreeSet::new();
+                for module in modules {
+                    self.step(check)?;
+                    // `pub use self::*` names its own module: nothing to follow.
+                    if module == self.scopes[scope].module {
+                        continue;
+                    }
+                    match self.module_key(module) {
+                        Some((document, suffix)) if self.root(module) == root => {
+                            keys.insert((document, suffix.join("::")));
+                        }
+                        _ => {
+                            keys.clear();
+                            break;
+                        }
+                    }
+                }
+                if keys.is_empty() {
+                    GlobResolution::Unproved
+                } else {
+                    GlobResolution::Modules(keys)
+                }
+            }
+            GlobResolution::Bounded => GlobResolution::Bounded,
+            GlobResolution::Unproved => GlobResolution::Unproved,
+        };
+        let mut named = BTreeSet::new();
+        if !matches!(resolution, GlobResolution::Unproved) {
+            let count = self.scopes[scope].imports.named.len() + self.scopes[scope].explicit.len();
+            self.charge(count, check)?;
+            let here = &self.scopes[scope];
+            named.extend(here.imports.named.keys().cloned());
+            named.extend(
+                here.explicit
+                    .iter()
+                    .filter(|(_, bindings)| bindings.iter().any(|b| b.candidate.is_none()))
+                    .map(|((_, name), _)| name.clone()),
+            );
+        }
+        Ok(Some(GlobSite {
+            suffix: suffix.join("::"),
+            named,
+            resolution,
+        }))
+    }
+    /// The modules a `#[cfg(..)]`-gated glob's path names, each `cfg` variant one (#1717):
+    /// the one place the resolver reads through `cfg`. The path is `self`, `super`, `crate`
+    /// or, in a crate proved to be of edition 2018 or later, a name in the glob's own
+    /// module, then names each of which every scope on the way binds in the type namespace
+    /// only by linked `mod` items, whatever their `cfg` but with no other attribute that
+    /// makes them uncertain, such as a `#[cfg_attr(..)]`: no named import of it, and no
+    /// macro call or cut walk that could bind it.
+    fn conditional_glob_modules(
+        &mut self,
+        scope: usize,
+        import: &Import,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<GlobResolution<usize>> {
+        let unproved = Ok(GlobResolution::Unproved);
+        if !import.star || !import.public || import.global || import.path.is_empty() {
+            return unproved;
+        }
+        let Some(root) = self.root(scope) else {
+            return unproved;
+        };
+        let module = self.scopes[scope].module;
+        let mut index = 1;
+        let start = match import.path[0].as_str() {
+            "crate" => root,
+            "self" => module,
+            "super" => {
+                let mut current = module;
+                index = 0;
+                while import.path.get(index).is_some_and(|s| s == "super") {
+                    self.step(check)?;
+                    let Some(parent) = self.parent_module(current) else {
+                        return unproved;
+                    };
+                    current = parent;
+                    index += 1;
+                }
+                current
+            }
+            _ if self.uniform.contains(&root) => {
+                index = 0;
+                module
+            }
+            _ => return unproved,
+        };
+        let mut current = BTreeSet::from([start]);
+        for segment in &import.path[index..] {
+            let mut next = BTreeSet::new();
+            for &at in &current {
+                self.step(check)?;
+                let here = &self.scopes[at];
+                if here.opaque || here.cut || here.imports.named(segment).next().is_some() {
+                    return unproved;
+                }
+                let Some(bindings) = here.explicit.get(&(TYPE, segment.clone())) else {
+                    return unproved;
+                };
+                // Only `cfg` may make the `mod` uncertain: a `#[cfg_attr(..)]` could give it
+                // another file than the one it is linked to, so it is not reached.
+                let modules: Vec<_> = bindings
+                    .iter()
+                    .map(|binding| {
+                        (!binding.uncertain || binding.conditional)
+                            .then(|| binding.candidate.as_ref().and_then(|c| c.module))
+                            .flatten()
+                    })
+                    .collect();
+                self.charge(modules.len(), check)?;
+                for module in modules {
+                    match module {
+                        Some(module) => {
+                            next.insert(module);
+                        }
+                        None => return unproved,
+                    }
+                }
+            }
+            current = next;
+        }
+        Ok(GlobResolution::Modules(current))
+    }
+    /// What a module's named `pub` or `pub(crate)` import re-exports (#1712), from the names
+    /// its own path resolved to, `cut` when that walk stopped at [`FOLLOW`]. `None` for any
+    /// other import, and for one outside a module's own scope: in a block, or in an inline
+    /// module some block holds, no path reaches it. The key it spells below its file is the
+    /// inline modules from the file down, then the name it binds (its alias, if any).
+    fn reexport_site(
+        &self,
+        document: usize,
+        scope: usize,
+        import: &Import,
+        names: &Names,
+        cut: bool,
+    ) -> Option<ReexportSite> {
+        if !import.public || import.star || import.uncertain || import.global {
+            return None;
+        }
+        let (own, mut suffix) = self.module_key(scope)?;
+        if own != document {
+            return None;
+        }
+        suffix.push(import.binding_name()?.to_owned());
+        let unknown = names.unknown_set || names.names.values().any(|bucket| bucket.unknown);
+        let resolution = if unknown {
+            if cut {
+                ReexportResolution::Bounded
+            } else {
+                ReexportResolution::Unproved
+            }
+        } else {
+            let root = self.root(scope);
+            let mut declarations = BTreeSet::new();
+            let mut foreign = false;
+            for candidate in names
+                .names
+                .values()
+                .flat_map(|bucket| bucket.candidates.values())
+            {
+                let target = &candidate.declaration;
+                foreign |= self
+                    .files
+                    .get(&target.document)
+                    .and_then(|&file| self.root(file))
+                    != root;
+                declarations.insert((target.document, target.sid.clone()));
+            }
+            if foreign || declarations.is_empty() {
+                ReexportResolution::Unproved
+            } else {
+                ReexportResolution::Proved(declarations)
+            }
+        };
+        Some(ReexportSite {
+            suffix: suffix.join("::"),
+            alias: import.alias.is_some().then_some((import.start, import.end)),
+            resolution,
+        })
     }
     /// The package a path that starts with `::` names (#1270): its first segment read in the
     /// extern prelude alone, where no local name can take its place. Edition 2015 reads such
@@ -4157,10 +4484,11 @@ impl RustResolver<'_> {
         context: ResolveContext<'_, '_>,
         shadowed: &mut bool,
         unused: &mut bool,
+        source: &mut StarSource,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Names> {
         let ResolveContext { docs, .. } = context;
-        let mut own = self.expand(scope, import, 1, route, context, None, check)?;
+        let mut own = self.expand_from(scope, import, 1, route, context, None, source, check)?;
         // A re-exporting glob passes every name on; a private one references only
         // the names its scope spells (#986).
         if !import.public {
@@ -4359,12 +4687,16 @@ struct Item<'a, 'tree> {
     scope: usize,
     child: Node<'tree>,
     item_uncertain: bool,
+    /// The item is uncertain only through its own outer `#[cfg(..)]` attributes (#1717).
+    item_conditional: bool,
     item_custom: bool,
 }
 /// What the attributes read so far say about the next item.
 #[derive(Default)]
 struct Pending {
     uncertain: bool,
+    /// Something but an outer `#[cfg(..)]` made the item uncertain (#1717).
+    unconditional: bool,
     custom_path: bool,
     /// The helper attributes that a derive written earlier on this item registers.
     helpers: BTreeSet<&'static str>,
@@ -4949,6 +5281,7 @@ fn imports(
                     public,
                     crate_only,
                     uncertain,
+                    conditional: false,
                 });
             }
         }
@@ -5263,6 +5596,7 @@ mod cache_tests {
                 crate_only: false,
                 restricted: None,
                 uncertain: false,
+                conditional: false,
                 own_crate: false,
             }],
         );
@@ -5279,6 +5613,7 @@ mod cache_tests {
             public: true,
             crate_only: false,
             uncertain: false,
+            conditional: false,
         }
     }
 
@@ -5482,6 +5817,37 @@ mod cache_tests {
                 assert!(names.names.is_empty());
             }
         }
+    }
+
+    /// #1712: an export set computed past [`FOLLOW`] reports its cut again on a memo hit, so
+    /// whether a re-export chain is past its bound never depends on what resolved first.
+    #[test]
+    fn export_memo_hits_report_the_follow_cut_again() {
+        let packages = external::RustPackages::default();
+        let mut forwarding = scope(0, 0);
+        forwarding.parent = Some(1);
+        forwarding.imports.push(star(&["super"]));
+        let mut origin = scope(1, 1);
+        bind(&mut origin, VALUE, "f", candidate(1, None, &[1]));
+        let (mut semantic, mut execution) = catalog(vec![forwarding, origin]);
+        let mut resolver = semantic.resolver(&mut execution);
+        resolver
+            .file_declarations
+            .insert(1, candidate(1, Some(1), &[1]).declaration);
+        let context = ResolveContext {
+            packages: &packages,
+            docs: &[],
+            waive_external: false,
+            foreign: false,
+        };
+        for expected in [1, 2] {
+            let names = resolver
+                .exports(0, FOLLOW, &mut Route::new(), context, &mut || Ok(()))
+                .unwrap();
+            assert!(names.unknown_set);
+            assert_eq!(resolver.execution.follow_cuts, expected);
+        }
+        assert_eq!(resolver.execution.export_memo.len(), 1);
     }
 
     #[test]

@@ -49,6 +49,6 @@ for(const count of [80,180])test(`indexed ${count}-call cohort uses Pele and mea
  }
  const vendor=readFileSync(resolve(ROOT,"web/vendor/pele-1.10.0-trellis.2.js"));
  const record={count,coldAppMs,firstSelectionMs,os:`${os.platform()} ${os.release()} ${os.arch()}`,cpu:os.cpus()[0]?.model,chromium:await page.evaluate(()=>navigator.userAgent),rawBytes:vendor.length,gzipBytes:gzipSync(vendor).length,pele:stats(result.pele),svgBytes:result.bytes,svgNodes:result.nodes,cspViolations:errors.filter(e=>/Content Security Policy|CSP/.test(e)).length};
- writeFileSync(`/tmp/trellis-232-cost-${count}.json`,JSON.stringify(record,null,2));console.log(JSON.stringify(record));
+ writeFileSync(resolve(os.tmpdir(),`trellis-232-cost-${count}.json`),JSON.stringify(record,null,2));console.log(JSON.stringify(record));
  });
 });
