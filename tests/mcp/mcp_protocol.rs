@@ -21680,6 +21680,78 @@ fn call_graph_budget_child() {
         });
 }
 
+/// #1684 after #1701: a deadline cut leaves admitted nodes unsearched, and only the nodes the
+/// expansion recorded as searched are reference subjects. The admitted, unexpanded branch
+/// gets no reference rows and adds no reference gap document.
+#[test]
+fn call_graph_budget_cut_gives_no_references_to_unexpanded_nodes() {
+    run_hook_child("call_graph_budget_references_child");
+}
+
+#[test]
+#[ignore = "runs only as the child of call_graph_budget_cut_gives_no_references_to_unexpanded_nodes"]
+fn call_graph_budget_references_child() {
+    use crate::{explore_catalog::Checkout, graph_query_store::ReferenceFanout};
+    use trellis::mcp::catalog::ToolSet;
+
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let listener = bind_phase_socket();
+            let ReferenceFanout {
+                temp,
+                identity,
+                topology,
+                entry,
+                branches,
+                ..
+            } = ReferenceFanout::publish();
+            let checkout = Checkout::published(temp, identity, topology).await;
+            let runtime = checkout
+                .registry
+                .lock()
+                .await
+                .runtime(&checkout.identity.root_key)
+                .unwrap();
+            let mut session = checkout.session(ToolSet::Default);
+            let id = session.send(
+                "tools/call",
+                json!({"name":"trellis_call_graph","arguments":{"schemaVersion":1,
+                    "symbolId":entry,"direction":"callees","depth":2,"includeTests":true}}),
+            );
+            // The root is inspected within the budget; the deadline cuts at the branch the
+            // expansion admitted next, before its relation is searched.
+            let mut gate = hold_at_node_hook(&listener);
+            gate.write_all(b"!").unwrap();
+            let mut gate = hold_at_node_hook(&listener);
+            runtime.advance_mcp_clock_for_tests(Duration::from_millis(4000));
+            gate.write_all(b"!").unwrap();
+            let reply = session.reply();
+            assert_eq!(reply["id"], id);
+            tool(&reply, None, true);
+            let envelope = &reply["result"]["structuredContent"];
+            assert_eq!(envelope["truncationReason"], "deadline", "{envelope}");
+            let data = &envelope["data"];
+            let nodes = data["result"]["nodes"].as_array().unwrap();
+            assert_eq!(nodes.len(), 2, "{envelope}");
+            let branch = nodes[1]["declaration"]["syntaxId"].as_str().unwrap();
+            assert!(branches.values().any(|id| id == branch), "{envelope}");
+            assert_eq!(data["completeness"]["unexpandedNodes"], 1, "{envelope}");
+            assert_eq!(
+                data["completeness"]["unexpanded"][0]["syntaxId"], branch,
+                "{envelope}"
+            );
+            assert_eq!(data["references"]["total"], 0, "{envelope}");
+            assert_eq!(data["references"]["items"], json!([]), "{envelope}");
+            assert_eq!(data["references"]["provenance"], json!([]), "{envelope}");
+            assert_eq!(data["referenceCoverage"]["gapDocuments"], 0, "{envelope}");
+            drop(session);
+        });
+}
+
 #[test]
 fn call_graph_cancel_at_node_hook_is_suppressed() {
     run_hook_child("call_graph_cancel_child");

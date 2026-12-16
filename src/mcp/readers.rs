@@ -7,7 +7,7 @@ use super::{
     call_graph_failure, lookup_root, producer_failure, projection, show, tools,
     validated_expected_basis, wire,
 };
-use crate::graph_query::{GraphDirection, Visit};
+use crate::graph_query::GraphDirection;
 use crate::store::mcp_read::McpReferenceScope;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -727,31 +727,18 @@ fn graph_reference_subjects<'a>(
     result: &'a crate::graph_query::GraphResult,
     retained: &BTreeSet<&str>,
 ) -> Vec<&'a crate::native_records::Declaration> {
-    // New visits record admission order and depth, before shortest paths are computed.
-    // Dispatch targets are boundary visits, and a leaf at the depth limit can have no frontier.
-    let mut admitted = BTreeMap::from([(result.request.root_syntax_id.as_str(), 0)]);
-    for edge in &result.edges {
-        if edge.visit != Visit::New {
-            continue;
-        }
-        if let Some(to) = edge.to.as_deref() {
-            let (owner, neighbor) = match result.request.direction {
-                GraphDirection::Callers => (to, edge.from.as_str()),
-                GraphDirection::Callees => (edge.from.as_str(), to),
-            };
-            admitted.insert(neighbor, admitted[owner] + 1);
-        }
-    }
+    // #1701: the expansion records the nodes whose relation it searched below the depth
+    // bound. A deadline cut leaves admitted nodes unsearched, and dispatch targets and leaves
+    // at the depth limit are never searched, so only recorded, still-retained nodes are
+    // reference subjects; admission order and depth do not prove a search.
+    let expanded: BTreeSet<&str> = result.expanded.iter().map(String::as_str).collect();
     result
         .nodes
         .iter()
         .map(|node| &node.declaration)
         .filter(|declaration| {
             let id = declaration.syntax_id.as_str();
-            retained.contains(id)
-                && admitted
-                    .get(id)
-                    .is_some_and(|depth| *depth < result.request.depth)
+            retained.contains(id) && expanded.contains(id)
         })
         .collect()
 }
