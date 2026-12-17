@@ -1,13 +1,13 @@
 # Design: the Strands diagram decider for Sequence and an agent method digest
 
-**Status: proposed design, revised to the owner's answers of 2026-12-16 and to the slice 0
-data that arrived the same day. No product code is in this change.** The contract text it
-needs is listed under [Contract amendments](#contract-amendments); each amendment lands as
+**Status: proposed design, revised to the owner's answers and rulings of 2026-12-16 and to
+the slice 0 data that arrived the same day. No product code is in this change.** The
+contract text it needs is listed under [Contract amendments](#contract-amendments); each amendment lands as
 its own file with the slice that needs it.
 
 ## The owner's rulings (2026-12-16)
 
-1. Trellis uses a locally run, user-supplied model, the **Strands diagram decider 1.0**, for:
+1. Trellis uses a locally run model, the **Strands diagram decider 1.0**, for:
    - goal-based step filtering in Sequence, at three levels (overview, standard, detailed);
    - a compressed "what matters in this method" digest that agents read over MCP.
 2. **The local model replaces the hosted Jev path.** There is no hosted option. The
@@ -37,8 +37,9 @@ draft:
    offered only where Metal is available and it fits the 5 s call deadline.
 6. **Method text convention.** A question for the bundle's author, for slice 0. It is now
    answered: see [Method text and candidates](#method-text-and-candidates).
-7. **Memory.** Aim for Q8_0 (about 2 GB) if it passes the same parity gate, with bf16 as the
-   fallback form, and unload after 10 minutes idle.
+7. **Memory.** Aim for Q8_0 (about 2 GB resident) if it passes the same parity gate, and
+   unload after 10 minutes idle. The later rulings below refine this: Q8_0 converted from
+   BF16 is the one product format, and bf16 is used only in development.
 8. **Licence.** The Apache 2.0 statement at the pinned base revision is a sufficient
    record.
 9. **Expanded callee bodies.** Later; out of scope for now.
@@ -65,6 +66,26 @@ the heads alone also reproduced every probability exactly. **Q8_0 is untested.**
 original BF16 weights (about 9.5 GB, multimodal) exist on the source machine and are not
 copied.
 
+### Later owner rulings: format, install and hosting (2026-12-16)
+
+These supersede the "user-supplied bundle" and "Trellis never downloads weights" parts of
+the first draft, and refine answer 7.
+
+1. **Q8_0 converted from the original BF16 weights** is the product format. SquashMerge
+   does the conversion once. Re-quantizing from the MLX bundle is dropped.
+2. **One version first:** Q8_0 on Candle, for both Metal and CPU. An Apple-Silicon MLX path
+   is considered only if Candle Metal's p95 is too slow, around 1 s or more, as measured in
+   slice 2.
+3. **Install.** The decider is optional. The installer offers it, and the CLI can add or
+   change it later (`trellis decider install`, `enable`, `disable`, `check`). Trellis
+   **downloads** the weights from a SquashMerge-hosted public location, pinned by SHA-256
+   and versioned, into its local data directory.
+4. **Hosting.** GitHub Pages can't hold the weights (100 MB per file, about 1 GB per site).
+   The choice is between GitHub Releases assets (2 GiB per file) and a public object bucket
+   linked from squashmerge.ai. See [Hosting](#hosting).
+5. **Publishing the weights publicly, as is, is fine.** It is not a text-generation model:
+   it scores blocks. See [Publishing the weights](#publishing-the-weights-resolved-by-the-owner).
+
 ## What the bundle is
 
 The bundle is a relocatable directory, `strands-diagram-decider-v1/` (4.6 GB), with a
@@ -90,8 +111,10 @@ It is offline and has no network code.
   170 lines without `transformers`.
 - **Licences.** The bundle's code and checkpoint are labelled Apache 2.0, MLX-LM is MIT,
   and the base model card for `google/gemma-4-E2B-it` states Apache 2.0 (checked
-  2026-12-16). Trellis never distributes, downloads or converts-and-ships the weights; see
-  [Licensing](#licensing).
+  2026-12-16). See [Licensing](#licensing).
+
+The MLX bundle is the **reference**, used for parity work only. Users never need it: they
+install SquashMerge's [Q8_0 artifact](#the-q8_0-artifact).
 
 ### Its contract
 
@@ -311,34 +334,27 @@ Yes. Nothing in it needs Python at inference time.
   carried. So the 20 shared layers run on about 15 rows, not on thousands of tokens. Neither
   reference applies Gemma's 512-token sliding window, and the port follows the references,
   not upstream Gemma.
-- **The weights load directly.** MLX affine 8-bit is a documented layout: four u8 codes per
-  little-endian u32, with bf16 `scales` and `biases` per 64 values, `w = bias + scale·code`.
-  The PyTorch reference dequantizes exactly this way, in f32, and rounds to bf16.
-  - **Embedding tables.** These stay quantized in the memory-mapped safetensors file, and
-    only the rows a request's tokens use are dequantized, as the reference does. Trellis
-    already gathers rows this way for voyage's bf16 token table (#1247).
-  - **Layers.** There are two forms, both converted at load, so nothing converted is ever
-    written or distributed. By owner answer 7, Q8_0 is the aim and bf16 the fallback:
-    - **Q8_0 (the target form).** Requantize the decoder-layer matrices to GGML Q8_0
-      (32-value blocks, symmetric) for Candle's `QMatMul` on CPU and Metal. About 2.0 GB
-      resident for the layers. The embedding tables stay in the file's MLX 8-bit form,
-      memory-mapped and gathered per token; converting them too would bring all matrices
-      to about 4.9 GB. Q8_0 is lossy relative to the MLX codes and **untested**, so it
-      ships only if it passes the same parity gate. There is no GGML type for affine 8-bit
-      with group 64, so the exact MLX quantization can't be kept without a custom kernel. A
-      custom Candle op for MLX affine matmul is possible, but is not proposed unless both
-      forms fail.
-    - **The Q8_0 source.** The bundle's author advises converting Q8_0 directly from the
-      original BF16 weights, to avoid a second lossy conversion. Users have only the MLX
-      bundle, so the product path requantizes from the MLX codes. Slice 2 measures that
-      path. If the BF16 original is copied over, slice 2 also measures a BF16-sourced Q8_0
-      as a diagnostic, to separate double-quantization loss from Q8_0 loss. If only the
-      BF16-sourced form passed, whether users must also supply the 9.5 GB BF16 file would
-      be an owner decision.
-    - **bf16 (the fallback form, built first).** Dequantize to bf16 exactly as the PyTorch
-      reference does, which gives byte-identical weights to that reference. About 3.8 GB
-      resident. It is built first because it separates port errors from quantization
-      error, and it is the shipped form if Q8_0 fails the gate.
+- **The weights.** By the later owner rulings, the product format is **Q8_0 converted once
+  from the original BF16 weights** (about 9.5 GB, multimodal; text tensors only are kept).
+  - **Q8_0.** GGML Q8_0 (32-value blocks, symmetric) for Candle's `QMatMul` on CPU and
+    Metal, read from a GGUF file, which Candle loads directly. The decoder-layer matrices
+    are about 2.0 GB, which is what stays resident. The two embedding tables, also Q8_0, add
+    about 2.9 GB. They stay memory-mapped, and only the rows a request's tokens use are
+    dequantized, as the reference does and as Trellis already does for voyage's token table
+    (#1247). Q8_0 is **untested**: it ships only if it passes the parity gate against the
+    MLX reference.
+  - **The heads were fitted on the MLX 8-bit backbone's hidden states.** A BF16-sourced
+    Q8_0 backbone is a different quantization of the same BF16 weights, so its hidden
+    states differ slightly from those the heads saw. The staged gate measures exactly that
+    drift.
+  - **bf16 from the MLX bundle (development only).** Dequantizing the MLX codes to bf16 as
+    the PyTorch reference does gives byte-identical weights to that reference. Slice 2
+    builds this form first, locally, to separate port errors from quantization error. It
+    is never shipped.
+  - **If Q8_0 fails the gate,** the fallbacks are an owner decision. For example, keep the
+    most sensitive matrices at bf16, or ship bf16 (about 9 GB to download).
+  - There is no GGML type for MLX's affine 8-bit with group 64, so the MLX quantization
+    itself can't be run in Candle without a custom kernel. That is not proposed.
 - **The tokenizer** is a standard `tokenizer.json` (Gemma 4, 262,144 tokens). Trellis already
   uses `tokenizers` 0.23.2; the bundle used 0.23.3. Prompt rendering (`core/prompt.py`) is
   plain string assembly with four control tokens, and the bundle checks their IDs at load;
@@ -374,12 +390,16 @@ shared layers add about 40 GFLOP.
 | Host | Form | Estimate per goal | Basis |
 |---|---|---|---|
 | M2 Max, MLX (bundle) | MLX 8-bit | 0.3–0.47 s p95 | measured |
-| M2 Max, Candle Metal | Q8_0 or bf16 | about 0.5–1.5 s | Candle Metal at 1–3× MLX; to be measured |
-| Linux or macOS CPU, Candle | Q8_0 or bf16 | about 2–8 s | 0.3–1 TFLOP/s effective; to be measured |
+| M2 Max, Candle Metal | Q8_0 | about 0.5–1.5 s | Candle Metal at 1–3× MLX; to be measured |
+| Linux or macOS CPU, Candle | Q8_0 | about 2–8 s | 0.3–1 TFLOP/s effective; to be measured |
 
-Memory for Q8_0 is about 2.0 GB of layer weights (bf16: about 3.8 GB), plus activations and
-the page cache of the embedding rows touched. With the input bounds below, attention needs
-about 0.5 GB at worst, using query-chunked attention.
+Memory for Q8_0 is about 2.0 GB of layer weights, plus activations and the page cache of
+the embedding rows touched. With the input bounds below, attention needs about 0.5 GB at
+worst, using query-chunked attention.
+
+**The MLX question (ruling 2).** If Candle Metal's p95 per goal is around 1 s or more, an
+optional Apple-Silicon MLX path is considered. It would need its own design, since Trellis
+runs no Python in the product. Slice 2 measures and reports p50 and p95.
 
 **Linux and other CPU-only hosts.** CPU works. CUDA is not a Trellis build target, so Linux
 is CPU-only. By owner answer 5, a CPU-only host gets the browser Sequence filter, behind a
@@ -389,7 +409,8 @@ progress state, and not the model digest over MCP.
 
 This follows the owner-ratified voyage rule in shape: per-item bounds plus no regression in
 aggregate. It is a proposal for ratification. It is run on CPU and on Metal, recorded
-separately, for each weight form: bf16 first, then Q8_0, which ships only if it passes.
+separately. The development bf16 form runs it first, to prove the port. The product Q8_0
+form must pass it to ship.
 
 The slice 0 packet makes the gate **staged**. Each stage feeds the Rust code the
 reference's own inputs for that stage, so a failure names the stage that drifted. The
@@ -467,50 +488,132 @@ fallback. If the Rust port fails its gate, the port is fixed.
 
 ## Proposed design
 
-### Configuration and the bundle
+### The Q8_0 artifact
+
+SquashMerge builds one versioned artifact, once, with a committed conversion tool:
+
+- **Input:** the author's original BF16 checkpoint at a pinned commit, plus the release's
+  trained heads and tokenizer.
+- **Contents:**
+  - `backbone.gguf`: the text decoder and both embedding tables in Q8_0, with the
+    unquantized norms and scalars kept as stored;
+  - the tokenizer files;
+  - the active heads: the `original_net` readout and context, `ordinal.npz`, and
+    `decision.json` and `decision_config.json`;
+  - `LICENSE` and `NOTICE`, the latter saying what was converted (text tensors only, Q8_0);
+  - `manifest.json`: the artifact version, the source commit, and each file's size and
+    SHA-256.
+- **Size:** about 4.9 GB, almost all of it `backbone.gguf`.
+- **Version:** `1.0.0-q8_0`, tied to the decider release and the conversion tool version.
+
+The conversion is reproducible: the tool records its inputs' hashes, and running it again
+gives byte-identical output. Smaller forms of the embedding tables (for example, 4-bit)
+could cut the download, but they are a later, measured option.
+
+### Hosting
+
+The artifact is about 4.9 GB, as one file or as `backbone.gguf` plus small files.
+
+- **GitHub Pages:** no. It allows 100 MB per file and about 1 GB per site.
+- **GitHub Releases on a public repository:** possible, but `backbone.gguf` exceeds the
+  2 GiB per-asset limit, so it would ship as three parts that Trellis joins and verifies.
+  - Free, and versioned with release tags.
+  - Downloads are redirected to GitHub's object storage, which serves range requests.
+- **A public object bucket (Cloudflare R2, or S3) behind `models.squashmerge.ai`:**
+  - one object per file, so no splitting;
+  - immutable versioned paths, for example `/strands-decider/1.0.0-q8_0/backbone.gguf`;
+  - range requests for resuming;
+  - R2 charges nothing for egress.
+
+**Recommendation: R2 behind `models.squashmerge.ai`.** The owner's stated preference was
+Releases if the file fits under 2 GiB, else R2. With the embedding tables, the backbone
+doesn't fit. Releases with split parts is the fallback if the owner prefers no new
+infrastructure. Either way, the download URL and the hashes are compiled into Trellis, so
+the host can move without changing what users verify.
+
+### Publishing the weights (resolved by the owner)
+
+The model was fine-tuned partly on private source methods, which raised the question of
+whether public weights could expose that training data. **The owner ruled on 2026-12-16 that
+publishing the weights publicly, as is, is fine.** The owner's reason: it is not a
+text-generation model; Trellis uses it only to score blocks for a goal.
+
+For the record, the backbone's token embedding table also serves as Gemma's output layer
+(tied embeddings), so someone could in principle run the published weights as a generator.
+The ruling covers publishing them as is. Neither retraining nor an authenticated download
+is planned.
+
+### Install, enable and remove
+
+The CLI follows `trellis model install` for the search model (`src/model_management.rs`): a
+pinned descriptor compiled into the binary, a management lock, a staged directory published
+atomically, and nothing executed from the download.
+
+- **`trellis decider install`** downloads the pinned artifact into
+  `<data>/models/strands-diagram-decider/1.0.0-q8_0/`.
+  - **Disk check.** It checks free space on the data volume first: the artifact's size plus
+    a margin of 10% and at least 1 GiB. If there isn't enough it fails `insufficient_disk`,
+    before writing anything.
+  - **Resumable.** It downloads into a staging directory, one `.partial` file per artifact
+    file. A rerun resumes each file with an HTTP range request from its current length,
+    after hashing the bytes already there.
+  - **Bounded.** Each stream is limited to its pinned size. Connect and stall timeouts are
+    the same as search's (15 s and 30 s), and there is no total deadline while it makes
+    progress.
+  - **Verified.** Exact size and SHA-256 must match for every file before the staged
+    directory is renamed into place. A mismatch deletes that file's partial and fails
+    typed; it is never repaired in place.
+  - **Idempotent.** An existing valid install is verified without fetching.
+- **Offline or air-gapped:** `trellis decider install --from <path>` takes the same
+  artifact, as a directory or a tar file obtained elsewhere. The same pins and checks apply,
+  with no network access.
+- **`enable` and `disable`** set `[decider] enabled` in `~/.config/trellis/config.toml`.
+  `install` offers to enable; `remove` disables. Like search's configuration, a change
+  applies at the next daemon start, and the report prints the restart command.
+- **`remove`** renames the installed directory aside, then deletes it, so no reader sees a
+  half-removed install, and it disables the decider. A running daemon may keep the loaded
+  model until it unloads or restarts.
+- **`check`** talks to no daemon:
+  1. it verifies the installed files against the pins;
+  2. it loads the model on the selected backend;
+  3. it scores the release's synthetic smoke goals against their saved values, under the
+     gate's per-block bound;
+  4. it reports the backend, the load time, the peak resident memory and the per-goal
+     latency.
+- **`status`** asks the daemon whether the model is loaded, its idle deadline and its last
+  failure.
+- **The installer.** `trellis install` (agent setup) gains an optional decider step. It
+  shows the download size and free disk space and asks; `--decider` and `--no-decider`
+  answer it without a prompt. Today the installer writes only agent client files, so this
+  is an amendment to its contract. It never runs without consent, and declining leaves the
+  decider off.
+
+**Threat model.** The download is untrusted network content. It is bounded by the pinned
+sizes, verified by hashes compiled into the binary, and only ever loaded as tensors and
+JSON, never executed. That is T00's untrusted-input rule; no signing is needed beyond the
+compiled pins.
+
+### Configuration
 
 ```toml
 # ~/.config/trellis/config.toml
 [decider]
-bundle = "/absolute/path/strands-diagram-decider-v1"   # no default; absent = off
-backend = "auto"                                       # auto | cpu | metal
-weights = "q8_0"                                       # q8_0 | bf16; q8_0 only once it passes the gate
+enabled = true          # written by `trellis decider enable` or `disable`; absent = off
+backend = "auto"        # auto | cpu | metal
 ```
 
-`TRELLIS_DECIDER_BUNDLE` and `TRELLIS_DECIDER_BACKEND` are development overrides, as for
-search. Configuration is daemon-wide and read at startup. The bundle is used in place:
+`TRELLIS_DECIDER_MODEL` (a directory holding an artifact) and `TRELLIS_DECIDER_BACKEND` are
+development overrides, as for search. Configuration is daemon-wide and read at startup.
 
-- Trellis never copies, downloads, installs or converts it to disk.
-- Trellis never executes any file in it.
-
-**Pin.** Trellis pins one release: `RELEASE.json` version `1.0.0`, `head_sha256`
-`cf085e86…`, `backbone_sha256` `5d07a526…`, and the digests of the files it reads:
-
-- `checkpoint/model.safetensors` and `checkpoint/config.json`;
-- `tokenizer.json` and `tokenizer_config.json`;
-- `decision.json` and `decision_config.json`;
-- `calibration.json` and the `original_net`, `control` and `fallback` readouts and contexts;
-- `ordinal.npz`.
-
-A missing file, a different release or a digest mismatch makes the decider unavailable, with
-a typed reason. Hashing the 4.9 GB file takes seconds, so it is done once when the model is
-loaded, not per request.
-
-**`trellis decider check`** is a CLI that talks to no daemon:
-1. It verifies the pin.
-2. It loads the model on the selected backend.
-3. It scores the bundle's synthetic `ordinal-smoke.json` goals.
-4. It compares them with their saved values, under gate 2's per-block bound.
-5. It reports the backend, the weight form, the load time, the peak resident memory and the
-   per-goal latency.
-
-`trellis decider status` asks the daemon whether the model is loaded, its idle deadline and
-the last failure.
+**Pin.** Trellis pins one artifact version: its manifest's per-file sizes and SHA-256
+digests. A missing file, a different version or a digest mismatch makes the decider
+unavailable, with a typed reason. Hashing about 4.9 GB takes seconds, so it is done at
+install, at `check` and once per model load, never per request.
 
 **Typed unavailability.** Every consumer gets one closed reason:
-- `not_configured`;
-- `bundle_missing`;
-- `bundle_unsupported` (release or digest);
+- `not_installed`;
+- `disabled`;
+- `artifact_invalid` (version, size or digest);
 - `backend_unavailable`;
 - `load_failed` (including allocation failure);
 - `loading`;
@@ -562,8 +665,8 @@ service. That makes it one model per host, because there is one daemon per user.
     producer's evidence does;
   - the packet-builder version.
 - **Answer cache.** The full reply for all three levels. It is keyed by the packet key, the
-  goal text's exact bytes, the pinned bundle identity and the runtime form (backend and
-  weights, because probabilities differ slightly between them).
+  goal text's exact bytes, the pinned artifact version and the backend, because probabilities differ
+  slightly between backends.
 
 Both are in-memory LRUs in the service. The packet cache holds 512 packets and the answer
 cache 1,024 answers. Both are disposable and never persisted, matching "trust what Trellis
@@ -673,8 +776,9 @@ Until the generic goal clears that bar, a request without a goal gets the baseli
     for the Sequence and MCP integration tests: filtering, levels, typed unavailability,
     busy, deadline and cache keys.
 - **The opt-in real-model lane.** An ignored test and the parity utility take
-  `TRELLIS_DECIDER_BUNDLE`, as `TRELLIS_PARITY_MODEL_DIR` does for search, and fail when it
-  is missing. They run locally on Metal and CPU under the heavy lock, never in CI.
+  `TRELLIS_DECIDER_MODEL` (the Q8_0 artifact) and, for the development bf16 form, the MLX
+  bundle's path, as `TRELLIS_PARITY_MODEL_DIR` does for search. They fail when either is
+  missing. They run locally on Metal and CPU under the heavy lock, never in CI.
 
 ### Licensing
 
@@ -685,9 +789,13 @@ Until the generic goal clears that bar, a request without a goal gets the baseli
 - **The base model.** The model card for `google/gemma-4-E2B-it` states Apache 2.0 and links
   Google's Gemma 4 licence page. By owner answer 8, that statement at the pinned base
   revision `3e22461f` is a sufficient record.
-- **What ships.** Trellis distributes none of the weights, converted forms included. Its
-  ported code carries the Apache 2.0 attribution header that `qwen3.rs` uses for Candle,
-  naming the bundle's release.
+- **What ships.** SquashMerge distributes a converted derivative: the BF16 fine-tune,
+  converted to text-only Q8_0. Apache 2.0 allows that with the licence, the notices and a
+  statement of the changes, so the artifact carries `LICENSE` and a `NOTICE` that names the
+  conversion. Trellis's ported code carries the Apache 2.0 attribution header that
+  `qwen3.rs` uses for Candle, naming the decider release.
+- **The private training data** is a separate question from the licence. The owner
+  resolved it: [publish as is](#publishing-the-weights-resolved-by-the-owner).
 
 ## Contract amendments
 
@@ -695,13 +803,13 @@ Each is a new file under `docs/amendments/`, with a one-line pointer at the rule
 
 1. **local-topology: the decider runtime.** This is a new section beside the search model's
    paragraph in T02/T03. It covers:
-   - the user-supplied pinned bundle, never downloaded or executed, with no converted copy
-     on disk;
+   - the pinned Q8_0 artifact: downloaded only by an explicit install, offline install from
+     a local file, verified by compiled-in pins and never executed;
    - one daemon-wide owner, lazy load, the 600 s idle unload and the FIFO queue of 8;
    - the input bounds, the typed reasons and the in-memory caches;
    - backend selection with no silent fallback, as for search.
 
-   Configured weights do not expand T00, the same sentence the search model has.
+   Downloaded weights do not expand T00, the same sentence the search model has.
 2. **sequence-slice-contract: the goal filter.** This adds the `goal` request field, the
    `goalLevel` and `goal` response fields, the frame-keeping rule, hop and exit exemptions,
    the visible-bound treatment and the status text. It amends "no model calls": a request
@@ -712,6 +820,9 @@ Each is a new file under `docs/amendments/`, with a one-line pointer at the rule
    the `toolVersion` bump. The baseline part can land first, on its own.
 4. **Settings.** `[decider]` joins `~/.config/trellis/config.toml`, whose parser rejects
    unknown keys today.
+5. **agent-install: the decider step.** `trellis install` may download the decider artifact
+   and write `[decider]` configuration, after asking. Today the installer writes only agent
+   client files and never Trellis state.
 
 No new decision record is proposed: the owner's 2026-12-16 rulings plus these amendments
 are the record. If the owner prefers a decision for "Trellis runs a local decision model"
@@ -721,49 +832,61 @@ are the record. If the owner prefers a decision for "Trellis runs a local decisi
 
 Estimates are agent working time, before review.
 
-0. **Reference inputs. Delivered 2026-12-16.** The private parity packet (see
+0. **Reference inputs. Delivered 2026-12-16.** This is the private parity packet (see
    [Slice 0 is delivered](#slice-0-is-delivered-2026-12-16)) and the method text
-   convention. What's left: the BF16 original, if the BF16-sourced Q8_0 diagnostic is
-   wanted.
+   convention. What's left: copying the original BF16 weights from the source machine,
+   which slice 2's conversion needs.
 1. **Syntax packet builder and heads.** About 4–5 days.
    - Method text from the declaration node span, and the port of `extract`.
-   - The syntax facts: the def/use and link logic for `depends_on`, `controls` from the
-     block tree, `exits` from syntax and `unresolved` from native call sites, all from one
-     admitted snapshot.
+   - The syntax facts, all from one admitted snapshot:
+     - the def/use and link logic for `depends_on`;
+     - `controls` from the block tree;
+     - `exits` from syntax;
+     - `unresolved` from native call sites.
    - Request rendering and tokenization.
    - The readout, context, relevance and ordinal heads.
    - Golden tests, the `FakeDecider`, and gate stages 1, 2, 4, 5 and 6 against the packet.
    - Arm B's facts substituted into the reference requests and scored with the reference
-     MLX run (the oracle), which gives an early read on the 85% bar before any Rust model
+     MLX run (the oracle). This gives an early read on the 85% bar before any Rust model
      exists.
-2. **The Candle Gemma 4 E2B forward.** About 6–8 days.
-   - The loader with pin verification, the MLX affine unpack to bf16, the Q8_0
-     requantization, the memory-mapped embedding gathers and the packed forward.
-   - The tiny-checkpoint test and the exporters for token IDs, hidden rows and responses.
-   - Gate stages 3 and 7 on Metal and CPU, for bf16 and then Q8_0.
-   - Arms A, B and D on the Rust model, plus the latency and memory report.
-   - **Owner checkpoint:** gate and accuracy results before any product surface.
-3. **Daemon service and CLI.** About 2–3 days. The `DeciderService`, configuration,
-   `decider check` and `status`, typed reasons, the caches and the local-topology
-   amendment.
-4. **Sequence goal filter.** About 2–3 days, once arms B and D meet the 85% bar. The server
+2. **The Candle Gemma 4 E2B forward and the Q8_0 conversion.** About 7–9 days.
+   - **The development bf16 form:** the MLX unpack, the memory-mapped embedding gathers and
+     the packed forward, proved by the tiny-checkpoint test and gate stages 3 and 7.
+   - **The conversion tool:** BF16 to the text-only Q8_0 GGUF artifact, reproducible, and
+     run once locally.
+   - **The Q8_0 loader:** gate stages 3 and 7 on Metal and CPU, then arms A, B and D.
+   - **Measurement:** p50 and p95 latency and memory. If Metal's p95 is around 1 s or more,
+     that triggers the MLX question (ruling 2).
+   - **Owner checkpoint:** gate, accuracy and latency results before any product surface.
+3. **Install and download.** About 3–4 days.
+   - `trellis decider install` (resumable, verified, with the disk check), `--from` for
+     offline installs, `enable`, `disable`, `remove`, `check` and `status`.
+   - The installer step and the agent-install amendment.
+   - Tested against a local HTTP server and a local artifact, so it does not wait on
+     hosting.
+4. **Artifact publication.** About 1 day, once the owner has chosen
+   [the host](#hosting). Publishing as is is
+   [already approved](#publishing-the-weights-resolved-by-the-owner). Upload the artifact, then compile its URL and pins into Trellis.
+5. **Daemon service.** About 2–3 days. The `DeciderService`, configuration, typed reasons,
+   the caches and the local-topology amendment.
+6. **Sequence goal filter.** About 2–3 days, once arms B and D meet the 85% bar. The server
    annotation, browser controls, level switching, the CPU progress state and the sequence
    amendment.
-5. **Agent digests.** About 3–4 days.
-   - **5a: the baseline digest.** Needs only slice 1's block extraction, so it can land
-     before slices 2–4. The declaration `digest` input, the catalog budget and the MCP
-     amendment's baseline part.
-   - **5b: the model digest.** The goal-driven digest on Metal, the fallback to the
+7. **Agent digests.** About 3–4 days.
+   - **7a: the baseline digest.** It needs only slice 1's block extraction, so it can land
+     before slices 2–6. It covers the declaration `digest` input, the catalog budget and the
+     MCP amendment's baseline part.
+   - **7b: the model digest.** The goal-driven digest on Metal, the fallback to the
      baseline, the generic-goal coverage measurement and the agent benchmark arms.
-6. **CPU and Linux timing.** About 1 day. Measure the shipped weight form on Linux and
-   macOS CPU and record latency for the browser filter's progress state.
-7. **Semantic enrichment (optional, later).** About 2 days. `targets` from published
-   producers and `effects`, measured as arm C. It is kept only if it doesn't lower
-   accuracy or ranking and the changed blocks look right.
+8. **Linux timing.** About 1 day. Measure Q8_0 on Linux CPU, and record its latency for the
+   browser filter's progress state.
+9. **Semantic enrichment (optional, later).** About 2 days. `targets` from published
+   producers and `effects`, measured as arm C. Kept only if it does not lower accuracy or
+   ranking and the changed blocks look right.
 
 ## Out of scope
 
-- Shipping, downloading, mirroring or converting-to-disk any part of the bundle.
+- Shipping the MLX bundle, or downloading anything other than the pinned Q8_0 artifact.
 - Go: the model supports it, but Trellis does not index Go.
 - Images, and the bundle's other variants (`score.py`'s 16 variants). Only the ordinal
   release path that `ordinal.py` runs is ported.
