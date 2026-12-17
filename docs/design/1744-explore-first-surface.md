@@ -1,7 +1,8 @@
 # Design: an Explore-first MCP surface (#1744)
 
-**Status: owner-answered; under design review.** The owner answered all ten questions of
-the first draft on 2026-12-17, accepting each recommendation (section 9 records the answers).
+**Status: owner-answered, narrowings approved; under design review.** The owner answered all
+ten questions of the first draft on 2026-12-17, accepting each recommendation, and the same
+day approved narrowings N1–N7 as a set (sections 8 and 9 record both).
 This revision answers Prime's second HOLD, at `9fc30917`:
 
 - `meaning` search keeps the classic filter order;
@@ -11,11 +12,8 @@ This revision answers Prime's second HOLD, at `9fc30917`:
 - each rollout stage is self-consistent;
 - discovery stays within 3,584 bytes.
 
-Two things are still open:
-
-- **Seven narrowings, N1–N7,** drop selections the old tools had. The owner approves them as
-  a set (§8).
-- **How `trellis_show` fits with Combine** is decided later (§3.2).
+One thing is still open: **how `trellis_show` fits with Combine**, which is decided later
+(§3.2).
 
 No product code and no contract text are in this change. Section 6 lists the amendments, each
 written and ratified with its slice.
@@ -765,24 +763,24 @@ Main stays shippable after every slice. Before the flip, `default` and `all` are
   reason.
 - **The gate is the benchmark and the named acceptance together.** Slices 1–7's parity and
   contract acceptance gate the operations hard2 doesn't exercise: metrics, `structure`,
-  prospective rules, `name` search and show. A benchmark pass approves no narrowing: those
-  are approved in §8.
+  prospective rules, `name` search and show. A benchmark pass approves no narrowing: the
+  owner approved N1–N7 in §8, and any further loss needs its own approval.
 - **The owner reviews** the report before slice 9 starts.
 
-## 8. Narrowings for the owner's approval
+## 8. Narrowings (approved by the owner, 2026-12-17)
 
 Every selection the old tools had is either kept (§1.1) or listed here, dropped. The owner
-approves these as a set. *Recommendation: approve all seven.*
+approved N1–N7 as a set on 2026-12-17.
 
 | # | What is lost | Where it shows | Why drop it |
 |---|---|---|---|
-| **N1** | One `app` value selecting **every** app with that name. An Explore app target resolves one app, and a shared name returns candidates (each with its manifest). Search's `app` filter keeps the union. | references, rules check, endpoints, metrics and `structure` on app targets | A duplicate app name is rare, the candidates name each manifest, and a union would break Explore's one-target resolution. |
-| **N2** | Endpoint filters that aren't one route: `method` alone, `pathTemplate` alone, and `app ∩ method ∩ pathTemplate` in one request. A missing route becomes `not_found` with suggestions, where `trellis_endpoints` answered an empty success. | `trellis_endpoints` | The workspace and app `endpoints` lists cover browsing. A route is one target, and its `callers` pages every site rather than sampling 50. |
-| **N3** | Find by `lookupKey` restricted to an `app`. | `trellis_find_symbols` | A key is already specific, and the candidates show each path. |
-| **N4** | Metrics restricted by `sourceSetId`. Explore's directory spans source sets. | `trellis_metrics` | There is one source set per checkout today. |
-| **N5** | `trellis_read_source`'s arbitrary pinned line range, checked against `expectedContentHash`. Explore `source` pages from a section offset. | `trellis_read_source` (`all` only) | #1597 already moved it out of the default, and agents read files with their own reader. |
-| **N6** | Three prefixed selections are spelled only through `paths` globs written under the prefix P. (1) `prefix` combined independently with `app` or `paths`, in file mode or grouped. (2) **Package grouping under a prefix**, `groupBy:"package"` with `prefix`, even with no `app` or `paths`: it is the workspace's app view with `paths:["P/**"]`, because a directory target has no app view. (3) App ∩ prefix with #837's prefix-relative `depth` d: it is an app target with a root-relative `depth` of P's segment count plus d, so the total is limited to 32. In all three, a P containing glob metacharacters (such as `generated/[v1]`) can't be spelled, because path globs have no escaping. In (1) the caller does the glob intersection, which isn't a general equivalent. | references with `prefix` and `app` or `paths`; `groupBy:"package"` with `prefix`; `groupBy:"directory"` with `prefix`, `app` and `depth` | These combinations are uncommon, and ordinary directory names spell exactly. A literal-prefix input would cost discovery bytes in every turn. Directory grouping under a literal prefix needs no glob (a directory target), and whole-name depth is kept (omitted `depth`). |
-| **N7** | A `prefix` with no indexed file under it: legacy answered an empty success, and an Explore directory target is a lookup miss (`not_found`, with suggestions). | references and `groupBy` with `prefix` | A miss with suggestions is more useful than an empty answer for a directory that holds nothing indexed. |
+| **N1** (approved by the owner 2026-12-17) | One `app` value selecting **every** app with that name. An Explore app target resolves one app, and a shared name returns candidates (each with its manifest). Search's `app` filter keeps the union. | references, rules check, endpoints, metrics and `structure` on app targets | A duplicate app name is rare, the candidates name each manifest, and a union would break Explore's one-target resolution. |
+| **N2** (approved by the owner 2026-12-17) | Endpoint filters that aren't one route: `method` alone, `pathTemplate` alone, and `app ∩ method ∩ pathTemplate` in one request. A missing route becomes `not_found` with suggestions, where `trellis_endpoints` answered an empty success. | `trellis_endpoints` | The workspace and app `endpoints` lists cover browsing. A route is one target, and its `callers` pages every site rather than sampling 50. |
+| **N3** (approved by the owner 2026-12-17) | Find by `lookupKey` restricted to an `app`. | `trellis_find_symbols` | A key is already specific, and the candidates show each path. |
+| **N4** (approved by the owner 2026-12-17) | Metrics restricted by `sourceSetId`. Explore's directory spans source sets. | `trellis_metrics` | There is one source set per checkout today. |
+| **N5** (approved by the owner 2026-12-17) | `trellis_read_source`'s arbitrary pinned line range, checked against `expectedContentHash`. Explore `source` pages from a section offset. | `trellis_read_source` (`all` only) | #1597 already moved it out of the default, and agents read files with their own reader. |
+| **N6** (approved by the owner 2026-12-17) | Three prefixed selections are spelled only through `paths` globs written under the prefix P. (1) `prefix` combined independently with `app` or `paths`, in file mode or grouped. (2) **Package grouping under a prefix**, `groupBy:"package"` with `prefix`, even with no `app` or `paths`: it is the workspace's app view with `paths:["P/**"]`, because a directory target has no app view. (3) App ∩ prefix with #837's prefix-relative `depth` d: it is an app target with a root-relative `depth` of P's segment count plus d, so the total is limited to 32. In all three, a P containing glob metacharacters (such as `generated/[v1]`) can't be spelled, because path globs have no escaping. In (1) the caller does the glob intersection, which isn't a general equivalent. | references with `prefix` and `app` or `paths`; `groupBy:"package"` with `prefix`; `groupBy:"directory"` with `prefix`, `app` and `depth` | These combinations are uncommon, and ordinary directory names spell exactly. A literal-prefix input would cost discovery bytes in every turn. Directory grouping under a literal prefix needs no glob (a directory target), and whole-name depth is kept (omitted `depth`). |
+| **N7** (approved by the owner 2026-12-17) | A `prefix` with no indexed file under it: legacy answered an empty success, and an Explore directory target is a lookup miss (`not_found`, with suggestions). | references and `groupBy` with `prefix` | A miss with suggestions is more useful than an empty answer for a directory that holds nothing indexed. |
 
 Not narrowed, because §1.1 and §2.3 keep them:
 
@@ -825,8 +823,9 @@ changes it proposed. The sections above follow them.
 
 **Still open:**
 
-- how `trellis_show` relates to Combine (§3.2);
-- the approval of narrowings N1–N7, as a set (§8).
+- how `trellis_show` relates to Combine (§3.2).
+
+**Narrowings:** N1–N7 were approved by the owner as a set on 2026-12-17 (§8).
 
 Prime's review accepted the simplifications in §1: rules diff to the CLI, no multi-hop MCP
 graph, and the dropped producer selection, check `status` and external enumeration.
