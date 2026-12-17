@@ -173,7 +173,7 @@ fn invalid_cross_revision_witness_is_rejected() {
 fn generated_semantic_contract_anchors_are_the_rust_golden() {
     use trellis::{model::DurableAnchor, native_evidence::Declaration};
     let records: serde_json::Value = serde_json::from_str(include_str!(
-        "../fixtures/semantic-evidence/v1/example/generated/bundles/2426f38aef00b50fee17ecb4b00b29dd14f84e589024f1d80f4c4e9241283b10/records.json"
+        "../fixtures/semantic-evidence/v1/example/generated/bundles/ea7dcc8d9dafc1579751e8c5d92dd1c5b653cf9c1c9ea04442304309c8db56b7/records.json"
     )).unwrap();
     let declarations: Vec<Declaration> =
         serde_json::from_value(records["declarations"].clone()).unwrap();
@@ -207,7 +207,7 @@ fn authored_semantic_contract_cases_execute_through_production_audit() {
     ))
     .unwrap();
     let records: serde_json::Value = serde_json::from_str(include_str!(
-        "../fixtures/semantic-evidence/v1/example/generated/bundles/2426f38aef00b50fee17ecb4b00b29dd14f84e589024f1d80f4c4e9241283b10/records.json"
+        "../fixtures/semantic-evidence/v1/example/generated/bundles/ea7dcc8d9dafc1579751e8c5d92dd1c5b653cf9c1c9ea04442304309c8db56b7/records.json"
     )).unwrap();
     let declarations: Vec<Declaration> =
         serde_json::from_value(records["declarations"].clone()).unwrap();

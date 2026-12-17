@@ -86,8 +86,14 @@ test("the default envelope catalog is a valid tools/list result for the MCP SDK"
     for (const keyword of ["$defs", "$ref", "oneOf", "anyOf", "allOf", "additionalProperties"]) {
       assert.ok(!text.includes(`"${keyword}"`), `${envelope.name}: ${keyword}`);
     }
-    // #1673: `data` is typed, and its keys are left to the full schema.
-    assert.deepEqual(outputSchema.properties.data, { type: "object" }, envelope.name);
+    // #1698: `data` names its top-level keys, each a coarse type and nothing deeper.
+    const { data } = outputSchema.properties;
+    assert.equal(data.type, "object", envelope.name);
+    assert.ok(Object.keys(data.properties).length > 0, envelope.name);
+    for (const [key, loose] of Object.entries(data.properties)) {
+      assert.ok(Object.keys(loose).every(name => name === "type" || name === "items"), `${envelope.name}: ${key}`);
+      assert.ok(!JSON.stringify(loose).includes("integer"), `${envelope.name}: ${key}`);
+    }
     // The shared envelope fields every tool answers with are named.
     const named = Object.keys(outputSchema.properties);
     for (const field of ["schemaVersion", "requestId", "data", "error"]) {
@@ -113,7 +119,10 @@ test("the explore catalog is a valid one-tool tools/list result for the MCP SDK"
   for (const keyword of ["$defs", "$ref", "oneOf", "anyOf", "allOf", "additionalProperties"]) {
     assert.ok(!text.includes(`"${keyword}"`), keyword);
   }
-  assert.deepEqual(entry.outputSchema.properties.data, { type: "object" });
+  const objects = { type: "array", items: { type: "object" } };
+  assert.deepEqual(entry.outputSchema.properties.data, { type: "object", properties: {
+    candidates: objects, omitted: objects, page: { type: "object" }, resolved: { type: ["null", "object"] }, sections: objects,
+  } });
   assert.ok("basis" in entry.outputSchema.properties);
 });
 
@@ -283,7 +292,8 @@ test("declaration advertises a boolean body opt-in and has a closed body schema"
   assert.ok(args({...base, includeBody: true}));
   assert.ok(args({...base, includeBody: false}));
   assert.equal(args({...base, includeBody: "true"}), false);
-  assert.deepEqual(compact.outputSchema.properties.data, {type: "object"});
+  // #1698: the advertised `data` names `body`, coarsely; the full schema describes it.
+  assert.deepEqual(compact.outputSchema.properties.data.properties.body, {type: "object"});
   const full = declaration.outputSchema;
   const body = ajv.compile({...full.oneOf[0].properties.data.properties.body, $defs: full.$defs});
   assert.ok(body({text: "", truncated: true, omittedLines: 1}));
@@ -947,10 +957,13 @@ test("advertised inputs accept every call the full inputs judge, and the full in
 // `--tools explore`, in UTF-8 bytes. It was 29,304 and 1,560 bytes at toolVersion 62, and
 // 18,474 and 1,187 at toolVersion 63 (#1673). #1682 leaves bounds out of the advertised inputs:
 // 18,474 and 1,256 at toolVersion 66, 15,326 and 1,160 at toolVersion 67; after #1700 added
-// `offset`, 18,604 and 1,256 without this change and 15,434 and 1,160 with it (toolVersion 69).
-// #1705 adds Explore's `rule` kind and `instance`: 15,434 and 1,189 with this change.
-const DISCOVERY_BYTES = 15_872;
-const EXPLORE_DISCOVERY_BYTES = 1_216;
+// `offset`, 18,604 and 1,256 without #1682 and 15,434 and 1,160 with it (toolVersion 69).
+// #1705 adds Explore's `rule` kind and `instance`: 15,434 and 1,189, and #1721's producer
+// references make it 15,566 and 1,189. #1698 names `data`'s top-level keys except the
+// bookkeeping ones and #1699 rewrites Explore's description: 18,845 and 1,302 (+3,279 and
+// +113). The default pin leaves 256 bytes of headroom; the Explore pin rounds up to 64 bytes.
+const DISCOVERY_BYTES = 19_101;
+const EXPLORE_DISCOVERY_BYTES = 1_344;
 test("code-mode discovery of the default and explore catalogs stays small", () => {
   const bytes = catalog => Buffer.byteLength(discovery("trellis", catalog));
   assert.ok(bytes(envelopes) <= DISCOVERY_BYTES, `default discovery is ${bytes(envelopes)} bytes`);
