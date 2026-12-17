@@ -35,7 +35,7 @@ pub(crate) use apps::{
 };
 #[cfg(test)]
 use apps::{LayerMatcher, effective_apps, validate_apps};
-pub(crate) use bundle::{NestedFile, load_bundle, load_lenient, with_nested};
+pub(crate) use bundle::{NestedFile, load_bundle, load_lenient, load_owner, with_nested};
 pub(crate) use centralize::extract as extract_interfaces;
 #[cfg(test)]
 use declarations::evaluate_document;

@@ -176,16 +176,47 @@ pub(crate) fn load_lenient(
     root: &Path,
     manifests: impl FnOnce() -> Result<Vec<ManifestInput>>,
 ) -> Option<Config> {
-    let mut config = super::load(root).ok().flatten()?;
+    load_owner(root, manifests).0
+}
+
+/// The rules the Architecture owner builds under (#1569), from one capture, and whether
+/// they did not load: the bundle when every file loads; when only a nested file (or the
+/// manifests that decide the nested apps) does not, the root file alone, the same bytes the
+/// strict attempt read; `None` without a root file or when it does not load.
+pub(crate) fn load_owner(
+    root: &Path,
+    manifests: impl FnOnce() -> Result<Vec<ManifestInput>>,
+) -> (Option<Config>, bool) {
+    load_owner_from(root, manifests, |root| {
+        Ok(Box::new(crate::file_tree::SourceDir::open(root)?))
+    })
+}
+
+/// [`load_owner`], reading the nested files from the source `open` gives.
+pub(super) fn load_owner_from(
+    root: &Path,
+    manifests: impl FnOnce() -> Result<Vec<ManifestInput>>,
+    open: impl FnOnce(&Path) -> Result<Box<dyn NestedSource>>,
+) -> (Option<Config>, bool) {
+    // The root file is read once: the lenient result is these bytes, never a second read.
+    let mut config = match super::load(root) {
+        Ok(Some(config)) => config,
+        Ok(None) => return (None, false),
+        Err(_) => return (None, true),
+    };
     let nested = manifests().and_then(|manifests| {
-        let mut dir = crate::file_tree::SourceDir::open(root)?;
-        capture_nested(&config, &manifests, &mut dir, &mut || Ok(()))
+        let mut source = open(root)?;
+        capture_nested(&config, &manifests, source.as_mut(), &mut || Ok(()))
     });
-    if let Ok(Some(nested)) = nested {
-        config.content_hash = bundle_hash(&config.text, &nested);
-        config.nested = nested;
+    match nested {
+        Ok(Some(nested)) => {
+            config.content_hash = bundle_hash(&config.text, &nested);
+            config.nested = nested;
+            (Some(config), false)
+        }
+        Ok(None) => (Some(config), false),
+        Err(_) => (Some(config), true),
     }
-    Some(config)
 }
 
 /// The nested files of the bundle of `root` (#1569): `None` when `manifests` have no nested

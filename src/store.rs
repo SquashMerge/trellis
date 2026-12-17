@@ -2737,10 +2737,9 @@ impl EvidenceResponse {
         &self,
         pin: Option<IndexPin>,
     ) -> (Option<crate::rules::Config>, bool) {
-        match self.rules_bundle_at(pin) {
-            Ok(config) => (config, false),
-            Err(_) => (self.rules_lenient_at(pin), true),
-        }
+        crate::rules::load_owner(Path::new(self.store.workspace_root()), || {
+            self.cargo_manifests_at(pin, &mut || Ok(()))
+        })
     }
 
     /// The bundle at `pin` for a reference read, lenient per file (#1569): the bundle when

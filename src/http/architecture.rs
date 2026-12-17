@@ -1072,16 +1072,20 @@ impl DaemonState {
         // #1569: lenient per file, so a nested file that does not load leaves the root file's
         // mappings to the references.
         let (config, unreadable) = response.owner_rules_at(None);
-        // #1569: an older revision is built under its own bundle, its nested apps its own.
-        let older_pin = owner
+        // #1569: an older revision is built under its own bundle, its nested apps its own. The
+        // request is sampled, its bundle read without the lock, and only that exact request is
+        // decided below: one queued meanwhile is its successor, left for the next turn.
+        let sampled = owner
             .state
             .lock()
             .unwrap()
             .older
+            .clone()
+            .filter(|older| older.pin != head);
+        let older_config = sampled
             .as_ref()
-            .map(|older| older.pin)
-            .filter(|pin| *pin != head);
-        let older_config = older_pin.map(|pin| (pin, response.owner_rules_at(Some(pin)).0));
+            .map(|older| response.owner_rules_at(Some(older.pin)).0);
+        owner.hook("architecture_older_sampled");
         let specifiers = config
             .as_ref()
             .map_or_else(Vec::new, |config| config.specifiers().to_vec());
@@ -1101,20 +1105,24 @@ impl DaemonState {
                 p.key == head_key || (unreadable && p.key.pin == head && p.specifiers == specifiers)
             });
             // The rules decide what an older revision shows, so that request is for this
-            // file's bundle at that revision.
-            let older = state
-                .older
-                .take()
-                .filter(|older| {
-                    older_config.as_ref().is_some_and(|(pin, config)| {
-                        older.pin == *pin
-                            && older.rules_hash
-                                == config.as_ref().map(|config| config.content_hash.clone())
-                    })
-                })
-                .filter(|older| older.pin != head)
-                .filter(|older| !state.published.iter().any(|p| p.key == *older));
-            state.older = older;
+            // file's bundle at that revision. The head's own pin and a published key need no
+            // build; the sampled request is kept only for the bundle read for it; a request
+            // queued since the sample is left as it is, for the next turn.
+            let sampled_hash = older_config
+                .as_ref()
+                .map(|config| config.as_ref().map(|config| config.content_hash.clone()));
+            match state.older.clone() {
+                Some(older)
+                    if older.pin == head
+                        || state.published.iter().any(|p| p.key == older)
+                        || (Some(&older) == sampled.as_ref()
+                            && sampled_hash.as_ref() != Some(&older.rules_hash)) =>
+                {
+                    state.older = None;
+                }
+                Some(older) if Some(&older) != sampled.as_ref() => state.ask(),
+                _ => {}
+            }
             state.asked.retain(|pin| {
                 pin.index_generation == head.index_generation
                     && pin.index_revision >= head.index_revision
@@ -1133,7 +1141,11 @@ impl DaemonState {
             state.proposal.retain_current(head, &head_key.rules_hash);
             let key = if building_head && !defer {
                 head_key
-            } else if let Some(older) = state.older.clone() {
+            } else if let Some(older) = state
+                .older
+                .clone()
+                .filter(|older| Some(older) == sampled.as_ref())
+            {
                 older
             } else {
                 let proposal = if defer || building_head || state.shutdown {
@@ -1183,7 +1195,7 @@ impl DaemonState {
         let config = if pin == head {
             config
         } else {
-            older_config.and_then(|(_, config)| config)
+            older_config.flatten()
         };
         #[cfg(feature = "test-support")]
         let _work_limit = owner
@@ -1866,6 +1878,18 @@ impl DaemonState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .packed = true;
+    }
+
+    /// Queue a page's request for an older revision under the rules `rules_hash`, as a read
+    /// queues one (#1569 review).
+    #[cfg(feature = "test-support")]
+    pub fn architecture_request_older_for_tests(
+        self: &Arc<Self>,
+        pin: IndexPin,
+        rules_hash: Option<&str>,
+    ) {
+        self.architecture_request_older(pin, CoreRules::Exactly(rules_hash));
+        self.architecture_hint();
     }
 
     #[cfg(feature = "test-support")]

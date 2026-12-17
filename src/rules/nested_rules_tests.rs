@@ -675,3 +675,45 @@ fn a_rules_edit_into_a_nested_scope_is_refused() {
     let proposal = crate::rules_edit::propose(&base, &request(leaving), &mut || Ok(())).unwrap();
     assert!(proposal.config.nested_file("inner").is_some());
 }
+
+/// A nested source that edits the root rules file on disk while the nested file is read, as a
+/// concurrent edit would, and gives an invalid nested file.
+struct EditingSource {
+    root: std::path::PathBuf,
+}
+
+impl super::bundle::NestedSource for EditingSource {
+    fn read(&mut self, _path: &str) -> std::io::Result<Option<String>> {
+        std::fs::write(
+            self.root.join(RULES_PATH),
+            "version = 1\n[layers.edited]\norder = 1\npaths = [\"**\"]\n",
+        )?;
+        Ok(Some("version = 2\n".into()))
+    }
+
+    fn exists(&mut self, _path: &str) -> bool {
+        true
+    }
+}
+
+/// The owner's rules come from one capture: when a nested file does not load, the lenient
+/// root file is the bytes the strict attempt read, not a second read of the root file.
+#[test]
+fn the_owner_keeps_the_root_file_of_the_same_capture() {
+    let shot = layered();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".trellis")).unwrap();
+    std::fs::write(dir.path().join(RULES_PATH), ALL).unwrap();
+    let manifests = shot.manifests.clone();
+    let root = dir.path().to_owned();
+    let (config, unreadable) = super::bundle::load_owner_from(
+        dir.path(),
+        || Ok(manifests),
+        |_| Ok(Box::new(EditingSource { root })),
+    );
+    let config = config.unwrap();
+    assert!(unreadable);
+    assert_eq!(config.text, ALL);
+    assert_eq!(config.content_hash, parse(ALL).unwrap().content_hash);
+    assert!(config.nested_files().is_empty());
+}
