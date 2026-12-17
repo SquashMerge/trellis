@@ -961,10 +961,10 @@ test("advertised inputs accept every call the full inputs judge, and the full in
 // #1705 adds Explore's `rule` kind and `instance`: 15,434 and 1,189, and #1721's producer
 // references make it 15,566 and 1,189. #1698 names `data`'s top-level keys except the
 // bookkeeping ones and #1699 rewrites Explore's description: 18,845 and 1,302 (+3,279 and
-// +113). #1690 adds `segment` to both call lists, names the graph's `producerHandoff` and
-// rewords the call tools' producer reference sentence: 19,125 and 1,302 (+280). The default pin
-// leaves 256 bytes of headroom; the Explore pin rounds up to 64 bytes.
-const DISCOVERY_BYTES = 19_381;
+// +113). #1690 adds a bare `segment` to both call lists and names the graph's
+// `producerHandoff`, with shorter call tool sentences: 18,941 and 1,302 (+96). The default pin
+// leaves 256 bytes of headroom over #1698/#1699; the Explore pin rounds up to 64 bytes.
+const DISCOVERY_BYTES = 19_101;
 const EXPLORE_DISCOVERY_BYTES = 1_344;
 test("code-mode discovery of the default and explore catalogs stays small", () => {
   const bytes = catalog => Buffer.byteLength(discovery("trellis", catalog));

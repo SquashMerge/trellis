@@ -5917,8 +5917,6 @@
             "const": 1
           },
           "segment": {
-            "default": "all",
-            "description": "\"producer\": only the producer references.",
             "enum": [
               "all",
               "producer"
@@ -6029,8 +6027,6 @@
             "const": 1
           },
           "segment": {
-            "default": "all",
-            "description": "\"producer\": only the producer references.",
             "enum": [
               "all",
               "producer"
@@ -6377,8 +6373,6 @@
             "const": 1
           },
           "segment": {
-            "default": "all",
-            "description": "\"producer\": only the producer references.",
             "enum": [
               "all",
               "producer"
@@ -6489,8 +6483,6 @@
             "const": 1
           },
           "segment": {
-            "default": "all",
-            "description": "\"producer\": only the producer references.",
             "enum": [
               "all",
               "producer"

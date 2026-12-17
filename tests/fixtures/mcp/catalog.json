@@ -4878,7 +4878,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Calls made inside one declaration (exactly one of `symbolId` or `lookupKey`), with semantic targets where a fresh producer covers the language, else name hints. `offset` pages the calls, then the producer references.",
+    "description": "Calls made inside one declaration (exactly one of `symbolId` or `lookupKey`), with semantic targets where a fresh producer covers the language, else name hints. Pages calls, then producer references.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -4969,8 +4969,6 @@
           "const": 1
         },
         "segment": {
-          "default": "all",
-          "description": "\"producer\": only the producer references.",
           "enum": [
             "all",
             "producer"
@@ -7282,7 +7280,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Call sites whose callee name matches one declaration (exactly one of `symbolId` or `lookupKey`). Only `bindingMatch:\"boundHere\"` is proof; `includeElsewhere:true` adds callers bound elsewhere. `offset` pages the calls, then the producer references.",
+    "description": "Call sites whose callee name matches one declaration (exactly one of `symbolId` or `lookupKey`). Only `bindingMatch:\"boundHere\"` is proof; `includeElsewhere:true` adds callers bound elsewhere. Pages calls, then producer references.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -7373,8 +7371,6 @@
           "const": 1
         },
         "segment": {
-          "default": "all",
-          "description": "\"producer\": only the producer references.",
           "enum": [
             "all",
             "producer"
@@ -10200,7 +10196,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Bounded call graph from one declaration (exactly one of `symbolId` or `lookupKey`) over exact semantic bindings. `direction:\"callers\"` with `depth` N answers which functions reach X within N calls. `producerHandoff` pages the producer references.",
+    "description": "Bounded call graph from one declaration (exactly one of `symbolId` or `lookupKey`) over exact semantic bindings. `direction:\"callers\"` with `depth` N answers which functions reach X within N calls. `producerHandoff` pages producer references.",
     "inputSchema": {
       "$defs": {
         "Basis": {

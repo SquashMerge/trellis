@@ -88,13 +88,13 @@ pub fn authored() -> Vec<Value> {
         // references; a graph samples them and hands the rest off per subject.
         let graph = native == "result";
         entry["description"] = json!(if graph {
-            format!("{description} `producerHandoff` pages the producer references.")
+            format!("{description} `producerHandoff` pages producer references.")
         } else {
-            format!("{description} `offset` pages the calls, then the producer references.")
+            format!("{description} Pages calls, then producer references.")
         });
         if !graph {
-            entry["inputSchema"]["properties"]["segment"] = json!({"enum":["all","producer"],
-                "default":"all","description":"\"producer\": only the producer references."});
+            // Kept bare for discovery's size: "producer" names the references alone.
+            entry["inputSchema"]["properties"]["segment"] = json!({"enum":["all","producer"]});
         }
         let schema = &mut entry["outputSchema"];
         if !graph {

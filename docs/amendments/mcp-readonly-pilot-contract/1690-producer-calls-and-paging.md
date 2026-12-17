@@ -62,7 +62,9 @@ Each page reads producer references in passes over the selected index.
 
 1. **A bound.** A count served by the target index (callers) or the owner index (callees),
    with no sort, visits at most one row past the reference site bound (250,000). More
-   matching rows fail `bounded_work`, never a timeout, before anything is sorted.
+   matching rows fail `bounded_work`, never a timeout, before anything is sorted. Every
+   pass seeks each reference's selected document by the reference's own payload path, so
+   its work does not grow with the revision's documents.
 2. **Keys.** A pass over only keys, endpoints and roles applies the scope, counts every
    subject's segment and picks the page's rows. It is sorted into the segment order; the
    bound limits what that sort sees. The reference table has no source path column, so no
@@ -119,11 +121,12 @@ deadline stops at different points hand off pages that skip nothing. The native 
 - **Inputs.** `trellis_incoming_calls` and `trellis_outgoing_calls` add `segment`. The
   graph's inputs are unchanged.
 - **Outputs.** `trellis_call_graph` adds the required `data.producerHandoff`. The call
-  tools' descriptions say that `offset` pages the calls, then the producer references, and
+  tools' descriptions say that they page the calls, then the producer references, and
   that the graph's `producerHandoff` pages the producer references. The call lists'
   failures add `bounded_work`.
-- **Discovery.** Code-mode discovery of the default catalog grows by 280 bytes, to 19,125,
-  and its pin moves with it; Explore's is unchanged.
+- **Discovery.** `segment` is advertised bare, an enum without a description or default,
+  and the call tools' sentences are short, so code-mode discovery of the default catalog
+  grows by 96 bytes, to 18,941, inside its unchanged pin; Explore's is unchanged.
 - `toolVersion` is **70** (previously 69), a placeholder for the batch value the supervisor
   assigns at merge. The catalog fixtures are re-blessed. The envelope, `RESPONSE_BYTES`,
   `REQUEST_BYTES` and `CATALOG_BYTES` are unchanged.

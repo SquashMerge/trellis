@@ -252,7 +252,9 @@ impl EvidenceResponse {
                 CROSS JOIN semantic_producer_references r INDEXED BY semantic_producer_references_target
                   ON r.target_id=unhex(s.value->>3)
                   AND r.target_language=s.value->>1 AND r.target_path=s.value->>2
-                CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.source_set=s.value->>0 AND p.language=s.value->>1",
+                CROSS JOIN semantic_payloads rp ON rp.payload_id=r.payload_id
+                CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.path=rp.path
+                  AND p.language=rp.language AND p.source_set=s.value->>0 AND p.language=s.value->>1",
             GraphDirection::Callees => "SELECT s.key AS subject, r.rowid AS fact_row, p.* FROM json_each(?3) s
                 JOIN payloads p ON p.source_set=s.value->>0 AND p.language=s.value->>1 AND p.path=s.value->>2
                 JOIN semantic_producer_references r ON r.payload_id=p.payload_id AND r.owner_id=unhex(s.value->>3)",
@@ -4673,6 +4675,95 @@ pub(crate) mod producer_reference_tests {
                 keys.iter()
                     .any(|step| step.contains("TEMP B-TREE FOR ORDER BY")),
                 "{direction:?}: the key pass sorts: {keys:#?}"
+            );
+        }
+    }
+
+    /// #1690 review: the bound and the key pass seek each reference's selected document by
+    /// the reference's own payload path, so their work stays flat however many documents the
+    /// selected revision holds. With 1,024 matching references, the VM steps at 64, 1,024 and
+    /// 4,096 documents are equal.
+    #[test]
+    fn the_bound_and_key_pass_do_not_scale_with_the_revision_documents() {
+        let fixture = ReferenceFixture::new();
+        let read = fixture.store.evidence_response().unwrap();
+        let selected = read.selected(Some(fixture.pin)).unwrap();
+        let producers = reference_producers(&read.db, &selected, None).unwrap();
+        let (filter, subjects) = read
+            .reference_subjects(GraphDirection::Callers, &[&fixture.target], &mut || Ok(()))
+            .unwrap();
+        drop(read);
+        let db = Connection::open(fixture.store.index_db_path_for_tests()).unwrap();
+        // Synthetic documents share one version's rows: only the read's work is measured.
+        db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        // 1,023 more uses of the target in the same document, 1,024 in all.
+        db.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1023)
+             INSERT INTO semantic_producer_references
+             SELECT r.payload_id,1000000+2*n.i,1000001+2*n.i,r.target_language,r.target_path,
+                 r.target_id,r.owner_id,r.provenance_ordinal,r.body
+             FROM semantic_producer_references r, n",
+            [],
+        )
+        .unwrap();
+        let documents = |count: i64| {
+            let existing: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM revision_documents WHERE revision_id=?1 AND language='rust'",
+                    [&selected.key],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "WITH RECURSIVE n(i) AS (SELECT ?2 UNION ALL SELECT i+1 FROM n WHERE i<?3)
+                 INSERT INTO revision_documents
+                 SELECT d.revision_id,d.language,'gen/'||n.i||'.rs',d.vid,d.gid,d.cid,
+                     d.capture_stat,d.coverage_requested,d.coverage_selected,d.coverage_state,
+                     d.coverage_diagnostic,1000000+n.i,d.class_complete
+                 FROM revision_documents d, n
+                 WHERE d.revision_id=?1 AND d.language='rust' AND d.path='src/lib.rs'",
+                params![selected.key, existing, count - 1],
+            )
+            .unwrap();
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM revision_documents WHERE revision_id=?1 AND language='rust'",
+                    [&selected.key],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+                count
+            );
+        };
+        let steps = |sql: &str, limit: Option<i64>| {
+            let mut statement = db.prepare(sql).unwrap();
+            let mut rows = statement
+                .query(params![selected.key, producers, subjects, limit])
+                .unwrap();
+            let mut first = None;
+            while let Some(row) = rows.next().unwrap() {
+                first.get_or_insert(row.get::<_, i64>(0).unwrap());
+            }
+            drop(rows);
+            (
+                first,
+                statement.get_status(rusqlite::StatementStatus::VmStep),
+            )
+        };
+        let bound = reference_bound_sql(filter);
+        let keys = reference_sql(filter, "m.fact_row", "");
+        let mut measured = Vec::new();
+        for count in [64, 1024, 4096] {
+            documents(count);
+            let (matched, bound_steps) = steps(&bound, Some(1_000_000));
+            assert_eq!(matched, Some(1024), "{count} documents");
+            measured.push((count, bound_steps, steps(&keys, None).1));
+        }
+        for (count, bound_steps, key_steps) in &measured[1..] {
+            assert_eq!(
+                (*bound_steps, *key_steps),
+                (measured[0].1, measured[0].2),
+                "work is flat in the documents: {count} vs 64, {measured:?}"
             );
         }
     }
