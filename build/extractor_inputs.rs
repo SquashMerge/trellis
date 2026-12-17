@@ -79,6 +79,7 @@ pub fn extraction_modules(test_support: bool) -> impl Iterator<Item = &'static s
 /// `extraction_crate_lines`.
 pub const EXTRACTION_DEPENDENCIES: &[&str] = &[
     "tree-sitter",
+    "tree-sitter-go",
     "tree-sitter-java",
     "tree-sitter-javascript",
     "tree-sitter-python",
