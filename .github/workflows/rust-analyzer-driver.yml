@@ -28,6 +28,7 @@ env:
     --corpus dispatch=tests/fixtures/scip-rust-analyzer-dispatch/workspace
     --corpus inheritance=tests/fixtures/scip-rust-analyzer-inheritance/workspace
     --corpus build-inputs=tests/fixtures/resident-ra/build-inputs:tests/fixtures/resident-ra/build-inputs-steps.json
+    --corpus expansions=tests/fixtures/resident-ra/expansions:tests/fixtures/resident-ra/expansions-steps.json
 jobs:
   check:
     if: github.event_name == 'pull_request'

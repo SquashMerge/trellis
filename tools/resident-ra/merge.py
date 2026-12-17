@@ -7,8 +7,10 @@ or no record is made. The record passes only on positive evidence from every sha
 missing field fails it:
 
 - each shard's result is `passed`;
-- for each corpus, each shard's full emission equals the CLI's at the start and at the end, and
-  its cancel probe passed;
+- for each corpus, each shard's full emission equals the CLI's at the start and at the end, its
+  full expansion sidecar is the same bytes at the end as at the start (harness version 4, #1690;
+  for a protocol-1 driver, which has none, the check is over nothing), and its cancel probe
+  passed;
 - every shard saw the same document manifest and the same step plan (their SHA-256s), and the
   indexes the shards checked cover each document and each planned step exactly once.
 
@@ -29,9 +31,9 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness import summary  # noqa: E402
 
-SAME = ("harnessVersion", "rustAnalyzerVersion", "driverSha256", "corpora")
+SAME = ("harnessVersion", "driverProtocol", "rustAnalyzerVersion", "driverSha256", "corpora")
 ONCE = ("warmupSecs", "rssAfterLoadMiB", "cliSecs", "firstFullSecs", "documents", "warmFullSecs",
-        "rssAfterFullMiB")
+        "rssAfterFullMiB", "sidecarBytes")
 # What every shard must record for every corpus before its coverage can be checked.
 COVERAGE = ("documents", "manifestSha256", "checkedDocuments", "plannedSteps", "planSha256", "checkedSteps")
 ALONE = ("aloneEqual", "aloneEscalated", "aloneReloaded")
@@ -66,6 +68,7 @@ def merge(shards, target):
     passed = not failures and details and not any(corpus["failures"] for corpus in details)
     record = {
         "harnessVersion": first["harnessVersion"],
+        "driverProtocol": first.get("driverProtocol"),
         "rustAnalyzerVersion": first["rustAnalyzerVersion"],
         "driverSha256": first["driverSha256"],
         "recordedOn": max(str(shard.get("recordedOn")) for shard in shards),
@@ -116,6 +119,8 @@ def merge_corpus(name, parts):
             fail("shard {0}: no equal full emission at the start".format(k))
         if checks.get("finalFullBytesEqual") is not True:
             fail("shard {0}: no equal full emission at the end".format(k))
+        if checks.get("finalSidecarBytesEqual") is not True:
+            fail("shard {0}: no equal full sidecar at the end".format(k))
         if not cancel_passed(part.get("cancel")):
             fail("shard {0}: no passing cancel probe".format(k))
         absent = [key for key in COVERAGE if key not in part]
@@ -134,6 +139,9 @@ def merge_corpus(name, parts):
         out["checks"][key] = sum((p.get("checks") or {}).get(key, 0) for p in parts)
     out["checks"]["finalFullBytesEqual"] = all((p.get("checks") or {}).get("finalFullBytesEqual") is True
                                                for p in parts)
+    out["checks"]["finalSidecarBytesEqual"] = all(
+        (p.get("checks") or {}).get("finalSidecarBytesEqual") is True for p in parts)
+    out["checks"]["sidecarAloneEqual"] = sum((p.get("checks") or {}).get("sidecarAloneEqual", 0) for p in parts)
     if complete:
         differ = [key for key in ("manifestSha256", "documents", "planSha256", "plannedSteps")
                   if len({json.dumps(part[key]) for part in parts}) != 1]
