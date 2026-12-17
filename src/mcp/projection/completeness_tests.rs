@@ -1261,3 +1261,90 @@ fn a_dangling_declaration_proof_fails_typed_in_both_readings() {
         }
     }
 }
+
+/// #1738: the issue's spurious gap samples. A format string, its captures, a named format
+/// argument's name, and string literals and comments in an opaque token tree cannot hold a
+/// call, so documents that spell the name only there leave incoming calls and caller graphs
+/// complete. A real call inside an opaque token tree still counts.
+#[test]
+fn names_in_literals_comments_and_format_strings_are_not_call_gaps() {
+    let spurious = [
+        (
+            "src/format.rs",
+            "fn F(Target: u8) {\n    assert_eq!(Target, 200, \"{Target}: prior selected source: {Target}\");\n    eprintln!(\"driver: build scripts: {Target}\");\n}\n",
+        ),
+        (
+            "src/include.rs",
+            "fn I() { let _ = include_str!(\"Target/extractor_inputs.rs\"); }\n",
+        ),
+        (
+            "src/json.rs",
+            "fn J() { let _ = json!({\"displayName\":\"Target\", \"call\": \"Target()\"}); }\n",
+        ),
+        (
+            "src/named.rs",
+            "fn N() { let _ = format!(\"{Target}\", Target = 1); }\n",
+        ),
+        (
+            "src/comment.rs",
+            "fn C() { wrap!(/* Target() */ 1, // Target()\n 2); }\n",
+        ),
+    ];
+    for (hidden, gaps) in [
+        (None, json!([])),
+        (
+            Some("fn H() {\n    wrap!(vec![Target()]);\n}\n"),
+            json!([{"path":"src/hidden.rs","line":2}]),
+        ),
+        (
+            Some("fn H() {\n    wrap!(\"x\", assert_eq!(Target(), 1));\n}\n"),
+            json!([{"path":"src/hidden.rs","line":2}]),
+        ),
+    ] {
+        let mut sources = vec![
+            ("defs/target.rs", "fn Target() {}\n"),
+            ("src/a.rs", "fn A() { Target(); }\n"),
+        ];
+        sources.extend(spurious);
+        sources.extend(hidden.map(|text| ("src/hidden.rs", text)));
+        let fixture = PublishedFixture::new(&sources, &[("src/a.rs", "defs/target.rs")]);
+        let partial = gaps != json!([]);
+        for page in [
+            incoming_page(&fixture, ("defs/target.rs", "Target"), 50, false),
+            graph_page(&fixture, ("defs/target.rs", "Target"), true),
+        ] {
+            let completeness = &page["data"]["completeness"];
+            assert_eq!(completeness["gaps"], gaps, "{page}");
+            assert_eq!(completeness["gapDocuments"], u64::from(partial), "{page}");
+            assert_eq!(completeness["boundSites"], 1, "{page}");
+            assert_eq!(
+                completeness["status"],
+                if partial { "partial" } else { "complete" },
+                "{page}"
+            );
+            assert_eq!(page["partial"], partial, "{page}");
+        }
+    }
+}
+
+/// #1738: outgoing calls need a `(` outside literals and comments in an opaque region.
+#[test]
+fn a_parenthesis_in_a_format_string_is_not_an_outgoing_gap() {
+    let fixture = PublishedFixture::new(
+        &[(
+            "src/o.rs",
+            "fn Target() {}\nfn O() {\n    Target();\n    eprintln!(\"calls f() for {x}\", x = 1);\n    wrap!(\"g()\" /* h() */);\n}\nfn P() {\n    Target();\n    wrap!(\"g()\", hidden());\n}\n",
+        )],
+        &[("src/o.rs", "src/o.rs")],
+    );
+    for (root, gaps) in [
+        ("O", json!([])),
+        ("P", json!([{"path":"src/o.rs","line":9}])),
+    ] {
+        let page = outgoing_page(&fixture, "src/o.rs", root, false);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["gaps"], gaps, "{root} {page}");
+        assert_eq!(completeness["boundSites"], 1, "{root} {page}");
+        assert_eq!(page["partial"], gaps != json!([]), "{root} {page}");
+    }
+}
