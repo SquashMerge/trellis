@@ -3,7 +3,7 @@
 - **Issue:** [#1690](https://github.com/SquashMerge/trellis/issues/1690)
 - **Owner ruling:** Phase 2 adds a continuation for producer references in the standalone call tools and the call graph (owner, 2026-12-14, [comment on #1690](https://github.com/SquashMerge/trellis/issues/1690)). The owner accepted the [#1690 design](https://github.com/SquashMerge/trellis/pull/1728)'s recommendations as Prime amended them (2026-12-16/17): the graph continues by a pinned per-subject handoff, not a graph offset (answer 3), and `offset` and `limit` count kept stream rows across all segments (answer 8). This is slice 1 of that design: D1–D5 for the native and producer reference segments.
 - **Date:** 2026-12-17
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-17 under the owner's amendment-ratification delegation (2026-11-08). It implements slice 1 (reference paging) of the owner-approved #1690 design (#1728; owner answers of 2026-12-17). Prime's source review cleared it at b13d7920 (issuecomment-7819971363).
 - **Amends:** [#1684 directional lists and graphs](1684-producer-references-in-native-gaps.md#directional-lists-and-graphs), [#1684 Explore and architecture display](1684-producer-references-in-native-gaps.md#explore-and-architecture-display), [#1684 shared status and catalog](1684-producer-references-in-native-gaps.md#shared-status-and-catalog), [#1700 paging](1700-call-list-paging.md#paging), [#1700 completeness of a page](1700-call-list-paging.md#completeness-of-a-page), [#1674 the summary](1674-answer-completeness.md#the-summary)
 
 This replaces #1684's "Known phase 1 limit". Producer calls, the second segment of the
