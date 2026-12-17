@@ -44,6 +44,7 @@ unchanged.
   schema resource: resource listings are model-visible, and a client that wants the full
   schemas wants them at `tools/list` time. The relay carries the flag to the daemon in its
   attach request.
+  *Amended by [#1682: advertised input schemas without bounds](1682-input-envelope.md): the flag also advertises the full input schemas; by default input schemas leave out their bounds.*
 - **Budget.** Each default catalog entry (name, description, annotations, input schema and
   envelope) is at most 4,096 bytes, except `trellis_rules_explain` at 6,144 bytes: its input
   schema, which this amendment leaves unchanged, is 3,966 bytes on its own. The default
