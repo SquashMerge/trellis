@@ -7831,7 +7831,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 69,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 70,
             "{reply}"
         );
     }
@@ -21791,6 +21791,97 @@ fn call_graph_budget_references_child() {
             assert_eq!(data["references"]["items"], json!([]), "{envelope}");
             assert_eq!(data["references"]["provenance"], json!([]), "{envelope}");
             assert_eq!(data["referenceCoverage"]["gapDocuments"], 0, "{envelope}");
+            drop(session);
+        });
+}
+
+/// #1690 (D4): two graph attempts at one basis that the deadline stops at different points
+/// hand off their subjects' producer rows without skipping any: each attempt's sample and
+/// handoff pages read through the standalone tool at the pinned basis cover every retained
+/// subject's rows, a prefix where an entry's offset is past 0.
+#[test]
+fn call_graph_attempts_cut_at_different_nodes_hand_off_every_row() {
+    run_hook_child("call_graph_handoff_attempts_child");
+}
+
+#[test]
+#[ignore = "runs only as the child of call_graph_attempts_cut_at_different_nodes_hand_off_every_row"]
+fn call_graph_handoff_attempts_child() {
+    use crate::{explore_catalog::Checkout, graph_query_store::ReferenceFanout};
+    use trellis::mcp::catalog::ToolSet;
+
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let listener = bind_phase_socket();
+            let ReferenceFanout {
+                temp,
+                identity,
+                topology,
+                entry,
+                ..
+            } = ReferenceFanout::publish();
+            let checkout = Checkout::published(temp, identity, topology).await;
+            let runtime = checkout
+                .registry
+                .lock()
+                .await
+                .runtime(&checkout.identity.root_key)
+                .unwrap();
+            let mut session = checkout.session(ToolSet::Default);
+            let mut attempts = Vec::new();
+            // The first attempt searches only the root; the second also searches the first
+            // branches it admitted.
+            for inspected in [1, 4] {
+                if inspected > 1 {
+                    // Cancel the first cut's clock skew: the call clock reads real time again,
+                    // held still until the next cut advances it.
+                    runtime.freeze_mcp_call_clock_for_tests(
+                        std::time::Instant::now() - Duration::from_millis(4000),
+                    );
+                }
+                let id = session.send(
+                    "tools/call",
+                    json!({"name":"trellis_call_graph","arguments":{"schemaVersion":1,
+                        "symbolId":entry,"direction":"callees","depth":2,"includeTests":true,
+                        "maxNodes":150,"maxCalls":500}}),
+                );
+                for _ in 0..inspected {
+                    let mut gate = hold_at_node_hook(&listener);
+                    gate.write_all(b"!").unwrap();
+                }
+                let mut gate = hold_at_node_hook(&listener);
+                runtime.advance_mcp_clock_for_tests(Duration::from_millis(4000));
+                gate.write_all(b"!").unwrap();
+                let reply = session.reply();
+                assert_eq!(reply["id"], id);
+                tool(&reply, None, true);
+                let envelope = reply["result"]["structuredContent"].clone();
+                assert_eq!(envelope["truncationReason"], "deadline", "{envelope}");
+                attempts.push(envelope);
+            }
+            assert_eq!(attempts[0]["evidenceBasis"], attempts[1]["evidenceBasis"]);
+            let nodes =
+                |attempt: &Value| attempt["data"]["result"]["nodes"].as_array().unwrap().len();
+            assert!(
+                nodes(&attempts[1]) > nodes(&attempts[0]),
+                "the attempts stop at different points"
+            );
+            let mut followed = Vec::new();
+            for attempt in &attempts {
+                assert_eq!(attempt["data"]["producerHandoff"]["broadened"], json!([]));
+                followed.push(crate::reference_paging::follow_handoff(
+                    &mut session,
+                    attempt,
+                ));
+            }
+            assert!(
+                followed[1].len() > followed[0].len(),
+                "the later cut searched more subjects: {followed:?}"
+            );
             drop(session);
         });
 }

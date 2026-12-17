@@ -169,7 +169,7 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 69);
+  assert.equal(describe.toolVersion.const, 70);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -688,11 +688,14 @@ test("each tool's one failure schema accepts exactly the #864 failure shape", ()
   const appFiltered = ["trellis_find_symbols", "trellis_search_symbols", "trellis_call_graph", "trellis_metrics"];
   // #1376: rules_for fails as the rules tools do, but reads no core, so never `building`.
   const rulesFor = ["trellis_rules_for"];
+  // #1690: a call list's producer reference read past the site bound is `bounded_work`.
+  const referencePaged = ["trellis_incoming_calls", "trellis_outgoing_calls"];
   // #930: every tool may answer `response_too_large` for a finished answer over the cap.
   const codesOf = (name) => [...resolved,
     ...(architecture.includes(name) || rulesFor.includes(name)
       ? ["invalid_rules", "rules_not_found", "bounded_work"]
-      : appFiltered.includes(name) ? ["invalid_rules", "bounded_work"] : []),
+      : appFiltered.includes(name) ? ["invalid_rules", "bounded_work"]
+        : referencePaged.includes(name) ? ["bounded_work"] : []),
     "response_too_large", "workspace_selection_failed",
     ...(architecture.includes(name) || appFiltered.includes(name) ? ["building"] : [])];
   const keys = (object, allowed) => Object.keys(object).every((key) => allowed.includes(key));
@@ -956,5 +959,42 @@ test("code-mode discovery of the default and explore catalogs stays small", () =
   for (const tool of [...tools, ...explore]) {
     const budget = tool.name === "trellis_workspace_describe" ? 512 : 256;
     assert.ok(Buffer.byteLength(tool.description) <= budget, tool.name);
+  }
+});
+
+// #1690: call lists page one stream with `segment`; a call graph hands its producer rows off.
+test("call lists accept segment and the graph declares a closed producer handoff", () => {
+  const expectedBasis = { indexGeneration: "123e4567-e89b-42d3-a456-426614174000", indexRevision: 7 };
+  for (const name of ["trellis_incoming_calls", "trellis_outgoing_calls"]) {
+    const tool = tools.find(tool => tool.name === name);
+    const input = ajv.compile(tool.inputSchema);
+    const valid = { schemaVersion: 1, lookupKey: "src/a.rs::f" };
+    for (const segment of ["all", "producer"]) assert.ok(input({ ...valid, segment }), JSON.stringify(input.errors));
+    for (const segment of ["native", "", null, 1]) assert.equal(input({ ...valid, segment }), false, `${name} ${segment}`);
+    const data = tool.outputSchema.oneOf[0].properties.data;
+    const page = ajv.compile({ $defs: tool.outputSchema.$defs, ...data.properties.page });
+    assert.ok(page({ offset: 0, nextOffset: 5,
+      nextCall: { tool: name, arguments: { ...valid, offset: 5, expectedBasis, segment: "producer" } } }),
+      JSON.stringify(page.errors));
+    assert.equal(data.properties.producerHandoff, undefined, name);
+    // A reference read past the site bound is typed (the published schema may inline Failure).
+    assert.ok(JSON.stringify(tool.outputSchema).includes('"bounded_work"'), name);
+  }
+  const graph = tools.find(tool => tool.name === "trellis_call_graph").outputSchema;
+  for (const alternative of graph.oneOf.filter(alternative => alternative.properties?.data?.properties?.result)) {
+    const data = alternative.properties.data;
+    assert.ok(data.required.includes("producerHandoff"));
+    const handoff = ajv.compile({ $defs: graph.$defs, ...data.properties.producerHandoff });
+    const valid = { tool: "trellis_incoming_calls",
+      arguments: { schemaVersion: 1, segment: "producer", expectedBasis, semanticProducerId: "rust-analyzer" },
+      broadened: ["app", "includeTests"],
+      subjects: [{ symbolId: `sid:v1:${"a".repeat(32)}`, offset: 3, total: 9 }], restartFromNode: null };
+    assert.ok(handoff(valid), JSON.stringify(handoff.errors));
+    assert.ok(handoff({ ...valid, subjects: [], restartFromNode: 4 }), JSON.stringify(handoff.errors));
+    assert.equal(handoff({ ...valid, arguments: { ...valid.arguments, segment: "all" } }), false);
+    assert.equal(handoff({ ...valid, arguments: { ...valid.arguments, offset: 0 } }), false);
+    assert.equal(handoff({ ...valid, broadened: ["depth"] }), false);
+    assert.equal(handoff({ ...valid, cursor: "x" }), false);
+    assert.equal(handoff({ ...valid, restartFromNode: -1 }), false);
   }
 });

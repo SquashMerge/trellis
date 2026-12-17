@@ -5916,6 +5916,14 @@
           "schemaVersion": {
             "const": 1
           },
+          "segment": {
+            "default": "all",
+            "description": "\"producer\": only the producer references.",
+            "enum": [
+              "all",
+              "producer"
+            ]
+          },
           "semanticProducerId": {
             "type": "string"
           },
@@ -6019,6 +6027,14 @@
           },
           "schemaVersion": {
             "const": 1
+          },
+          "segment": {
+            "default": "all",
+            "description": "\"producer\": only the producer references.",
+            "enum": [
+              "all",
+              "producer"
+            ]
           },
           "semanticProducerId": {
             "maxLength": 512,
@@ -6360,6 +6376,14 @@
           "schemaVersion": {
             "const": 1
           },
+          "segment": {
+            "default": "all",
+            "description": "\"producer\": only the producer references.",
+            "enum": [
+              "all",
+              "producer"
+            ]
+          },
           "semanticProducerId": {
             "type": "string"
           },
@@ -6463,6 +6487,14 @@
           },
           "schemaVersion": {
             "const": 1
+          },
+          "segment": {
+            "default": "all",
+            "description": "\"producer\": only the producer references.",
+            "enum": [
+              "all",
+              "producer"
+            ]
           },
           "semanticProducerId": {
             "maxLength": 512,

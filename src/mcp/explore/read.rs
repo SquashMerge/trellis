@@ -818,6 +818,11 @@ pub(super) fn attempt(
                     &[&facts.relation.selected.selected.declaration],
                     &McpReferenceScope {
                         documents: Some(&sources),
+                        window: reference_window(
+                            offset,
+                            effective_limit,
+                            facts.relation.calls.len(),
+                        ),
                         ..Default::default()
                     },
                     check,
@@ -889,6 +894,7 @@ pub(super) fn attempt(
                     subjects,
                     &McpReferenceScope {
                         range: range.as_ref(),
+                        window: reference_window(offset, effective_limit, facts.calls.len()),
                         ..Default::default()
                     },
                     check,
@@ -1178,6 +1184,24 @@ pub(super) fn attempt(
         hook(super::Stage::Materialized);
     }
     frame.sections(&target.candidate, &sections, &omitted, check)
+}
+
+/// #1690: a callers or callees section's page reads only its own producer reference rows:
+/// the part of `offset .. offset + limit` past the section's `native` rows. Every row is
+/// still counted for the section's `total`.
+fn reference_window(
+    offset: usize,
+    limit: usize,
+    native: usize,
+) -> crate::store::mcp_read::ReferenceWindow {
+    let start = offset.saturating_sub(native);
+    crate::store::mcp_read::ReferenceWindow {
+        offset: start,
+        limit: offset
+            .saturating_add(limit)
+            .saturating_sub(native)
+            .saturating_sub(start),
+    }
 }
 
 /// A governance row as Explore answers it (#1705): its limitations defer to Explore targets,
