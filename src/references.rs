@@ -599,12 +599,12 @@ pub(crate) struct RawSite {
     #[serde(skip)]
     attributed: Option<(usize, usize)>,
 }
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Target {
     Native(usize),
     External(external::ExternalIdentity),
 }
-#[derive(Default)]
+#[derive(Default, Hash)]
 struct SiteResolution {
     targets: BTreeSet<Target>,
     proof: BTreeSet<usize>,
@@ -620,12 +620,14 @@ struct SiteResolution {
 /// A Rust module's `pub` or `pub(crate)` glob import (#1717), as its own site's resolution
 /// proved it: the module's key below its file (`""`, or `inline` inside inline modules),
 /// the names that module binds without a declaration of its own, and the glob's source.
+#[derive(Hash)]
 struct GlobSite {
     suffix: String,
     named: BTreeSet<String>,
     resolution: GlobResolution<(usize, String)>,
 }
 /// What a glob's path names (#1717).
+#[derive(Hash)]
 enum GlobResolution<T> {
     /// Its source modules, all in the importing crate: one, or one per `cfg` variant.
     Modules(BTreeSet<T>),
@@ -652,12 +654,14 @@ pub(crate) enum GlobSource {
 /// A Rust module's named `pub` or `pub(crate)` import (#1712), as its own site's resolution
 /// proved it: the key it spells below its file (`B`, or `inline::B` inside inline modules)
 /// and what that binds.
+#[derive(Hash)]
 struct ReexportSite {
     suffix: String,
     /// The import's range, when it renames (`as C`): its alias is a declaration too.
     alias: Option<(usize, usize)>,
     resolution: ReexportResolution,
 }
+#[derive(Hash)]
 enum ReexportResolution {
     /// Every declaration the import binds, in either namespace, by document and syntax ID,
     /// all in the importing crate.
@@ -2082,6 +2086,7 @@ fn file_references<'a>(
     let mut materialized = false;
     // The target syntax IDs of this source's call facts (#1266), each allocated once.
     let mut interned: BTreeMap<String, Arc<str>> = BTreeMap::new();
+    let mut resolutions = incremental::ResolutionDigest::default();
     for (
         ordinal,
         PreparedSite {
@@ -2113,6 +2118,7 @@ fn file_references<'a>(
             locate,
             check,
         )?;
+        resolutions.site(&charged);
         incremental::resolution_endpoints(&mut endpoints, &charged);
         charge.glob = charged.glob.take();
         plan.push(read, charge)?;
@@ -2205,6 +2211,7 @@ fn file_references<'a>(
                 .map(u32::try_from)
                 .collect::<std::result::Result<_, _>>()?,
             eligibility,
+            resolutions: resolutions.finish(),
         },
     })
 }

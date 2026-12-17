@@ -1210,7 +1210,9 @@ mod engine {
                 read_a
             },
         };
-        // The first catalog that differs from a base's, in the gates' order.
+        // The first catalog that differs from a base's, in the gates' order. A changed Rust
+        // catalog alone builds incrementally, and every clean source must then resolve as it
+        // did (#1681); with any other catalog changed too, it stays the reason.
         let catalog_change =
             |base: &ArchitectureCore,
              changed: &dependencies::ChangedDocuments,
@@ -1218,7 +1220,7 @@ mod engine {
                 if changed.native.is_empty() {
                     return None;
                 }
-                [
+                let reason = [
                     (
                         references.rust_digest,
                         base.dependencies.rust_catalog,
@@ -1241,7 +1243,21 @@ mod engine {
                     ),
                 ]
                 .into_iter()
-                .find_map(|(current, old, reason)| (current != old).then_some(reason))
+                .find_map(|(current, old, reason)| (current != old).then_some(reason));
+                match reason {
+                    Some(FullReason::RustCatalogChanged) => [
+                        (references.python_digest, base.dependencies.python_catalog),
+                        (
+                            references.javascript_digest,
+                            base.dependencies.javascript_catalog,
+                        ),
+                        (references.java_digest, base.dependencies.java_catalog),
+                    ]
+                    .into_iter()
+                    .any(|(current, old)| current != old)
+                    .then_some(FullReason::RustCatalogChanged),
+                    reason => reason,
+                }
             };
         let mut newest_reason = None;
         let mut chosen = None;
@@ -1282,6 +1298,8 @@ mod engine {
                     newest_reason.get_or_insert(reason);
                 }
                 None => {
+                    references.rust_catalog_changed =
+                        references.rust_digest != base.dependencies.rust_catalog;
                     chosen = Some((i, changed, references));
                     break;
                 }
