@@ -1126,6 +1126,7 @@ incrementally. Manifest provenance-only changes do not trigger the manifest gate
 JavaScript/TypeScript digest likewise leaves out its package descriptors' native revision and
 dependency hash. Each digest normalizes positions to per-document ranks while preserving
 coincident positions and all resolution-semantic fields.
+*Amended by [#1681: a changed Rust catalog builds incrementally when every clean source resolves as before](amendments/architecture-view/1681-rust-catalog-change-incremental.md).*
 
 A semantic import changes stable producer or raw-selection identity and therefore builds in
 full. A native N→semantic S catch-up preserves the raw selection and the native revision, and is

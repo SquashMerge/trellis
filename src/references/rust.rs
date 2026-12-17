@@ -306,7 +306,22 @@ pub(super) enum SiteSyntax<'a> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct GlobUse {
     names: usize,
+    /// The names themselves (#1681): a build over a changed catalog may give the same number
+    /// of other names.
+    digest: u64,
     outcome: GlobOutcome,
+}
+
+impl Names {
+    /// Which names a private glob was given, for [`GlobUse`] (#1681).
+    fn digest(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for name in self.names.keys() {
+            name.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
 }
 
 #[cfg(test)]
@@ -315,6 +330,7 @@ impl GlobUse {
     pub(crate) fn for_tests(names: usize) -> Self {
         Self {
             names,
+            digest: 0,
             outcome: GlobOutcome::NoRoot,
         }
     }
@@ -3320,6 +3336,7 @@ impl RustResolver<'_> {
                 let outcome = self.unseen(doc, tree, scope, import, names, check)?;
                 self.execution.glob = Some(GlobUse {
                     names: names.names.len(),
+                    digest: names.digest(),
                     outcome: outcome.clone(),
                 });
                 outcome
@@ -3327,7 +3344,7 @@ impl RustResolver<'_> {
             SiteSyntax::Recorded(recorded) => {
                 let recorded = recorded.context("incremental glob without its syntax")?;
                 ensure!(
-                    recorded.names == names.names.len(),
+                    recorded.names == names.names.len() && recorded.digest == names.digest(),
                     "incremental glob names changed"
                 );
                 if !matches!(recorded.outcome, GlobOutcome::NoRoot | GlobOutcome::Error) {
