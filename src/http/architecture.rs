@@ -617,15 +617,21 @@ impl DaemonState {
         let Ok(head) = self.store.index_baseline() else {
             return;
         };
-        let loaded = self.store.rules_bundle();
-        let observed_rules = loaded
-            .as_ref()
-            .ok()
-            .and_then(|config| config.as_ref())
-            .map(|config| config.content_hash.clone());
-        let rules = match loaded {
-            Ok(config) => config.map(|config| config.content_hash),
-            Err(_) => Some("unreadable".into()),
+        let Ok((loaded, unreadable)) =
+            self.store
+                .evidence_response_daemon_local()
+                .and_then(|response| {
+                    let rules = response.owner_rules_at(None);
+                    response.finish(rules)
+                })
+        else {
+            return;
+        };
+        let observed_rules = loaded.as_ref().map(|config| config.content_hash.clone());
+        let rules = if unreadable {
+            Some("unreadable".into())
+        } else {
+            observed_rules.clone()
         };
         let seen = Some((head, rules));
         // The head is recorded and its turn submitted under one lock, so the settled wait
@@ -1063,9 +1069,19 @@ impl DaemonState {
         // it, so a core of this revision is enough, unless that core resolved references through
         // specifier mappings (#1131): a file that does not load maps nothing, so the owner then
         // builds the core of no file.
-        let loaded = response.rules_bundle();
-        let unreadable = loaded.is_err();
-        let config = loaded.ok().flatten();
+        // #1569: lenient per file, so a nested file that does not load leaves the root file's
+        // mappings to the references.
+        let (config, unreadable) = response.owner_rules_at(None);
+        // #1569: an older revision is built under its own bundle, its nested apps its own.
+        let older_pin = owner
+            .state
+            .lock()
+            .unwrap()
+            .older
+            .as_ref()
+            .map(|older| older.pin)
+            .filter(|pin| *pin != head);
+        let older_config = older_pin.map(|pin| (pin, response.owner_rules_at(Some(pin)).0));
         let specifiers = config
             .as_ref()
             .map_or_else(Vec::new, |config| config.specifiers().to_vec());
@@ -1082,13 +1098,20 @@ impl DaemonState {
             state.head = Some(head);
             state.observe_rules(&head_key);
             let head_done = state.published.iter().any(|p| {
-                p.key == head_key || (unreadable && p.key.pin == head && p.specifiers.is_empty())
+                p.key == head_key || (unreadable && p.key.pin == head && p.specifiers == specifiers)
             });
-            // The rules decide what an older revision shows, so that request is for this file.
+            // The rules decide what an older revision shows, so that request is for this
+            // file's bundle at that revision.
             let older = state
                 .older
                 .take()
-                .filter(|older| older.rules_hash == head_key.rules_hash)
+                .filter(|older| {
+                    older_config.as_ref().is_some_and(|(pin, config)| {
+                        older.pin == *pin
+                            && older.rules_hash
+                                == config.as_ref().map(|config| config.content_hash.clone())
+                    })
+                })
                 .filter(|older| older.pin != head)
                 .filter(|older| !state.published.iter().any(|p| p.key == *older));
             state.older = older;
@@ -1156,6 +1179,12 @@ impl DaemonState {
             owner.hook("architecture_deferred_to_catchup");
         }
         let pin = key.pin;
+        // An older revision's build reads its own bundle, which the request matched.
+        let config = if pin == head {
+            config
+        } else {
+            older_config.and_then(|(_, config)| config)
+        };
         #[cfg(feature = "test-support")]
         let _work_limit = owner
             .work_limit
@@ -1488,18 +1517,30 @@ impl DaemonState {
             .store
             .evidence_response_daemon_local()
             .and_then(|response| {
-                let rules = response.rules_bundle();
-                Ok((response.selected_pin(None)?, rules))
+                let selected = response.selected_pin(None)?;
+                let hash = |pin| {
+                    response
+                        .owner_rules_at(pin)
+                        .0
+                        .map(|config| config.content_hash)
+                };
+                let current = hash(None);
+                // #1569: an older revision's bundle decides its nested apps from it.
+                let built = if key.pin == selected {
+                    current.clone()
+                } else {
+                    hash(Some(key.pin))
+                };
+                Ok((selected, current, built))
             });
         drop(lease);
-        let (selected, loaded) = selected.map_err(|error| {
+        let (selected, current, built) = selected.map_err(|error| {
             if contention(&error) {
                 error
             } else {
                 error.context("cancelled: architecture head not admitted")
             }
         })?;
-        let current = loaded.ok().flatten().map(|config| config.content_hash);
         // An observation ends the episode even when this operation cannot publish.
         // In particular, a later return to A must not resurrect its pre-B base.
         self.architecture
@@ -1516,7 +1557,7 @@ impl DaemonState {
             "cancelled: architecture head superseded"
         );
         anyhow::ensure!(
-            current == key.rules_hash,
+            built == key.rules_hash,
             "cancelled: architecture rules superseded"
         );
         Ok(())
@@ -1687,9 +1728,8 @@ impl DaemonState {
                 .is_ok_and(|(head, fresh)| {
                     if head.index_generation != pin.index_generation {
                         let rules = fresh
-                            .rules_bundle()
-                            .ok()
-                            .flatten()
+                            .owner_rules_at(None)
+                            .0
                             .map(|config| config.content_hash);
                         self.architecture
                             .0

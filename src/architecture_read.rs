@@ -660,14 +660,13 @@ impl EvidenceResponse {
         strict: bool,
     ) -> Result<ArchitectureConfiguration> {
         let pin = self.selected_pin(None)?;
-        // #1569, slice 4: a lenient read keeps the root file when a nested file does not
-        // load; nothing of a nested file serves a references read yet.
-        let config = match self.rules_bundle() {
-            Ok(config) => config,
-            Err(_) if !strict => {
-                crate::rules::load(Path::new(self.store.workspace_root())).unwrap_or(None)
-            }
-            Err(error) => return Err(error),
+        // #1569, slice 4: a lenient read keeps the root file when only a nested file does
+        // not load, from the same capture; nothing of a nested file serves a references read
+        // yet.
+        let config = if strict {
+            self.rules_bundle_at(Some(pin))?
+        } else {
+            self.rules_lenient_at(Some(pin))
         };
         Ok(ArchitectureConfiguration { pin, config })
     }
@@ -815,7 +814,7 @@ impl EvidenceResponse {
             })
             .context("invalid_request: paths")?;
         check()?;
-        let config = self.rules_bundle()?.context("rules_not_found")?;
+        let config = self.rules_bundle_at(None)?.context("rules_not_found")?;
         self.governance_at(&config, &paths, check)
     }
 
@@ -875,10 +874,11 @@ impl EvidenceResponse {
         kind: &str,
         parsed: &ArchitectureArguments,
     ) -> Result<Option<crate::rules::Config>> {
+        // #1569: the nested apps are those of the revision the operation reads.
         let config = if kind == "references" && !parsed.apps() {
             None
         } else {
-            self.rules_bundle()?
+            self.rules_bundle_at(parsed.pin())?
         };
         if matches!(kind, "check" | "explain" | "diff") && config.is_none() {
             anyhow::bail!("rules_not_found");
@@ -887,23 +887,25 @@ impl EvidenceResponse {
     }
 
     /// A rules diff (#1373): the production instances of `base` and `head`, two cores of the
-    /// same rules file, each evaluated as `rules check` evaluates it, then compared.
+    /// same rules file, each evaluated as `rules check` evaluates it, then compared. Each
+    /// side's bundle decides its nested apps from its own revision (#1569): `configs` is the
+    /// base's, then the head's.
     pub(crate) fn rules_diff_at(
         &self,
         parsed: &ArchitectureArguments,
-        config: &crate::rules::Config,
+        configs: (&crate::rules::Config, &crate::rules::Config),
         base: &ArchitectureCore,
         head: &ArchitectureCore,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<serde_json::Value> {
-        let side = |core| DiffInput {
+        let side = |config, core| DiffInput {
             response: self,
             config,
             core,
             workspace: None,
             explain: true,
         };
-        Self::rules_diff_of(parsed, side(base), side(head), check)
+        Self::rules_diff_of(parsed, side(configs.0, base), side(configs.1, head), check)
     }
 
     /// The arguments a rules diff evaluates the side at `pin` with: `parsed`'s, at that pin,
@@ -1816,7 +1818,7 @@ impl EvidenceResponse {
     ) -> Result<serde_json::Value> {
         options.validate()?;
         check()?;
-        let config = self.rules_bundle()?;
+        let config = self.rules_bundle_at(options.pin)?;
         let view = self.architecture_view_head(options, config.as_ref())?;
         let pin = match &view {
             ArchitectureView::Ready { pin, .. } => *pin,
@@ -2163,7 +2165,7 @@ impl EvidenceResponse {
         query: &crate::architecture_details::Query,
     ) -> Result<crate::rules::Config> {
         let config = self
-            .rules_bundle()?
+            .rules_bundle_at(Some(query.pin))?
             .context("rules_conflict: rules file missing")?;
         ensure!(
             config.content_hash == query.rules_hash,
@@ -2249,7 +2251,7 @@ impl EvidenceResponse {
     pub(crate) fn rules_edit_inventory(&self, pin: IndexPin) -> Result<serde_json::Value> {
         self.selected(Some(pin))?;
         let config = self
-            .rules_bundle()?
+            .rules_bundle_at(Some(pin))?
             .context("not_found: rules file missing")?;
         crate::rules_edit::inventory(&config, pin)
     }

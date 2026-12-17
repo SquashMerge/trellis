@@ -193,7 +193,7 @@ pub(crate) fn inventory(config: &rules::Config, pin: IndexPin) -> Result<Value> 
         })
         .collect::<Result<Vec<Value>>>()?;
     Ok(
-        json!({"indexGeneration":pin.index_generation.to_string(),"indexRevision":pin.index_revision,"rulesFile":rules::descriptor(config),"exceptions":exceptions,"layers":rules::view_layers(config)}),
+        json!({"indexGeneration":pin.index_generation.to_string(),"indexRevision":pin.index_revision,"rulesFile":rules::descriptor(config),"exceptions":exceptions,"layers":rules::edit_layers(config)}),
     )
 }
 pub(crate) struct Proposal {
@@ -632,7 +632,7 @@ mod tests {
                     .text
                     .contains("display = 'hidden' # keep hint")
             );
-            assert_eq!(rules::view_layers(&proposal.config)[1]["display"], "hidden");
+            assert_eq!(rules::edit_layers(&proposal.config)[1]["display"], "hidden");
         }
     }
     /// #794: every edit keeps authored `[apps.<name>]` tables byte for byte.

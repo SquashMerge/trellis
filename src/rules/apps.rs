@@ -483,29 +483,38 @@ impl Scopes {
 }
 
 /// Resolve authored hidden membership for the explicit workbench metrics population.
-/// Uses the same exact-match, specificity and ambiguity rules as architecture policy.
+/// Uses the same exact-match, specificity and ambiguity rules as architecture policy, in each
+/// path's own scope (#1569): a path of a nested app is matched only against its own file's
+/// layers, relative to its root, and one with an implicit layer is never hidden; the root
+/// file's patterns judge only the root scope.
 pub(crate) fn hidden_layer_paths(
     config: &Config,
     paths: &[&str],
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<BTreeSet<String>> {
     let mut work = Work::new(work::rules_limit(paths.len(), 0));
-    let patterns: usize = config
-        .layers
-        .values()
-        .map(|layer| layer.patterns.len())
-        .sum();
     ensure!(
-        work.charge(paths.len().saturating_mul(patterns)),
+        work.charge(paths.len().saturating_mul(config.pattern_count())),
         "bounded_work: layer assignment pattern budget"
     );
-    let mut matcher = LayerMatcher::new(config);
+    let mut relations = BTreeMap::new();
     let mut hidden = BTreeSet::new();
     for path in paths {
         check()?;
-        if let Some(layer) = matcher.select(path, &mut work, check)?
-            && hidden_layer(config, layer)
-        {
+        let is_hidden = match config.nested_scope_of(path) {
+            None => select_layer(config, &mut relations, path, &mut work, check)?
+                .is_some_and(|layer| hidden_layer(config, layer)),
+            Some(root) => match config.nested_file(root) {
+                None => false,
+                Some(file) => {
+                    let relative = file.relative(path).unwrap_or(path);
+                    select_in(file, &mut relations, relative, &mut work, check)
+                        .map_err(|e| relocate(&file.path, e))?
+                        .is_some_and(|layer| hidden_layer(&file.config, layer))
+                }
+            },
+        };
+        if is_hidden {
             hidden.insert((*path).to_owned());
         }
     }

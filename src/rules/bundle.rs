@@ -161,9 +161,44 @@ pub(crate) fn with_nested(
     source: &mut dyn NestedSource,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Config> {
+    if let Some(nested) = capture_nested(&root, manifests, source, check)? {
+        root.content_hash = bundle_hash(&root.text, &nested);
+        root.nested = nested;
+    }
+    Ok(root)
+}
+
+/// The rules bundle for a reference read, lenient per file (#1569): the bundle when every
+/// file loads; when a nested file does not, the root file alone, from the same capture, so
+/// its own mappings and test features still apply; `None` when the root file is missing or
+/// does not load. Nothing of a nested file serves a reference read yet.
+pub(crate) fn load_lenient(
+    root: &Path,
+    manifests: impl FnOnce() -> Result<Vec<ManifestInput>>,
+) -> Option<Config> {
+    let mut config = super::load(root).ok().flatten()?;
+    let nested = manifests().and_then(|manifests| {
+        let mut dir = crate::file_tree::SourceDir::open(root)?;
+        capture_nested(&config, &manifests, &mut dir, &mut || Ok(()))
+    });
+    if let Ok(Some(nested)) = nested {
+        config.content_hash = bundle_hash(&config.text, &nested);
+        config.nested = nested;
+    }
+    Some(config)
+}
+
+/// The nested files of the bundle of `root` (#1569): `None` when `manifests` have no nested
+/// app candidate.
+fn capture_nested(
+    root: &Config,
+    manifests: &[ManifestInput],
+    source: &mut dyn NestedSource,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Option<Nested>> {
     let candidates = cargo_candidates(manifests, check)?;
     if candidates.nested.is_empty() {
-        return Ok(root);
+        return Ok(None);
     }
     let mut nested = Nested::default();
     let mut active = vec![false; candidates.nested.len()];
@@ -177,7 +212,7 @@ pub(crate) fn with_nested(
         let dir = candidate_root(candidate);
         let manifest = candidates.manifests[candidate.manifest].0.as_str();
         let absorbed = match crate::apps::active_enclosing(&candidates, &active, candidate.within) {
-            None => FileHidden::new(&root, ".").absorbs(dir, manifest, check)?,
+            None => FileHidden::new(root, ".").absorbs(dir, manifest, check)?,
             Some(outer) => match file_of[outer] {
                 Some(index) => {
                     let file = &nested.files[index];
@@ -285,15 +320,13 @@ pub(crate) fn with_nested(
         file_of[at] = Some(index);
         nested.looked_up.insert(dir.to_owned(), Some(index));
     }
-    index_reported(&root, &mut nested)?;
+    index_reported(root, &mut nested)?;
     nested.manifests = manifests
         .iter()
         .filter(|manifest| manifest.path == "Cargo.toml" || manifest.path.ends_with("/Cargo.toml"))
         .cloned()
         .collect();
-    root.content_hash = bundle_hash(&root.text, &nested);
-    root.nested = nested;
-    Ok(root)
+    Ok(Some(nested))
 }
 
 /// Each nested file's layers by reported name (#1569). A reported name that another

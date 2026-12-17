@@ -28,19 +28,21 @@ other schema is unchanged.
   argument). `rulesFile.contentHash` covers the root file and every nested file read, so an
   edit of a nested file alone changes it and every `rulesHash` that carries it.
 - **Descriptions.** The descriptions of check, explain, `rules for` and diff each add one
-  sentence: a nested app's own rules file governs its files, and its names read
-  `<root>:<name>`.
+  sentence: nested apps' own rules files apply.
 
 A `patch` of `trellis_rules_diff` that touches a nested app's rules file, alone or with
 source hunks, is `invalid_request: proposal_unsupported`; its shape is unchanged.
 
 ## Sizes
 
-Measured as compact JSON against the catalog at this change's base:
+Measured as compact JSON and as code-mode discovery (`search({namespace:"trellis"})`, the
+#1673 measure) against the catalog at this change's base (`b597d32f`), and composed on main
+at `58f1b612`:
 
-- the opt-in full catalog (`--tools all --full-output-schemas`) shrinks from 262,798 to
-  262,528 bytes (−270): the four `RuleDiagnostic.path` references and the shared
-  `LayerPolicy` outweigh `scope` and the four description sentences. Its `tools/list` frames
-  stay under the 507,904-byte headroom line of [#1725](1725-catalog-cap.md);
-- the default catalog grows from 25,150 to 25,474 bytes (+324, the description sentences),
-  and its frame stays under its 65,536-byte budget ([#1590](1590-small-output-schemas.md)).
+- the opt-in full catalog grows from 261,798 to 262,348 bytes (+550); its `tools/list`
+  frames stay under the 507,904-byte headroom line of [#1725](1725-catalog-cap.md);
+- the default catalog grows from 25,150 to 25,294 bytes (+144, the description sentences),
+  under its 65,536-byte frame budget ([#1590](1590-small-output-schemas.md));
+- default discovery grows from 15,566 to 15,710 bytes at the base (pin 15,872), and from
+  18,845 to 18,989 composed on `58f1b612` (pin 19,101); Explore discovery is unchanged
+  (1,189 at the base, 1,302 composed).

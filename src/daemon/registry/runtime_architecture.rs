@@ -98,7 +98,7 @@ impl CheckoutRuntime {
         let mut files = None;
         let core = if let Some(app) = &options.app {
             let assignment = (|| {
-                let config = response.rules_bundle()?;
+                let config = response.rules_bundle_at(Some(pin))?;
                 let core = self.architecture_core_for_read(
                     response,
                     pin,
@@ -225,8 +225,9 @@ impl CheckoutRuntime {
         resources.store.verify_root()?;
         let (response, catching_up) = self.evidence_response()?;
         let prepared = (|| {
+            // #1569: the nested apps of the revision the edit is validated at.
             let base = crate::rules_edit::load_base(root, &request.base_hash, || {
-                response.head_manifests(&mut || Ok(()))
+                response.cargo_manifests_at(Some(request.pin()?), &mut || Ok(()))
             })?;
             let proposal = crate::rules_edit::propose(&base.config, request, check)?;
             Ok::<_, anyhow::Error>((base, proposal))
@@ -307,7 +308,7 @@ impl CheckoutRuntime {
         self.projected_response(check, hooks, max_bytes, |response, check| {
             options.validate()?;
             check()?;
-            let config = response.rules_bundle()?;
+            let config = response.rules_bundle_at(options.pin)?;
             use crate::architecture_core::ArchitectureSummary;
             let view = response.architecture_view_head(options, config.as_ref())?;
             let pin = match &view {
@@ -357,7 +358,7 @@ impl CheckoutRuntime {
             let config = if rules == ArchitectureRules::Unused {
                 None
             } else {
-                response.rules_bundle()?
+                response.rules_bundle_at(Some(pin))?
             };
             response.finish((pin, current, config))
         })();
@@ -509,12 +510,14 @@ impl CheckoutRuntime {
         // mappings, none when it is missing or does not load. It takes a core of another file
         // whose mappings are the same; otherwise the current file's core, or one of none.
         let resources = self.resources()?;
-        let current = (!needs.rules).then(|| match response.rules_bundle() {
-            Ok(Some(config)) => (
+        // #1569: lenient per file, so a nested file that does not load keeps the root file's
+        // mappings, as the owner keeps them.
+        let current = (!needs.rules).then(|| match response.rules_lenient_at(Some(pin)) {
+            Some(config) => (
                 Some(config.content_hash.clone()),
                 config.specifiers().to_vec(),
             ),
-            _ => (None, Vec::new()),
+            None => (None, Vec::new()),
         });
         let fits = |core: &crate::architecture_core::ArchitectureCore| {
             current
@@ -774,7 +777,11 @@ impl CheckoutRuntime {
     ) -> anyhow::Result<serde_json::Value> {
         let config = config.ok_or_else(|| anyhow::anyhow!("rules_not_found"))?;
         let base = response.selected_pin(Some(base))?;
-        let core = |pin, compute_older_pin, check: &mut _| {
+        // #1569: the base's nested apps are its own revision's.
+        let base_config = response
+            .rules_bundle_at(Some(base))?
+            .ok_or_else(|| anyhow::anyhow!("rules_not_found"))?;
+        let core = |pin, config, compute_older_pin, check: &mut _| {
             self.architecture_core_for_read(
                 response,
                 pin,
@@ -787,9 +794,15 @@ impl CheckoutRuntime {
                 check,
             )
         };
-        let base_core = core(base, false, &mut *check)?;
-        let head_core = core(head, true, &mut *check)?;
-        let mut payload = response.rules_diff_at(parsed, config, &base_core, &head_core, check)?;
+        let base_core = core(base, &base_config, false, &mut *check)?;
+        let head_core = core(head, config, true, &mut *check)?;
+        let mut payload = response.rules_diff_at(
+            parsed,
+            (&base_config, config),
+            &base_core,
+            &head_core,
+            check,
+        )?;
         crate::mcp::architecture::retain_valid_next_calls(&mut payload);
         Ok(payload)
     }
@@ -829,7 +842,9 @@ impl CheckoutRuntime {
             },
             check,
         )?;
-        let mut payload = response.rules_diff_at(&parsed, &config, borrowed, &head_core, check)?;
+        // The borrowed result was evaluated under the head's bundle: its hash is this one.
+        let mut payload =
+            response.rules_diff_at(&parsed, (&config, &config), borrowed, &head_core, check)?;
         crate::mcp::architecture::retain_valid_next_calls(&mut payload);
         Ok(payload)
     }
@@ -952,8 +967,9 @@ impl CheckoutRuntime {
         let config = response
             .architecture_config("diff", &parsed)?
             .ok_or_else(|| anyhow::anyhow!("rules_not_found"))?;
+        // #1569: the base worktree's bundle, its nested apps decided by its own head.
         let base_config = base_response
-            .architecture_config("diff", &parsed)
+            .rules_bundle_at(None)
             .map_err(|error| match crate::rules::diagnostic(&error) {
                 Some(_) => error.context(BaseRulesSide),
                 None if error.to_string() == "rules_not_found" => {

@@ -301,7 +301,7 @@ impl Readings {
             // No rules file: nothing deviates.
             None => BTreeMap::new(),
             Some(hash) => {
-                let Ok(Some(config)) = resources.store.rules_bundle() else {
+                let Ok(Some(config)) = resources.store.rules_bundle_at(Some(core.pin)) else {
                     return;
                 };
                 // The file changed since this core was built: wait for the current one's core.

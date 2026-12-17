@@ -184,11 +184,21 @@ never ignored: `[external_policy] deny`, a layer's `external` or `production = f
 `$non_production` is an access rule, which crosses scopes and is evaluated with the access
 rules.
 
-Each read captures the bundle against the head's retained `Cargo.toml` files. A revision a
-read evaluates beside the head (the base of a rules diff) decides its nested apps from its
-own manifests with the files the capture read; a nested app that only such a revision has
-keeps its implicit layer, and nothing is read again. A proposed root file (a `patch` of it,
-or a rules edit) is read with the nested files of the bundle it changes.
+**Which revision decides the nested apps.** Each read captures the bundle against the
+retained `Cargo.toml` files of the revision it reads: a check, an explanation or a summary at
+an older retained pin sees the nested apps that revision had, under the rules files they have
+now. A rules diff captures each side's bundle at its own revision (across two worktrees, each
+worktree's head), so a nested app that only one side has is compared under its own file.
+`rules for` reads the head. A proposed root file (a `patch` of it, or a rules edit) is read
+with the nested files of the bundle it changes.
+
+**Every reader.** The browser's Architecture summary and its layer inventory list every
+layer of the bundle by reported name, a nested file's included, and a nested file's layers
+alone open the summary when the root file declares none. The workbench metrics population
+hides a file through the hidden layers of the rules file that governs it: a root-file glob
+into a nested app hides nothing there, and a nested app with an implicit layer hides
+nothing. A references read is lenient per file: when only a nested file does not load, the
+root file's own mappings still apply, from the same capture.
 
 ## Not in this amendment
 

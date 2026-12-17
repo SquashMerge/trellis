@@ -4365,6 +4365,66 @@ fn references_follow_the_current_specifier_mappings_after_an_invalid_rules_edit(
     assert_eq!(reasons, ["absolute_or_bare_import"], "{unmapped}");
 }
 
+/// #1569, slice 4: reference reads are lenient per file. A nested app's rules file that does
+/// not load leaves the valid root file's specifier mappings in force at the same pin.
+#[test]
+fn an_invalid_nested_rules_file_keeps_the_root_specifier_mappings() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("source");
+    let home = temp.path().join("home");
+    let _daemon = FixtureDaemon::new(&home);
+    let package = |name: &str, tables: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{tables}")
+    };
+    for dir in ["a", "b", "src", ".trellis", "inner/src", "inner/.trellis"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("Cargo.toml"), package("outer", "")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(
+        root.join("inner/Cargo.toml"),
+        package("inner", "[workspace]\n"),
+    )
+    .unwrap();
+    fs::write(root.join("inner/src/lib.rs"), "pub fn run() {}\n").unwrap();
+    fs::write(
+        root.join("a/main.js"),
+        "import lib from \"web:lib\";\nlib();\n",
+    )
+    .unwrap();
+    fs::write(root.join("b/lib.js"), "window.Lib = function () {};\n").unwrap();
+    fs::write(
+        root.join(".trellis/rules.toml"),
+        "version = 1\n[[specifiers]]\nprefix = \"web:\"\ndir = \"b\"\nsuffix = \".js\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("inner/.trellis/rules.toml"), "version = 1\n").unwrap();
+    let indexed = command(&root, &home, "index").output().unwrap();
+    crate::child::assert_cli_success(&indexed, "indexed");
+    let read = || -> Value {
+        let references = command(&root, &home, "references")
+            .args(["--path", "a/main.js"])
+            .output()
+            .unwrap();
+        crate::child::assert_cli_success(&references, "references");
+        serde_json::from_slice::<Value>(&references.stdout).unwrap()["payload"].clone()
+    };
+    let targets = |payload: &Value| -> Vec<String> {
+        payload["production"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|edge| edge["target"]["path"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let mapped = read();
+    assert_eq!(targets(&mapped), ["b/lib.js"], "{mapped}");
+    fs::write(root.join("inner/.trellis/rules.toml"), "version = 2\n").unwrap();
+    let kept = read();
+    assert_eq!(kept["indexRevision"], mapped["indexRevision"]);
+    assert_eq!(targets(&kept), ["b/lib.js"], "{kept}");
+}
+
 #[test]
 fn architecture_cli_invalid_rules_is_a_located_json_failure_not_a_verdict() {
     let temp = TempDir::new().unwrap();

@@ -704,7 +704,7 @@ impl EvidenceResponse {
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn architecture_full_for_tests(&self, pin: IndexPin) -> Result<serde_json::Value> {
-        let config = self.rules_bundle()?;
+        let config = self.rules_bundle_at(Some(pin))?;
         self.architecture_core_at(pin, config.as_ref(), true, &mut || Ok(()), &|_| {})?
             .canonical()
     }

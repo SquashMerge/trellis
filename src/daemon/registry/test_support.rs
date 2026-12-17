@@ -378,7 +378,7 @@ impl CheckoutRuntime {
                 let (response, catching_up) = self.evidence_response()?;
                 let pin = response.selected_pin(None)?;
                 let hash = response
-                    .rules_bundle()
+                    .rules_bundle_at(None)
                     .ok()
                     .flatten()
                     .map(|config| config.content_hash);

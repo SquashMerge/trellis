@@ -35,7 +35,7 @@ pub(crate) use apps::{
 };
 #[cfg(test)]
 use apps::{LayerMatcher, effective_apps, validate_apps};
-pub(crate) use bundle::{NestedFile, load_bundle, with_nested};
+pub(crate) use bundle::{NestedFile, load_bundle, load_lenient, with_nested};
 pub(crate) use centralize::extract as extract_interfaces;
 #[cfg(test)]
 use declarations::evaluate_document;
@@ -621,7 +621,13 @@ impl Config {
     /// Whether `[layer_policy] unassigned = "forbid"` makes each production file in no layer
     /// a `$unassigned` deviation (#1267).
     pub(crate) fn forbids_unassigned(&self) -> bool {
+        // #1569: any rules file of the bundle, whose own unassigned files then deviate.
         self.forbid_unassigned
+            || self
+                .nested
+                .files
+                .iter()
+                .any(|file| file.config.forbid_unassigned)
     }
 
     /// Authored `[[exceptions]]` entries of every rules file read, as the rules inventory
@@ -700,13 +706,48 @@ fn native_evidence(d: &Declaration) -> Value {
 fn glob_matches(patterns: &[GlobSet], path: &str) -> bool {
     patterns.is_empty() || patterns.iter().any(|p| p.is_match(path))
 }
-/// Browser-only authored inventory; does not change the closed rules payload.
+/// Browser-only authored inventory; does not change the closed rules payload. Every layer of
+/// the bundle, by reported name in name order: the root file's, and each nested file's as
+/// `<root>:<name>` (#1569), its apps by the names the check reports.
 pub fn view_layers(config: &Config) -> Vec<Value> {
-    config.layers.iter().map(|(name, layer)| {
-        json!({"name": name, "order": layer.order, "shared": layer.order.is_none(), "display": layer.display,
-            "app": layer.app.as_ref().map(|(app, _)| app),
-            "apps": layer.apps.as_ref().map(|apps| apps.iter().map(|(app, _)| app).collect::<Vec<_>>())})
-    }).collect()
+    let mut layers: Vec<(String, Value)> = config
+        .layers
+        .iter()
+        .map(|(name, layer)| (name.clone(), view_layer(name, layer, |app| app.to_owned())))
+        .collect();
+    for file in &config.nested.files {
+        // An app a nested file authors is reported as `<root>:<name>`; any other name it
+        // writes is its detected app's.
+        let report = |app: &str| {
+            if file.config.apps.iter().any(|authored| authored.name == app) {
+                file.report(app)
+            } else {
+                app.to_owned()
+            }
+        };
+        for (local, layer) in &file.config.layers {
+            let name = &file.reported[local];
+            layers.push((name.clone(), view_layer(name, layer, report)));
+        }
+    }
+    layers.sort_by(|a, b| a.0.cmp(&b.0));
+    layers.into_iter().map(|(_, layer)| layer).collect()
+}
+
+/// The root file's own layers, as a rules edit may assign files to them (#1569: edits write
+/// the root file only).
+pub(crate) fn edit_layers(config: &Config) -> Vec<Value> {
+    config
+        .layers
+        .iter()
+        .map(|(name, layer)| view_layer(name, layer, |app| app.to_owned()))
+        .collect()
+}
+
+fn view_layer(name: &str, layer: &Layer, report: impl Fn(&str) -> String) -> Value {
+    json!({"name": name, "order": layer.order, "shared": layer.order.is_none(), "display": layer.display,
+        "app": layer.app.as_ref().map(|(app, _)| report(app)),
+        "apps": layer.apps.as_ref().map(|apps| apps.iter().map(|(app, _)| report(app)).collect::<Vec<_>>())})
 }
 
 #[derive(Default)]

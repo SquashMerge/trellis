@@ -479,7 +479,7 @@ impl EvidenceResponse {
         options.validate()?;
         check()?;
         let (config, invalid_rules) = if options.workbench {
-            match self.rules_bundle() {
+            match self.rules_bundle_at(options.pin) {
                 Ok(config) => (config, false),
                 Err(error) if crate::rules::diagnostic(&error).is_some() => (None, true),
                 Err(error) => return Err(error),
