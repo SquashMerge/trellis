@@ -1,0 +1,1135 @@
+//! The expansion sidecar (#1690, design A1 to A3): one pass after `emit` over each document it
+//! emitted, recording what the SCIP index cannot carry about the document's macro regions.
+//!
+//! - **Triggers:** every source-level macro invocation, attribute-macro item and derive path in
+//!   the document, with its expansion status and record counts, whether or not it has records.
+//! - **Uses:** each non-definition SCIP occurrence inside a trigger that descends into an
+//!   expansion, with whether an exact descent of it is in call position.
+//! - **Generated:** each expanded identifier reference with no source projection, as one record
+//!   per `(trigger, target symbol, origin)`.
+//! - **Members:** each item or associated item an expansion defines whose name has no source
+//!   projection, with its kind, display name and parent symbol.
+//!
+//! The pass reads the emitted SCIP document and the same database snapshot; it never changes
+//! what `emit` wrote. Every bound records a reason instead of failing the emission.
+//!
+//! Ownership: a token belongs to the source-level trigger whose expansion produced it. An
+//! expansion that re-emits another source-level trigger (a `println!` inside an attribute
+//! macro's item, say) leaves that trigger's expansion to it, so each region is accounted once.
+
+use crate::emit;
+use hir::{AsAssocItem, AssocItemContainer, InMacroFile, MacroCallId, Semantics};
+use ide::{LineCol, LineIndex, MonikerResult, TextRange, TryToNav};
+use ide_db::RootDatabase;
+use ide_db::defs::{Definition, IdentClass};
+use rustc_hash::FxHashMap;
+use scip::types as scip_types;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use syntax::{
+    AstNode, NodeOrToken, SyntaxKind, SyntaxNode, SyntaxToken,
+    ast::{self, HasAttrs, HasName},
+};
+use vfs::FileId;
+
+/// The sidecar format version, announced in `ready`.
+pub const FORMAT: u64 = 1;
+
+/// The pass's bounds (design A3). Over one, a trigger or the document records a reason.
+#[derive(Clone, Copy, Debug)]
+pub struct Bounds {
+    /// Nested expansion depth: over it, the trigger is `depthLimit`.
+    pub depth: usize,
+    /// Expansions one trigger may walk: over it, the trigger is `capped`.
+    pub expansions: usize,
+    /// Triggers in one document: over it, the document is `capped:triggers`.
+    pub triggers: usize,
+    /// Expanded tokens walked in one document: over it, `capped:tokens`.
+    pub tokens: usize,
+    /// `generated` records in one document: over it, `capped:generated`.
+    pub generated: usize,
+    /// `members` in one document: over it, `capped:members`.
+    pub members: usize,
+}
+
+pub const BOUNDS: Bounds = Bounds {
+    depth: 16,
+    expansions: 4096,
+    triggers: 10_000,
+    tokens: 1_000_000,
+    generated: 50_000,
+    members: 10_000,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    FnLike,
+    Attr,
+    Derive,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::FnLike => "fnLike",
+            Kind::Attr => "attr",
+            Kind::Derive => "derive",
+        }
+    }
+}
+
+/// A trigger's expansion status, in increasing severity: the most severe seen is recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Status {
+    Complete,
+    ExpandError,
+    DepthLimit,
+    Capped,
+}
+
+impl Status {
+    fn name(self) -> &'static str {
+        match self {
+            Status::Complete => "complete",
+            Status::ExpandError => "expandError",
+            Status::DepthLimit => "depthLimit",
+            Status::Capped => "capped",
+        }
+    }
+}
+
+/// The origin of an expanded token with no projection onto this document's source. (A token
+/// that projects onto it is `source`: it is a SCIP occurrence, annotated by a use.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Origin {
+    DefinitionBody,
+    Generated,
+}
+
+impl Origin {
+    fn name(self) -> &'static str {
+        match self {
+            Origin::DefinitionBody => "definitionBody",
+            Origin::Generated => "generated",
+        }
+    }
+}
+
+/// A definition's SCIP symbol, as the emitted index names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Target {
+    Symbol(String),
+    /// A local whose definition is not a SCIP definition occurrence of this document.
+    UnresolvedLocal,
+    /// No moniker: SCIP records no occurrence for it either.
+    None,
+}
+
+/// Why a document's records were dropped (`capped:<bound>`).
+struct Capped(&'static str);
+
+/// One expansion to walk.
+struct Root {
+    node: SyntaxNode,
+    error: bool,
+}
+
+/// What a trigger expands to.
+enum Expanded {
+    Syntax(Vec<Root>),
+    /// A built-in derive: rust-analyzer models its impl directly (`BuiltinDeriveImplId`), with
+    /// no syntax to walk; its members come from the impl.
+    BuiltinDerive(hir::Adt, hir::Macro),
+    /// Unresolved, or not expandable here.
+    Error,
+}
+
+struct Trigger {
+    kind: Kind,
+    range: TextRange,
+    /// The source token whose exact projection marks this trigger re-emitted inside another
+    /// expansion: the `!` of an invocation, an attribute's or derive's last path token.
+    marker: Option<TextRange>,
+    macro_: Option<String>,
+    annotated: Option<TextRange>,
+    expanded: Expanded,
+    status: Status,
+    descended: u64,
+    uses: u64,
+    generated: u64,
+    members: u64,
+    unresolved_local: u64,
+}
+
+struct Member {
+    kind: &'static str,
+    display: String,
+    parent: Option<String>,
+}
+
+struct Pass<'a, 'db> {
+    sema: &'a Semantics<'db, RootDatabase>,
+    db: &'db RootDatabase,
+    file_id: FileId,
+    root: SyntaxNode,
+    krate: hir::Crate,
+    bounds: Bounds,
+    /// Range -> symbol of this document's `local` definition occurrences.
+    locals: FxHashMap<TextRange, String>,
+    symbols: FxHashMap<Definition<'db>, Target>,
+    /// Per file, the ranges of its `macro_rules!` and `macro` definitions.
+    macro_definitions: FxHashMap<FileId, Vec<TextRange>>,
+    /// Marker ranges of every source-level trigger.
+    markers: FxHashMap<TextRange, usize>,
+    tokens: usize,
+    generated: BTreeMap<(usize, String, Origin), bool>,
+    members: BTreeMap<(usize, String), Member>,
+}
+
+/// The sidecar entry for one emitted document: `text` and `line_index` are the analysis's.
+pub fn document(
+    db: &RootDatabase,
+    file_id: FileId,
+    text: &str,
+    line_index: &LineIndex,
+    scip: &scip_types::Document,
+    bounds: Bounds,
+) -> Value {
+    use sha2::Digest;
+    let sha256 = crate::hex(&sha2::Sha256::digest(text.as_bytes()));
+    let mut entry = json!({
+        "path": scip.relative_path,
+        "sha256": sha256,
+        "status": "complete",
+        "triggers": [],
+        "uses": [],
+        "generated": [],
+        "members": [],
+    });
+    let records = hir::attach_db(db, || {
+        let sema = Semantics::new(db);
+        records(&sema, file_id, line_index, scip, bounds)
+    });
+    match records {
+        Ok(Some((triggers, uses, generated, members))) => {
+            entry["triggers"] = triggers;
+            entry["uses"] = uses;
+            entry["generated"] = generated;
+            entry["members"] = members;
+        }
+        Ok(None) => {}
+        Err(Capped(bound)) => entry["status"] = json!(format!("capped:{bound}")),
+    }
+    entry
+}
+
+type Records = (Value, Value, Value, Value);
+
+fn records<'db>(
+    sema: &Semantics<'db, RootDatabase>,
+    file_id: FileId,
+    line_index: &LineIndex,
+    scip: &scip_types::Document,
+    bounds: Bounds,
+) -> Result<Option<Records>, Capped> {
+    let db = sema.db;
+    // `emit` writes a document only for a file in a crate.
+    let Some(krate) = sema.first_crate(file_id) else {
+        return Ok(None);
+    };
+    let root = sema.parse_guess_edition(file_id).syntax().clone();
+    let occurrences: Vec<Option<TextRange>> = scip
+        .occurrences
+        .iter()
+        .map(|occurrence| scip_range(line_index, &occurrence.range))
+        .collect();
+    let mut locals = FxHashMap::default();
+    for (occurrence, range) in scip.occurrences.iter().zip(&occurrences) {
+        if is_definition(occurrence)
+            && occurrence.symbol.starts_with("local ")
+            && let Some(range) = range
+        {
+            locals.entry(*range).or_insert(occurrence.symbol.clone());
+        }
+    }
+    let mut pass = Pass {
+        sema,
+        db,
+        file_id,
+        root,
+        krate,
+        bounds,
+        locals,
+        symbols: FxHashMap::default(),
+        macro_definitions: FxHashMap::default(),
+        markers: FxHashMap::default(),
+        tokens: 0,
+        generated: BTreeMap::new(),
+        members: BTreeMap::new(),
+    };
+    let mut triggers = pass.inventory();
+    if triggers.len() > bounds.triggers {
+        return Err(Capped("triggers"));
+    }
+    triggers.sort_by_key(|trigger| (trigger.range.start(), trigger.range.end(), trigger.kind));
+    pass.markers = triggers
+        .iter()
+        .enumerate()
+        .filter_map(|(at, trigger)| Some((trigger.marker?, at)))
+        .collect();
+    for at in 0..triggers.len() {
+        pass.expand(at, &mut triggers)?;
+    }
+    let uses = pass.uses(scip, &occurrences, &mut triggers);
+    for (at, _, _) in pass.generated.keys() {
+        triggers[*at].generated += 1;
+    }
+    for (at, _) in pass.members.keys() {
+        triggers[*at].members += 1;
+    }
+    let encode = |range: TextRange| emit::text_range_to_scip_range(line_index, range);
+    let triggers = triggers
+        .iter()
+        .map(|trigger| {
+            json!({
+                "kind": trigger.kind.name(),
+                "range": encode(trigger.range),
+                "macro": trigger.macro_,
+                "annotated": trigger.annotated.map(encode),
+                "expansion": trigger.status.name(),
+                "descended": trigger.descended,
+                "uses": trigger.uses,
+                "generated": trigger.generated,
+                "members": trigger.members,
+                "unresolvedLocal": trigger.unresolved_local,
+            })
+        })
+        .collect();
+    let generated = pass
+        .generated
+        .iter()
+        .map(|((at, symbol, origin), call)| {
+            json!({"symbol": symbol, "call": call, "origin": origin.name(), "trigger": at})
+        })
+        .collect();
+    let members = pass
+        .members
+        .iter()
+        .map(|((at, symbol), member)| {
+            json!({
+                "symbol": symbol,
+                "kind": member.kind,
+                "displayName": member.display,
+                "parent": member.parent,
+                "trigger": at,
+            })
+        })
+        .collect();
+    Ok(Some((
+        Value::Array(triggers),
+        Value::Array(uses),
+        Value::Array(generated),
+        Value::Array(members),
+    )))
+}
+
+fn is_definition(occurrence: &scip_types::Occurrence) -> bool {
+    occurrence.symbol_roles & scip_types::SymbolRole::Definition as i32 != 0
+}
+
+/// A SCIP range (`[line, col, col]` or `[line, col, line, col]`, UTF-8 columns) as a text range.
+fn scip_range(line_index: &LineIndex, range: &[i32]) -> Option<TextRange> {
+    let at = |line: i32, col: i32| {
+        line_index.offset(LineCol {
+            line: u32::try_from(line).ok()?,
+            col: u32::try_from(col).ok()?,
+        })
+    };
+    let (start, end) = match *range {
+        [line, start, end] => (at(line, start)?, at(line, end)?),
+        [start_line, start, end_line, end] => (at(start_line, start)?, at(end_line, end)?),
+        _ => return None,
+    };
+    (start <= end).then(|| TextRange::new(start, end))
+}
+
+/// Whether `token` is the name of a call: the final segment of a call expression's callee path,
+/// or a method call's name (the rule native Rust measurement uses for `call_expression`).
+pub fn in_call_position(token: &SyntaxToken) -> bool {
+    let Some(name_ref) = token.parent().and_then(ast::NameRef::cast) else {
+        return false;
+    };
+    let Some(parent) = name_ref.syntax().parent() else {
+        return false;
+    };
+    if let Some(call) = ast::MethodCallExpr::cast(parent.clone()) {
+        return call.name_ref().as_ref() == Some(&name_ref);
+    }
+    let Some(segment) = ast::PathSegment::cast(parent) else {
+        return false;
+    };
+    let Some(path) = segment.syntax().parent().and_then(ast::Path::cast) else {
+        return false;
+    };
+    if path.segment().as_ref() != Some(&segment) {
+        return false;
+    }
+    let Some(path_expr) = path.syntax().parent().and_then(ast::PathExpr::cast) else {
+        return false;
+    };
+    let Some(call) = path_expr.syntax().parent().and_then(ast::CallExpr::cast) else {
+        return false;
+    };
+    call.expr()
+        .is_some_and(|callee| callee.syntax() == path_expr.syntax())
+}
+
+/// The ranges of a derive attribute's paths, in order (`#[derive(A, b::C)]`: `A`, `b::C`).
+fn derive_paths(attr: &ast::Attr) -> Option<(ast::Meta, Vec<(TextRange, TextRange)>)> {
+    let meta = attr.meta()?;
+    let path = meta.path()?;
+    if path.as_single_name_ref()?.text() != "derive" {
+        return None;
+    }
+    let ast::Meta::TokenTreeMeta(tree) = &meta else {
+        return None;
+    };
+    let tree = tree.token_tree()?;
+    let mut paths = Vec::new();
+    let mut current: Option<(TextRange, TextRange)> = None;
+    let tokens = tree
+        .syntax()
+        .children_with_tokens()
+        .filter_map(NodeOrToken::into_token)
+        .filter(|token| !token.kind().is_trivia());
+    for token in tokens {
+        match token.kind() {
+            SyntaxKind::L_PAREN | SyntaxKind::R_PAREN | SyntaxKind::COMMA => {
+                paths.extend(current.take());
+            }
+            _ => {
+                let range = token.text_range();
+                current = Some(match current {
+                    Some((whole, _)) => (whole.cover(range), range),
+                    None => (range, range),
+                });
+            }
+        }
+    }
+    paths.extend(current);
+    Some((meta, paths))
+}
+
+impl<'a, 'db> Pass<'a, 'db> {
+    /// Every source-level trigger, with what it expands to.
+    fn inventory(&mut self) -> Vec<Trigger> {
+        let sema = self.sema;
+        let mut triggers = Vec::new();
+        let hir_file = sema.hir_file_for(&self.root);
+        for node in self.root.descendants() {
+            if let Some(call) = ast::MacroCall::cast(node.clone()) {
+                let range = match (call.path(), call.token_tree()) {
+                    (Some(path), Some(tree)) => {
+                        path.syntax().text_range().cover(tree.syntax().text_range())
+                    }
+                    _ => call.syntax().text_range(),
+                };
+                let macro_ = sema
+                    .resolve_macro_call(&call)
+                    .and_then(|it| self.symbol_of(Definition::Macro(it)));
+                triggers.push(Trigger::new(
+                    Kind::FnLike,
+                    range,
+                    call.excl_token().map(|it| it.text_range()),
+                    macro_,
+                    None,
+                    self.expand_call(&call),
+                ));
+            }
+            if let Some(item) = ast::Item::cast(node.clone())
+                && sema.is_attr_macro_call(hir::InFile::new(hir_file, &item))
+            {
+                let resolved = sema.resolve_attr_macro_call(&item);
+                let attr = self.invoked_attr(&item, resolved);
+                let range = attr.as_ref().map_or_else(
+                    || item.syntax().text_range(),
+                    |attr| attr.syntax().text_range(),
+                );
+                let marker = attr
+                    .as_ref()
+                    .and_then(|attr| attr.path())
+                    .and_then(|path| path.syntax().last_token())
+                    .map(|token| token.text_range());
+                triggers.push(Trigger::new(
+                    Kind::Attr,
+                    range,
+                    marker,
+                    resolved.and_then(|it| self.symbol_of(Definition::Macro(it))),
+                    name_range(&item),
+                    self.expand_attr(&item, attr.as_ref()),
+                ));
+            }
+            if let Some(adt) = ast::Adt::cast(node)
+                && sema.is_derive_annotated(hir::InFile::new(hir_file, &adt))
+            {
+                let annotated = adt.name().map(|name| name.syntax().text_range());
+                for attr in adt.attrs() {
+                    let Some((meta, paths)) = derive_paths(&attr) else {
+                        continue;
+                    };
+                    let resolved = sema.resolve_derive_macro(&meta);
+                    let mut expanded = self.expand_derives(&adt, &meta, paths.len());
+                    for (at, (range, last)) in paths.into_iter().enumerate() {
+                        let macro_ = resolved
+                            .as_ref()
+                            .and_then(|all| all.get(at).copied().flatten());
+                        let expanded = match expanded.get_mut(at) {
+                            Some(slot) => std::mem::replace(slot, Expanded::Error),
+                            None => Expanded::Error,
+                        };
+                        triggers.push(Trigger::new(
+                            Kind::Derive,
+                            range,
+                            Some(last),
+                            macro_.and_then(|it| self.symbol_of(Definition::Macro(it))),
+                            annotated,
+                            expanded,
+                        ));
+                    }
+                }
+            }
+        }
+        triggers
+    }
+
+    /// The attribute that invokes `item`'s attribute macro: the first whose path resolves to
+    /// it, or else the first that is not a derive.
+    fn invoked_attr(&self, item: &ast::Item, resolved: Option<hir::Macro>) -> Option<ast::Attr> {
+        let attrs: Vec<ast::Attr> = item.attrs().collect();
+        if let Some(resolved) = resolved {
+            for attr in &attrs {
+                let Some(path) = attr.path() else { continue };
+                if let Some(hir::PathResolution::Def(hir::ModuleDef::Macro(found))) =
+                    self.sema.resolve_path(&path)
+                    && found == resolved
+                {
+                    return Some(attr.clone());
+                }
+            }
+        }
+        attrs
+            .into_iter()
+            .find(|attr| derive_paths(attr).is_none() && attr.kind().is_outer())
+    }
+
+    /// A macro call's expansion, or, for a call inside another trigger's expansion (an attribute
+    /// macro's item), the expansions that re-emit it.
+    fn expand_call(&self, call: &ast::MacroCall) -> Expanded {
+        let sema = self.sema;
+        if let Some(id) = sema.to_def(call) {
+            return Expanded::Syntax(vec![self.expand_id(id)]);
+        }
+        let Some(excl) = call.excl_token() else {
+            return Expanded::Error;
+        };
+        let roots: Vec<Root> = sema
+            .descend_into_macros_exact_with_file(excl)
+            .into_iter()
+            .filter(|token| token.file_id.is_macro())
+            .filter_map(|token| {
+                token
+                    .value
+                    .parent_ancestors()
+                    .find_map(ast::MacroCall::cast)
+            })
+            .filter_map(|call| sema.to_def(&call))
+            .map(|id| self.expand_id(id))
+            .collect();
+        if roots.is_empty() {
+            Expanded::Error
+        } else {
+            Expanded::Syntax(roots)
+        }
+    }
+
+    fn expand_id(&self, id: MacroCallId) -> Root {
+        let result = self.sema.expand(id);
+        Root {
+            node: result.value,
+            error: result.err.is_some(),
+        }
+    }
+
+    fn expand_attr(&self, item: &ast::Item, attr: Option<&ast::Attr>) -> Expanded {
+        let sema = self.sema;
+        if let Some(result) = sema.expand_attr_macro(item) {
+            return Expanded::Syntax(vec![Root {
+                node: result.value.value,
+                error: result.err.is_some(),
+            }]);
+        }
+        let Some(token) = attr
+            .and_then(|attr| attr.path())
+            .and_then(|path| path.syntax().last_token())
+        else {
+            return Expanded::Error;
+        };
+        let roots: Vec<Root> = sema
+            .descend_into_macros_exact_with_file(token)
+            .into_iter()
+            .filter(|token| token.file_id.is_macro())
+            .filter_map(|token| token.value.parent_ancestors().find_map(ast::Item::cast))
+            .filter_map(|item| sema.expand_attr_macro(&item))
+            .map(|result| Root {
+                node: result.value.value,
+                error: result.err.is_some(),
+            })
+            .collect();
+        if roots.is_empty() {
+            Expanded::Error
+        } else {
+            Expanded::Syntax(roots)
+        }
+    }
+
+    /// One expansion per derive path of `meta`, in order.
+    fn expand_derives(&self, adt: &ast::Adt, meta: &ast::Meta, count: usize) -> Vec<Expanded> {
+        let sema = self.sema;
+        let resolved = sema.resolve_derive_macro(meta).unwrap_or_default();
+        let expanded = sema.expand_derive_macro(meta).unwrap_or_default();
+        let hir_adt = sema.to_def(adt);
+        (0..count)
+            .map(|at| match expanded.get(at) {
+                Some(Some(result)) => Expanded::Syntax(vec![Root {
+                    node: result.value.clone(),
+                    error: result.err.is_some(),
+                }]),
+                Some(None) => match (resolved.get(at).copied().flatten(), hir_adt) {
+                    (Some(found), Some(hir_adt))
+                        if found.kind(self.db) == hir::MacroKind::DeriveBuiltIn =>
+                    {
+                        Expanded::BuiltinDerive(hir_adt, found)
+                    }
+                    _ => Expanded::Error,
+                },
+                None => Expanded::Error,
+            })
+            .collect()
+    }
+
+    /// Walk trigger `at`'s expansions: generated uses and members, and its status.
+    fn expand(&mut self, at: usize, triggers: &mut [Trigger]) -> Result<(), Capped> {
+        let expanded = std::mem::replace(&mut triggers[at].expanded, Expanded::Error);
+        let status = match expanded {
+            Expanded::Error => Status::ExpandError,
+            Expanded::BuiltinDerive(adt, found) => {
+                self.builtin_derive(at, adt, found)?;
+                Status::Complete
+            }
+            Expanded::Syntax(roots) => {
+                let mut status = Status::Complete;
+                let mut stack: Vec<(Root, usize)> =
+                    roots.into_iter().map(|root| (root, 0)).collect();
+                let mut walked = 0;
+                while let Some((root, depth)) = stack.pop() {
+                    walked += 1;
+                    if walked > self.bounds.expansions {
+                        status = status.max(Status::Capped);
+                        break;
+                    }
+                    if root.error {
+                        status = status.max(Status::ExpandError);
+                    }
+                    for nested in self.walk(at, &root.node, &mut triggers[at])? {
+                        match nested {
+                            Nested::Root(_) if depth + 1 >= self.bounds.depth => {
+                                status = status.max(Status::DepthLimit);
+                            }
+                            Nested::Root(root) => stack.push((root, depth + 1)),
+                            Nested::Error => status = status.max(Status::ExpandError),
+                        }
+                    }
+                }
+                status
+            }
+        };
+        triggers[at].status = status;
+        Ok(())
+    }
+
+    /// Walk one expansion's tree: its tokens, its members, and the nested expansions it holds
+    /// (other than re-emitted source-level triggers, which expand on their own).
+    fn walk(
+        &mut self,
+        at: usize,
+        node: &SyntaxNode,
+        trigger: &mut Trigger,
+    ) -> Result<Vec<Nested>, Capped> {
+        let sema = self.sema;
+        let mut nested = Vec::new();
+        for element in node.descendants_with_tokens() {
+            match element {
+                NodeOrToken::Token(token) => {
+                    self.tokens += 1;
+                    if self.tokens > self.bounds.tokens {
+                        return Err(Capped("tokens"));
+                    }
+                    self.token(at, &token, trigger)?;
+                }
+                NodeOrToken::Node(child) => {
+                    if &child == node {
+                        continue;
+                    }
+                    if let Some(call) = ast::MacroCall::cast(child.clone()) {
+                        if self.reemitted(call.excl_token()) {
+                            continue;
+                        }
+                        nested.push(match sema.to_def(&call) {
+                            Some(id) => Nested::Root(self.expand_id(id)),
+                            None => Nested::Error,
+                        });
+                        continue;
+                    }
+                    if let Some(item) = ast::Item::cast(child.clone()) {
+                        self.member(at, &item)?;
+                        if let Some(result) = sema.expand_attr_macro(&item) {
+                            let attr =
+                                self.invoked_attr(&item, sema.resolve_attr_macro_call(&item));
+                            let marker = attr
+                                .and_then(|attr| attr.path())
+                                .and_then(|path| path.syntax().last_token());
+                            if !self.reemitted(marker) {
+                                nested.push(Nested::Root(Root {
+                                    node: result.value.value,
+                                    error: result.err.is_some(),
+                                }));
+                            }
+                        }
+                    }
+                    if let Some(adt) = ast::Adt::cast(child) {
+                        for attr in adt.attrs() {
+                            let Some((meta, paths)) = derive_paths(&attr) else {
+                                continue;
+                            };
+                            let marker = paths.first().and_then(|(_, last)| {
+                                adt.syntax().covering_element(*last).into_token()
+                            });
+                            if self.reemitted(marker) {
+                                continue;
+                            }
+                            for expanded in self.expand_derives(&adt, &meta, paths.len()) {
+                                match expanded {
+                                    Expanded::Syntax(roots) => {
+                                        nested.extend(roots.into_iter().map(Nested::Root))
+                                    }
+                                    Expanded::BuiltinDerive(adt, found) => {
+                                        self.builtin_derive(at, adt, found)?
+                                    }
+                                    Expanded::Error => nested.push(Nested::Error),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(nested)
+    }
+
+    /// Whether `marker`, a token of an expansion, is a source-level trigger's marker re-emitted:
+    /// that trigger owns its expansion.
+    fn reemitted(&mut self, marker: Option<SyntaxToken>) -> bool {
+        let Some(marker) = marker else {
+            return false;
+        };
+        match self.projection(&marker) {
+            Projection::Source(range) => self.markers.contains_key(&range),
+            _ => false,
+        }
+    }
+
+    /// Record a generated use for an expanded identifier reference with no source projection.
+    fn token(
+        &mut self,
+        at: usize,
+        token: &SyntaxToken,
+        trigger: &mut Trigger,
+    ) -> Result<(), Capped> {
+        if token.parent().and_then(ast::NameRef::cast).is_none() {
+            return Ok(());
+        }
+        let origin = match self.projection(token) {
+            Projection::Source(_) | Projection::Unmapped => return Ok(()),
+            Projection::DefinitionBody => Origin::DefinitionBody,
+            Projection::Generated => Origin::Generated,
+        };
+        let Some(class @ IdentClass::NameRefClass(_)) =
+            IdentClass::classify_token(self.sema, token)
+        else {
+            return Ok(());
+        };
+        let call = in_call_position(token);
+        for (def, _) in class.definitions() {
+            match self.symbol(def) {
+                Target::Symbol(symbol) => {
+                    let slot = self.generated.entry((at, symbol, origin)).or_insert(false);
+                    *slot |= call;
+                    if self.generated.len() > self.bounds.generated {
+                        return Err(Capped("generated"));
+                    }
+                }
+                Target::UnresolvedLocal => trigger.unresolved_local += 1,
+                Target::None => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Where an expanded token's text comes from.
+    fn projection(&mut self, token: &SyntaxToken) -> Projection {
+        let Some(parent) = token.parent() else {
+            return Projection::Unmapped;
+        };
+        let Some(macro_file) = self.sema.hir_file_for(&parent).macro_file() else {
+            return Projection::Source(token.text_range());
+        };
+        let (range, _) =
+            InMacroFile::new(macro_file, token.text_range().start()).original_file_range(self.db);
+        let file_id = range.file_id.file_id(self.db);
+        // A `macro_rules!` or `macro` body first: one in this document is source text, but not
+        // the trigger's.
+        let definitions = self.macro_definitions.entry(file_id).or_insert_with(|| {
+            let tree = self.sema.parse(range.file_id);
+            tree.syntax()
+                .descendants()
+                .filter(|node| {
+                    matches!(node.kind(), SyntaxKind::MACRO_RULES | SyntaxKind::MACRO_DEF)
+                })
+                .map(|node| node.text_range())
+                .collect()
+        });
+        if definitions
+            .iter()
+            .any(|definition| definition.contains_range(range.range))
+        {
+            return Projection::DefinitionBody;
+        }
+        if file_id == self.file_id
+            && let Some(source) = self.root.covering_element(range.range).into_token()
+            && source.text_range() == range.range
+            && source.text() == token.text()
+        {
+            return Projection::Source(range.range);
+        }
+        Projection::Generated
+    }
+
+    /// A generated member for a named item of an expansion whose name has no source projection.
+    fn member(&mut self, at: usize, item: &ast::Item) -> Result<(), Capped> {
+        let sema = self.sema;
+        let Some(name) = name_of(item) else {
+            return Ok(());
+        };
+        let Some(token) = name.syntax().first_token() else {
+            return Ok(());
+        };
+        if let Projection::Source(_) = self.projection(&token) {
+            return Ok(());
+        }
+        let def = match item {
+            ast::Item::Fn(it) => sema.to_def(it).map(Definition::Function),
+            ast::Item::Struct(it) => sema.to_def(it).map(|it| Definition::Adt(it.into())),
+            ast::Item::Enum(it) => sema.to_def(it).map(|it| Definition::Adt(it.into())),
+            ast::Item::Union(it) => sema.to_def(it).map(|it| Definition::Adt(it.into())),
+            ast::Item::Const(it) => sema.to_def(it).map(Definition::Const),
+            ast::Item::Static(it) => sema.to_def(it).map(Definition::Static),
+            ast::Item::Trait(it) => sema.to_def(it).map(Definition::Trait),
+            ast::Item::TypeAlias(it) => sema.to_def(it).map(Definition::TypeAlias),
+            ast::Item::Module(it) => sema.to_def(it).map(Definition::Module),
+            _ => None,
+        };
+        match def {
+            Some(def) => self.add_member(at, def),
+            None => Ok(()),
+        }
+    }
+
+    /// The members of a built-in derive's impl of `found`'s trait for `adt`.
+    fn builtin_derive(
+        &mut self,
+        at: usize,
+        adt: hir::Adt,
+        found: hir::Macro,
+    ) -> Result<(), Capped> {
+        let db = self.db;
+        let name = found.name(db);
+        let mut functions = Vec::new();
+        for impl_ in hir::Impl::all_for_type(db, adt.ty(db)) {
+            if self.sema.impl_generated_from_derive(impl_) != Some(adt) {
+                continue;
+            }
+            if impl_.trait_(db).map(|it| it.name(db)) != Some(name.clone()) {
+                continue;
+            }
+            for item in impl_.items(db) {
+                if let hir::AssocItem::Function(function) = item {
+                    functions.push(Definition::Function(function));
+                }
+            }
+        }
+        for def in functions {
+            self.add_member(at, def)?;
+        }
+        Ok(())
+    }
+
+    fn add_member(&mut self, at: usize, def: Definition<'db>) -> Result<(), Capped> {
+        let db = self.db;
+        let Target::Symbol(symbol) = self.symbol(def) else {
+            return Ok(());
+        };
+        if symbol.starts_with("local ") || self.members.contains_key(&(at, symbol.clone())) {
+            return Ok(());
+        }
+        let edition = self.krate.edition(db);
+        let display = def
+            .name(db)
+            .map(|name| name.display(db, edition).to_string())
+            .unwrap_or_default();
+        let member = Member {
+            kind: member_kind(db, def),
+            display,
+            parent: self.parent(def),
+        };
+        self.members.insert((at, symbol), member);
+        if self.members.len() > self.bounds.members {
+            return Err(Capped("members"));
+        }
+        Ok(())
+    }
+
+    /// A member's parent: an associated item's impl self type or trait, else its module.
+    fn parent(&mut self, def: Definition<'db>) -> Option<String> {
+        let db = self.db;
+        let assoc = match def {
+            Definition::Function(it) => it.as_assoc_item(db),
+            Definition::Const(it) => it.as_assoc_item(db),
+            Definition::TypeAlias(it) => it.as_assoc_item(db),
+            _ => None,
+        };
+        let parent = match assoc {
+            Some(assoc) => match assoc.container(db) {
+                AssocItemContainer::Trait(it) => Definition::Trait(it),
+                AssocItemContainer::Impl(it) => Definition::Adt(it.self_ty(db).as_adt()?),
+            },
+            None => Definition::Module(def.module(db)?),
+        };
+        self.symbol_of(parent)
+    }
+
+    /// The uses: every non-definition occurrence inside a trigger that descends into an
+    /// expansion, in occurrence order.
+    fn uses(
+        &mut self,
+        scip: &scip_types::Document,
+        occurrences: &[Option<TextRange>],
+        triggers: &mut [Trigger],
+    ) -> Vec<Value> {
+        let sema = self.sema;
+        let mut uses = Vec::new();
+        if triggers.is_empty() {
+            return uses;
+        }
+        let mut reach = Vec::with_capacity(triggers.len());
+        for trigger in triggers.iter() {
+            let before = reach.last().copied().unwrap_or(trigger.range.end());
+            reach.push(before.max(trigger.range.end()));
+        }
+        for (index, (occurrence, range)) in scip.occurrences.iter().zip(occurrences).enumerate() {
+            let Some(range) = *range else { continue };
+            if is_definition(occurrence) {
+                continue;
+            }
+            let Some(at) = innermost(triggers, &reach, range) else {
+                continue;
+            };
+            let Some(token) = self.root.covering_element(range).into_token() else {
+                continue;
+            };
+            if token.text_range() != range {
+                continue;
+            }
+            let descents: Vec<SyntaxToken> = sema
+                .descend_into_macros_exact_with_file(token)
+                .into_iter()
+                .filter(|token| token.file_id.is_macro())
+                .map(|token| token.value)
+                .collect();
+            if descents.is_empty() {
+                continue;
+            }
+            triggers[at].descended += 1;
+            let wanted = Target::Symbol(occurrence.symbol.clone());
+            let mut call = false;
+            for descent in &descents {
+                if !in_call_position(descent) {
+                    continue;
+                }
+                let Some(class) = IdentClass::classify_token(sema, descent) else {
+                    continue;
+                };
+                if class
+                    .definitions()
+                    .into_iter()
+                    .any(|(def, _)| self.symbol(def) == wanted)
+                {
+                    call = true;
+                    break;
+                }
+            }
+            triggers[at].uses += 1;
+            uses.push(json!({
+                "occurrence": index,
+                "range": occurrence.range,
+                "call": call,
+                "origin": "source",
+                "trigger": at,
+            }));
+        }
+        uses
+    }
+
+    fn symbol_of(&mut self, def: Definition<'db>) -> Option<String> {
+        match self.symbol(def) {
+            Target::Symbol(symbol) => Some(symbol),
+            _ => None,
+        }
+    }
+
+    /// `def`'s symbol as the emitted index names it: a non-local's moniker, as `emit` formats
+    /// it, or a local's definition occurrence in this document.
+    fn symbol(&mut self, def: Definition<'db>) -> Target {
+        if let Some(found) = self.symbols.get(&def) {
+            return found.clone();
+        }
+        let found = match MonikerResult::from_def(self.db, def, self.krate) {
+            Some(MonikerResult::Moniker(moniker)) => Target::Symbol(scip::symbol::format_symbol(
+                emit::moniker_to_symbol(&moniker),
+            )),
+            Some(MonikerResult::Local { .. }) => def
+                .try_to_nav(self.sema)
+                .map(|nav| nav.call_site())
+                .filter(|nav| nav.file_id == self.file_id)
+                .and_then(|nav| self.locals.get(&nav.focus_or_full_range()).cloned())
+                .map_or(Target::UnresolvedLocal, Target::Symbol),
+            None => Target::None,
+        };
+        self.symbols.insert(def, found.clone());
+        found
+    }
+}
+
+enum Nested {
+    Root(Root),
+    Error,
+}
+
+enum Projection {
+    /// Exactly a token of this document's source, at this range.
+    Source(TextRange),
+    DefinitionBody,
+    Generated,
+    Unmapped,
+}
+
+impl Trigger {
+    fn new(
+        kind: Kind,
+        range: TextRange,
+        marker: Option<TextRange>,
+        macro_: Option<String>,
+        annotated: Option<TextRange>,
+        expanded: Expanded,
+    ) -> Self {
+        Trigger {
+            kind,
+            range,
+            marker,
+            macro_,
+            annotated,
+            expanded,
+            status: Status::Complete,
+            descended: 0,
+            uses: 0,
+            generated: 0,
+            members: 0,
+            unresolved_local: 0,
+        }
+    }
+}
+
+/// The innermost trigger whose range contains `range`. Triggers are sorted by range, and
+/// `reach[i]` is the furthest end of `triggers[..=i]`.
+fn innermost(triggers: &[Trigger], reach: &[ide::TextSize], range: TextRange) -> Option<usize> {
+    let end = triggers.partition_point(|trigger| trigger.range.start() <= range.start());
+    let mut found: Option<usize> = None;
+    for at in (0..end).rev() {
+        if reach[at] < range.end() {
+            break;
+        }
+        let trigger = &triggers[at];
+        if trigger.range.contains_range(range)
+            && found.is_none_or(|best| triggers[best].range.contains_range(trigger.range))
+        {
+            found = Some(at);
+        }
+    }
+    found
+}
+
+fn name_of(item: &ast::Item) -> Option<ast::Name> {
+    match item {
+        ast::Item::Fn(it) => it.name(),
+        ast::Item::Struct(it) => it.name(),
+        ast::Item::Enum(it) => it.name(),
+        ast::Item::Union(it) => it.name(),
+        ast::Item::Const(it) => it.name(),
+        ast::Item::Static(it) => it.name(),
+        ast::Item::Trait(it) => it.name(),
+        ast::Item::TypeAlias(it) => it.name(),
+        ast::Item::Module(it) => it.name(),
+        _ => None,
+    }
+}
+
+/// An item's name range, the annotated item's SCIP definition occurrence.
+fn name_range(item: &ast::Item) -> Option<TextRange> {
+    let name = match item {
+        ast::Item::MacroRules(it) => it.name(),
+        ast::Item::MacroDef(it) => it.name(),
+        _ => name_of(item),
+    }?;
+    Some(name.syntax().text_range())
+}
+
+/// A member's SCIP kind name, as rust-analyzer's `def_to_kind` assigns it.
+fn member_kind(db: &RootDatabase, def: Definition<'_>) -> &'static str {
+    match def {
+        Definition::Function(it) => match it.as_assoc_item(db) {
+            Some(_) if !it.has_self_param(db) => "StaticMethod",
+            Some(_) if it.has_body(db) => "Method",
+            Some(_) => "TraitMethod",
+            None => "Function",
+        },
+        Definition::Adt(hir::Adt::Struct(_)) => "Struct",
+        Definition::Adt(hir::Adt::Enum(_)) => "Enum",
+        Definition::Adt(hir::Adt::Union(_)) => "Union",
+        Definition::Const(_) => "Constant",
+        Definition::Static(_) => "StaticVariable",
+        Definition::Trait(_) => "Trait",
+        Definition::TypeAlias(it) if it.as_assoc_item(db).is_some() => "AssociatedType",
+        Definition::TypeAlias(_) => "TypeAlias",
+        Definition::Module(_) => "Module",
+        _ => "Unknown",
+    }
+}
