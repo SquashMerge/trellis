@@ -1,10 +1,9 @@
 # Design: the Strands diagram decider for Sequence and an agent method digest
 
-**Status: proposed design, revised to the owner's answers of 2026-12-16. No product code is
-in this change.** The contract text it needs is listed under
-[Contract amendments](#contract-amendments); each amendment lands as its own file with the
-slice that needs it. One dependency stays open for slice 0:
-[the method text convention](#open-dependency-for-slice-0).
+**Status: proposed design, revised to the owner's answers of 2026-12-16 and to the slice 0
+data that arrived the same day. No product code is in this change.** The contract text it
+needs is listed under [Contract amendments](#contract-amendments); each amendment lands as
+its own file with the slice that needs it.
 
 ## The owner's rulings (2026-12-16)
 
@@ -36,14 +35,35 @@ draft:
    ships regardless.
 5. **CPU-only hosts.** The browser Sequence filter only. The model digest over MCP is
    offered only where Metal is available and it fits the 5 s call deadline.
-6. **Method text convention.** Whether nested methods are dedented, and whether doc
-   comments and attributes are included, is a question for the bundle's author. It stays an
-   [open dependency for slice 0](#open-dependency-for-slice-0).
+6. **Method text convention.** A question for the bundle's author, for slice 0. It is now
+   answered: see [Method text and candidates](#method-text-and-candidates).
 7. **Memory.** Aim for Q8_0 (about 2 GB) if it passes the same parity gate, with bf16 as the
    fallback form, and unload after 10 minutes idle.
 8. **Licence.** The Apache 2.0 statement at the pinned base revision is a sufficient
    record.
 9. **Expanded callee bodies.** Later; out of scope for now.
+
+### Slice 0 is delivered (2026-12-16)
+
+The bundle's author delivered a private parity packet. It names private code, so it stays in
+the private evidence archive outside Git, and this note quotes only aggregates. It holds:
+
+- **The benchmark:** all 94 goals and 1,379 decisions over 46 distinct methods (664
+  candidate occurrences), as the exact requests `ordinal.py` takes, with the gold labels,
+  separate per-level judgments and the recorded MLX outputs.
+- **Intermediate tensors** for every decision: token IDs, the per-block hidden states, the
+  readout logits, the head features and the level logits.
+- **The trained heads**, the tokenizer, the conversion routine and tensor inventories.
+- **The training-time fact extractor** (owner answer 2): its source, its raw events per
+  method and its projected facts on the benchmark.
+- **Parity tools:** a request rebuilder, a head replay from hidden states, and a comparator
+  with a `--gate T` mode.
+
+A fresh MLX run on the extracted packet reproduced every saved probability, level mass,
+minimum level and selection under both presets. Replaying the saved hidden states through
+the heads alone also reproduced every probability exactly. **Q8_0 is untested.** The
+original BF16 weights (about 9.5 GB, multimodal) exist on the source machine and are not
+copied.
 
 ## What the bundle is
 
@@ -56,10 +76,14 @@ It is offline and has no network code.
   It holds the language model only: 1,096 tensors and 4.63 B parameters, of which about
   2.35 B are the per-layer embedding table, 0.40 B the token embedding table and about
   1.9 B the 35 decoder layers. Its file is 4.9 GB.
-- **Heads.** A 255-code bf16 readout (`readout.safetensors`), a logistic context head with
-  hand-built features (`original_net/context.json`, 88 coefficients plus a residual model)
-  and a 23-epoch ordinal head (`ordinal.npz`), an ensemble of small tanh MLPs that turns
-  one block's evidence into three nested cumulative probabilities.
+- **Heads.**
+  - A bf16 readout (`original_net/readout.safetensors`), of which two codes (false, true)
+    are read.
+  - A logistic context head with hand-built features (`original_net/context.json`, 88
+    coefficients). Its residual anchor path is inactive in this checkpoint.
+  - A 23-epoch ordinal head (`ordinal.npz`): three small tanh MLPs over 137 features (the
+    88 plus 49 detail features), averaged, which turn one block's evidence into three
+    nested cumulative probabilities.
 - **Runtime.** `ordinal.py` and about 2,000 lines of Python under `runtime/`. Two backends
   ship: MLX on Apple Silicon (the measured one) and a portable PyTorch backend
   (`runtime/torch_backend.py`) that reimplements the whole Gemma 4 forward pass in about
@@ -104,11 +128,14 @@ model load, IPC and indexing excluded):
 | Default (0.5) | 88.0% | 88.6% | 86.1% | 53.4% | 466 ms |
 | Concise (0.522) | 87.7% | 89.3% | 84.6% | 54.6% | 428 ms |
 
-Mean 14.7 candidates per goal, about 6.8 kept. **The sample is mostly Rust**: on the
+Mean 14.7 candidates per goal, about 6.8 kept. The score compares each block's
+**standard** probability with its gold label; the separate per-level judgments differ from
+gold on 134 blocks and measure a different task. **The sample is mostly Rust**: on the
 939-decision test split, 48 of 62 goals are Rust, 6 Java, 4 Python and 4 TypeScript; the
 extra split adds 16 JavaScript and 16 Go goals. Per-language accuracy (86–92%) rests on as
 few as four goals for Python and TypeScript, so it is not evidence of per-language quality.
-The bundle gives no measurement of how accuracy degrades when facts are missing.
+Near the cutoffs, one standard probability is within 0.001 of 0.5 and four are within
+0.001 of the concise cutoff, so a tiny numeric drift can flip a discrete answer there.
 
 ## How Sequence works today
 
@@ -133,30 +160,110 @@ the seed's own body hidden. The decider's blocks and Sequence's steps are differ
 the filter maps them by lines: each step belongs to the innermost candidate block whose lines
 contain the step's start line.
 
+## Method text and candidates
+
+The bundle's author answered the method text question (owner answer 6), and the packet's
+source audit confirms it on all 46 benchmark methods.
+
+- **The text is the declaration node's span.** Take the UTF-8 byte slice from the
+  declaration node's start byte to its exclusive end byte in the file:
+  - it starts at the node's first token, with no leading indentation;
+  - interior lines keep their original indentation, blank lines, comments and docstrings;
+  - the text is **not** dedented;
+  - lines are joined with LF, with no enclosing class or `impl` and no trailing file
+    newline.
+
+  For an indented method, line 1 starts at column zero and later lines keep their
+  indentation. On the benchmark, 14 methods started at column zero, 8 at column two and 24
+  at column four.
+- **What is in and out of the span.**
+  - Adjacent doc comments outside the node are skipped.
+  - Rust outer attributes and doc comments are siblings of the function, so they stay out.
+  - Java annotations inside the declaration node stay in.
+  - For Python, the text is the inner `def` (or `async def`), without the decorator
+    wrapper.
+  - A TypeScript method's sibling decorators stay out.
+  - The rule is the node span, including any modifier actually inside it.
+- **Parsing.** The method text is parsed alone, with the reference's temporary wrappers:
+  - a class wrapper for Java;
+  - standalone first, then a class or assignment context, for JavaScript and TypeScript;
+  - Rust and Python as given.
+
+  The wrappers never enter the state text.
+- **Candidates.** Segmentation follows the reference rule, `diagram_syntax.extract` in the
+  bundle's runtime, which is verified on all 94 goals:
+  1. walk the body's named children in source order, flattening block containers;
+  2. skip comments, attributes and empty statements;
+  3. emit each node's header, from its start to its first nested region;
+  4. number the blocks `B01`, `B02` and so on in traversal order.
+
+  A candidate is a statement or header, not a call: one statement with three calls is one
+  candidate, and a branch header, assignment, return or docstring can be one. Trellis ports
+  this rule exactly on the same grammar versions. A segmentation difference is reported as
+  candidate coverage, separately from accuracy, because comparing unrelated `B01` entries
+  hides it.
+
 ## Which facts Trellis can supply
 
 Go is in the decider's language set but Trellis does not index Go, so the five languages are
 Rust, Java, TypeScript, JavaScript and Python.
 
-| Input | Trellis source | Rust | Java | TS | JS | Python | Cheapest build |
-|---|---|---|---|---|---|---|---|
-| Candidate blocks and syntax metadata | Port of the bundle's `extract` on the same grammars | yes | yes | yes | yes | yes | Port `diagram_syntax.py` (150 lines). Trellis pins the **same grammar versions** (tree-sitter 0.27, rust 0.24, java 0.23, python 0.25, typescript 0.23, javascript 0.25). |
-| `depends_on` | Port of the bundle's own syntactic def-use (`method_evidence._symbols`, `_link`) | partial | partial | partial | partial | partial | Port it. It is what the bundle itself computes when no packet is given. Syntactic only: no aliasing, dotted paths only. |
-| `controls` | Ancestor blocks that are control headers | yes | yes | yes | yes | yes | Derived from the block tree. |
-| `predecessors` | Jump and early-exit edges | partial | partial | partial | partial | partial | Start with `after_exit` (which the bundle already computes into `branches`) plus `break`/`continue` to their loop. No CFG in Trellis. |
-| `targets` | Fresh exact semantic bindings of the block's measured calls (`call_disposition`) | with rust-analyzer | with scip-java | with scip-typescript | with scip-typescript | with Pyrefly | Already computed for Sequence enrichment. Name a target by its declaration's stable key, or an external SCIP symbol's descriptor. Without a published producer: none. Name-matched calls (Decision 0012) are never targets. |
-| `unresolved` | Measured native calls in the block minus resolved ones | yes | yes | yes | yes | yes | Count from the native call sites. Without a producer every call is unresolved. |
-| `effects` | Syntax plus resolved targets | partial | partial | partial | partial | partial | `diagnostic`: the #543 logging rule. `local`, `receiver`, `state`: the def-use port's writes (declared local, `self.`/`this.`, other). `scheduled`: a #888 callback or a spawn/submit/timer call. `io`: a resolved external target in a small reviewed package list. `mutation`: any non-local write. |
-| `exits` | Syntax | yes | yes | yes | yes | yes | `return`, `throw`/`raise`, `break`, `continue`, `yield`, `await` and Rust `?`, as the adapters already recognise. |
+**The training facts came from compilers.** The benchmark's facts were projected from
+per-language compiler frontends:
+- rust-analyzer;
+- `javac` trees and attribution;
+- the TypeScript compiler API (for TypeScript and JavaScript);
+- CPython bytecode with Jedi;
+- `go/types` with a CFG builder.
 
-**Fact fidelity is an unknown, not a detail.** The model was trained and measured on
-"compiler evidence" whose extractor Trellis has not seen. Where Trellis's facts differ from
-it in distribution (sparser targets, heuristic effects, no CFG predecessors), accuracy can
-fall below 88% by an unmeasured amount. The bundle's own synthetic example sends empty
-`targets` and `effects`, so sparse facts are accepted, but not measured. Slice 0 asks the
-bundle's author for the training-time extractor and its benchmark outputs (owner answer 2),
-and slice 2 measures the effect
-([Accuracy with Trellis's facts](#accuracy-with-trelliss-facts)).
+Replay mapped 595 of 597 call sites to blocks and resolved 497 of the mapped sites. Trellis
+has no such frontends per method. The ablation below shows it doesn't need them.
+
+| Input | Trellis source | Rust | Java | TS | JS | Python | When and how |
+|---|---|---|---|---|---|---|---|
+| Candidate blocks and syntax metadata | Port of the bundle's `extract` on the same grammars | yes | yes | yes | yes | yes | **Slice 1.** Port `diagram_syntax.py` (150 lines). Trellis pins the **same grammar versions** (tree-sitter 0.27, rust 0.24, java 0.23, python 0.25, typescript 0.23, javascript 0.25). |
+| `depends_on` | Port of the bundle's own syntactic def-use (`method_evidence._symbols`, `_link`) | partial | partial | partial | partial | partial | **Slice 1.** Port it. It is the ablation's syntax-derived arm, and what the bundle itself computes when no packet is given. Syntactic only: no aliasing, dotted paths only. |
+| `controls` | Ancestor blocks that are control headers | yes | yes | yes | yes | yes | **Slice 1.** Derived from the block tree. |
+| `predecessors` | Jump and early-exit edges | partial | partial | partial | partial | partial | **Slice 1, optional.** Start with `after_exit` (which the bundle already computes into `branches`) plus `break`/`continue` to their loop. No CFG in Trellis. |
+| `targets` | Fresh exact semantic bindings of the block's measured calls (`call_disposition`) | with rust-analyzer | with scip-java | with scip-typescript | with scip-typescript | with Pyrefly | **Enrichment, later.** Already computed for Sequence enrichment. Name a target by its declaration's stable key, or an external SCIP symbol's descriptor. Without a published producer: none. Name-matched calls (Decision 0012) are never targets. |
+| `unresolved` | Measured native calls in the block minus resolved ones | yes | yes | yes | yes | yes | **Slice 1.** Count from the native call sites. Without a producer every call is unresolved. |
+| `effects` | Syntax plus resolved targets | partial | partial | partial | partial | partial | **Enrichment, later** (syntax-only parts may come earlier). `diagnostic`: the #543 logging rule. `local`, `receiver`, `state`: the def-use port's writes (declared local, `self.`/`this.`, other). `scheduled`: a #888 callback or a spawn/submit/timer call. `io`: a resolved external target in a small reviewed package list. `mutation`: any non-local write. |
+| `exits` | Syntax | yes | yes | yes | yes | yes | **Slice 1.** `return`, `throw`/`raise`, `break`, `continue`, `yield`, `await` and Rust `?`, as the adapters already recognise. |
+
+### How much the facts matter
+
+The bundle's author reran all 94 goals under each condition, with the same MLX model and
+frozen heads, a fresh forward pass per case and no fitting on these labels. Accuracy is the
+standard probability at the 0.5 cutoff against the 1,379 gold labels:
+
+| Supplied evidence | Accuracy | Brier | Goal ranking | Answers gained / lost |
+|---|---:|---:|---:|---:|
+| Full compiler evidence | 88.03% | 0.0901 | 96.4% | 0 / 0 |
+| Empty `targets` | 88.03% | 0.0899 | 96.4% | 5 / 5 |
+| Empty `effects` | 87.82% | 0.0905 | 96.0% | 5 / 8 |
+| Empty `depends_on` | 87.96% | 0.0907 | 95.0% | 24 / 25 |
+| Syntax-derived `depends_on` only, every other field empty | 87.74% | 0.0912 | 96.0% | 17 / 21 |
+| All seven fields empty | 87.16% | 0.0926 | 95.0% | 27 / 39 |
+
+Two conclusions:
+
+- **A syntax-only fact builder clears the owner's 85% bar with margin.** The
+  syntax-derived arm keeps only the bundle's own syntactic def/use estimate, with `controls`
+  and `predecessors` empty, no targets or effects, `unresolved` zero and `exits` false. It
+  still scores 87.74%. Trellis's syntax builder supplies more than that arm: structural
+  `controls`, syntactic `exits` and native `unresolved` counts. More fields can move answers
+  either way, so the Trellis arm is measured, not assumed.
+- **Semantic producers become optional enrichment.** Emptying `targets` costs nothing in
+  aggregate and emptying `effects` 0.2 point. Slice 1 is therefore planned around syntax
+  facts, with targets and effects from semantic producers as later enrichment.
+
+The author's caution holds: an equal score can hide changed answers. Emptying `targets`
+changed ten answers at identical accuracy, and emptying `depends_on` changed 49 and lowered
+ranking. So the Trellis measurement reports **which blocks changed**, and ranking, Brier and
+recall, not only the score. If ranking holds but probability calibration moves, a monotone
+recalibration is fitted on disjoint Trellis dev methods, keeping the three levels ordered,
+and precision and recall are rechecked at both cutoffs. The 94 benchmark goals are kept for
+parity and are never used to fit. A claim of improvement needs a fresh repository holdout.
 
 ## The Rust runtime
 
@@ -212,12 +319,22 @@ Yes. Nothing in it needs Python at inference time.
     already gathers rows this way for voyage's bf16 token table (#1247).
   - **Layers.** There are two forms, both converted at load, so nothing converted is ever
     written or distributed. By owner answer 7, Q8_0 is the aim and bf16 the fallback:
-    - **Q8_0 (the target form).** Requantize the dequantized weights to GGML Q8_0
+    - **Q8_0 (the target form).** Requantize the decoder-layer matrices to GGML Q8_0
       (32-value blocks, symmetric) for Candle's `QMatMul` on CPU and Metal. About 2.0 GB
-      resident. It is lossy relative to the MLX codes, so it ships only if it passes the
-      same parity gate. There is no GGML type for affine 8-bit with group 64, so the exact
-      MLX quantization can't be kept without a custom kernel. A custom Candle op for MLX
-      affine matmul is possible, but is not proposed unless both forms fail.
+      resident for the layers. The embedding tables stay in the file's MLX 8-bit form,
+      memory-mapped and gathered per token; converting them too would bring all matrices
+      to about 4.9 GB. Q8_0 is lossy relative to the MLX codes and **untested**, so it
+      ships only if it passes the same parity gate. There is no GGML type for affine 8-bit
+      with group 64, so the exact MLX quantization can't be kept without a custom kernel. A
+      custom Candle op for MLX affine matmul is possible, but is not proposed unless both
+      forms fail.
+    - **The Q8_0 source.** The bundle's author advises converting Q8_0 directly from the
+      original BF16 weights, to avoid a second lossy conversion. Users have only the MLX
+      bundle, so the product path requantizes from the MLX codes. Slice 2 measures that
+      path. If the BF16 original is copied over, slice 2 also measures a BF16-sourced Q8_0
+      as a diagnostic, to separate double-quantization loss from Q8_0 loss. If only the
+      BF16-sourced form passed, whether users must also supply the 9.5 GB BF16 file would
+      be an owner decision.
     - **bf16 (the fallback form, built first).** Dequantize to bf16 exactly as the PyTorch
       reference does, which gives byte-identical weights to that reference. About 3.8 GB
       resident. It is built first because it separates port errors from quantization
@@ -274,42 +391,72 @@ This follows the owner-ratified voyage rule in shape: per-item bounds plus no re
 aggregate. It is a proposal for ratification. It is run on CPU and on Metal, recorded
 separately, for each weight form: bf16 first, then Q8_0, which ships only if it passes.
 
-1. **Packet and features.** For every benchmark request, the Rust packet builder's blocks,
-   syntax metadata, branches, error flags and syntactic `depends_on` equal the bundle's
-   `export` output exactly. Given the reference's hidden-state rows and raw probabilities,
-   the Rust heads reproduce the reference's `p_keep` within 1e-6.
-2. **The full model, with the reference's own packets**, judged against MLX:
-   - every block's `p_keep` is within 0.05 of MLX at all three levels, the bundle's own
-     portable tolerance;
-   - the decision agrees with MLX on at least 99% of the 1,379 decisions at each level;
-   - accuracy on the labels is no more than 0.5 point below MLX's 88.0% (default) and
-     87.7% (concise).
-3. **Stability.** Two runs of the same binary, bundle and backend give identical
-   probabilities.
+The slice 0 packet makes the gate **staged**. Each stage feeds the Rust code the
+reference's own inputs for that stage, so a failure names the stage that drifted. The
+packet's head replay and comparator (`compare.py`, with `--gate T` and `--all`) run the
+Python side.
 
-The benchmark inputs are needed for this: requests, packets, labels, the MLX outputs and,
-for check 1, hidden-state rows. They are not in the bundle and come from its author in
-slice 0, with the training-time fact extractor and its benchmark outputs (owner answer 2). Some
-of the benchmark's methods are private code, so these inputs stay in the private evidence
-archive outside Git, as the voyage reference corpus does. The utility and checker are
+| Stage | Rust input | Compared with | Bound |
+|---|---|---|---|
+| 1. Packet | The benchmark's method text and facts | The reference requests: state text, block index, questions and v2 evidence | Byte-identical |
+| 2. Token IDs | The reference requests | The saved token IDs: shared state, `method_tokens` boundary and each question's suffix | Identical |
+| 3. Hidden states | The reference token IDs | The saved 1,379 × 1,536 normalized hidden rows | Per-row cosine ≥ 0.999 and maximum absolute error recorded. Then the Rust rows go through the Python head replay, and `compare.py --all` reports the drift they cause. |
+| 4. Readout logits | The saved hidden rows | The saved two-code logits (after bf16 rounding, before softcap) | Identical, or one bf16 step where a sum falls on a rounding boundary, as the reference documents |
+| 5. Head features | The saved hidden rows and rounded probabilities | The saved 137 features per block | Within 1e-9 |
+| 6. Level logits | The saved features | The saved three ordered logits per block | Within 1e-9. The probabilities then pass `compare.py --gate 0`: the head port alone is exact. |
+| 7. End to end | The reference requests | The recorded MLX outputs | See below |
+
+Stage 7 is the full model with the reference's own packets, judged against MLX:
+- `compare.py --gate 0.05` passes: every probability is within 0.05 of MLX at all three
+  levels, the bundle's own portable tolerance.
+  - That command also fails on any changed minimum level. Five standard probabilities lie
+    within 0.001 of a cutoff, so a correct port can flip one there.
+  - A changed minimum level is therefore accepted only where the MLX probability lies
+    within the run's measured maximum error of the cutoff. `--all` lists each one.
+- The decision agrees with MLX on at least 99% of the 1,379 decisions at each level.
+- Accuracy on the gold labels is no more than 0.5 point below MLX's 88.03% (default) and
+  87.74% (concise).
+
+Two more checks:
+- **Stability.** Two runs of the same binary, bundle and backend give identical
+  probabilities.
+- **Unit of comparison.** One goal is always scored with all its candidates. Splitting a
+  goal changes the head's goal-wide mean and other cross-block features.
+
+The packet stays in the private evidence archive outside Git, because some benchmark
+methods are private code, as the voyage reference corpus does. The Rust exporters (token
+IDs, hidden rows in the packet's layout, and responses in the comparator's format) are
 committed; the data is not.
 
 ### Accuracy with Trellis's facts
 
-The parity gate proves the port. A separate measurement says what users get:
+The parity gate proves the port. A separate measurement says what users get. It changes one
+thing at a time, as the packet's guide advises: first the facts, with the method text and
+block IDs frozen, then Trellis's own segmentation.
 
-- **A.** The reference packets (the gate's run).
-- **B.** Trellis-built packets on the same methods: the port's syntax facts plus Trellis
-  targets, effects and exits.
-- **C.** Syntax facts only: no targets (all calls unresolved), and no `io`.
+- **A.** The reference packets: 88.03%, the gate's run.
+- **B.** Trellis's syntax-only facts (slice 1) substituted into the reference requests:
+  syntactic `depends_on`, `controls`, `exits` and native `unresolved` counts. The ship bar
+  applies to this arm.
+- **C.** B plus semantic enrichment where a producer is published: `targets` and
+  `effects`. This is later work, kept only if it helps.
+- **D.** B with Trellis's own text extraction and segmentation, end to end from the
+  indexed checkout. Candidate coverage and aligned-block metrics are reported separately.
 
-The reports give accuracy and compression per arm and per language. This needs the
-benchmark methods indexed by Trellis: the public ones are cloned at their revisions, and the
-private ones stay local.
+Each arm reports:
+- accuracy, Brier, goal ranking, precision, recall and compression;
+- the blocks whose answers changed relative to A;
+- results per language.
 
-**Ship bar (owner answer 3).** The Sequence filter ships when arm B reaches **at least 85%
-accuracy** on the benchmark, with the shipped weight form. Comparing Trellis's facts with
-the training-time extractor's outputs (answer 2) shows which fact a shortfall comes from.
+This needs the benchmark methods indexed by Trellis: the public ones are cloned at their
+revisions, and the private ones stay local.
+
+**Ship bar (owner answer 3).** The Sequence filter ships when arm B, and arm D, reach **at
+least 85% accuracy** on the benchmark with the shipped weight form. The syntax-derived
+ablation at 87.74% says this is expected. The training-time extractor's outputs show which
+fact a changed block comes from. If ranking holds but calibration moves, the monotone
+recalibration described [above](#how-much-the-facts-matter) is fitted on disjoint dev
+methods, never on the benchmark.
 
 ### The Python worker's role
 
@@ -574,31 +721,32 @@ are the record. If the owner prefers a decision for "Trellis runs a local decisi
 
 Estimates are agent working time, before review.
 
-0. **Reference inputs (no Trellis code).** From the bundle's author:
-   - the benchmark inputs, labels, MLX outputs and hidden-state rows;
-   - the training-time fact extractor and its outputs on the benchmark (owner answer 2);
-   - the [method text convention](#open-dependency-for-slice-0).
-
-   Then the offline goldens for slice 1 are produced. This PR stays a draft until this
-   data arrives.
-1. **Packet builder and heads.** About 4–5 days.
-   - The port of `extract` and the def-use and link logic.
-   - Trellis facts from one admitted snapshot.
+0. **Reference inputs. Delivered 2026-12-16.** The private parity packet (see
+   [Slice 0 is delivered](#slice-0-is-delivered-2026-12-16)) and the method text
+   convention. What's left: the BF16 original, if the BF16-sourced Q8_0 diagnostic is
+   wanted.
+1. **Syntax packet builder and heads.** About 4–5 days.
+   - Method text from the declaration node span, and the port of `extract`.
+   - The syntax facts: the def/use and link logic for `depends_on`, `controls` from the
+     block tree, `exits` from syntax and `unresolved` from native call sites, all from one
+     admitted snapshot.
    - Request rendering and tokenization.
    - The readout, context, relevance and ordinal heads.
-   - Golden tests, the `FakeDecider` and gate check 1.
-   - The fact measurement's arms B and C are prepared but run in slice 2.
+   - Golden tests, the `FakeDecider`, and gate stages 1, 2, 4, 5 and 6 against the packet.
+   - Arm B's facts substituted into the reference requests and scored with the reference
+     MLX run (the oracle), which gives an early read on the 85% bar before any Rust model
+     exists.
 2. **The Candle Gemma 4 E2B forward.** About 6–8 days.
    - The loader with pin verification, the MLX affine unpack to bf16, the Q8_0
      requantization, the memory-mapped embedding gathers and the packed forward.
-   - The tiny-checkpoint test, the parity utility, gate checks 2 and 3 on Metal and CPU for
-     bf16 and then Q8_0, the fact measurement (arms A–C, against the 85% bar) and the
-     latency and memory report.
+   - The tiny-checkpoint test and the exporters for token IDs, hidden rows and responses.
+   - Gate stages 3 and 7 on Metal and CPU, for bf16 and then Q8_0.
+   - Arms A, B and D on the Rust model, plus the latency and memory report.
    - **Owner checkpoint:** gate and accuracy results before any product surface.
 3. **Daemon service and CLI.** About 2–3 days. The `DeciderService`, configuration,
    `decider check` and `status`, typed reasons, the caches and the local-topology
    amendment.
-4. **Sequence goal filter.** About 2–3 days, once arm B meets the 85% bar. The server
+4. **Sequence goal filter.** About 2–3 days, once arms B and D meet the 85% bar. The server
    annotation, browser controls, level switching, the CPU progress state and the sequence
    amendment.
 5. **Agent digests.** About 3–4 days.
@@ -609,19 +757,9 @@ Estimates are agent working time, before review.
      baseline, the generic-goal coverage measurement and the agent benchmark arms.
 6. **CPU and Linux timing.** About 1 day. Measure the shipped weight form on Linux and
    macOS CPU and record latency for the browser filter's progress state.
-
-## Open dependency for slice 0
-
-**The method text convention** (owner answer 6) is a question for the bundle's author. For
-a method nested in a class or `impl`:
-
-- Does the decider expect the text dedented? This matters most for Python, because
-  tree-sitter rejects an indented `def` parsed alone, and the bundle parses the method
-  text alone.
-- Does the text include doc comments and attributes?
-
-The answer fixes Trellis's state text and its block extraction. Slice 1 cannot be finished
-without it.
+7. **Semantic enrichment (optional, later).** About 2 days. `targets` from published
+   producers and `effects`, measured as arm C. It is kept only if it doesn't lower
+   accuracy or ranking and the changed blocks look right.
 
 ## Out of scope
 
