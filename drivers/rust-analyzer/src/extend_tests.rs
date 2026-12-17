@@ -379,12 +379,12 @@ fn every_trigger_is_recorded_with_counts_equal_to_its_records() {
     }
     // The fixture's lib has every trigger of the source, including ones with nothing to report.
     let lib = entry(&entries, LIB);
-    // Twelve invocations outside the `macro_rules!` bodies, `call_it!(helper)` twice.
+    // Thirteen invocations outside the `macro_rules!` bodies, `call_it!(helper)` twice.
     let fn_like = triggers(lib)
         .iter()
         .filter(|t| t["kind"] == "fnLike")
         .count();
-    assert_eq!(fn_like, 12, "{lib:#}");
+    assert_eq!(fn_like, 13, "{lib:#}");
     assert_eq!(
         triggers(lib)
             .iter()
@@ -457,6 +457,31 @@ fn derives_inside_cfg_attr_are_not_inventoried() {
             .any(|m| m["parent"]
                 .as_str()
                 .is_some_and(|p| p.ends_with(" Conditional#"))),
+        "{lib:#}"
+    );
+}
+
+#[test]
+fn an_emitted_cfg_attr_derive_leaves_its_invocation_unobservable() {
+    let driver = loaded();
+    let (entries, _) = emission(&driver, None, None);
+    let lib = entry(&entries, LIB);
+    let source = text_of(&driver, LIB);
+    // `make_conditional!()` emits `#[cfg_attr(all(), derive(macros::Describe))]`: the derive is
+    // out of scope and not walked, so the invocation is not complete (SCIP still resolves
+    // `MadeConditional.describe()`).
+    let (at, row) = trigger(lib, &source, "make_conditional!()");
+    assert_eq!(row["expansion"], "unobservable", "{lib:#}");
+    // The struct the macro defines is a member; the derive's `describe` is not observed.
+    let members = members_of(lib, at);
+    assert!(
+        members
+            .iter()
+            .any(|m| m["displayName"] == "MadeConditional"),
+        "{lib:#}"
+    );
+    assert!(
+        !members.iter().any(|m| m["displayName"] == "describe"),
         "{lib:#}"
     );
 }

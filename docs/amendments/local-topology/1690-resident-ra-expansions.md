@@ -45,7 +45,8 @@ pin.
   and such a region earns no call coverage.
 - **Scope: `cfg_attr` derives.** A derive inside `#[cfg_attr(..., derive(...))]` is not
   inventoried in this phase, whether its predicate is active or not. It has no trigger and no
-  records, so its region earns no credit. An omitted trigger is never evidence of an empty
+  records, so its region earns no credit. A trigger whose expansion emits a `cfg_attr` derive
+  does not walk it either, so that trigger is at least `unobservable`. An omitted trigger is never evidence of an empty
   expansion. SCIP can still resolve the derived member, as in `Conditional.describe()`; the
   sidecar records no evidence for it.
 - **Bounds (A3).**

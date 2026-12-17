@@ -425,6 +425,19 @@ pub fn in_call_position(token: &SyntaxToken) -> bool {
         .is_some_and(|callee| callee.syntax() == path_expr.syntax())
 }
 
+/// Whether `attr` is a `cfg_attr` that names a derive (`#[cfg_attr(p, derive(...))]`).
+fn is_cfg_attr_derive(attr: &ast::Attr) -> bool {
+    matches!(attr.meta(), Some(ast::Meta::CfgAttrMeta(_)))
+        && attr
+            .syntax()
+            .descendants()
+            .filter_map(ast::Path::cast)
+            .any(|path| {
+                path.as_single_name_ref()
+                    .is_some_and(|name| name.text() == "derive")
+            })
+}
+
 /// The ranges of a derive attribute's paths, in order (`#[derive(A, b::C)]`: `A`, `b::C`).
 fn derive_paths(attr: &ast::Attr) -> Option<(ast::Meta, Vec<(TextRange, TextRange)>)> {
     let meta = attr.meta()?;
@@ -842,6 +855,12 @@ impl<'a, 'db> Pass<'a, 'db> {
                     }
                     if let Some(adt) = ast::Adt::cast(child) {
                         for attr in adt.attrs() {
+                            // A `cfg_attr` derive is out of scope: its expansion is not walked,
+                            // so what this trigger expands to is not fully observed.
+                            if is_cfg_attr_derive(&attr) {
+                                nested.push(Nested::Unobservable);
+                                continue;
+                            }
                             let Some((meta, paths)) = derive_paths(&attr) else {
                                 continue;
                             };

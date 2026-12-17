@@ -106,7 +106,8 @@ its order (a delta's sidecar holds exactly the documents in `emitted`). An entry
   has no source projection, with `kind`, `displayName` and the `parent` symbol (the impl's self
   type or the trait for an associated item, else the module). A built-in derive is not a syntax
   expansion in rust-analyzer: its members are the methods of the impl it derives, and its calls
-  are not observable, so it (and any trigger whose expansion holds one) is `unobservable`.
+  are not observable, so it (and any trigger whose expansion holds one, or holds a `cfg_attr`
+  derive, which is not walked) is `unobservable`.
 
 A token belongs to the source-level trigger whose expansion produced it; an expansion that
 re-emits another source-level trigger (a call inside an attribute macro's item, a later stacked
