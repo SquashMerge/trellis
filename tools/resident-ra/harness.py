@@ -428,6 +428,17 @@ class Corpus:
                 equal += 1
         return equal
 
+    def check_revert_sidecar(self, back, edited, base_entries, where):
+        """After a revert, every document's entry equals the base's: a full revert's own, and
+        for a delta revert, each re-emitted entry and each entry it inherits from the edited
+        tree (`edited`, the revert's base). Comparing only the re-emitted entries would pass a
+        sidecar-only change the revert left in place."""
+        if back["mode"] == "full":
+            held = dict(back["entries"])
+        else:
+            held = dict(edited, **back["entries"])
+        return self.compare_entries(held, base_entries, set(base_entries) | set(held), where)
+
     def check_step_sidecar(self, reply, base_entries, fresh, base_docs, step_docs, where):
         """After an edit: each re-emitted entry equals the fresh full emission's, and each
         inherited document's base entry equals the fresh one. Returns the row fields, with the
@@ -618,8 +629,11 @@ class Corpus:
             row["bytesEqual"], row["evidenceEqual"] = self.check_delta(
                 reply, step_docs, cli_docs, "step {0}".format(sid))
         # A fresh full emission of the edited tree is the sidecar's oracle (a full reply is one).
+        # The entries Trellis holds after the step: the revert delta's base.
+        edited = {}
         if self.protocol >= 2:
             fresh = reply if mode in ("full", "reload") else self.request("full")
+            edited = dict(fresh["entries"])
             self.check_full(fresh["artifact"], cli, "step {0} fresh".format(sid))
             row.update(self.check_step_sidecar(reply, base_entries, fresh["entries"], cli_docs,
                                                step_docs, "step {0}".format(sid)))
@@ -639,13 +653,11 @@ class Corpus:
         back = self.request("delta", changed=rust, added=deleted, deleted=added, others=others)
         if back.get("reloaded") or back["mode"] == "full":
             self.check_full(back["artifact"], base_cli, "revert {0}".format(sid))
-            row["revertSidecarEqual"] = self.compare_entries(back["entries"], base_entries,
-                                                             set(base_entries), "revert {0}".format(sid))
         else:
             row["revertBytesEqual"], row["revertEvidenceEqual"] = self.check_delta(
                 back, cli_docs, cli_docs, "revert {0}".format(sid))
-            row["revertSidecarEqual"] = self.compare_entries(back["entries"], base_entries,
-                                                             set(back["entries"]), "revert {0}".format(sid))
+        row["revertSidecarEqual"] = self.check_revert_sidecar(back, edited, base_entries,
+                                                              "revert {0}".format(sid))
         self.discard(back)
         cli.unlink()
         self.record["steps"].append(row)

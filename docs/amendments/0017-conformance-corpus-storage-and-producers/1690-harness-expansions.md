@@ -23,7 +23,8 @@ and delta inputs. The sidecar format is section A2 of the design,
 - **Edit steps.** After each step, the harness makes a fresh full emission of the edited tree (an
   escalated or reloaded step is one). Each re-emitted document's entry equals its fresh entry,
   and each inherited document's base entry equals its fresh entry too: comparing an inherited
-  entry only with the base would prove nothing. Each revert's entries equal the base's.
+  entry only with the base would prove nothing. Each revert's entries equal the base's,
+  including those a delta revert inherits from the edited tree.
 - **A sidecar-only change.** A step marked `sidecarOnly` must leave some document's SCIP bytes
   unchanged while its entry changes, so the plan proves that the driver re-emits or escalates
   for such a change; the fixture corpus `expansions` has one (a `macro_rules!` body edit that
