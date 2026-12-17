@@ -35,3 +35,22 @@ pub fn describe(input: TokenStream) -> TokenStream {
 pub fn make_answer(_input: TokenStream) -> TokenStream {
     "pub fn answer() -> u32 { crate::helper() }".parse().unwrap()
 }
+
+/// The item unchanged, spans kept.
+#[proc_macro_attribute]
+pub fn identity(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    item
+}
+
+/// As `traced`, with its own marker: stacked under `identity`, it runs inside `identity`'s
+/// expansion.
+#[proc_macro_attribute]
+pub fn traced_alt(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let mut out = item;
+    out.extend(
+        "pub fn stacked_marker() -> u32 { crate::helper() }"
+            .parse::<TokenStream>()
+            .unwrap(),
+    );
+    out
+}

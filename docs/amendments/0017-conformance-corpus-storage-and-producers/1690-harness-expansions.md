@@ -28,6 +28,12 @@ and delta inputs. The sidecar format is section A2 of the design,
   unchanged while its entry changes, so the plan proves that the driver re-emits or escalates
   for such a change; the fixture corpus `expansions` has one (a `macro_rules!` body edit that
   turns a call into a non-call).
+- **Protocol 1 still runs.** The driver's `ready` line names its protocol. A protocol-1 driver
+  (before #1690) has no sidecar, so version 4 runs it with the CLI byte oracle and none of the
+  sidecar oracles. A protocol-2 driver gets every oracle above. The result records
+  `driverProtocol`, and `merge.py` joins only shards of one protocol. That lets version 4 land on
+  the default branch, which the Linux qualify workflow runs from, before a protocol-2 driver is
+  pinned.
 - **Harness version 4.** These oracles are harness version 4. A shard record passes `merge.py`
   only with an equal full sidecar at the end. A driver qualified by an earlier version has no
   sidecar evidence, so a protocol-2 driver is qualified with version 4 before a pin names it. A

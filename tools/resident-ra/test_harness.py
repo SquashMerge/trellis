@@ -26,10 +26,13 @@ FAKE = textwrap.dedent("""
         request = json.loads(line)
         if request.get("op") == "full":
             pending = request["id"]
+            # "v1": a protocol-1 driver, which knows no sidecar.
+            if mode == "v1" and (request.get("v") != 1 or "expansions" in request):
+                send({"v": 1, "id": pending, "type": "error", "code": "request"})
             continue
         if request.get("op") != "cancel":
             continue
-        if mode == "ack":
+        if mode in ("ack", "v1"):
             send({"v": 2, "id": pending, "type": "cancelled", "revision": None})
         elif mode == "done":
             send({"v": 2, "id": pending, "type": "done", "mode": "full"})
@@ -108,6 +111,13 @@ class FakeDriverTests(unittest.TestCase):
     def test_an_acknowledged_cancel_passes(self):
         passed, record = harness.cancel_probe(self.driver("ack"), "file:///w")
         self.assertTrue(passed, record)
+
+    def test_a_protocol_1_driver_gets_protocol_1_requests(self):
+        """#1690: harness v4 still runs a driver from before protocol 2, without a sidecar."""
+        passed, record = harness.cancel_probe(self.driver("v1"), "file:///w", 1)
+        self.assertTrue(passed, record)
+        passed, record = harness.cancel_probe(self.driver("v1"), "file:///w", 2)
+        self.assertFalse(passed, record)
 
     def test_an_ignored_cancel_fails_within_the_grace(self):
         started = time.monotonic()

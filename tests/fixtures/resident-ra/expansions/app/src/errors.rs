@@ -1,5 +1,5 @@
-//! Triggers whose expansion does not finish: an unresolved macro and a recursion past the depth
-//! bound.
+//! Triggers whose expansion does not finish: an unresolved macro, a recursion past the depth
+//! bound, and an attribute macro whose item re-emits an unresolved macro.
 
 macro_rules! forever {
     () => {
@@ -13,4 +13,9 @@ pub fn unresolved() {
 
 pub fn recursing() {
     forever!();
+}
+
+#[macros::identity]
+pub fn wraps_unresolved() {
+    missing_again!();
 }

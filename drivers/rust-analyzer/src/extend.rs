@@ -82,6 +82,9 @@ impl Kind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Status {
     Complete,
+    /// A built-in derive: rust-analyzer gives its impl no syntax, so its calls are not
+    /// observable and its region proves no call coverage.
+    Unobservable,
     ExpandError,
     DepthLimit,
     Capped,
@@ -91,6 +94,7 @@ impl Status {
     fn name(self) -> &'static str {
         match self {
             Status::Complete => "complete",
+            Status::Unobservable => "unobservable",
             Status::ExpandError => "expandError",
             Status::DepthLimit => "depthLimit",
             Status::Capped => "capped",
@@ -144,6 +148,25 @@ enum Expanded {
     Error,
 }
 
+/// Where a trigger is in the source. The inventory records sites only; resolving and expanding
+/// them waits until the document's trigger count is known to be within its bound.
+enum Site {
+    Call(ast::MacroCall),
+    /// An attribute macro on `item`; `invoked` when rust-analyzer expands the source item with
+    /// it (the first), otherwise it runs inside an earlier attribute's expansion.
+    Attr {
+        item: ast::Item,
+        attr: ast::Attr,
+        invoked: bool,
+    },
+    Derive {
+        adt: ast::Adt,
+        meta: ast::Meta,
+        index: usize,
+        count: usize,
+    },
+}
+
 struct Trigger {
     kind: Kind,
     range: TextRange,
@@ -152,7 +175,7 @@ struct Trigger {
     marker: Option<TextRange>,
     macro_: Option<String>,
     annotated: Option<TextRange>,
-    expanded: Expanded,
+    site: Option<Site>,
     status: Status,
     descended: u64,
     uses: u64,
@@ -181,6 +204,8 @@ struct Pass<'a, 'db> {
     macro_definitions: FxHashMap<FileId, Vec<TextRange>>,
     /// Marker ranges of every source-level trigger.
     markers: FxHashMap<TextRange, usize>,
+    /// (trigger, re-emitted trigger it left to expand on its own).
+    delegated: Vec<(usize, usize)>,
     tokens: usize,
     generated: BTreeMap<(usize, String, Origin), bool>,
     members: BTreeMap<(usize, String), Member>,
@@ -263,22 +288,38 @@ fn records<'db>(
         symbols: FxHashMap::default(),
         macro_definitions: FxHashMap::default(),
         markers: FxHashMap::default(),
+        delegated: Vec::new(),
         tokens: 0,
         generated: BTreeMap::new(),
         members: BTreeMap::new(),
     };
-    let mut triggers = pass.inventory();
-    if triggers.len() > bounds.triggers {
-        return Err(Capped("triggers"));
-    }
+    let mut triggers = pass.inventory()?;
     triggers.sort_by_key(|trigger| (trigger.range.start(), trigger.range.end(), trigger.kind));
     pass.markers = triggers
         .iter()
         .enumerate()
         .filter_map(|(at, trigger)| Some((trigger.marker?, at)))
         .collect();
+    for trigger in &mut triggers {
+        pass.resolve(trigger);
+    }
     for at in 0..triggers.len() {
         pass.expand(at, &mut triggers)?;
+    }
+    // Fail closed: a trigger whose expansion re-emits another source-level trigger is complete
+    // only when that one is (C5's nested completion; the ranges are disjoint, so a reader
+    // cannot rebuild this from containment).
+    for _ in 0..=pass.delegated.len() {
+        let mut changed = false;
+        for &(parent, child) in &pass.delegated {
+            if triggers[child].status > triggers[parent].status {
+                triggers[parent].status = triggers[child].status;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
     }
     let uses = pass.uses(scip, &occurrences, &mut triggers);
     for (at, _, _) in pass.generated.keys() {
@@ -421,10 +462,20 @@ fn derive_paths(attr: &ast::Attr) -> Option<(ast::Meta, Vec<(TextRange, TextRang
 }
 
 impl<'a, 'db> Pass<'a, 'db> {
-    /// Every source-level trigger, with what it expands to.
-    fn inventory(&mut self) -> Vec<Trigger> {
+    /// Every source-level trigger's site, in source order. Over the document's bound it stops,
+    /// before anything is resolved or expanded.
+    fn inventory(&mut self) -> Result<Vec<Trigger>, Capped> {
         let sema = self.sema;
+        let bound = self.bounds.triggers;
         let mut triggers = Vec::new();
+        let mut push = |trigger: Trigger| {
+            triggers.push(trigger);
+            if triggers.len() > bound {
+                Err(Capped("triggers"))
+            } else {
+                Ok(())
+            }
+        };
         let hir_file = sema.hir_file_for(&self.root);
         for node in self.root.descendants() {
             if let Some(call) = ast::MacroCall::cast(node.clone()) {
@@ -434,41 +485,45 @@ impl<'a, 'db> Pass<'a, 'db> {
                     }
                     _ => call.syntax().text_range(),
                 };
-                let macro_ = sema
-                    .resolve_macro_call(&call)
-                    .and_then(|it| self.symbol_of(Definition::Macro(it)));
-                triggers.push(Trigger::new(
+                let marker = call.excl_token().map(|it| it.text_range());
+                push(Trigger::new(
                     Kind::FnLike,
                     range,
-                    call.excl_token().map(|it| it.text_range()),
-                    macro_,
+                    marker,
                     None,
-                    self.expand_call(&call),
-                ));
+                    Site::Call(call),
+                ))?;
             }
             if let Some(item) = ast::Item::cast(node.clone())
                 && sema.is_attr_macro_call(hir::InFile::new(hir_file, &item))
             {
-                let resolved = sema.resolve_attr_macro_call(&item);
-                let attr = self.invoked_attr(&item, resolved);
-                let range = attr.as_ref().map_or_else(
-                    || item.syntax().text_range(),
-                    |attr| attr.syntax().text_range(),
-                );
-                let marker = attr
-                    .as_ref()
-                    .and_then(|attr| attr.path())
-                    .and_then(|path| path.syntax().last_token())
-                    .map(|token| token.text_range());
-                triggers.push(Trigger::new(
-                    Kind::Attr,
-                    range,
-                    marker,
-                    resolved.and_then(|it| self.symbol_of(Definition::Macro(it))),
-                    name_range(&item),
-                    self.expand_attr(&item, attr.as_ref()),
-                ));
+                // Every attribute macro on the item is its own trigger: rust-analyzer expands
+                // the first, and each later one inside the expansion of the one before.
+                let invoked = self.invoked_attr(&item, sema.resolve_attr_macro_call(&item));
+                for attr in item.attrs() {
+                    let is_invoked = invoked.as_ref() == Some(&attr);
+                    if !is_invoked && !self.is_attr_macro(&attr) {
+                        continue;
+                    }
+                    let marker = attr
+                        .path()
+                        .and_then(|path| path.syntax().last_token())
+                        .map(|token| token.text_range());
+                    push(Trigger::new(
+                        Kind::Attr,
+                        attr.syntax().text_range(),
+                        marker,
+                        name_range(&item),
+                        Site::Attr {
+                            item: item.clone(),
+                            attr,
+                            invoked: is_invoked,
+                        },
+                    ))?;
+                }
             }
+            // Only a direct `#[derive(...)]`: a derive inside `cfg_attr` is not inventoried in
+            // this phase, so its region has no trigger and earns no credit.
             if let Some(adt) = ast::Adt::cast(node)
                 && sema.is_derive_annotated(hir::InFile::new(hir_file, &adt))
             {
@@ -477,29 +532,83 @@ impl<'a, 'db> Pass<'a, 'db> {
                     let Some((meta, paths)) = derive_paths(&attr) else {
                         continue;
                     };
-                    let resolved = sema.resolve_derive_macro(&meta);
-                    let mut expanded = self.expand_derives(&adt, &meta, paths.len());
-                    for (at, (range, last)) in paths.into_iter().enumerate() {
-                        let macro_ = resolved
-                            .as_ref()
-                            .and_then(|all| all.get(at).copied().flatten());
-                        let expanded = match expanded.get_mut(at) {
-                            Some(slot) => std::mem::replace(slot, Expanded::Error),
-                            None => Expanded::Error,
-                        };
-                        triggers.push(Trigger::new(
+                    let count = paths.len();
+                    for (index, (range, last)) in paths.into_iter().enumerate() {
+                        push(Trigger::new(
                             Kind::Derive,
                             range,
                             Some(last),
-                            macro_.and_then(|it| self.symbol_of(Definition::Macro(it))),
                             annotated,
-                            expanded,
-                        ));
+                            Site::Derive {
+                                adt: adt.clone(),
+                                meta: meta.clone(),
+                                index,
+                                count,
+                            },
+                        ))?;
                     }
                 }
             }
         }
-        triggers
+        Ok(triggers)
+    }
+
+    /// Whether `attr`'s path resolves to a proc-macro attribute. (A built-in attribute macro is
+    /// a trigger only where rust-analyzer invokes it: `#[test]`, say, is not expanded under
+    /// `cfg(test)`.)
+    fn is_attr_macro(&self, attr: &ast::Attr) -> bool {
+        if derive_paths(attr).is_some() || !attr.kind().is_outer() {
+            return false;
+        }
+        let Some(path) = attr.path() else {
+            return false;
+        };
+        matches!(
+            self.sema.resolve_path(&path),
+            Some(hir::PathResolution::Def(hir::ModuleDef::Macro(found)))
+                if found.kind(self.db) == hir::MacroKind::Attr
+        )
+    }
+
+    /// A trigger's macro symbol.
+    fn resolve(&mut self, trigger: &mut Trigger) {
+        let sema = self.sema;
+        let found = match &trigger.site {
+            Some(Site::Call(call)) => sema.resolve_macro_call(call),
+            Some(Site::Attr { attr, .. }) => {
+                match attr.path().and_then(|path| sema.resolve_path(&path)) {
+                    Some(hir::PathResolution::Def(hir::ModuleDef::Macro(found))) => Some(found),
+                    _ => None,
+                }
+            }
+            Some(Site::Derive { meta, index, .. }) => sema
+                .resolve_derive_macro(meta)
+                .and_then(|all| all.get(*index).copied().flatten()),
+            None => None,
+        };
+        trigger.macro_ = found.and_then(|it| self.symbol_of(Definition::Macro(it)));
+    }
+
+    /// What a trigger's site expands to.
+    fn expand_site(&self, site: Site) -> Expanded {
+        match site {
+            Site::Call(call) => self.expand_call(&call),
+            Site::Attr {
+                item,
+                attr,
+                invoked,
+            } => self.expand_attr(&item, &attr, invoked),
+            Site::Derive {
+                adt,
+                meta,
+                index,
+                count,
+            } => self
+                .expand_derives(&adt, &meta, count)
+                .into_iter()
+                .nth(index)
+                .unwrap_or(Expanded::Error),
+        }
     }
 
     /// The attribute that invokes `item`'s attribute macro: the first whose path resolves to
@@ -560,26 +669,34 @@ impl<'a, 'db> Pass<'a, 'db> {
         }
     }
 
-    fn expand_attr(&self, item: &ast::Item, attr: Option<&ast::Attr>) -> Expanded {
+    /// An attribute's expansion: the source item's, for the attribute rust-analyzer invokes on
+    /// it; otherwise that of each re-emitted copy of the item, in an earlier attribute's
+    /// expansion, that this attribute exactly invokes.
+    fn expand_attr(&self, item: &ast::Item, attr: &ast::Attr, invoked: bool) -> Expanded {
         let sema = self.sema;
-        if let Some(result) = sema.expand_attr_macro(item) {
+        if invoked && let Some(result) = sema.expand_attr_macro(item) {
             return Expanded::Syntax(vec![Root {
                 node: result.value.value,
                 error: result.err.is_some(),
             }]);
         }
-        let Some(token) = attr
-            .and_then(|attr| attr.path())
-            .and_then(|path| path.syntax().last_token())
-        else {
+        let Some(token) = attr.path().and_then(|path| path.syntax().last_token()) else {
             return Expanded::Error;
         };
+        let marker = token.text_range();
         let roots: Vec<Root> = sema
             .descend_into_macros_exact_with_file(token)
             .into_iter()
             .filter(|token| token.file_id.is_macro())
             .filter_map(|token| token.value.parent_ancestors().find_map(ast::Item::cast))
-            .filter_map(|item| sema.expand_attr_macro(&item))
+            .filter(|copy| {
+                // The copy's invoking attribute must be this one, exactly.
+                self.invoked_attr(copy, sema.resolve_attr_macro_call(copy))
+                    .and_then(|it| it.path())
+                    .and_then(|path| path.syntax().last_token())
+                    .is_some_and(|it| self.source_range(&it) == Some(marker))
+            })
+            .filter_map(|copy| sema.expand_attr_macro(&copy))
             .map(|result| Root {
                 node: result.value.value,
                 error: result.err.is_some(),
@@ -590,6 +707,19 @@ impl<'a, 'db> Pass<'a, 'db> {
         } else {
             Expanded::Syntax(roots)
         }
+    }
+
+    /// The source range an expanded token projects onto exactly, in this document.
+    fn source_range(&self, token: &SyntaxToken) -> Option<TextRange> {
+        let parent = token.parent()?;
+        let macro_file = self.sema.hir_file_for(&parent).macro_file()?;
+        let (range, _) =
+            InMacroFile::new(macro_file, token.text_range().start()).original_file_range(self.db);
+        if range.file_id.file_id(self.db) != self.file_id {
+            return None;
+        }
+        let source = self.root.covering_element(range.range).into_token()?;
+        (source.text_range() == range.range && source.text() == token.text()).then_some(range.range)
     }
 
     /// One expansion per derive path of `meta`, in order.
@@ -619,12 +749,15 @@ impl<'a, 'db> Pass<'a, 'db> {
 
     /// Walk trigger `at`'s expansions: generated uses and members, and its status.
     fn expand(&mut self, at: usize, triggers: &mut [Trigger]) -> Result<(), Capped> {
-        let expanded = std::mem::replace(&mut triggers[at].expanded, Expanded::Error);
+        let expanded = match triggers[at].site.take() {
+            Some(site) => self.expand_site(site),
+            None => Expanded::Error,
+        };
         let status = match expanded {
             Expanded::Error => Status::ExpandError,
             Expanded::BuiltinDerive(adt, found) => {
                 self.builtin_derive(at, adt, found)?;
-                Status::Complete
+                Status::Unobservable
             }
             Expanded::Syntax(roots) => {
                 let mut status = Status::Complete;
@@ -647,6 +780,7 @@ impl<'a, 'db> Pass<'a, 'db> {
                             }
                             Nested::Root(root) => stack.push((root, depth + 1)),
                             Nested::Error => status = status.max(Status::ExpandError),
+                            Nested::Unobservable => status = status.max(Status::Unobservable),
                         }
                     }
                 }
@@ -681,7 +815,7 @@ impl<'a, 'db> Pass<'a, 'db> {
                         continue;
                     }
                     if let Some(call) = ast::MacroCall::cast(child.clone()) {
-                        if self.reemitted(call.excl_token()) {
+                        if self.reemitted(at, call.excl_token()) {
                             continue;
                         }
                         nested.push(match sema.to_def(&call) {
@@ -698,7 +832,7 @@ impl<'a, 'db> Pass<'a, 'db> {
                             let marker = attr
                                 .and_then(|attr| attr.path())
                                 .and_then(|path| path.syntax().last_token());
-                            if !self.reemitted(marker) {
+                            if !self.reemitted(at, marker) {
                                 nested.push(Nested::Root(Root {
                                     node: result.value.value,
                                     error: result.err.is_some(),
@@ -714,7 +848,7 @@ impl<'a, 'db> Pass<'a, 'db> {
                             let marker = paths.first().and_then(|(_, last)| {
                                 adt.syntax().covering_element(*last).into_token()
                             });
-                            if self.reemitted(marker) {
+                            if self.reemitted(at, marker) {
                                 continue;
                             }
                             for expanded in self.expand_derives(&adt, &meta, paths.len()) {
@@ -723,7 +857,8 @@ impl<'a, 'db> Pass<'a, 'db> {
                                         nested.extend(roots.into_iter().map(Nested::Root))
                                     }
                                     Expanded::BuiltinDerive(adt, found) => {
-                                        self.builtin_derive(at, adt, found)?
+                                        self.builtin_derive(at, adt, found)?;
+                                        nested.push(Nested::Unobservable);
                                     }
                                     Expanded::Error => nested.push(Nested::Error),
                                 }
@@ -736,15 +871,23 @@ impl<'a, 'db> Pass<'a, 'db> {
         Ok(nested)
     }
 
-    /// Whether `marker`, a token of an expansion, is a source-level trigger's marker re-emitted:
-    /// that trigger owns its expansion.
-    fn reemitted(&mut self, marker: Option<SyntaxToken>) -> bool {
+    /// Whether `marker`, a token of trigger `at`'s expansion, is another source-level trigger's
+    /// marker re-emitted: that trigger owns its expansion, and `at` depends on its status.
+    fn reemitted(&mut self, at: usize, marker: Option<SyntaxToken>) -> bool {
         let Some(marker) = marker else {
             return false;
         };
-        match self.projection(&marker) {
-            Projection::Source(range) => self.markers.contains_key(&range),
-            _ => false,
+        let Projection::Source(range) = self.projection(&marker) else {
+            return false;
+        };
+        match self.markers.get(&range) {
+            Some(&owner) => {
+                if owner != at {
+                    self.delegated.push((at, owner));
+                }
+                true
+            }
+            None => false,
         }
     }
 
@@ -1032,6 +1175,7 @@ impl<'a, 'db> Pass<'a, 'db> {
 enum Nested {
     Root(Root),
     Error,
+    Unobservable,
 }
 
 enum Projection {
@@ -1047,17 +1191,16 @@ impl Trigger {
         kind: Kind,
         range: TextRange,
         marker: Option<TextRange>,
-        macro_: Option<String>,
         annotated: Option<TextRange>,
-        expanded: Expanded,
+        site: Site,
     ) -> Self {
         Trigger {
             kind,
             range,
             marker,
-            macro_,
+            macro_: None,
             annotated,
-            expanded,
+            site: Some(site),
             status: Status::Complete,
             descended: 0,
             uses: 0,

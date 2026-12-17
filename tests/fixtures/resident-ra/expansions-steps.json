@@ -6,8 +6,8 @@
   "files": {
    "app/src/lib.rs": [
     [
-     1418,
-     1439,
+     1754,
+     1775,
      "let g = from_body!() + call_it!(helper);"
     ]
    ]
@@ -49,8 +49,8 @@
   "files": {
    "app/src/lib.rs": [
     [
-     1384,
-     1413,
+     1720,
+     1749,
      "let e = value_of!(helper)();"
     ]
    ]

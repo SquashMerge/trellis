@@ -47,6 +47,13 @@ macro_rules! from_body {
     };
 }
 
+macro_rules! make_debug_value {
+    () => {
+        #[derive(Debug)]
+        pub struct Made;
+    };
+}
+
 macro_rules! make_impl {
     ($t:ident) => {
         impl $t {
@@ -83,6 +90,20 @@ pub fn traced() -> u32 {
     call_it!(helper)
 }
 
+#[macros::identity]
+#[macros::traced_alt]
+pub fn stacked() -> u32 {
+    helper()
+}
+
+#[cfg_attr(all(), derive(macros::Describe))]
+pub struct Conditional;
+
+#[cfg_attr(any(), derive(Debug))]
+pub struct Inactive;
+
+make_debug_value!();
+
 macros::make_answer!();
 
 pub fn uses() -> u32 {
@@ -95,5 +116,6 @@ pub fn uses() -> u32 {
     let e = call_method!(p, get);
     let g = from_body!();
     let h = defs::invoke!(helper);
-    a + f() + b + c + d + e + g + h + Point::made() + Shape.describe() + answer() + traced_marker()
+    a + f() + b + c + d + e + g + h + Point::made() + Shape.describe() + answer() + traced_marker() + stacked_marker()
+        + Conditional.describe()
 }

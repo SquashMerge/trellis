@@ -294,12 +294,13 @@ fn generated_members_name_their_resolved_parent() {
             && g["call"] == true),
         "{lib:#}"
     );
-    // Built-in derives have no syntax to walk; their impl's methods are the members.
+    // Built-in derives have no syntax to walk; their impl's methods are the members, and with no
+    // observable calls the region is `unobservable`, never complete.
     for (path, method) in [("Debug", "fmt"), ("Clone", "clone")] {
         let (at, row) = trigger(lib, &source, path);
         assert_eq!(row["kind"], "derive");
         assert_eq!(slice(&source, &row["annotated"]), "Shape");
-        assert_eq!(row["expansion"], "complete", "{path}");
+        assert_eq!(row["expansion"], "unobservable", "{path}");
         let members = members_of(lib, at);
         assert!(
             members
@@ -341,7 +342,12 @@ fn a_call_inside_an_attribute_macro_item_is_its_own_trigger() {
     assert!(source.find("call_it!(helper)") > source.find("#[macros::traced]"));
     assert_eq!(row["expansion"], "complete", "{lib:#}");
     assert_eq!(use_in(lib, &source, at, "helper")["call"], true);
-    // Its records are its own: the attribute's trigger holds only what the attribute added.
+    // Its records are its own: the attribute's trigger holds only what the attribute added, and
+    // is complete because the call it re-emits is.
+    assert_eq!(
+        trigger(lib, &source, "#[macros::traced]").1["expansion"],
+        "complete"
+    );
     let (attr, _) = trigger(lib, &source, "#[macros::traced]");
     assert!(
         generated_of(lib, attr)
@@ -373,12 +379,12 @@ fn every_trigger_is_recorded_with_counts_equal_to_its_records() {
     }
     // The fixture's lib has every trigger of the source, including ones with nothing to report.
     let lib = entry(&entries, LIB);
-    // Eleven invocations outside the `macro_rules!` bodies, `call_it!(helper)` twice.
+    // Twelve invocations outside the `macro_rules!` bodies, `call_it!(helper)` twice.
     let fn_like = triggers(lib)
         .iter()
         .filter(|t| t["kind"] == "fnLike")
         .count();
-    assert_eq!(fn_like, 11, "{lib:#}");
+    assert_eq!(fn_like, 12, "{lib:#}");
     assert_eq!(
         triggers(lib)
             .iter()
@@ -388,7 +394,86 @@ fn every_trigger_is_recorded_with_counts_equal_to_its_records() {
     );
     assert_eq!(
         triggers(lib).iter().filter(|t| t["kind"] == "attr").count(),
-        1
+        3
+    );
+}
+
+#[test]
+fn stacked_attribute_macros_are_separate_triggers_with_their_own_output() {
+    let driver = loaded();
+    let (entries, emitted) = emission(&driver, None, None);
+    let lib = entry(&entries, LIB);
+    let source = text_of(&driver, LIB);
+    let helper = defined(document(&emitted, LIB), &source, "helper");
+    let (outer, row) = trigger(lib, &source, "#[macros::identity]");
+    assert_eq!(row["kind"], "attr");
+    assert_eq!(slice(&source, &row["annotated"]), "stacked");
+    // `identity` keeps the item as it was: it generates nothing.
+    assert!(generated_of(lib, outer).is_empty(), "{lib:#}");
+    assert!(members_of(lib, outer).is_empty(), "{lib:#}");
+    assert_eq!(row["expansion"], "complete");
+    // `traced_alt` runs inside `identity`'s expansion, and owns what it adds.
+    let (inner, row) = trigger(lib, &source, "#[macros::traced_alt]");
+    assert_eq!(row["kind"], "attr");
+    assert_eq!(slice(&source, &row["annotated"]), "stacked");
+    assert_eq!(row["expansion"], "complete", "{lib:#}");
+    assert!(row["macro"].as_str().unwrap().ends_with(" traced_alt:"));
+    let members = members_of(lib, inner);
+    assert_eq!(members.len(), 1, "{lib:#}");
+    assert_eq!(members[0]["displayName"], "stacked_marker");
+    assert!(
+        generated_of(lib, inner)
+            .iter()
+            .any(|g| g["symbol"] == helper.as_str() && g["call"] == true),
+        "{lib:#}"
+    );
+}
+
+#[test]
+fn derives_inside_cfg_attr_are_not_inventoried() {
+    let driver = loaded();
+    let (entries, _) = emission(&driver, None, None);
+    let lib = entry(&entries, LIB);
+    let source = text_of(&driver, LIB);
+    // Active or not, a `cfg_attr` derive has no trigger in this phase (so no credit) and no
+    // records: an omitted trigger is not an empty expansion.
+    for attr in [
+        "#[cfg_attr(all(), derive(macros::Describe))]",
+        "#[cfg_attr(any(), derive(Debug))]",
+    ] {
+        let start = source.find(attr).unwrap();
+        let end = start + attr.len();
+        for row in triggers(lib) {
+            let text = slice(&source, &row["range"]);
+            let at = text.as_ptr() as usize - source.as_ptr() as usize;
+            assert!(!(start..end).contains(&at), "{attr}: {row}");
+        }
+    }
+    assert!(
+        !lib["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["parent"]
+                .as_str()
+                .is_some_and(|p| p.ends_with(" Conditional#"))),
+        "{lib:#}"
+    );
+}
+
+#[test]
+fn a_nested_builtin_derive_leaves_its_invocation_unobservable() {
+    let driver = loaded();
+    let (entries, _) = emission(&driver, None, None);
+    let lib = entry(&entries, LIB);
+    let source = text_of(&driver, LIB);
+    let (at, row) = trigger(lib, &source, "make_debug_value!()");
+    // The derived `fmt` is recorded, but its calls are not observable: no zero-call proof.
+    assert_eq!(row["expansion"], "unobservable", "{lib:#}");
+    assert!(
+        members_of(lib, at).iter().any(|m| m["displayName"] == "fmt"
+            && m["parent"].as_str().is_some_and(|p| p.ends_with(" Made#"))),
+        "{lib:#}"
     );
 }
 
@@ -405,6 +490,12 @@ fn unfinished_expansions_record_their_status() {
     let (_, row) = trigger(errors, &source, "forever!()");
     // The recursion inside the definition is not a source trigger; the invocation is.
     assert_eq!(row["expansion"], "depthLimit", "{errors:#}");
+    // An attribute whose item re-emits an unfinished source trigger is not complete either,
+    // though their ranges are disjoint.
+    let (_, row) = trigger(errors, &source, "missing_again!()");
+    assert_eq!(row["expansion"], "expandError", "{errors:#}");
+    let (_, row) = trigger(errors, &source, "#[macros::identity]");
+    assert_eq!(row["expansion"], "expandError", "{errors:#}");
 }
 
 #[test]

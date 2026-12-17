@@ -88,10 +88,11 @@ its order (a delta's sidecar holds exactly the documents in `emitted`). An entry
 - `sha256` is the document text's, as echoed; `status` is `complete` or `capped:<bound>`, and a
   capped entry has no records.
 - `triggers`, sorted by range: every source-level macro invocation (`fnLike`, from its path to
-  its token tree), attribute-macro item (`attr`, the invoking attribute) and derive path
-  (`derive`). Each has its SCIP `range`, the `macro`'s symbol or null, the `annotated` item's
+  its token tree), attribute macro on an item (`attr`, each stacked attribute separately) and
+  path of a direct `#[derive(...)]` (`derive`; one inside `cfg_attr` is not inventoried, so its
+  region has no trigger). Each has its SCIP `range`, the `macro`'s symbol or null, the `annotated` item's
   name range for `attr` and `derive` (null for `fnLike`), its `expansion` status (`complete`,
-  `expandError`, `depthLimit` or `capped`), and counts: `descended`, `uses`, `generated`,
+  `unobservable`, `expandError`, `depthLimit` or `capped`), and counts: `descended`, `uses`, `generated`,
   `members` and `unresolvedLocal`.
 - `uses`, by occurrence index: each non-definition SCIP occurrence inside a trigger that
   descends into an expansion, with `call` (any exact descent with the same symbol is the final
@@ -104,12 +105,15 @@ its order (a delta's sidecar holds exactly the documents in `emitted`). An entry
 - `members`, by `(trigger, symbol)`: items and associated items an expansion defines whose name
   has no source projection, with `kind`, `displayName` and the `parent` symbol (the impl's self
   type or the trait for an associated item, else the module). A built-in derive is not a syntax
-  expansion in rust-analyzer: its members are the methods of the impl it derives.
+  expansion in rust-analyzer: its members are the methods of the impl it derives, and its calls
+  are not observable, so it (and any trigger whose expansion holds one) is `unobservable`.
 
 A token belongs to the source-level trigger whose expansion produced it; an expansion that
-re-emits another source-level trigger (a call inside an attribute macro's item) leaves that
-trigger's expansion to it. Bounds: depth 16, 4,096 expansions per trigger, and per document
-10,000 triggers, 1,000,000 expanded tokens, 50,000 `generated` records and 10,000 `members`.
+re-emits another source-level trigger (a call inside an attribute macro's item, a later stacked
+attribute) leaves that trigger's expansion to it, and is `complete` only if that trigger is. Bounds: depth 16, 4,096 expansions per trigger, and per document
+10,000 triggers (checked before anything is expanded), 1,000,000 expanded tokens, 50,000
+`generated` records and 10,000 `members`. See the
+[#1690 local-topology amendment](../../docs/amendments/local-topology/1690-resident-ra-expansions.md).
 
 The equality harness (version 4) checks the sidecar too: its echo, its document coverage, the
 same bytes at the start and the end, a document emitted alone against its full entry, and, after

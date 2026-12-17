@@ -68,6 +68,7 @@ class MergeTests(unittest.TestCase):
         # The record predates harness version 4: give it version 4's sidecar checks (#1690).
         self.record = json.loads(RECORD.read_text())
         self.record["harnessVersion"] = harness.HARNESS_VERSION
+        self.record["driverProtocol"] = 2
         for corpus in self.record["details"]:
             corpus["checks"]["finalSidecarBytesEqual"] = True
             corpus["checks"]["sidecarAloneEqual"] = 0
