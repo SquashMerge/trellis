@@ -251,7 +251,8 @@ The sidecar is one canonical JSON document, closed on the Trellis side:
   call.
 - **Ranges** use SCIP's encoding.
 - **Per-document `status`** is either `complete` or `capped:<bound>`. A capped document
-  carries no records and no inventory.
+  carries no records and no inventory. Trellis alone writes a third value, `none`, for
+  `bare` entries (B1a). The driver never emits it.
 
 ### A3. Bounds, determinism and deltas
 
@@ -318,21 +319,67 @@ The descriptor gains an optional, closed field. It is absent when there is no si
 ```
 
 - `artifacts` stays SCIP-only, with at most one extension per artifact.
-- Every existing descriptor stays valid, and means "no extensions". So the descriptor's
-  `FORMAT_VERSION` can stay 1. This avoids a #632 re-import wave: retained inputs, pending
-  queue rows and owner-supplied descriptors all keep importing as phase 1.
+- **Supervisor decision (2026-12-17): the descriptor stays `FORMAT_VERSION` 1, with
+  `extensions` optional.** The change is additive. Every existing descriptor stays valid and
+  means "no extensions", so retained inputs, pending queue rows and owner-supplied durable
+  descriptors keep importing as phase 1, and there is no #632 re-import wave. It is the
+  simplest design that meets the criteria.
 
-If the supervisor prefers a format 2, #632 governs instead:
-- A retained format-1 descriptor fails check 1 and counts as a missing input. Its slot is
-  cleared, and its `needsReimport` row stays until a validated publication.
-- A queued request on a format-1 descriptor ends terminal with the typed reason
-  `producer_output_invalid: descriptor format`. A terminal row never moves back, and the
-  durable queue row is not reclassified as disposable.
-- An owner-supplied format-1 descriptor is refused with the same typed reason.
+**Absent and present.** An absent `extensions` field still means phase 1. A present one is
+validated (B2). Old queued, retained and owner-supplied input keeps the same grammar. A CLI
+run, an owner pickup and other producers carry no extension and admit exactly as in phase 1.
 
-For nested roots (#1636), each part's sidecar is concatenated into the snapshot sidecar, as
-its SCIP documents are. A CLI run, an owner pickup and other producers carry no extension;
-they admit exactly as in phase 1.
+### B1a. Mixed nested artifacts (#1636)
+
+#1636 keeps **one SCIP artifact** per batch. It appends the documents of every kept nested
+root to the producer's own documents. One normal run can mix three kinds of part:
+- a v2 resident root, with a sidecar;
+- a nested-root cache hit, with or without a stored sidecar;
+- a nested root run `oneShot` through the CLI, which has no sidecar.
+
+None of these is an invalid extension. The sidecar is therefore paired with the artifact's
+**whole** document inventory:
+
+- **One entry per artifact document.** Trellis composes the snapshot sidecar beside the
+  snapshot SCIP (`batch.rs`, `SNAPSHOT_PATH`). Every document in the one artifact gets exactly
+  one entry, and every entry names its part's `source`:
+  - `resident`: the entry the driver emitted for that document.
+  - `cache`: the entry stored with a cache hit that carries a sidecar.
+  - `bare`: a record-free entry for a document whose part has no sidecar. That covers a
+    `oneShot` CLI part, a cache hit stored without a sidecar, and the root producer when it
+    ran through the CLI.
+- **`bare` entries.** Trellis writes them itself. Their `status` is `none`, and they carry no
+  triggers, uses, generated records or members.
+  - A `bare` entry is never creditable: C5's clause 1 requires `complete`. Its document
+    admits as in phase 1.
+  - A `bare` entry is allowed only for a document whose part is authenticated as CLI-only or
+    cache-only. A missing entry for a document of a resident part stays invalid (B2). It
+    never silently becomes `bare`.
+- **No sidecar when nothing has extensions.** A batch with no `resident` part and no
+  extension-bearing `cache` part writes no sidecar and no `extensions` field. It is a phase-1
+  batch.
+- **Path rewrite and duplicates.** #1636's rules for SCIP documents apply to the paired
+  entries:
+  - Rewriting a nested root's document paths to checkout-relative paths rewrites each
+    entry's `path` the same way.
+  - Dropping a copy of a nested document from the producer's own artifact drops that copy's
+    entry with it, so each document is still emitted once.
+  - `occurrence` indexes are per document, so neither step changes them.
+- **The nested cache.** The cache key (`session`, `key`) gains the sidecar format: `rax:1`,
+  or `bare`. An extension-bearing entry stores the SCIP bytes and the sidecar entries
+  together, under one write. A lookup for an extension-bearing run accepts either kind of
+  entry:
+  - a `rax:1` hit gives `cache` entries;
+  - a `bare` hit gives `bare` entries.
+
+  A `bare` hit is never reported as `rax:1`.
+- **Two retries that stay separate.**
+  - The pre-acceptance fallback (B2) is one CLI run of the root producer, taken when a
+    resident part's sidecar fails validation.
+  - #1636's existing nested-document omission retry is something else. After a known
+    terminal staged refusal, it re-submits the batch without the refused nested documents.
+    That retry is unchanged and is not a CLI fallback. When it omits a document, it omits
+    that document's paired entry too.
 
 ### B2. Validation, fallback routing and authentication
 
@@ -359,9 +406,11 @@ check, on the authenticated copied bytes.
 
 The validator checks:
 - **Format and size.** The JSON is closed and within the A3 bounds and `extension_bytes`.
-- **Document coverage.** Every emitted SCIP document has exactly one entry. No entry names a
-  document outside the artifact, and no path repeats. Each `sha256` equals the echoed or
-  captured hash.
+- **Document coverage.** Every document of the paired SCIP artifact has exactly one entry.
+  For a nested artifact that is the whole #1636 inventory (B1a). No entry names a document
+  outside the artifact, and no path repeats. Each `sha256` equals the echoed or captured
+  hash. A `bare` entry (`status: none`) is accepted only for a document of an authenticated
+  CLI-only or cache-only part. A document of a resident part needs its driver's entry.
 - **Annotations.** Every `uses[i].occurrence` indexes that document's occurrences and points
   at a non-definition, and its echoed range equals the occurrence's.
 - **No duplicates.** No `(document, occurrence)` key, trigger, or
@@ -466,15 +515,16 @@ never counts as a second site.
 A `call: true` generated use is a producer call when the trigger range also lies inside one
 recorded `callee` gap.
 
-**Owner, and parent for a member.**
+**The lexical owner of a generated use.** This is the row's `ownerSyntaxId`, which phase 1
+uses for outgoing rows. It is not a member's parent; C4 resolves that separately.
 - **Fn-like trigger:** phase 1's rule, applied to the trigger range: the unique innermost
   measured declaration that contains it.
 - **Attribute or derive trigger:** the trigger and the annotated item are siblings, so
   containment cannot find the item. Instead, the item is proved separately: its `annotated`
   name range must exactly join **one** native declaration of the same version, as a
   `declarationName` join.
-- **No exact join:** the owner is absent. A generated member with no proved parent is the
-  typed skip `UnprovedGeneratedParent`. The containing module is never promoted to owner.
+- **No exact join:** the owner is absent, and the row stays visible by target and by
+  document, as in phase 1. The containing module is never promoted to owner.
 
 **Proof variants.**
 - **A `source` row** keeps `derivedFrom`, which names the occurrence, and adds
@@ -499,14 +549,37 @@ proof's origin with another's call flag. The winner is chosen in this order:
 
 ### C4. Generated members
 
+**Parent.** A member's parent is not its trigger's lexical owner. For example,
+`make_impl!(Point)` at module scope generates `impl Point { fn f() {} }`. The lexical owner of
+that trigger is the module, but the member's parent is `Point`.
+
+So the recorded `parent` symbol from A1 is resolved **on its own**. It must resolve, through
+its SCIP definition occurrence, to exactly one native declaration of the same capture. That
+declaration may be in another document. When it doesn't resolve:
+- the member is the typed skip `UnprovedGeneratedParent`;
+- a use whose target is that member is `MissingReferenceTarget`.
+
+Neither the trigger's lexical owner nor the annotated item stands in for the parent. A derive's
+generated `impl Debug for Point` happens to resolve to the annotated item, because `Point` is
+its self type. That comes from resolving the parent symbol, not from the C3 owner rule.
+Phase 2 supports any generated member whose parent resolves this way, and only those.
+
 **Identity.** A member's ID is
-`generatedMemberId = H("trellis.generated-member.v1", {document, contentHash, ownerSyntaxId,
-symbol})`. Its SCIP moniker symbol makes it distinct; its display name and kind are not
-identity. It is stored with:
+`generatedMemberId = H("trellis.generated-member.v1", {document, contentHash,
+parentSyntaxId, symbol})`:
+- `document` and `contentHash` are those of the trigger's document version.
+- `parentSyntaxId` is the parent resolved above.
+
+The SCIP moniker symbol makes the ID distinct; display name and kind are not identity.
+Neither the identity nor the Explore placement uses the lexical owner. The member is stored
+with:
 - the anchor and the trigger;
 - its kind and display name;
-- its proved parent (C3);
+- its resolved parent;
 - its proof.
+
+A delta or witness reuse also treats the member as affected when its parent's declaration
+changes or disappears.
 
 When two members in one document version share a symbol, neither becomes a fact, and uses of
 that symbol are `AmbiguousReferenceTarget`.
@@ -659,22 +732,45 @@ deadline or the native byte fit can change which subjects are expanded and retai
 
 **What a graph answer carries.** As in phase 1, it fits a bounded sample of producer calls
 and references for its retained subjects. It then adds
-`data.producerHandoff: {tool, arguments, subjects}`:
+`data.producerHandoff: {tool, arguments, broadened, subjects, restartFromNode}`.
+
 - **`tool`** is the standalone tool for the graph's direction.
-- **`arguments`** are shared by every subject: `segment: "producer"`, the answer's
-  `expectedBasis`, and the scope arguments.
+- **`arguments`** are the arguments every subject shares: `segment: "producer"`, the
+  answer's `expectedBasis`, and the scope arguments. Only arguments that the standalone tool
+  admits are copied, and the handoff is checked with `tools::validate` before it is emitted.
+- **`broadened`** names each graph filter the standalone tool cannot express. Today those
+  are `app` and `includeTests`. Rows outside the graph's scope can then appear in the
+  handoff's pages.
 - **`subjects`** has one `{symbolId, offset, total}` entry for each retained subject that
-  still has unemitted producer rows. `offset` counts the rows this answer emitted for that
-  subject.
+  still has unemitted producer rows.
+- **`restartFromNode`** is the fallback for subjects that did not fit. It is described under
+  **Fitting**.
 
 The client adds `symbolId` and `offset` to the shared arguments.
 
-**When the scopes differ.** The handoff assumes the standalone filters select exactly the
-relation the graph read; a test pins this. If they differ, `offset` is 0. Rows may then
-repeat, but never skip.
+**When an `offset` can be above 0.** A subject's `offset` counts the rows this answer
+emitted for it. It is above 0 only when those rows are a prefix of that exact standalone
+stream: the same D1 order, and the same filters as the copied arguments. Otherwise `offset`
+is 0. In particular, when `broadened` is not empty, the stream starts at 0 on a known
+superset of what the graph read. Rows may then repeat, but are never skipped.
 
-**Fitting.** Handoff entries are fitted after the sample, in subject order. Entries that
-don't fit are counted in `producerHandoff.omitted`.
+**Fitting.** The handoff always fits:
+1. **A reserve.** Before the native fit, the graph reserves room for the handoff header:
+   `tool`, `arguments`, `broadened`, and `restartFromNode` at worst-case digits. This
+   follows phase 1's counter reservation. The reserve can move the native byte cut. It
+   never changes the native fit rule.
+2. **Subject entries.** These are fitted before the sample's rows, in subject order, with
+   worst-case digits for `offset` and `total`. The sample then fits in the bytes that remain,
+   and each entry's real `offset` is written last. So the sample never displaces a subject
+   entry.
+3. **The fallback.** If some subjects still don't fit, `restartFromNode` gives the index in
+   `data.result.nodes` from which the remaining subjects are omitted. Every returned node at
+   or after that index is handed off at offset 0. Those node IDs are already in the answer,
+   so no expanded set needs to be serialized. A node that has no producer rows returns an
+   empty last page.
+
+Every retained subject is therefore reachable from any answer, even when every detailed
+entry was dropped.
 
 **Stability.** Each continuation is a standalone read of one named subject at a pinned
 basis. It does not depend on what any graph attempt expanded, retained or cut.
@@ -682,8 +778,13 @@ basis. It does not depend on what any graph attempt expanded, retained or cut.
 **Unchanged:** the native result, `callSiteCount`, the frontiers, and the core and browser
 graphs.
 
-**Test.** A deadline hook makes two attempts at one basis stop at different points. Each
-attempt's handoff pages must neither skip nor repeat rows for its subjects.
+**Tests.**
+- A deadline hook makes two attempts at one basis stop at different points. Each attempt's
+  handoff pages must not skip rows for its subjects. They may repeat rows only where
+  `offset` is 0.
+- A byte-full graph, where every detailed handoff entry would otherwise be dropped, still
+  drains every retained subject through `restartFromNode`.
+- A scope mismatch is reported in `broadened` and starts at offset 0.
 
 ### D5. Catalog, versions and activation
 
@@ -706,7 +807,8 @@ Explore entry cap (12,288 bytes) and the full-catalog headroom.
 - **Database schema:** its next batch value.
 - **Resident rust-analyzer protocol:** 2.
 - **Sidecar format:** 1.
-- **Descriptor:** an optional `extensions` field in format 1, or format 2 under #632 (B1).
+- **Descriptor:** format 1 with an optional `extensions` field (supervisor decision,
+  2026-12-17; B1).
 - **Unchanged:** the MCP envelope, `RESPONSE_BYTES`, `REQUEST_BYTES` and `CATALOG_BYTES`.
 
 **Activation.** A protocol-2 driver pin never goes live on main before the protocol-2
@@ -794,6 +896,11 @@ These run in the semantic import and batch store tests.
 **Validation and fallback.**
 - Each failure of the pre-acceptance validator gives exactly one CLI run, which publishes
   phase-1 evidence.
+- A mixed nested run has a resident root, a cache hit with a sidecar, a cache hit without
+  one, and a `oneShot` root. Its paired inventory has one entry per document, `bare`
+  entries where a part has no sidecar, and paths rewritten and deduplicated as in #1636.
+  The cache key keeps `rax:1` and `bare` hits apart.
+- #1636's omission retry drops the paired entries, and it never triggers the CLI fallback.
 - A late invalid nested sibling gives no mixed publication, and leaves no pending request
   that names replaced inputs.
 - A failure in staged admission is a typed import failure; the prior generation stays
@@ -815,6 +922,8 @@ These run in the semantic import and batch store tests.
 - **Proofs.** The proof variants, and the choice of winning proof. Proofs that disagree are
   never mixed.
 - **Member identity, and member collisions.**
+- **Member parents.** A module-level `make_impl!(Point)` resolves its member's parent to
+  `Point`, not to the module. An unresolved parent symbol is `UnprovedGeneratedParent`.
 - **Typed skips,** including `unresolvedLocal`.
 - **Deltas.** Delta inheritance, and the escalation when the base has no sidecar.
 - **Reuse checks.** Member-symbol changes in affected-symbol checks and witness reuse.
@@ -824,8 +933,8 @@ These run in the semantic import and batch store tests.
   - a proved region with zero calls.
 - **Slice 5** blocks on would-be member targets.
 - **Other batches.** CLI, pickup and other-producer batches are unchanged.
-- **Descriptors.** A descriptor with no extension stays valid; or, under format 2, it gets
-  the typed #632 outcomes.
+- **Descriptors.** A format-1 descriptor without `extensions` (retained, queued or
+  owner-supplied) still validates and imports as phase 1.
 
 ### MCP and Explore
 
@@ -983,15 +1092,14 @@ The acceptance measurement runs after slice 6.
   `expectedBasis` already gives stable pages, and Explore already uses one flat stream.
 - **Keep the role/proximity order for producer rows.** Rejected: every page would have to
   sort the whole relation.
+- **Bump the batch descriptor to format 2.** Rejected by the supervisor (2026-12-17): under
+  #632 it would invalidate retained, queued and owner-supplied format-1 descriptors for no
+  gain over an optional field.
 
 ## Remaining questions
 
-The owner's rulings of 2026-12-16 and 2026-12-17 answer the first draft's eight questions.
-One choice remains for the supervisor:
-
-- **Descriptor format.** Recommended: an optional `extensions` field in format 1, so
-  existing retained, queued and owner-supplied descriptors stay valid (B1). The alternative
-  is format 2, with #632's typed outcomes.
+None for phase 2. The owner's rulings of 2026-12-16 and 2026-12-17 answer the first draft's
+eight questions, and the supervisor decided the descriptor format on 2026-12-17 (B1).
 
 Phase 3's design questions (synthetic declaration identity and display, and completeness per
 hop) are for the Phase 3 design. They are not open for phase 2.
