@@ -1,0 +1,59 @@
+[
+ {
+  "id": 0,
+  "kind": "body",
+  "expect": "delta",
+  "files": {
+   "app/src/lib.rs": [
+    [
+     1754,
+     1775,
+     "let g = from_body!() + call_it!(helper);"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 1,
+  "kind": "macro-body",
+  "expect": "escalate",
+  "sidecarOnly": true,
+  "files": {
+   "app/src/defs.rs": [
+    [
+     267,
+     271,
+     "{ let _ = $f; 1 }"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 2,
+  "kind": "proc-macro",
+  "expect": "reload",
+  "files": {
+   "macros/src/lib.rs": [
+    [
+     1235,
+     1250,
+     "crate::helper() + 0"
+    ]
+   ]
+  }
+ },
+ {
+  "id": 3,
+  "kind": "body-call",
+  "expect": "delta",
+  "files": {
+   "app/src/lib.rs": [
+    [
+     1720,
+     1749,
+     "let e = value_of!(helper)();"
+    ]
+   ]
+  }
+ }
+]

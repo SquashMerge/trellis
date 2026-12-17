@@ -20,23 +20,26 @@ FAKE = textwrap.dedent("""
     mode = sys.argv[1]
     def send(value):
         sys.stdout.write(json.dumps(value) + "\\n"); sys.stdout.flush()
-    send({"v": 1, "type": "ready", "driverSha256": "x", "rustAnalyzer": "1"})
+    send({"v": 2, "type": "ready", "driverSha256": "x", "rustAnalyzer": "1"})
     pending = None
     for line in sys.stdin:
         request = json.loads(line)
         if request.get("op") == "full":
             pending = request["id"]
+            # "v1": a protocol-1 driver, which knows no sidecar.
+            if mode == "v1" and (request.get("v") != 1 or "expansions" in request):
+                send({"v": 1, "id": pending, "type": "error", "code": "request"})
             continue
         if request.get("op") != "cancel":
             continue
-        if mode == "ack":
-            send({"v": 1, "id": pending, "type": "cancelled", "revision": None})
+        if mode in ("ack", "v1"):
+            send({"v": 2, "id": pending, "type": "cancelled", "revision": None})
         elif mode == "done":
-            send({"v": 1, "id": pending, "type": "done", "mode": "full"})
+            send({"v": 2, "id": pending, "type": "done", "mode": "full"})
         elif mode == "error":
-            send({"v": 1, "id": pending, "type": "error", "code": "x"})
+            send({"v": 2, "id": pending, "type": "error", "code": "x"})
         elif mode == "wrong":
-            send({"v": 1, "id": "another", "type": "cancelled"})
+            send({"v": 2, "id": "another", "type": "cancelled"})
         elif mode == "exit":
             sys.exit(0)
         # "ignore": no answer at all
@@ -109,6 +112,13 @@ class FakeDriverTests(unittest.TestCase):
         passed, record = harness.cancel_probe(self.driver("ack"), "file:///w")
         self.assertTrue(passed, record)
 
+    def test_a_protocol_1_driver_gets_protocol_1_requests(self):
+        """#1690: harness v4 still runs a driver from before protocol 2, without a sidecar."""
+        passed, record = harness.cancel_probe(self.driver("v1"), "file:///w", 1)
+        self.assertTrue(passed, record)
+        passed, record = harness.cancel_probe(self.driver("v1"), "file:///w", 2)
+        self.assertFalse(passed, record)
+
     def test_an_ignored_cancel_fails_within_the_grace(self):
         started = time.monotonic()
         passed, record = harness.cancel_probe(self.driver("ignore"), "file:///w")
@@ -130,7 +140,7 @@ class FakeDriverTests(unittest.TestCase):
 
     def test_a_driver_that_ends_or_falls_silent_is_an_error(self):
         driver = self.driver("exit")
-        driver.write({"v": 1, "op": "cancel", "id": "x"})
+        driver.write({"v": 2, "op": "cancel", "id": "x"})
         with self.assertRaisesRegex(harness.HarnessError, "driver ended"):
             driver.read(10)
         with self.assertRaisesRegex(harness.HarnessError, "no reply within"):
@@ -226,6 +236,66 @@ class CheckTests(unittest.TestCase):
         corpus = self.corpus()
         self.assertEqual(corpus.check_delta(reply(same), {"a.rs": same}, {"a.rs": same}, "step"), (1, 0))
         self.assertEqual(corpus.record["failures"], [])
+
+    def sidecar(self, reply, documents, v=1):
+        import hashlib
+        data = json.dumps({"v": v, "documents": documents}).encode()
+        path = self.dir / "out.rax.json"
+        path.write_bytes(data)
+        reply["sidecar"] = path
+        reply["expansions"] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        return reply
+
+    def test_a_sidecar_must_match_its_echo_and_the_artifact(self):
+        """#1690 A4: the sidecar is where the request said, as long and with the hash the reply
+        echoes, in format 1, with one entry per artifact document in the artifact's order."""
+        a, b = {"path": "a.rs", "status": "complete"}, {"path": "b.rs", "status": "complete"}
+        artifact = self.artifact(["a.rs", "b.rs"])
+        entries, problems = harness.load_sidecar(self.sidecar({"artifact": artifact}, [a, b]))
+        self.assertEqual((sorted(entries), problems), (["a.rs", "b.rs"], []))
+        self.assertEqual(harness.load_sidecar({"artifact": artifact})[1], ["no expansions echo"])
+        reply = self.sidecar({"artifact": artifact}, [a, b])
+        reply["expansions"]["sha256"] = "0" * 64
+        self.assertEqual(harness.load_sidecar(reply)[1], ["the sidecar differs from its echo"])
+        for documents in ([b, a], [a], [a, b, {"path": "c.rs"}]):
+            self.assertEqual(harness.load_sidecar(self.sidecar({"artifact": artifact}, documents))[1],
+                             ["the sidecar's documents differ from the artifact's"], documents)
+        self.assertEqual(harness.load_sidecar(self.sidecar({"artifact": artifact}, [a, b], v=2))[1],
+                         ["sidecar is not format 1"])
+
+    def test_an_inherited_entry_is_compared_with_the_fresh_full_emission(self):
+        """#1690 A4: an inherited document's base entry must equal its entry in a fresh full
+        emission of the edited tree; comparing it with the base alone would prove nothing."""
+        scip = {"a.rs": b"A", "b.rs": b"B"}
+        base = {"a.rs": {"call": False}, "b.rs": {"call": False}}
+        fresh = {"a.rs": {"call": True}, "b.rs": {"call": True}}
+        # b.rs's SCIP is unchanged but its entry changed, and the delta did not re-emit it.
+        reply = {"mode": "delta", "entries": {"a.rs": {"call": True}}}
+        corpus = self.corpus()
+        row = corpus.check_step_sidecar(reply, base, fresh, scip, scip, "step")
+        self.assertEqual(corpus.record["failures"], ["step (inherited): b.rs: sidecar entry differs"])
+        self.assertEqual(row["sidecarOnly"], ["a.rs", "b.rs"])
+        # Re-emitted, it passes; a re-emitted entry unlike the fresh one fails.
+        corpus = self.corpus()
+        reply["entries"]["b.rs"] = {"call": True}
+        row = corpus.check_step_sidecar(reply, base, fresh, scip, scip, "step")
+        self.assertEqual((corpus.record["failures"], row["sidecarReemittedEqual"]), ([], 2))
+        corpus = self.corpus()
+        reply["entries"]["b.rs"] = {"call": False}
+        corpus.check_step_sidecar(reply, base, fresh, scip, scip, "step")
+        self.assertEqual(corpus.record["failures"], ["step: b.rs: sidecar entry differs"])
+        # A changed text hash alone is not a sidecar-only change.
+        corpus = self.corpus()
+        rehashed = {"a.rs": {"call": False, "sha256": "2"}, "b.rs": {"call": False}}
+        row = corpus.check_step_sidecar({"mode": "full", "entries": rehashed}, dict(base, **{"a.rs": {
+            "call": False, "sha256": "1"}}), rehashed, scip, scip, "step")
+        self.assertEqual((corpus.record["failures"], row["sidecarOnly"]), ([], []))
+        # An escalated step is its own fresh emission; a document whose SCIP changed is not a
+        # sidecar-only change.
+        corpus = self.corpus()
+        row = corpus.check_step_sidecar({"mode": "full", "entries": fresh}, base, fresh, scip,
+                                        dict(scip, **{"b.rs": b"B2"}), "step")
+        self.assertEqual((corpus.record["failures"], row["sidecarOnly"]), ([], ["a.rs"]))
 
     def test_the_first_difference_names_the_metadata(self):
         left = self.artifact(["a.rs"], "left.scip", "1.99.1 (58cf8f9c 2026-10-13)")
