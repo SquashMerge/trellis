@@ -30,7 +30,7 @@ import importlib.util
 
 REPO = Path(__file__).resolve().parents[1]
 DECODER_VERSION = "scip-0.10.0/CapturedScipFactV1/2"
-SCHEMA_VERSION = 54
+SCHEMA_VERSION = 55
 PINNED = REPO / "tools/synthetic-cohorts/manifest-v2.json"
 GENERATOR = REPO / "tools/synthetic-cohorts/generate.mjs"
 BATCH_MODULE = REPO / "tools/semantic-contract/semantic_batch.py"
@@ -724,6 +724,7 @@ semantic_coverage_freshness semantic_release_candidate_payloads semantic_basis
 semantic_basis_lookup_dependencies semantic_provenance semantic_symbols
 semantic_symbol_targets semantic_declaration_bindings semantic_declaration_binding_symbols
 semantic_declaration_join_candidates semantic_references semantic_reference_roles
+semantic_producer_references semantic_reference_regions
 semantic_reference_candidates semantic_call_bindings semantic_call_candidates
 semantic_call_possible_dispatch semantic_call_join_candidates semantic_type_relationships
 semantic_raw_batches semantic_raw_captures semantic_raw_exclusions semantic_raw_inherited
@@ -791,7 +792,7 @@ def selected_where(table):
         return ("EXISTS(SELECT 1 FROM document_versions v JOIN revision_documents d ON d.vid=v.vid "
                 f"WHERE d.revision_id=? AND v.producer_id=selected.{id_col} AND "
                 f"v.producer_version=selected.{ver_col})")
-    elif table.startswith("semantic_producer"):
+    elif table in {"semantic_producers", "semantic_producer_languages"}:
         id_col, ver_col = (("id", "version") if table == "semantic_producers" else
                            ("id", "version"))
         return ("EXISTS(SELECT 1 FROM semantic_revision_producers r WHERE r.revision_id=? "
@@ -810,7 +811,8 @@ def selected_where(table):
                    "semantic_call_bindings", "semantic_type_relationships",
                    "semantic_projection_dependencies", "semantic_projection_dependency_targets",
                    "semantic_projection_contexts", "semantic_projection_lookup_dependencies",
-                   "semantic_reference_roles", "semantic_reference_candidates"}:
+                   "semantic_reference_roles", "semantic_reference_candidates",
+                   "semantic_producer_references", "semantic_reference_regions"}:
         return f"payload_id IN ({payloads})"
     elif table in {"semantic_basis_lookup_dependencies"}:
         return f"basis_id IN (SELECT basis_id FROM semantic_basis WHERE payload_id IN ({payloads}))"
@@ -846,6 +848,22 @@ def selected_where(table):
         raise RuntimeError(f"unclassified schema-{SCHEMA_VERSION} selected table: {table}")
 
 
+def selected_table_digest(db, revision, view, table):
+    where = selected_where(table)
+    columns = [row[1] for row in db.execute(f'PRAGMA table_info("{table}")')]
+    require(columns, f"empty table schema: {table}")
+    # Sorted hashes preserve every row's multiplicity without depending on
+    # insertion order or SQLite rowids.
+    rows = []
+    for row in db.execute(f'SELECT * FROM "{table}" selected WHERE {where}', (revision,)):
+        cells = view.row(table, dict(zip(columns, row)))
+        rows.append(hashlib.sha256(canonical(typed_cells(cells))).digest())
+    digest = hashlib.sha256()
+    for row in sorted(rows):
+        digest.update(row)
+    return {"columns": columns, "rows": len(rows), "sha256": digest.hexdigest()}
+
+
 def parity_digest(db, revision, physical_root):
     view = SelectedView(db, revision, physical_root)
     require(db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION,
@@ -863,22 +881,7 @@ def parity_digest(db, revision, physical_root):
     output = {}
     # FTS shadow segment bytes depend on publication history, not selected output.
     for table in sorted(tables - CONTROL_TABLES - DEBT_TABLES - FTS_SHADOW_TABLES - DERIVED_CACHE_TABLES):
-        where = selected_where(table)
-        columns = [row[1] for row in db.execute(f'PRAGMA table_info("{table}")')]
-        require(columns, f"empty table schema: {table}")
-        digest, count = hashlib.sha256(), 0
-        # Each row retains all columns; sorted hashes preserve multiplicity without
-        # depending on SQLite rowids, insertion order, or root-derived IDs.
-        rows = []
-        for row in db.execute(f'SELECT * FROM "{table}" selected WHERE {where}', (revision,)):
-            cells = {column: value for column, value in zip(columns, row)}
-            cells = view.row(table, cells)
-            encoded = canonical(typed_cells(cells))
-            rows.append(hashlib.sha256(encoded).digest())
-            count += 1
-        for encoded_hash in sorted(rows):
-            digest.update(encoded_hash)
-        output[table] = {"columns": columns, "rows": count, "sha256": digest.hexdigest()}
+        output[table] = selected_table_digest(db, revision, view, table)
     require(output["native_revisions"]["rows"] == 1
             and output["revision_documents"]["rows"] in (1000, 10000),
             "selected native corpus incomplete")
@@ -1454,6 +1457,23 @@ class SelectedView:
             cells["ordinal"] = "<position>"
         if table == "semantic_provenance" and cells["provenance_id"] is not None:
             cells["provenance_id"] = ("literal-provenance", cells["provenance_id"])
+        if table in {"semantic_producer_references", "semantic_reference_regions"}:
+            body = json.loads(cells["body"])
+            if body["revisionId"]:
+                body["revisionId"] = self.map("native-revision", body["revisionId"])
+            for document in ("document", "targetDocument"):
+                if document in body:
+                    body[document]["sourceSetId"] = self.map("source-set", body[document]["sourceSetId"])
+            if table == "semantic_producer_references":
+                body["provenanceId"] = cells["provenance_ordinal"]
+                derived = body["derivedFrom"]
+                derived["provenanceId"] = self.map("proof", derived["provenanceId"])
+            else:
+                basis = body["basis"]
+                basis["sourceSetId"] = self.map("source-set", basis["sourceSetId"])
+                basis["revisionId"] = self.map("native-revision", basis["revisionId"])
+                basis["sourceManifestHash"] = self.descriptor()["sourceManifestHash"]
+            cells["body"] = self.embedded(body)
         if table in {"graph_projections", "classes", "class_relations"}:
             for column in ("class_extraction_payload", "class_summary_payload", "payload"):
                 if column in cells and cells[column] is not None:
@@ -1485,7 +1505,8 @@ class SelectedView:
                             "declared_internal_native_revision_id", "source_internal_native_revision_id",
                             "target_internal_native_revision_id"):
                 family = "native-revision"
-            elif column in ("syntax_id", "owner_syntax_id", "internal_syntax_id",
+            elif (table == "semantic_producer_references" and column == "target_id") or column in (
+                            "syntax_id", "owner_syntax_id", "internal_syntax_id",
                             "declared_internal_syntax_id", "source_internal_syntax_id",
                             "target_internal_syntax_id", "candidate_id"):
                 family = "syntax"

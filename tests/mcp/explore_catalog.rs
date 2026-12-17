@@ -162,6 +162,11 @@ pub(super) struct Session {
 }
 impl Session {
     pub fn request(&mut self, method: &str, fields: Value) -> Value {
+        self.send(method, fields);
+        self.reply()
+    }
+    /// Sends one request without waiting, for a test that acts while the call runs.
+    pub fn send(&mut self, method: &str, fields: Value) -> u64 {
         self.next += 1;
         writeln!(
             self.client.as_mut().unwrap(),
@@ -169,6 +174,9 @@ impl Session {
             modern(json!(self.next), method, fields)
         )
         .unwrap();
+        self.next
+    }
+    pub fn reply(&mut self) -> Value {
         next_reply(self.reader.as_mut().unwrap())
     }
     pub fn ask(&mut self, name: &str, arguments: Value) -> Value {

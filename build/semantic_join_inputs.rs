@@ -19,6 +19,8 @@
 /// - `scip_admission`, `scip_vocab`: the trust origins and hash helpers the stored basis
 ///   records.
 /// - `store/native_first*`: staged commit, copies, witnessed settlement and context.
+/// - `store/delta_batch`: inherited payload eligibility, including when reference gaps
+///   must be settled again instead of copied.
 /// - `store/semantic_payload`: the key, dependency set and projection.
 /// - `store/captured_witness`: the captured-version reads the witnessed settlement trusts.
 /// - `store/staging`: the stage database, its schema and its claim and witness writers, moved
@@ -64,6 +66,7 @@ pub const JOIN_MODULES: &[&str] = &[
     "src/skipped_source.rs",
     "src/store/batch_input.rs",
     "src/store/captured_witness.rs",
+    "src/store/delta_batch.rs",
     "src/store/native_first.rs",
     "src/store/native_first/**",
     "src/store/semantic_payload.rs",

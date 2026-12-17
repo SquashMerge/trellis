@@ -5,9 +5,10 @@ use crate::architecture_read::{
     ArchitectureConfiguration, ArchitectureContext, ArchitectureEndpointInventory,
 };
 use crate::daemon::registry::{CheckoutEvidence, CheckoutRuntime};
+use crate::graph_query::GraphDirection;
 use crate::mcp::{architecture, readers::ReadCx};
 use crate::native_records::DocumentKey;
-use crate::store::mcp_read::{McpDeclaration, McpDeclarationWithLines};
+use crate::store::mcp_read::{McpDeclaration, McpDeclarationWithLines, McpReferenceScope};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -810,10 +811,22 @@ pub(super) fn attempt(
                 } else {
                     BTreeMap::new()
                 };
+                let references = response.mcp_producer_references(
+                    pin,
+                    None,
+                    GraphDirection::Callers,
+                    &[&facts.relation.selected.selected.declaration],
+                    &McpReferenceScope {
+                        documents: Some(&sources),
+                        ..Default::default()
+                    },
+                    check,
+                )?;
                 Rows::Incoming {
                     facts: Box::new(facts),
                     semantic,
                     keys,
+                    references,
                 }
             }
             "callees" => {
@@ -828,9 +841,10 @@ pub(super) fn attempt(
                         check,
                     )?
                     .context("not_found")?;
-                if let Some(handler) = handler {
-                    let range: crate::native_records::Range =
-                        serde_json::from_value(handler["range"].clone())?;
+                let range: Option<crate::native_records::Range> = handler
+                    .map(|handler| serde_json::from_value(handler["range"].clone()))
+                    .transpose()?;
+                if let Some(range) = &range {
                     facts.calls.retain(|call| {
                         call.selected.call.range.start >= range.start
                             && call.selected.call.range.end <= range.end
@@ -861,9 +875,28 @@ pub(super) fn attempt(
                         false,
                     );
                 }
+                let owner = &facts.owner.selected.declaration;
+                let subjects = [owner];
+                let subjects = if sources.contains(&owner.document) {
+                    &subjects[..]
+                } else {
+                    &[]
+                };
+                let references = response.mcp_producer_references(
+                    pin,
+                    None,
+                    GraphDirection::Callees,
+                    subjects,
+                    &McpReferenceScope {
+                        range: range.as_ref(),
+                        ..Default::default()
+                    },
+                    check,
+                )?;
                 Rows::Outgoing {
                     facts: Box::new(facts),
                     semantic,
+                    references,
                 }
             }
             "references" => {
@@ -871,7 +904,15 @@ pub(super) fn attempt(
                     .as_ref()
                     .context("store_unavailable: references context absent")?;
                 let (mut out, mut incoming) =
-                    context.references(&source_paths, &member_paths, limit.unwrap_or(5), check)?;
+                    crate::references::mark_recovered_display_sites(|| {
+                        context.display_references(
+                            response,
+                            &source_paths,
+                            &member_paths,
+                            limit.unwrap_or(5),
+                            check,
+                        )
+                    })?;
                 architecture::public_data(&mut out);
                 architecture::public_data(&mut incoming);
                 let removed = [
@@ -977,12 +1018,16 @@ pub(super) fn attempt(
                         };
                         dependencies =
                             context.dependencies(layer, app, super::DEPENDENCY_ROWS, check)?;
-                        let (_, mut users) = context.references(
-                            &source_paths,
-                            &member_paths,
-                            limit.unwrap_or(5),
-                            check,
-                        )?;
+                        let (_, mut users) =
+                            crate::references::mark_recovered_display_sites(|| {
+                                context.display_references(
+                                    response,
+                                    &source_paths,
+                                    &member_paths,
+                                    limit.unwrap_or(5),
+                                    check,
+                                )
+                            })?;
                         architecture::public_data(&mut users);
                         meta["references"] = json!({"out":null,"in":null,"users":project::header(&users,
                             &["modules","externalPackages","production","tests","unresolved","groups","page"])});

@@ -6,6 +6,11 @@
 //! document; only target authority (`nat_declarations`, captured exact definitions) is global.
 use super::streaming::{self, CompletedGlobal};
 use super::*;
+use crate::semantic_import::{
+    join::SettledFacts,
+    join::{ProducerUse, destination_reference, prefer_producer_proof},
+    measured::RangeIndex,
+};
 use crate::store::staging::codec;
 
 /// A document's validation index and its live charge, built on the first validated row.
@@ -29,6 +34,8 @@ fn validation_index<'i>(
 /// What one document's settlement leaves for its coverage row and report tally.
 #[derive(Default)]
 pub(super) struct DocumentOutcome {
+    /// This settlement considered the reference family, even if it emitted no evidence.
+    pub(super) reference_relevant: bool,
     /// A rejoined fact of the document lost a target.
     pub(super) omitted: bool,
     /// The captured join reported a diagnostic for the document.
@@ -37,6 +44,7 @@ pub(super) struct DocumentOutcome {
     /// Distinct claims whose final outcome is matched, and ambiguous.
     pub(super) matched: u64,
     pub(super) ambiguous: u64,
+    pub(super) opaque_gaps: [u64; 4],
     /// The stored provenance template the document's provenance rows share, if it has any.
     pub(super) provenance: Option<String>,
 }
@@ -133,6 +141,317 @@ pub(super) struct BasisComponents<'b> {
 }
 
 impl StagedJoin<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn emit_producer_references<'a>(
+        &self,
+        view: &StagedSide<'_>,
+        captured: &'a SettledFacts,
+        destination: &SettledFacts,
+        outcome: &mut DocumentOutcome,
+        outcomes: &mut BTreeMap<String, i64>,
+        sources: &mut BTreeSet<(String, semantic::EvidenceKind)>,
+        memo: &mut Retargets,
+        reservation: &mut Reservation,
+    ) -> Result<BTreeSet<&'a str>> {
+        type Identity<'a> = (usize, usize, &'a native::DocumentKey, &'a str);
+        type Settled<'a> = (&'a semantic::ProducerReference, u64);
+        let mut selected = BTreeMap::<Identity<'_>, Settled<'_>>::new();
+        let mut recovered = BTreeSet::new();
+        for (raw, occurrence) in &captured.producer_uses {
+            let ProducerUse::Reference(original) = occurrence else {
+                continue;
+            };
+            let claim = destination.producer_uses.get(raw);
+            let Some(row) = destination_reference(original, claim) else {
+                outcome.omitted = true;
+                continue;
+            };
+            let _target_charge = self.ctx.live.reserve(sizes::sum(&[
+                sizes::document(&row.target_document)?,
+                sizes::text(&row.target_syntax_id),
+                sizes::text(self.captured_id()),
+            ])?)?;
+            let mut target = semantic::Target::Internal {
+                document: row.target_document.clone(),
+                syntax_id: row.target_syntax_id.clone(),
+                revision_id: self.captured_id().to_owned(),
+            };
+            if !self.retarget(&mut target, memo, reservation)? {
+                outcome.omitted = true;
+                continue;
+            }
+            if self.witnessed
+                && let Some(owner) = &row.owner_syntax_id
+                && self
+                    .declaration_status(self.destination.rev, &row.document, owner)?
+                    .len()
+                    != 1
+            {
+                return Err(crate::store::staging::WitnessFallback(
+                    "producer reference owner not witnessed",
+                )
+                .into());
+            }
+            view.check_proof(raw, "occurrence", &row.derived_from.fact_digest)?;
+            let identity = (
+                original.range.start,
+                original.range.end,
+                &original.target_document,
+                original.target_syntax_id.as_str(),
+            );
+            if let Some((winner, count)) = selected.get_mut(&identity) {
+                *count += 1;
+                if prefer_producer_proof(row, winner) {
+                    *winner = row;
+                }
+            } else {
+                entry::<Identity<'_>, Settled<'_>>(reservation, 0)?;
+                selected.insert(identity, (row, 1));
+            }
+            if let Some(previous) = outcomes.get_mut(raw) {
+                *previous = 1;
+            } else {
+                entry::<String, i64>(reservation, raw.len() as u64)?;
+                outcomes.insert(raw.clone(), 1);
+            }
+            entry::<&str, ()>(reservation, 0)?;
+            recovered.insert(raw.as_str());
+        }
+        let kind = semantic::EvidenceKind::SemanticReference;
+        for (row, count) in selected.into_values() {
+            let (_row_charge, mut row) =
+                working_copy(&self.ctx.live, row, sizes::producer_reference)?;
+            let raw = &row.derived_from.provenance_id;
+            if !sources.contains(&(raw.clone(), kind)) {
+                entry::<(String, semantic::EvidenceKind), ()>(reservation, raw.len() as u64)?;
+                sources.insert((raw.clone(), kind));
+            }
+            outcome.observed.extend(row.roles.iter().copied());
+            row.provenance_id = self.id_for(raw, kind);
+            row.matched_claims = count;
+            self.emit_fact("out_producer_references", PRODUCER_REFERENCES, &mut row)?;
+        }
+        Ok(recovered)
+    }
+
+    fn emit_witnessed_reference_regions(
+        &self,
+        doc: &native::DocumentKey,
+        regions: Vec<semantic::ReferenceRegionProof>,
+        captured: &SettledFacts,
+        recovered: &BTreeSet<&str>,
+        accepted: &BTreeMap<String, String>,
+        producer_documents_unchanged: bool,
+    ) -> Result<()> {
+        if regions.is_empty() {
+            return Ok(());
+        }
+        let (_, destination) = self
+            .destination
+            .doc_row(doc)?
+            .context("missing witnessed region source")?;
+        let basis = self
+            .basis
+            .basis_for(doc)?
+            .context("missing witnessed region basis")?;
+        let mut blockers = None;
+        for mut proof in regions {
+            self.ctx.charge(1)?;
+            anyhow::ensure!(
+                proof.document == *doc
+                    && proof.revision_id == self.captured_id()
+                    && proof.content_hash == destination.content_hash
+                    && proof.basis == basis,
+                "original region proof differs from its witnessed source or basis"
+            );
+            if !producer_documents_unchanged
+                || self.basis_freshness(
+                    false,
+                    producer_documents_unchanged,
+                    &BasisComponents {
+                        toolchain_hash: &basis.toolchain_hash,
+                        config_hash: &basis.config_hash,
+                        dependency_hash: &basis.dependency_hash,
+                        producer_version: &basis.producer_version,
+                        producer_hash: &basis.producer_hash,
+                        language: basis.language,
+                    },
+                ) != semantic::Freshness::Fresh
+            {
+                continue;
+            }
+            if blockers.is_none() {
+                // An unrecovered captured reference, or an omitted native reference.
+                let unrecovered = || {
+                    captured.producer_uses.iter().map(|(raw, item)| match item {
+                        ProducerUse::Reference(row) if !recovered.contains(raw.as_str()) => {
+                            Some(&row.range)
+                        }
+                        _ => None,
+                    })
+                };
+                blockers = Some(self.region_blockers(unrecovered, captured, None, accepted)?);
+            }
+            let (index, _) = blockers.as_ref().expect("blockers just built");
+            self.ctx.charge(1)?;
+            if !index.intersects(&proof.range) {
+                proof.revision_id = self.destination_id().to_owned();
+                self.emit_region(&proof)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_region(&self, proof: &semantic::ReferenceRegionProof) -> Result<()> {
+        let ord = self.next_ord(REFERENCE_REGIONS);
+        let body = to_json(proof)?;
+        self.record_reference_authority(ord, None, &body)?;
+        self.emit(
+            "out_reference_regions",
+            "INSERT INTO out_reference_regions VALUES(?1,?2,?3)",
+            &[&ord, &self.current_document(), &body],
+        )
+    }
+
+    // Record the exact association while it still comes from authenticated settlement,
+    // independently of the output cursor read at closure and at publication.
+    fn record_reference_authority(
+        &self,
+        ord: i64,
+        provenance: Option<&dyn rusqlite::ToSql>,
+        body: &str,
+    ) -> Result<()> {
+        self.emit(
+            "out_reference_authority",
+            "INSERT INTO out_reference_authority VALUES(?1,?2,?3,?4,?5,?6)",
+            &[
+                &self.next_ord(super::REFERENCE_AUTHORITY),
+                &self.current_document(),
+                &i64::from(provenance.is_some()),
+                &ord,
+                provenance.unwrap_or(&rusqlite::types::Null),
+                &body,
+            ],
+        )
+    }
+
+    fn emit_reference_regions(
+        &self,
+        view: &StagedSide<'_>,
+        captured: &SettledFacts,
+        destination: &SettledFacts,
+        recovered: &BTreeSet<&str>,
+        accepted: &BTreeMap<String, String>,
+        producer_documents_unchanged: bool,
+    ) -> Result<()> {
+        let Some(group) = &view.local_group else {
+            return Ok(());
+        };
+        let document = &group.document;
+        let Some(family) = group.support.get(&semantic::JoinKind::Reference) else {
+            return Ok(());
+        };
+        if !family.available
+            || family.gaps.is_empty()
+            || !self.covered_reference_input(&document.key)?
+        {
+            return Ok(());
+        }
+        let basis = self
+            .basis
+            .basis_for(&document.key)?
+            .context("missing region basis")?;
+        if self.basis_freshness(
+            false,
+            producer_documents_unchanged,
+            &BasisComponents {
+                toolchain_hash: &basis.toolchain_hash,
+                config_hash: &basis.config_hash,
+                dependency_hash: &basis.dependency_hash,
+                producer_version: &basis.producer_version,
+                producer_hash: &basis.producer_hash,
+                language: basis.language,
+            },
+        ) != semantic::Freshness::Fresh
+        {
+            return Ok(());
+        }
+        let blocking = || {
+            captured
+                .producer_uses
+                .iter()
+                .chain(&destination.producer_uses)
+                .map(|(id, claim)| {
+                    claim
+                        .blocks_region(recovered.contains(id.as_str()))
+                        .then_some(claim.site().1)
+                })
+        };
+        let (blockers, _reservation) =
+            self.region_blockers(blocking, captured, Some(destination), accepted)?;
+        for gap in &family.gaps {
+            self.ctx.charge(1)?;
+            if !blockers.intersects(&gap.range) {
+                let proof = semantic::ReferenceRegionProof {
+                    document: document.key.clone(),
+                    revision_id: self.destination_id().to_owned(),
+                    content_hash: document.content_hash.clone(),
+                    range: gap.range.clone(),
+                    basis: basis.clone(),
+                };
+                self.emit_region(&proof)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The spans that block a reference region, indexed once per document settlement: the
+    /// blocking producer-use sites, and every omitted native reference. Calls have their own
+    /// outcomes; only survival in the final native reference settlement clears a located
+    /// reference skip. Checking each region against the index is one lookup, where a scan of
+    /// every use and claim per region grew with regions times claims (#1721).
+    ///
+    /// Every inspected use and claim is charged, kept or not, and the index's exact storage is
+    /// reserved before it is allocated; the caller keeps the reservation through its last
+    /// region query.
+    fn region_blockers<'r, U>(
+        &self,
+        uses: impl Fn() -> U,
+        captured: &'r SettledFacts,
+        destination: Option<&'r SettledFacts>,
+        accepted: &BTreeMap<String, String>,
+    ) -> Result<(RangeIndex, Reservation)>
+    where
+        U: Iterator<Item = Option<&'r native::Range>>,
+    {
+        let rows = || {
+            let omitted = captured
+                .reference_claims
+                .iter()
+                .chain(
+                    destination
+                        .into_iter()
+                        .flat_map(|facts| &facts.reference_claims),
+                )
+                .map(|(raw, row)| {
+                    (!accepted.contains_key(raw)
+                        && row.site != semantic::ReferenceSite::Declaration)
+                        .then_some(&row.range)
+                });
+            uses().chain(omitted)
+        };
+        let mut reservation = self.ctx.live.reserve(0)?;
+        let index = RangeIndex::charged(
+            rows,
+            || {
+                self.ctx.charge(1)?;
+                self.ctx.check_cancel()
+            },
+            |bytes| reservation.grow(bytes),
+        )?;
+        Ok((index, reservation))
+    }
+
     /// A basis's freshness at the destination: stale when the document's captured bytes
     /// differ from the destination's, possibly stale when any captured component, the
     /// producer or the producer's documents differ, else fresh.
@@ -388,7 +707,36 @@ impl StagedJoin<'_> {
         #[cfg(feature = "test-support")]
         crate::semantic_batch::testing::note_settlement(doc, false);
         let _keys = self.view_keys(doc, 2)?;
+        let mut reference_relevant = false;
         let witness = if self.witnessed {
+            // Original proof can stand for the destination search only when every
+            // producer-scoped measured version and the discovery context are identical.
+            // A gap with no original proof needs the same check: it may now earn credit.
+            reference_relevant = exists(
+                self.conn(),
+                "SELECT 1 FROM sources s JOIN witness_reference_sources r ON r.source_ord=s.ord \
+                 WHERE s.language=?1 AND s.path=?2 AND r.has_gap=1",
+                &[&doc.language, &doc.path],
+            )?;
+            if reference_relevant {
+                let first = &self.captured.header.revision;
+                let second = &self.destination_header.revision;
+                if !producer_documents_unchanged
+                    || first.toolchain_hash != second.toolchain_hash
+                    || first.config_hash != second.config_hash
+                    || first.dependency_hash != second.dependency_hash
+                    || exists(
+                        self.conn(),
+                        "SELECT 1 FROM witness_reference_sources WHERE same_version=0 LIMIT 1",
+                        &[],
+                    )?
+                {
+                    return Err(crate::store::staging::WitnessFallback(
+                        "producer reference destination discovery differs",
+                    )
+                    .into());
+                }
+            }
             Some(witness::prepare(self, doc)?)
         } else {
             None
@@ -425,26 +773,38 @@ impl StagedJoin<'_> {
             }
         };
         let index = ValidationIndex::new();
-        let (mut captured, separate, _source_reservation, _destination_reservation) =
-            if let Some(prepared) = witness {
-                (
-                    prepared.facts,
-                    Some(prepared.destination),
-                    prepared.reservation,
-                    None,
-                )
+        let (
+            mut captured,
+            separate,
+            _source_reservation,
+            _destination_reservation,
+            witnessed_regions,
+        ) = if let Some(prepared) = witness {
+            (
+                prepared.facts,
+                Some(prepared.destination),
+                prepared.reservation,
+                None,
+                prepared.regions,
+            )
+        } else {
+            let (_, facts, reservation) =
+                measured.context("missing measured source preparation")?;
+            let (separate, destination_reservation) = if self.identical_joins.get() {
+                (None, None)
             } else {
-                let (_, facts, reservation) =
-                    measured.context("missing measured source preparation")?;
-                let (separate, destination_reservation) = if self.identical_joins.get() {
-                    (None, None)
-                } else {
-                    let (facts, reservation) =
-                        streaming::join_document(&view, destination_global, encoding)?;
-                    (Some(facts), Some(reservation))
-                };
-                (facts, separate, reservation, destination_reservation)
+                let (facts, reservation) =
+                    streaming::join_document(&view, destination_global, encoding)?;
+                (Some(facts), Some(reservation))
             };
+            (
+                facts,
+                separate,
+                reservation,
+                destination_reservation,
+                Vec::new(),
+            )
+        };
         #[cfg(feature = "test-support")]
         crate::semantic_batch::testing::run_document_common_observer(
             1,
@@ -463,6 +823,15 @@ impl StagedJoin<'_> {
             retained: self.ctx.live.reserve(0)?,
         };
         let mut outcome = DocumentOutcome {
+            reference_relevant: reference_relevant
+                || !captured.producer_uses.is_empty()
+                || !destination.producer_uses.is_empty()
+                || view.local_group.as_ref().is_some_and(|group| {
+                    group
+                        .support
+                        .get(&semantic::JoinKind::Reference)
+                        .is_some_and(|support| support.available && !support.gaps.is_empty())
+                }),
             diagnostics: super::super::join::reports_captured_diagnostic(
                 &captured.diagnostics,
                 &destination.diagnostics,
@@ -1049,6 +1418,46 @@ impl StagedJoin<'_> {
                 )?;
             }
         }
+        let recovered = self.emit_producer_references(
+            &view,
+            captured,
+            destination,
+            &mut outcome,
+            &mut outcomes,
+            &mut sources,
+            &mut memo,
+            &mut owner,
+        )?;
+        for (raw, item) in &destination.producer_uses {
+            self.ctx.check_cancel()?;
+            if matches!(item, ProducerUse::Skip { .. }) {
+                if let Some(settled) = outcomes.get_mut(raw) {
+                    *settled = 2;
+                }
+                if let Some(kind) = item.opaque_gap() {
+                    outcome.opaque_gaps[kind] += 1;
+                }
+            }
+        }
+        if self.witnessed {
+            self.emit_witnessed_reference_regions(
+                doc,
+                witnessed_regions,
+                captured,
+                &recovered,
+                &accepted,
+                producer_documents_unchanged,
+            )?;
+        } else if !outcome.diagnostics {
+            self.emit_reference_regions(
+                &view,
+                captured,
+                destination,
+                &recovered,
+                &accepted,
+                producer_documents_unchanged,
+            )?;
+        }
         outcome.provenance = self.provenance(&view, doc, &sources, producer_documents_unchanged)?;
         for value in outcomes.values() {
             match value {
@@ -1069,15 +1478,14 @@ impl StagedJoin<'_> {
     ) -> Result<()> {
         let provenance = codec::digest(row.provenance_id());
         let body = codec::fact_body(row)?;
+        let ord = self.next_ord(family);
+        if family == PRODUCER_REFERENCES {
+            self.record_reference_authority(ord, Some(&provenance), &body)?;
+        }
         self.emit(
             table,
             &format!("INSERT INTO {table} VALUES(?1,?2,?3,?4)"),
-            &[
-                &self.next_ord(family),
-                &self.current_document(),
-                &provenance,
-                &body,
-            ],
+            &[&ord, &self.current_document(), &provenance, &body],
         )
     }
 

@@ -197,6 +197,7 @@ fn project_row(
             );
         }
         "incoming_call" | "outgoing_call" => call(row, documents, root)?,
+        "references" => {}
         // #1672: a member names its app and layer; their identities are full-only.
         "membership" => {
             flatten_document(row, documents)?;
@@ -405,6 +406,13 @@ fn reference_site(site: &mut Value, edge_target: &Value) -> Freshness {
     slim.insert("line".to_owned(), source["lines"]["start"].clone());
     for field in ["relationKind", "spelling", "mapping"] {
         slim.insert(field.to_owned(), source[field].clone());
+    }
+    if source[crate::references::RECOVERED_DISPLAY_SITE].is_object() {
+        for field in ["range", "provenanceId", "origin"] {
+            if let Some(value) = source.get(field) {
+                slim.insert(field.to_owned(), value.clone());
+            }
+        }
     }
     let owner = &source["owner"];
     let key = if owner["stableLookupKey"].is_string() {

@@ -7,6 +7,9 @@ pub mod events;
 pub mod explore;
 #[cfg(test)]
 mod find_trigram_tests;
+mod input_envelope;
+#[cfg(test)]
+mod input_envelope_tests;
 mod lookup_candidates;
 mod metrics;
 mod output_envelope;
@@ -138,8 +141,8 @@ impl OpenedWorkspace {
             call_workers: None,
         }
     }
-    /// Advertise these output schemas in `tools/list`: the full ones for
-    /// `trellis mcp --full-output-schemas`, else the small envelopes (#1590).
+    /// Advertise these schemas in `tools/list`: the full ones for
+    /// `trellis mcp --full-output-schemas`, else the small envelopes (#1590, #1682).
     pub fn with_output_schemas(mut self, schemas: catalog::OutputSchemas) -> Self {
         self.output_schemas = schemas;
         self

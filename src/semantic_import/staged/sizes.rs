@@ -340,10 +340,47 @@ pub(in crate::semantic_import) fn type_relationship(
     ])
 }
 
-/// The owned bytes of one witnessed document's settled facts (#865): every row as the visitors
-/// above count it, the claim map with its keys, and the fused proof sets. What a clone of
-/// `facts` admits before it is made.
-pub(in crate::semantic_import) fn joined_facts(facts: &super::super::JoinedFacts) -> Result<u64> {
+pub(in crate::semantic_import) fn producer_reference(
+    row: &semantic::ProducerReference,
+) -> Result<u64> {
+    sum(&[
+        size_of::<semantic::ProducerReference>() as u64,
+        document(&row.document)?,
+        document(&row.target_document)?,
+        text(&row.revision_id),
+        text(&row.content_hash),
+        text(&row.target_syntax_id),
+        optional(&row.owner_syntax_id),
+        slots::<semantic::Role>(row.roles.len())?,
+        text(&row.provenance_id),
+        text(&row.derived_from.provenance_id),
+        text(&row.derived_from.fact_digest),
+    ])
+}
+
+pub(in crate::semantic_import) fn producer_use(
+    row: &super::super::join::ProducerUse,
+) -> Result<u64> {
+    use super::super::join::ProducerUse;
+    match row {
+        ProducerUse::Skip { anchor, raw, .. } => sum(&[
+            document(&anchor.document)?,
+            text(&anchor.revision_id),
+            text(&anchor.content_hash),
+            text(raw),
+        ]),
+        ProducerUse::Reference(row) => {
+            Ok(producer_reference(row)? - size_of::<semantic::ProducerReference>() as u64)
+        }
+    }
+}
+
+/// The owned bytes of a witnessed document's settled facts: row vectors, claim maps and
+/// fused proof sets. Charged before copying the captured facts into the destination view.
+pub(in crate::semantic_import) fn joined_facts(
+    facts: &super::super::join::SettledFacts,
+) -> Result<u64> {
+    use super::super::join::ProducerUse;
     let mut total = sum(&[
         slots::<semantic::Symbol>(facts.symbols.len())?,
         slots::<semantic::DeclarationBinding>(facts.declaration_bindings.len())?,
@@ -351,9 +388,13 @@ pub(in crate::semantic_import) fn joined_facts(facts: &super::super::JoinedFacts
         slots::<semantic::CallBinding>(facts.call_bindings.len())?,
         slots::<semantic::TypeRelationship>(facts.type_relationships.len())?,
         map_entries::<String, semantic::Reference>(facts.reference_claims.len())?,
+        map_entries::<String, ProducerUse>(facts.producer_uses.len())?,
         map_entries::<String, ()>(facts.fused_proofs.len() + facts.fused_calls.len())?,
         map_entries::<native::DocumentKey, BTreeSet<String>>(facts.diagnostics.len())?,
     ])?;
+    for (raw, row) in &facts.producer_uses {
+        total = sum(&[total, text(raw), producer_use(row)?])?;
+    }
     let payload = |root: u64, bytes: u64| bytes - root;
     for row in &facts.symbols {
         total = sum(&[

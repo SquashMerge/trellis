@@ -7,6 +7,9 @@ use super::{
     call_graph_failure, lookup_root, producer_failure, projection, show, tools,
     validated_expected_basis, wire,
 };
+use crate::graph_query::GraphDirection;
+use crate::store::mcp_read::McpReferenceScope;
+use std::collections::BTreeSet;
 
 /// `trellis_metrics`: one selected-pin query inside the admitted read.
 pub(super) fn metrics_read<'a>(
@@ -404,7 +407,23 @@ pub(super) fn outgoing_read<'a>(
             }
             semantic => semantic?,
         };
-        Ok(projection::outgoing_page(
+        let mut check = || {
+            anyhow::ensure!(
+                !cancel.load(std::sync::atomic::Ordering::Acquire)
+                    && runtime.mcp_clock_now() < deadline,
+                "deadline_exceeded: MCP outgoing references"
+            );
+            Ok(())
+        };
+        let references = response.mcp_producer_references(
+            found.owner.selected.pin,
+            producer,
+            GraphDirection::Callees,
+            &[&found.owner.selected.declaration],
+            &McpReferenceScope::default(),
+            &mut check,
+        )?;
+        let envelope = projection::outgoing_page(
             id,
             found,
             &semantic,
@@ -419,8 +438,18 @@ pub(super) fn outgoing_read<'a>(
             sampled,
             modern,
         )
-        .map_err(|error| anyhow::anyhow!(error))?
-        .unwrap_or_else(|| tools::failure(id, "range_too_large")))
+        .map_err(anyhow::Error::msg)?;
+        match envelope {
+            Some(envelope) => projection::with_references(
+                "trellis_outgoing_calls",
+                envelope,
+                modern,
+                &references,
+                None,
+            )
+            .map_err(anyhow::Error::msg),
+            None => Ok(tools::failure(id, "range_too_large")),
+        }
     }))
 }
 
@@ -516,7 +545,15 @@ pub(super) fn incoming_read<'a>(
         } else {
             Default::default()
         };
-        Ok(projection::incoming_page(
+        let references = response.mcp_producer_references(
+            found.selected.selected.pin,
+            producer,
+            GraphDirection::Callers,
+            &[&found.selected.selected.declaration],
+            &McpReferenceScope::default(),
+            &mut check,
+        )?;
+        let envelope = projection::incoming_page(
             id,
             found,
             &semantic,
@@ -531,8 +568,18 @@ pub(super) fn incoming_read<'a>(
             sampled,
             modern,
         )
-        .map_err(|error| anyhow::anyhow!(error))?
-        .unwrap_or_else(|| tools::failure(id, "range_too_large")))
+        .map_err(anyhow::Error::msg)?;
+        match envelope {
+            Some(envelope) => projection::with_references(
+                "trellis_incoming_calls",
+                envelope,
+                modern,
+                &references,
+                None,
+            )
+            .map_err(anyhow::Error::msg),
+            None => Ok(tools::failure(id, "range_too_large")),
+        }
     }))
 }
 
@@ -642,7 +689,7 @@ pub(super) fn call_graph_read<'a>(
             Ok(result) => response.mcp_graph_unmeasured(result, answer.basis, &mut check)?,
             Err(_) => Default::default(),
         };
-        Ok(projection::call_graph(
+        let envelope = projection::call_graph(
             id,
             &mut answer,
             &unmeasured,
@@ -654,9 +701,70 @@ pub(super) fn call_graph_read<'a>(
             sampled,
             modern,
         )
-        .map_err(|error| anyhow::anyhow!(error))?
-        .unwrap_or_else(|| tools::failure(id, "range_too_large")))
+        .map_err(anyhow::Error::msg)?;
+        let Some(envelope) = envelope else {
+            return Ok(tools::failure(id, "range_too_large"));
+        };
+        let result = answer.outcome.as_ref().expect("successful native graph");
+        let retained = envelope["data"]["result"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|node| node["declaration"]["syntaxId"].as_str())
+            .collect::<BTreeSet<_>>();
+        let subjects = graph_reference_subjects(result, &retained);
+        let documents = match &query.app_paths {
+            Some(paths) if !subjects.is_empty() => Some(
+                response
+                    .mcp_native_documents(Some(answer.basis), &mut check)?
+                    .into_iter()
+                    .filter(|key| paths.contains(&key.path))
+                    .collect(),
+            ),
+            _ => None,
+        };
+        let references = response.mcp_producer_references(
+            answer.basis,
+            query.semantic_producer_id.as_deref(),
+            direction,
+            &subjects,
+            &McpReferenceScope {
+                documents: documents.as_ref(),
+                include_tests: query.include_tests,
+                test_root: Some(&query.root_syntax_id),
+                ..Default::default()
+            },
+            &mut check,
+        )?;
+        projection::with_references(
+            "trellis_call_graph",
+            envelope,
+            modern,
+            &references,
+            Some(&subjects),
+        )
+        .map_err(anyhow::Error::msg)
     }))
+}
+
+fn graph_reference_subjects<'a>(
+    result: &'a crate::graph_query::GraphResult,
+    retained: &BTreeSet<&str>,
+) -> Vec<&'a crate::native_records::Declaration> {
+    // #1701: the expansion records the nodes whose relation it searched below the depth
+    // bound. A deadline cut leaves admitted nodes unsearched, and dispatch targets and leaves
+    // at the depth limit are never searched, so only recorded, still-retained nodes are
+    // reference subjects; admission order and depth do not prove a search.
+    let expanded: BTreeSet<&str> = result.expanded.iter().map(String::as_str).collect();
+    result
+        .nodes
+        .iter()
+        .map(|node| &node.declaration)
+        .filter(|declaration| {
+            let id = declaration.syntax_id.as_str();
+            retained.contains(id) && expanded.contains(id)
+        })
+        .collect()
 }
 
 /// `trellis_show`: checks the target and leaves it in `show_target` for the finished read.

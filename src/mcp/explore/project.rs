@@ -1,7 +1,9 @@
 //! Page-local projection and frame fitting. Nothing here opens a read or loads configuration.
 use super::{ASPECTS, NAME};
 use crate::mcp::{architecture, projection, tools, wire};
-use crate::store::mcp_read::{McpDeclarationWithLines, McpNativeIncoming, McpOutgoingWithLines};
+use crate::store::mcp_read::{
+    McpDeclarationWithLines, McpNativeIncoming, McpOutgoingWithLines, McpReferenceRelation,
+};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -49,10 +51,12 @@ pub(super) enum Rows {
         /// Compact rows only: the stable lookup keys of the requested window's callers, by
         /// syntax ID (#1671).
         keys: BTreeMap<String, String>,
+        references: McpReferenceRelation,
     },
     Outgoing {
         facts: Box<McpOutgoingWithLines>,
         semantic: crate::store::McpSemantic,
+        references: McpReferenceRelation,
     },
     Check {
         rows: CheckRows,
@@ -128,8 +132,12 @@ impl Rows {
             }
             Self::Check { rows, .. } => rows.len(),
             Self::Source(source) => source.as_ref().map_or(0, |source| source.total_lines()),
-            Self::Incoming { facts, .. } => facts.relation.calls.len(),
-            Self::Outgoing { facts, .. } => facts.calls.len(),
+            Self::Incoming {
+                facts, references, ..
+            } => facts.relation.calls.len() + reference_rows(references).len(),
+            Self::Outgoing {
+                facts, references, ..
+            } => facts.calls.len() + reference_rows(references).len(),
         }
     }
 }
@@ -182,7 +190,44 @@ fn native_meta(data: &Value, incoming: bool) -> Value {
         "outgoing":if incoming {Value::Null}else{direction}})
 }
 
+fn reference_rows(
+    relation: &McpReferenceRelation,
+) -> &[crate::store::mcp_read::McpProducerReference] {
+    relation.groups.first().map_or(&[], Vec::as_slice)
+}
+
+fn native_window(range: &std::ops::Range<usize>, calls: usize) -> std::ops::Range<usize> {
+    range.start.min(calls)..range.end.min(calls)
+}
+
+fn append_references(
+    rows: &mut Vec<Value>,
+    meta: &mut Value,
+    range: &std::ops::Range<usize>,
+    calls: usize,
+    references: &McpReferenceRelation,
+) -> Result<()> {
+    let requested = range.start.saturating_sub(calls)..range.end.saturating_sub(calls);
+    let mut page = projection::ReferencePage::default();
+    for reference in &reference_rows(references)[requested] {
+        page.push(reference, None).map_err(anyhow::Error::msg)?;
+    }
+    rows.extend(page.items.into_iter().map(|row| tagged("references", row)));
+    meta["referenceCoverage"] =
+        projection::completeness::reference_coverage(references.unmeasured.documents);
+    meta["referenceProvenance"] = json!(page.provenance.into_values().collect::<Vec<_>>());
+    Ok(())
+}
+
 impl Section {
+    fn native_calls(&self) -> Option<usize> {
+        match &self.rows {
+            Rows::Incoming { facts, .. } => Some(facts.relation.calls.len()),
+            Rows::Outgoing { facts, .. } => Some(facts.calls.len()),
+            _ => None,
+        }
+    }
+
     pub fn total(&self) -> usize {
         self.rows.len()
     }
@@ -275,22 +320,25 @@ impl Section {
                 facts,
                 semantic,
                 keys,
+                references,
             } => {
+                let calls = facts.relation.calls.len();
+                let window = native_window(&range, calls);
                 let projected = projection::native::incoming_rows(
                     &facts.relation,
                     semantic,
                     tiers,
                     projection::native::RetainedRows {
-                        range: range.clone(),
+                        range: window.clone(),
                         compact: false,
                         local_closure: true,
                         paging: None,
                     },
                     projection::native::IncomingOmitted {
-                        bound_elsewhere: facts.bound_elsewhere_omitted(range.start, self.limit),
-                        points_elsewhere: facts.points_elsewhere_omitted(range.start, self.limit),
+                        bound_elsewhere: facts.bound_elsewhere_omitted(window.start, self.limit),
+                        points_elsewhere: facts.points_elsewhere_omitted(window.start, self.limit),
                         points_elsewhere_unproven: facts
-                            .points_elsewhere_unproven(range.start, self.limit),
+                            .points_elsewhere_unproven(window.start, self.limit),
                     },
                 )
                 .map_err(anyhow::Error::msg)?;
@@ -298,7 +346,7 @@ impl Section {
                 meta["native"]["root"]["document"] =
                     json!(facts.relation.selected.selected.declaration.document);
                 meta["labels"] = label_union(&meta["labels"], &projected.labels)?;
-                projected.data["callers"]
+                let mut rows = projected.data["callers"]
                     .as_array()
                     .into_iter()
                     .flatten()
@@ -317,10 +365,18 @@ impl Section {
                         }
                         tagged("incoming_call", row)
                     })
-                    .collect()
+                    .collect();
+                append_references(&mut rows, &mut meta, &range, calls, references)?;
+                rows
             }
-            Rows::Outgoing { facts, semantic } => {
-                let shown: Vec<_> = facts.calls[range.clone()]
+            Rows::Outgoing {
+                facts,
+                semantic,
+                references,
+            } => {
+                let calls = facts.calls.len();
+                let window = native_window(&range, calls);
+                let shown: Vec<_> = facts.calls[window.clone()]
                     .iter()
                     .map(|call| {
                         let shown = hints.min(call.selected.candidates.len());
@@ -333,7 +389,7 @@ impl Section {
                     semantic,
                     tiers,
                     projection::native::RetainedRows {
-                        range: range.clone(),
+                        range: window,
                         compact: false,
                         local_closure: true,
                         paging: None,
@@ -345,13 +401,15 @@ impl Section {
                 meta["native"]["root"]["document"] =
                     json!(facts.owner.selected.declaration.document);
                 meta["labels"] = label_union(&meta["labels"], &projected.labels)?;
-                projected.data["calls"]
+                let mut rows = projected.data["calls"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .cloned()
                     .map(|row| tagged("outgoing_call", row))
-                    .collect()
+                    .collect();
+                append_references(&mut rows, &mut meta, &range, calls, references)?;
+                rows
             }
             Rows::Check {
                 rows,
@@ -406,10 +464,18 @@ impl Section {
             }
         };
         let next = (range.end < self.total()).then_some(range.end);
-        if next.is_some() && !self.architecture {
+        if next.is_some()
+            && !self.architecture
+            && self.native_calls().is_none_or(|calls| range.end < calls)
+        {
             meta["labels"]["partial"] = json!(true);
             meta["labels"]["truncated"] = json!(true);
             meta["labels"]["truncationReason"] = json!("limit");
+        }
+        if self.architecture
+            && let Some(proofs) = architecture::reference_provenance(&mut rows, self.compact)?
+        {
+            meta["referenceProvenance"] = proofs;
         }
         if self.compact {
             super::compact::page(&mut rows, &mut meta)?;
@@ -460,6 +526,16 @@ impl Section {
         Ok(self.architecture
             && count > 0
             && serde_json::to_vec(&trial)?.len() > architecture::PAGE_BYTES)
+    }
+
+    fn budget_omission(&self, page: &mut Value, next: usize) -> Value {
+        if self.native_calls().is_none_or(|calls| next < calls) {
+            page["meta"]["labels"]["partial"] = json!(true);
+            page["meta"]["labels"]["truncated"] = json!(true);
+            page["meta"]["labels"]["truncationReason"] = json!("response_bytes");
+        }
+        json!({"aspect":self.aspect,"reason":"over_budget","offset":next,
+            "count":self.total()-next})
     }
 }
 
@@ -619,14 +695,8 @@ impl Frame<'_> {
                     || (section.allows(counts[index])
                         && !section.page_limited(counts[index], self.tiers)?)
                 {
-                    let next = section.offset + counts[index];
-                    page["meta"]["labels"]["partial"] = json!(true);
-                    page["meta"]["labels"]["truncated"] = json!(true);
-                    page["meta"]["labels"]["truncationReason"] = json!("response_bytes");
-                    omissions.push(
-                        json!({"aspect":section.aspect,"reason":"over_budget","offset":next,
-                        "count":section.total()-next}),
-                    );
+                    omissions
+                        .push(section.budget_omission(&mut page, section.offset + counts[index]));
                 }
                 projected.push(page);
             }
@@ -664,16 +734,25 @@ impl Frame<'_> {
                 }
                 counts[index] -= 1;
                 // Test the blocked prefix on its own, with the same page-local closure.
-                let row = section.project_range(
-                    section.offset + counts[index]..section.offset + counts[index] + 1,
-                    self.tiers,
-                    0,
-                )?;
-                let alone_omitted: Vec<_> = ASPECTS
-                    .iter()
-                    .filter(|aspect| **aspect != section.aspect)
-                    .map(|aspect| json!({"aspect":aspect,"reason":"not_requested"}))
-                    .collect();
+                let offset = section.offset + counts[index];
+                let next = offset + 1;
+                let mut row = section.project_range(offset..next, self.tiers, 0)?;
+                let omitted_aspect = |aspect| {
+                    if aspect != section.aspect {
+                        Some(json!({"aspect":aspect,"reason":"not_requested"}))
+                    } else if section
+                        .native_calls()
+                        .is_some_and(|calls| next >= calls && calls < section.total())
+                        && section.limit > 1
+                        && next < section.total()
+                    {
+                        Some(section.budget_omission(&mut row, next))
+                    } else {
+                        None
+                    }
+                };
+                let alone_omitted: Vec<_> =
+                    ASPECTS.iter().copied().filter_map(omitted_aspect).collect();
                 let envelope = self.envelope(
                     json!({"resolved":resolved,"candidates":[],"sections":[row],
                     "omitted":alone_omitted,"page":{"offset":0,"nextOffset":null,"total":1}}),
@@ -693,7 +772,8 @@ impl Frame<'_> {
             let Rows::Outgoing { facts, .. } = &section.rows else {
                 continue;
             };
-            let maximum: usize = facts.calls[section.offset..section.offset + counts[index]]
+            let range = section.offset..section.offset + counts[index];
+            let maximum: usize = facts.calls[native_window(&range, facts.calls.len())]
                 .iter()
                 .map(|call| call.selected.candidates.len())
                 .sum();
@@ -722,6 +802,313 @@ impl Frame<'_> {
 mod tests {
     use super::*;
     use crate::store::mcp_read::explore_semantic_tests::PublishedFixture;
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn explore_rejects_a_reference_page_when_the_first_proof_cannot_fit() {
+        reference_frame_cases(false);
+    }
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn explore_measures_an_isolated_reference_with_its_continuation() {
+        reference_frame_cases(true);
+    }
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn explore_measures_the_last_native_row_with_its_reference_continuation() {
+        use crate::graph_query::GraphDirection::Callees;
+        use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+
+        let fixture = ReferenceFixture::new();
+        let read = fixture.store.evidence_response().unwrap();
+        let mut check = || Ok(());
+        let facts = read
+            .mcp_native_outgoing(
+                &fixture.caller.syntax_id,
+                Some(fixture.pin),
+                None,
+                std::time::Instant::now() + crate::testing::HANG_BACKSTOP,
+                &mut check,
+            )
+            .unwrap()
+            .unwrap();
+        let offset = facts
+            .calls
+            .len()
+            .checked_sub(1)
+            .expect("native control call");
+        let relation = fixture.relation(
+            fixture.pin,
+            Callees,
+            &[&fixture.caller],
+            &Default::default(),
+        );
+        let frame = Frame {
+            id: &json!(1),
+            root: std::path::Path::new("/workspace"),
+            sampled: false,
+            pin: fixture.pin,
+            modern: true,
+            tiers: &Default::default(),
+        };
+        let omitted: Vec<_> = ASPECTS
+            .iter()
+            .filter(|&&aspect| aspect != "callees")
+            .map(|aspect| json!({"aspect":aspect,"reason":"not_requested"}))
+            .collect();
+        for compact in [false, true] {
+            let semantic = read
+                .mcp_native_call_semantics(
+                    None,
+                    &fixture.caller.document,
+                    facts.calls.iter().map(|row| &row.selected.call),
+                    std::iter::empty(),
+                    &mut check,
+                )
+                .unwrap();
+            let mut section = Section {
+                aspect: "callees",
+                rows: Rows::Outgoing {
+                    facts: Box::new(facts.clone()),
+                    semantic,
+                    references: McpReferenceRelation {
+                        groups: relation.groups.clone(),
+                        unmeasured: relation.unmeasured.clone(),
+                    },
+                },
+                meta: meta(),
+                compact,
+                offset,
+                limit: 1,
+                architecture: false,
+            };
+            let resolved = |padding: usize| {
+                json!({"kind":"symbol","path":fixture.caller.document.path,
+                "displayKey":"x".repeat(padding)})
+            };
+            let page = section.project(1, frame.tiers, 0).unwrap();
+            assert_eq!(page["rows"][0]["type"], "outgoing_call");
+            assert_eq!(page["page"]["nextOffset"], offset + 1);
+            assert_eq!(page["page"]["total"], offset + 2);
+            let first = frame
+                .envelope(
+                    json!({"resolved":resolved(0),"candidates":[],"sections":[page],
+                        "omitted":omitted,"page":{"offset":0,"nextOffset":null,"total":1}}),
+                    &[page],
+                )
+                .unwrap();
+            let bytes = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":frame.id,
+                "result":tools::result(NAME,first,frame.modern)}))
+            .unwrap()
+            .len();
+            let resolved = resolved(wire::RESPONSE_BYTES - 1 - bytes);
+            // At limit one the continuation carries no byte omission and fits.
+            assert!(
+                frame
+                    .sections(
+                        &resolved,
+                        std::slice::from_ref(&section),
+                        &omitted,
+                        &mut check
+                    )
+                    .is_ok()
+            );
+            section.limit = 2;
+            let error = match frame.sections(&resolved, &[section], &omitted, &mut check) {
+                Err(error) => error,
+                Ok(answer) => panic!(
+                    "expected a bounded refusal, got page {}",
+                    answer["data"]["sections"][0]["page"]
+                ),
+            };
+            assert_eq!(
+                error.to_string(),
+                "range_too_large: required explore row exceeds frame"
+            );
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    fn reference_frame_cases(near_cap: bool) {
+        use crate::graph_query::GraphDirection::Callees;
+        use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+
+        let fixture = ReferenceFixture::new();
+        let read = fixture.store.evidence_response().unwrap();
+        let mut check = || Ok(());
+        let facts = read
+            .mcp_native_outgoing(
+                &fixture.caller.syntax_id,
+                Some(fixture.pin),
+                None,
+                std::time::Instant::now() + crate::testing::HANG_BACKSTOP,
+                &mut check,
+            )
+            .unwrap()
+            .unwrap();
+        let references = fixture.relation(
+            fixture.pin,
+            Callees,
+            &[&fixture.caller],
+            &Default::default(),
+        );
+        let offset = facts.calls.len();
+        let frame = Frame {
+            id: &json!(1),
+            root: std::path::Path::new("/workspace"),
+            sampled: false,
+            pin: fixture.pin,
+            modern: true,
+            tiers: &Default::default(),
+        };
+        let resolved = json!({"kind":"symbol","path":fixture.caller.document.path});
+        for compact in [false, true] {
+            let semantic = read
+                .mcp_native_call_semantics(
+                    None,
+                    &fixture.caller.document,
+                    facts.calls.iter().map(|row| &row.selected.call),
+                    std::iter::empty(),
+                    &mut check,
+                )
+                .unwrap();
+            let mut section = Section {
+                aspect: "callees",
+                rows: Rows::Outgoing {
+                    facts: Box::new(facts.clone()),
+                    semantic,
+                    references: McpReferenceRelation {
+                        groups: references.groups.clone(),
+                        unmeasured: references.unmeasured.clone(),
+                    },
+                },
+                meta: meta(),
+                compact,
+                offset,
+                limit: if near_cap { 2 } else { 1 },
+                architecture: false,
+            };
+            let padding = |section: &mut Section, bytes| {
+                let Rows::Outgoing { references, .. } = &mut section.rows else {
+                    unreachable!()
+                };
+                let dependencies = &mut references.groups[0][0]
+                    .provenance
+                    .basis
+                    .as_mut()
+                    .unwrap()
+                    .lookup_dependencies;
+                dependencies.last_mut().unwrap().clear();
+                dependencies
+                    .last_mut()
+                    .unwrap()
+                    .push_str(&"x".repeat(bytes));
+            };
+            let Rows::Outgoing { references, .. } = &mut section.rows else {
+                unreachable!()
+            };
+            if near_cap {
+                let mut second = references.groups[0][0].clone();
+                second.provenance.id.push_str("-second");
+                second.fact.provenance_id.push_str("-second");
+                references.groups[0].push(second);
+            }
+            references.groups[0][0]
+                .provenance
+                .basis
+                .as_mut()
+                .unwrap()
+                .lookup_dependencies
+                .push(String::new());
+            let not_requested: Vec<_> = ASPECTS
+                .iter()
+                .filter(|aspect| **aspect != "callees")
+                .map(|aspect| json!({"aspect":aspect,"reason":"not_requested"}))
+                .collect();
+            let first_without_omission = |section: &Section| {
+                let row = section.project(1, frame.tiers, 0).unwrap();
+                frame
+                    .envelope(
+                        json!({"resolved":resolved,"candidates":[],"sections":[row],
+                    "omitted":not_requested,"page":{"offset":0,"nextOffset":null,"total":1}}),
+                        &[row],
+                    )
+                    .unwrap()
+            };
+            let bytes_without_padding = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":frame.id,
+                "result":tools::result(NAME,first_without_omission(&section),frame.modern)}))
+            .unwrap()
+            .len();
+            padding(
+                &mut section,
+                if near_cap {
+                    wire::RESPONSE_BYTES - 1 - bytes_without_padding
+                } else {
+                    wire::RESPONSE_BYTES
+                },
+            );
+            if near_cap {
+                let alone = first_without_omission(&section);
+                assert!(frame.fits(&alone));
+                assert_eq!(
+                    alone["data"]["sections"][0]["page"]["nextOffset"],
+                    offset + 1
+                );
+            }
+            let error = frame
+                .sections(
+                    &resolved,
+                    std::slice::from_ref(&section),
+                    &not_requested,
+                    &mut check,
+                )
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "range_too_large: required explore row exceeds frame"
+            );
+            if near_cap {
+                // Make the isolated continuation pageable, but leave insufficient space
+                // beside a requested source descriptor in a composite response.
+                padding(
+                    &mut section,
+                    wire::RESPONSE_BYTES - bytes_without_padding - 150,
+                );
+                let isolated = frame
+                    .sections(
+                        &resolved,
+                        std::slice::from_ref(&section),
+                        &not_requested,
+                        &mut check,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    isolated["data"]["sections"][0]["page"]["nextOffset"],
+                    offset + 1
+                );
+                let source = Section {
+                    aspect: "source",
+                    rows: Rows::Values(vec![]),
+                    meta: json!({"labels":labels(),"source":{"descriptor":"x".repeat(500)}}),
+                    compact,
+                    offset: 0,
+                    limit: 2,
+                    architecture: false,
+                };
+                let envelope = frame
+                    .sections(&resolved, &[section, source], &[], &mut check)
+                    .unwrap();
+                assert_eq!(envelope["data"]["sections"][0]["rows"], json!([]));
+                assert_eq!(
+                    envelope["data"]["sections"][0]["page"]["nextOffset"],
+                    offset
+                );
+                assert_eq!(envelope["data"]["omitted"][0]["reason"], "over_budget");
+            }
+        }
+    }
 
     /// #1638: a callers page whose name matches all point elsewhere is empty, yet its
     /// `meta.native.incoming` says how many were left out, in `pointsElsewhereOmitted` and
@@ -767,6 +1154,10 @@ mod tests {
                 facts: Box::new(facts),
                 semantic,
                 keys: BTreeMap::new(),
+                references: McpReferenceRelation {
+                    groups: Vec::new(),
+                    unmeasured: Default::default(),
+                },
             },
             meta: meta(),
             compact: false,
@@ -834,6 +1225,10 @@ mod tests {
                     facts: Box::new(facts),
                     semantic,
                     keys: BTreeMap::new(),
+                    references: McpReferenceRelation {
+                        groups: Vec::new(),
+                        unmeasured: Default::default(),
+                    },
                 },
                 meta: meta(),
                 compact: false,

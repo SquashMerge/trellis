@@ -149,6 +149,8 @@ it lists each reason with its document count, such as
 `partial: 3 · native gaps 2, document cap 1`, where `document cap` counts documents admitted
 under a per-document SCIP cap (occurrences, or another per-document wire cap; contract v1).
 
+*Amended by [#1684: status counts only unrecovered opaque skips](amendments/mcp-readonly-pilot-contract/1684-producer-references-in-native-gaps.md#shared-status-and-catalog).*
+
 The `trellis semantic import` report gives each language's `partialReasons` with the same
 document counts and `unsupportedOccurrences`. It also gives `listed`, the partial documents in
 coverage order as `{path, diagnostic, reasons}`, up to 64 KiB of JSON per language, and

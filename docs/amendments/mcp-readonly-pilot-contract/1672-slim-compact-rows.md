@@ -18,6 +18,8 @@ on and writes shared values once. **`detail:"full"` Explore rows and
 `compact:false` call graphs are unchanged**: full detail stays the inherited DTO
 ([#1640](1640-explore-compact-sections.md#input-and-compatibility)).
 
+*Amended by [#1684: add reference rows to Explore and a separate reference sample and coverage to the graph in both detail modes](1684-producer-references-in-native-gaps.md).*
+
 ## Section defaults
 
 A compact Explore section's `meta` adds `defaults`, an object, when its page has rows
@@ -79,6 +81,8 @@ Other rows are unchanged.
 | Membership | `path`, `app` (the app's name, or null) and `layer` (the layer's name, or null). App and layer identities, their configuration descriptors and the app's kind, manifest, roots and entries are full-only; `meta.rules.rulesFile` still names the configuration. Configured dependencies are unchanged. |
 | References and observed users | Direction or user role, source and destination identities (with the shared `sourceSetId` and `language` left out, and a module named by its `path` without its syntax ID), the site count, the nonzero relation kind counts, and sampled sites. A site keeps `line`, `relationKind`, `spelling`, `mapping`, `ownerLookupKey` (the owner's stable key, or its syntax ID without one), `targetReason` when not null, and a target as `{syntaxId,line}`, adding its `path` only when the site's target is in another file than the edge's target. The row's `file` (its edge's source for `out`, target for `in`) and a site's call ID, caller, owner identity, byte range and role are full-only. An observed user's member target is `{kind,name}`. An unresolved row keeps its reason and `disposition:"unresolved"`. Module and external package support rows are unchanged, apart from the shared `sourceSetId` and `language`. |
 
+*Amended by [#1684: keep producer reference provenance and known origin on reference and observed-user displays](1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
+
 The incoming `callerLookupKey` of
 [#1671](1671-lookup-text-module-paths.md#caller-lookup-keys) is the caller's only
 handle in a compact row: the row carries neither `callerDisplayKey` nor
@@ -95,6 +99,8 @@ Each compact reference header (`meta.references.out`, `in` and `users`) replaces
 and `syntaxOnly` (no selected producer) or `semanticBindings` (selected producer
 bindings, with historical sites keeping their claims). A limitation without a code
 keeps its text. The texts are full-only. Every other #1640 metadata rule holds.
+
+*Amended by [#1684: keep `meta.referenceCoverage` and `meta.referenceProvenance` for declaration callers and callees in both detail modes](1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
 
 ## Compact call graph
 

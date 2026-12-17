@@ -126,6 +126,8 @@ are unchanged.
 
 **Catalog budget addendum (Ratification: ratified by the supervisor on 2026-12-10; it records the owner's 2026-12-09 ruling on #1478 verbatim; text cleared by Prime2 at 31cb5586).** In the [Budget bullet of #1590](1590-small-output-schemas.md), the #1376 253,952-byte budget no longer applies to the opt-in full catalog (`--tools all --full-output-schemas`), per the owner (2026-12-09, #1478); the unchanged 262,144-byte `CATALOG_BYTES` bounds it in modern and legacy mode. The default catalog and per-entry budgets are unchanged.
 
+*Amended by [#1725: a 512 KiB catalog cap with a named full-catalog headroom](1725-catalog-cap.md): `CATALOG_BYTES` is 524,288 bytes, and the full catalog keeps a 16,384-byte headroom under it.*
+
 CLI uses `trellis metrics --rank-by cognitive|cyclomatic|loc|parameters`, with
 optional --min/--limit/--offset/--app and existing --pin/--role/--json. Ranked-only
 flags require rank-by. Ranked mode rejects file/declaration scopes, explicit
