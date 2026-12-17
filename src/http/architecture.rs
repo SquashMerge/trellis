@@ -106,6 +106,9 @@ struct OwnerState {
     published: Vec<Published>,
     /// An older retained revision a page is showing and no published core answers.
     older: Option<CoreKey>,
+    /// Counts the requests for an older revision (#1569 review): each submission is told
+    /// apart from an equal key submitted again, so a turn decides only the one it sampled.
+    older_submission: u64,
     /// The head the owner last read.
     head: Option<IndexPin>,
     retry_at: Option<Instant>,
@@ -905,6 +908,7 @@ impl DaemonState {
             pin,
             rules_hash: rules.hash().map(str::to_owned),
         });
+        state.older_submission += 1;
     }
 
     /// An exact captured-configuration outcome, without requesting or waiting for work.
@@ -1075,13 +1079,13 @@ impl DaemonState {
         // #1569: an older revision is built under its own bundle, its nested apps its own. The
         // request is sampled, its bundle read without the lock, and only that exact request is
         // decided below: one queued meanwhile is its successor, left for the next turn.
-        let sampled = owner
-            .state
-            .lock()
-            .unwrap()
-            .older
-            .clone()
-            .filter(|older| older.pin != head);
+        let (sampled, sampled_submission) = {
+            let state = owner.state.lock().unwrap();
+            (
+                state.older.clone().filter(|older| older.pin != head),
+                state.older_submission,
+            )
+        };
         let older_config = sampled
             .as_ref()
             .map(|older| response.owner_rules_at(Some(older.pin)).0);
@@ -1108,19 +1112,21 @@ impl DaemonState {
             // file's bundle at that revision. The head's own pin and a published key need no
             // build; the sampled request is kept only for the bundle read for it; a request
             // queued since the sample is left as it is, for the next turn.
+            // The submission, not the key, is what was sampled: an equal key submitted again
+            // during the read is a successor too.
             let sampled_hash = older_config
                 .as_ref()
                 .map(|config| config.as_ref().map(|config| config.content_hash.clone()));
+            let same = sampled.is_some() && state.older_submission == sampled_submission;
             match state.older.clone() {
                 Some(older)
                     if older.pin == head
                         || state.published.iter().any(|p| p.key == older)
-                        || (Some(&older) == sampled.as_ref()
-                            && sampled_hash.as_ref() != Some(&older.rules_hash)) =>
+                        || (same && sampled_hash.as_ref() != Some(&older.rules_hash)) =>
                 {
                     state.older = None;
                 }
-                Some(older) if Some(&older) != sampled.as_ref() => state.ask(),
+                Some(_) if !same => state.ask(),
                 _ => {}
             }
             state.asked.retain(|pin| {
@@ -1141,11 +1147,7 @@ impl DaemonState {
             state.proposal.retain_current(head, &head_key.rules_hash);
             let key = if building_head && !defer {
                 head_key
-            } else if let Some(older) = state
-                .older
-                .clone()
-                .filter(|older| Some(older) == sampled.as_ref())
-            {
+            } else if let Some(older) = state.older.clone().filter(|_| same) {
                 older
             } else {
                 let proposal = if defer || building_head || state.shutdown {
