@@ -856,6 +856,16 @@ impl<'a> DisplaySelection<'a> {
         }
     }
 
+    /// The exact source and destination paths this selection admits, for the store to
+    /// filter on before it decodes a row (#1743). Globs and the prefix stay in
+    /// [`Self::source_filter`].
+    pub(crate) fn reference_paths(&self) -> crate::store::mcp_read::ReferencePaths<'a> {
+        crate::store::mcp_read::ReferencePaths {
+            sources: self.files,
+            destinations: self.destinations,
+        }
+    }
+
     pub(crate) fn source_filter<F: FnMut() -> Result<()>>(
         &self,
         check: &mut F,
@@ -2534,12 +2544,12 @@ fn drop_trees(trees: Vec<Tree>, workers: usize) {
 impl ReferenceBase {
     /// Append admitted occurrences to the already resolved sites. They never enter the
     /// structural anchor matcher or call classifier. Copy only the sources with new sites.
-    pub(crate) fn select_display<D: std::borrow::Borrow<DocumentInput>>(
+    pub(crate) fn select_display<D: std::borrow::Borrow<DocumentInput> + Sync>(
         &self,
         selection: &DisplaySelection<'_>,
         rows: Vec<McpProducerReference>,
         mut document: impl FnMut(&DocumentKey) -> Result<D>,
-        check: &mut impl FnMut() -> Result<()>,
+        check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<Projection> {
         let mut display = BTreeMap::new();
         if !rows.is_empty() {
@@ -2591,6 +2601,31 @@ impl ReferenceBase {
                 .map(|(&key, doc)| (key, TargetDocument::new(doc.borrow())))
                 .collect();
             let mut work = Work::new(work::reference_limit(native.len(), bytes));
+            // Each source document's syntax and lookup keys are pure per-document work, so
+            // prepare them on the reference workers before the sequential merge (#1743).
+            let mut order = Vec::new();
+            let mut seen = BTreeSet::new();
+            for row in &rows {
+                check()?;
+                if seen.insert(&row.fact.document) {
+                    order.push(&row.fact.document);
+                }
+            }
+            let mut prepared: BTreeMap<_, _> = {
+                let request = parallel_check::RequestCheck::new(check);
+                let workers = crate::parallel::default_workers();
+                let result = map_all(&order, workers, &request, |&key| {
+                    let check = &mut request.worker();
+                    let doc = native[key].borrow();
+                    let tree = if doc.key.language == "rust" {
+                        Some(syntax(doc, false, check)?.0)
+                    } else {
+                        None
+                    };
+                    Ok((tree, callers::lookup_keys(doc, check)?))
+                });
+                order.iter().copied().zip(request.result(result)?).collect()
+            };
             let mut sources = BTreeMap::new();
             for row in rows.iter() {
                 owner_step(&mut work, check)?;
@@ -2614,12 +2649,10 @@ impl ReferenceBase {
                             .max()
                             .unwrap_or_default();
                         display.insert(source, base.clone());
-                        let tree = if doc.key.language == "rust" {
-                            Some(syntax(doc, false, check)?.0)
-                        } else {
-                            None
-                        };
-                        entry.insert((tree, callers::lookup_keys(doc, check)?, ordinal))
+                        let (tree, keys) = prepared
+                            .remove(&row.fact.document)
+                            .context("store_unavailable: reference display source unprepared")?;
+                        entry.insert((tree, keys, ordinal))
                     }
                 };
                 let site = producer_site(
@@ -4207,7 +4240,9 @@ fn producer_display_keeps_overlapping_structural_residuals_and_test_membership()
         checkout_partial_files: false,
     };
     let rows = response
-        .architecture_producer_references(fixture.pin, |_, _| true, &mut || Ok(()))
+        .architecture_producer_references(fixture.pin, Default::default(), |_, _| true, &mut || {
+            Ok(())
+        })
         .unwrap();
     let [row] = rows.as_slice() else {
         panic!("expected the fixture's selected reference")
