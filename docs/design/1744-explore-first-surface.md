@@ -275,12 +275,17 @@ It replaces `trellis_references` with `groupBy`, and keeps #775, #837 and #908.
   - The **directory view** is #775/#837 `directory` grouping at `depth`.
   - On app and layer targets, both views are the same sites, grouped differently. Their
     totals are never summed together.
-- **Input:** an optional `depth` (1–32, default 1), accepted only when `aspects` names
-  `structure`. It applies only to the directory view. A depth past every path gives #775's
-  whole-directory groups.
+- **Input:** an optional `depth` (1–32), accepted only when `aspects` names `structure`. It
+  applies only to the directory view.
+  - **Omitted** (the default), a directory group is the **whole directory name**, as #775
+    groups without `depth`, at any path depth.
+  - **Given,** it cuts groups to that many segments: below a directory target, as #837's
+    relative depth, and below the root for app and layer targets.
+  - `meta.structure.views[].depth` is null when `depth` was omitted.
+  - Schema cost: no advertised default.
 - **Spellings for a prefix.**
-  - Package grouping restricted to a prefix P is the workspace's app view with
-    `paths:["P/**"]`.
+  - Package grouping restricted to a prefix P, with or without `app` or `paths`, is the
+    workspace's app view with `paths:["P/**"]`. A directory target has no app view.
   - App ∩ P with #837's prefix-relative depth d is the app target's directory view, with
     `paths:["P/**"]` and the root-relative `depth` set to P's segment count plus d. Both
     sources and outside destinations are then cut at that same length, as #837 does.
@@ -776,7 +781,7 @@ approves these as a set. *Recommendation: approve all seven.*
 | **N3** | Find by `lookupKey` restricted to an `app`. | `trellis_find_symbols` | A key is already specific, and the candidates show each path. |
 | **N4** | Metrics restricted by `sourceSetId`. Explore's directory spans source sets. | `trellis_metrics` | There is one source set per checkout today. |
 | **N5** | `trellis_read_source`'s arbitrary pinned line range, checked against `expectedContentHash`. Explore `source` pages from a section offset. | `trellis_read_source` (`all` only) | #1597 already moved it out of the default, and agents read files with their own reader. |
-| **N6** | `prefix` combined independently with `app` or `paths`. In Explore it's spelled by writing each `paths` glob under the prefix. That isn't a general equivalent: a prefix containing glob metacharacters (such as `generated/[v1]`) can't be spelled, because path globs have no escaping, and the caller does the glob intersection. App ∩ prefix with prefix-relative `depth` d is spelled as a root-relative `depth` of the prefix's segments plus d, which is limited to 32 in total. | references (`prefix` with `app` or `paths`); `groupBy` with `prefix` and `app` | Prefix with app or paths is uncommon. Ordinary directory names spell exactly. A literal-prefix input would cost discovery bytes in every turn. |
+| **N6** | Three prefixed selections are spelled only through `paths` globs written under the prefix P. (1) `prefix` combined independently with `app` or `paths`, in file mode or grouped. (2) **Package grouping under a prefix**, `groupBy:"package"` with `prefix`, even with no `app` or `paths`: it is the workspace's app view with `paths:["P/**"]`, because a directory target has no app view. (3) App ∩ prefix with #837's prefix-relative `depth` d: it is an app target with a root-relative `depth` of P's segment count plus d, so the total is limited to 32. In all three, a P containing glob metacharacters (such as `generated/[v1]`) can't be spelled, because path globs have no escaping. In (1) the caller does the glob intersection, which isn't a general equivalent. | references with `prefix` and `app` or `paths`; `groupBy:"package"` with `prefix`; `groupBy:"directory"` with `prefix`, `app` and `depth` | These combinations are uncommon, and ordinary directory names spell exactly. A literal-prefix input would cost discovery bytes in every turn. Directory grouping under a literal prefix needs no glob (a directory target), and whole-name depth is kept (omitted `depth`). |
 | **N7** | A `prefix` with no indexed file under it: legacy answered an empty success, and an Explore directory target is a lookup miss (`not_found`, with suggestions). | references and `groupBy` with `prefix` | A miss with suggestions is more useful than an empty answer for a directory that holds nothing indexed. |
 
 Not narrowed, because §1.1 and §2.3 keep them:
@@ -784,7 +789,7 @@ Not narrowed, because §1.1 and §2.3 keep them:
 - `prefix` on its own (a directory target, which works for any literal directory);
 - directory-only grouping under a missing or invalid rules file (directory targets read no
   rules);
-- package grouping of a prefix (the workspace with `paths`);
+- directory grouping with whole directory names, at any path depth (omitted `depth`, §2.3);
 - `rules_check(app)` (the #784 bucket);
 - `endpoints(app)` with every witness;
 - duplicate routes (through `instance`);
