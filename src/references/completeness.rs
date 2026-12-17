@@ -3,7 +3,7 @@
 //! mapping, a fresh semantic or producer binding, or nothing current. The documents whose
 //! uncovered source could hold another site of the answer are probed in the store
 //! ([`crate::store::unmeasured::ReferenceGaps`]).
-use super::{Identity, Site, SourceReferences};
+use super::{Identity, Site, SiteResolution, SourceReferences};
 use crate::native_evidence::DocumentKey;
 use crate::store::unmeasured::ReferenceGaps;
 use anyhow::Result;
@@ -19,7 +19,28 @@ pub(crate) struct SiteProof {
     mapped: bool,
     /// The site has a residual: some part of its resolution is unproven.
     residual: bool,
+    /// Its structural resolution alone proves the same link, with no residual: the fallback
+    /// when a semantic proof is not fresh. It fits in the record's padding.
+    structural: bool,
     proof: Proof,
+}
+
+/// Whether a site's structural resolution alone proves the link its semantic resolution
+/// names: some target, no residual, and exactly the semantic targets. A semantic resolution
+/// that names a different target contradicts it, and one without a target proves nothing to
+/// agree with.
+pub(super) fn structural_proves(
+    semantic: Option<&SiteResolution>,
+    structural: Option<&SiteResolution>,
+) -> bool {
+    match (semantic, structural) {
+        (Some(semantic), Some(structural)) => {
+            structural.residual.is_none()
+                && !structural.targets.is_empty()
+                && structural.targets == semantic.targets
+        }
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -37,7 +58,7 @@ enum Proof {
 }
 
 impl SiteProof {
-    pub(super) fn of(site: &Site, mapped: bool, residual: bool) -> Result<Self> {
+    pub(super) fn of(site: &Site, mapped: bool, residual: bool, structural: bool) -> Result<Self> {
         let proof = if site.mapping != "semantic" {
             Proof::Structural
         } else if let Some((basis, _)) = site.semantic_metadata.basis_fields() {
@@ -53,17 +74,22 @@ impl SiteProof {
             ordinal: u32::try_from(site.ordinal)?,
             mapped,
             residual,
+            structural,
             proof,
         })
     }
 
     /// Whether this site's file or package link is proved now: it has a target, no residual,
-    /// and a structural mapping or a fresh binding. A stale, historical or pending-only claim
-    /// does not prove it.
+    /// and a current proof. A stale, historical or pending-only claim does not prove it.
     fn proved(&self, found: &SourceReferences) -> bool {
-        self.mapped
-            && !self.residual
-            && match self.proof {
+        self.mapped && !self.residual && self.current(found)
+    }
+
+    /// Whether what resolved this site is current: a structural mapping, a fresh binding, or a
+    /// structural resolution that independently proves the same destinations.
+    fn current(&self, found: &SourceReferences) -> bool {
+        self.structural
+            || match self.proof {
                 Proof::Structural => true,
                 Proof::Fresh(fresh) => fresh,
                 Proof::Basis(basis) => {
@@ -77,6 +103,17 @@ impl SiteProof {
                 }
             }
     }
+}
+
+/// The first ordinal after every recorded site of `found`, whatever its targets: where a
+/// display site appended to it starts (#1684).
+pub(super) fn next_ordinal(found: &SourceReferences) -> usize {
+    found
+        .proofs
+        .iter()
+        .map(|proof| proof.ordinal as usize + 1)
+        .max()
+        .unwrap_or_default()
 }
 
 /// One answer's sites, partitioned once, and the documents its probe searches.
@@ -110,17 +147,8 @@ const LIMITS: [(&str, &[&str]); 4] = [
 ];
 
 impl Scope {
-    /// Add one searched source: its document, and each recorded site `relevant` keeps by
-    /// ordinal, or that has a residual, which could reach any destination. A site with no
-    /// target and no residual resolved to nothing outside its own file and is not in the
-    /// relation.
-    pub(super) fn add(
-        &mut self,
-        identity: &Identity,
-        found: &SourceReferences,
-        relevant: impl Fn(u32) -> bool,
-        check: &mut impl FnMut() -> Result<()>,
-    ) -> Result<()> {
+    /// Add one searched document, whether or not it has site rows.
+    pub(super) fn document(&mut self, identity: &Identity) {
         self.documents.push(DocumentKey {
             source_set_id: identity.source_set_id.clone(),
             language: identity.language.clone(),
@@ -135,12 +163,34 @@ impl Scope {
         {
             self.limits.push(code);
         }
+    }
+
+    /// Partition one searched source's recorded sites. A site is in the relation when
+    /// `relevant` keeps it by ordinal (an outbound answer keeps every mapped site), when it has
+    /// a residual, which could reach any destination, or when its targets are not proved: a
+    /// stale claim of a target outside an inbound answer's destinations cannot rule it out. A
+    /// site with no target and no residual resolved to nothing outside its own file and is not
+    /// in the relation, but only when that result is current; otherwise it is unproven.
+    pub(super) fn add(
+        &mut self,
+        found: &SourceReferences,
+        relevant: impl Fn(u32) -> bool,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         for proof in &found.proofs {
             check()?;
-            if !(proof.residual || (proof.mapped && relevant(proof.ordinal))) {
+            let current = proof.current(found);
+            let proved = proof.proved(found);
+            // A site with no target and no residual is in no relation only when that result is
+            // current: a binding that is not fresh (a possibly stale external exclusion over an
+            // unresolved structural site, say) proves no such absence.
+            if !(proof.residual
+                || (proof.mapped && (!proved || relevant(proof.ordinal)))
+                || (!proof.mapped && !current))
+            {
                 continue;
             }
-            if proof.proved(found) {
+            if proved {
                 self.bound += 1;
             } else {
                 self.unproven += 1;
@@ -266,22 +316,34 @@ mod tests {
             if let Some(freshness) = freshness {
                 site.mapping = "semantic";
                 site.semantic_metadata = SemanticMetadata::default();
+                let freshness = freshness.split(',').next().unwrap();
                 site.semantic_metadata
                     .insert("freshness".into(), json!(freshness));
             }
-            let targets = if *residual == Some("unmapped") {
-                BTreeSet::new()
-            } else {
-                BTreeSet::from([Target::Native(a)])
+            let targets = match residual {
+                Some("unmapped" | "excluded") => BTreeSet::new(),
+                Some("external") => {
+                    BTreeSet::from([Target::External(external::ExternalIdentity {
+                        kind: external::ExternalKind::ExternalPackage,
+                        source_set_id: "s".into(),
+                        language: "javascript".into(),
+                        package: "left-pad".into(),
+                        standard_library: false,
+                    })])
+                }
+                _ => BTreeSet::from([Target::Native(a)]),
             };
             record_site(
                 &mut found,
                 site,
                 SiteResolution {
                     targets,
-                    residual: residual.map(|_| "retained residual"),
+                    residual: residual
+                        .filter(|kind| !matches!(*kind, "external" | "excluded"))
+                        .map(|_| "retained residual"),
                     ..SiteResolution::default()
                 },
+                *freshness == Some("stale, structural"),
                 1,
                 &mut work,
                 &mut || Ok(()),
@@ -386,6 +448,7 @@ mod tests {
             ordinal: 0,
             mapped: true,
             residual: false,
+            structural: false,
             proof: Proof::Basis(7),
         };
         assert!(!proof.proved(&found), "no reading proves nothing");
@@ -401,6 +464,132 @@ mod tests {
             .freshness
             .insert(7, "stale".into());
         assert!(!proof.proved(&found));
+    }
+
+    /// A stale semantic proof falls back to a structural resolution that alone proves the
+    /// same link; without one, or against one that names another target, it stays unproven.
+    #[test]
+    fn a_stale_binding_falls_back_only_to_an_agreeing_structural_proof() {
+        let (base, _) = base_with(&[(Some("stale, structural"), None), (Some("stale"), None)]);
+        let out = base
+            .select_files(
+                &files(&["source.js"]),
+                &[],
+                1,
+                SiteRules::default(),
+                &mut || Ok(()),
+            )
+            .unwrap();
+        assert_eq!((out.scope.bound, out.scope.unproven), (1, 1));
+        let to = |targets: &[usize]| SiteResolution {
+            targets: targets.iter().map(|&t| Target::Native(t)).collect(),
+            ..SiteResolution::default()
+        };
+        assert!(super::structural_proves(Some(&to(&[1])), Some(&to(&[1]))));
+        assert!(
+            !super::structural_proves(Some(&to(&[1])), Some(&to(&[2]))),
+            "a semantic target that contradicts the structural one is not proved by it"
+        );
+        assert!(!super::structural_proves(Some(&to(&[1])), None));
+        assert!(!super::structural_proves(None, Some(&to(&[1]))));
+        let residual = SiteResolution {
+            residual: Some("cut"),
+            ..to(&[1])
+        };
+        assert!(!super::structural_proves(Some(&to(&[1])), Some(&residual)));
+        assert!(!super::structural_proves(Some(&to(&[])), Some(&to(&[]))));
+    }
+
+    /// Display sites are numbered after every recorded site, so trailing sites without a
+    /// native target never share an ordinal with one, and an inbound answer never credits an
+    /// external site as a member's.
+    #[test]
+    fn display_ordinals_follow_every_recorded_site() {
+        let (base, source) = base_with(&[
+            (None, None),
+            (None, Some("external")),
+            (None, Some("external")),
+        ]);
+        let found = base.sources[source].as_ref().unwrap();
+        let native_only = found
+            .edges
+            .values()
+            .filter_map(|edge| edge.membership.last().map(|&(o, _)| o as usize + 1))
+            .max()
+            .unwrap();
+        assert_eq!(
+            native_only, 1,
+            "the native membership ends before the external sites"
+        );
+        assert_eq!(super::next_ordinal(found), 3);
+        // An inbound answer counts the native site, never the external ones.
+        let incoming = base
+            .select_incoming(
+                &files(&["source.js"]),
+                &files(&["a.js"]),
+                &[],
+                1,
+                &mut || Ok(()),
+            )
+            .unwrap();
+        assert_eq!((incoming.scope.bound, incoming.scope.unproven), (1, 0));
+    }
+
+    /// A stale claim of a target outside an inbound answer's destinations cannot rule the
+    /// site out: it counts as unproven unless an agreeing structural resolution proves it.
+    #[test]
+    fn a_stale_target_outside_the_destinations_stays_a_candidate() {
+        let (base, _) = base_with(&[(Some("stale"), None), (Some("stale, structural"), None)]);
+        let into_b = base
+            .select_incoming(
+                &files(&["source.js"]),
+                &files(&["b.js"]),
+                &[],
+                1,
+                &mut || Ok(()),
+            )
+            .unwrap();
+        assert_eq!((into_b.scope.bound, into_b.scope.unproven), (0, 1));
+    }
+
+    /// A semantic external exclusion over an unresolved structural site leaves no target and
+    /// no residual. Only a fresh one proves the site is in no relation; a possibly stale one
+    /// is unproven.
+    #[test]
+    fn a_possibly_stale_exclusion_stays_unproven() {
+        for (freshness, unproven) in [("possiblyStale", 1), ("fresh", 0)] {
+            let (base, _) = base_with(&[(Some(freshness), Some("excluded"))]);
+            let out = base
+                .select_files(
+                    &files(&["source.js"]),
+                    &[],
+                    1,
+                    SiteRules::default(),
+                    &mut || Ok(()),
+                )
+                .unwrap();
+            assert_eq!(out.data["counts"]["unresolvedSites"], 0, "{freshness}");
+            assert!(out.data["production"].as_array().unwrap().is_empty());
+            assert_eq!(
+                (out.scope.bound, out.scope.unproven),
+                (0, unproven),
+                "{freshness}"
+            );
+            assert_eq!(
+                out.scope.value(&Default::default())["status"],
+                if unproven == 0 { "complete" } else { "partial" }
+            );
+            let incoming = base
+                .select_incoming(
+                    &files(&["source.js"]),
+                    &files(&["a.js"]),
+                    &[],
+                    1,
+                    &mut || Ok(()),
+                )
+                .unwrap();
+            assert_eq!(incoming.scope.unproven, unproven, "{freshness}");
+        }
     }
 
     #[test]

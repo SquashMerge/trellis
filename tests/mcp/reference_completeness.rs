@@ -214,3 +214,92 @@ async fn reference_completeness_is_whole_on_every_mode_and_page() {
     assert_eq!(first["data"]["completeness"], whole);
     assert_eq!(second["data"]["completeness"], whole);
 }
+
+/// A requested source admitted without its text (#576) has no site rows and is still a
+/// gap document, with its cause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reference_completeness_counts_an_unread_source_as_a_gap() {
+    let temp = tempfile::tempdir().unwrap();
+    let files: [(&str, &[u8]); 3] = [
+        (
+            "Cargo.toml",
+            b"[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/lib.rs", b"pub mod unread;\n"),
+        ("src/unread.rs", b"fn unread() {}\n\xff"),
+    ];
+    let (identity, topology) =
+        crate::mcp_protocol::published_inactive_checkout_bytes(temp.path(), &files);
+    let checkout = Checkout::published(temp, identity, topology).await;
+    let mut all = checkout.session(ToolSet::All);
+    let unread = references(&mut all, json!({"paths":["src/unread.rs"]}));
+    let completeness = &unread["data"]["completeness"];
+    assert_eq!(
+        unread["data"]["partialFiles"][0]["reason"], "not_utf8",
+        "{unread}"
+    );
+    assert_eq!(completeness["status"], "partial", "{unread}");
+    assert_eq!(completeness["gapDocuments"], 1);
+    assert_eq!(
+        completeness["gaps"],
+        json!([{"path":"src/unread.rs","line":1,"cause":"notUtf8"}])
+    );
+    assert_eq!(
+        completeness["gapCauses"],
+        json!([{"cause":"notUtf8","count":1}])
+    );
+    assert_eq!(unread["partial"], true);
+    assert_eq!(codes(&unread)[0], "coverageIncomplete");
+}
+
+/// An unresolved site in one of the destinations' own files can be a missing row of the
+/// relation: with M = {consumer.rs, provider.rs} and S = {consumer.rs}, an import through a
+/// facade outside M that the facade does not forward is unproven, and the same unchanged
+/// site becomes an observed user inside M once only the facade forwards it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reference_completeness_keeps_unresolved_sites_inside_the_destinations() {
+    let rules = "version = 1\n\
+[layers.core]\norder = 1\npaths = [\"src/consumer.rs\", \"src/provider.rs\"]\n\
+[layers.rest]\norder = 2\npaths = [\"src/lib.rs\", \"src/facade.rs\"]\n";
+    for (alias, forwarded) in [("Other", false), ("Renamed", true)] {
+        let facade = format!("pub use crate::provider::Original as {alias};\n");
+        let checkout = Checkout::with_files(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod provider;\npub mod facade;\npub mod consumer;\n",
+            ),
+            ("src/provider.rs", "pub struct Original;\n"),
+            ("src/facade.rs", &facade),
+            (
+                "src/consumer.rs",
+                "use crate::facade::Renamed;\npub fn make() -> Renamed {\n    Renamed\n}\n",
+            ),
+            (".trellis/rules.toml", rules),
+        ])
+        .await;
+        let mut explore = checkout.session(ToolSet::Explore);
+        let answer = explore.explore(json!({"schemaVersion":1,"target":"core","kind":"layer",
+            "aspects":["rules"],"paths":["src/consumer.rs"],"detail":"full"}));
+        success(&answer);
+        let rules = section(&answer, "rules");
+        let users = &rules["meta"]["references"]["users"]["completeness"];
+        let observed = rules["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["type"] == "observed_user")
+            .any(|row| row["row"]["value"]["target"]["path"] == "src/provider.rs");
+        assert_eq!(observed, forwarded, "{answer}");
+        if forwarded {
+            assert_eq!(users["unprovenSites"], 0, "{answer}");
+            assert!(users["boundSites"].as_u64().unwrap() > 0, "{answer}");
+        } else {
+            assert_eq!(users["status"], "partial", "{answer}");
+            assert!(users["unprovenSites"].as_u64().unwrap() > 0, "{answer}");
+        }
+    }
+}

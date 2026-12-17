@@ -2141,6 +2141,10 @@ fn file_references<'a>(
         {
             record_glob(&mut found, glob, docs, check)?;
         }
+        // #1688: whether the structural resolution alone proves the same link, a fallback
+        // when the semantic proof is not fresh.
+        let structural_proof =
+            completeness::structural_proves(charged.semantic.as_ref(), charged.structural.as_ref());
         let Some((resolution, semantic)) = charged.effective(source) else {
             continue;
         };
@@ -2193,6 +2197,7 @@ fn file_references<'a>(
             &mut found,
             site,
             resolution,
+            structural_proof,
             sample_limit,
             &mut catalogs.rust_execution.work,
             check,
@@ -2409,10 +2414,12 @@ fn apply_semantic(site: &mut Site, anchor: &SemanticAnchor) {
 /// One resolved site into its source's tallies: coverage by role and gates, the proof, and
 /// per target the edge counts and a sample while the edge has room; an unresolved site is
 /// kept with its reason.
+#[allow(clippy::too_many_arguments)]
 fn record_site(
     found: &mut SourceReferences,
     site: Site,
     resolution: SiteResolution,
+    structural_proof: bool,
     sample_limit: usize,
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
@@ -2426,6 +2433,7 @@ fn record_site(
         &site,
         mapped,
         resolution.residual.is_some(),
+        structural_proof,
     )?);
     let covered = found
         .coverage
@@ -2619,16 +2627,10 @@ impl ReferenceBase {
                         let base = self.sources[source]
                             .as_deref()
                             .context("store_unavailable: reference display source absent")?;
-                        let ordinal = base
-                            .edges
-                            .values()
-                            .filter_map(|edge| {
-                                edge.membership
-                                    .last()
-                                    .map(|&(ordinal, _)| ordinal as usize + 1)
-                            })
-                            .max()
-                            .unwrap_or_default();
+                        // #1688: after every recorded site, not only those with a native
+                        // target, so no display site shares an external or unresolved
+                        // site's ordinal.
+                        let ordinal = completeness::next_ordinal(base);
                         display.insert(source, base.clone());
                         let tree = if doc.key.language == "rust" {
                             Some(syntax(doc, false, check)?.0)
@@ -2658,6 +2660,7 @@ impl ReferenceBase {
                         targets: BTreeSet::from([Target::Native(target)]),
                         ..Default::default()
                     },
+                    false,
                     self.sample_limit,
                     &mut work,
                     check,
@@ -2866,13 +2869,18 @@ impl ReferenceBase {
         let mut scope = completeness::Scope::default();
         for (source, native) in self.sources.iter().enumerate() {
             check()?;
-            let Some(found) = display.get(&source).or(native.as_deref()) else {
-                continue;
-            };
             let path = &identities[source].path;
             if !sources.selects(&globs, path) {
                 continue;
             }
+            // #1688: every selected document is searched, read or not: a source capture
+            // admitted without its text (#576) has no site rows, and is still a gap.
+            if applicable {
+                scope.document(&identities[source]);
+            }
+            let Some(found) = display.get(&source).or(native.as_deref()) else {
+                continue;
+            };
             let grouped = rules.group_path == Some(path.as_str());
             let selected_sites: BTreeMap<u32, (bool, bool)> = if destinations.is_some() {
                 let mut sites = BTreeMap::new();
@@ -2891,7 +2899,6 @@ impl ReferenceBase {
             };
             if applicable {
                 scope.add(
-                    &identities[source],
                     found,
                     |ordinal| destinations.is_none() || selected_sites.contains_key(&ordinal),
                     check,
@@ -4351,6 +4358,7 @@ fn explore_context_source_direction_deduplicates_unsampled_membership() {
                 residual: (ordinal == 60).then_some("retained residual"),
                 ..SiteResolution::default()
             },
+            false,
             1,
             &mut work,
             &mut || Ok(()),

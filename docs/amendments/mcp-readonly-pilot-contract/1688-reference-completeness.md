@@ -1,7 +1,7 @@
 # Amendment (#1688): file-level references report their own completeness
 
 - **Issue:** [#1688](https://github.com/SquashMerge/trellis/issues/1688)
-- **Owner ruling:** on 2026-12-17 the owner accepted all eight recommendations of the [design review on PR #1730](https://github.com/SquashMerge/trellis/pull/1730#issuecomment-7796446778), and asked that each gap say why it is partial as a stable cause code, so that the largest causes can be counted and closed next
+- **Owner ruling:** on 2026-12-17 the owner accepted all eight recommendations of the [design review on PR #1730](https://github.com/SquashMerge/trellis/pull/1730#issuecomment-7796446778), and asked that each gap say why it is partial as a stable cause code, so that the largest causes can be counted and closed next. A second ruling the same day, to reduce false partials, keeps a structural proof as the fallback for a binding that is not fresh. A later ruling the same day rejected excluding unresolved sites in M's own files (see the rejected alternative below)
 - **Date:** 2026-12-17
 - **Ratification:** proposed, for ratification by the supervisor under the owner's 2026-12-17 ruling
 - **Amends:** [Architecture references and reviewed rules (#129)](../../mcp-readonly-pilot-contract.md#architecture-references-and-reviewed-rules-129), [#775 references group by directory or package](../../mcp-readonly-pilot-contract.md#amendment-775-references-group-by-directory-or-package), [References data](../../rules.md#references-data), [#1584 metadata](1584-explore.md#exact-metadata-and-closure), [#1674 labels](1674-answer-completeness.md#labels)
@@ -33,13 +33,28 @@ The relation is the one the answer reports, selected before sampling and paging:
   sources. Standalone selects `paths ∩ prefix ∩ app` (an absent filter is unconstrained);
   Explore selects `M∩S`.
 - **Inbound** (Explore `in`, observed `users`): the sites of the sources in S mapped to a
-  member of M, plus every site in S with a residual (an unresolved site, or a mapped site
-  with an unproven part). A residual site could reach any destination, so it cannot be
-  ruled out for M. It is counted, never added to the inbound rows. An empty M has an empty
-  relation.
+  member of M. The relation also takes every site in S that could reach M without being
+  shown to:
+  - a site with a residual (an unresolved site, or a mapped site with an unproven part),
+    which could reach any destination;
+  - a mapped site whose targets are not proved: a stale claim of a target outside M cannot
+    rule the site out.
 
-A site with no target and no residual resolved to nothing outside its own file, and is not in
-the relation. External targets are destinations like any other in an outbound answer; an
+  These are counted, never added to the inbound rows. An empty M has an empty relation.
+- **Rejected alternative: leaving out unresolved sites in M's own files.** It was rejected
+  because it is unsound. The relation can hold rows between M's own files, so an unresolved
+  site there can be a missing row, including one through a facade outside M. The design
+  review's counterexample has M = {`consumer.rs`, `provider.rs`} and S = {`consumer.rs`}.
+  While the outside `facade.rs` forwards `Original as Other`, the site
+  `use crate::facade::Renamed` is unresolved. Changing only the facade to forward
+  `Original as Renamed` makes that same site a bound consumer → provider observed user.
+  Leaving the first site out would have reported a false `complete`. So an unresolved site in
+  a file of M stays unproven.
+
+A site with no target and no residual resolved to nothing outside its own file. It is not in
+the relation only when that result is current: a structural resolution, or a fresh binding.
+A semantic external exclusion that is not fresh, laid over an unresolved structural site,
+proves no such absence, so that site is unproven. The legacy rows are unchanged. External targets are destinations like any other in an outbound answer; an
 inbound answer's destinations are M's native files only.
 
 Each recorded site is classified once, before sampling, from what proves its file or package
@@ -47,9 +62,17 @@ link, for both native and #1684 producer evidence:
 
 - **Bound:** it has a target, no residual, and either a structural mapping (proved lexical
   modules and bounded forwarding, as `references:v2` resolves them) or a fresh semantic or
-  authenticated producer binding.
+  authenticated producer binding. A semantic binding that is not fresh still proves the site
+  when the site's structural resolution, computed beside it, independently yields exactly the
+  emitted destination set with no residual. This is the structural fallback. Any
+  disagreement leaves the site unproven: another target, one target more or less, or a
+  structural residual. It is one flag kept in the site's existing proof record, which costs
+  no extra bytes. A historical document's anchored sites have no structural resolution, so
+  they have no fallback.
 - **Unproven:** every other site in the relation: a residual, an unresolved site, or a
-  binding whose only proof is stale, historical (#620 `olderBasis`) or pending.
+  binding whose only proof is stale, historical (#620 `olderBasis`) or pending. A stale binding
+  whose structural resolution names a different target contradicts it, so it is unproven. So
+  is a pending claim with no target: its structural link is not among the answer's rows.
 
 `boundSites + unprovenSites` counts each site once, so a site that is mapped and also has a
 residual is unproven, not both. The legacy `counts` (`mappedSites`, `unresolvedSites`,
@@ -59,7 +82,9 @@ pin, after a reused source is rebased (#1310), never from the sampled sites.
 ## Searched documents and gaps
 
 The searched documents are the outbound answer's selected sources, or every source in S for
-an inbound one with a nonempty M. A searched document is a **gap document** when its source
+an inbound one with a nonempty M. They are chosen from the admitted, scoped identities before
+any site row is read. So a selected source admitted without its text (#576), which has no
+site rows, is still searched, and is a gap with its cause. A searched document is a **gap document** when its source
 could hold another site of the answer:
 
 - any native `reference` gap that #1684's settlement does not discharge for the selected

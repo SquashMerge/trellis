@@ -48,6 +48,26 @@ The design review's three HOLD fixes are taken:
   `semanticDocumentStatus`) remains a separate diagnostic. Explore's `references` section
   combines the `out` and `in` labels under the section rules.
 
+Later rulings the same day settled two proposals meant to reduce false partials:
+
+- **Excluding unresolved sites inside M from `in` and `users`: rejected by the owner.**
+  M-internal rows exist, so the exclusion would be unsound. The design review found a real
+  two-pin case: an unresolved import through a facade outside M later becomes a bound
+  consumer → provider observed user inside M. A test keeps the first pin `partial`.
+- **Structural fallback, strict.** A semantic proof that is not fresh still proves a site
+  when the site's structural resolution independently yields exactly the emitted destination
+  set with no residual. Any disagreement leaves the site unproven.
+
+The design review also asked for three more changes:
+
+- **Stale targets outside M don't count as proof.** In an inbound answer, a mapped site
+  whose targets are not proved stays a candidate even when those targets lie outside M.
+- **Unread sources are searched.** The searched documents are chosen before any site row is
+  read, so a selected unread source (#576) is a gap.
+- **Producer display ordinals** are numbered after every recorded site. Before, they started
+  after the last native edge membership only, so they could collide with trailing external
+  or unresolved sites.
+
 ## How it is built
 
 **Partition (`src/references/completeness.rs`).**
@@ -55,6 +75,9 @@ The design review's three HOLD fixes are taken:
   whether it is mapped, whether it has a residual, and its proof. The proof is structural, a
   stored semantic basis, or a binding that carries its own freshness, such as a #1684
   producer reference.
+- Each proof also keeps one flag: whether the site's structural resolution, computed beside
+  the semantic one, alone proves the same targets. It sits in the record's padding, so it
+  costs no storage. The record is about 24 bytes per site either way.
 - `select_direction` partitions each searched source's proofs into bound and unproven, and
   lists the searched documents. A basis's freshness is read when the answer is selected, so
   a source that a later core rebases (#1310) is judged at that core's reading.
