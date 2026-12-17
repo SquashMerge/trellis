@@ -54,6 +54,13 @@ macro_rules! make_debug_value {
     };
 }
 
+macro_rules! make_conditional {
+    () => {
+        #[cfg_attr(all(), derive(macros::Describe))]
+        pub struct MadeConditional;
+    };
+}
+
 macro_rules! make_impl {
     ($t:ident) => {
         impl $t {
@@ -104,6 +111,8 @@ pub struct Inactive;
 
 make_debug_value!();
 
+make_conditional!();
+
 macros::make_answer!();
 
 pub fn uses() -> u32 {
@@ -118,4 +127,5 @@ pub fn uses() -> u32 {
     let h = defs::invoke!(helper);
     a + f() + b + c + d + e + g + h + Point::made() + Shape.describe() + answer() + traced_marker() + stacked_marker()
         + Conditional.describe()
+        + MadeConditional.describe()
 }

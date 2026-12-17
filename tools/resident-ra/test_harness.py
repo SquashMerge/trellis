@@ -297,6 +297,30 @@ class CheckTests(unittest.TestCase):
                                         dict(scip, **{"b.rs": b"B2"}), "step")
         self.assertEqual((corpus.record["failures"], row["sidecarOnly"]), ([], ["a.rs"]))
 
+    def test_a_delta_revert_must_not_inherit_an_edited_entry(self):
+        """#1732 review: a delta revert that re-emits only `a.rs` leaves the edited tree's
+        `b.rs` entry in place, a sidecar-only change its SCIP cannot show; the inherited entry
+        is compared with the base's too."""
+        base = {"a.rs": {"call": False}, "b.rs": {"call": False}}
+        edited = {"a.rs": {"call": True}, "b.rs": {"call": True}}
+        corpus = self.corpus()
+        back = {"mode": "delta", "entries": {"a.rs": {"call": False}}}
+        self.assertEqual(corpus.check_revert_sidecar(back, edited, base, "revert"), 1)
+        self.assertEqual(corpus.record["failures"], ["revert: b.rs: sidecar entry differs"])
+        corpus = self.corpus()
+        back["entries"]["b.rs"] = {"call": False}
+        self.assertEqual(corpus.check_revert_sidecar(back, edited, base, "revert"), 2)
+        self.assertEqual(corpus.record["failures"], [])
+        # A full revert stands on its own entries, and must hold every base document.
+        corpus = self.corpus()
+        corpus.check_revert_sidecar({"mode": "full", "entries": {"a.rs": {"call": False}}}, edited,
+                                    base, "revert")
+        self.assertEqual(corpus.record["failures"], ["revert: b.rs: no sidecar entry to compare"])
+        # A protocol-1 driver has no entries at all: nothing to compare.
+        corpus = self.corpus()
+        self.assertEqual(corpus.check_revert_sidecar({"mode": "delta", "entries": {}}, {}, {}, "r"), 0)
+        self.assertEqual(corpus.record["failures"], [])
+
     def test_the_first_difference_names_the_metadata(self):
         left = self.artifact(["a.rs"], "left.scip", "1.99.1 (58cf8f9c 2026-10-13)")
         right = self.artifact(["a.rs"], "right.scip", "1.99.1 (58cf8f9 2026-10-13)")
