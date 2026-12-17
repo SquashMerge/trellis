@@ -25,14 +25,11 @@
             },
             "limit": {
               "default": 20,
-              "maximum": 50,
-              "minimum": 1,
+              "description": "At most 50.",
               "type": "integer"
             },
             "offset": {
               "default": 0,
-              "maximum": 9007199254740991,
-              "minimum": 0,
               "type": "integer"
             }
           },
@@ -43,7 +40,6 @@
           "const": 1
         },
         "workspace": {
-          "maxLength": 4096,
           "type": "string"
         }
       },
@@ -144,7 +140,6 @@
           "additionalProperties": false,
           "properties": {
             "indexGeneration": {
-              "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])",
               "type": "string"
             },
             "indexRevision": {
@@ -158,15 +153,13 @@
           "type": "object"
         },
         "UInt": {
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         }
       },
       "additionalProperties": false,
       "allOf": [
         {
-          "oneOf": [
+          "anyOf": [
             {
               "not": {
                 "required": [
@@ -192,8 +185,6 @@
       ],
       "properties": {
         "app": {
-          "maxLength": 4096,
-          "minLength": 1,
           "type": "string"
         },
         "compact": {
@@ -205,23 +196,19 @@
           "type": "object"
         },
         "limit": {
-          "maximum": 50,
-          "minimum": 1,
+          "description": "At most 50.",
           "type": "integer"
         },
         "lookupKey": {
-          "minLength": 1,
           "type": "string"
         },
         "query": {
-          "minLength": 1,
           "type": "string"
         },
         "schemaVersion": {
           "const": 1
         },
         "workspace": {
-          "maxLength": 4096,
           "type": "string"
         }
       },
@@ -289,7 +276,6 @@
           "additionalProperties": false,
           "properties": {
             "indexGeneration": {
-              "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])",
               "type": "string"
             },
             "indexRevision": {
@@ -303,16 +289,12 @@
           "type": "object"
         },
         "UInt": {
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         }
       },
       "additionalProperties": false,
       "properties": {
         "app": {
-          "maxLength": 4096,
-          "minLength": 1,
           "type": "string"
         },
         "compact": {
@@ -325,14 +307,11 @@
         },
         "limit": {
           "default": 10,
-          "maximum": 50,
-          "minimum": 1,
+          "description": "At most 50.",
           "type": "integer"
         },
         "query": {
           "description": "1–1024 UTF-8 bytes, used as written.",
-          "maxLength": 1024,
-          "minLength": 1,
           "type": "string"
         },
         "role": {
@@ -348,7 +327,6 @@
           "const": 1
         },
         "workspace": {
-          "maxLength": 4096,
           "type": "string"
         }
       },
@@ -423,7 +401,6 @@
           "additionalProperties": false,
           "properties": {
             "indexGeneration": {
-              "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])",
               "type": "string"
             },
             "indexRevision": {
@@ -437,19 +414,16 @@
           "type": "object"
         },
         "SyntaxId": {
-          "pattern": "^sid:v1:[0-9a-f]{32}$",
           "type": "string"
         },
         "UInt": {
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         }
       },
       "additionalProperties": false,
       "allOf": [
         {
-          "oneOf": [
+          "anyOf": [
             {
               "not": {
                 "required": [
@@ -482,7 +456,6 @@
           "type": "boolean"
         },
         "lookupKey": {
-          "minLength": 1,
           "type": "string"
         },
         "schemaVersion": {
@@ -492,7 +465,6 @@
           "$ref": "#/$defs/SyntaxId"
         },
         "workspace": {
-          "maxLength": 4096,
           "type": "string"
         }
       },
@@ -583,14 +555,13 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Calls made inside one declaration (exactly one of `symbolId` or `lookupKey`), with semantic targets where a fresh producer covers the language, else name hints.",
+    "description": "Calls made inside one declaration (exactly one of `symbolId` or `lookupKey`), with semantic targets where a fresh producer covers the language, else name hints. Producer references are sampled separately.",
     "inputSchema": {
       "$defs": {
         "Basis": {
           "additionalProperties": false,
           "properties": {
             "indexGeneration": {
-              "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])",
               "type": "string"
             },
             "indexRevision": {
@@ -604,19 +575,16 @@
           "type": "object"
         },
         "SyntaxId": {
-          "pattern": "^sid:v1:[0-9a-f]{32}$",
           "type": "string"
         },
         "UInt": {
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         }
       },
       "additionalProperties": false,
       "allOf": [
         {
-          "oneOf": [
+          "anyOf": [
             {
               "not": {
                 "required": [
@@ -655,33 +623,26 @@
         },
         "limit": {
           "default": 6,
-          "maximum": 50,
-          "minimum": 1,
+          "description": "At most 50.",
           "type": "integer"
         },
         "lookupKey": {
-          "minLength": 1,
           "type": "string"
         },
         "offset": {
           "default": 0,
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         },
         "schemaVersion": {
           "const": 1
         },
         "semanticProducerId": {
-          "maxLength": 512,
-          "minLength": 1,
           "type": "string"
         },
         "symbolId": {
           "$ref": "#/$defs/SyntaxId"
         },
         "workspace": {
-          "maxLength": 4096,
           "type": "string"
         }
       },
@@ -726,6 +687,12 @@
               "type": "string"
             },
             "page": {
+              "type": "object"
+            },
+            "referenceCoverage": {
+              "type": "object"
+            },
+            "references": {
               "type": "object"
             },
             "stableLookupKey": {
@@ -775,14 +742,13 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Call sites whose callee name matches one declaration (exactly one of `symbolId` or `lookupKey`). Only `bindingMatch:\"boundHere\"` is proof; `includeElsewhere:true` adds callers bound elsewhere.",
+    "description": "Call sites whose callee name matches one declaration (exactly one of `symbolId` or `lookupKey`). Only `bindingMatch:\"boundHere\"` is proof; `includeElsewhere:true` adds callers bound elsewhere. Producer references are sampled separately.",
     "inputSchema": {
       "$defs": {
         "Basis": {
           "additionalProperties": false,
           "properties": {
             "indexGeneration": {
-              "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])",
               "type": "string"
             },
             "indexRevision": {
@@ -796,19 +762,16 @@
           "type": "object"
         },
         "SyntaxId": {
-          "pattern": "^sid:v1:[0-9a-f]{32}$",
           "type": "string"
         },
         "UInt": {
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         }
       },
       "additionalProperties": false,
       "allOf": [
         {
-          "oneOf": [
+          "anyOf": [
             {
               "not": {
                 "required": [
@@ -847,33 +810,26 @@
         },
         "limit": {
           "default": 6,
-          "maximum": 50,
-          "minimum": 1,
+          "description": "At most 50.",
           "type": "integer"
         },
         "lookupKey": {
-          "minLength": 1,
           "type": "string"
         },
         "offset": {
           "default": 0,
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         },
         "schemaVersion": {
           "const": 1
         },
         "semanticProducerId": {
-          "maxLength": 512,
-          "minLength": 1,
           "type": "string"
         },
         "symbolId": {
           "$ref": "#/$defs/SyntaxId"
         },
         "workspace": {
-          "maxLength": 4096,
           "type": "string"
         }
       },
@@ -929,6 +885,12 @@
             "pointsElsewhereOmitted": {
               "type": "number"
             },
+            "referenceCoverage": {
+              "type": "object"
+            },
+            "references": {
+              "type": "object"
+            },
             "stableLookupKey": {
               "type": [
                 "null",
@@ -976,14 +938,13 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Bounded call graph from one declaration (exactly one of `symbolId` or `lookupKey`) over exact semantic bindings. `direction:\"callers\"` with `depth` N answers which functions reach X within N calls.",
+    "description": "Bounded call graph from one declaration (exactly one of `symbolId` or `lookupKey`) over exact semantic bindings. `direction:\"callers\"` with `depth` N answers which functions reach X within N calls. Producer references are sampled separately.",
     "inputSchema": {
       "$defs": {
         "Basis": {
           "additionalProperties": false,
           "properties": {
             "indexGeneration": {
-              "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])",
               "type": "string"
             },
             "indexRevision": {
@@ -997,19 +958,16 @@
           "type": "object"
         },
         "SyntaxId": {
-          "pattern": "^sid:v1:[0-9a-f]{32}$",
           "type": "string"
         },
         "UInt": {
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         }
       },
       "additionalProperties": false,
       "allOf": [
         {
-          "oneOf": [
+          "anyOf": [
             {
               "not": {
                 "required": [
@@ -1035,8 +993,6 @@
       ],
       "properties": {
         "app": {
-          "maxLength": 4096,
-          "minLength": 1,
           "type": "string"
         },
         "compact": {
@@ -1045,8 +1001,7 @@
         },
         "depth": {
           "default": 2,
-          "maximum": 5,
-          "minimum": 0,
+          "description": "At most 5.",
           "type": "integer"
         },
         "direction": {
@@ -1070,28 +1025,22 @@
           "type": "boolean"
         },
         "lookupKey": {
-          "minLength": 1,
           "type": "string"
         },
         "maxCalls": {
           "default": 10,
-          "description": "Default 10, or 60 with compact:true.",
-          "maximum": 500,
-          "minimum": 0,
+          "description": "Default 10, or 60 with compact:true; at most 500.",
           "type": "integer"
         },
         "maxNodes": {
           "default": 8,
-          "description": "Default 8, or 50 with compact:true.",
-          "maximum": 150,
-          "minimum": 1,
+          "description": "Default 8, or 50 with compact:true; at most 150.",
           "type": "integer"
         },
         "schemaVersion": {
           "const": 1
         },
         "semanticProducerId": {
-          "minLength": 1,
           "type": [
             "string",
             "null"
@@ -1101,7 +1050,6 @@
           "$ref": "#/$defs/SyntaxId"
         },
         "workspace": {
-          "maxLength": 4096,
           "type": "string"
         }
       },
@@ -1129,6 +1077,12 @@
             },
             "lookupKey": {
               "type": "string"
+            },
+            "referenceCoverage": {
+              "type": "object"
+            },
+            "references": {
+              "type": "object"
             },
             "requested": {
               "type": "object"
@@ -1190,7 +1144,6 @@
           "additionalProperties": false,
           "properties": {
             "indexGeneration": {
-              "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])",
               "type": "string"
             },
             "indexRevision": {
@@ -1204,21 +1157,16 @@
           "type": "object"
         },
         "UInt": {
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         }
       },
       "additionalProperties": false,
       "properties": {
         "app": {
-          "maxLength": 4096,
-          "minLength": 1,
           "type": "string"
         },
         "depth": {
-          "maximum": 32,
-          "minimum": 1,
+          "description": "1 to 32.",
           "type": "integer"
         },
         "expectedBasis": {
@@ -1235,34 +1183,26 @@
         },
         "limit": {
           "default": 5,
-          "maximum": 50,
-          "minimum": 1,
+          "description": "At most 50.",
           "type": "integer"
         },
         "offset": {
           "default": 0,
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         },
         "paths": {
           "items": {
-            "maxLength": 4096,
-            "minLength": 1,
             "type": "string"
           },
           "type": "array"
         },
         "prefix": {
-          "maxLength": 4096,
-          "minLength": 1,
           "type": "string"
         },
         "schemaVersion": {
           "const": 1
         },
         "workspace": {
-          "maxLength": 4096,
           "type": "string"
         }
       },
@@ -1384,7 +1324,6 @@
           "additionalProperties": false,
           "properties": {
             "indexGeneration": {
-              "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])",
               "type": "string"
             },
             "indexRevision": {
@@ -1398,16 +1337,12 @@
           "type": "object"
         },
         "UInt": {
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         }
       },
       "additionalProperties": false,
       "properties": {
         "app": {
-          "maxLength": 4096,
-          "minLength": 1,
           "type": "string"
         },
         "compact": {
@@ -1421,21 +1356,15 @@
         },
         "limit": {
           "default": 20,
-          "description": "Rule instances per page, one evidence entry each.",
-          "maximum": 50,
-          "minimum": 1,
+          "description": "Rule instances per page, one evidence entry each; at most 50.",
           "type": "integer"
         },
         "offset": {
           "default": 0,
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         },
         "paths": {
           "items": {
-            "maxLength": 4096,
-            "minLength": 1,
             "type": "string"
           },
           "type": "array"
@@ -1452,13 +1381,9 @@
               "unknown"
             ]
           },
-          "maxItems": 3,
-          "minItems": 1,
-          "type": "array",
-          "uniqueItems": true
+          "type": "array"
         },
         "workspace": {
-          "maxLength": 4096,
           "type": "string"
         }
       },
@@ -1577,7 +1502,6 @@
           "additionalProperties": false,
           "properties": {
             "indexGeneration": {
-              "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])",
               "type": "string"
             },
             "indexRevision": {
@@ -1591,7 +1515,7 @@
           "type": "object"
         },
         "Destination": {
-          "oneOf": [
+          "anyOf": [
             {
               "$ref": "#/$defs/Identity",
               "type": "object"
@@ -1643,9 +1567,7 @@
               },
               "then": {
                 "properties": {
-                  "package": {
-                    "pattern": "^[A-Za-z_][A-Za-z0-9_-]*(?![\\s\\S])"
-                  }
+                  "package": {}
                 }
               }
             },
@@ -1685,9 +1607,7 @@
               },
               "then": {
                 "properties": {
-                  "package": {
-                    "pattern": "^[A-Za-z0-9._-]+:[A-Za-z0-9._-]+(?![\\s\\S])"
-                  }
+                  "package": {}
                 }
               }
             },
@@ -1726,9 +1646,7 @@
               },
               "then": {
                 "properties": {
-                  "package": {
-                    "pattern": "^(?![\\s\\S]*--)[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?![\\s\\S])"
-                  }
+                  "package": {}
                 }
               }
             },
@@ -1745,9 +1663,7 @@
               },
               "then": {
                 "properties": {
-                  "package": {
-                    "pattern": "^[A-Za-z_][A-Za-z0-9_]*(?![\\s\\S])"
-                  }
+                  "package": {}
                 }
               }
             },
@@ -1767,9 +1683,7 @@
               },
               "then": {
                 "properties": {
-                  "package": {
-                    "pattern": "^(?:(?![._])[a-z0-9._-]+|@(?![._])[a-z0-9._-]+/(?![._])[a-z0-9._-]+)(?![\\s\\S])"
-                  }
+                  "package": {}
                 }
               }
             },
@@ -1789,9 +1703,7 @@
               },
               "then": {
                 "properties": {
-                  "package": {
-                    "pattern": "^_?(?![._])[a-z0-9._-]+(?![\\s\\S])"
-                  }
+                  "package": {}
                 }
               }
             }
@@ -1856,21 +1768,15 @@
           ]
         },
         "Path": {
-          "minLength": 1,
-          "pattern": "^(?![\\s\\S]*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))[^/\\\\\\u0000]+(?:/[^/\\\\\\u0000]+)*(?![\\s\\S])",
           "type": "string"
         },
         "SyntaxId": {
-          "pattern": "^sid:v1:[0-9a-f]{32}$",
           "type": "string"
         },
         "Text": {
-          "minLength": 1,
           "type": "string"
         },
         "UInt": {
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         }
       },
@@ -1897,20 +1803,14 @@
         },
         "limit": {
           "default": 5,
-          "description": "Evidence entries per instance; omittedEvidence counts the rest.",
-          "maximum": 50,
-          "minimum": 1,
+          "description": "Evidence entries per instance, at most 50; omittedEvidence counts the rest.",
           "type": "integer"
         },
         "offset": {
           "default": 0,
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         },
         "rule": {
-          "maxLength": 256,
-          "minLength": 1,
           "type": "string"
         },
         "schemaVersion": {
@@ -1921,7 +1821,6 @@
           "type": "object"
         },
         "workspace": {
-          "maxLength": 4096,
           "type": "string"
         }
       },
@@ -2036,7 +1935,6 @@
           "additionalProperties": false,
           "properties": {
             "indexGeneration": {
-              "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])",
               "type": "string"
             },
             "indexRevision": {
@@ -2050,22 +1948,17 @@
           "type": "object"
         },
         "ReadSourcePath": {
-          "minLength": 1,
-          "pattern": "^(?![\\s\\S]*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))[^/\\\\:\\u0000]+(?:/[^/\\\\:\\u0000]+)*(?![\\s\\S])",
           "type": "string"
         },
         "SyntaxId": {
-          "pattern": "^sid:v1:[0-9a-f]{32}$",
           "type": "string"
         },
         "UInt": {
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         }
       },
       "additionalProperties": false,
-      "oneOf": [
+      "anyOf": [
         {
           "not": {
             "anyOf": [
@@ -2162,12 +2055,9 @@
           "type": "object"
         },
         "line": {
-          "maximum": 9007199254740991,
-          "minimum": 1,
           "type": "integer"
         },
         "lookupKey": {
-          "minLength": 1,
           "type": "string"
         },
         "path": {
@@ -2187,7 +2077,6 @@
           ]
         },
         "workspace": {
-          "maxLength": 4096,
           "type": "string"
         }
       },
@@ -2262,7 +2151,6 @@
           "additionalProperties": false,
           "properties": {
             "indexGeneration": {
-              "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])",
               "type": "string"
             },
             "indexRevision": {
@@ -2276,16 +2164,12 @@
           "type": "object"
         },
         "UInt": {
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         }
       },
       "additionalProperties": false,
       "properties": {
         "app": {
-          "maxLength": 4096,
-          "minLength": 1,
           "type": "string"
         },
         "expectedBasis": {
@@ -2294,8 +2178,7 @@
         },
         "limit": {
           "default": 20,
-          "maximum": 50,
-          "minimum": 1,
+          "description": "At most 50.",
           "type": "integer"
         },
         "method": {
@@ -2311,20 +2194,15 @@
         },
         "offset": {
           "default": 0,
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         },
         "pathTemplate": {
-          "maxLength": 4096,
-          "minLength": 1,
           "type": "string"
         },
         "schemaVersion": {
           "const": 1
         },
         "workspace": {
-          "maxLength": 4096,
           "type": "string"
         }
       },
@@ -2407,7 +2285,6 @@
           "additionalProperties": false,
           "properties": {
             "indexGeneration": {
-              "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])",
               "type": "string"
             },
             "indexRevision": {
@@ -2421,15 +2298,13 @@
           "type": "object"
         },
         "UInt": {
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         }
       },
       "additionalProperties": false,
       "allOf": [
         {
-          "oneOf": [
+          "anyOf": [
             {
               "not": {
                 "required": [
@@ -2464,25 +2339,19 @@
         },
         "limit": {
           "default": 20,
-          "maximum": 50,
-          "minimum": 1,
+          "description": "At most 50.",
           "type": "integer"
         },
         "offset": {
           "default": 0,
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         },
         "patch": {
-          "maxLength": 16384,
-          "minLength": 1,
+          "description": "At most 16384 UTF-8 bytes.",
           "type": "string"
         },
         "paths": {
           "items": {
-            "maxLength": 4096,
-            "minLength": 1,
             "type": "string"
           },
           "type": "array"
@@ -2491,7 +2360,6 @@
           "const": 1
         },
         "workspace": {
-          "maxLength": 4096,
           "type": "string"
         }
       },
@@ -2614,21 +2482,16 @@
       "additionalProperties": false,
       "properties": {
         "paths": {
+          "description": "1 to 20 distinct paths.",
           "items": {
-            "maxLength": 4096,
-            "minLength": 1,
             "type": "string"
           },
-          "maxItems": 20,
-          "minItems": 1,
-          "type": "array",
-          "uniqueItems": true
+          "type": "array"
         },
         "schemaVersion": {
           "const": 1
         },
         "workspace": {
-          "maxLength": 4096,
           "type": "string"
         }
       },
@@ -2715,7 +2578,6 @@
           "additionalProperties": false,
           "properties": {
             "indexGeneration": {
-              "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])",
               "type": "string"
             },
             "indexRevision": {
@@ -2729,8 +2591,6 @@
           "type": "object"
         },
         "UInt": {
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         }
       },
@@ -2766,8 +2626,6 @@
       ],
       "properties": {
         "app": {
-          "maxLength": 4096,
-          "minLength": 1,
           "type": "string"
         },
         "expectedBasis": {
@@ -2776,8 +2634,7 @@
         },
         "limit": {
           "default": 20,
-          "maximum": 50,
-          "minimum": 1,
+          "description": "At most 50.",
           "type": "integer"
         },
         "metric": {
@@ -2796,7 +2653,6 @@
           "default": 0
         },
         "path": {
-          "pattern": "^(?:(?![\\s\\S])|(?!/)(?![\\s\\S]*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S]))))[^/\\\\:\\u0000]*(?:/[^/\\\\:\\u0000]+)*(?![\\s\\S])",
           "type": "string"
         },
         "role": {
@@ -2818,11 +2674,9 @@
           ]
         },
         "sourceSetId": {
-          "pattern": "^source-set:v1:(?:path-[0-9a-f]{64}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?![\\s\\S])",
           "type": "string"
         },
         "workspace": {
-          "maxLength": 4096,
           "type": "string"
         }
       },

@@ -650,6 +650,18 @@ mod retained {
                 .sum::<u64>();
         let support = btree::<semantic::JoinKind, native::MeasurementSupport>(group.support.len())
             + group.support.values().map(support).sum::<u64>();
+        // The prepaid lazy `reference` gap and declaration containment indexes.
+        let reference_gaps = sum(&[
+            crate::semantic_import::measured::RangeIndex::bytes(
+                group
+                    .support
+                    .get(&semantic::JoinKind::Reference)
+                    .map_or(0, |family| family.gaps.len()),
+            ),
+            crate::semantic_import::measured::ContainmentIndex::bytes(
+                group.native.declarations.len(),
+            ),
+        ])?;
         sum(&[
             // Rc strong and weak counts beside the group.
             (size_of::<DocGroup>() + 2 * size_of::<usize>()) as u64,
@@ -664,6 +676,7 @@ mod retained {
             ids(&group.reference_ids),
             candidates,
             support,
+            reference_gaps,
         ])
     }
 }

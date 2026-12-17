@@ -89,7 +89,10 @@ page is cut (below). No tool accepts anything different, and the full output sch
   +266 (11). Typing integers as numbers and arrays of objects as `Array<{}>` (shorter than
   `Array<unknown>`) keeps the cost down. The test pins both
   sizes: the default catalog at 21,986 bytes (256 bytes over the measured size) and
-  Explore at 1,408. The advertised `trellis_incoming_calls` and `trellis_outgoing_calls`
+  Explore at 1,408. Composed with #1682's input envelope and #1684's producer references
+  on main (b597d32f), the two measure 18,845 and 1,302 bytes (+3,279 and +113 over main's
+  15,566 and 1,189), and the pins are 19,101 (256 bytes over) and 1,344 (rounded up to
+  64 bytes). The advertised `trellis_incoming_calls` and `trellis_outgoing_calls`
   name #1715's `data.page` and `data.defaults`. On the 60-caller fixture, a full-detail callers page
   is 6 rows and 29,746 bytes of section at the default limit; at `limit:50` it is cut at
   10 rows, and the whole `tools/call` reply is 47,014 bytes on the wire, LF included. The

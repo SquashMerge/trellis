@@ -55,6 +55,19 @@ struct MeasuredAnchors<'a> {
 }
 
 impl<'a> MeasuredFacts<'a> {
+    pub(super) fn reference_gap(&self, anchor: &semantic::MeasuredAnchor) -> Result<ReferenceGap> {
+        let document = self
+            .documents
+            .get(&anchor.document)
+            .context("missing reference gap source")?;
+        let family = self
+            .support
+            .get(&(anchor.document.clone(), semantic::JoinKind::Reference))
+            .copied();
+        let gaps = family.map(RangeIndex::of_gaps).unwrap_or_default();
+        reference_gap(&self.native.revision.id, document, family, &gaps, anchor)
+    }
+
     pub fn new(
         native: &'a native::Artifact,
         sources: &'a BTreeMap<native::DocumentKey, Vec<u8>>,
@@ -452,6 +465,296 @@ impl<'a> MeasuredFacts<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReferenceGap {
+    None,
+    Contained,
+    Crossing,
+}
+
+/// How a reference anchor relates to the document's `reference` gaps: contained in one
+/// actual gap, else crossing at least one, else neither. One binary search over `gaps`, the
+/// family's prebuilt index, rather than a scan per anchor (#1721).
+pub(super) fn reference_gap(
+    revision: &str,
+    document: &native::Document,
+    family: Option<&native::MeasurementSupport>,
+    gaps: &RangeIndex,
+    anchor: &semantic::MeasuredAnchor,
+) -> Result<ReferenceGap> {
+    ensure!(
+        anchor.kind == semantic::JoinKind::Reference
+            && anchor.document == document.key
+            && anchor.revision_id == revision
+            && anchor.content_hash == document.content_hash,
+        "reference gap anchor differs from the measured source version"
+    );
+    let family = family.context("missing native reference measurement family")?;
+    if !family.available {
+        return Ok(ReferenceGap::None);
+    }
+    ensure!(
+        gaps.len() == family.gaps.len(),
+        "reference gap index differs from its family"
+    );
+    let span = &anchor.range;
+    Ok(if gaps.contains(span) {
+        ReferenceGap::Contained
+    } else if gaps.intersects(span) {
+        ReferenceGap::Crossing
+    } else {
+        ReferenceGap::None
+    })
+}
+
+/// Ranges sorted by start, with the running maximum end, so whether any of them contains or
+/// intersects a span is one binary search instead of a scan of every range.
+#[derive(Clone, Debug, Default)]
+pub(super) struct RangeIndex {
+    ranges: Vec<(usize, usize)>,
+    max_end: Vec<usize>,
+}
+
+impl RangeIndex {
+    pub(super) fn new(ranges: impl IntoIterator<Item = (usize, usize)>) -> Self {
+        Self::from_vec(ranges.into_iter().collect())
+    }
+
+    /// An index of the rows of `rows()` that are `Some`, for a metered caller: `inspect` runs
+    /// once per row in each pass, kept or not, and `reserve` admits the
+    /// index's exact storage before it is allocated. `rows` is walked twice, to count and to
+    /// fill, so the storage is allocated once at its final capacity.
+    pub(super) fn charged<'r, I>(
+        rows: impl Fn() -> I,
+        mut inspect: impl FnMut() -> Result<()>,
+        reserve: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<Self>
+    where
+        I: Iterator<Item = Option<&'r native::Range>>,
+    {
+        let mut count = 0usize;
+        for row in rows() {
+            inspect()?;
+            count += usize::from(row.is_some());
+        }
+        reserve(Self::bytes(count))?;
+        // The fill pass is charged and checks cancellation per row, as the count pass does.
+        let mut ranges = Vec::with_capacity(count);
+        for row in rows() {
+            inspect()?;
+            if let Some(range) = row {
+                ensure!(ranges.len() < count, "blocking rows changed while indexed");
+                ranges.push((range.start, range.end));
+            }
+        }
+        ensure!(ranges.len() == count, "blocking rows changed while indexed");
+        Ok(Self::from_vec(ranges))
+    }
+
+    /// The heap bytes the index actually holds, from its vectors' capacities.
+    #[cfg(test)]
+    pub(super) fn heap_bytes(&self) -> u64 {
+        (self.ranges.capacity() * std::mem::size_of::<(usize, usize)>()
+            + self.max_end.capacity() * std::mem::size_of::<usize>()) as u64
+    }
+
+    fn from_vec(mut ranges: Vec<(usize, usize)>) -> Self {
+        ranges.sort_unstable();
+        let mut max_end = Vec::with_capacity(ranges.len());
+        let mut running = 0;
+        for &(_, end) in &ranges {
+            running = running.max(end);
+            max_end.push(running);
+        }
+        Self { ranges, max_end }
+    }
+
+    pub(super) fn of_gaps(family: &native::MeasurementSupport) -> Self {
+        Self::new(
+            family
+                .gaps
+                .iter()
+                .map(|gap| (gap.range.start, gap.range.end)),
+        )
+    }
+
+    /// The bytes an index of `count` ranges holds: the sorted ranges and their running ends.
+    pub(super) fn bytes(count: usize) -> u64 {
+        (count as u64).saturating_mul(
+            (std::mem::size_of::<(usize, usize)>() + std::mem::size_of::<usize>()) as u64,
+        )
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    /// The greatest end among the ranges whose start satisfies `before`, a prefix predicate.
+    fn max_end_where(&self, before: impl FnMut(&(usize, usize)) -> bool) -> Option<usize> {
+        let prefix = self.ranges.partition_point(before);
+        prefix.checked_sub(1).map(|last| self.max_end[last])
+    }
+
+    /// Some range `r` has `r.start <= span.start && span.end <= r.end`.
+    pub(super) fn contains(&self, span: &native::Range) -> bool {
+        self.max_end_where(|(start, _)| *start <= span.start)
+            .is_some_and(|end| span.end <= end)
+    }
+
+    /// Some range `r` has `intersects(r, span)`.
+    pub(super) fn intersects(&self, span: &native::Range) -> bool {
+        self.max_end_where(|(start, _)| *start < span.end)
+            .is_some_and(|end| span.start < end)
+    }
+}
+
+pub(super) fn intersects(a: &native::Range, b: &native::Range) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+/// Declaration ranges sorted by start over a max-end segment tree, so the declarations that
+/// contain a span are found in time proportional to their number, not to the document's.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ContainmentIndex {
+    /// `(start, end, declaration index)`, sorted.
+    spans: Vec<(usize, usize, usize)>,
+    /// Max end per node of a complete binary tree whose leaves are `spans`, root at 1.
+    tree: Vec<usize>,
+}
+
+impl ContainmentIndex {
+    /// Indexes `ranges`; `containing` reports a range by its position here.
+    pub(super) fn new<'r>(ranges: impl IntoIterator<Item = &'r native::Range>) -> Self {
+        let mut spans: Vec<(usize, usize, usize)> = ranges
+            .into_iter()
+            .enumerate()
+            .map(|(index, range)| (range.start, range.end, index))
+            .collect();
+        spans.sort_unstable();
+        let leaves = spans.len().max(1).next_power_of_two();
+        let mut tree = vec![0; 2 * leaves];
+        for (slot, span) in tree[leaves..].iter_mut().zip(&spans) {
+            *slot = span.1;
+        }
+        for node in (1..leaves).rev() {
+            tree[node] = tree[2 * node].max(tree[2 * node + 1]);
+        }
+        Self { spans, tree }
+    }
+
+    /// The bytes an index over `count` declarations holds.
+    pub(super) fn bytes(count: usize) -> u64 {
+        let tree = 2 * count.max(1).next_power_of_two();
+        (count as u64)
+            .saturating_mul(std::mem::size_of::<(usize, usize, usize)>() as u64)
+            .saturating_add((tree as u64).saturating_mul(std::mem::size_of::<usize>() as u64))
+    }
+
+    /// Calls `visit` with the position of each range that contains `span`, charging one unit
+    /// per tree node visited. The traversal stack is a fixed array: a depth-first walk of a
+    /// complete binary tree holds at most one pending sibling per level, and a `usize`-indexed
+    /// tree has at most 64 levels below its root.
+    pub(super) fn for_each_containing(
+        &self,
+        span: &native::Range,
+        charge: &mut impl FnMut() -> Result<()>,
+        mut visit: impl FnMut(usize),
+    ) -> Result<()> {
+        const DEPTH: usize = usize::BITS as usize + 2;
+        let prefix = self
+            .spans
+            .partition_point(|(start, _, _)| *start <= span.start);
+        let mut stack = [(0usize, 0usize, 0usize); DEPTH];
+        stack[0] = (1, 0, self.tree.len() / 2);
+        let mut depth = 1;
+        while depth > 0 {
+            depth -= 1;
+            let (node, low, high) = stack[depth];
+            charge()?;
+            if low >= prefix || self.tree[node] < span.end {
+                continue;
+            }
+            if high - low == 1 {
+                visit(self.spans[low].2);
+                continue;
+            }
+            ensure!(depth + 2 <= DEPTH, "declaration containment index too deep");
+            let middle = low + (high - low) / 2;
+            stack[depth] = (2 * node + 1, middle, high);
+            stack[depth + 1] = (2 * node, low, middle);
+            depth += 2;
+        }
+        Ok(())
+    }
+
+    /// The syntax ID of the unique innermost of `declarations`, the ranges this index was
+    /// built from, that contains `span`: strict containing ancestors are discarded, and equal
+    /// or incomparable innermost candidates leave no owner. The containing declarations are
+    /// streamed twice rather than collected; the only allocation is the returned ID, which
+    /// `reserve` admits first.
+    pub(super) fn owner(
+        &self,
+        declarations: &[native::Declaration],
+        span: &native::Range,
+        mut charge: impl FnMut() -> Result<()>,
+        reserve: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<Option<String>> {
+        let range = |index: usize| &declarations[index].range;
+        let length = |index: usize| range(index).end - range(index).start;
+        let mut candidate: Option<usize> = None;
+        self.for_each_containing(span, &mut charge, |index| {
+            if candidate.is_none_or(|current| length(index) < length(current)) {
+                candidate = Some(index);
+            }
+        })?;
+        let Some(candidate) = candidate else {
+            return Ok(None);
+        };
+        let inner = range(candidate);
+        let mut unique = true;
+        self.for_each_containing(span, &mut charge, |index| {
+            let outer = range(index);
+            if index != candidate
+                && !(outer.start <= inner.start && inner.end <= outer.end && outer != inner)
+            {
+                unique = false;
+            }
+        })?;
+        if !unique {
+            return Ok(None);
+        }
+        let id = &declarations[candidate].syntax_id;
+        reserve(id.len() as u64)?;
+        Ok(Some(id.clone()))
+    }
+}
+
+/// The unique innermost of `containing`, declarations that each contain one span: strict
+/// containing ancestors are discarded, and equal or incomparable innermost candidates leave
+/// no owner.
+pub(super) fn innermost<'d>(
+    containing: &[&'d native::Declaration],
+) -> Option<&'d native::Declaration> {
+    let length = |d: &native::Declaration| d.range.end - d.range.start;
+    let candidate = containing.iter().copied().reduce(|current, d| {
+        if length(d) < length(current) {
+            d
+        } else {
+            current
+        }
+    })?;
+    let contains = |outer: &native::Range, inner: &native::Range| {
+        outer.start <= inner.start && inner.end <= outer.end
+    };
+    containing
+        .iter()
+        .all(|d| {
+            std::ptr::eq(*d, candidate)
+                || contains(&d.range, &candidate.range) && d.range != candidate.range
+        })
+        .then_some(candidate)
+}
+
 /// Classifies one anchor from its measured candidates. Shared by the in-memory facts and the
 /// staged document groups, so both apply one set of rules.
 pub(crate) fn compose_join(
@@ -513,4 +816,231 @@ pub(crate) fn compose_join(
         candidate_ids: ids,
         diagnostic,
     })
+}
+
+#[cfg(test)]
+mod range_index_tests {
+    use super::{ContainmentIndex, RangeIndex, innermost, intersects};
+    use crate::native_evidence::{Declaration, DeclarationRole, DocumentKey, Header, Key, Range};
+    use std::sync::Arc;
+
+    fn declaration(index: usize, range: &Range) -> Declaration {
+        Declaration {
+            role: DeclarationRole::Production,
+            syntax_id: format!("sid:v1:{index}"),
+            document: Arc::new(DocumentKey {
+                source_set_id: "source".into(),
+                language: "rust".into(),
+                path: "a.rs".into(),
+            }),
+            revision_id: "revision".into(),
+            kind: "function".into(),
+            name: None,
+            lookup_key: None,
+            ancestors: vec![],
+            key: Key {
+                kind: "function".into(),
+                name: None,
+                signature: None,
+                ordinal: index,
+            },
+            range: range.clone(),
+            name_range: None,
+            header: Header {
+                kind: "function".into(),
+                name: None,
+                modifiers: vec![],
+                type_parameters: vec![],
+                parameters: vec![],
+                result_type: None,
+                bases: vec![],
+            },
+            provenance_id: "proof".into(),
+        }
+    }
+
+    /// Deterministic pseudo-random ranges, nested and overlapping, some empty.
+    fn ranges(seed: u64, count: usize) -> Vec<Range> {
+        let mut state = seed;
+        let mut next = |bound: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) % bound) as usize
+        };
+        (0..count)
+            .map(|_| {
+                let start = next(64);
+                Range {
+                    start,
+                    end: start + next(24),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn range_and_containment_indexes_agree_with_a_scan() {
+        for seed in 0..64 {
+            let indexed = ranges(seed, (seed as usize) % 40);
+            let gaps = RangeIndex::new(indexed.iter().map(|r| (r.start, r.end)));
+            let declarations = ContainmentIndex::new(&indexed);
+            for span in ranges(seed + 1000, 80) {
+                let contains = |r: &Range| r.start <= span.start && span.end <= r.end;
+                assert_eq!(gaps.contains(&span), indexed.iter().any(contains));
+                assert_eq!(
+                    gaps.intersects(&span),
+                    indexed.iter().any(|r| intersects(r, &span))
+                );
+                let mut found = Vec::new();
+                declarations
+                    .for_each_containing(&span, &mut || Ok(()), |index| found.push(index))
+                    .unwrap();
+                found.sort_unstable();
+                let expected: Vec<usize> = (0..indexed.len())
+                    .filter(|&index| contains(&indexed[index]))
+                    .collect();
+                assert_eq!(found, expected, "seed {seed}, span {span:?}");
+            }
+        }
+    }
+
+    /// #1721 review: a blocker index is charged its retained capacity before it allocates,
+    /// and every inspected row is charged, kept or not. Charging one row's bytes per push
+    /// let a growing Vec keep up to about twice what was charged (40,968 B for 24,600 B at
+    /// 1,025 blockers).
+    #[test]
+    fn blocker_index_reserves_its_retained_capacity_before_allocating() {
+        for count in [0, 1, 2, 3, 17, 1025] {
+            let rows = ranges(count as u64, count);
+            let blocking = |index: usize| index % 3 != 1;
+            let rows_of = || {
+                rows.iter()
+                    .enumerate()
+                    .map(|(index, row)| blocking(index).then_some(row))
+            };
+            let mut inspected = 0;
+            let mut reserved = 0;
+            let index = RangeIndex::charged(
+                rows_of,
+                || {
+                    inspected += 1;
+                    Ok(())
+                },
+                |bytes| {
+                    reserved += bytes;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                inspected,
+                2 * count,
+                "every row is charged in both passes, kept or not"
+            );
+            assert_eq!(index.len(), (0..count).filter(|i| blocking(*i)).count());
+            assert!(
+                reserved >= index.heap_bytes(),
+                "{count} rows: reserved {reserved} B, retained {} B",
+                index.heap_bytes()
+            );
+            let mut refused_inspections = 0;
+            let refused = RangeIndex::charged(
+                rows_of,
+                || {
+                    refused_inspections += 1;
+                    Ok(())
+                },
+                |_| anyhow::bail!("live budget exhausted"),
+            );
+            assert!(refused.is_err());
+            assert_eq!(refused_inspections, count);
+        }
+    }
+
+    /// #1721 review (trellisbot): cancellation that arrives after the count pass stops the
+    /// fill pass within one row; it does not scan every row and build the index anyway.
+    #[test]
+    fn blocker_index_fill_pass_stops_on_cancellation() {
+        let rows = ranges(7, 64);
+        let cancelled = std::cell::Cell::new(false);
+        let filled = std::cell::Cell::new(0);
+        let result = RangeIndex::charged(
+            || {
+                rows.iter().map(|row| {
+                    if cancelled.get() {
+                        filled.set(filled.get() + 1);
+                    }
+                    Some(row)
+                })
+            },
+            || {
+                if cancelled.get() {
+                    anyhow::bail!("cancelled");
+                }
+                Ok(())
+            },
+            |_| {
+                // The count pass is over: cancellation arrives before the fill pass.
+                cancelled.set(true);
+                Ok(())
+            },
+        );
+        assert!(
+            result.is_err(),
+            "a cancelled fill pass must not build the index"
+        );
+        assert!(
+            filled.get() <= 1,
+            "the fill pass inspected {} rows",
+            filled.get()
+        );
+    }
+
+    /// #1721 review: the owner query matches the declaration scan, allocates only the owner
+    /// ID, and reserves that ID through the caller before cloning it.
+    #[test]
+    fn owner_query_agrees_with_the_scan_and_reserves_only_the_owner_id() {
+        for seed in 0..64 {
+            let declarations: Vec<Declaration> = ranges(seed, (seed as usize) % 40)
+                .iter()
+                .enumerate()
+                .map(|(index, range)| declaration(index, range))
+                .collect();
+            let index = ContainmentIndex::new(declarations.iter().map(|d| &d.range));
+            for span in ranges(seed + 1000, 80) {
+                let containing: Vec<&Declaration> = declarations
+                    .iter()
+                    .filter(|d| d.range.start <= span.start && span.end <= d.range.end)
+                    .collect();
+                let expected = innermost(&containing).map(|d| d.syntax_id.clone());
+                let mut reserved = Vec::new();
+                let owner = index
+                    .owner(
+                        &declarations,
+                        &span,
+                        || Ok(()),
+                        |bytes| {
+                            reserved.push(bytes);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(owner, expected, "seed {seed}, span {span:?}");
+                assert_eq!(
+                    reserved,
+                    owner.iter().map(|id| id.len() as u64).collect::<Vec<_>>(),
+                );
+                if owner.is_some() {
+                    let refused = index.owner(
+                        &declarations,
+                        &span,
+                        || Ok(()),
+                        |_| anyhow::bail!("live budget exhausted"),
+                    );
+                    assert!(refused.is_err(), "an unadmitted owner ID is not cloned");
+                }
+            }
+        }
+    }
 }

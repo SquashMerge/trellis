@@ -71,3 +71,4 @@ answer is the unknown-field message below.
 - **Not changed.** An advertised input form without pattern and length bounds is a separate
   question (it would change what the input schemas say, not just how they render) and is
   not part of this amendment.
+  *Amended by [#1682: advertised input schemas without bounds](1682-input-envelope.md): the advertised input schemas now leave out patterns and length and range bounds.*

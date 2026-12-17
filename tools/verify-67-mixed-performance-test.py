@@ -243,6 +243,35 @@ class SchemaParity(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             RUNNER.selected_where("not_a_table")
 
+    def test_reference_evidence_digest_depends_only_on_selected_rows(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            db = self.schema_db()
+            root, revision = self.populate(db, workspace)
+            view = RUNNER.SelectedView(db, revision, root)
+            payload = next(iter(view.ids["payload"]))
+            doc = {"sourceSetId": view.source_set, "language": "javascript", "path": "js/a.js"}
+            sid = "sid:v1:" + "01" * 16
+            body = {"document": doc, "revisionId": view.native_revision, "contentHash": HEX,
+                    "range": {"start": 1, "end": 2}}
+            fact = dict(body, targetDocument=dict(doc, path="js/b.js"), targetSyntaxId=sid,
+                        ownerSyntaxId=None, roles=["read"], provenanceId=HEX,
+                        derivedFrom={"provenanceId": PROOF, "recordKind": "occurrence",
+                                     "factDigest": HEX})
+            proof = dict(body, basis={"revisionId": view.r1, "sourceSetId": view.source_set,
+                                     "sourceManifestHash": HEX})
+            db.executemany("INSERT INTO semantic_producer_references VALUES(?,1,2,'javascript','js/b.js',?,NULL,0,?)",
+                           [(row, bytes.fromhex(sid[7:]), json.dumps(fact)) for row in (payload, payload + 1)])
+            db.executemany("INSERT INTO semantic_reference_regions VALUES(?,1,2,?)",
+                           [(row, json.dumps(proof)) for row in (payload, payload + 1)])
+            for table in ("semantic_producer_references", "semantic_reference_regions"):
+                digest = lambda: RUNNER.selected_table_digest(db, revision, view, table)
+                baseline = digest()
+                self.assertEqual(baseline["rows"], 1)
+                db.execute(f"UPDATE {table} SET end_byte=3 WHERE payload_id=?", (payload + 1,))
+                self.assertEqual(digest(), baseline)
+                db.execute(f"UPDATE {table} SET end_byte=4 WHERE payload_id=?", (payload,))
+                self.assertNotEqual(digest(), baseline)
+
     def populate(self, db, workspace):
         root = Path(workspace).resolve(strict=True)
         root_id = "path-" + RUNNER.hashlib.sha256(str(root).encode()).hexdigest()

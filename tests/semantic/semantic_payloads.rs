@@ -97,7 +97,7 @@ fn payload_of(world: &World, revision: IndexPin, path: &str) -> Option<i64> {
         .unwrap()
 }
 
-const TABLES: [&str; 23] = [
+const TABLES: [&str; 25] = [
     "semantic_payloads",
     "semantic_coverage",
     "semantic_coverage_freshness",
@@ -114,6 +114,8 @@ const TABLES: [&str; 23] = [
     "semantic_references",
     "semantic_reference_roles",
     "semantic_reference_candidates",
+    "semantic_producer_references",
+    "semantic_reference_regions",
     "semantic_call_bindings",
     "semantic_call_candidates",
     "semantic_call_possible_dispatch",

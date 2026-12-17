@@ -6,7 +6,9 @@ pub const REQUEST_BYTES: usize = 16_384;
 pub const RESPONSE_BYTES: usize = 65_536;
 /// The static, server-authored `tools/list` catalog has its own cap (#165);
 /// every other response, including every tool result, stays within `RESPONSE_BYTES`.
-pub const CATALOG_BYTES: usize = 262_144;
+/// 512 KiB (#1725): the tightest probed client line limit, Codex's 8 MiB on
+/// `server/discover`, is 16 times larger.
+pub const CATALOG_BYTES: usize = 524_288;
 pub use crate::json_integer::{SAFE_INTEGER, exact_safe_integer, uint};
 
 /// A frame is complete only after LF. Oversized frames are drained, not retained.

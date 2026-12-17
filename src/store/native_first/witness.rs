@@ -246,6 +246,8 @@ pub(crate) enum OriginalRow {
         id: String,
     },
     Reference(OriginalReference),
+    ProducerReference(sem::ProducerReference),
+    ReferenceRegion(sem::ReferenceRegionProof),
     ReferenceRole {
         reference_id: String,
         ordinal: i64,
@@ -365,14 +367,14 @@ pub(crate) fn original_document_page(
     // Transitions are units too: a document with empty families cannot hide an unbounded scan.
     // A unit reads up to the page's remaining rows of one family with one query per table.
     let mut units = 0;
-    while result.len() < limit && units < limit && cursor.phase < 10 {
+    while result.len() < limit && units < limit && cursor.phase < 11 {
         units += 1;
         let room = limit - result.len();
         association_unit(db, authority, witness, cursor, room, &mut result, reserve)?;
     }
     Ok(OriginalPage {
         rows: result,
-        done: cursor.phase >= 10,
+        done: cursor.phase >= 11,
     })
 }
 
@@ -613,6 +615,20 @@ fn cache_rows(
             row: relationship.clone(),
         });
     }
+    let evidence =
+        crate::store::captured_witness::reference_evidence(db, a.batch_id, &w.document, reserve)?;
+    rows.extend(
+        evidence
+            .references
+            .into_iter()
+            .map(OriginalRow::ProducerReference),
+    );
+    rows.extend(
+        evidence
+            .regions
+            .into_iter()
+            .map(OriginalRow::ReferenceRegion),
+    );
     Ok(rows)
 }
 
@@ -1331,7 +1347,50 @@ fn association_unit(
                 c.after_id = ordinal;
             }
             if fetched < room {
-                next_parent(c, 10);
+                next_parent(c, 9);
+            }
+            Ok(())
+        }
+        9 | 10 => {
+            let reference = c.phase == 9;
+            let sql = if reference {
+                "SELECT rowid,body,provenance_ordinal FROM semantic_producer_references \
+                 WHERE payload_id=?1 AND rowid>?2 ORDER BY rowid LIMIT ?3"
+            } else {
+                "SELECT rowid,body FROM semantic_reference_regions \
+                 WHERE payload_id=?1 AND rowid>?2 ORDER BY rowid LIMIT ?3"
+            };
+            let rows = query_rows(
+                db,
+                sql,
+                params![w.payload(), c.after_id, limit],
+                1,
+                &mut emit,
+                |row| {
+                    let body = row.get_ref(1)?.as_str()?;
+                    let event = if reference {
+                        let mut fact: sem::ProducerReference = serde_json::from_str(body)
+                            .map_err(|_| corrupt("original producer reference"))?;
+                        fact.provenance_id = pid(row.get(2)?)?;
+                        fact.revision_id.clone_from(&a.captured_revision_id);
+                        OriginalRow::ProducerReference(fact)
+                    } else {
+                        let mut region: sem::ReferenceRegionProof = serde_json::from_str(body)
+                            .map_err(|_| corrupt("original reference region"))?;
+                        region.revision_id.clone_from(&a.captured_revision_id);
+                        OriginalRow::ReferenceRegion(region)
+                    };
+                    Ok((row.get::<_, i64>(0)?, event))
+                },
+            )?;
+            let fetched = rows.len();
+            for (id, row) in rows {
+                c.after_id = id;
+                emit.push(row);
+            }
+            if fetched < room {
+                let next = c.phase + 1;
+                next_parent(c, next);
             }
             Ok(())
         }
