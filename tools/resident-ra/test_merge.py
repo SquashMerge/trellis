@@ -65,7 +65,13 @@ class ShardTests(unittest.TestCase):
 
 class MergeTests(unittest.TestCase):
     def setUp(self):
+        # The record predates harness version 4: give it version 4's sidecar checks (#1690).
         self.record = json.loads(RECORD.read_text())
+        self.record["harnessVersion"] = harness.HARNESS_VERSION
+        self.record["driverProtocol"] = 2
+        for corpus in self.record["details"]:
+            corpus["checks"]["finalSidecarBytesEqual"] = True
+            corpus["checks"]["sidecarAloneEqual"] = 0
 
     def failed(self, shards):
         merged, problems = merge.merge(shards, "t")
@@ -142,7 +148,7 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(merged["failures"], ["shard 1: result failed"])
 
     def test_an_unequal_or_missing_full_emission_fails(self):
-        for key in ("fullBytesEqual", "finalFullBytesEqual"):
+        for key in ("fullBytesEqual", "finalFullBytesEqual", "finalSidecarBytesEqual"):
             for broken in (False, None):
                 shards = split(self.record, 2)
                 checks = shards[1]["details"][0]["checks"]

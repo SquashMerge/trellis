@@ -123,6 +123,7 @@ jobs:
             --corpus dispatch=tests/fixtures/scip-rust-analyzer-dispatch/workspace \
             --corpus inheritance=tests/fixtures/scip-rust-analyzer-inheritance/workspace \
             --corpus build-inputs=tests/fixtures/resident-ra/build-inputs:tests/fixtures/resident-ra/build-inputs-steps.json \
+            --corpus expansions=tests/fixtures/resident-ra/expansions:tests/fixtures/resident-ra/expansions-steps.json \
             --corpus scip-rust-analyzer=tests/fixtures/scip-rust-analyzer/workspace \
             --corpus partial-calls=tests/fixtures/scip-rust-analyzer-partial-calls/workspace \
             --corpus producers-rust=tests/fixtures/producers/rust \
