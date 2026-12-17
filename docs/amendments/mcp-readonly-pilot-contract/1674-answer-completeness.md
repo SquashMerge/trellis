@@ -168,6 +168,8 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
   `coverage` tables, architecture answers (`trellis_references`, rules and endpoints, which
   stay `partial:true` by their own contract), and every bound and budget.
 
+*Amended by [#1687: a graph answer's `partial` and `coverageIncomplete` follow its own sites](../contract-v1/1687-graph-partial-scope.md).*
+
 ## What `partial` means, now
 
 The #1637 section says a `partial` tuple's envelope `partial:true` and `coverageIncomplete`

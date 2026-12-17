@@ -503,6 +503,19 @@ test("typed request failures preserve pinned order and no fallback", () => {
   }
 });
 
+// #1687: a partial or failed native tuple could hide a site only in source this checker
+// does not probe, so it refuses the answer rather than assume an empty gap set.
+test("an answer over unmeasured native source is refused, not guessed", () => {
+  for (const state of ["partial", "failed"]) {
+    const s = specimen({ state: "complete" });
+    s.records.coverage[0].state = state;
+    s.records.coverage[0].diagnostic = "unmeasured";
+    assert.throws(() => verify(s, s.authored()), {
+      assertion: "GRAPH.COVERAGE",
+      field: "coverage",
+    });
+  }
+});
 test("failed and omitted r2 keep measured calls as missingEvidence when only r1 call facts exist", () => {
   for (const state of ["failed", "omitted"])
     for (const changed of [false, true]) {
@@ -526,23 +539,14 @@ test("failed and omitted r2 keep measured calls as missingEvidence when only r1 
           row.id !== old.call.provenanceId &&
           row.id !== current.binding.provenanceId,
       );
-      const warning =
-        state === "failed"
-          ? [
-              {
-                code: "coverageIncomplete",
-                provenanceId: null,
-                message: "refresh failed",
-              },
-            ]
-          : [];
+      // #1687: a failed tuple adds no coverageIncomplete; the unbound call is unproven.
       const entry = s.authored({
         edges: [
           s.edge(current, 1, { reason: "missingEvidence", binding: null }),
         ],
         extraCoverage: [s.records.coverage[2]],
         partial: true,
-        warnings: warning,
+        warnings: [],
       });
       assert.equal(verify(s, entry), true);
       assert.equal(entry.answer.result.edges[0].binding, null);
@@ -689,13 +693,9 @@ test("latest prior tuple selects only captured returned declaration proofs; chan
       entry = s.authored({
         extraCoverage: [s.records.coverage[2]],
         proofIds: selected,
-        partial: true,
+        // #1687: the failed tuple alone neither warns nor makes the answer partial.
+        partial: false,
         warnings: [
-          {
-            code: "coverageIncomplete",
-            provenanceId: null,
-            message: "r2 failed",
-          },
           {
             code: "staleEvidence",
             provenanceId: changed ? selected[0] : null,
@@ -721,10 +721,8 @@ test("latest prior tuple selects only captured returned declaration proofs; chan
     older = historical(zero, { revision: "r0" });
   const empty = zero.authored({
     extraCoverage: [zero.records.coverage[2]],
-    partial: true,
-    warnings: [
-      { code: "coverageIncomplete", provenanceId: null, message: "failed" },
-    ],
+    partial: false,
+    warnings: [],
   });
   assert.equal(verify(zero, empty), true);
   assert.equal(
@@ -738,13 +736,12 @@ test("latest prior tuple selects only captured returned declaration proofs; chan
   const entry = s.authored({
     extraCoverage: [s.records.coverage[2]],
     proofIds: [id],
-    partial: true,
+    partial: false,
     warnings: [
-      { code: "coverageIncomplete", provenanceId: null, message: "r1 partial" },
       { code: "staleEvidence", provenanceId: null, message: "possibly stale" },
     ],
   });
-  // Omitted alone is not incomplete, but the selected historical partial row is.
+  // #1687: neither the omitted row nor the selected historical partial row warns.
   assert.equal(verify(s, entry), true);
 });
 test("captured chain rejects relabelled and unlinked historical proofs with precise fields", async (t) => {
@@ -754,9 +751,8 @@ test("captured chain rejects relabelled and unlinked historical proofs with prec
     const entry = s.authored({
       extraCoverage: [s.records.coverage[2]],
       proofIds: [id],
-      partial: true,
+      partial: false,
       warnings: [
-        { code: "coverageIncomplete", provenanceId: null, message: "failed" },
         {
           code: "staleEvidence",
           provenanceId: null,
@@ -1346,26 +1342,16 @@ const callId = occurrenceId({
           ) ||
           Buffer.compare(Buffer.from(a.revisionId), Buffer.from(b.revisionId)),
       );
-    const warnings = [
-      ...(options.state === "failed"
-        ? [
-            {
-              code: "coverageIncomplete",
-              provenanceId: null,
-              message: "refresh failed",
-            },
-          ]
-        : []),
-      ...(options.zero
-        ? []
-        : [
-            {
-              code: "staleEvidence",
-              provenanceId: options.changed ? "r1-proof" : null,
-              message: "historical declaration",
-            },
-          ]),
-    ];
+    // #1687: a failed refresh adds no coverageIncomplete; its call is a missingEvidence site.
+    const warnings = options.zero
+      ? []
+      : [
+          {
+            code: "staleEvidence",
+            provenanceId: options.changed ? "r1-proof" : null,
+            message: "historical declaration",
+          },
+        ];
     const answer = {
       id: `${options.state}-${options.changed ? "changed" : "same"}-${options.zero ? "zero" : "fact"}`,
       attemptedRequest: request,
@@ -1480,26 +1466,16 @@ test("captured current binding: selected complete/partial self-call and failed l
           ) ||
           Buffer.compare(Buffer.from(a.revisionId), Buffer.from(b.revisionId)),
       );
-    const warnings = [
-      ...(state === "complete"
-        ? []
-        : [
-            {
-              code: "coverageIncomplete",
-              provenanceId: null,
-              message: "selected coverage incomplete",
-            },
-          ]),
-      ...(usable
-        ? []
-        : [
-            {
-              code: "staleEvidence",
-              provenanceId: null,
-              message: "historical declaration",
-            },
-          ]),
-    ];
+    // #1687: the semantic tuple's state adds no coverageIncomplete.
+    const warnings = usable
+      ? []
+      : [
+          {
+            code: "staleEvidence",
+            provenanceId: null,
+            message: "historical declaration",
+          },
+        ];
     const edge = {
       call,
       callSiteCount: 1,
@@ -1524,7 +1500,7 @@ test("captured current binding: selected complete/partial self-call and failed l
           hints: [],
           coverage,
           provenance,
-          partial: !usable || state === "partial",
+          partial: !usable,
           truncated: false,
           warnings,
         },
@@ -1768,13 +1744,8 @@ test("selected partial unsupported non-exact call stays diagnostic-only without 
         provenance,
         partial: true,
         truncated: false,
-        warnings: [
-          {
-            code: "coverageIncomplete",
-            provenanceId: null,
-            message: "call role unavailable",
-          },
-        ],
+        // #1687: the unsupported call role is the unproven missingEvidence site, not a warning.
+        warnings: [],
       },
     },
   };
@@ -1952,9 +1923,8 @@ test("historical tuple and fact selection exclude foreign producer, document, an
   const e = s.authored({
     extraCoverage: [s.records.coverage[2]],
     proofIds: [selected],
-    partial: true,
+    partial: false,
     warnings: [
-      { code: "coverageIncomplete", provenanceId: null, message: "r2 failed" },
       { code: "staleEvidence", provenanceId: null, message: "historical" },
     ],
   });
@@ -1977,7 +1947,6 @@ test("graph assembly controls reject old occurrence, promoted and foreign facts,
       proofIds: [proof],
       partial: true,
       warnings: [
-        { code: "coverageIncomplete", provenanceId: null, message: "failed" },
         {
           code: "staleEvidence",
           provenanceId: null,
@@ -1998,10 +1967,8 @@ test("graph assembly controls reject old occurrence, promoted and foreign facts,
       old = historical(s, { revision: "r0" }),
       entry = s.authored({
         extraCoverage: [s.records.coverage[2]],
-        partial: true,
-        warnings: [
-          { code: "coverageIncomplete", provenanceId: null, message: "failed" },
-        ],
+        partial: false,
+        warnings: [],
       });
     return { loaded: s.loaded, records: s.records, entry, old };
   };

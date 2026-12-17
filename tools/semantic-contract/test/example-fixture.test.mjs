@@ -412,10 +412,9 @@ test("authored graph answers select latest declaration proofs, never old occurre
       ["native", "r2", "complete"],
     ],
   );
-  assert.equal(
-    result("history-other-producer").warnings[0].code,
-    "coverageIncomplete",
-  );
+  // #1687: a failed semantic tuple alone adds no coverageIncomplete and no partial.
+  assert.deepEqual(result("history-other-producer").warnings, []);
+  assert.equal(result("history-other-producer").partial, false);
   for (const id of [
     "old-call",
     "old-reference",
