@@ -3,7 +3,7 @@
 - **Issue:** [#1688](https://github.com/SquashMerge/trellis/issues/1688)
 - **Owner ruling:** on 2026-12-17 the owner accepted all eight recommendations of the [design review on PR #1730](https://github.com/SquashMerge/trellis/pull/1730#issuecomment-7796446778), and asked that each gap say why it is partial as a stable cause code, so that the largest causes can be counted and closed next. A second ruling the same day, to reduce false partials, keeps a structural proof as the fallback for a binding that is not fresh. A later ruling the same day rejected excluding unresolved sites in M's own files (see the rejected alternative below)
 - **Date:** 2026-12-17
-- **Ratification:** proposed, for ratification by the supervisor under the owner's 2026-12-17 ruling
+- **Ratification:** Ratified by the supervisor on 2026-12-17 under the owner's amendment-ratification delegation (2026-11-08). It implements the owner's 2026-12-17 rulings on #1688: all eight answers recommended in Prime's design review were accepted; the strict structural fallback was accepted; excluding unresolved sites in M's own files was dropped (Prime's two-pin counterexample). Prime's source review cleared it (issuecomment-7817547835).
 - **Amends:** [Architecture references and reviewed rules (#129)](../../mcp-readonly-pilot-contract.md#architecture-references-and-reviewed-rules-129), [#775 references group by directory or package](../../mcp-readonly-pilot-contract.md#amendment-775-references-group-by-directory-or-package), [References data](../../rules.md#references-data), [#1584 metadata](1584-explore.md#exact-metadata-and-closure), [#1674 labels](1674-answer-completeness.md#labels)
 
 `toolVersion` is **70** (previously 69, #1684 by #1721), the merge batch's value.
