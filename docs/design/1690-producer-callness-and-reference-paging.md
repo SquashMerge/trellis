@@ -1,79 +1,148 @@
 # Design: resident rust-analyzer call-ness and reference paging (#1690)
 
-**Status: proposed design for epic 40 phase 2, for supervisor review and owner answers.**
+**Status: proposed design for epic 40 phase 2.** Revised after two reviews:
+- Prime's design review of #1728
+  ([comment](https://github.com/SquashMerge/trellis/pull/1728#issuecomment-7793704141)).
+- The owner's rulings of 2026-12-16 and 2026-12-17, recorded
+  [below](#owner-rulings-on-this-design-2026-12-1617).
+
 No product code is in this change. It builds on #1684 phase 1
-([design](1684-producer-evidence-in-native-gaps.md), merged in #1721) and lists the contract
-amendments each slice will propose. It does not write them yet.
+([design](1684-producer-evidence-in-native-gaps.md), merged in #1721). It lists the contract
+amendments each slice will propose, but does not write them yet.
 
 ## The rulings this design implements
 
-- **#1684 owner rulings (2026-12-13)**, recorded on
-  [#1684](https://github.com/SquashMerge/trellis/issues/1684):
-  - (0) Producer evidence is first-class. Nothing that validates and resolves is dropped.
-  - (1) A macro- or annotation-generated tree binds to one anchor: the trigger's recorded
-    native gap in the same document version. Real source ranges keep their range;
-    generated ones carry the anchor range and an origin marker.
-  - (2) Every record states what the producer proved: a call where its data identifies
-    one, otherwise a reference.
-  - (3) Source-less generated output is included with origin `generated`,
-    `definitionBody` or `source`.
-  - Naming addendum: no "gap" on public surfaces.
-- **#1690 scope (owner, 2026-12-13).** Extend the in-tree resident driver
-  (`drivers/rust-analyzer`, #1419) to emit call-ness, expansion origin, triggers and
-  generated members. It is bounded and versioned and follows #1419's pin and release flow.
-- **Reference paging (owner, 2026-12-14)**, in
-  [this comment on #1690](https://github.com/SquashMerge/trellis/issues/1690). Phase 1
-  returns references in `trellis_incoming_calls`, `trellis_outgoing_calls` and
-  `trellis_call_graph` as a bounded sample with no continuation. Phase 2 adds a
-  continuation to those tools. Explore already pages them.
+### #1684 owner rulings (2026-12-13)
+
+These are recorded on [#1684](https://github.com/SquashMerge/trellis/issues/1684).
+
+- **(0)** Producer evidence is first-class. Nothing that validates and resolves is dropped.
+- **(1)** A macro- or annotation-generated tree binds to one anchor: the trigger's recorded
+  native gap in the same document version. Real source ranges keep their range. Generated
+  ones carry the anchor range and an origin marker.
+- **(2)** Every record states what the producer proved: a call where its data identifies
+  one, otherwise a reference.
+- **(3)** Source-less generated output is included, with origin `generated`,
+  `definitionBody` or `source`.
+- **Naming addendum:** no "gap" on public surfaces.
+
+### #1690 scope (owner, 2026-12-13)
+
+Extend the in-tree resident driver (`drivers/rust-analyzer`, #1419) to emit:
+- call-ness;
+- expansion origin;
+- triggers;
+- generated members.
+
+The extension is bounded and versioned, and follows #1419's pin and release flow.
+
+### Reference paging (owner, 2026-12-14)
+
+Recorded in [this comment on #1690](https://github.com/SquashMerge/trellis/issues/1690).
+
+Phase 1 returns references in `trellis_incoming_calls`, `trellis_outgoing_calls` and
+`trellis_call_graph` as a bounded sample with no continuation. Phase 2 adds a continuation.
+Explore already pages them.
+
+### Owner rulings on this design (2026-12-16/17)
+
+Relayed by the supervisor for #1728.
+
+1. **Phase 2 follows the recommendations, as Prime's notes amend them.** The owner's answer
+   to all eight questions of the first draft is "accept recommendations", with these
+   amendments from Prime:
+
+   | Question | Answer |
+   |---|---|
+   | (1) Traversal | No traversal of producer calls in the MCP or browser graph. |
+   | (2) Generated members | Not findable, and native calls are not bound to them. |
+   | (3) Graph continuation | A pinned per-subject standalone handoff (D4), not a graph offset. |
+   | (4) Primary range of a generated row | The ratified anchor range. The narrower trigger range is kept separately. A definition-site display is deferred. |
+   | (5) Origin values | Ruling 3's three values under `expansion`, with the trigger kind kept separately. A "macro argument" is `source`. |
+   | (6) Invalid sidecar | CLI fallback, routed as B2 describes. |
+   | (7) Call coverage | Call coverage only with a positive coverage proof (C5), for explicitly scoped reads. Native traversal, counts and labels stay distinct. |
+   | (8) Offsets and limits | Both count kept stream rows across all segments. |
+
+   Fallback and row limits stay as designed.
+2. **A measurement slice in phase 2.** Measure whether traversing producer calls as tagged
+   edges would blow up graph deadlines. This is data collection only; there is no product
+   traversal. See [slice 7](#slice-plan).
+3. **Owner principle:** "We should be expanding to producer evidence; it's better than native
+   evidence." Phase 3 includes the full producer evidence. See the
+   [Phase 3 plan](#phase-3-plan-the-full-producer-evidence).
 
 ## What exists today
 
-**The driver.** `drivers/rust-analyzer` is its own Cargo workspace on `ra_ap_*` 0.0.346.
-It speaks NDJSON protocol `v: 1` and writes one SCIP index to `out/<id>.scip` (`write_output`
-in `src/main.rs`). The qualification harness (`tools/resident-ra/harness.py`) requires two
-things:
-- a full emission byte-identical to `rust-analyzer scip .`;
-- every re-emitted document equal to the CLI's output, by bytes or admitted evidence.
+### The driver
+
+`drivers/rust-analyzer` is its own Cargo workspace on `ra_ap_*` 0.0.346.
+
+- It speaks NDJSON protocol `v: 1`.
+- It writes one SCIP index to `out/<id>.scip`, in `write_output` in `src/main.rs`.
+- The qualification harness (`tools/resident-ra/harness.py`) requires:
+  - a full emission byte-identical to `rust-analyzer scip .`;
+  - every re-emitted document equal to the CLI's, by bytes or else by admitted evidence.
 
 `emit.rs` is the CLI's loop over `StaticIndex::compute_only`. For each source token,
-`StaticIndex` uses `descend_into_macros_exact` to find definitions. So every SCIP occurrence
-has a real source range, and the expanded syntax that decided its definition is thrown away.
+`StaticIndex` uses `descend_into_macros_exact` to find its definitions. So every SCIP
+occurrence has a real source range, and the expanded syntax that decided its definition is
+discarded.
 
-**The Trellis side of the protocol.** It is `src/producer/resident_use.rs`:
+### The Trellis side of the protocol
+
+`src/producer/resident_use.rs` handles the protocol:
 - `RawReply` is `deny_unknown_fields`.
 - `output_path` returns `out/{id}.scip`.
 - `check_documents` checks the echoed document hashes.
 
-`run.rs` `drive()` bounds the file to 256 MiB, moves it into `<run>/out` and hands it on.
-`batch::write_batch` names it in `batch/descriptor.json` as the run's only `ArtifactEntry`.
-The descriptor is `FORMAT_VERSION` 1, `deny_unknown_fields`, and every entry is decoded as
-SCIP. No producer emits anything beyond SCIP today. #1545's relationships travel inside SCIP.
+`run.rs` `drive()` then takes these steps:
+1. It bounds the file to 256 MiB.
+2. It checks the echo.
+3. It moves the file into `<run>/out`.
+4. It returns `Driven::Produced`.
 
-**Admission.** `semantic_import/join.rs` `join_occurrence` runs these steps:
+The nested-root path is in `run_nested.rs`. An error before step 4 becomes `Used::Fallback`,
+and the run uses its batch command, the CLI. After `Used::Produced`, the run calls `publish`,
+which writes the batch and enqueues the import. **Staged admission (`artifact_pass`) runs
+later, inside the import.**
+
+`batch::write_batch` names the artifact as the only `ArtifactEntry` in
+`batch/descriptor.json`. The descriptor is `FORMAT_VERSION` 1 and `deny_unknown_fields`.
+Every entry is decoded as SCIP.
+
+### Admission
+
+`semantic_import/join.rs` `join_occurrence` does the following:
 1. It tries the exact native reference join.
-2. Otherwise, for a non-definition, `store.reference_gap` asks whether the span is
-   contained in one recorded `reference` gap.
-3. If it is, `classify_producer_use` yields `ProducerUse::Reference` or a typed
+2. Otherwise, for a non-definition, `store.reference_gap` asks whether the occurrence lies in
+   one recorded `reference` gap.
+3. If it does, `classify_producer_use` yields `ProducerUse::Reference` or a typed
    `ReferenceSkip`.
-4. `join_call` binds a semantic `CallBinding` only to a native `Call` at an exact callee span.
+4. `join_call` binds a semantic `CallBinding` only to a native `Call`, at an exact callee
+   span.
 
-The native `Call` record (contract-v1, measured anchor joins) has these fields: an
-`occ:v2` ID, a required executable-container owner, an ordinal, the invocation range and an
-optional callee range. A `CallBinding.callId` exists only for an exact compatible join.
+The native `Call` record (contract-v1, measured anchor joins) has an `occ:v2` ID, a required
+executable-container owner, an ordinal and an invocation range. `CallBinding.callId` exists
+only for an exact compatible join.
 
-**Reads.** `store/mcp_read.rs` `read_producer_references` reads every matching row. The
-order is:
-- callers: role, proximity, path, language, span, target;
-- callees: SQL order.
+In the current tree-sitter grammar, `#[derive(Debug)]` (0..16) and the `pub struct Point;`
+it annotates (17..34) are **sibling** nodes. `extract.rs` stores a declaration's own node
+range. So an attribute gap is never inside the annotated declaration's range.
 
-`mcp/projection.rs` `with_references` fits the longest prefix after native rows, under the
-reservation from `fits_with_reference_reservation`. #1700's `offset` pages native calls
-only. Every page repeats the same reference sample (`readers.rs` reads it in full on every
-page). Explore (`explore/project.rs`) pages one flat stream, native rows then reference
-rows. The call graph has no continuation.
+### Reads
 
-**Constants on main:**
+- **Producer references.** `store/mcp_read.rs` `read_producer_references` reads every
+  matching row and sorts them all. Callers are ordered by role and proximity first, then
+  path, language, span and target.
+- **Fitting.** `mcp/projection.rs` `with_references` fits the longest prefix that fits after
+  the native rows, under a reservation.
+- **Standalone paging.** #1700's `offset` pages native calls only. Every page repeats the
+  same reference sample.
+- **Explore** pages one flat stream: native rows, then reference rows.
+- **Call graph.** It has no continuation. Under #1701, its expansion stops on a soft
+  wall-clock budget.
+
+### Constants on main
 
 | Constant | Value |
 |---|---|
@@ -81,604 +150,848 @@ rows. The call graph has no continuation.
 | `DATABASE_SCHEMA_VERSION` | 55 |
 | `RESPONSE_BYTES` | 65,536 |
 | `REQUEST_BYTES` | 16,384 |
-| Production occurrence lookup limit | 100,000,000 steps, which phase 1's host measurement exceeded before it indexed gaps |
+| Occurrence lookup limit | 100,000,000 steps (phase 1 exceeded it until gaps were indexed) |
 
 ## Part A: what the driver emits
 
 ### A1. Where the data comes from in rust-analyzer
 
-The driver adds one pass, `extend.rs`, after `emit` for each document it emits. `emit.rs`
-stays the CLI's code, so the SCIP bytes, and the harness's byte equality, do not change.
-The pass uses only public `hir`/`ide_db` 0.0.346 APIs. The builder confirms each name
-against the pinned sources; the vendored patch stays the one `compute_only` hunk.
+The driver adds one pass, `extend.rs`, after `emit` for each document it emits.
 
-| Datum | How the pass gets it |
-|---|---|
-| **Trigger.** The source-level invocation, attribute or derive whose expansion produced the token. | Walk the document's `ast::MacroCall`s, items for which `Semantics::is_attr_macro_call` is true, and ADTs for which `is_derive_annotated` is true. For an expanded token, `hir_file_for(parent)` gives its macro file. Follow the `MacroCallLoc` chain to the outermost call whose `ast_id` is in this document. Its kind (`FnLike`, `Attr` or `Derive`) and the original call range of its invocation, attribute or derive path are the trigger. |
-| **Expanded tokens.** | Use the sema expansion calls `expand_macro_call`, `expand_attr_macro` and `expand_derive_macro`. Recurse into nested calls in the expansion up to the existing `MAX_EXPANSION_DEPTH` (16). |
-| **Origin of an expanded token.** | `source`: the token maps exactly (`descend_into_macros_exact` from a source token, or exact upmapping) to a source token inside the trigger in this document; that token is already a SCIP occurrence. `definitionBody`: its span is anchored in a `macro_rules!` or `macro` definition (the span anchor's AST node is the definition, not the call). `generated`: anything else, such as proc-macro `call_site` or `mixed_site` spans and built-in derive output. |
-| **Call-ness**, on the expanded token. | The token is a `NameRef` and is one of: the final segment of the path that is a `CallExpr`'s callee expression (`f()`, `m::f()`, `T::f()`); a `MethodCallExpr`'s name (`x.f()`). This is the same syntactic rule native Rust measurement uses for `call_expression`, so tuple-struct and variant constructors count, as they do natively. A macro invocation is never a call. |
-| **Target.** | `IdentClass::classify_token(...).definitions()`, as `StaticIndex` does. A non-local target uses the moniker formatter in `emit.rs`. A local uses the symbol of the SCIP definition occurrence at the local's definition range in this document. With no such occurrence the record is left out and counted as `unresolvedLocal`. |
-| **Generated member.** An item or associated item defined in an expansion whose name token has no exact source projection. | Walk the expansion's items: `ast::Fn`, `Const`, `TypeAlias`, `Impl` items and so on. Record the moniker symbol, kind (`def_to_kind`), display name, trigger and parent symbol: the `impl` self type, or the annotated item. A name that maps to source is already a SCIP definition, so it is not a generated member. |
-| **Expansion status**, per trigger. | `complete`, or one of `expandError` (the `ExpandResult` carries an error), `depthLimit` or `capped`. Only `complete` triggers can give coverage (C5). |
+- `emit.rs` stays the CLI's code, so the SCIP bytes, and the harness's byte equality, do not
+  change.
+- The pass uses only public `hir`/`ide_db` 0.0.346 APIs. The builder confirms each name
+  against the pinned sources.
+- The vendored patch stays the single `compute_only` hunk.
 
-A source token can descend into several expanded tokens, for example a macro argument used
-twice. Its annotation is a call when any exact descent with the same definition is in call
-position. A call is also a reference.
+**Trigger inventory.** Every source-level macro invocation, attribute-macro item and derive in
+the document.
+- *Found by:* walking the document's `ast::MacroCall`s, the items where
+  `Semantics::is_attr_macro_call` holds, and the ADTs where `is_derive_annotated` holds.
+- *Recorded:* **every** trigger, including one with nothing to report. For each: its kind
+  (`FnLike`, `Attr` or `Derive`); the original range of the invocation, attribute or derive
+  path; the macro's symbol; and, for an attribute or derive, the **annotated item's name
+  range**, which is the item's own SCIP definition occurrence.
 
-The pass annotates only occurrences that descend into an expansion. Native measurement
-already decides call-ness outside macros. This keeps the sidecar proportional to the macro
-regions, not to the 935,636 occurrences of this checkout's capture.
+**Expanded tokens.**
+- *Found by:* `expand_macro_call`, `expand_attr_macro` and `expand_derive_macro`.
+- *Nested calls* are followed up to the existing `MAX_EXPANSION_DEPTH` (16).
+- *Ownership:* a token belongs to the outermost source-level trigger of its `MacroCallLoc`
+  chain.
 
-### A2. Protocol v2 and the sidecar file
+**Origin of an expanded token:**
+- `source`: the token maps exactly to a source token inside the trigger in this document,
+  through `descend_into_macros_exact` or exact upmapping. That token is already a SCIP
+  occurrence.
+- `definitionBody`: its span is anchored in a `macro_rules!` or `macro` definition.
+- `generated`: anything else, such as proc-macro `call_site` or `mixed_site` spans and
+  built-in derive output.
 
-- **The request.** `PROTOCOL` becomes 2. A request names a second output, `"expansions":
-  "out/<id>.rax.json"`, validated like `output` (same stem, fixed suffix).
-- **The reply.** `ready` adds `"expansions": 1`, the sidecar format version. `done` (full
-  and delta) adds `"expansions": {"bytes": N, "sha256": "<hex>"}` for the file it wrote.
-  Trellis adds these fields to `RawReply` and `Reply` on purpose, since the parser rejects
-  unknown fields.
-- **One protocol.** A v1 driver cannot answer a v2 request. With no backward compatibility,
-  Trellis speaks only v2 to the rust-analyzer driver. The Pyrefly, TypeScript and Java
-  drivers keep v1. A driver that does not answer v2 is unqualified: the existing pin check
-  already fails on its hash.
+**Call-ness**, decided on the expanded token: a `NameRef` that is the final segment of a
+`CallExpr`'s callee path, or a `MethodCallExpr`'s name. This is the syntactic rule native Rust
+measurement uses for `call_expression`, so constructors count, as they do natively. A macro
+invocation is never a call.
 
-The sidecar is one canonical JSON document. Key order is fixed and the format is closed
-(`deny_unknown_fields` on the Trellis side):
+**Target.**
+- *Found by:* `IdentClass::classify_token(...).definitions()`, as in `StaticIndex`.
+- *A non-local target* uses `emit.rs`'s moniker formatter.
+- *A local target* uses the symbol of the SCIP definition occurrence at the local's
+  definition range in this document. When there is no such occurrence, the token is counted
+  as `unresolvedLocal` on its trigger.
+
+**Generated member.** An item or associated item defined in an expansion whose name has no
+exact source projection.
+- *Recorded:* its moniker symbol, kind, display name, trigger and parent symbol.
+- *Excluded:* a member whose name maps to source is already a SCIP definition, so it is not
+  recorded as generated.
+
+**Trigger accounting.** Each trigger records:
+- its expansion status: `complete`, `expandError`, `depthLimit` or `capped`;
+- `descended`: how many of this document's SCIP occurrences inside the trigger descend into
+  its expansion;
+- the counts of its `uses`, `generated`, `members` and `unresolvedLocal` records.
+
+C5 needs these counts to give positive coverage credit.
+
+A source token can descend into several expanded tokens. Its annotation is a call when any
+exact descent with the same definition is in call position. The pass annotates only
+occurrences that descend into an expansion. Native measurement already decides call-ness
+outside macros, and this keeps the sidecar proportional to macro regions rather than to the
+935,636 occurrences in this checkout's capture.
+
+### A2. Protocol 2 and the sidecar file
+
+`PROTOCOL` becomes 2. The protocol changes are:
+- **Request:** names a second output, `"expansions": "out/<id>.rax.json"`, validated like
+  `output`.
+- **`ready`:** adds `"expansions": 1`, the sidecar format version.
+- **`done`** (full and delta): adds `"expansions": {"bytes": N, "sha256": "<hex>"}`.
+
+Trellis adds these fields to `RawReply` and `Reply` explicitly. Activation is covered in D5.
+
+The sidecar is one canonical JSON document, closed on the Trellis side:
 
 ```json
 {"v":1,"documents":[{
   "path":"src/x.rs","sha256":"<document text hash, as echoed>",
   "status":"complete",
-  "triggers":[{"kind":"fnLike","range":[l,c,l,c],"macro":"<scip symbol|null>","expansion":"complete"}],
+  "triggers":[{"kind":"derive","range":[l,c,l,c],"macro":"<scip symbol|null>",
+               "annotated":[l,c,l,c],"expansion":"complete",
+               "descended":3,"uses":3,"generated":2,"members":1,"unresolvedLocal":0}],
   "uses":[{"occurrence":17,"range":[l,c,l,c],"call":true,"origin":"source","trigger":0}],
   "generated":[{"symbol":"<scip symbol>","call":false,"origin":"generated","trigger":0}],
-  "members":[{"symbol":"<scip symbol>","kind":"Method","displayName":"clone","parent":"<scip symbol>","trigger":1}],
-  "counts":{"unresolvedLocal":0}
+  "members":[{"symbol":"<scip symbol>","kind":"Method","displayName":"fmt","parent":"<scip symbol>","trigger":0}]
 }]}
 ```
 
 - **`uses`** annotate an existing SCIP occurrence. `occurrence` is its index in that SCIP
-  document's `occurrences`, and the occurrence's `range` is echoed so that drift is caught.
-- **`generated`** are uses with no source projection (`definitionBody` or `generated`). The
-  driver merges duplicates within one trigger: one record per `(trigger, symbol, origin)`,
-  with `call` true when any merged token is a call.
-- Ranges use SCIP's encoding (UTF-8 code units from line start), so Trellis converts them
-  with the same code as the SCIP occurrences they sit beside.
-- **Per-document `status`** is `complete` or `capped:<bound>`. A capped document carries no
-  `triggers`, `uses`, `generated` or `members`, never a partial list.
+  document, and its `range` is echoed back.
+- **`generated`** records have no source projection. There is one per
+  `(trigger, symbol, origin)`. `call` is true when any token merged into the record is a
+  call.
+- **Ranges** use SCIP's encoding.
+- **Per-document `status`** is either `complete` or `capped:<bound>`. A capped document
+  carries no records and no inventory.
 
 ### A3. Bounds, determinism and deltas
 
-**Driver bounds** (constants in `extend.rs`). The cap reason is recorded rather than
-failing the emission:
+The driver bounds below are constants. Hitting one records a reason; it never fails the
+emission.
 
 | Bound | Value | Over it |
 |---|---|---|
-| Expansion depth | 16 (existing) | `depthLimit` on that trigger |
-| Triggers per document | 10,000 | document `capped:triggers` |
-| Expanded tokens walked per document | 1,000,000 | document `capped:tokens` |
-| `generated` records per document | 50,000 | document `capped:generated` |
-| `members` per document | 10,000 | document `capped:members` |
-| `uses` per document | the SCIP document's occurrence count | (impossible; an internal error) |
+| Expansion depth | 16 (existing) | That trigger's `expansion` is `depthLimit` |
+| Triggers per document | 10,000 | The document is `capped:triggers` |
+| Expanded tokens walked per document | 1,000,000 | The document is `capped:tokens` |
+| `generated` records per document | 50,000 | The document is `capped:generated` |
+| `members` per document | 10,000 | The document is `capped:members` |
 
-**Determinism.** Records are sorted:
-- `uses` by occurrence index;
-- `triggers` by range;
-- `generated` and `members` by `(trigger, symbol, origin)`.
-
-The same analysis gives the same bytes.
+**Determinism.** Triggers sort by range, `uses` by occurrence index, and `generated` and
+`members` by `(trigger, symbol, origin)`. The same analysis gives the same bytes.
 
 **Deltas.** A delta's sidecar holds exactly the documents in `emitted`. The #1419 dependents
-rule already escalates any step whose expansions could change outside the edited bodies:
-- `macro_rules!` bodies are not eligible bodies, so editing one is a shape change;
+rule escalates when expansions could change outside the edited bodies:
+- `macro_rules!` bodies are not eligible bodies;
 - a changed body whose macro calls expand to an item escalates;
-- proc-macro inputs `reload`.
+- proc-macro inputs answer `reload`.
 
-So a document's sidecar, like its SCIP, depends only on what that rule bounds. The harness
-(A4) checks this rather than assuming it.
+The harness (A4) **tests** this closure rather than assuming it.
 
 ### A4. Release, pin and qualification
 
-The driver's source hash changes, so the #1419 flow runs again:
+The driver's source hash changes, so #1419's flow runs again:
 1. A new `ra-driver-<12 hex>` tag and release for the three targets.
 2. `harness.py` at **harness version 4** on macOS.
-3. The `rust-analyzer-driver-qualify.yml` shards for each Linux target.
-4. A pin PR records `driverSourceSha256` and the per-target `driverSha256` in the hardware
-   profile.
+3. The Linux qualify shards.
+4. A pin PR. Its activation is covered in D5.
 
-The unit test that compares `driverSourceSha256` with the checked-in sources already forces
-the pin to ship with the driver change.
+The CLI byte oracle stays the primary oracle. It still runs over the real producer handoff:
+full emission, each document emitted alone, edit steps, nested roots and delta inputs. The
+sidecar checks are additional oracles:
 
-Harness v4 adds sidecar checks to every existing check:
-- the full sidecar is byte-identical at the start and the end;
-- each document emitted alone gives the same sidecar entry as in the full run;
-- after each edit step, every re-emitted document's entry equals that document's entry in
-  a fresh full emission of the edited tree, and every inherited document's entry equals its
-  entry at the base.
+- **Full emission:** the full sidecar is byte-identical at the start and at the end.
+- **Alone:** a document emitted alone has the same sidecar entry as in the full run.
+- **Edit steps:**
+  - Each **re-emitted** document's entry equals its entry in a *fresh full emission of the
+    edited tree*.
+  - Each **inherited** document's entry equals its base entry, and also its entry in that
+    fresh full emission. Comparing an inherited entry only with the base would prove
+    nothing.
+- **A sidecar-only change:** the step plan includes edits that leave a document's SCIP bytes
+  identical while its sidecar entry changes. One example is a `macro_rules!` body edit that
+  turns a call into a non-call. The driver must re-emit or escalate.
 
-The sidecar has no CLI counterpart, so it is compared with the driver's own full emission.
-SCIP equality with the CLI is unchanged. A failure here keeps the target unpinned, and the
-target keeps `rust-analyzer scip`.
+A failure keeps the target unpinned. That target then keeps `rust-analyzer scip`.
 
 ## Part B: transport, validation and storage in Trellis
 
 ### B1. Transport
 
-`drive()` bounds `out/<id>.rax.json` as it does the SCIP file. Its bound is
-`limits.extension_bytes`, 128 MiB, half the artifact bound. It checks the echoed byte count
-and SHA-256, and moves the file into `<run>/out` beside `index.scip`.
+`drive()` bounds `out/<id>.rax.json` by `limits.extension_bytes` (128 MiB). It checks the
+echoed byte count and SHA-256, and moves the file beside `index.scip`.
 
-The batch descriptor goes to `FORMAT_VERSION` 2 and adds:
+The descriptor gains an optional, closed field. It is absent when there is no sidecar:
 
 ```json
 "extensions": [{"artifactOrdinal": 0, "kind": "rustAnalyzerExpansions", "version": 1,
                 "relativePath": "...", "byteLength": N, "sha256": "..."}]
 ```
 
-`check_artifacts` keeps treating `artifacts` as SCIP. `extensions` is a separate,
-closed list, at most one per artifact. The nested-root concatenation (#1636) concatenates
-sidecars as it does SCIP documents. Paths are already disjoint, and a duplicate path is the
-existing typed failure.
+- `artifacts` stays SCIP-only, with at most one extension per artifact.
+- Every existing descriptor stays valid, and means "no extensions". So the descriptor's
+  `FORMAT_VERSION` can stay 1. This avoids a #632 re-import wave: retained inputs, pending
+  queue rows and owner-supplied descriptors all keep importing as phase 1.
 
-There is no sidecar for a CLI run, an owner pickup or another producer. Those batches admit
-exactly as in phase 1.
+If the supervisor prefers a format 2, #632 governs instead:
+- A retained format-1 descriptor fails check 1 and counts as a missing input. Its slot is
+  cleared, and its `needsReimport` row stays until a validated publication.
+- A queued request on a format-1 descriptor ends terminal with the typed reason
+  `producer_output_invalid: descriptor format`. A terminal row never moves back, and the
+  durable queue row is not reclassified as disposable.
+- An owner-supplied format-1 descriptor is refused with the same typed reason.
 
-### B2. Authentication and validation
+For nested roots (#1636), each part's sidecar is concatenated into the snapshot sidecar, as
+its SCIP documents are. A CLI run, an owner pickup and other producers carry no extension;
+they admit exactly as in phase 1.
 
-`artifact_pass` copies the sidecar with the same length and hash checks. It then decodes it
-after its SCIP artifact, under the same `AuthenticatedArtifact`. Validation is
-all-or-nothing per sidecar.
+### B2. Validation, fallback routing and authentication
 
-**What validation checks:**
-- The JSON is closed and fits the bounds above.
-- Every `path` is a document in the paired SCIP artifact, and its `sha256` equals the
-  captured document hash.
-- Each `uses[i].occurrence` indexes that document's occurrences, its `range` equals the
-  occurrence's range, and the occurrence is not a definition.
-- Every range is valid, nonempty and lies on UTF-8 scalar boundaries in that document
-  version, under the existing #652 and position rules.
-- A `source` use's range lies inside its trigger's range.
-- Every `trigger` index resolves.
-- `kind`, `origin` and `expansion` values come from the closed sets.
-- A capped document carries no records.
+One bounded validator, `expansions::validate(paired_scip, sidecar, echoed, budget)`, checks
+the exact paired bytes. It runs at two points.
 
-**What a failure does.** An invalid sidecar is a typed `producer_extension_invalid` failure
-of the resident use. The run's existing resident fallback then takes over (`resident:
-failed (...)`, then the CLI run), so the published evidence is phase 1's. It is never a
-partial extension. A valid sidecar on a batch whose SCIP is invalid fails with the SCIP, as
-today.
+**1. Before the resident attempt is accepted.** In `drive()`, it runs after
+`check_documents` and before `Driven::Produced`. In `run_nested.rs`, it runs for each part
+after that part's `check_documents`, so the whole nested resident attempt is accepted or
+rejected together.
+- A failure returns the typed resident error `extension_invalid`.
+- `use_resident` maps that to `Used::Fallback("resident: extensions invalid (...)")`, and the
+  run runs its batch command, the CLI, **once**.
+- The handoff directory is cleaned first, as for any fallback. No pending request ever names
+  the rejected inputs.
+- Stale, cancelled, storage, `stateMismatch` and unknown-request results keep their existing
+  paths.
 
-**Proof identity.** Each record becomes a raw claim with its own `factDigest` and
-`capturedProofId`, under the existing `trellis.semantic-fact.v1` and
-`trellis.capture-proof.v1` domains. The `semantic_raw_proofs.record_kind` CHECK gains
-`useExtension`, `generatedUse` and `generatedMember`.
+**2. In staged admission (`artifact_pass`), before publication.** This is the authoritative
+check, on the authenticated copied bytes.
+- A failure here is an ordinary typed import failure, `producer_output_invalid`.
+- Publication is atomic, so the prior generation stays selected.
+- There is no fallback at this point, because the import is already enqueued.
 
-A `useExtension` claim names the occurrence claim it annotates by that claim's
-`capturedProofId`. The pair (occurrence claim, extension claim) is the proof of a producer
-call. Phase 1 binds a producer reference to one occurrence claim; a producer call binds to
-both claims. The **Proof closure** rule in C1 covers it.
+The validator checks:
+- **Format and size.** The JSON is closed and within the A3 bounds and `extension_bytes`.
+- **Document coverage.** Every emitted SCIP document has exactly one entry. No entry names a
+  document outside the artifact, and no path repeats. Each `sha256` equals the echoed or
+  captured hash.
+- **Annotations.** Every `uses[i].occurrence` indexes that document's occurrences and points
+  at a non-definition, and its echoed range equals the occurrence's.
+- **No duplicates.** No `(document, occurrence)` key, trigger, or
+  `(trigger, symbol, origin)` generated key appears twice.
+- **Ranges.** Every range is nonempty, on scalar boundaries, and valid in that document
+  version, per #652 and the position rules. A `source` use lies inside its trigger.
+- **Consistency.** Every index resolves, and every value comes from its closed set. Each
+  trigger's counts equal its records. A capped document has no records.
+- **Budget.** Aggregate bytes, rows and live memory are charged to the run's existing
+  `BatchLimits` accounting. That accounting covers every artifact, every nested part, and,
+  for a delta, the base entries re-decoded for inherited documents.
+
+**Authentication.**
+- **Capture row.** It records the sidecar's SHA-256 next to the SCIP artifact hash, which
+  stays as it is.
+- **Extension records.** Each record is a raw claim with its own `factDigest`. Its
+  `capturedProofId` adds the sidecar hash and the paired artifact ordinal to the existing
+  `trellis.capture-proof.v1` inputs, so the claim is bound to both files.
+- **Occurrence claims** are unchanged.
+- **Record kinds.** The `semantic_raw_proofs.record_kind` CHECK gains `useExtension`,
+  `generatedUse` and `generatedMember`.
 
 ### B3. Storage and deltas
 
-- **Bytes.** Each capture keeps its sidecar bytes beside `binary_bytes`: one new nullable
-  column, or a sibling table keyed by `capture_id`. The builder chooses whichever keeps the
-  payload lifecycle code smaller.
-- **Delta inheritance.** It follows #1656's per-document rule. A re-emitted document takes
-  its entry from the delta's sidecar. An inherited document takes its entry from the base
-  capture's stored sidecar, re-decoded under the base identity, as `base_artifact_pass`
-  re-decodes SCIP.
-- **Base selection.** A base without a sidecar cannot be a v2 delta's base. Delta rule 2
-  already rejects a base with a different generation runtime, and a new driver hash is a
-  different runtime.
-- **Copy and witness reuse.** These prove unchanged extension inventory in addition to
-  phase 1's reference inventory, or they re-settle.
+Each capture keeps its sidecar bytes next to `binary_bytes`. The derived index is rebuilt,
+not migrated. The schema takes the **next batch value** at merge. Durable state is unchanged.
 
-The derived index is rebuilt, not migrated. The schema takes the **next batch value** for
-the database schema at merge. Durable state is unchanged.
+**Deltas** follow #1656's per-document rule:
+- A re-emitted document takes the delta's entry.
+- An inherited document takes the base capture's stored entry, re-decoded under the base
+  identity.
+- A base without a sidecar cannot serve a sidecar-bearing delta. The run escalates to full
+  with the reason `base has no expansions`.
+- Delta rule 2's runtime comparison already separates CLI runs and old driver hashes.
 
-## Part C: admission (how call-ness becomes calls, without breaking native calls)
+**Copy and witness reuse** must also prove three things unchanged, or else re-settle:
+- the extension inventory;
+- the trigger accounting;
+- the generated-member symbols, as an affected-symbol set.
+
+A dependent document whose producer use targets a generated member is affected when that
+member's symbol changes or disappears.
+
+## Part C: admission
 
 ### C1. Producer calls
 
-A **producer call** is a phase-1 producer reference with call proof. It is admitted when
-all of these hold:
-
-1. The occurrence is admitted as a producer reference under the unchanged phase-1 rule. That
-   means it is in one recorded same-version `reference` gap, has one canonical indexed
-   internal target, and no exact native join accepted it.
+A **producer call** is a phase-1 producer reference with call proof. It is admitted only
+when all three hold:
+1. The occurrence is admitted as a producer reference under the unchanged phase-1 rule. It
+   lies in one recorded same-version `reference` gap, it has one canonical indexed internal
+   target, and no exact native join applies.
 2. A validated `useExtension` annotates it with `call: true`.
 3. Its span is also contained in one recorded same-version **`callee`** gap.
 
-If (3) fails, the occurrence stays a reference. Where native measured a callee, any call
-there is native and joins natively. A `call: true` annotation on an occurrence that joined a
-native callee adds nothing. The flag never changes a native join, binding, label or count.
+If (3) fails, it stays a reference. A `call: true` annotation on an occurrence that joined
+natively changes nothing, and exact native joins still run first.
 
-**What a producer call is not:** a native `Call`. It has no `occ:v2` ID, no ordinal, no
-invocation range, no `regionIds` and no `CallBinding`. The contract-v1 `Call` and
-`CallBinding` invariants and the dispatch rules stay exactly as written. A producer call is
-stored as the phase-1 producer-reference fact plus a `use` attribute (`call` or `reference`)
-and the expansion fields of C2.
+A producer call is not a native `Call`. It has no `occ:v2` ID, ordinal, invocation range,
+`regionIds` or `CallBinding`. Contract-v1's `Call`, `CallBinding` and dispatch rules are
+unchanged. It is stored as the phase-1 fact plus `use: call | reference` and the C2 fields.
 
-**Deduplication.** Phase 1 counts each `(source document, version, span, canonical target)`
-once. A producer call and a producer reference at the same key are one row. It is a call if
-any proof for it is a call.
+Real fixtures pin the cases:
+- both gap families;
+- only the `reference` family, where the use stays a reference;
+- only the `callee` family, where nothing is admitted, as in phase 1;
+- a native exact-join control.
 
-**Proof closure.** A producer call's proof table entry closes over both claims:
-- `derivedFrom` keeps the occurrence;
-- a new `callDerivedFrom` names the `useExtension` claim by `capturedProofId`, record kind
-  and `factDigest`.
+### C2. Anchor, range and expansion fields
 
-### C2. Expansion origin and triggers on stored evidence
+These follow ruling 1 and the owner's answer (4).
 
-Every producer reference or call that a validated extension record covers gets:
+**Primary range:**
+- **`source` rows** use the occurrence's own span, a real source range inside the gap.
+- **`definitionBody` and `generated` rows** use the range of the **anchor**: the recorded
+  same-version `reference` gap that contains the trigger.
+
+**Expansion fields.** Every row that an extension covers gets:
 
 ```
 expansion: {origin: "source" | "definitionBody" | "generated",
             trigger: {kind: "macroInvocation" | "attribute" | "derive", range}}
 ```
 
-- The field is named `expansion`, because phase 1 already projects a capture's
-  `generation.origin` as `origin` (`trellisRun`, `ownerPickup`).
-- The trigger kinds are the addendum's examples that exist in Rust. `annotation` and
-  `decorator` are reserved for other producers.
-- References that no extension covers have no `expansion`. That includes every phase-1
-  reference from the CLI, a pickup or another producer.
+- **`trigger.range`** is kept separately. For a derive inside a larger attribute, it is
+  narrower than the anchor.
+- **"Macro argument"** origins are `source`.
+- **The field name** is `expansion` because `origin` already projects the capture's
+  generation origin.
+- **Reserved values.** `annotation` and `decorator` are reserved for other producers.
 
-### C3. Generated uses (`definitionBody`, `generated`)
+The definition-site display is deferred. Whenever it comes, it never selects an owner and
+never counts as a second site.
 
-These follow ruling 1. A `generatedUse` is admitted when all of these hold:
-- its trigger range lies in exactly one recorded same-version `reference` gap (the
-  **anchor**);
-- the trigger lies inside no other trigger;
-- the target resolves to exactly one canonical indexed internal declaration, or to a
-  generated member (C4).
+### C3. Generated uses, ownership and proof
 
-The stored span is the **trigger's range**. It lies inside the anchor and equals it for a
-whole-invocation gap. The proof records the anchor gap.
+**Anchor.** A `generatedUse` is admitted when:
+- its trigger range lies in exactly one recorded same-version `reference` gap (the anchor);
+- it lies inside no other trigger;
+- its target resolves under C4's target rule.
 
-- **Call.** A `call: true` generated use becomes a producer call when the trigger range is
-  also inside one recorded `callee` gap. Otherwise it stays a reference.
-- **Owner.** The phase-1 rule, applied to the trigger range: the unique innermost measured
-  declaration containing it. For a derive or attribute on an item, that is the item, so the
-  rows are outgoing from the annotated declaration.
-- **Deduplication.** Many generated tokens share one trigger span, so phase 1's key collapses
-  them to one row per `(document, version, trigger range, target)`, with `use` as in C1.
-- **Origin.** When `source`, `definitionBody` and `generated` evidence meet at one key, the
-  row reports the first in that order.
-- **Skips.** They are typed exactly as phase 1's: a trigger crossing gaps is
-  `CrossesReferenceGap`; a missing or ambiguous target is `MissingReferenceTarget` or
-  `AmbiguousReferenceTarget`. An `unresolvedLocal` count is an unlocated skip for the
-  trigger's region.
+A `call: true` generated use is a producer call when the trigger range also lies inside one
+recorded `callee` gap.
+
+**Owner, and parent for a member.**
+- **Fn-like trigger:** phase 1's rule, applied to the trigger range: the unique innermost
+  measured declaration that contains it.
+- **Attribute or derive trigger:** the trigger and the annotated item are siblings, so
+  containment cannot find the item. Instead, the item is proved separately: its `annotated`
+  name range must exactly join **one** native declaration of the same version, as a
+  `declarationName` join.
+- **No exact join:** the owner is absent. A generated member with no proved parent is the
+  typed skip `UnprovedGeneratedParent`. The containing module is never promoted to owner.
+
+**Proof variants.**
+- **A `source` row** keeps `derivedFrom`, which names the occurrence, and adds
+  `extensionDerivedFrom`, which names the `useExtension` claim. The two form one proof unit.
+- **A generated row** has `derivedFrom: {recordKind: "generatedUse", factDigest,
+  provenanceId}`. There is no occurrence to name.
+- **A row whose target is a generated member** adds `targetDerivedFrom`, which names the
+  member's `generatedMember` claim.
+
+**One winning proof per row.** A row is keyed by `(document, version, primary range,
+target)`. Its call flag, origin and trigger all come from **one** proof; no row mixes one
+proof's origin with another's call flag. The winner is chosen in this order:
+1. Call proofs before reference proofs.
+2. Then origin: `source`, then `definitionBody`, then `generated`.
+3. Then phase 1's order: producer selection, then the smallest fact digest, then the
+   captured proof ID.
+
+**Typed skips.** These are the same as phase 1's:
+- `CrossesReferenceGap` for a trigger that crosses gaps.
+- `MissingReferenceTarget` or `AmbiguousReferenceTarget` for a missing or ambiguous target.
+- An unlocated skip for the trigger's region when `unresolvedLocal` is nonzero.
 
 ### C4. Generated members
 
-A validated `generatedMember` is stored as a **generated member fact** with:
-- document, version and revision;
-- the trigger range and the anchor gap;
-- symbol, kind and display name;
-- the owning declaration: the unique innermost measured declaration containing the
-  trigger, which is the annotated item;
-- proof.
+**Identity.** A member's ID is
+`generatedMemberId = H("trellis.generated-member.v1", {document, contentHash, ownerSyntaxId,
+symbol})`. Its SCIP moniker symbol makes it distinct; its display name and kind are not
+identity. It is stored with:
+- the anchor and the trigger;
+- its kind and display name;
+- its proved parent (C3);
+- its proof.
 
-It is not a native declaration and has no syntax ID. In phase 2 it does three things:
-- **(a)** It is a target. A producer use, in a gap or generated, whose SCIP symbol is a
-  generated member's symbol resolves to it. The row reports `targetSyntaxId` = the owning
-  declaration and `targetMember: {displayName, kind}`. This only adds targets; nothing
-  phase 1 resolved changes.
-- **(b)** Explore's declaration view lists the owning declaration's generated members in a
-  `generatedMembers` group, with trigger and proof.
-- **(c)** It counts toward nothing native. Native call bindings, Find, `search_symbols` and
-  the rules engine do not see it.
+When two members in one document version share a symbol, neither becomes a fact, and uses of
+that symbol are `AmbiguousReferenceTarget`.
 
-Open question 2 asks whether to go further.
+**Uses in phase 2** (owner ruling 1):
+- **(a) As a target.** A producer use whose symbol is a member's symbol resolves to that
+  member. The row reports `targetSyntaxId` as the parent, and
+  `targetMember: {id, displayName, kind}`. Deduplication and order use `generatedMemberId`.
+- **(b) In Explore.** The declaration view lists the parent's members in a
+  `generatedMembers` group.
+- **(c) Nowhere else.** Native call bindings, Find, `search_symbols` and the rules engine do
+  not see generated members. [Phase 3](#phase-3-plan-the-full-producer-evidence) changes
+  this.
 
-### C5. Completeness where the extension covers a region
+### C5. Call coverage needs a positive proof
 
-This is #1690's item 3. Phase 1 credits a **reference** region when authenticated `Covered`
-input and complete reference-use settlement hold. Phase 2 adds credit for **calls** to a
-recorded `callee` gap when all of these hold:
-- the document's extension is `complete`, not capped;
-- every trigger whose range meets the gap has `expansion: "complete"`;
-- every occurrence in the gap that descends into an expansion has a `uses` annotation;
-- no located skip (phase 1's, or C3's) intersects the gap, and no unlocated one blocks the
-  document;
-- phase 1's reference credit holds for the same region.
+A `callee` gap G earns call credit only when the extension positively accounts for G. All of
+these must hold:
+1. **The document is fully inventoried.** Its extension is `complete`: not capped, and with
+   its trigger inventory present.
+2. **One trigger covers G exactly.** Exactly one trigger T has a range equal to G's range:
+   an invocation trigger for a whole-invocation gap, or an attribute trigger for an
+   attribute gap.
+   - A gap with no trigger earns no credit; a `macro_rules!` body gap is one example.
+   - Neither does a gap that triggers only intersect.
+3. **The expansion finished.** T's `expansion` is `complete`, and so is every trigger nested
+   in it.
+4. **Every descended occurrence is annotated.** T's `uses` count equals T's `descended`.
+   Trellis cannot tell from SCIP which occurrences descended, so this count is what makes
+   the proof positive.
+5. **Nothing is left unresolved.** T's `unresolvedLocal` is 0, and every `generated` record
+   of T was admitted or deduplicated without a skip.
+6. **Nothing blocks the region.** No located skip intersects G, and no unlocated skip blocks
+   the document.
+7. **The references are covered too.** Phase 1's reference credit holds for the same region.
 
-A credited `callee` gap leaves #1674's call `completeness.gapDocuments` for the subjects
-it covers. A producer run without a sidecar gives no call credit. Nothing infers call
-coverage from a partial run or from an absence of skips.
+**What credit does.**
+- **Zero calls can earn it.** A positively proved region with zero calls earns credit.
+- **Native completeness.** A credited G leaves #1674's call `completeness.gapDocuments` only
+  for explicitly scoped reads of the subjects it covers.
+- **Native evidence stays separate.** Native traversal, counts and labels stay distinct.
+- **Missing data never earns it.** No extension, a capped document or a missing count all
+  mean no credit.
+
+**Before slice 6.** Until slice 6 lands, a generated use whose target would be a generated
+member is an unresolved target. It blocks its region conservatively.
 
 ### C6. Status tallies
 
-- Recovered calls and generated uses leave the opaque counters exactly as phase 1's
-  recovered references do.
-- Skips stay in their typed buckets.
-- `describe`, the scope rows and the CLI and HTTP status gain `producerCalls` beside the
-  recovered references, from the same published tallies.
+- Recovered calls and generated uses leave the opaque counters, as phase 1's references do.
+- Skips keep their typed buckets.
+- `describe`, the scope rows and the CLI and HTTP status gain `producerCalls`.
 
-## Part D: reporting and the paging contract
+## Part D: reporting and paging
 
-### D1. One ordered stream per relation
+### D1. One ordered stream per standalone relation
 
-Each relation becomes one stream with three segments in this order. Each segment has a total
-order:
+Each relation is one stream with three segments, in this order:
+1. Native calls, in #1700's order.
+2. Producer calls.
+3. Producer references.
 
-1. **Native calls,** in #1700's order:
-   - incoming: production before test, proximity, path, start, end, call ID;
-   - outgoing: path, start, end, call ID.
-2. **Producer calls,** in the phase-1 reference order, made total:
-   - callers: role, proximity, path, language, start, end, target language, path, ID;
-   - callees: path, language, start, end, then the same target keys.
-3. **Producer references,** in the same order as segment 2.
+Segments 2 and 3 use an order that an index can serve:
+- **Callers:** path, language, start and end, then the target's language, path and ID.
+- **Callees:** the owner first, then the same keys.
 
-After phase-1 deduplication the key `(document, version, span, target)` is unique, so each
-segment's order is total. So is the stream's.
+This replaces phase 1's caller order, which started with role and proximity. That order is a
+stability rule, not a correctness rule. Keeping it would mean materializing and sorting the
+whole relation for every page (CLAUDE.md, "Building and testing proportionately"). Explore
+uses the same order. After deduplication the row key is unique, so the stream is totally
+ordered.
 
 ### D2. Standalone call lists
 
-`trellis_incoming_calls` and `trellis_outgoing_calls`:
+These rules cover `trellis_incoming_calls` and `trellis_outgoing_calls`, applying #1700
+directly.
 
-- **Input.** It is unchanged: `offset` and `limit` already exist. `offset` and `limit` now
-  count stream rows, not only native calls. `limit` keeps its maximum of 50.
-- **Rows.**
-  - Native rows stay in `callers` / `calls`, unchanged.
-  - Producer-call rows join the same collection as a second item variant:
-    `ProducerCallItem` / `CompactProducerCall`. It carries `evidenceTier: "producer"`, the
-    phase-1 reference fields, `use: "call"`, `expansion` when known, and its proof ID. It
-    has no `callId`, `ordinal`, `binding` or `bindingMatch`. Because they are calls they
-    appear with calls and count toward results (ruling 2). Their tier keeps them apart from
-    native evidence.
-  - Producer references stay in `data.references.items`.
-- **Page.** A page holds stream rows `offset .. offset+limit`, fitted to `RESPONSE_BYTES`
-  in stream order. `data.page` keeps #1700's shape:
-  - `nextOffset` is `offset` plus the rows emitted, whenever `limit` or the bytes cut the
-    page, and null at the end;
-  - `nextCall` is given when it fits `REQUEST_BYTES`.
+**Inputs.**
+- `offset` and `limit` count **kept stream rows** across all segments (owner answer 8).
+  `limit` is at most 50.
+- A new input, `segment?: "all" | "producer"`, defaults to `"all"`. With `"producer"`, the
+  stream is segments 2 and 3 only. The D4 handoff uses it.
 
-  A page can span segments. A page past the native segment has an empty `callers` /
-  `calls` native part.
-- **Totals.**
-  - `data.references.total` and a new `data.producerCalls.total` count their whole segments
-    on every page. Phase 1 already counts them in full; the read's deadline bounds the cost.
-  - `omitted` becomes "rows of this segment not on this page". Its phase-1 sense, "rows past
-    the sample", no longer applies.
-  - The native segment still has no total. Its scan stops at the first kept caller past the
-    page.
-  - To start the producer segments, a page must know the native count. It reads the native
-    relation to its end once the offset reaches it. That costs no more than #1700's last
-    page.
-- **Fit.**
-  - Phase 1's separate reference reservation becomes the reservation for the segment
-    counters and `page`.
-  - Rows are fitted as one prefix. A reference row can now take the place of a later native
-    row only on a page where the native segment has already ended.
-  - A first row that cannot fit alone fails with bounded-response `range_too_large`, as in
-    Explore, never as a zero-progress success.
-- **Completeness and labels.**
-  - #1700's rules hold for the native segment.
-  - `truncated` is true exactly when `nextOffset` is not null.
-  - `boundSites` and `unprovenSites` keep their native meaning.
-  - Producer calls are counted in `producerCalls.total`, not in native labels.
-  - The pinned last-page recount (#1700) covers native sites only. The producer segments are
-    always counted whole.
+**Rows.**
+- **Native rows** stay in `callers` / `calls`, unchanged.
+- **Producer calls** join the same collection as a second item variant,
+  `ProducerCallItem` / `CompactProducerCall`. Each has:
+  - `evidenceTier: "producer"` and `use: "call"`;
+  - `expansion` and `targetMember` when known;
+  - its proof ID;
+  - no `callId`, `ordinal`, `binding` or `bindingMatch`.
+- **Producer references** stay in `data.references.items`.
 
-**Stability across a revision.** This uses offsets and the basis pin, not an opaque token.
-Nothing in Trellis mints a cursor, and #1700's `nextCall` with `expectedBasis` already gives
-stable pages:
-- **Pinned.** At a pinned basis the stream is a pure function of the index state and the
-  arguments, so pages neither repeat nor skip rows.
-- **Moved.** A request whose `expectedBasis` is no longer the admitted head fails
-  `revision_conflict`. The client restarts at offset 0.
-- **Unpinned.** An unpinned `offset > 0` reads the current basis and is labelled as #1700's
-  unpinned pages are.
+**Ends, at the end of the whole stream.**
+- An `offset` equal to the stream's length gives an empty last page.
+- An `offset` past the end fails `range_too_large`.
+- `nextOffset` is null exactly on the last page.
+- `truncated` is true exactly when `nextOffset` is not null.
+
+**Fitting a page.**
+- A page holds rows `offset .. offset+limit`, fitted to `RESPONSE_BYTES` in stream order.
+- The fit charges everything the page carries:
+  - `page` and `nextCall`;
+  - the segment counters, at worst-case digits;
+  - `referenceCoverage`;
+  - the proof closure of every emitted row.
+- If the first row cannot fit even alone, the call fails `range_too_large`. It never returns
+  a success that makes no progress.
+- `nextCall` is included when its frame fits `REQUEST_BYTES`.
+
+**Totals and native labels.**
+- `data.producerCalls.total` and `data.references.total` count their whole segments on every
+  page.
+- `omitted` counts the segment's rows that are not on this page.
+- The native segment still has no total.
+- `boundSites`, `unprovenSites` and #1700's pinned last-page recount keep their native
+  meaning.
+
+**A bounded read path.**
+- **Indexed reads.** Each producer page is one indexed pass with O(`limit`) memory. Callers
+  read through `(target, path, language, start, end, …)` and callees through
+  `(owner, path, …)`.
+- **Totals.** These are counted over the same indexes, with the scope filters applied.
+- **Work bound.** The existing work bound (`references::site_limit`, 250,000) gives a typed
+  `bounded_work` failure, never a timeout.
+- **Pages past the native segment.** A page whose `offset` reaches past the native segment
+  reads the native relation to its end. That costs no more than #1700's last page.
+  `segment: "producer"` skips the native read.
+
+**Stability across a revision.**
+- At a pinned basis, pages neither repeat nor skip rows.
+- When the basis moves, the call fails `revision_conflict`, and the client restarts at
+  offset 0.
+- Unpinned pages at an `offset` past 0 are labelled as in #1700.
+- No opaque token is minted.
 
 ### D3. Explore
 
-Callers and callees sections already page a flat native-then-reference stream with one
-`offset`. They insert the producer-call segment between the two, as typed
-`producerCalls` rows. `total` counts all three segments. Nothing else changes:
-- `nextOffset`, the end-of-stream and past-total rules;
-- the round-robin fit;
-- `meta.referenceCoverage` and `meta.referenceProvenance`, whose proof table also closes the
-  producer calls.
+Callers and callees sections insert the producer-call segment, as typed `producerCalls`
+rows, between the native rows and the reference rows.
+- `total` counts all three segments.
+- `nextOffset`, the terminal and past-total rules, and the round-robin fit are unchanged.
+- `meta.referenceProvenance` also closes over producer calls.
 
-Native truncation labels still describe only the native subset.
+### D4. Call graph: a pinned per-subject handoff
 
-### D4. Call graph
+This follows owner answer 3. Under #1701, a graph built at one basis is not frozen: the soft
+deadline or the native byte fit can change which subjects are expanded and retained. So
+**the graph has no offset of its own**.
 
-Retained subjects stay as they are: the expanded nodes left after the native fit.
+**What a graph answer carries.** As in phase 1, it fits a bounded sample of producer calls
+and references for its retained subjects. It then adds
+`data.producerHandoff: {tool, arguments, subjects}`:
+- **`tool`** is the standalone tool for the graph's direction.
+- **`arguments`** are shared by every subject: `segment: "producer"`, the answer's
+  `expectedBasis`, and the scope arguments.
+- **`subjects`** has one `{symbolId, offset, total}` entry for each retained subject that
+  still has unemitted producer rows. `offset` counts the rows this answer emitted for that
+  subject.
 
-- **Rows.** Producer calls and producer references for those subjects form one stream: in
-  subject order, each subject's calls first, then its references. Each row carries
-  `subjectSyntaxId`.
-- **Traversal.** Producer calls do **not** create nodes or edges and do not traverse in
-  phase 2. Native nodes, edges, frontiers, `callSiteCount` and the core and browser graph
-  results are unchanged. Open question 1 asks about traversal.
-- **Paging input.** Two new inputs: `producerOffset?: UInt` and `producerOnly?: bool`, both
-  defaulting to 0 and false.
-  - The first page fits the producer stream from `producerOffset` after the native result,
-    as phase 1 fits its sample.
-  - When it is cut, `data.producerPage: {offset, nextOffset, nextCall?}` gives a `nextCall`
-    with the same arguments plus `producerOffset`, `producerOnly: true` and `expectedBasis`.
-- **`producerOnly` pages.** Such a page re-runs the graph and its native fit at the pinned
-  basis. That fit is deterministic, so the retained subjects are the same. The page answers
-  `data.result: null` and gives the whole page to producer rows.
-  - `producerOnly` without `expectedBasis` fails `invalid_request`.
-  - The page is cut and labelled as D2 describes.
+The client adds `symbolId` and `offset` to the shared arguments.
 
-### D5. Catalog and versions
+**When the scopes differ.** The handoff assumes the standalone filters select exactly the
+relation the graph read; a test pins this. If they differ, `offset` is 0. Rows may then
+repeat, but never skip.
 
-- **Input schemas.** `trellis_call_graph` adds `producerOffset` and `producerOnly`. The
-  list tools' inputs are unchanged.
-- **Output schemas.**
-  - Incoming and outgoing items become `anyOf` native item | `ProducerCallItem` (full and
-    compact). They add `data.producerCalls: {total}`.
-  - `ReferenceItem` adds `use` and optional `expansion` and `targetMember`.
-  - `ReferenceProof` adds optional `callDerivedFrom`.
-  - The graph adds `data.producerPage`, and `data.result` becomes nullable.
-  - Explore's full schema takes the same DTOs. It stays under the 12,288-byte entry cap
-    raised for #1684. If it does not, the builder measures it and asks the supervisor under
-    the #1455 catalog ruling.
-- **Descriptions.** "References are a bounded sample" becomes "page with `offset`" or
-  "page with `producerOffset`".
-- **Versions.**
-  - `toolVersion`: the **next batch value** the supervisor assigns at merge. Catalog
-    fixtures are re-blessed.
-  - Database schema: the next batch value for the schema.
-  - Batch descriptor: `FORMAT_VERSION` 2.
-  - Resident rust-analyzer protocol: 2.
-  - Sidecar format: 1.
-  - Unchanged: the MCP envelope version, `RESPONSE_BYTES`, `REQUEST_BYTES` and
-    `CATALOG_BYTES`.
+**Fitting.** Handoff entries are fitted after the sample, in subject order. Entries that
+don't fit are counted in `producerHandoff.omitted`.
+
+**Stability.** Each continuation is a standalone read of one named subject at a pinned
+basis. It does not depend on what any graph attempt expanded, retained or cut.
+
+**Unchanged:** the native result, `callSiteCount`, the frontiers, and the core and browser
+graphs.
+
+**Test.** A deadline hook makes two attempts at one basis stop at different points. Each
+attempt's handoff pages must neither skip nor repeat rows for its subjects.
+
+### D5. Catalog, versions and activation
+
+**Inputs.** The list tools add `segment`. The graph's inputs are unchanged.
+
+**Outputs.**
+- **Incoming and outgoing items** become `anyOf` native item | `ProducerCallItem`, in full
+  and compact form. Both tools add `data.producerCalls`.
+- **`ReferenceItem`** adds `use`, and optional `expansion` and `targetMember`.
+- **`ReferenceProof`** adds the C3 variants.
+- **The graph** adds `producerHandoff`.
+- **Explore** takes the same DTOs.
+
+The ordinary frame limits stay. Every landing that affects a schema runs two checks: the
+Explore entry cap (12,288 bytes) and the full-catalog headroom.
+
+**Versions.**
+- **`toolVersion`:** the **next batch value** the supervisor assigns at merge. The catalog
+  fixtures are re-blessed.
+- **Database schema:** its next batch value.
+- **Resident rust-analyzer protocol:** 2.
+- **Sidecar format:** 1.
+- **Descriptor:** an optional `extensions` field in format 1, or format 2 under #632 (B1).
+- **Unchanged:** the MCP envelope, `RESPONSE_BYTES`, `REQUEST_BYTES` and `CATALOG_BYTES`.
+
+**Activation.** A protocol-2 driver pin never goes live on main before the protocol-2
+reader.
+
+- **Slice 2** builds, releases and qualifies the driver, but does **not** land the pin.
+- **One PR** lands slice 3's reader together with three things:
+  - the pin change: the new `driverSourceSha256` and each target's `driverSha256`;
+  - the checked-in driver sources, so the source-hash unit test stays green.
+- **Until that PR,** main runs the v1 driver on its v1 pin.
+- **A Trellis release** ships the driver its pin names for each target.
+  - A target whose v2 driver has not qualified has no `driverSha256`.
+  - It falls back to `rust-analyzer scip`, which gives phase-1 evidence.
+  - It never runs a v1 driver against a v2 reader.
+
+## Phase 3 plan: the full producer evidence
+
+**Direction.** This is the owner's principle (2026-12-17): "We should be expanding to
+producer evidence; it's better than native evidence." Phase 3 includes the full producer
+evidence that phase 2 deliberately holds back:
+
+1. **Producer calls traverse the call graph as tagged edges.** The edge is
+   `{from, to, evidence: "producer", proofId, expansion}`.
+   - It has no native `call` object and is never grouped with native edges or counted in
+     `callSiteCount`.
+   - A node first reached through such an edge carries `reachedBy: "producer"`.
+   - Producer edges get their own fan-out budget, sized from slice 7's measurement. It is
+     counted apart from `maxCalls`, so native expansion never loses room.
+   - When that budget runs out, the frontier reason is `producerBudget`.
+   - #1701's deadline rule and prefix guarantee cover producer edges unchanged.
+2. **Generated members become findable** through `search_symbols`, `declaration`, Explore
+   lookup and Find.
+3. **Native calls bind to generated members where the producer proves it.** An example is
+   `point.fmt(..)` or `x.clone()` resolving to a derived member. The native `Call` keeps its
+   identity; only its binding gains the member as a proved target.
+
+**Design questions to settle then:**
+- **Synthetic declaration identity and display.**
+  - Whether a generated member gets a declaration ID: derived from `generatedMemberId`, or
+    from a new synthetic `SyntaxId` family.
+  - How it displays: its path, range (the anchor) and kind label, and its relation to its
+    parent.
+  - How it behaves under rules, metrics and the browser.
+  - How a `CallBinding` names a target that is not a native declaration without breaking
+    contract-v1's target invariants.
+- **Completeness per hop.**
+  - An edge reached through a producer is proved only by an admitted call, or in a region
+    with positive C5 credit.
+  - A subject whose `callee` gaps lack credit marks its outgoing hop `partial`.
+  - A path that crosses any producer edge is reported as depending on the producer.
+  - How these combine with #1674's per-subject completeness and #1701's named unproven
+    groups.
+- **Browser and core graph.** Whether the browser graph and core `GraphResult` gain producer
+  edges, or only the MCP graph does.
 
 ## Tests
 
-**Driver** (its own CI workflow, `rust-analyzer-driver.yml`), with fixture crates under
-`tests/fixtures/scip-rust-analyzer-expansions/`:
-- one case per origin: a `macro_rules!` argument call (`source`), a body call to a helper
-  (`definitionBody`), and a proc-macro or built-in derive call (`generated`);
-- the call flag: path calls, method calls, a constructor, a non-call reference, a macro
-  argument used as both a call and a value;
-- trigger kinds and ranges: fn-like, attribute, derive, nested macros;
-- generated members of a derive;
-- `expandError` and `depthLimit`;
-- each per-document cap leaves a record-free `capped` document;
-- byte determinism;
-- harness v4 sidecar equality across full, alone and edit steps.
+### Driver
 
-**Trellis admission** (semantic import and batch store tests):
-- sidecar transport: bounds, hash and length mismatch, a missing file;
-- each validation failure gives `producer_extension_invalid`, then falls back to a CLI
-  publication with phase-1 evidence and no partial extension;
-- per origin: admitted with the right span, anchor, owner and `expansion`;
-- a call in a `callee` gap is a producer call;
-- a call outside any `callee` gap stays a reference;
-- an exact native join wins, and the native `Call` / `CallBinding` rows are byte-identical
-  with and without the sidecar;
-- trigger anchoring: contained, crossing, and outside any gap;
-- deduplication across origins and call/reference;
-- generated members as targets and their owner;
-- typed skips and `unresolvedLocal`;
-- delta inheritance of sidecar entries, and the base-without-sidecar rejection;
-- rejoin, copy and witness reuse with an extension;
-- atomic failure on invalid staging;
-- C5 call coverage credit and each blocker;
-- CLI, pickup and other-producer batches are unchanged.
+These run in the driver's CI, on fixture crates.
 
-**MCP and Explore** (`--test mcp`):
-- pages over all three segments neither repeat nor skip at a pinned basis;
-- a page spanning segments;
-- `revision_conflict` after a revision moves;
-- unpinned labels;
-- a byte cut, and the zero-progress `range_too_large`;
-- `nextCall` fits and the near-cap case;
-- segment totals on every page;
-- graph `producerOffset` / `producerOnly`: identical retained subjects, `data.result: null`,
-  the `expectedBasis` requirement;
-- Explore with the producer-call segment;
-- closed-schema negatives for the new DTOs;
-- catalog re-bless and the Explore entry cap.
+- **Origins and triggers.**
+  - Each origin.
+  - Each trigger kind and its annotated range, including a derive whose item is a sibling.
+  - Nested macros.
+- **Call flag.**
+  - Path, method and constructor calls.
+  - A use that is not a call.
+  - An argument used both as a call and as a value.
+- **Generated members.**
+- **Trigger accounting:** `descended` and the record counts.
+- **Expansion status:** `expandError` and `depthLimit`.
+- **Caps:** every cap gives a record-free capped document.
+- **Determinism.**
+- **Harness v4.**
+  - Full, alone and step oracles.
+  - Inherited entries compared with a fresh full emission.
+  - A case where the SCIP is unchanged but the sidecar changed.
+  - The CLI byte oracle over nested and delta inputs.
 
-**Lanes:** lint, the whole `--lib`, `--test mcp`, the resident rust-analyzer tests
-(`tools/resident-ra/test_*.py`) and the semantic import tests, as #1690's acceptance lists.
+### Trellis transport and admission
+
+These run in the semantic import and batch store tests.
+
+**Validation and fallback.**
+- Each failure of the pre-acceptance validator gives exactly one CLI run, which publishes
+  phase-1 evidence.
+- A late invalid nested sibling gives no mixed publication, and leaves no pending request
+  that names replaced inputs.
+- A failure in staged admission is a typed import failure; the prior generation stays
+  selected.
+- Missing or duplicate document entries, and duplicate annotation keys, are rejected.
+- The aggregate budget is charged across nested parts and the delta base.
+- The authentication fields are part of capture and proof identity.
+
+**Admission.**
+- **C1, on real fixtures.** Both gap families, each family alone, and the exact-join
+  control. Native `Call` and `CallBinding` rows are byte-identical with and without the
+  sidecar.
+- **Each origin.**
+  - Its primary range: the anchor range for generated rows.
+  - The trigger range.
+  - The owner, including a derive's sibling item.
+  - The skip for an unproved owner.
+  - The module is never promoted.
+- **Proofs.** The proof variants, and the choice of winning proof. Proofs that disagree are
+  never mixed.
+- **Member identity, and member collisions.**
+- **Typed skips,** including `unresolvedLocal`.
+- **Deltas.** Delta inheritance, and the escalation when the base has no sidecar.
+- **Reuse checks.** Member-symbol changes in affected-symbol checks and witness reuse.
+- **Each C5 clause,** including:
+  - a gap with no trigger;
+  - a trigger that only intersects the gap;
+  - a proved region with zero calls.
+- **Slice 5** blocks on would-be member targets.
+- **Other batches.** CLI, pickup and other-producer batches are unchanged.
+- **Descriptors.** A descriptor with no extension stays valid; or, under format 2, it gets
+  the typed #632 outcomes.
+
+### MCP and Explore
+
+These run in `--test mcp`.
+- **Pinned paging.** Pages neither repeat nor skip, across all three segments, at a pinned
+  basis.
+- **Segment boundaries.** A page that spans segments, and `segment: "producer"`.
+- **Stream ends.** An offset at the end, and one past it, measured against the whole stream.
+- **Fit charges.** Metadata and proof closure are charged; a zero-progress fit fails.
+- **Continuation size.** `nextCall` at the request cap.
+- **Basis.** `revision_conflict`, and the labels of an unpinned page.
+- **Bounded reads.** The work-bound failure, and O(`limit`) memory on a large relation.
+- **Graph handoff.** Scope equivalence, and the deadline-hook case.
+- **Explore** with the producer-call segment.
+- **Schemas.** Closed-schema negatives, and the catalog and Explore checks.
+
+### Lanes
+
+- lint;
+- the whole `--lib`;
+- `--test mcp`;
+- `tools/resident-ra/test_*.py`;
+- the semantic import tests.
 
 ## Measurements
 
-The supervisor runs these on the host. The implementation supplies the inputs, and no
-counts are asserted here.
+The supervisor runs these on the host. The implementation supplies the inputs. No counts are
+asserted here.
 
-- **Acceptance: macro-region callers before and after.** Compare the same Trellis commit
-  with baseline (phase 1) and candidate binaries, each with a fresh index and the same
-  pinned driver inputs. Count:
-  - producer calls and distinct callers gained;
-  - references reclassified as calls;
+- **Acceptance: macro-region callers, before and after.** Run the same Trellis commit with
+  the baseline (phase 1) binary and the candidate binary. Give each a fresh index and the
+  same pinned driver inputs. Count:
+  - producer calls and the distinct callers they add;
+  - references that are now calls;
   - generated uses and members;
-  - documents leaving call `gapDocuments` under the same query corpus.
-- **Driver cost.** Full emission time and peak RSS with and without the pass; sidecar bytes;
-  per-step delta time on the harness's edit plan.
-- **Admission cost.** Lookup steps against the 100,000,000 production limit. Phase 1 met it
-  before indexing gaps, so the `callee`-gap containment test must use the same indexed gap
-  lookup.
-- **Paging.** Bytes per page and pages needed to drain the largest relation in the query
-  corpus.
+  - documents that leave the call `gapDocuments` count, under the same query corpus.
+- **Driver cost.**
+  - Full emission time and peak RSS, with and without the new pass.
+  - Sidecar bytes.
+  - Delta time per step.
+- **Admission cost.** Lookup steps, against the 100,000,000-step limit.
+- **Paging.** Bytes per page, pages to drain the largest relation in the corpus, and per-page
+  read time on it.
+- **Traversal feasibility.** This is slice 7, data collection only. See the
+  [slice plan](#slice-plan).
 
 ## Amendments the slices will propose
 
-Each is its own file under `docs/amendments/`, with a pointer at the rule it changes:
+Each amendment is its own file, with a pointer at the rule it changes.
 
-| Proposed file | Content |
-|---|---|
-| `local-topology/1690-resident-ra-expansions.md` | Amends the [#1419 resident rust-analyzer driver amendment](../amendments/local-topology/1419-rust-analyzer-resident.md): protocol 2, the sidecar file and its bounds, fallback on an invalid sidecar. |
-| `0017-conformance-corpus-storage-and-producers/1690-harness-expansions.md` | Amends the [#1419 delta-mode pin](../amendments/0017-conformance-corpus-storage-and-producers/1419-rust-delta-mode-pin.md): harness v4 sidecar checks before pinning. |
-| `contract-v1/1690-producer-calls-and-expansions.md` | Amends the [#1684 contract-v1 amendment](../amendments/contract-v1/1684-producer-references-in-native-gaps.md): producer calls, expansion fields, generated uses and members, extension proof kinds, the descriptor's `extensions`, and that `Call`/`CallBinding` are unchanged. |
-| `0019-rust-expression-macro-measurement/1690-expansion-evidence.md` | Amends the [#1684 Decision 0019 amendment](../amendments/0019-rust-expression-macro-measurement/1684-producer-references-in-native-gaps.md): its "supplies no call, expansion origin, trigger or generated member" becomes the C1–C5 rules. |
-| `mcp-readonly-pilot-contract/1690-producer-calls-and-paging.md` | Amends the [#1684 MCP amendment](../amendments/mcp-readonly-pilot-contract/1684-producer-references-in-native-gaps.md) (its "Known phase 1 limit"), [#1700](../amendments/mcp-readonly-pilot-contract/1700-call-list-paging.md), #1674's summary and #1584's rows: the stream, rows, graph paging, coverage, catalog and `toolVersion`. |
+**`local-topology/1690-resident-ra-expansions.md`** amends the
+[#1419 resident driver amendment](../amendments/local-topology/1419-rust-analyzer-resident.md).
+It covers:
+- protocol 2;
+- the sidecar and its bounds;
+- the pre-acceptance validator and the CLI fallback;
+- activation.
+
+**`0017-conformance-corpus-storage-and-producers/1690-harness-expansions.md`** amends the
+[#1419 delta-mode pin](../amendments/0017-conformance-corpus-storage-and-producers/1419-rust-delta-mode-pin.md).
+It covers the harness v4 oracles.
+
+**`contract-v1/1690-producer-calls-and-expansions.md`** amends the
+[#1684 contract-v1 amendment](../amendments/contract-v1/1684-producer-references-in-native-gaps.md).
+It covers:
+- producer calls;
+- the anchor and trigger;
+- owners;
+- proof variants and winners;
+- generated members;
+- positive call coverage;
+- the descriptor's `extensions`;
+- the fact that `Call` and `CallBinding` are unchanged.
+
+**`0019-rust-expression-macro-measurement/1690-expansion-evidence.md`** amends the
+[#1684 Decision 0019 amendment](../amendments/0019-rust-expression-macro-measurement/1684-producer-references-in-native-gaps.md).
+That amendment's "no call, expansion origin, trigger or generated member" becomes C1–C5.
+
+**`mcp-readonly-pilot-contract/1690-producer-calls-and-paging.md`** amends:
+- the [#1684 MCP amendment](../amendments/mcp-readonly-pilot-contract/1684-producer-references-in-native-gaps.md),
+  including its "Known phase 1 limit";
+- [#1700](../amendments/mcp-readonly-pilot-contract/1700-call-list-paging.md);
+- #1674's summary;
+- #1584's rows.
+
+It covers the stream, its order and read path, the rows, the graph handoff, coverage, the
+catalog and `toolVersion`.
 
 ## Slice plan
 
-Slices 1 and 2 are independent and can run in parallel. Slices 3–6 depend on 2. Slice 4
-also needs slice 1's paging, and production use needs the pin from slice 2.
+1. **Reference paging, in Trellis only.** D1–D5 for the native segment and the phase-1
+   reference segment:
+   - the producer order and its indexes;
+   - `segment`;
+   - the graph handoff;
+   - the catalog and `toolVersion`.
 
-1. **Reference paging (Trellis only).** D1–D5 for the two existing segments: native, then
-   phase-1 references. It covers the lists, Explore's unchanged stream and graph
-   `producerOffset`/`producerOnly`, with catalog and `toolVersion`. This answers the owner's
-   2026-12-14 decision without waiting for the driver.
-2. **Driver pass and protocol 2.** `extend.rs`, the sidecar, the bounds, harness v4 and
-   driver fixtures. Then a release tag, macOS and Linux qualification and the pin PR.
-   Qualification runs for several hours on the Trellis checkout.
-3. **Transport and storage.** Protocol 2 on the Trellis side, descriptor format 2,
-   validation, per-capture storage, delta inheritance and the schema bump. No new facts are
-   published yet. The tests use fixture sidecars and a locally built driver.
-4. **Producer calls and expansion fields.** C1, C2 and C6, and the producer-call segment in
-   D2–D4.
-5. **Generated uses and call coverage.** C3 and C5.
-6. **Generated members.** C4: targets and the Explore `generatedMembers` group.
+   It does not wait for the driver.
+2. **Driver pass and protocol 2,** in parallel with slice 1:
+   - `extend.rs`, the sidecar, its bounds, harness v4 and the fixtures;
+   - the release tag;
+   - macOS and Linux qualification, which takes several hours.
 
-After slice 6, the host measurement runs.
+   **No pin lands in this slice** (D5).
+3. **Reader, storage and pin, in one PR:**
+   - protocol 2 on the Trellis side;
+   - the shared validator and fallback routing;
+   - the descriptor's `extensions`;
+   - authentication, storage and delta inheritance;
+   - the schema bump;
+   - the v2 pin.
+
+   It publishes no new facts yet.
+4. **Producer calls:** C1, C2, C6, and the producer-call segment in D2–D4.
+5. **Generated uses and call coverage:** C3 and C5. Would-be member targets block coverage
+   conservatively until slice 6.
+6. **Generated members:** C4.
+7. **Traversal measurement** (owner ruling 2). This is data collection only, with no product
+   traversal.
+   - **Harness.** A test-support or tool-only harness (`tools/`, or a `test-support` feature
+     path) builds the MCP call graph twice for each query. One build uses native edges only.
+     The other also follows admitted producer calls as tagged edges, under the existing
+     `maxNodes`, `maxCalls` and #1701 deadline.
+   - **Inputs.** It runs on the Trellis repository at a fixed source revision, with a fixed
+     query set:
+     - the #1701 benchmark's graph queries;
+     - the subjects with the most producer calls after slice 4;
+     - callers and callees at depths 1 to 3.
+   - **Report, with and without producer edges:**
+     - node and edge counts, and their growth;
+     - the deadline-hit rate under #1701's soft budget (landed in #1709);
+     - the `partial` rate;
+     - latency at p50, p95 and max.
+   - **Uses.** The supervisor runs it on the host and records the inputs with the counts.
+     The result sizes Phase 3's producer fan-out budget.
+
+   It can run once slice 4 lands. It does not wait for slices 5 and 6, which only add
+   generated uses.
+
+The acceptance measurement runs after slice 6.
 
 ## Alternatives considered
 
-- **Put the data in the SCIP file.** Custom occurrence fields or symbol roles would break
-  the harness's byte equality with the CLI, and SCIP has no call role. Rejected.
-- **Annotate every occurrence with call-ness.** This would add roughly a million records on
-  this checkout for data native measurement already has outside macros. Rejected.
-- **Make producer calls native `Call` records.** That would invent occurrence IDs, ordinals
-  and invocation ranges, which contract-v1 forbids. Rejected.
-- **Opaque continuation tokens.** Nothing in Trellis mints one, and `offset` plus
-  `expectedBasis` already gives stable pages. Rejected.
-- **Separate cursors for calls and references.** Two cursors per tool, and pages that each
-  repeat the other part. Explore already proved the one flat stream. Rejected.
+- **Put the extension data in the SCIP file.** Rejected: it breaks the CLI byte oracle, and
+  SCIP has no call role.
+- **Annotate every occurrence.** Rejected: about a million records, for data native
+  measurement already has.
+- **Make producer calls native `Call` records.** Rejected: that invents IDs, ordinals and
+  invocation ranges.
+- **Validate the sidecar only in staged admission.** Rejected: by then it is too late for
+  the CLI fallback (B2).
+- **Give the graph an offset that replays it.** Rejected: the replay is not stable under
+  #1701's soft cut or the native fit (D4).
+- **Opaque cursors, or separate call and reference cursors.** Rejected: offset plus
+  `expectedBasis` already gives stable pages, and Explore already uses one flat stream.
+- **Keep the role/proximity order for producer rows.** Rejected: every page would have to
+  sort the whole relation.
 
-## Open questions for the owner
+## Remaining questions
 
-1. **Graph traversal.** Should a producer call traverse in the MCP call graph, adding nodes
-   and edges and spending `maxNodes`/`maxCalls`? It would also need a browser graph
-   decision. *Recommendation:* not in phase 2. Show producer calls as per-subject rows (D4)
-   and file traversal as a follow-up once the measurement shows how many there are.
-2. **Generated members' reach.** Phase 2 uses them as targets and in Explore (C4). Should
-   they also be Find-able declarations (`search_symbols`, `declaration`)? Should native
-   calls outside gaps, such as `foo.clone()` on a derived `Clone`, bind to them? That second
-   change touches native `CallBinding` targets. *Recommendation:* neither in phase 2;
-   a follow-up issue.
-3. **Graph paging shape.** Use `producerOffset` + `producerOnly` pages (D4), or give no graph
-   continuation and point at the standalone tools per subject? *Recommendation:* D4.
-4. **Span of generated evidence.** Ruling 1 says generated output "carries the anchor
-   range". This design reports the trigger's range, which lies inside the anchor gap and
-   equals it for a whole-invocation macro, and records the gap in the proof. Is that right?
-   Should a `definitionBody` row also show where the macro definition spells the token, as
-   a secondary, display-only location?
-5. **Origin vocabulary.** Ruling 3 names `source`, `definitionBody` and `generated`; #1690's
-   body lists four values, adding "macro argument". This design uses ruling 3's three,
-   where `source` means a token spelled in this document inside the trigger. It puts them
-   under `expansion` because `origin` already means the capture's generation origin, and
-   puts the trigger kind (`macroInvocation`, `attribute`, `derive`) beside them. Confirm
-   the names.
-6. **Invalid sidecar.** Fail the resident use and fall back to a CLI run with phase-1
-   evidence (B2), or publish the SCIP and drop only the extension? *Recommendation:* fall
-   back. It is one existing path, and no unvalidated data reaches the index.
-7. **Call completeness.** C5 lets extension-covered `callee` gaps leave #1674's **call**
-   `gapDocuments`. Phase 1 deliberately left call completeness alone. Confirm that #1690's
-   item 3 includes it.
-8. **`limit` semantics.** `limit` and `offset` count stream rows (native and producer
-   rows), not only native calls. Confirm.
+The owner's rulings of 2026-12-16 and 2026-12-17 answer the first draft's eight questions.
+One choice remains for the supervisor:
+
+- **Descriptor format.** Recommended: an optional `extensions` field in format 1, so
+  existing retained, queued and owner-supplied descriptors stay valid (B1). The alternative
+  is format 2, with #632's typed outcomes.
+
+Phase 3's design questions (synthetic declaration identity and display, and completeness per
+hop) are for the Phase 3 design. They are not open for phase 2.
