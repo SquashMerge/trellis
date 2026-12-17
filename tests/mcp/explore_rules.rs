@@ -1,0 +1,546 @@
+#![cfg(feature = "test-support")]
+//! #1705: Explore answers rule and rule-instance targets itself, as `trellis_rules_check` and
+//! `trellis_rules_explain` would, and names no tool its session does not list.
+use crate::explore_catalog::{Checkout, Session, rows, section, success};
+use serde_json::{Value, json};
+use trellis::mcp::catalog::ToolSet;
+
+/// The catalog fixture with an authored rule whose name is also a layer's (`server`), one
+/// that is also an app's (`srv`), and one of its own (`no-calls`).
+fn rules_files(rules: &str) -> Vec<(&'static str, &str)> {
+    let mut files: Vec<(&str, &str)> = crate::explore_catalog::files();
+    files.last_mut().unwrap().1 = rules;
+    files
+}
+
+fn rules_text() -> String {
+    format!(
+        "{}\n[roles.any]\nselect={{language=['rust']}}\n\
+         [[rules]]\nid='no-calls'\nfor_each='any'\nforbid=[{{calls='any'}}]\n\
+         [[rules]]\nid='server'\nfor_each='any'\nforbid=[{{calls='any'}}]\n\
+         [[rules]]\nid='srv'\nfor_each='any'\nforbid=[{{calls='any'}}]\n",
+        crate::explore_catalog::RULES
+    )
+}
+
+const TAGS: [(&str, &str); 4] = [
+    ("rule_instance", "instances"),
+    ("rule_test_only", "testOnly"),
+    ("rule_unassigned", "unassigned"),
+    ("rule_external_package", "externalPackages"),
+];
+
+/// Each evidence `basisRef` replaced by the basis it names, since a page numbers its own
+/// bases.
+fn with_bases(mut rows: Vec<Value>, bases: &Value) -> Vec<Value> {
+    fn walk(value: &mut Value, bases: &Value) {
+        match value {
+            Value::Object(fields) => {
+                if let Some(reference) = fields.remove("basisRef") {
+                    let basis = reference.as_u64().map_or(Value::Null, |index| {
+                        let mut basis = bases[index as usize].clone();
+                        basis.as_object_mut().unwrap().remove("ref");
+                        basis
+                    });
+                    fields.insert("basis".into(), basis);
+                }
+                for field in fields.values_mut() {
+                    walk(field, bases);
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| walk(item, bases)),
+            _ => {}
+        }
+    }
+    for row in &mut rows {
+        walk(row, bases);
+    }
+    rows
+}
+
+/// What a `trellis_rules_explain` hint becomes in an Explore session.
+fn explore_hint(row: &mut Value) {
+    let Some(call) = row.get_mut("nextCall") else {
+        return;
+    };
+    assert_eq!(call["tool"], "trellis_rules_explain");
+    let explain = call["arguments"].clone();
+    let mut instance = json!({"target":explain["target"]});
+    if let Some(destination) = explain.get("destination") {
+        instance["destination"] = destination.clone();
+    }
+    *call = json!({"tool":"trellis_explore","arguments":{"schemaVersion":1,
+        "target":explain["rule"],"kind":"rule","instance":instance,"limit":explain["limit"]}});
+}
+
+/// Every tool name an answer carries, as a `tool` field or in any text, is Explore's.
+fn names_only_explore(answer: &Value) {
+    fn walk(value: &Value, answer: &Value) {
+        match value {
+            Value::Object(fields) => {
+                if let Some(tool) = fields.get("tool") {
+                    assert_eq!(tool, "trellis_explore", "{answer}");
+                }
+                fields.values().for_each(|field| walk(field, answer));
+            }
+            Value::Array(items) => items.iter().for_each(|item| walk(item, answer)),
+            Value::String(text) => {
+                for (at, _) in text.match_indices("trellis_") {
+                    let name: String = text[at..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    assert_eq!(name, "trellis_explore", "{text}: {answer}");
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(answer, answer);
+}
+
+fn explore(session: &mut Session, arguments: Value) -> Value {
+    let answer = session.explore(arguments);
+    names_only_explore(&answer);
+    answer
+}
+
+/// A rule target's rows are `trellis_rules_check`'s rows of that rule, its hints Explore's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_rules_rule_target_equals_check_rows() {
+    let rules = rules_text();
+    let checkout = Checkout::with_files(&rules_files(&rules)).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    // Every page of the standalone check, each row with its page's bases.
+    let mut all = checkout.session(ToolSet::All);
+    let mut check: Vec<(&str, Value)> = Vec::new();
+    let mut offset = json!(0);
+    while !offset.is_null() {
+        let page = all.ask(
+            "trellis_rules_check",
+            json!({"schemaVersion":1,"limit":50,"offset":offset}),
+        );
+        for (_, field) in TAGS {
+            let rows = page["data"][field].as_array().unwrap().clone();
+            for row in with_bases(rows, &page["data"]["semanticBases"]) {
+                check.push((field, row));
+            }
+        }
+        offset = page["data"]["page"]["nextOffset"].clone();
+    }
+    for (target, kind) in [
+        ("$layers", None),
+        ("no-calls", None),
+        ("server", Some("rule")),
+    ] {
+        let mut arguments = json!({"schemaVersion":1,"target":target,"detail":"full","limit":50});
+        if let Some(kind) = kind {
+            arguments["kind"] = json!(kind);
+        }
+        let answer = explore(&mut session, arguments);
+        success(&answer);
+        let resolved = &answer["data"]["resolved"];
+        assert_eq!(resolved["kind"], "rule", "{answer}");
+        assert_eq!(resolved["lookupKey"], target);
+        assert_eq!(resolved["path"], ".trellis/rules.toml");
+        assert_eq!(resolved["identity"]["rule"], target);
+        assert_eq!(answer["data"]["sections"].as_array().unwrap().len(), 1);
+        // Every page of the rule's section, each row with its page's bases.
+        let mut pages = Vec::new();
+        let mut page = answer;
+        loop {
+            let rules = section(&page, "rules").clone();
+            let next = rules["page"]["nextOffset"].clone();
+            pages.push(rules);
+            if next.is_null() {
+                break;
+            }
+            let mut arguments = json!({"schemaVersion":1,"target":target,"detail":"full",
+                "limit":50,"aspects":["rules"],"offset":next});
+            if let Some(kind) = kind {
+                arguments["kind"] = json!(kind);
+            }
+            page = explore(&mut session, arguments);
+            success(&page);
+        }
+        let explored = |tag: &str| -> Vec<Value> {
+            pages
+                .iter()
+                .flat_map(|rules| {
+                    with_bases(rows(rules, tag), &rules["meta"]["rules"]["semanticBases"])
+                })
+                .collect()
+        };
+        for (tag, field) in TAGS {
+            // Support rows stay whole; instances are the rule's.
+            let mut expected: Vec<Value> = check
+                .iter()
+                .filter(|(from, row)| {
+                    *from == field
+                        && (matches!(tag, "rule_unassigned" | "rule_external_package")
+                            || row["rule"] == target)
+                })
+                .map(|(_, row)| row.clone())
+                .collect();
+            expected.iter_mut().for_each(explore_hint);
+            assert_eq!(explored(tag), expected, "{target} {field}");
+        }
+        assert!(!explored("rule_instance").is_empty(), "{target}");
+    }
+}
+
+/// A rule instance's rows are `trellis_rules_explain`'s for the same arguments: evidence,
+/// unknowns, exceptions and `omittedEvidence`, byte for byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_rules_instance_equals_explain() {
+    let rules = rules_text();
+    let checkout = Checkout::with_files(&rules_files(&rules)).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let mut all = checkout.session(ToolSet::All);
+    for rule in ["$layers", "no-calls"] {
+        let answer = explore(
+            &mut session,
+            json!({"schemaVersion":1,"target":rule,"detail":"full","limit":50}),
+        );
+        let instances = rows(section(&answer, "rules"), "rule_instance");
+        let row = &instances[0];
+        let mut instance = json!({"target":row["target"]});
+        if !row["destination"].is_null() {
+            instance["destination"] = row["destination"].clone();
+        }
+        // A row's own hint is the call, when it has one.
+        if let Some(call) = row.get("nextCall") {
+            assert_eq!(call["tool"], "trellis_explore");
+            assert_eq!(call["arguments"]["instance"], instance);
+            assert_eq!(call["arguments"]["target"], rule);
+            assert_eq!(call["arguments"]["kind"], "rule");
+        }
+        for limit in [None, Some(1), Some(50)] {
+            let mut arguments = json!({"schemaVersion":1,"target":rule,"kind":"rule",
+                "instance":instance,"detail":"full"});
+            let mut explain = json!({"schemaVersion":1,"rule":rule,"target":instance["target"]});
+            if let Some(destination) = instance.get("destination") {
+                explain["destination"] = destination.clone();
+            }
+            if let Some(limit) = limit {
+                arguments["limit"] = json!(limit);
+                explain["limit"] = json!(limit);
+            }
+            let answer = explore(&mut session, arguments);
+            success(&answer);
+            assert_eq!(answer["data"]["resolved"]["identity"]["instance"], instance);
+            let rules = section(&answer, "rules");
+            let explained = all.ask("trellis_rules_explain", explain);
+            assert!(explained.get("error").is_none(), "{explained}");
+            assert_eq!(explained["data"]["page"]["nextOffset"], Value::Null);
+            assert_eq!(rules["page"]["nextOffset"], Value::Null);
+            for (tag, field) in TAGS {
+                let got = with_bases(rows(rules, tag), &rules["meta"]["rules"]["semanticBases"]);
+                let expected = with_bases(
+                    explained["data"][field].as_array().unwrap().clone(),
+                    &explained["data"]["semanticBases"],
+                );
+                assert_eq!(
+                    serde_json::to_string(&got).unwrap(),
+                    serde_json::to_string(&expected).unwrap(),
+                    "{rule} {limit:?} {field}"
+                );
+            }
+            let explained_rows = rows(rules, "rule_instance");
+            assert!(!explained_rows.is_empty());
+            assert!(
+                explained_rows
+                    .iter()
+                    .all(|row| row.get("nextCall").is_none())
+            );
+        }
+        // The compact default answers the same call too.
+        let answer = explore(
+            &mut session,
+            json!({"schemaVersion":1,"target":rule,"instance":instance}),
+        );
+        success(&answer);
+        assert_eq!(answer["data"]["resolved"]["kind"], "rule");
+    }
+    // An instance that no row has is `not_found`, as explain answers it.
+    let answer = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":"no-calls","instance":{"target":{
+            "sourceSetId":"none","language":"rust","path":"src/none.rs",
+            "sid":"sid:v1:00000000000000000000000000000000"}}}),
+    );
+    assert_eq!(answer["error"]["code"], "not_found", "{answer}");
+}
+
+/// A layer or app sharing a rule's name resolves as itself unless `kind:"rule"` is given;
+/// a name no rule has is a typed miss, with rule suggestions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_rules_routing_is_deterministic() {
+    let rules = rules_text();
+    let checkout = Checkout::with_files(&rules_files(&rules)).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for (target, kind) in [("server", "layer"), ("srv", "app")] {
+        let answer = explore(&mut session, json!({"schemaVersion":1,"target":target}));
+        success(&answer);
+        assert_eq!(answer["data"]["resolved"]["kind"], kind, "{answer}");
+        let answer = explore(
+            &mut session,
+            json!({"schemaVersion":1,"target":target,"kind":"rule"}),
+        );
+        success(&answer);
+        assert_eq!(answer["data"]["resolved"]["kind"], "rule", "{answer}");
+        let omitted: Vec<_> = answer["data"]["omitted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|omission| omission["aspect"].as_str().unwrap())
+            .collect();
+        assert!(!omitted.contains(&"rules"));
+    }
+    for (arguments, candidates) in [
+        (
+            json!({"schemaVersion":1,"target":"$layer","kind":"rule"}),
+            json!([{"kind":"rule","target":"$layers"}]),
+        ),
+        (
+            json!({"schemaVersion":1,"target":"no-call"}),
+            json!([{"kind":"rule","target":"no-calls"}]),
+        ),
+        (
+            json!({"schemaVersion":1,"target":"no_such_rule_anywhere","kind":"rule"}),
+            json!([]),
+        ),
+    ] {
+        let answer = explore(&mut session, arguments.clone());
+        assert_eq!(answer["error"]["code"], "not_found", "{answer}");
+        assert_eq!(answer["error"].get("attemptedKind"), arguments.get("kind"));
+        assert_eq!(answer["error"]["candidates"], candidates, "{answer}");
+        assert_eq!(
+            answer["error"]["acceptedKinds"],
+            json!([
+                "symbol",
+                "file",
+                "directory",
+                "endpoint",
+                "layer",
+                "app",
+                "rule"
+            ])
+        );
+    }
+    // Another explicit kind misses a rule's name, and points at the rule.
+    let answer = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":"$layers","kind":"file"}),
+    );
+    assert_eq!(answer["error"]["code"], "unsupported_target", "{answer}");
+    let alternative = &answer["error"]["alternative"];
+    assert_eq!(alternative, &json!({"kind":"rule","target":"$layers"}));
+    let answer = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":alternative["target"],"kind":alternative["kind"]}),
+    );
+    success(&answer);
+    // A malformed instance is `invalid_request`.
+    let target = json!({"sourceSetId":"s","language":"rust","path":"src/lib.rs",
+        "sid":"sid:v1:00000000000000000000000000000000"});
+    for arguments in [
+        json!({"schemaVersion":1,"target":"$layers","kind":"file","instance":{"target":target}}),
+        json!({"schemaVersion":1,"target":"$layers","instance":{}}),
+        json!({"schemaVersion":1,"target":"$layers","instance":{"target":target,"extra":1}}),
+        json!({"schemaVersion":1,"target":"$layers","instance":{"target":"src/lib.rs"}}),
+        json!({"schemaVersion":1,"target":"$layers","instance":{"target":target,"destination":"x"}}),
+        json!({"schemaVersion":1,"target":"x".repeat(257),"instance":{"target":target}}),
+    ] {
+        let answer = explore(&mut session, arguments.clone());
+        assert_eq!(
+            answer["error"]["code"], "invalid_request",
+            "{arguments}: {answer}"
+        );
+    }
+}
+
+/// Every answer across kinds, successes and failures, names no tool but `trellis_explore`:
+/// no `nextCall.tool`, `error.tool` or text does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_rules_answers_name_only_explore() {
+    let rules = rules_text();
+    let checkout = Checkout::with_files(&rules_files(&rules)).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let mut hints = 0;
+    for target in [
+        "src/lib.rs::target",
+        "src/lib.rs",
+        "src",
+        "GET /health",
+        "web",
+        "srv",
+        "$layers",
+        "$external",
+        "$non_production",
+        "$unassigned",
+        "$declarations",
+        "no-calls",
+        ".trellis/rules.toml",
+        "./.trellis/rules.toml",
+        "trellis_rules_explain",
+        "trellis_rules_check",
+        "src/",
+        "no_such_thing",
+    ] {
+        for detail in ["compact", "full"] {
+            let answer = explore(
+                &mut session,
+                json!({"schemaVersion":1,"target":target,"detail":detail,"limit":50}),
+            );
+            hints += answer.to_string().matches("nextCall").count();
+            if target.contains(".trellis/rules.toml") {
+                assert_eq!(answer["error"]["code"], "unsupported_target", "{answer}");
+                assert!(answer["error"].get("tool").is_none());
+            }
+        }
+    }
+    // Instances with omitted evidence carry hints (#1672's fixture); each one is Explore's.
+    let checkout = Checkout::with_files(&[
+        (
+            "app_main.js",
+            "import('external');\nimport('external');\nimport('external');\n",
+        ),
+        (
+            "lib_000.js",
+            "import './app_main.js';\nimport { y } from './app_main.js';\n",
+        ),
+        ("lib_001.js", "import './app_main.js';\n"),
+        (
+            ".trellis/rules.toml",
+            "version = 1\n[layers.app]\norder = 1\npaths = [\"app_main.js\"]\n\
+             [layers.lib]\norder = 2\npaths = [\"lib_*.js\"]\n",
+        ),
+    ])
+    .await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for target in ["lib", "app", "lib_000.js", "$layers", "$external"] {
+        for detail in ["compact", "full"] {
+            let answer = explore(
+                &mut session,
+                json!({"schemaVersion":1,"target":target,"detail":detail}),
+            );
+            success(&answer);
+            hints += answer.to_string().matches("nextCall").count();
+        }
+    }
+    assert!(hints > 0, "no answer carried a hint");
+}
+
+/// The first `no-calls` instance as Explore's `instance` argument.
+fn first_instance(session: &mut Session) -> Value {
+    let answer = explore(
+        session,
+        json!({"schemaVersion":1,"target":"no-calls","detail":"full","limit":50}),
+    );
+    let row = &rows(section(&answer, "rules"), "rule_instance")[0];
+    let mut instance = json!({"target":row["target"]});
+    if !row["destination"].is_null() {
+        instance["destination"] = row["destination"].clone();
+    }
+    instance
+}
+
+/// Review of #1710: an instance is explained from the rules file the attempt captured. A
+/// rules edit after capture leaves the answer naming and evaluating that one file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_rules_instance_reads_only_the_captured_rules_file() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let rules = rules_text();
+    let checkout = Checkout::with_files(&rules_files(&rules)).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let instance = first_instance(&mut session);
+    let arguments =
+        json!({"schemaVersion":1,"target":"no-calls","instance":instance,"detail":"full"});
+    let before = explore(&mut session, arguments.clone());
+    success(&before);
+    let captured = before["data"]["resolved"]["identity"]["configuration"].clone();
+    assert!(captured["contentHash"].is_string(), "{before}");
+    // Once the next attempt has captured the file, an edit renames every rule.
+    let path = checkout.identity.root.join(".trellis/rules.toml");
+    let edited = rules.replace("id='no-calls'", "id='renamed'");
+    let fired = std::sync::Arc::new(AtomicBool::new(false));
+    let seen = fired.clone();
+    let hook: trellis::mcp::explore::TestHook = std::sync::Arc::new(move |stage| {
+        if stage == trellis::mcp::explore::Stage::Captured && !seen.swap(true, Ordering::AcqRel) {
+            std::fs::write(&path, &edited).unwrap();
+        }
+    });
+    let mut hooked = checkout.hooked(
+        ToolSet::Explore,
+        trellis::mcp::TransportHooksForTests {
+            explore: Some(hook),
+            ..Default::default()
+        },
+    );
+    let answer = explore(&mut hooked, arguments);
+    assert!(fired.load(Ordering::Acquire));
+    success(&answer);
+    assert_eq!(
+        answer["data"]["resolved"]["identity"]["configuration"],
+        captured
+    );
+    let rules = section(&answer, "rules");
+    assert_eq!(rules["meta"]["rules"]["rulesFile"], captured, "{answer}");
+    assert_eq!(
+        rows(rules, "rule_instance"),
+        rows(section(&before, "rules"), "rule_instance")
+    );
+}
+
+/// Review of #1710: with no published core for the captured rules file, an instance answers
+/// `building` as Explore's other routes do, and never asks the owner for a core.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_rules_instance_never_requests_a_core() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let rules = rules_text();
+    let checkout = Checkout::with_files(&rules_files(&rules)).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let instance = first_instance(&mut session);
+    let runtime = checkout
+        .registry
+        .lock()
+        .await
+        .activate(&checkout.identity.root_key)
+        .unwrap();
+    let scheduler = runtime.browser_scheduler().unwrap();
+    let requests = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = requests.clone();
+    scheduler.set_architecture_hook_for_tests(std::sync::Arc::new(move |point| {
+        if matches!(
+            point,
+            "architecture_read_waiting"
+                | "architecture_step_started"
+                | "architecture_build_started"
+        ) {
+            counted.fetch_add(1, Ordering::AcqRel);
+        }
+    }));
+    // The file no published core was built for; nothing hints the owner.
+    std::fs::write(
+        checkout.identity.root.join(".trellis/rules.toml"),
+        format!("{rules}\n[[rules]]\nid='extra'\nfor_each='any'\nforbid=[{{calls='any'}}]\n"),
+    )
+    .unwrap();
+    // A found-building attempt ends; spend the call's time so it answers at once.
+    let clock = runtime.clone();
+    runtime.set_mcp_building_gate_for_tests(std::sync::Arc::new(move || {
+        clock.advance_mcp_clock_for_tests(std::time::Duration::from_secs(3600));
+    }));
+    let answer = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":"no-calls","instance":instance}),
+    );
+    assert_eq!(answer["error"]["code"], "building", "{answer}");
+    assert_eq!(answer["error"]["retryable"], true, "{answer}");
+    let idle = scheduler.clone();
+    tokio::task::spawn_blocking(move || idle.await_architecture_idle_for_tests())
+        .await
+        .unwrap();
+    assert_eq!(requests.load(Ordering::Acquire), 0);
+}

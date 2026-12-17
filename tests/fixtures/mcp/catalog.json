@@ -546,7 +546,7 @@
                       "const": 1024
                     },
                     "concurrency": {
-                      "const": 4
+                      "const": 8
                     },
                     "deadlineMs": {
                       "const": 5000

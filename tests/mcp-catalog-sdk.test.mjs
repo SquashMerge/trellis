@@ -930,6 +930,7 @@ test("advertised inputs accept every call the full inputs judge, and the full in
 // 18,474 and 1,187 at toolVersion 63 (#1673). #1682 leaves bounds out of the advertised inputs:
 // 18,474 and 1,256 at toolVersion 66, 15,326 and 1,160 at toolVersion 67; after #1700 added
 // `offset`, 18,604 and 1,256 without this change and 15,434 and 1,160 with it (toolVersion 69).
+// #1705 adds Explore's `rule` kind and `instance`: 15,434 and 1,189 with this change.
 const DISCOVERY_BYTES = 15_872;
 const EXPLORE_DISCOVERY_BYTES = 1_216;
 test("code-mode discovery of the default and explore catalogs stays small", () => {

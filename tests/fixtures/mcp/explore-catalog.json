@@ -53,6 +53,9 @@
           ],
           "type": "object"
         },
+        "instance": {
+          "type": "object"
+        },
         "kind": {
           "enum": [
             "symbol",
@@ -60,7 +63,8 @@
             "directory",
             "endpoint",
             "layer",
-            "app"
+            "app",
+            "rule"
           ]
         },
         "limit": {

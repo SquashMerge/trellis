@@ -8,10 +8,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-pub(super) const MAX_ACTIVE: usize = 4;
+pub(super) const MAX_ACTIVE: usize = 8;
 const MAX_WORKERS: usize = 16;
-pub(super) const MAX_WAITING: usize = 12;
+/// Per connection, at most 32 validated calls wait for both permits (Decision 0009 §7).
+pub(super) const MAX_WAITING: usize = 32;
+/// The stdio relay can forward enough calls to fill the active slots and the FIFO.
 pub(crate) const MAX_OUTSTANDING: usize = MAX_ACTIVE + MAX_WAITING;
+/// A call has 10 seconds from receipt of its complete frame to acquire both permits.
 pub(crate) const QUEUE_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Default)]

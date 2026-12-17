@@ -2935,11 +2935,17 @@ impl<W: std::io::Write> Connection<W> {
                 continue;
             }
             let modern = self.session.mode() == session::Mode::Modern;
-            let result = match &admission.action {
+            // Only the static catalog may use its larger cap.
+            let cap = if matches!(admission.action, session::Action::List) {
+                wire::CATALOG_BYTES
+            } else {
+                wire::RESPONSE_BYTES
+            };
+            let result = match admission.action {
                 session::Action::Unknown => None,
                 session::Action::Call { name, arguments } => {
                     if name != architecture::PROMPT_NAME
-                        && tools::validate(name, arguments.as_ref()).is_err()
+                        && tools::validate(&name, arguments.as_ref()).is_err()
                     {
                         // Invalid calls never enter the FIFO. Their immediate
                         // outcome retains the original acceptance deadline.
@@ -2949,7 +2955,7 @@ impl<W: std::io::Write> Connection<W> {
                             let attempted =
                                 attempted_workspace(arguments.as_ref(), &self.workspace);
                             tools::result(
-                                name,
+                                &name,
                                 tools::admission_failure(
                                     &admission.id,
                                     admission::Failure::Deadline,
@@ -2959,7 +2965,7 @@ impl<W: std::io::Write> Connection<W> {
                             )
                         } else {
                             tools::prepare(
-                                name,
+                                &name,
                                 arguments.as_ref(),
                                 &admission.id,
                                 modern,
@@ -2969,14 +2975,15 @@ impl<W: std::io::Write> Connection<W> {
                         };
                         Some(result)
                     } else {
+                        let attempted = attempted_workspace(arguments.as_ref(), &self.workspace);
                         self.queue_call(QueuedCall {
                             token: admission.token,
                             id: admission.id,
-                            name: name.clone(),
-                            arguments: arguments.clone(),
+                            name,
+                            arguments,
                             relay,
                             modern,
-                            attempted: attempted_workspace(arguments.as_ref(), &self.workspace),
+                            attempted,
                             wait: self.admission.wait(&self.workspace, accepted),
                         })?;
                         continue;
@@ -3000,7 +3007,7 @@ impl<W: std::io::Write> Connection<W> {
                     if start_subscription(
                         admission.token,
                         &admission.id,
-                        request,
+                        &request,
                         &self.workspace,
                         &self.registry,
                         &self.sender,
@@ -3043,7 +3050,7 @@ impl<W: std::io::Write> Connection<W> {
                         session::Action::Initialize => catalog::initialize(),
                         session::Action::PromptList => architecture::list(modern),
                         session::Action::EventsList => events::list(),
-                        session::Action::Skills(method) => skills::answer(*method),
+                        session::Action::Skills(method) => skills::answer(method),
                         _ => catalog::list(
                             modern,
                             self.workspace.output_schemas,
@@ -3055,12 +3062,6 @@ impl<W: std::io::Write> Connection<W> {
             let response = match result {
                 Some(result) => architecture::response(&admission.id, result),
                 None => wire::ProtocolError::new(-32601, admission.id.clone()).response(),
-            };
-            // Only the static catalog may use its larger cap.
-            let cap = if matches!(admission.action, session::Action::List) {
-                wire::CATALOG_BYTES
-            } else {
-                wire::RESPONSE_BYTES
             };
             if let Some(value) = self
                 .session

@@ -18,18 +18,25 @@ through a shared lease.
 
 ### Tiers and the queue
 
-The lease has two slots, and each job names its tier in `MIMIR_HEAVY_TIER`:
+The main pool has two slots (`MIMIR_HEAVY_MAIN_SLOTS`, 2 to 8), and each job
+names its tier in `MIMIR_HEAVY_TIER`:
 
 - **medium** holds one slot, so two medium jobs can run at once. Use it for
-  verify, builds and tests whose timing is not being measured.
-- **large** holds both slots and runs alone. Use it for measurements and anything
-  that needs a quiet machine. The lease scripts treat a job that names no tier as
-  large.
-- **small** has its own slot and queue, so it never waits on medium or large
-  jobs. It is for short, bounded jobs such as the lint lane or one focused test
-  binary on a warm build. It runs at lower CPU priority with four build and test
-  threads, and stops a job that runs past `MIMIR_HEAVY_SMALL_MAX_S` (default
-  900 seconds) with a distinct exit code; rerun such a job at the medium tier.
+  verify, builds and tests whose timing is not being measured. It caps
+  `CARGO_BUILD_JOBS` at `MIMIR_HEAVY_MEDIUM_CARGO_JOBS` (default 8); a lower value
+  the caller sets is kept, and an explicit `-j` still wins. The lease scripts
+  treat a job that names no tier as medium.
+- **large** holds every main slot, then waits for running small jobs to finish,
+  so it runs alone. Use it for measurements and anything that needs a quiet
+  machine.
+- **small** has its own slots (`MIMIR_HEAVY_SMALL_SLOTS`, default 2) and queue,
+  so it doesn't wait on medium jobs. It is for short, bounded jobs such as the
+  lint lane or one focused test binary on a warm build. It runs at lower CPU
+  priority with four build and test threads, and stops a job that runs past
+  `MIMIR_HEAVY_SMALL_MAX_S` (default 900 seconds) with a distinct exit code;
+  rerun such a job at the medium tier. While a large job holds the machine, a new
+  small job queues in the main queue as medium and runs after it, keeping its
+  small CPU priority and limits but not the time cap.
 
 Waiting jobs queue first in, first out, so later medium jobs can't starve a large
 one. A large job at the head of the queue keeps the slot it gets while it waits
@@ -48,8 +55,10 @@ variable is set but the lease can't be used (including an unknown tier), verify
 fails instead of running without it.
 
 `MIMIR_HEAVY_LOCK_TIMEOUT` (seconds, default 7200) covers the time spent waiting
-plus the run itself. Raise it when the queue may be long. The other settings are
-listed at the top of `heavy_run.sh`.
+plus the run itself. Raise it when the queue may be long. `MIMIR_HEAVY_LABEL`
+adds a short display label to the job's holder and ticket records, so people
+reading the queue can tell jobs apart. The other settings are listed at the top
+of `heavy_run.sh`.
 
 This is scheduling between cooperating sessions on one machine. It is not a
 security boundary.
@@ -58,15 +67,17 @@ security boundary.
 
 `heavy_run.sh` and `heavy_run.py` are copies of `scripts/heavy_run.sh` and
 `scripts/heavy_run.py` from the public SquashMerge/mimir repository at commit
-`c4e7dadcc` (the small lane, mimir #2398, with the cross-host FIFO fix of #2397). `heavy_run.sh` is unmodified.
+`a6fd32a70` (tag `v1.0.0rc33`: main and small slot counts, the medium cargo-jobs
+cap, large fencing the small lane, the dead-owner ticket break and owner labels,
+mimir #475, #477, #478, #479 and #484). `heavy_run.sh` is unmodified.
 `heavy_run.py` has one Trellis change: when `MIMIR_HEAVY_LOCK_HELD` is non-empty,
 `run()` runs the command directly, as `heavy_run.sh` does. Every participant must
 run the same protocol, so don't change it here: change it in mimir, copy the new
 files over and keep that one change. The SHA-256 hashes of the mimir files:
 
 ```
-e552d52c9ff69c68f033ab66ebd892f8f5578704763f123f26b8154fd67e731d  heavy_run.sh
-af7fdb124700df6cc2989ea941add215bce69a7b4d8e39adc8c06274f585cc45  heavy_run.py
+ba239fc3774988c9b62169da3ba6ff70262ad5763021096ed56e7f228da8e582  heavy_run.sh
+b880e9fab8e4ba3db4f808007af8875a66b7811e637d710ea014dfff5dd8ee3a  heavy_run.py
 ```
 
 `heavy_run.sh` runs the `heavy_run.py` beside it, so the copies need no path
