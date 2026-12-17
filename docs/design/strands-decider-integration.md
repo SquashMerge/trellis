@@ -1,8 +1,10 @@
 # Design: the Strands diagram decider for Sequence and an agent method digest
 
-**Status: proposed design. No product code is in this change.** The contract text it needs
-is listed under [Contract amendments](#contract-amendments); each amendment lands as its own
-file with the slice that needs it.
+**Status: proposed design, revised to the owner's answers of 2026-12-16. No product code is
+in this change.** The contract text it needs is listed under
+[Contract amendments](#contract-amendments); each amendment lands as its own file with the
+slice that needs it. One dependency stays open for slice 0:
+[the method text convention](#open-dependency-for-slice-0).
 
 ## The owner's rulings (2026-12-16)
 
@@ -15,10 +17,33 @@ file with the slice that needs it.
    semantic search, instead of a Python worker. If that is feasible, make it the plan, and
    keep the bundle's Python worker only as a parity oracle or a fallback.
 
-This note's answer to ruling 3: **the Rust path is feasible and is the primary plan.**
-[The Rust runtime](#the-rust-runtime) says why and what it costs; the Python worker is a
-development-time parity oracle, and a product fallback only if the Rust port fails its
-parity gate.
+This note's answer to ruling 3: **the Rust path is feasible.** [The Rust runtime](#the-rust-runtime)
+says why and what it costs.
+
+### The owner's answers to this note's questions (2026-12-16)
+
+The owner accepted the supervisor's recommendations on the nine questions of the first
+draft:
+
+1. **Runtime.** In-process Rust (Candle) is the plan. The bundle's Python worker is a
+   development-time parity oracle only, never a product fallback.
+2. **Facts.** For slice 0, ask the bundle's author for both the training-time fact
+   extractor and its outputs on the benchmark.
+3. **Sequence ship bar.** The Sequence filter ships at **at least 85% accuracy** with
+   Trellis-built facts on the benchmark.
+4. **Digest goal.** The agent supplies the goal. A generic default goal ships only if it
+   measures at or above the model-free baseline digest. The model-free baseline digest
+   ships regardless.
+5. **CPU-only hosts.** The browser Sequence filter only. The model digest over MCP is
+   offered only where Metal is available and it fits the 5 s call deadline.
+6. **Method text convention.** Whether nested methods are dedented, and whether doc
+   comments and attributes are included, is a question for the bundle's author. It stays an
+   [open dependency for slice 0](#open-dependency-for-slice-0).
+7. **Memory.** Aim for Q8_0 (about 2 GB) if it passes the same parity gate, with bf16 as the
+   fallback form, and unload after 10 minutes idle.
+8. **Licence.** The Apache 2.0 statement at the pinned base revision is a sufficient
+   record.
+9. **Expanded callee bodies.** Later; out of scope for now.
 
 ## What the bundle is
 
@@ -128,7 +153,9 @@ Rust, Java, TypeScript, JavaScript and Python.
 "compiler evidence" whose extractor Trellis has not seen. Where Trellis's facts differ from
 it in distribution (sparser targets, heuristic effects, no CFG predecessors), accuracy can
 fall below 88% by an unmeasured amount. The bundle's own synthetic example sends empty
-`targets` and `effects`, so sparse facts are accepted, but not measured. Slice 1 measures it
+`targets` and `effects`, so sparse facts are accepted, but not measured. Slice 0 asks the
+bundle's author for the training-time extractor and its benchmark outputs (owner answer 2),
+and slice 2 measures the effect
 ([Accuracy with Trellis's facts](#accuracy-with-trelliss-facts)).
 
 ## The Rust runtime
@@ -184,15 +211,17 @@ Yes. Nothing in it needs Python at inference time.
     only the rows a request's tokens use are dequantized, as the reference does. Trellis
     already gathers rows this way for voyage's bf16 token table (#1247).
   - **Layers.** There are two forms, both converted at load, so nothing converted is ever
-    written or distributed:
-    - **bf16 (the first target).** Dequantize to bf16 exactly as the PyTorch reference
-      does, which gives byte-identical weights to that reference. About 3.8 GB resident.
-    - **Q8_0 (to be measured).** Requantize the dequantized weights to GGML Q8_0 (32-value
-      blocks, symmetric) for Candle's `QMatMul` on CPU and Metal. About 2.0 GB resident.
-      It is lossy relative to the MLX codes, and acceptable only if it passes the same
-      parity gate. There is no GGML type for affine 8-bit with group 64, so the exact
+    written or distributed. By owner answer 7, Q8_0 is the aim and bf16 the fallback:
+    - **Q8_0 (the target form).** Requantize the dequantized weights to GGML Q8_0
+      (32-value blocks, symmetric) for Candle's `QMatMul` on CPU and Metal. About 2.0 GB
+      resident. It is lossy relative to the MLX codes, so it ships only if it passes the
+      same parity gate. There is no GGML type for affine 8-bit with group 64, so the exact
       MLX quantization can't be kept without a custom kernel. A custom Candle op for MLX
       affine matmul is possible, but is not proposed unless both forms fail.
+    - **bf16 (the fallback form, built first).** Dequantize to bf16 exactly as the PyTorch
+      reference does, which gives byte-identical weights to that reference. About 3.8 GB
+      resident. It is built first because it separates port errors from quantization
+      error, and it is the shipped form if Q8_0 fails the gate.
 - **The tokenizer** is a standard `tokenizer.json` (Gemma 4, 262,144 tokens). Trellis already
   uses `tokenizers` 0.23.2; the bundle used 0.23.3. Prompt rendering (`core/prompt.py`) is
   plain string assembly with four control tokens, and the bundle checks their IDs at load;
@@ -228,22 +257,22 @@ shared layers add about 40 GFLOP.
 | Host | Form | Estimate per goal | Basis |
 |---|---|---|---|
 | M2 Max, MLX (bundle) | MLX 8-bit | 0.3–0.47 s p95 | measured |
-| M2 Max, Candle Metal | bf16 | about 0.5–1.5 s | Candle Metal at 1–3× MLX; to be measured |
+| M2 Max, Candle Metal | Q8_0 or bf16 | about 0.5–1.5 s | Candle Metal at 1–3× MLX; to be measured |
 | Linux or macOS CPU, Candle | Q8_0 or bf16 | about 2–8 s | 0.3–1 TFLOP/s effective; to be measured |
 
-Memory for bf16 is about 3.8 GB of layer weights plus activations, plus the page cache of the
-embedding rows touched. With the input bounds below, attention needs about 0.5 GB at worst,
-using query-chunked attention. Q8_0 saves about 1.8 GB.
+Memory for Q8_0 is about 2.0 GB of layer weights (bf16: about 3.8 GB), plus activations and
+the page cache of the embedding rows touched. With the input bounds below, attention needs
+about 0.5 GB at worst, using query-chunked attention.
 
-**Linux.** CPU works. CUDA is not a Trellis build target, so Linux is CPU-only, and at
-seconds per goal it suits the browser, behind a progress state, better than MCP's 5-second
-deadline. See open question 5.
+**Linux and other CPU-only hosts.** CPU works. CUDA is not a Trellis build target, so Linux
+is CPU-only. By owner answer 5, a CPU-only host gets the browser Sequence filter, behind a
+progress state, and not the model digest over MCP.
 
 ### Parity gate
 
 This follows the owner-ratified voyage rule in shape: per-item bounds plus no regression in
 aggregate. It is a proposal for ratification. It is run on CPU and on Metal, recorded
-separately, for each weight form.
+separately, for each weight form: bf16 first, then Q8_0, which ships only if it passes.
 
 1. **Packet and features.** For every benchmark request, the Rust packet builder's blocks,
    syntax metadata, branches, error flags and syntactic `depends_on` equal the bundle's
@@ -259,7 +288,8 @@ separately, for each weight form.
    probabilities.
 
 The benchmark inputs are needed for this: requests, packets, labels, the MLX outputs and,
-for check 1, hidden-state rows. They are not in the bundle and come from its author. Some
+for check 1, hidden-state rows. They are not in the bundle and come from its author in
+slice 0, with the training-time fact extractor and its benchmark outputs (owner answer 2). Some
 of the benchmark's methods are private code, so these inputs stay in the private evidence
 archive outside Git, as the voyage reference corpus does. The utility and checker are
 committed; the data is not.
@@ -275,26 +305,18 @@ The parity gate proves the port. A separate measurement says what users get:
 
 The reports give accuracy and compression per arm and per language. This needs the
 benchmark methods indexed by Trellis: the public ones are cloned at their revisions, and the
-private ones stay local. If B or C falls well below A, the facts are the work, and the owner
-decides whether to ship (open question 3).
+private ones stay local.
+
+**Ship bar (owner answer 3).** The Sequence filter ships when arm B reaches **at least 85%
+accuracy** on the benchmark, with the shipped weight form. Comparing Trellis's facts with
+the training-time extractor's outputs (answer 2) shows which fact a shortfall comes from.
 
 ### The Python worker's role
 
-**Parity oracle.** A development tool runs the bundle's `ordinal.py` in the bundle's own
-Python 3.12 environment to produce reference outputs for fixtures and for the gate. The
-daemon never launches it, and CI never needs it.
-
-**Fallback, only if the Rust gate fails.** In that case it would become a resident worker on
-the T09 resident-server model:
-
-- an allow-listed environment;
-- one process group;
-- sampled RSS;
-- idle stop and back-off;
-- JSONL with a per-request deadline.
-
-It would need its own T09-style contract and an approval like a producer's, because it runs
-user-supplied Python. This note does not propose it.
+**Parity oracle only (owner answer 1).** A development tool runs the bundle's `ordinal.py` in
+the bundle's own Python 3.12 environment to produce reference outputs for fixtures and for
+the gate. The daemon never launches it, CI never needs it, and it is never a product
+fallback. If the Rust port fails its gate, the port is fixed.
 
 ## Proposed design
 
@@ -305,7 +327,7 @@ user-supplied Python. This note does not propose it.
 [decider]
 bundle = "/absolute/path/strands-diagram-decider-v1"   # no default; absent = off
 backend = "auto"                                       # auto | cpu | metal
-weights = "bf16"                                       # bf16 | q8_0 (q8_0 only if slice 6 accepts it)
+weights = "q8_0"                                       # q8_0 | bf16; q8_0 only once it passes the gate
 ```
 
 `TRELLIS_DECIDER_BUNDLE` and `TRELLIS_DECIDER_BACKEND` are development overrides, as for
@@ -348,9 +370,11 @@ the last failure.
 - `busy`;
 - `unsupported_language`;
 - `method_unsupported` (parse or bounds);
+- `not_offered` (the model digest on a host without Metal, owner answer 5);
 - `failed` (runtime error).
 
-None of these is a partial result: the consumer shows the unfiltered view or the full body.
+None of these is a partial result: Sequence shows the unfiltered view, and the digest falls
+back to the model-free baseline digest.
 
 ### One resident model per daemon
 
@@ -358,9 +382,9 @@ The decider lives in a `DeciderService` owned by the per-user daemon, beside the
 service. That makes it one model per host, because there is one daemon per user.
 
 - **Load.** Lazy, on the first goal request; never at daemon start.
-- **Unload.** 600 s after the last request, as for search, or on `daemon stop`. Both models
-  may be resident at once. On a memory-constrained host the user keeps the decider off by
-  not configuring it.
+- **Unload.** 600 s (10 minutes) after the last request, as for search, or on
+  `daemon stop` (owner answer 7). Both models may be resident at once. On a
+  memory-constrained host the user keeps the decider off by not configuring it.
 - **One job at a time.** The service owns the model and runs requests FIFO from a bounded
   queue of 8. A full queue answers `busy`. A request names one method and one goal, and
   inference for different goals is never batched across requests.
@@ -425,8 +449,10 @@ proposed for the first slices.
 - **Unavailable.** When the decider is unavailable, the view is the unfiltered view with
   `goal.state: "unavailable"` and the reason.
 - **Scope.** The filter applies to the seed's own body only. Expanded callee bodies keep
-  today's rules. Filtering them would need one inference per body, at about 0.5 s or more
-  each; it is a later step, if the owner wants it.
+  today's rules. Filtering them would need one inference per body; by owner answer 9 that
+  is later work, out of scope here.
+- **CPU-only hosts.** The filter is offered there too (owner answer 5), behind a progress
+  state, because a goal can take seconds.
 - **Interactions and Pele.** Both are unchanged: the filter only hides steps, and the
   renderer draws what is shown.
 
@@ -436,40 +462,51 @@ proposed for the first slices.
 through `trellis_declaration` with `includeBody` (#1597) or Explore's `source` aspect
 (#1584). The digest belongs **there**, as a form of the body, not as a new tool:
 
+There are two digests (owner answer 4):
+
+- **The baseline digest** is model-free and deterministic. It keeps the signature, calls,
+  control headers and exits, and drops plain local bindings and logging. It is built from
+  slice 1's block extraction, so it needs no bundle. It ships regardless, on every host.
+- **The model digest** is goal-driven. The agent supplies the goal, ideally its own
+  question ("how is a refund posted to the ledger?"), which is in distribution: the model
+  was trained on goal-specific diagram questions. It is offered only where Metal is
+  available and it fits the 5 s call deadline (owner answer 5).
+
+The wire:
+
 - **Input.** `trellis_declaration` gains an optional `digest: {goal?: string (1–500 bytes),
   level?: "overview"|"standard"|"detailed"}`, which implies `includeBody`. The default level
-  is `standard`.
-- **Output.** `data.body.text` holds the method's signature line, then every block kept at
-  that level with its own lines, with one marker line per run of omitted lines (for
-  example `    … 6 lines omitted`). `data.digest` holds the state, the reason, the goal
-  used, the level, the kept and total block counts and `omittedLines`.
-- **Unavailable.** When the decider is unavailable, or the method is unsupported or over
-  bounds, the body is today's full body with the typed reason, so an agent never loses text
-  it asked for.
+  is `standard`. With a goal, the model digest is used; without one, the baseline.
+- **Output.** `data.body.text` holds the method's signature line, then every kept block with
+  its own lines, with one marker line per run of omitted lines (for example
+  `    … 6 lines omitted`). `data.digest` holds `kind` (`model` or `baseline`), the reason
+  when a requested model digest fell back, the goal used, the level, the kept and total
+  block counts and `omittedLines`.
+- **Fallback.** When a model digest was asked for but the decider is unavailable, not
+  offered (no Metal), over its deadline, or the method is unsupported or over bounds, the
+  answer is the baseline digest, with `kind: "baseline"` and the typed reason. If the
+  baseline itself cannot be built (the method does not parse), the body is today's full
+  body with the reason. This fallback is this note's proposal; the owner's answers do not
+  name it.
 - **Catalog cost.** The input adds a few hundred bytes to one default entry, which keeps it
   within the 4 KiB entry and 64 KiB default-frame budgets (#1590). The full-catalog cap goes
   to 512 KiB in #1726, with room to spare. `toolVersion` bumps.
 - **Explore.** Explore's `source` aspect can take the same `digest` input in a later slice,
   within its 3 KiB and 8 KiB entry budgets.
 
-**The goal.** The best goal is the agent's own question ("how is a refund posted to the
-ledger?"), which is in distribution: the model was trained on goal-specific diagram
-questions. When the agent gives none, Trellis uses a fixed generic goal, for example "Show
-the main steps of this method: the calls it makes, the decisions that change its path, the
-state it changes and what it returns." **That is out of distribution.** It is measured
-before it is offered:
+**A generic default goal**, for example "Show the main steps of this method: the calls it
+makes, the decisions that change its path, the state it changes and what it returns", would
+let a goal-less request use the model. **That goal is out of distribution.** By owner
+answer 4 it ships only if it measures at or above the baseline digest:
 
 1. **Coverage.** On benchmark methods with several labelled goals, compare the generic
-   goal's keep set with the union of blocks any goal keeps at standard. Report recall and
-   compression.
-2. **Baseline.** Build a deterministic, model-free digest the same way: keep the signature,
-   calls, control headers and exits, and drop plain local bindings and logging. Measure it
-   identically. If it comes close, the generic digest may not need the model at all.
-3. **Agents.** In the #264 / #1377 agent benchmark, compare the full body, the baseline
+   goal's keep set, and the baseline digest's, with the union of blocks any goal keeps at
+   standard. Report recall and compression for each.
+2. **Agents.** In the #264 / #1377 agent benchmark, compare the full body, the baseline
    digest, the model digest with the generic goal and the model digest with the agent's
    goal. Measure tokens read and task success.
 
-The default-goal behaviour ships only if the measurements support it (open question 4).
+Until the generic goal clears that bar, a request without a goal gets the baseline digest.
 
 ### Determinism and tests
 
@@ -499,8 +536,8 @@ The default-goal behaviour ships only if the measurements support it (open quest
 - **MLX-LM** is MIT. Trellis uses none of its code; it ports the PyTorch reference, which is
   the bundle's own Apache 2.0 code.
 - **The base model.** The model card for `google/gemma-4-E2B-it` states Apache 2.0 and links
-  Google's Gemma 4 licence page. Before the pin is ratified, the supervisor records that
-  licence at the pinned base revision `3e22461f`.
+  Google's Gemma 4 licence page. By owner answer 8, that statement at the pinned base
+  revision `3e22461f` is a sufficient record.
 - **What ships.** Trellis distributes none of the weights, converted forms included. Its
   ported code carries the Apache 2.0 attribution header that `qwen3.rs` uses for Candle,
   naming the bundle's release.
@@ -523,8 +560,9 @@ Each is a new file under `docs/amendments/`, with a one-line pointer at the rule
    the visible-bound treatment and the status text. It amends "no model calls": a request
    with a `goal` may run the local decider, and a request without one never does.
 3. **mcp-readonly-pilot-contract: the declaration digest.** This adds the `digest` input,
-   the digest body, `data.digest`, the full-body fallback with a typed reason, the catalog
-   budget check and the `toolVersion` bump.
+   the baseline and model digest bodies, `data.digest`, the Metal-only offer of the model
+   digest, the fallback to the baseline with a typed reason, the catalog budget check and
+   the `toolVersion` bump. The baseline part can land first, on its own.
 4. **Settings.** `[decider]` joins `~/.config/trellis/config.toml`, whose parser rejects
    unknown keys today.
 
@@ -536,10 +574,13 @@ are the record. If the owner prefers a decision for "Trellis runs a local decisi
 
 Estimates are agent working time, before review.
 
-0. **Reference inputs (no Trellis code).** The bundle's author supplies the benchmark
-   inputs, labels, MLX outputs and hidden-state rows, plus a description of the
-   training-time fact extractor (open question 2). Also needed are the method-text
-   convention for nested methods (open question 6) and the offline goldens for slice 1.
+0. **Reference inputs (no Trellis code).** From the bundle's author:
+   - the benchmark inputs, labels, MLX outputs and hidden-state rows;
+   - the training-time fact extractor and its outputs on the benchmark (owner answer 2);
+   - the [method text convention](#open-dependency-for-slice-0).
+
+   Then the offline goldens for slice 1 are produced. This PR stays a draft until this
+   data arrives.
 1. **Packet builder and heads.** About 4–5 days.
    - The port of `extract` and the def-use and link logic.
    - Trellis facts from one admitted snapshot.
@@ -547,52 +588,40 @@ Estimates are agent working time, before review.
    - The readout, context, relevance and ordinal heads.
    - Golden tests, the `FakeDecider` and gate check 1.
    - The fact measurement's arms B and C are prepared but run in slice 2.
-2. **The Candle Gemma 4 E2B forward.** About 5–7 days.
-   - The loader with pin verification, the MLX affine unpack to bf16, the memory-mapped
-     embedding gathers and the packed forward.
-   - The tiny-checkpoint test, the parity utility, gate checks 2 and 3 on Metal and CPU,
-     the fact measurement (arms A–C) and the latency and memory report.
+2. **The Candle Gemma 4 E2B forward.** About 6–8 days.
+   - The loader with pin verification, the MLX affine unpack to bf16, the Q8_0
+     requantization, the memory-mapped embedding gathers and the packed forward.
+   - The tiny-checkpoint test, the parity utility, gate checks 2 and 3 on Metal and CPU for
+     bf16 and then Q8_0, the fact measurement (arms A–C, against the 85% bar) and the
+     latency and memory report.
    - **Owner checkpoint:** gate and accuracy results before any product surface.
 3. **Daemon service and CLI.** About 2–3 days. The `DeciderService`, configuration,
    `decider check` and `status`, typed reasons, the caches and the local-topology
    amendment.
-4. **Sequence goal filter.** About 2–3 days. The server annotation, browser controls, level
-   switching and the sequence amendment.
-5. **Agent digest.** About 2–3 days. The declaration `digest`, the catalog budget, the MCP
-   amendment, the generic-goal coverage and baseline measurement, then the agent benchmark
-   arm.
-6. **CPU and Linux timing; Q8_0.** About 1–2 days. Measure CPU on Linux and macOS for both
-   weight forms against the gate, and record latency. Accept `weights = "q8_0"` only if it
-   passes.
+4. **Sequence goal filter.** About 2–3 days, once arm B meets the 85% bar. The server
+   annotation, browser controls, level switching, the CPU progress state and the sequence
+   amendment.
+5. **Agent digests.** About 3–4 days.
+   - **5a: the baseline digest.** Needs only slice 1's block extraction, so it can land
+     before slices 2–4. The declaration `digest` input, the catalog budget and the MCP
+     amendment's baseline part.
+   - **5b: the model digest.** The goal-driven digest on Metal, the fallback to the
+     baseline, the generic-goal coverage measurement and the agent benchmark arms.
+6. **CPU and Linux timing.** About 1 day. Measure the shipped weight form on Linux and
+   macOS CPU and record latency for the browser filter's progress state.
 
-## Open questions for the owner
+## Open dependency for slice 0
 
-1. **Make Rust the plan?** This note finds the in-process Rust path feasible and
-   recommends it, with no Python in the product. Is the Python worker wanted even as a
-   fallback, or only as the parity oracle?
-2. **Fact parity.** The model was measured on "compiler evidence" from an extractor Trellis
-   has not seen. Should the bundle's author share that extractor's rules (or its outputs on
-   the benchmark), so Trellis matches them? Or should Trellis ship its own facts and accept
-   whatever slice 2 measures?
-3. **The accuracy bar to ship.** What accuracy with Trellis-built facts (arm B) is good
-   enough to ship the Sequence filter? For example, within 3 points of the reference
-   packets.
-4. **The digest goal.** Ship the digest only when the agent supplies a goal, or also with a
-   generic default goal if the coverage measurement supports it? And should the model-free
-   baseline digest ship regardless, if it measures well?
-5. **CPU-only hosts.** At an estimated 2–8 s per goal, offer the MCP digest on CPU at all,
-   given the 5 s call deadline? Or keep CPU hosts to the browser filter?
-6. **Method text convention.** For a method nested in a class or `impl`, does the decider
-   expect the text dedented? Python especially: tree-sitter rejects an indented `def`
-   parsed alone. And does it include doc comments and attributes? Only the bundle's author
-   can answer; the answer fixes Trellis's state text.
-7. **Memory.** bf16 is about 3.8 GB resident while loaded, beside the search model. Is
-   lazy load with a 10-minute idle unload acceptable, or should the decider unload
-   immediately after each burst on memory-constrained hosts?
-8. **Licence record.** Confirm that the Apache 2.0 statement on the base model card at
-   revision `3e22461f` is sufficient, given that Trellis distributes no weights.
-9. **Callee bodies.** Should the goal filter later apply to expanded callee bodies (one
-   inference each), or stay seed-only?
+**The method text convention** (owner answer 6) is a question for the bundle's author. For
+a method nested in a class or `impl`:
+
+- Does the decider expect the text dedented? This matters most for Python, because
+  tree-sitter rejects an indented `def` parsed alone, and the bundle parses the method
+  text alone.
+- Does the text include doc comments and attributes?
+
+The answer fixes Trellis's state text and its block extraction. Slice 1 cannot be finished
+without it.
 
 ## Out of scope
 
@@ -601,4 +630,6 @@ Estimates are agent working time, before review.
 - Images, and the bundle's other variants (`score.py`'s 16 variants). Only the ordinal
   release path that `ordinal.py` runs is ported.
 - A hosted model of any kind (ruling 2).
+- A Python worker in the product (owner answer 1).
+- Goal filtering of expanded callee bodies (owner answer 9).
 - Fine-tuning or retraining.
