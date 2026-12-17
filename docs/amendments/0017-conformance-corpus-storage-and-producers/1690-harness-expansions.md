@@ -3,7 +3,7 @@
 - **Issue:** [#1690](https://github.com/SquashMerge/trellis/issues/1690)
 - **Owner ruling:** extend the resident rust-analyzer driver to emit call-ness, expansion origin, triggers and generated members, bounded and versioned, following #1419's pin and release flow (owner, 2026-12-13, on [#1690](https://github.com/SquashMerge/trellis/issues/1690)); the design's harness oracles, accepted with the owner's rulings of 2026-12-16/17 on [#1728](https://github.com/SquashMerge/trellis/pull/1728)
 - **Date:** 2026-12-13
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-17 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner-approved #1690 design (#1728, owner answers of 2026-12-17: separate CLI-identical sidecar, harness equality including inherited and sidecar-only cases), as confirmed in Prime's source review of #1732 (issuecomment-7804613369).
 - **Amends:** [Decision 0017, item 5](../../semantic-evidence/decisions/0017-conformance-corpus-storage-and-producers.md#decision)
 
 This adds oracles to the **Harness** rule of
