@@ -23,6 +23,81 @@ pub struct UnmeasuredPlace {
     pub line: u64,
 }
 
+/// #1688: the documents of a file-level references answer whose uncovered source could hold
+/// another of its sites, with why each is uncovered.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReferenceGaps {
+    pub documents: u64,
+    /// The first [`SAMPLES`] of them, in document order, each at its first uncovered place.
+    pub samples: Vec<ReferenceGap>,
+    /// How many documents each cause leaves uncovered.
+    pub causes: BTreeMap<&'static str, u64>,
+}
+
+/// One document's first uncovered place, and why it is uncovered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReferenceGap {
+    pub path: String,
+    pub line: u64,
+    pub cause: &'static str,
+}
+
+impl ReferenceGaps {
+    /// The causes, most documents first, then by code.
+    pub fn causes(&self) -> Vec<(&'static str, u64)> {
+        let mut causes: Vec<_> = self.causes.iter().map(|(c, n)| (*c, *n)).collect();
+        causes.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        causes
+    }
+}
+
+/// #1688: every reference gap cause code, closed.
+pub const REFERENCE_GAP_CAUSES: [&str; 11] = [
+    "opaqueMacros",
+    "syntaxError",
+    "walkBounds",
+    "parseBudget",
+    "evidenceBudget",
+    "oversized",
+    "notUtf8",
+    "nonRegular",
+    "extractionFailed",
+    "noReferenceInventory",
+    "other",
+];
+
+/// #1688: why a document's source is uncovered for references, as a stable code, from its
+/// selected native tuple. Recorded opaque gaps the producer did not prove are
+/// `opaqueMacros`; the whole document is uncovered for every other cause.
+fn reference_gap_cause(
+    state: &str,
+    diagnostic: Option<&str>,
+    available: Option<bool>,
+) -> &'static str {
+    if let Some(skip) = crate::skipped_source::SKIPS
+        .iter()
+        .find(|skip| Some(skip.diagnostic()) == diagnostic)
+    {
+        return match skip {
+            crate::skipped_source::Skip::Oversized => "oversized",
+            crate::skipped_source::Skip::NotUtf8 => "notUtf8",
+            crate::skipped_source::Skip::NonRegular => "nonRegular",
+        };
+    }
+    if state == "failed" {
+        return "extractionFailed";
+    }
+    match diagnostic {
+        Some(text) if text.starts_with("parser recovered") => "syntaxError",
+        Some(text) if text.starts_with("syntax beyond native walk bounds") => "walkBounds",
+        Some(text) if text == crate::measured_parse::DIAGNOSTIC => "parseBudget",
+        Some(text) if text == crate::evidence_limits::DIAGNOSTIC => "evidenceBudget",
+        Some(OPAQUE_ONLY_DIAGNOSTIC) => "opaqueMacros",
+        _ if available != Some(true) => "noReferenceInventory",
+        _ => "other",
+    }
+}
+
 /// What an answer's site would look like in unmeasured source.
 #[derive(Clone, Copy, Debug)]
 pub enum Probe<'a> {
@@ -628,6 +703,143 @@ impl EvidenceResponse {
             self.mcp_probe_any(&document, probes, &mut unmeasured)?;
         }
         Ok(unmeasured)
+    }
+}
+
+impl EvidenceResponse {
+    /// #1688: which of `documents` have uncovered source that could hold a file-level
+    /// reference: any region #1684's reference inventory leaves unproved, or the whole
+    /// document when that inventory cannot be credited (a failed or otherwise partial tuple,
+    /// an unread source, no reference inventory). No name or call test narrows it: under
+    /// re-exports and aliases a reference need not spell its destination. Rows of documents
+    /// outside `documents` are read and skipped, never probed; only a sampled document's
+    /// leading bytes are read, for its line.
+    pub(super) fn mcp_reference_scope_gaps(
+        &self,
+        selected: &ReadRevision,
+        producers: &str,
+        documents: &[crate::native_records::DocumentKey],
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<ReferenceGaps> {
+        let mut gaps = ReferenceGaps::default();
+        if documents.is_empty() {
+            return Ok(gaps);
+        }
+        let wanted: BTreeSet<(&str, &str, &str)> = documents
+            .iter()
+            .map(|key| {
+                (
+                    key.source_set_id.as_str(),
+                    key.language.as_str(),
+                    key.path.as_str(),
+                )
+            })
+            .collect();
+        let mut statement = self.db.prepare_cached(
+            "SELECT n.source_set_id,m.language,m.path,m.vid,m.coverage_state,
+                    m.coverage_diagnostic,f.available,
+                    EXISTS(SELECT 1 FROM native_version_capability_gaps known WHERE known.vid=m.vid),
+                    g.start_byte,proof.start_byte IS NOT NULL
+             FROM revision_documents m
+             JOIN native_revisions n ON n.id=m.revision_id
+             LEFT JOIN native_version_capability_families f ON f.vid=m.vid AND f.kind='reference'
+             LEFT JOIN native_version_capability_gaps g ON g.vid=m.vid AND g.kind='reference'
+             LEFT JOIN json_each(?2) producer ON producer.key=m.language
+             LEFT JOIN semantic_coverage c ON c.revision_id=m.revision_id AND c.producer_id=producer.value
+                AND c.language=m.language AND c.path=m.path AND c.requested=1 AND c.selected=1
+                AND c.state IN ('complete','partial')
+             LEFT JOIN document_versions v ON v.vid=m.vid
+             LEFT JOIN semantic_payloads p ON p.payload_id=c.payload_id AND p.version_id=v.id
+             LEFT JOIN semantic_reference_regions proof ON proof.payload_id=p.payload_id
+                AND proof.start_byte=g.start_byte AND proof.end_byte=g.end_byte
+                AND NOT EXISTS (
+                    SELECT 1 FROM semantic_projection_origins o
+                    WHERE o.revision_id=c.revision_id AND o.producer_id=c.producer_id
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM semantic_coverage_freshness cf
+                    WHERE cf.revision_id=c.revision_id AND cf.tuple_id=c.tuple_id AND cf.freshness<>'fresh'
+                )
+             WHERE m.revision_id=?1 AND m.coverage_selected=1
+               AND (m.coverage_state IN ('partial','failed') OR f.available IS NOT 1 OR g.vid IS NOT NULL)
+             ORDER BY m.path,m.language,n.source_set_id,g.start_byte,g.end_byte",
+        )?;
+        let mut rows = statement.query(params![selected.key, producers])?;
+        let mut next = rows.next()?;
+        while let Some(first) = next {
+            check()?;
+            let key = crate::native_records::DocumentKey {
+                source_set_id: first.get(0)?,
+                language: first.get(1)?,
+                path: first.get(2)?,
+            };
+            let vid: i64 = first.get(3)?;
+            let state: String = first.get(4)?;
+            let diagnostic: Option<String> = first.get(5)?;
+            let available: Option<bool> = first.get(6)?;
+            let has_inventory: bool = first.get(7)?;
+            let recorded = available == Some(true)
+                && (state == "complete"
+                    || (has_inventory && recorded_only(&state, diagnostic.as_deref())));
+            let mut first_gap = None;
+            while let Some(row) = next {
+                if row.get::<_, i64>(3)? != vid {
+                    break;
+                }
+                check()?;
+                // Only the exact native gap a published region proves is discharged (#1684).
+                if recorded
+                    && first_gap.is_none()
+                    && !row.get::<_, bool>(9)?
+                    && let Some(start) = row.get::<_, Option<i64>>(8)?
+                {
+                    first_gap = Some(usize::try_from(start)?);
+                }
+                next = rows.next()?;
+            }
+            if !wanted.contains(&(
+                key.source_set_id.as_str(),
+                key.language.as_str(),
+                key.path.as_str(),
+            )) {
+                continue;
+            }
+            let unread = unread(diagnostic.as_deref());
+            let (at, cause) = if !unread && recorded {
+                match first_gap {
+                    Some(at) => (at, "opaqueMacros"),
+                    None => continue,
+                }
+            } else {
+                (
+                    0,
+                    reference_gap_cause(&state, diagnostic.as_deref(), available),
+                )
+            };
+            gaps.documents += 1;
+            *gaps.causes.entry(cause).or_default() += 1;
+            if gaps.samples.len() < SAMPLES {
+                let mut lines = 0;
+                if at > 0 {
+                    let blob = self.db.blob_open(
+                        rusqlite::MAIN_DB,
+                        "document_versions",
+                        "source_bytes",
+                        vid,
+                        true,
+                    )?;
+                    let mut prefix = vec![0; at];
+                    blob.read_at_exact(&mut prefix, 0)?;
+                    lines = prefix.iter().filter(|&&byte| byte == b'\n').count();
+                }
+                gaps.samples.push(ReferenceGap {
+                    path: key.path.clone(),
+                    line: u64::try_from(lines)? + 1,
+                    cause,
+                });
+            }
+        }
+        Ok(gaps)
     }
 }
 

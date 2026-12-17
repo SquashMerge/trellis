@@ -16,6 +16,7 @@ mod canonical;
 mod cargo_workspace;
 mod catalog_digest;
 mod charge_plan;
+pub(crate) mod completeness;
 pub(crate) mod declaration_owners;
 use declaration_owners::{Attribution, OwnerCounts};
 pub mod external;
@@ -86,6 +87,9 @@ pub struct Projection {
     pub(crate) paths: BTreeMap<(bool, usize, usize), EdgePaths>,
     /// The path selections `paths` answers, sorted and distinct.
     pub(crate) path_selections: Vec<PathSelection>,
+    /// #1688: the answer's sites, partitioned once before sampling, and the documents whose
+    /// uncovered source could hold another site of it. Never serialized here.
+    pub(crate) scope: completeness::Scope,
 }
 
 /// Each Rust document's proved crate and what that crate's own manifest binds (#1274): how
@@ -364,6 +368,8 @@ struct SourceReferences {
     /// below this file, from each glob site's structural resolution: never the names a
     /// glob passes on, which a lookup reads from the source module on demand.
     globs: BTreeMap<String, ModuleGlobs>,
+    /// #1688: what proves each recorded site, in ordinal order, before sampling.
+    proofs: Vec<completeness::SiteProof>,
 }
 #[cfg(all(test, feature = "test-support"))]
 impl ReferenceBase {
@@ -390,6 +396,7 @@ impl SourceReferences {
     /// most edges sample one site in a list that grew to four.
     fn shrink_to_fit(&mut self) {
         self.unresolved.shrink_to_fit();
+        self.proofs.shrink_to_fit();
         for edge in self.edges.values_mut() {
             edge.calls.shrink_to_fit();
             edge.others.shrink_to_fit();
@@ -844,6 +851,9 @@ pub(crate) struct DisplaySelection<'a> {
     pub test_features: &'a [String],
     pub sample_limit: usize,
     pub checkout_partial_files: bool,
+    /// #1688: whether the read adds `completeness`, which probes the index. MCP answers do;
+    /// the CLI keeps its own contract.
+    pub completeness: bool,
 }
 
 impl<'a> DisplaySelection<'a> {
@@ -2076,6 +2086,7 @@ fn file_references<'a>(
         semantic: 0,
         reexports: BTreeMap::new(),
         globs: BTreeMap::new(),
+        proofs: Vec::new(),
     };
     let mut source_packages = SourcePackageDescriptors::new();
     // Whether a site carries semantic metadata, which a later core rebases (#1310).
@@ -2411,6 +2422,11 @@ fn record_site(
     let bound = site.mapping == "semantic";
     let semantic = bound && resolution.residual.is_none();
     let mapped = !resolution.targets.is_empty();
+    found.proofs.push(completeness::SiteProof::of(
+        &site,
+        mapped,
+        resolution.residual.is_some(),
+    )?);
     let covered = found
         .coverage
         .entry((test, site.gates.clone()))
@@ -2845,6 +2861,9 @@ impl ReferenceBase {
         let mut owners = BTreeMap::new();
         let mut unresolved_owners = [OwnerCounts::default(), OwnerCounts::default()];
         let (mut scanned, mut mapped, mut semantic_sites) = (0usize, 0usize, 0usize);
+        // #1688: an inbound relation into no destination is empty.
+        let applicable = destinations.is_none_or(|members| !members.is_empty());
+        let mut scope = completeness::Scope::default();
         for (source, native) in self.sources.iter().enumerate() {
             check()?;
             let Some(found) = display.get(&source).or(native.as_deref()) else {
@@ -2870,6 +2889,14 @@ impl ReferenceBase {
             } else {
                 BTreeMap::new()
             };
+            if applicable {
+                scope.add(
+                    &identities[source],
+                    found,
+                    |ordinal| destinations.is_none() || selected_sites.contains_key(&ordinal),
+                    check,
+                )?;
+            }
             if destinations.is_some() && selected_sites.is_empty() {
                 continue;
             }
@@ -3113,6 +3140,7 @@ impl ReferenceBase {
             rust_crates: self.rust_crates.clone(),
             paths: path_matches,
             path_selections: rules.paths.to_vec(),
+            scope,
         })
     }
 }
@@ -4205,6 +4233,7 @@ fn producer_display_keeps_overlapping_structural_residuals_and_test_membership()
         test_features: &[],
         sample_limit: 5,
         checkout_partial_files: false,
+        completeness: false,
     };
     let rows = response
         .architecture_producer_references(fixture.pin, |_, _| true, &mut || Ok(()))

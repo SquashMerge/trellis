@@ -736,7 +736,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 69
+                  "const": 70
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -13333,6 +13333,123 @@
           ],
           "type": "object"
         },
+        "ReferenceCompleteness": {
+          "additionalProperties": false,
+          "properties": {
+            "boundSites": {
+              "$ref": "#/$defs/UInt"
+            },
+            "gapCauses": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "cause": {
+                    "enum": [
+                      "opaqueMacros",
+                      "syntaxError",
+                      "walkBounds",
+                      "parseBudget",
+                      "evidenceBudget",
+                      "oversized",
+                      "notUtf8",
+                      "nonRegular",
+                      "extractionFailed",
+                      "noReferenceInventory",
+                      "other"
+                    ]
+                  },
+                  "count": {
+                    "$ref": "#/$defs/UInt"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "count"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "gapDocuments": {
+              "$ref": "#/$defs/UInt"
+            },
+            "gaps": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "cause": {
+                    "enum": [
+                      "opaqueMacros",
+                      "syntaxError",
+                      "walkBounds",
+                      "parseBudget",
+                      "evidenceBudget",
+                      "oversized",
+                      "notUtf8",
+                      "nonRegular",
+                      "extractionFailed",
+                      "noReferenceInventory",
+                      "other"
+                    ]
+                  },
+                  "line": {
+                    "$ref": "#/$defs/UInt"
+                  },
+                  "path": {
+                    "$ref": "#/$defs/Path"
+                  }
+                },
+                "required": [
+                  "path",
+                  "line",
+                  "cause"
+                ],
+                "type": "object"
+              },
+              "maxItems": 3,
+              "type": "array"
+            },
+            "limits": {
+              "items": {
+                "enum": [
+                  "structuralConventions",
+                  "rustNames",
+                  "javascriptNames",
+                  "pythonNames",
+                  "javaNames"
+                ]
+              },
+              "type": "array"
+            },
+            "note": {
+              "$ref": "#/$defs/Text"
+            },
+            "status": {
+              "enum": [
+                "complete",
+                "partial"
+              ]
+            },
+            "truncated": {
+              "const": false
+            },
+            "unprovenSites": {
+              "$ref": "#/$defs/UInt"
+            }
+          },
+          "required": [
+            "status",
+            "truncated",
+            "boundSites",
+            "unprovenSites",
+            "gapDocuments",
+            "gaps",
+            "gapCauses",
+            "limits",
+            "note"
+          ],
+          "type": "object"
+        },
         "RequestId": {
           "oneOf": [
             {
@@ -13886,6 +14003,10 @@
             "data": {
               "additionalProperties": false,
               "properties": {
+                "completeness": {
+                  "$ref": "#/$defs/ReferenceCompleteness",
+                  "description": "The whole relation's completeness before paging (#1688): complete when every site is proved and no uncovered source in the searched documents could hold another; gaps name causes."
+                },
                 "counts": {
                   "additionalProperties": false,
                   "properties": {
@@ -14713,7 +14834,8 @@
                 "externalPackages",
                 "page",
                 "groupBy",
-                "groups"
+                "groups",
+                "completeness"
               ],
               "type": "object"
             },

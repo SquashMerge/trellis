@@ -167,6 +167,7 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
 - **Unchanged:** every `scopeCoverage` row and its #1637 `sites`, describe, the full-mode
   `coverage` tables, architecture answers (`trellis_references`, rules and endpoints, which
   stay `partial:true` by their own contract), and every bound and budget.
+  *Amended by [#1688: file-level references report their own completeness](1688-reference-completeness.md).*
 
 ## What `partial` means, now
 

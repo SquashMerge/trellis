@@ -86,6 +86,7 @@ impl SourceReferences {
             semantic,
             reexports,
             globs,
+            proofs,
         } = self;
         let edges: Vec<Value> = edges
             .iter()
@@ -150,6 +151,7 @@ impl SourceReferences {
                 .collect::<Vec<_>>(),
             "mapped": mapped,
             "semantic": semantic,
+            "proofs": proofs,
             "reexports": reexports
                 .iter()
                 .map(|(suffix, reexport)| {
