@@ -422,11 +422,6 @@ pub(super) fn outgoing_read<'a>(
     let producer = args.get("semanticProducerId").and_then(|v| v.as_str());
     // #1690: `segment:"producer"` reads no native call.
     let producer_only = producer_segment(args);
-    let (native_offset, native_limit) = if producer_only {
-        (0, 0)
-    } else {
-        (offset, limit)
-    };
     Some(Box::new(move |runtime, response, sampled, _query| {
         let resolved;
         let symbol_id = if let Some(key) = lookup_key {
@@ -448,16 +443,22 @@ pub(super) fn outgoing_read<'a>(
         } else {
             symbol_id.expect("validated symbol ID")
         };
-        let found = match response.mcp_outgoing_with_lines_excluding(
-            symbol_id,
-            native_offset,
-            native_limit,
-            (!include_external).then_some(producer),
-            producer,
-            expected,
-            &|| runtime.mcp_hint_clock_now(accepted),
-            deadline,
-        ) {
+        // #1690: a producer-only page reads the owner, never its native calls.
+        let found = if producer_only {
+            response.mcp_outgoing_producer_page(symbol_id, expected)
+        } else {
+            response.mcp_outgoing_with_lines_excluding(
+                symbol_id,
+                offset,
+                limit,
+                (!include_external).then_some(producer),
+                producer,
+                expected,
+                &|| runtime.mcp_hint_clock_now(accepted),
+                deadline,
+            )
+        };
+        let found = match found {
             Err(error) if error.is::<crate::store::ProducerNotPublished>() => {
                 return Ok(producer_failure(id));
             }
@@ -556,11 +557,6 @@ pub(super) fn incoming_read<'a>(
     let producer = args.get("semanticProducerId").and_then(|v| v.as_str());
     // #1690: `segment:"producer"` lists no native caller.
     let producer_only = producer_segment(args);
-    let (native_offset, native_limit) = if producer_only {
-        (0, 0)
-    } else {
-        (offset, limit)
-    };
     Some(Box::new(move |runtime, response, sampled, _query| {
         let resolved;
         let symbol_id = if let Some(key) = lookup_key {
@@ -592,15 +588,21 @@ pub(super) fn incoming_read<'a>(
             }
             Ok(())
         };
-        let found = match response.mcp_incoming_excluding_bound_elsewhere(
-            symbol_id,
-            native_offset,
-            native_limit,
-            expected,
-            producer,
-            include_elsewhere,
-            &mut check,
-        ) {
+        // #1690: a producer-only page reads the declaration, never its native callers.
+        let found = if producer_only {
+            response.mcp_incoming_producer_page(symbol_id, expected)
+        } else {
+            response.mcp_incoming_excluding_bound_elsewhere(
+                symbol_id,
+                offset,
+                limit,
+                expected,
+                producer,
+                include_elsewhere,
+                &mut check,
+            )
+        };
+        let found = match found {
             Err(error) if error.is::<crate::store::ProducerNotPublished>() => {
                 return Ok(producer_failure(id));
             }

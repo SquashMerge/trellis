@@ -31,9 +31,12 @@ These rules extend #1700's paging.
   `offset .. offset+limit`: native calls first, then, once the native segment ends on the
   page or before it, producer references in `data.references.items`.
 - **`segment`.** A new input, `segment?: "all" | "producer"`, defaults to `"all"`. With
-  `"producer"` the stream is the producer segment alone: no native call is read or listed,
-  `offset` counts references, and `completeness` is `partial` with the clause "native calls
-  are not listed with segment \"producer\"". Any other value fails `invalid_request`.
+  `"producer"` the stream is the producer segment alone, and `offset` counts references. The
+  page reads only the declaration and its lines: no native call or caller is read, ranked,
+  filtered or counted, and no searched document is probed. Its native fields are empty
+  (no rows, zero `bindingMatches`, `scopeCoverage` and site counts), and `completeness` is
+  `partial` with the clause "native calls are not listed with segment \"producer\"". Any
+  other value fails `invalid_request`.
 - **Ends** are measured against the whole stream. The offset just past its last row gives
   an empty last page; an offset past it fails `range_too_large`. `nextOffset` is null
   exactly on the last page, and `completeness.truncated` is true exactly when `nextOffset`
@@ -55,12 +58,18 @@ These rules extend #1700's paging.
 
 ## A bounded read path
 
-Each page reads producer references in two passes over the selected index. The first
-reads only keys, endpoints and roles, applies the scope, counts every subject's segment
-and picks the page's rows; only those rows are decoded with their proofs, so memory is
-proportional to `limit`. A page inside the native segment reads no reference row, but
-still counts the segment. More matching rows than the reference site bound (250,000)
-fail `bounded_work`, never a timeout.
+Each page reads producer references in passes over the selected index.
+
+1. **A bound.** A count served by the target index (callers) or the owner index (callees),
+   with no sort, visits at most one row past the reference site bound (250,000). More
+   matching rows fail `bounded_work`, never a timeout, before anything is sorted.
+2. **Keys.** A pass over only keys, endpoints and roles applies the scope, counts every
+   subject's segment and picks the page's rows. It is sorted into the segment order; the
+   bound limits what that sort sees. The reference table has no source path column, so no
+   index serves the callers' path order.
+3. **Rows.** Only the page's rows are decoded with their proofs, so memory is proportional
+   to `limit`. A page inside the native segment decodes no reference row, but still
+   counts the segment.
 
 ## Explore
 
@@ -113,6 +122,8 @@ deadline stops at different points hand off pages that skip nothing. The native 
   tools' descriptions say that `offset` pages the calls, then the producer references, and
   that the graph's `producerHandoff` pages the producer references. The call lists'
   failures add `bounded_work`.
+- **Discovery.** Code-mode discovery of the default catalog grows by 280 bytes, to 19,125,
+  and its pin moves with it; Explore's is unchanged.
 - `toolVersion` is **70** (previously 69), a placeholder for the batch value the supervisor
   assigns at merge. The catalog fixtures are re-blessed. The envelope, `RESPONSE_BYTES`,
   `REQUEST_BYTES` and `CATALOG_BYTES` are unchanged.

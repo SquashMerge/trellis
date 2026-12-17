@@ -281,6 +281,27 @@ async fn reference_paging_producer_segment_ends_and_basis() {
             );
             assert_eq!(past["error"]["code"], "range_too_large", "{past}");
         }
+        // A producer-only page reads no native relation; a page of the whole stream does.
+        let reads = trellis::store::EvidenceResponse::native_call_reads_for_tests;
+        let before = reads();
+        for offset in [0, 3, end] {
+            ask(
+                &mut session,
+                tool,
+                json!({"schemaVersion":1,"symbolId":root,"offset":offset,"segment":"producer"}),
+            );
+        }
+        assert_eq!(
+            reads(),
+            before,
+            "{tool}: no native read for a producer page"
+        );
+        ask(
+            &mut session,
+            tool,
+            json!({"schemaVersion":1,"symbolId":root,"segment":"all"}),
+        );
+        assert_eq!(reads(), before + 1, "{tool}: the native segment is read");
         let bad = session.ask(
             tool,
             json!({"schemaVersion":1,"symbolId":root,"segment":"native"}),
@@ -331,12 +352,29 @@ fn standalone_stream(
     arguments: &Value,
     subject: &str,
 ) -> Vec<String> {
+    drain(session, tool, arguments, subject, 0, 50)
+}
+
+/// Every reference of one subject's producer stream from `offset` to its end, following each
+/// page's `nextCall` from the handoff's own arguments, `limit` rows a page.
+fn drain(
+    session: &mut Session,
+    tool: &str,
+    arguments: &Value,
+    subject: &str,
+    offset: usize,
+    limit: u64,
+) -> Vec<String> {
     let mut first = arguments.clone();
     first["symbolId"] = json!(subject);
-    first["offset"] = json!(0);
-    first["limit"] = json!(50);
-    pages(session, tool, first)
-        .iter()
+    first["offset"] = json!(offset);
+    first["limit"] = json!(limit);
+    let all = pages(session, tool, first);
+    assert!(
+        all.last().unwrap().answer["data"]["page"]["nextOffset"].is_null(),
+        "drained to the end"
+    );
+    all.iter()
         .flat_map(|page| page.references.iter().map(reference_key))
         .collect()
 }
@@ -396,12 +434,10 @@ pub(super) fn follow_handoff(session: &mut Session, answer: &Value) -> BTreeSet<
             assert_eq!(emitted.len(), *offset, "{subject}");
             assert_eq!(&stream[..*offset], &emitted[..], "{subject}: a prefix");
         }
-        // The continuation from the entry's offset reads the rest.
-        let mut next = arguments.clone();
-        next["symbolId"] = json!(subject);
-        next["offset"] = json!(offset);
-        let page = ask(session, tool, next);
-        assert!(page.get("error").is_none(), "{page}");
+        // Paged to its end from the entry's offset, a few rows a page, the continuation reads
+        // exactly the rest of the stream.
+        let rest = drain(session, tool, arguments, subject, *offset, 2);
+        assert_eq!(&rest[..], &stream[*offset..], "{subject}: the exact rest");
         followed.insert(subject.clone());
     }
     for (subject, emitted) in &sample {
@@ -420,7 +456,7 @@ pub(super) fn follow_handoff(session: &mut Session, answer: &Value) -> BTreeSet<
     for subject in &nodes[restart.min(nodes.len())..] {
         // Every node from the restart index drains from offset 0, an empty last page for a
         // node with no producer rows.
-        let stream = standalone_stream(session, tool, arguments, subject);
+        let stream = drain(session, tool, arguments, subject, 0, 2);
         let emitted = sample.get(subject).cloned().unwrap_or_default();
         assert!(emitted.iter().all(|row| stream.contains(row)), "{subject}");
         followed.insert(subject.clone());
