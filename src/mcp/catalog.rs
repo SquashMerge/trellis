@@ -9,6 +9,8 @@
 //! `exact_full_catalog_and_bounds`, which rewrites the fixtures (pretty-printed, keys sorted,
 //! trailing newline). Review the diff. `TOOL_VERSION` is bumped once per merge batch, not once
 //! per PR: see "Version bumps" in `docs/amendments/README.md`.
+/// `data` keys the default envelope leaves out (#1698); the schema tests read the list here.
+pub use super::output_envelope::UNADVERTISED_DATA_KEYS;
 use serde_json::{Value, json};
 
 /// Keep the full catalog in this module; the separately reviewed fixture checks the exact value.

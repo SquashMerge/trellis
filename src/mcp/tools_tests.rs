@@ -1576,8 +1576,14 @@ fn explore_entry_stays_within_its_budget() {
     for field in ["schemaVersion", "catchingUp", "basis", "data", "error"] {
         assert!(output["properties"].get(field).is_some(), "{field}: {text}");
     }
-    // #1673: the advertised `data` is typed; its keys are left to the full schema.
-    assert_eq!(output["properties"]["data"], json!({"type":"object"}));
+    // #1698: the advertised `data` names its top-level keys with coarse types.
+    let object = json!({"type":"object"});
+    let objects = json!({"type":"array","items":object});
+    assert_eq!(
+        output["properties"]["data"],
+        json!({"type":"object","properties":{"resolved":{"type":["null","object"]},
+            "candidates":objects,"sections":objects,"omitted":objects,"page":object}})
+    );
 }
 
 /// #1684 (supervisor ruling 2026-12-15): the full schema's last `oneOf` branch is still the

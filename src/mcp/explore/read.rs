@@ -561,6 +561,7 @@ pub(super) fn attempt(
         pin,
         modern: cx.modern,
         tiers: &tiers,
+        compact,
     };
     let offset = args
         .get("offset")

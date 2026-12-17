@@ -3,12 +3,15 @@
 //! Code-mode MCP clients turn each `outputSchema` into a type the model reads, so the full,
 //! closed schemas cost model context. By default `tools/list` advertises an open envelope
 //! derived from the full schema instead: the shared top-level fields, `data` included, each
-//! typed loosely. It does not describe `data`'s keys (#1673, owner ruling 2026-12-13): OpenCode
-//! code mode renders them into every discovery result, and the full schemas and the contract
-//! hold them. It has no `$defs`, `$ref`, `oneOf` or nested schemas, and it accepts every
-//! instance the full schema accepts. Each loose
-//! type is the union of the JSON types the full schema allows there; where that can't be
-//! read from `type`, `const`, `enum`, a local `$ref`, `oneOf` or `anyOf`, it is any value.
+//! typed loosely, and `data`'s top-level keys, each typed loosely too (#1698, owner ruling
+//! 2026-12-14, amending #1673's flat `data`): an agent sees which fields an answer has, and
+//! the full schemas and the contract hold what is inside them. Bookkeeping keys
+//! (`UNADVERTISED_DATA_KEYS`) are left out of the advertised list (owner, 2026-12-15): answers
+//! still carry them and the full schemas describe them. It has no `$defs`, `$ref`,
+//! `oneOf` or nested schemas, and it accepts every instance the full schema accepts. Each
+//! loose type is the union of the coarse JSON types the full schema allows there (an integer
+//! is a number), with an array's item types; where that can't be read from `type`, `const`,
+//! `enum`, a local `$ref`, `oneOf` or `anyOf`, it is any value.
 //! The full schemas stay in `catalog::entries()` (`trellis mcp --full-output-schemas`).
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -25,6 +28,32 @@ pub const FIELDS: [&str; 9] = [
     "truncated",
     "data",
     "error",
+];
+
+/// `data` keys the advertised envelope leaves out (#1698, the owner's trimmed variant,
+/// 2026-12-15): coverage, document, provenance, basis and version bookkeeping that every
+/// answer of a tool carries and an agent rarely projects. Answers still carry them, the full
+/// schemas describe them, and the envelope stays open, so they still validate. Every key a
+/// real answer's `data` has must be advertised or listed here (the schema tests check it), so
+/// a new key can't go unadvertised by accident.
+pub const UNADVERTISED_DATA_KEYS: [&str; 17] = [
+    "coverage",
+    "coverageDiagnostics",
+    "scopeCoverage",
+    "documents",
+    "semanticDocuments",
+    "semanticDocumentStatus",
+    "provenance",
+    "semanticBases",
+    "semanticProducers",
+    "partialFiles",
+    "indexGeneration",
+    "indexRevision",
+    "referencesVersion",
+    "rulesVersion",
+    "rulesDiffVersion",
+    "rulesForVersion",
+    "metricsVersion",
 ];
 
 /// JSON types as bits, in the order a loose type lists them.
@@ -57,7 +86,12 @@ pub fn envelope(full: &Value) -> Value {
         let Some(found) = top.keys.get(field) else {
             continue;
         };
-        properties.insert(field.to_owned(), schema.loose(found));
+        let loose = if field == "data" {
+            schema.data(found)
+        } else {
+            schema.loose(found)
+        };
+        properties.insert(field.to_owned(), loose);
     }
     json!({"type":"object","properties":properties})
 }
@@ -233,6 +267,23 @@ impl<'a> Schema<'a> {
         }
         loose
     }
+
+    /// `data`: its loose type, with each top-level key an object instance may carry typed
+    /// loosely (#1698), except `UNADVERTISED_DATA_KEYS`. An object whose keys can't be read
+    /// stays `{type}` alone.
+    fn data(&self, schemas: &[&'a Value]) -> Value {
+        let mut data = self.loose(schemas);
+        let mut keys = self.properties(schemas, 0).keys;
+        keys.retain(|name, _| !UNADVERTISED_DATA_KEYS.contains(name));
+        if !keys.is_empty() {
+            let properties: Map<String, Value> = keys
+                .iter()
+                .map(|(name, found)| ((*name).to_owned(), self.loose(found)))
+                .collect();
+            data["properties"] = Value::Object(properties);
+        }
+        data
+    }
 }
 
 fn branches(object: &Map<String, Value>) -> Option<&Vec<Value>> {
@@ -262,9 +313,10 @@ fn type_of(value: &Value) -> u8 {
 
 /// `{"type": name}` or `{"type": [names]}`; `None` when no type is possible.
 fn type_keyword(mut types: u8) -> Option<Value> {
-    // Every integer is a number.
-    if types & NUMBER != 0 {
-        types &= !INTEGER;
+    // Every integer is a number, and the coarse type says number (#1698): a code-mode
+    // renderer writes an `@integer` comment line for each integer.
+    if types & INTEGER != 0 {
+        types = (types & !INTEGER) | NUMBER;
     }
     let names: Vec<&str> = TYPES
         .iter()
@@ -311,19 +363,27 @@ mod tests {
         assert_eq!(
             envelope(&full),
             json!({"type":"object","properties":{
-                "schemaVersion":{"type":"integer"},
-                "requestId":{"type":["integer","string"]},
+                "schemaVersion":{"type":"number"},
+                "requestId":{"type":["number","string"]},
                 "catchingUp":{"type":"boolean"},
                 "evidenceBasis":{"type":["null","object"]},
                 "partial":{"type":"boolean"},
                 "truncated":{"type":"boolean"},
-                "data":{"type":"object"},
+                // #1698: `data`'s top-level keys, each with its coarse type and no deeper.
+                "data":{"type":"object","properties":{
+                    "rows":{"type":"array","items":{"type":"object"}},
+                    "names":{"type":"array","items":{"type":"string"}},
+                    "count":{"type":"number"},
+                    "ratio":{"type":"number"},
+                    "tag":{"type":["null","number","string"]},
+                    "page":{"type":["null","object"]}}},
                 "error":{"type":"object"}}})
         );
     }
 
-    /// Each named field is the union of the JSON types its schemas allow, read through
-    /// `const`, `enum`, local `$ref`s, `oneOf` and `anyOf`, with `items` for an array.
+    /// Each named field is the union of the coarse JSON types its schemas allow, read through
+    /// `const`, `enum`, local `$ref`s, `oneOf` and `anyOf`, with `items` for an array; an
+    /// integer is a number.
     #[test]
     fn loose_types_are_the_union_of_the_allowed_types() {
         let defs = json!({"UInt":{"type":"integer","minimum":0},
@@ -340,14 +400,14 @@ mod tests {
                 json!({"type":"array","items":{"enum":["x","y"]}}),
                 json!({"type":"array","items":{"type":"string"}}),
             ),
-            (json!({"$ref":"#/$defs/UInt"}), json!({"type":"integer"})),
+            (json!({"$ref":"#/$defs/UInt"}), json!({"type":"number"})),
             (
                 json!({"oneOf":[{"type":"number"},{"$ref":"#/$defs/UInt"}]}),
                 json!({"type":"number"}),
             ),
             (
                 json!({"enum":["one",2,null]}),
-                json!({"type":["null","integer","string"]}),
+                json!({"type":["null","number","string"]}),
             ),
             (
                 json!({"type":["object","null"]}),
@@ -390,7 +450,7 @@ mod tests {
             envelope(&closed),
             json!({"type":"object","properties":{
                 "truncated":{"type":"array"},
-                "data":{"type":["null","object"]}}})
+                "data":{"type":["null","object"],"properties":{"items":{"type":"array"}}}}})
         );
     }
 
@@ -410,12 +470,49 @@ mod tests {
                 _ => {}
             }
         }
+        let mut excluded_seen = std::collections::BTreeSet::new();
         for tool in crate::mcp::catalog::entries() {
-            let advertised = envelope(&tool["outputSchema"]);
+            let full = &tool["outputSchema"];
+            let schema = Schema {
+                defs: full.get("$defs").and_then(Value::as_object),
+            };
+            let top = schema.properties(&[full], 0);
+            let all = schema.properties(&top.keys["data"], 0).keys;
+            excluded_seen.extend(
+                all.keys()
+                    .filter(|name| UNADVERTISED_DATA_KEYS.contains(name))
+                    .map(|name| (*name).to_owned()),
+            );
+            let advertised = envelope(full);
             flat(&advertised);
             assert_eq!(advertised["type"], "object");
-            // #1673: `data` is typed, and its keys are left to the full schema.
-            assert_eq!(advertised["properties"]["data"], json!({"type":"object"}));
+            // #1698: `data` names its top-level keys, each a coarse type and nothing deeper.
+            let data = &advertised["properties"]["data"];
+            assert_eq!(data["type"], "object", "{}", tool["name"]);
+            let keys = data["properties"].as_object().expect("data keys");
+            assert!(!keys.is_empty(), "{}", tool["name"]);
+            // Every key is advertised unless it is on the exclusion list.
+            for name in all.keys() {
+                assert_eq!(
+                    keys.contains_key(*name),
+                    !UNADVERTISED_DATA_KEYS.contains(name),
+                    "{}: {name}",
+                    tool["name"]
+                );
+            }
+            for (key, loose) in keys {
+                assert!(
+                    loose["type"].is_string() || loose["type"].is_array(),
+                    "{key}"
+                );
+                for nested in loose.as_object().unwrap().keys() {
+                    assert!(
+                        matches!(nested.as_str(), "type" | "items"),
+                        "{key}: {nested}"
+                    );
+                }
+                assert!(!loose.to_string().contains("integer"), "{key}");
+            }
             for field in ["schemaVersion", "requestId", "error"] {
                 assert!(
                     advertised["properties"].get(field).is_some(),
@@ -424,5 +521,11 @@ mod tests {
                 );
             }
         }
+        // The exclusion list names only keys some tool's `data` has.
+        let listed: std::collections::BTreeSet<String> = UNADVERTISED_DATA_KEYS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
+        assert_eq!(excluded_seen, listed);
     }
 }

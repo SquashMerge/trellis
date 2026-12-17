@@ -280,7 +280,7 @@ pub fn entry() -> Value {
         crate::mcp::lookup_candidates::schema(&["symbol", "file", "layer", "rule"]);
     error["alternative"] = selector(&["directory", "rule"]);
     json!({"name":NAME,
-        "description":"Resolve one literal indexed `target` (or Rust path `a::b::f`) and read its sections. Compact by default; `detail:\"full\"` adds proofs. An ambiguous target returns candidates; `offset` needs one explicit aspect. Caller rows' `callerLookupKey` is a target.",
+        "description":"Resolve one literal indexed `target` (or Rust path `a::b::f`) and read its sections. Compact (default) answers: keys, locations, binding, freshness. `detail:\"full\"` is only for provenance or proofs. `offset` needs one aspect; `callerLookupKey` is a target.",
         "inputSchema":input,"outputSchema":{"type":"object","$defs":closure,
             "oneOf":[success,{"$ref":"#/$defs/Failure"}]},
         "annotations":{"destructiveHint":false,"idempotentHint":true,
