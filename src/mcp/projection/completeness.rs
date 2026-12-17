@@ -4,6 +4,10 @@
 use crate::store::unmeasured::Unmeasured;
 use serde_json::{Value, json};
 
+pub(in crate::mcp) fn reference_coverage(documents: u64) -> Value {
+    json!({"gapDocuments":documents})
+}
+
 /// Which relation the sites belong to, for the limits and the note's wording.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Relation {

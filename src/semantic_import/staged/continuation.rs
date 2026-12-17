@@ -44,7 +44,7 @@ pub(crate) struct JoinContinuation {
     stage_base: u64,
     rows: u64,
     ledger: BTreeMap<&'static str, u64>,
-    emitted: [i64; 7],
+    emitted: [i64; OUTPUT_TABLES.len()],
     identical_joins: bool,
     witnessed: bool,
     tallies: BTreeMap<semantic::Language, LanguageTally>,
@@ -77,7 +77,7 @@ impl JoinContinuation {
             stage_base: 0,
             rows: 0,
             ledger: BTreeMap::new(),
-            emitted: [0; 7],
+            emitted: [0; OUTPUT_TABLES.len()],
             identical_joins: false,
             witnessed: false,
             tallies: BTreeMap::new(),
@@ -299,17 +299,7 @@ impl JoinContinuation {
             .chain(["continuation_symbol_keys", "continuation_closure_documents"])
             .collect();
         if let Some(table) = tables.get(self.reset_table) {
-            let key = match *table {
-                "nat_declarations" => "rev,doc_ord,syntax_id,n",
-                "g_definitions" => "side,symbol,local_doc,owner_doc,syntax_id",
-                _ => "rowid",
-            };
-            let changed = conn.execute(
-                &format!(
-                    "DELETE FROM {table} WHERE ({key}) IN (SELECT {key} FROM {table} LIMIT 128)"
-                ),
-                [],
-            )?;
+            let changed = reset_page(conn, table)?;
             if changed == 0 {
                 self.reset_table += 1;
             }
@@ -728,6 +718,18 @@ impl JoinContinuation {
     }
 }
 
+fn reset_page(conn: &Connection, table: &str) -> Result<usize> {
+    let key = match table {
+        "nat_declarations" => "rev,doc_ord,syntax_id,n",
+        "g_definitions" => "side,symbol,local_doc,owner_doc,syntax_id",
+        _ => "rowid",
+    };
+    Ok(conn.execute(
+        &format!("DELETE FROM {table} WHERE ({key}) IN (SELECT {key} FROM {table} LIMIT 128)"),
+        [],
+    )?)
+}
+
 /// A per-document closure check (#1603): a failure is typed `index_failed: <check>` and names
 /// the document for the daemon's failure line.
 fn closure_check(ok: bool, check: &'static str, document: &native::DocumentKey) -> Result<()> {
@@ -777,6 +779,7 @@ impl JoinContinuation {
             params![document.language, document.path],
         )?;
         let state: semantic::Coverage = serde_json::from_str(&body)?;
+        join.reference_closure(Some(doc))?;
         if let Some(provenance) = provenance.as_deref() {
             let provenance: serde_json::Value = serde_json::from_str(provenance)?;
             closure_check(
@@ -795,7 +798,7 @@ impl JoinContinuation {
                 document,
             )?;
         }
-        for table in &OUTPUT_TABLES[2..] {
+        for table in &OUTPUT_TABLES[2..=PRODUCER_REFERENCES] {
             closure_check(
                 !exists(
                     conn,
@@ -920,31 +923,36 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let mut stage =
             crate::store::staging::Stage::create(parent.path(), "cursor", "reset").unwrap();
+        let rows = [
+            ("out_coverage", "(?1,'java',?2,'{}',NULL,0)"),
+            ("out_producer_references", "(?1,?1,X'00',?2)"),
+            ("out_reference_regions", "(?1,?1,?2)"),
+            ("out_reference_authority", "(?1,?1,0,?1,NULL,?2)"),
+            ("out_reference_settlement", "(?1,?1,?2,NULL,'{}')"),
+        ];
         {
             let conn = stage.conn().unwrap();
-            for ord in 0..129 {
-                conn.execute(
-                    "INSERT INTO out_coverage VALUES(?1,'java',?2,'{}',NULL)",
-                    params![ord, format!("{ord}.java")],
-                )
-                .unwrap();
+            for (table, values) in rows {
+                for ord in 0..129 {
+                    conn.execute(
+                        &format!("INSERT INTO {table} VALUES{values}"),
+                        params![ord, format!("{ord}.java")],
+                    )
+                    .unwrap();
+                }
+                assert_eq!(reset_page(conn, table).unwrap(), 128);
             }
-            let deleted = conn
-                .execute(
-                    "DELETE FROM out_coverage WHERE rowid IN \
-                (SELECT rowid FROM out_coverage LIMIT 128)",
-                    [],
-                )
-                .unwrap();
-            assert_eq!(deleted, 128);
         }
         stage.release_connection();
-        let left: i64 = stage
-            .conn()
-            .unwrap()
-            .query_row("SELECT ord FROM out_coverage", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(left, 128);
+        let conn = stage.conn().unwrap();
+        for (table, _) in rows {
+            let left: i64 = conn
+                .query_row(&format!("SELECT ord FROM {table}"), [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(left, 128);
+            assert_eq!(reset_page(conn, table).unwrap(), 1);
+            assert_eq!(reset_page(conn, table).unwrap(), 0);
+        }
     }
 
     #[test]
@@ -959,17 +967,28 @@ mod tests {
         );
         cursor.last = 7;
         cursor.rows = 11;
-        cursor.emitted = [3; 7];
+        cursor.emitted = [3; OUTPUT_TABLES.len()];
         cursor.transition(Phase::Eligibility);
         assert_eq!(cursor.phase, Phase::Eligibility);
         assert_eq!(cursor.last, -1);
         assert_eq!(cursor.rows, 11);
-        assert_eq!(cursor.emitted, [3; 7]);
+        assert_eq!(cursor.emitted, [3; OUTPUT_TABLES.len()]);
     }
 
     #[cfg(feature = "test-support")]
     #[test]
     fn yielded_join_matches_full_and_reopens_every_snapshot() {
+        check_yielded_join(false);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn yielded_join_resets_and_reopens_nonempty_reference_evidence() {
+        check_yielded_join(true);
+    }
+
+    #[cfg(feature = "test-support")]
+    fn check_yielded_join(rust_references: bool) {
         use crate::semantic_batch::descriptor::SourceManifestHasher;
         use crate::{
             indexer::{IndexOptions, index_workspace_bundle},
@@ -980,11 +999,26 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(root.path()).unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        let rust_source = if rust_references {
+            std::fs::write(
+                root.join("Cargo.toml"),
+                include_str!(
+                    "../../../tests/fixtures/scip-rust-analyzer-reference-gap/workspace/Cargo.toml"
+                ),
+            )
+            .unwrap();
+            include_str!(
+                "../../../tests/fixtures/scip-rust-analyzer-reference-gap/workspace/src/lib.rs"
+            )
+        } else {
+            "fn unrelated() {}\n"
+        };
         for (name, text) in [
             ("A.java", "class A { void f() {} }"),
             ("B.java", "class B { void g() {} }"),
             ("a.js", "function unrelated() {}\n"),
-            ("z.rs", "fn unrelated() {}\n"),
+            ("src/lib.rs", rust_source),
         ] {
             std::fs::write(root.join(name), text).unwrap();
         }
@@ -1043,7 +1077,7 @@ mod tests {
             [
                 ("java", "A.java"),
                 ("java", "B.java"),
-                ("rust", "z.rs"),
+                ("rust", "src/lib.rs"),
                 ("javascript", "a.js")
             ]
         );
@@ -1060,26 +1094,99 @@ mod tests {
         };
         let canonical_manifest = manifest(&canonical);
         assert_eq!(manifest(&paged), canonical_manifest);
-        let mut index = scip::types::Index::new();
-        for path in ["A.java", "B.java"] {
-            let mut document = scip::types::Document::new();
-            document.relative_path = path.into();
-            document.language = "java".into();
-            let symbol = format!("pkg {path}#method().");
-            let mut occurrence = scip::types::Occurrence::new();
-            occurrence.range = vec![0, 15, 16];
-            occurrence.symbol = symbol.clone();
-            occurrence.symbol_roles = 1;
-            document.occurrences.push(occurrence);
-            let mut info = scip::types::SymbolInformation::new();
-            info.symbol = symbol;
-            info.kind = protobuf::EnumOrUnknown::from_i32(26);
-            document.symbols.push(info);
-            index.documents.push(document);
-        }
-        let artifact = index.write_to_bytes().unwrap();
+        let (producer, language, artifact) = if rust_references {
+            let pin = crate::producer_pin::pinned_producer_by_id("rust-analyzer").unwrap();
+            let mut artifact = scip::types::Index {
+                metadata: Some(scip::types::Metadata {
+                    tool_info: Some(scip::types::ToolInfo {
+                        name: pin.name,
+                        version: pin.version,
+                        ..Default::default()
+                    })
+                    .into(),
+                    project_root: format!("file://{}", root.display()),
+                    text_document_encoding: protobuf::EnumOrUnknown::from_i32(1),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            }
+            .write_to_bytes()
+            .unwrap();
+            artifact.extend_from_slice(include_bytes!(
+                "../../../tests/fixtures/scip-rust-analyzer-reference-gap/documents.scip"
+            ));
+            ("rust-analyzer", "rust", artifact)
+        } else {
+            let mut index = scip::types::Index::new();
+            for path in ["A.java", "B.java"] {
+                let mut document = scip::types::Document::new();
+                document.relative_path = path.into();
+                document.language = "java".into();
+                let symbol = format!("pkg {path}#method().");
+                let mut occurrence = scip::types::Occurrence::new();
+                occurrence.range = vec![0, 15, 16];
+                occurrence.symbol = symbol.clone();
+                occurrence.symbol_roles = 1;
+                document.occurrences.push(occurrence);
+                let mut info = scip::types::SymbolInformation::new();
+                info.symbol = symbol;
+                info.kind = protobuf::EnumOrUnknown::from_i32(26);
+                document.symbols.push(info);
+                index.documents.push(document);
+            }
+            ("scip-java", "java", index.write_to_bytes().unwrap())
+        };
         let (descriptor, pages) =
-            testing::single_artifact_batch(&capture, "scip-java", "java", &artifact).unwrap();
+            testing::single_artifact_batch(&capture, producer, language, &artifact).unwrap();
+        let independent = rust_references.then(|| {
+            let pages: Vec<_> = pages.iter().map(Vec::as_slice).collect();
+            let mut inventories = testing::admit_in_memory_from_capture(
+                &capture,
+                &descriptor,
+                &pages,
+                &[&artifact],
+                &cancel,
+            )
+            .unwrap();
+            let inventory = inventories.pop().unwrap();
+            let parsed: crate::batch_descriptor::Descriptor =
+                serde_json::from_slice(&descriptor).unwrap();
+            let producer = parsed.check_producer().unwrap().producer();
+            let (native, sources) = store.retained_native_snapshot_at(pin).unwrap();
+            let document = native
+                .revision
+                .documents
+                .iter()
+                .find(|doc| doc.key.language == "rust")
+                .unwrap();
+            let basis = semantic::SemanticBasis {
+                producer_id: producer.id.clone(),
+                producer_version: producer.version.clone(),
+                producer_hash: producer.executable_hash.clone(),
+                artifact_hash: inventory.artifact_hashes[0].clone(),
+                language: semantic::Language::Rust,
+                source_set_id: document.key.source_set_id.clone(),
+                revision_id: native.revision.id.clone(),
+                source_manifest_hash: inventory.source_manifest_hash.clone(),
+                toolchain_hash: native.revision.toolchain_hash.clone(),
+                config_hash: native.revision.config_hash.clone(),
+                dependency_hash: native.revision.dependency_hash.clone(),
+                lookup_dependencies: Vec::new(),
+            };
+            crate::semantic_import::RejoinResult::from_covered_inventory(
+                &inventory,
+                &native,
+                &sources,
+                &native,
+                &sources,
+                producer,
+                &[(document.key.clone(), basis)].into(),
+                1,
+                &[document.key.clone()].into(),
+            )
+            .unwrap()
+        });
         let batch_dir = root.join(".trellis-semantic-batch-test");
         std::fs::create_dir(&batch_dir).unwrap();
         std::fs::write(batch_dir.join("source-00000.json"), &pages[0]).unwrap();
@@ -1117,7 +1224,11 @@ mod tests {
             &cancel,
         )
         .unwrap();
-        let expected = testing::staged_publication(&mut admitted).unwrap();
+        let expected = testing::staged_publication_with_references(&mut admitted).unwrap();
+        if rust_references {
+            assert_eq!(expected.1.references.len(), 1);
+            assert!(!expected.1.regions.is_empty());
+        }
         let mut cursor =
             JoinContinuation::new(pin, limits.clone(), DestinationMutations::default());
         let mut budget = LookupBudget::new(&limits);
@@ -1182,10 +1293,25 @@ mod tests {
                 && phases.contains("Closure")
         );
         assert_eq!(completed.report(), full.report());
-        assert_eq!(
-            serde_json::to_value(testing::staged_publication(&mut admitted).unwrap()).unwrap(),
-            serde_json::to_value(expected).unwrap()
-        );
+        let reopened = testing::staged_publication_with_references(&mut admitted).unwrap();
+        if let Some((oracle, references)) = independent {
+            assert_eq!(reopened.1, references);
+            assert_eq!(reopened.0.coverage, oracle.publication.coverage);
+            for field in [
+                "requested",
+                "matched",
+                "skipped",
+                "ambiguous",
+                "unsupported",
+            ] {
+                assert_eq!(
+                    completed.report()["languages"][0][field],
+                    oracle.report["languages"][0][field],
+                    "{field}"
+                );
+            }
+        }
+        assert_eq!(reopened, expected);
         assert!(completed.attempt() > full.attempt());
         // Explicit reimport admission can grant only its fully validated native destination.
         let granted = admitted
@@ -1222,7 +1348,7 @@ mod tests {
             &cancel,
         )
         .unwrap();
-        let expected = testing::staged_publication(&mut admitted).unwrap();
+        let expected = testing::staged_publication_with_references(&mut admitted).unwrap();
         let mut cursor =
             JoinContinuation::new(destination, limits.clone(), DestinationMutations::default());
         let mut budget = LookupBudget::new(&limits);
@@ -1252,18 +1378,16 @@ mod tests {
             result.expect("changed destination completes").report(),
             full.report()
         );
-        let actual = testing::staged_publication(&mut admitted).unwrap();
-        assert!(!actual.provenance.is_empty());
+        let actual = testing::staged_publication_with_references(&mut admitted).unwrap();
+        assert!(!actual.0.provenance.is_empty());
         assert!(
             actual
+                .0
                 .provenance
                 .iter()
-                .all(|row| row.freshness != semantic::Freshness::Fresh)
+                .all(|row| (row.freshness == semantic::Freshness::Fresh) == rust_references)
         );
-        assert_eq!(
-            serde_json::to_value(actual).unwrap(),
-            serde_json::to_value(expected).unwrap()
-        );
+        assert_eq!(actual, expected);
         let stage_path = admitted.stage().dir().to_owned();
         let mut cursor =
             JoinContinuation::new(destination, limits, DestinationMutations::default());

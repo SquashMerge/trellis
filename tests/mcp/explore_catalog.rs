@@ -162,6 +162,11 @@ pub(super) struct Session {
 }
 impl Session {
     pub fn request(&mut self, method: &str, fields: Value) -> Value {
+        self.send(method, fields);
+        self.reply()
+    }
+    /// Sends one request without waiting, for a test that acts while the call runs.
+    pub fn send(&mut self, method: &str, fields: Value) -> u64 {
         self.next += 1;
         writeln!(
             self.client.as_mut().unwrap(),
@@ -169,6 +174,9 @@ impl Session {
             modern(json!(self.next), method, fields)
         )
         .unwrap();
+        self.next
+    }
+    pub fn reply(&mut self) -> Value {
         next_reply(self.reader.as_mut().unwrap())
     }
     pub fn ask(&mut self, name: &str, arguments: Value) -> Value {
@@ -448,9 +456,18 @@ async fn explore_catalog_answers_and_failures_validate_against_both_schemas() {
             json!({"schemaVersion":1,"target":"targte","kind":"symbol"}),
             Some("not_found"),
         ),
+        // #1705: a rule name under another kind, the rules file, and a rule-name miss.
         (
-            json!({"schemaVersion":1,"target":"$layers"}),
+            json!({"schemaVersion":1,"target":"$layers","kind":"file"}),
             Some("unsupported_target"),
+        ),
+        (
+            json!({"schemaVersion":1,"target":".trellis/rules.toml"}),
+            Some("unsupported_target"),
+        ),
+        (
+            json!({"schemaVersion":1,"target":"$layer","kind":"rule"}),
+            Some("not_found"),
         ),
         (
             json!({"schemaVersion":1,"target":"src/"}),
@@ -475,6 +492,7 @@ async fn explore_catalog_answers_and_failures_validate_against_both_schemas() {
             json!({"schemaVersion":1,"target":"srv","aspects":["rules","references"]}),
             None,
         ),
+        (json!({"schemaVersion":1,"target":"$layers"}), None),
     ] {
         let mut full_arguments = arguments.clone();
         full_arguments["detail"] = json!("full");
@@ -504,7 +522,7 @@ async fn explore_catalog_answers_and_failures_validate_against_both_schemas() {
         assert!(answer.get("data").is_none(), "{answer}");
     }
     // Both null and present basis fields occur among these failures.
-    let bases: Vec<_> = pairs[..14]
+    let bases: Vec<_> = pairs[..18]
         .iter()
         .map(|pair| pair["structuredContent"]["error"]["currentBasis"].is_null())
         .collect();

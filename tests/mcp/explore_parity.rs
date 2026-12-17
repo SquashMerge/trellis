@@ -194,10 +194,19 @@ async fn explore_parity_rules() {
         "trellis_rules_for",
         json!({"schemaVersion":1,"paths":["src/lib.rs"]}),
     );
+    // #1705: Explore's limitations defer to its own targets, not to other tools.
+    let mut governance = rows(section(&file, "rules"), "governance");
+    let limitations = governance[0]["limitations"].take();
+    let mut expected = rules_for["data"].clone();
     assert_eq!(
-        rows(section(&file, "rules"), "governance"),
-        [rules_for["data"].clone()]
+        limitations.as_array().unwrap().len(),
+        expected["limitations"].take().as_array().unwrap().len()
     );
+    assert!(
+        !limitations.to_string().contains("trellis_"),
+        "{limitations}"
+    );
+    assert_eq!(governance, [expected]);
     let app = explore.explore(json!({"schemaVersion":1,"target":"srv","kind":"app",
         "aspects":["rules"],"limit":50,"detail":"full"}));
     success(&app);
@@ -221,11 +230,21 @@ async fn explore_parity_rules() {
         ("rule_unassigned", "unassigned"),
         ("rule_external_package", "externalPackages"),
     ] {
-        assert_eq!(
-            rows(rules, tag),
-            *check["data"][field].as_array().unwrap(),
-            "{field}"
-        );
+        // #1705: a hint names the Explore call that explains the instance.
+        let mut expected = check["data"][field].as_array().unwrap().clone();
+        for row in &mut expected {
+            if let Some(call) = row.get_mut("nextCall") {
+                let explain = call["arguments"].clone();
+                let mut instance = json!({"target":explain["target"]});
+                if let Some(destination) = explain.get("destination") {
+                    instance["destination"] = destination.clone();
+                }
+                *call = json!({"tool":"trellis_explore","arguments":{"schemaVersion":1,
+                    "target":explain["rule"],"kind":"rule","instance":instance,
+                    "limit":explain["limit"]}});
+            }
+        }
+        assert_eq!(rows(rules, tag), expected, "{field}");
     }
     assert!(!rows(rules, "rule_instance").is_empty());
     // The whole header is the standalone answer's public data without its paged rows.

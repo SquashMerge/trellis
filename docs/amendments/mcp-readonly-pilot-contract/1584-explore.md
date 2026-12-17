@@ -34,6 +34,8 @@ UInt, workspace, basis and typed failures retain the parent contract.
 
 *Proposed amendment [#1640: compact Explore sections](1640-explore-compact-sections.md) adds optional `detail`.*
 
+*Proposed amendment [#1705: Explore answers rules and rule instances](1705-explore-rule-targets.md#rule-targets) adds kind `rule` and optional `instance`.*
+
 Resolve exhaustively before cardinality, never through a ranked first page. Paths never
 filter resolution. Zero matches is `not_found`; one resolves with no candidates; more
 than one returns candidates only, full total and bounded continuation, no sections.
@@ -53,6 +55,8 @@ not false uniqueness. Selected-key errors are failures, not absence.
 | app | existing name or manifest selector | `{ordinal:UInt,configuration:ConfigDescriptor|null}` |
 
 *Proposed amendment [#1671: Rust module paths](1671-lookup-text-module-paths.md#rust-module-paths) also matches the stable keys a crate-relative Rust module path spells.*
+
+*Proposed amendment [#1705: rule targets](1705-explore-rule-targets.md#rule-targets) adds the `rule` kind, its selectors and its identity.*
 
 `ConfigDescriptor={path:".trellis/rules.toml",source:"checkout-config",contentHash:Hash}`;
 null means captured absence. Ordinals precede filtering: complete route extraction then
@@ -83,6 +87,8 @@ canonical identity JSON; arrays keep their order. Duplicate lookup keys are allo
 Defaults: function/method symbols declaration/callers/callees; other symbols declaration;
 files/directories declaration/references/rules; layers/apps rules; endpoints endpoints.
 Expand once after resolution. Explicit calls on nonfunctions retain native reader semantics.
+
+*Proposed amendment [#1705: rule targets](1705-explore-rule-targets.md#rule-targets): a rule answers only `rules`, its default.*
 
 ## Closed output and rows
 
@@ -147,6 +153,8 @@ each row that names it: a shared layer can serve many apps. They appear as the
 | endpoint | Endpoint |
 | source_line | SourceValue with startLine=endLine |
 
+*Amended by [#1684: append a typed references group to declaration call sections](1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
+
 Reference file is the selected source for out, destination for in; support modules/packages
 have no invented owner. SourceValue is `{path,contentHash,startLine,endLine,byteRange,text,evidence}`.
 Rules order is governance by document key, configured dependencies, production users,
@@ -164,6 +172,9 @@ Users are observed incoming edges, never permitted consumers inferred as users.
 
 `SectionMeta={labels:Labels,native:DeclarationNativeMeta|CallNativeMeta|null,
 references:ReferenceMeta|null,rules:RulesMeta|null,endpoints:EndpointMeta|null,source:SourceMeta|null}`.
+
+*Amended by [#1684: keep separate reference coverage and proof metadata in both detail modes](1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
+
 `Labels={warnings:Warning[],semanticStatus:SemanticStatusItem[],partial:boolean,
 truncated:boolean,truncationReason:null|"response_bytes"|"limit"|"callee_text"}`.
 `DeclarationNativeMeta={kind:"declaration",documents:DocumentRef[],coverage:Coverage[],provenance:Provenance[]}`.
@@ -268,6 +279,8 @@ required row/closure is typed failure. Fit frozen facts only, rebuilding all ret
 closure/counts/status/labels each time, never rereading or timing hints.
 Count final JSON-RPC, structuredContent, escaped text summary and LF against65536 bytes;
 summary ≤512 UTF-8 bytes. Ordinary architecture continuation alone is not truncated.
+
+*Amended by [#1684: section offsets page the combined native and reference stream](1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
 Unrequested/not-applicable are not failed partial reads.
 
 *Proposed amendment [#1640: compact Explore sections](1640-explore-compact-sections.md) fits both projections under these same bounds.*
@@ -282,6 +295,8 @@ does, so their envelopes are unchanged). The rows and metadata above are the con
 tests check them against the single-purpose tools. The advertised entry, including
 annotations, is at most 3,072 UTF-8 bytes and at most a tenth of the default advertised
 catalog; with `--full-output-schemas` it is at most 8,192 bytes (6,166 at this writing; the shared `Failure` definition is most of it).
+
+*Amended by [#1684: the full Explore entry is at most 12,288 bytes](1684-explore-full-entry-cap.md).*
 
 While a call waits for the owner's core, a head that moves past its admitted read is
 admitted again rather than followed: a call pinned by `expectedBasis` to the old head then

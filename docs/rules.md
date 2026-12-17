@@ -1740,6 +1740,8 @@ Caller = {stableLookupKey:string,syntaxId:string,name:string,document:DocumentKe
 CallerReason = "syntax_only"|"enclosing_callable_unknown"|"stable_lookup_unavailable"|"semantic_boundary"
 ```
 
+*Amended by [#1684: include proved producer references and their provenance in reference displays](amendments/mcp-readonly-pilot-contract/1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
+
 #### Semantic bindings (#523)
 
 Where a document's language has a selected producer (the per-language default of
@@ -1777,6 +1779,8 @@ carry no separate current-target flag); its module is the declaration's file.
   the site's own module adds no site. Calls whose binding is external, ambiguous,
   unresolved, stale or missing add no site: they are not counted, as without an
   import.
+
+  *Amended by [#1684: merge producer reference sites after structural matching, only for display](amendments/mcp-readonly-pilot-contract/1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
 - A site an external binding resolved is neither mapped nor unresolved, so `sites`
   can exceed `mappedSites + unresolvedSites`.
 - A site mapped or resolved by a binding has `mapping:"semantic"` and its binding's

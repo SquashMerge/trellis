@@ -12,6 +12,8 @@ Omission and explicit `"callees"` return the existing response unchanged.
 `"callers"` is echoed in both `data.requested` and `data.result.request` and
 answers the impact question, “which functions reach X within N calls?”, in one call with `depth:N`.
 
+*Amended by [#1684: add a bounded reference sample and separate reference coverage beside the native result in both directions](1684-producer-references-in-native-gaps.md#directional-lists-and-graphs).*
+
 Caller expansion walks the selected native name matches that
 `trellis_incoming_calls` labels `boundHere` on the same admitted snapshot:
 the selected producer has a fresh, exact, direct or constructor binding to

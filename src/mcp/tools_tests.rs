@@ -741,7 +741,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":69,"schemaVersion":1,
         "searchIndex":{"backend":null,"unavailableReason":null},
         "apps":{"state":"unavailable","items":[],"noApp":null},
-        "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":4}},
+        "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":8}},
         "warnings":[],"partial":true,"truncated":false,"truncationReason":null});
     assert_eq!(describe(&json!(7), workspace.label()), describe_expected);
     for modern in [false, true] {
@@ -1566,8 +1566,9 @@ fn explore_entry_stays_within_its_budget() {
         size(&json!(default))
     );
     assert!(size(&advertised[0]) <= 3072, "{}", size(&advertised[0]));
-    // The full schema carries the shared Failure schema, as every full entry does.
-    assert!(size(&full[0]) <= 8192, "{}", size(&full[0]));
+    // The full schema carries the shared Failure schema, as every full entry does, and
+    // #1684's closed producer-reference DTOs: 12,288 bytes since #1684 (8,192 before).
+    assert!(size(&full[0]) <= 12_288, "{}", size(&full[0]));
     assert!(size(&advertised[0]) * 10 <= size(&json!(default)));
     let output = &advertised[0]["outputSchema"];
     let text = output.to_string();
@@ -1577,6 +1578,46 @@ fn explore_entry_stays_within_its_budget() {
     }
     // #1673: the advertised `data` is typed; its keys are left to the full schema.
     assert_eq!(output["properties"]["data"], json!({"type":"object"}));
+}
+
+/// #1684 (supervisor ruling 2026-12-15): the full schema's last `oneOf` branch is still the
+/// architecture tools' shared `Failure`, with its nested DTOs and every definition it uses
+/// unchanged. Only the failure codes and #1639's lookup fields are Explore's own.
+#[test]
+fn explore_failure_branch_is_the_shared_failure() {
+    let explore = crate::mcp::explore::entry();
+    let schema = &explore["outputSchema"];
+    let branches = schema["oneOf"].as_array().expect("success and failure");
+    assert_eq!(branches.len(), 2);
+    assert_eq!(branches[1], json!({"$ref":"#/$defs/Failure"}));
+    let rules_check = crate::mcp::architecture::entries()
+        .into_iter()
+        .find(|entry| entry["name"] == "trellis_rules_check")
+        .unwrap();
+    let shared = rules_check["outputSchema"]["$defs"].as_object().unwrap();
+    for (name, definition) in crate::mcp::catalog::definition_closure(shared, ["Failure"]) {
+        let ours = &schema["$defs"][&name];
+        if name != "Failure" {
+            assert_eq!(*ours, definition, "{name}");
+            continue;
+        }
+        let (mut ours, mut theirs) = (ours.clone(), definition);
+        let own = [
+            "code",
+            "acceptedKinds",
+            "attemptedKind",
+            "candidates",
+            "alternative",
+            "tool",
+        ];
+        for failure in [&mut ours, &mut theirs] {
+            let error = failure["properties"]["error"]["properties"]
+                .as_object_mut()
+                .unwrap();
+            error.retain(|field, _| !own.contains(&field.as_str()));
+        }
+        assert_eq!(ours, theirs);
+    }
 }
 
 /// #1671: a client that surfaces only a failure's text (code mode drops

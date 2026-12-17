@@ -7,12 +7,31 @@ mod read;
 use serde_json::{Value, json};
 
 pub const NAME: &str = "trellis_explore";
-pub const KINDS: [&str; 6] = ["symbol", "file", "directory", "endpoint", "layer", "app"];
+pub const KINDS: [&str; 7] = [
+    "symbol",
+    "file",
+    "directory",
+    "endpoint",
+    "layer",
+    "app",
+    "rule",
+];
+/// The checker's built-in rule names. An authored rule's name comes from the rules file.
+pub(super) const BUILT_IN_RULES: [&str; 5] = [
+    "$layers",
+    "$external",
+    "$non_production",
+    "$unassigned",
+    crate::rules::DECLARATIONS,
+];
 pub(super) const DETAILS: [&str; 2] = ["compact", "full"];
 /// Configured dependency rows one rules section may enumerate before it fails
 /// `bounded_work`. Each layer with apps contributes one context per app, so a pair of
 /// shared layers yields a product.
 pub const DEPENDENCY_ROWS: usize = 100_000;
+/// Evidence entries an explained rule instance keeps without a `limit`, as
+/// `trellis_rules_explain`'s default (#1705).
+pub(super) const EXPLAIN_EVIDENCE: usize = 5;
 pub const ASPECTS: [&str; 7] = [
     "declaration",
     "callers",
@@ -76,7 +95,8 @@ pub(super) fn reader<'a>(
                 let failure = super::architecture::failure(cx.id, &error);
                 if matches!(
                     failure["error"]["code"].as_str(),
-                    Some("invalid_rules" | "rules_not_found" | "bounded_work")
+                    // #1705: `not_found` is an explained rule instance that does not exist.
+                    Some("invalid_rules" | "rules_not_found" | "bounded_work" | "not_found")
                 ) {
                     failure
                 } else {
@@ -89,7 +109,42 @@ pub(super) fn reader<'a>(
     }))
 }
 
+/// #1705: each rules row's `nextCall` names the Explore call that explains its instance, as
+/// the session lists only Explore. The arguments carry the explain call's rule, instance,
+/// `limit` and pin, so the call answers what `trellis_rules_explain` would.
+pub(super) fn next_calls(payload: &mut Value) {
+    for field in ["instances", "testOnly"] {
+        for item in payload
+            .get_mut(field)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let Some(call) = item.get_mut("nextCall") else {
+                continue;
+            };
+            let explain = &call["arguments"];
+            let mut instance = json!({"target":explain["target"]});
+            if let Some(destination) = explain.get("destination") {
+                instance["destination"] = destination.clone();
+            }
+            let mut arguments = json!({"schemaVersion":1,"target":explain["rule"],
+                "kind":"rule","instance":instance});
+            for field in ["limit", "workspace", "expectedBasis"] {
+                if let Some(value) = explain.get(field) {
+                    arguments[field] = value.clone();
+                }
+            }
+            *call = json!({"tool":NAME,"arguments":arguments});
+        }
+    }
+}
+
 pub fn applicable(kind: &str, aspect: &str, handler: bool) -> bool {
+    // #1705: a rule answers only its rules section.
+    if kind == "rule" {
+        return aspect == "rules";
+    }
     match aspect {
         "declaration" | "rules" | "endpoints" => true,
         "callers" => matches!(kind, "symbol" | "endpoint"),
@@ -106,13 +161,13 @@ pub fn defaults(kind: &str, callable: bool) -> &'static [&'static str] {
         "symbol" => &["declaration"],
         "file" | "directory" => &["declaration", "references", "rules"],
         "endpoint" => &["endpoints"],
-        "layer" | "app" => &["rules"],
+        "layer" | "app" | "rule" => &["rules"],
         _ => &[],
     }
 }
 
-/// The advertisement deliberately describes only the closed outer wire objects.
-/// The amendment specifies the inherited DTOs and the finite tagged runtime rows.
+/// The full schema closes the outer wire objects and the producer-reference additions.
+/// The amendment specifies the inherited DTOs and the other tagged runtime rows.
 pub fn entry() -> Value {
     fn object(properties: Value, required: &[&str]) -> Value {
         json!({"type":"object","additionalProperties":false,
@@ -133,20 +188,47 @@ pub fn entry() -> Value {
             "aspects":{"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":ASPECTS}},
             "paths":{"type":"array","items":{"type":"string"}},
             "detail":{"type":"string","enum":DETAILS,"default":"compact"},
-            "limit":{"type":"integer","minimum":1,"maximum":50},
-            "offset":uint,"expectedBasis":basis}),
+            "limit":{"type":"integer","minimum":1,"maximum":50,"description":"At most 50."},
+            "offset":uint,"expectedBasis":basis,
+            // #1705: a rules row's `nextCall` carries the instance; the server checks it.
+            "instance":{"type":"object"}}),
         &["schemaVersion", "target"],
     );
     input["if"] = json!({"required":["offset"]});
     input["then"] = json!({"required":["aspects"],"properties":{"aspects":{"maxItems":1}}});
-    let data = object(
-        json!({"resolved":{"type":["object","null"]},
+    // #1684: producer references in declaration callers/callees. Every section types its
+    // reference rows, coverage and proofs with the standalone tools' DTOs. A declaration's
+    // callers/callees always carry coverage and proofs, even on an empty or terminal page;
+    // an endpoint's HTTP callers never carry either. The resolved target's kind, not the
+    // page's rows or optional native metadata, tells the two apart.
+    let reference_tag = json!({"required":["type"],"properties":{"type":{"const":"references"}}});
+    let calls = json!({"properties":{"aspect":{"enum":["callers","callees"]}}});
+    let call_meta = json!({"required":["meta"],
+        "properties":{"meta":{"required":["referenceCoverage","referenceProvenance"]}}});
+    let http_callers = json!({"properties":{
+        "rows":{"not":{"contains":reference_tag}},
+        "meta":{"properties":{"referenceCoverage":false,"referenceProvenance":false}}}});
+    let mut data = object(
+        json!({"resolved":{"type":["object","null"],"required":["kind"],"properties":{"kind":{"enum":KINDS}}},
             "candidates":{"type":"array","items":{"type":"object"}},
-            "sections":{"type":"array","items":{"type":"object"},
+            "sections":{"type":"array","items":{"type":"object",
+                "properties":{
+                    "rows":{"type":"array","items":{"type":"object","if":reference_tag,
+                        "then":object(json!({"type":{},"row":{"$ref":"#/$defs/ReferenceItem"}}), &["type","row"])}},
+                    "meta":{"type":"object","properties":{
+                        "referenceCoverage":{"$ref":"#/$defs/ReferenceCoverage"},
+                        "referenceProvenance":{"type":"array","items":{"$ref":"#/$defs/ReferenceProof"}}}}
+                },
+                "if":calls,"else":{"properties":{"meta":{"properties":{"referenceCoverage":false}}}}},
                 "description":"In a compact section, a row (or a document or identity key in it) leaves out a field equal to its value in the section's meta.defaults; read the field from there."},
             "omitted":{"type":"array","items":{"type":"object"}},"page":page}),
         &["resolved", "candidates", "sections", "omitted", "page"],
     );
+    data["if"] = json!({"properties":{"resolved":{"type":"object","properties":{"kind":{"const":"endpoint"}}}}});
+    data["then"] = json!({"properties":{"sections":{"items":{
+        "if":{"properties":{"aspect":{"const":"callers"}}},"then":http_callers,
+        "else":{"if":calls,"then":call_meta}}}}});
+    data["else"] = json!({"properties":{"sections":{"items":{"if":calls,"then":call_meta}}}});
     let success = object(
         json!({"schemaVersion":{"const":1},"requestId":{},"workspace":{"type":"string"},
             "catchingUp":{"type":"boolean"},"basis":{"$ref":"#/$defs/Basis"},"data":data,
@@ -172,21 +254,13 @@ pub fn entry() -> Value {
         .into_iter()
         .find(|entry| entry["name"] == "trellis_rules_check")
         .expect("rules check entry");
-    let defs = &rules_check["outputSchema"]["$defs"];
-    let mut closure = serde_json::Map::new();
-    let mut pending = vec!["Failure".to_owned()];
-    while let Some(name) = pending.pop() {
-        if closure.contains_key(&name) {
-            continue;
-        }
-        let definition = defs[&name].clone();
-        let text = definition.to_string();
-        pending.extend(
-            text.match_indices("#/$defs/")
-                .map(|(at, prefix)| &text[at + prefix.len()..])
-                .map(|rest| rest[..rest.find('"').unwrap_or(rest.len())].to_owned()),
-        );
-        closure.insert(name, definition);
+    let defs = rules_check["outputSchema"]["$defs"]
+        .as_object()
+        .expect("rules check definitions");
+    let mut closure = super::catalog::definition_closure(defs, ["Failure"]);
+    for (name, definition) in super::catalog::reference_definitions() {
+        let shared = closure.entry(name.clone()).or_insert(definition.clone());
+        assert_eq!(*shared, definition, "{name} differs between tools");
     }
     let failure = closure.get_mut("Failure").expect("failure schema");
     let error = &mut failure["properties"]["error"]["properties"];
@@ -203,9 +277,8 @@ pub fn entry() -> Value {
     error["acceptedKinds"] = json!({"const":KINDS});
     error["attemptedKind"] = json!({"enum":KINDS});
     error["candidates"] = json!({"type":"array","maxItems":lookup_failure::SUGGESTIONS,
-        "items":selector(&["symbol","file","layer"])});
-    error["alternative"] = selector(&["directory"]);
-    error["tool"] = json!({"enum":["trellis_rules_check","trellis_rules_explain"]});
+        "items":selector(&["symbol","file","layer","rule"])});
+    error["alternative"] = selector(&["directory", "rule"]);
     json!({"name":NAME,
         "description":"Resolve one literal indexed `target` (or Rust path `a::b::f`) and read its sections. Compact by default; `detail:\"full\"` adds proofs. An ambiguous target returns candidates; `offset` needs one explicit aspect. Caller rows' `callerLookupKey` is a target.",
         "inputSchema":input,"outputSchema":{"type":"object","$defs":closure,

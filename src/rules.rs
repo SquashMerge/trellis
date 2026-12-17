@@ -59,7 +59,7 @@ pub use patch::{CLI_PATCH_BYTES, MCP_PATCH_BYTES};
 pub(crate) use patch::{
     FileChange, PROPOSED_BYTES, Patch, parse_patch, patch_argument, proposed_rules,
 };
-pub(crate) use rules_for::{PathFacts, rules_for};
+pub(crate) use rules_for::{EXPLORE_LIMITATIONS, PathFacts, rules_for};
 pub use rules_for::{RULES_FOR_PATHS, valid_path as valid_rules_for_path};
 
 pub const RULES_PATH: &str = ".trellis/rules.toml";
@@ -489,6 +489,15 @@ impl Config {
 
     pub(crate) fn layer_names(&self) -> impl Iterator<Item = &str> {
         self.layers.keys().map(String::as_str)
+    }
+
+    /// Each authored rule's name, as [`Self::has_rule_name`] matches it.
+    pub(crate) fn rule_names(&self) -> impl Iterator<Item = &str> {
+        self.rules
+            .iter()
+            .map(|rule| rule.id.as_str())
+            .chain(self.access_rules.iter().map(|rule| rule.id.as_str()))
+            .chain(self.centralize.iter().map(|rule| rule.id.as_str()))
     }
 
     /// Whether evaluation needs every document's semantic evidence: for authored `[[rules]]`,

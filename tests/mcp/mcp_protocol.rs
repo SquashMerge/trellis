@@ -14,6 +14,331 @@ use std::{
 const REVIEWED_MODEL_NAME: &str = "voyageai/voyage-4-nano";
 const REVIEWED_MODEL_REVISION: &str = "5fb34e870f49f19e79c94d5e118f5ee730133279";
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn producer_reference_sidecars_keep_native_call_counts_and_graph_depth() {
+    use crate::explore_catalog::Checkout;
+    use crate::graph_query_store::ReferenceCheckout;
+    use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
+
+    let schemas = advertised(OutputSchemas::Full, ToolSet::Default);
+    let mut pairs = Vec::new();
+    for with_native_call in [false, true] {
+        let ReferenceCheckout {
+            temp,
+            identity,
+            topology,
+            caller,
+            target,
+            entry,
+        } = ReferenceCheckout::publish(with_native_call);
+        let checkout = Checkout::published(temp, identity, topology).await;
+        let mut session = checkout.session(ToolSet::Default);
+        for compact in [false, true] {
+            for (name, direction, native, root) in [
+                ("trellis_outgoing_calls", "callees", "calls", &caller),
+                ("trellis_incoming_calls", "callers", "callers", &target),
+                ("trellis_call_graph", "callees", "edges", &caller),
+                ("trellis_call_graph", "callers", "edges", &target),
+            ] {
+                let mut args = json!({"schemaVersion":1,"symbolId":root,"compact":compact});
+                if name == "trellis_call_graph" {
+                    args["direction"] = json!(direction);
+                    args["depth"] = json!(1);
+                }
+                let reply = session.request("tools/call", json!({"name":name,"arguments":args}));
+                tool(&reply, None, true);
+                let envelope = &reply["result"]["structuredContent"];
+                let mut wrong_proof = envelope.clone();
+                wrong_proof["data"]["references"]["provenance"][0]["derivedFrom"]["recordKind"] =
+                    json!("relationship");
+                let schema =
+                    &schemas.iter().find(|entry| entry["name"] == name).unwrap()["outputSchema"];
+                pairs.push(json!({"name":name,"structuredContent":envelope,
+                    "fullSchema":schema,"invalidVariants":{"non-occurrence reference proof":wrong_proof}}));
+                let data = &reply["result"]["structuredContent"]["data"];
+                let native_rows = if native == "edges" {
+                    &data["result"][native]
+                } else {
+                    &data[native]
+                };
+                assert_eq!(
+                    native_rows.as_array().unwrap().len(),
+                    usize::from(with_native_call),
+                    "{reply}"
+                );
+                let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+                assert!(
+                    text.starts_with(&format!("{name}: {} ", usize::from(with_native_call))),
+                    "{text}"
+                );
+                let references = &data["references"];
+                assert_eq!(references["total"], 1, "{reply}");
+                assert_eq!(references["omitted"], 0, "{reply}");
+                assert_eq!(references["items"][0]["ownerSyntaxId"], caller);
+                assert_eq!(references["items"][0]["targetSyntaxId"], target);
+                assert!(
+                    references["items"][0].get("origin").is_none(),
+                    "{references}"
+                );
+                assert_eq!(
+                    references["items"][0]["provenanceId"],
+                    references["provenance"][0]["id"]
+                );
+                assert_eq!(
+                    references["provenance"][0]["derivedFrom"]["recordKind"],
+                    "occurrence"
+                );
+                assert_eq!(data["referenceCoverage"]["gapDocuments"], 0);
+                if native == "edges" {
+                    assert_eq!(references["items"][0]["subjectSyntaxId"], *root);
+                    args["depth"] = json!(0);
+                    let depth_cut = session.ask(name, args);
+                    assert_eq!(depth_cut["data"]["references"]["total"], 0, "{depth_cut}");
+                    assert_eq!(depth_cut["data"]["references"]["provenance"], json!([]));
+                }
+            }
+            let graph = |session: &mut crate::explore_catalog::Session, depth| {
+                session.ask(
+                    "trellis_call_graph",
+                    json!({"schemaVersion":1,"symbolId":entry,
+                    "compact":compact,"direction":"callees","depth":depth}),
+                )
+            };
+            let leaf = graph(&mut session, 1);
+            assert_eq!(
+                leaf["data"]["result"]["nodes"][1]["declaration"]["syntaxId"],
+                caller
+            );
+            assert_eq!(leaf["data"]["references"]["total"], 0, "{leaf}");
+            let expanded = graph(&mut session, 2);
+            assert_eq!(expanded["data"]["references"]["total"], 1, "{expanded}");
+            assert_eq!(
+                expanded["data"]["references"]["items"][0]["subjectSyntaxId"],
+                caller
+            );
+        }
+        let display = session.ask("trellis_references", json!({"schemaVersion":1}));
+        pairs.push(json!({"name":"trellis_references","structuredContent":display}));
+        let recovered = display["data"]["production"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|edge| edge["sites"].as_array().unwrap())
+            .find(|site| site["spelling"] == "target" && site["lines"]["start"] == 4)
+            .expect("admitted macro reference missing from architecture display");
+        assert_eq!(recovered["relationKind"], "reference");
+        assert_eq!(recovered["callId"], Value::Null);
+        assert_eq!(recovered["mapping"], "semantic");
+        assert_eq!(recovered["target"]["syntaxId"], target);
+        assert!(recovered.get("origin").is_none());
+        assert!(recovered.get("_recoveredDisplaySite").is_none());
+    }
+    validate_structured_content(&pairs);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graph_sidecars_count_only_retained_expanded_subjects() {
+    use crate::{explore_catalog::Checkout, graph_query_store::ReferenceFanout};
+    use std::collections::BTreeSet;
+    use trellis::mcp::catalog::ToolSet;
+
+    let ReferenceFanout {
+        temp,
+        identity,
+        topology,
+        entry,
+        target,
+        branches,
+    } = ReferenceFanout::publish();
+    let checkout = Checkout::published(temp, identity, topology).await;
+    let mut session = checkout.session(ToolSet::Default);
+    for compact in [false, true] {
+        for (direction, root) in [("callees", &entry), ("callers", &target)] {
+            for scoped in [false, true] {
+                let mut args = json!({"schemaVersion":1,"symbolId":root,
+                    "direction":direction,"compact":compact,"depth":2,
+                    "maxNodes":150,"maxCalls":500,"includeTests":!scoped});
+                if scoped {
+                    args["app"] = json!("main");
+                }
+                let answer = session.ask("trellis_call_graph", args);
+                let data = &answer["data"];
+                assert_eq!(answer["truncationReason"], "response_bytes", "{answer}");
+                let nodes: BTreeSet<_> = data["result"]["nodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|node| node["declaration"]["syntaxId"].as_str().unwrap())
+                    .collect();
+                let retained: BTreeSet<_> = branches
+                    .values()
+                    .map(String::as_str)
+                    .filter(|id| nodes.contains(id))
+                    .collect();
+                assert!(!retained.is_empty() && retained.len() < branches.len());
+                for path in ["outside/branch.rs", "src/a_test_branch.rs"] {
+                    assert_eq!(
+                        retained.contains(branches[path].as_str()),
+                        !scoped,
+                        "{direction}, compact={compact}, {path}"
+                    );
+                }
+                let sample = &data["references"];
+                assert!(retained.contains(branches["src/b02.rs"].as_str()));
+                let reference_count = retained.len() + if scoped { 0 } else { 2 };
+                assert_eq!(sample["total"], reference_count);
+                assert_eq!(data["referenceCoverage"]["gapDocuments"], retained.len());
+                let items = sample["items"].as_array().unwrap();
+                assert!(
+                    !items.is_empty(),
+                    "no sample under native cut: {direction}, compact={compact}, scoped={scoped}"
+                );
+                assert_eq!(sample["omitted"], reference_count - items.len());
+                let used: BTreeSet<_> = items
+                    .iter()
+                    .map(|item| {
+                        assert!(retained.contains(item["subjectSyntaxId"].as_str().unwrap()));
+                        item["provenanceId"].as_str().unwrap()
+                    })
+                    .collect();
+                assert_eq!(
+                    used,
+                    sample["provenance"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|proof| proof["id"].as_str().unwrap())
+                        .collect()
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn producer_coverage_and_scope_use_the_selected_capture_settlement() {
+    use crate::{explore_catalog::Checkout, graph_query_store::ReferenceCheckout};
+    use trellis::mcp::catalog::ToolSet;
+
+    let mut native_summaries = None;
+    let mut published_partitions = None;
+    let mut found_symbol = None;
+    for (publish, mixed) in [(false, false), (true, false), (true, true)] {
+        let ReferenceCheckout {
+            temp,
+            identity,
+            topology,
+            caller,
+            target,
+            ..
+        } = ReferenceCheckout::coverage_case(publish, mixed);
+        let checkout = Checkout::published(temp, identity, topology).await;
+        let mut session = checkout.session(ToolSet::Default);
+        let mut summaries = Vec::new();
+        let mut call_completeness = Vec::new();
+        for (name, root, native_key, uncovered, reference_count) in [
+            (
+                "trellis_incoming_calls",
+                &target,
+                "callers",
+                if publish { usize::from(mixed) } else { 3 },
+                2,
+            ),
+            (
+                "trellis_outgoing_calls",
+                &caller,
+                "calls",
+                usize::from(!publish),
+                1,
+            ),
+        ] {
+            let reply = session.request(
+                "tools/call",
+                json!({"name":name,
+                "arguments":{"schemaVersion":1,"symbolId":root,"compact":false}}),
+            );
+            tool(&reply, None, true);
+            let answer = &reply["result"]["structuredContent"];
+            let data = &answer["data"];
+            assert_eq!(data[native_key].as_array().unwrap().len(), 1, "{answer}");
+            assert_eq!(
+                data["referenceCoverage"]["gapDocuments"], uncovered,
+                "{answer}"
+            );
+            assert_eq!(
+                data["references"]["total"],
+                if publish { reference_count } else { 0 },
+                "{answer}"
+            );
+            assert_eq!(data["references"]["omitted"], 0, "{answer}");
+            assert!(
+                data["references"]["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|item| item["origin"] == "ownerPickup")
+            );
+            summaries.push(reply["result"]["content"][0]["text"].clone());
+            call_completeness.push(data["completeness"].clone());
+            if name == "trellis_incoming_calls" {
+                let describe =
+                    session.ask("trellis_workspace_describe", json!({"schemaVersion":1}));
+                let sites = &describe["data"]["languages"][1]["semantic"]["sites"];
+                assert_eq!(sites, &data["scopeCoverage"][1]["semantic"]["sites"]);
+                assert_eq!(
+                    sites["opaqueSkips"],
+                    json!({"macroInvocation":usize::from(mixed),
+                    "attributeItem":0,"macroDefinition":0,"other":0}),
+                    "{sites}"
+                );
+                assert_eq!(sites["bound"], if publish { 2 } else { 0 });
+                assert_eq!(sites["unresolved"], 0);
+                assert_eq!(sites["noEvidence"], if publish { 0 } else { 2 });
+            }
+        }
+        if let Some(prior) = &native_summaries {
+            assert_eq!(&summaries, prior);
+        } else {
+            native_summaries = Some(summaries);
+        }
+        if publish {
+            if let Some(prior) = &published_partitions {
+                assert_eq!(&call_completeness, prior);
+            } else {
+                published_partitions = Some(call_completeness);
+            }
+        }
+        let find = session.ask(
+            "trellis_find_symbols",
+            json!({"schemaVersion":1,"query":"target"}),
+        );
+        assert_eq!(
+            find["data"]["symbols"].as_array().unwrap().len(),
+            1,
+            "{find}"
+        );
+        // Stable lookup, result labels and the match itself are independent of reference credit.
+        let row = &find["data"]["symbols"][0];
+        let symbol = json!([
+            row["stableLookupKey"],
+            row["name"],
+            find["partial"],
+            find["truncated"],
+            find["truncationReason"],
+            find["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|warning| warning["code"] == "coverageIncomplete")
+        ]);
+        if let Some(prior) = &found_symbol {
+            assert_eq!(&symbol, prior);
+        } else {
+            found_symbol = Some(symbol);
+        }
+    }
+}
+
 fn emitted_document<'a>(data: &'a Value, item: &Value) -> &'a Value {
     let doc = item["doc"].as_u64().expect("emitted doc index") as usize;
     let documents = data["documents"].as_array().expect("document table");
@@ -780,11 +1105,14 @@ const ajv = new Ajv2020({strict: false, allErrors: true});
 const catalog = JSON.parse(readFileSync('tests/fixtures/mcp/catalog.json', 'utf8'));
 const envelopes = JSON.parse(readFileSync('tests/fixtures/mcp/catalog-envelope.json', 'utf8'));
 const inputs = JSON.parse(readFileSync(0, 'utf8'));
-for (const {name, structuredContent, advertisedSchema, fullSchema} of inputs) {
+for (const {name, structuredContent, advertisedSchema, fullSchema, invalidVariants = {}} of inputs) {
     const schema = fullSchema ?? catalog.find(tool => tool.name === name)?.outputSchema;
     if (!schema) throw Error(`unknown schema: ${name}`);
     const validate = ajv.compile(schema);
     if (!validate(structuredContent)) throw Error(`${name}: ${JSON.stringify(validate.errors)}`);
+    for (const [description, invalid] of Object.entries(invalidVariants)) {
+        if (validate(invalid)) throw Error(`${name} accepted ${description}`);
+    }
     const envelopeSchema = advertisedSchema ?? envelopes.find(tool => tool.name === name)?.outputSchema;
     if (envelopeSchema) {
         const envelope = ajv.compile(envelopeSchema);
@@ -6846,8 +7174,12 @@ fn admission_failure(reply: &Value, message: &str) {
     assert!(envelope.get("workspace").is_none() && envelope.get("catchingUp").is_none());
 }
 
+const ACTIVE_CALLS: i64 = 8;
+const FIRST_WAITING_CALL: i64 = ACTIVE_CALLS + 1;
+const CALLS_AT_CAPACITY: i64 = ACTIVE_CALLS + 32;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admission_starts_eight_calls_in_fifo_order_four_at_a_time() {
+async fn admission_starts_sixteen_calls_in_fifo_order_eight_at_a_time() {
     let temp = tempfile::tempdir().unwrap();
     let (identity, registry, runtime) = ready_registry(temp.path(), 71).await;
     runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
@@ -6857,33 +7189,33 @@ async fn admission_starts_eight_calls_in_fifo_order_four_at_a_time() {
     let workers = trellis::mcp::CallWorkersForTests::default();
     let (mut client, mut reader, session) =
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
-    for id in 1..=8 {
+    for id in 1..=2 * ACTIVE_CALLS {
         writeln!(client, "{}", describe_call(id)).unwrap();
     }
-    for id in 1..=4 {
+    for id in 1..=ACTIVE_CALLS {
         assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
     }
-    for id in 5..=8 {
+    for id in FIRST_WAITING_CALL..=2 * ACTIVE_CALLS {
         assert_eq!(admission_event(&events), AdmissionEvent::Queued(id));
     }
-    gate.await_held(4);
-    assert_eq!(workers.live(), 4);
+    gate.await_held(ACTIVE_CALLS as usize);
+    assert_eq!(workers.live(), ACTIVE_CALLS as usize);
     gate.open();
     // Drain replies before waiting for the second wave's admission events:
     // a call holds its active slot through the blocking socket write, and
     // the first wave's replies need not fit in the socket buffer together.
-    let mut answered: Vec<i64> = (0..8)
+    let mut answered: Vec<i64> = (0..2 * ACTIVE_CALLS)
         .map(|_| {
             let reply = next_reply(&mut reader);
             tool(&reply, None, true);
             reply["id"].as_i64().unwrap()
         })
         .collect();
-    for id in 5..=8 {
+    for id in FIRST_WAITING_CALL..=2 * ACTIVE_CALLS {
         assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
     }
     answered.sort_unstable();
-    assert_eq!(answered, (1..=8).collect::<Vec<_>>());
+    assert_eq!(answered, (1..=2 * ACTIVE_CALLS).collect::<Vec<_>>());
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
@@ -6902,11 +7234,11 @@ async fn admission_waits_for_daemon_workers_even_after_their_calls_expire() {
     runtime.set_mcp_read_gate_for_tests(gate.hook());
     let workers = trellis::mcp::CallWorkersForTests::default();
     let mut connections = Vec::new();
-    for connection in 0..4 {
+    for connection in 0..2 {
         let (hooks, events) = admission_hooks(&runtime);
         let (mut client, reader, session) =
             served_session(&identity, &registry, 72, None, hooks, workers.clone());
-        for call in 0..4 {
+        for call in 0..ACTIVE_CALLS {
             writeln!(client, "{}", describe_call(connection * 10 + call)).unwrap();
             assert_eq!(
                 admission_event(&events),
@@ -6920,7 +7252,7 @@ async fn admission_waits_for_daemon_workers_even_after_their_calls_expire() {
     runtime.advance_mcp_clock_for_tests(trellis::mcp::CALL_DEADLINE);
     for (client, reader, _) in &mut connections {
         writeln!(client, "{}", modern(json!(80), "tools/list", json!({}))).unwrap();
-        for _ in 0..4 {
+        for _ in 0..ACTIVE_CALLS {
             let reply = next_reply(reader);
             assert_eq!(
                 reply["result"]["structuredContent"]["error"]["code"], "deadline_exceeded",
@@ -6946,7 +7278,7 @@ async fn admission_waits_for_daemon_workers_even_after_their_calls_expire() {
     );
     assert_eq!(admission_event(&events), AdmissionEvent::Queued(100));
     assert_eq!(workers.live(), 16);
-    gate.open(); // The idle fifth connection receives no further input.
+    gate.open(); // The idle third connection receives no further input.
     assert_eq!(admission_event(&events), AdmissionEvent::Started(100));
     tool(&next_reply(&mut reader), None, true);
     drop(reader);
@@ -6960,7 +7292,7 @@ async fn admission_waits_for_daemon_workers_even_after_their_calls_expire() {
     workers.await_idle();
 }
 
-/// #1584 with #1599: explore calls share the FIFO admission. A thirteenth waiting call is
+/// #1584 with #1704: explore calls share the FIFO admission. A thirty-third waiting call is
 /// refused with the typed pre-resolution `too_many_requests`, which validates against
 /// explore's advertised full schema and envelope.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6990,29 +7322,30 @@ async fn explore_calls_share_fifo_admission_and_its_typed_refusal() {
                 {"schemaVersion":1,"target":"held","kind":"symbol","aspects":["declaration"]}}),
         )
     };
-    for id in 1..=16 {
+    for id in 1..=CALLS_AT_CAPACITY {
         writeln!(client, "{}", explore(id)).unwrap();
-        let expected = if id <= 4 {
+        let expected = if id <= ACTIVE_CALLS {
             AdmissionEvent::Started(id)
         } else {
             AdmissionEvent::Queued(id)
         };
         assert_eq!(admission_event(&events), expected);
     }
-    writeln!(client, "{}", explore(17)).unwrap();
+    let overflow = CALLS_AT_CAPACITY + 1;
+    writeln!(client, "{}", explore(overflow)).unwrap();
     let refused = next_reply(&mut reader);
-    assert_eq!(refused["id"], 17);
+    assert_eq!(refused["id"], overflow);
     let envelope = &refused["result"]["structuredContent"];
     assert_eq!(envelope["error"]["code"], "too_many_requests", "{refused}");
     assert_eq!(envelope["error"]["retryable"], true);
     assert_eq!(
         envelope["error"]["message"],
-        "Too many queued tool calls on this connection (limit 12)"
+        "Too many queued tool calls on this connection (limit 32)"
     );
     assert_eq!(
         refused["result"]["content"][0]["text"],
         "trellis_explore failed: too_many_requests: \
-         Too many queued tool calls on this connection (limit 12)"
+         Too many queued tool calls on this connection (limit 32)"
     );
     assert!(envelope["error"]["currentBasis"].is_null());
     assert!(envelope.get("workspace").is_none() && envelope.get("catchingUp").is_none());
@@ -7021,7 +7354,7 @@ async fn explore_calls_share_fifo_admission_and_its_typed_refusal() {
         "fullSchema":advertised(OutputSchemas::Full, ToolSet::Explore)[0]["outputSchema"],
         "advertisedSchema":advertised(OutputSchemas::Envelope, ToolSet::Explore)[0]["outputSchema"]})]);
     gate.open();
-    for _ in 0..16 {
+    for _ in 0..CALLS_AT_CAPACITY {
         let reply = next_reply(&mut reader);
         assert_eq!(reply["result"]["isError"], false, "{reply}");
     }
@@ -7032,7 +7365,7 @@ async fn explore_calls_share_fifo_admission_and_its_typed_refusal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admission_refuses_only_after_twelve_waiting_calls() {
+async fn admission_refuses_only_at_capacity_and_drains_in_fifo_order() {
     let temp = tempfile::tempdir().unwrap();
     let (identity, registry, runtime) = ready_registry(temp.path(), 71).await;
     runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now());
@@ -7042,58 +7375,64 @@ async fn admission_refuses_only_after_twelve_waiting_calls() {
     let workers = trellis::mcp::CallWorkersForTests::default();
     let (mut client, mut reader, session) =
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
-    for id in 1..=16 {
+    for id in 1..=CALLS_AT_CAPACITY {
         writeln!(client, "{}", describe_call(id)).unwrap();
-        let expected = if id <= 4 {
+        let expected = if id <= ACTIVE_CALLS {
             AdmissionEvent::Started(id)
         } else {
             AdmissionEvent::Queued(id)
         };
         assert_eq!(admission_event(&events), expected);
     }
+    let overflow = CALLS_AT_CAPACITY + 1;
+    let replacement = overflow + 1;
     let invalid = modern(
-        json!(19),
+        json!("invalid"),
         "tools/call",
         json!({"name":"trellis_workspace_describe","arguments":{}}),
     );
     writeln!(client, "{invalid}").unwrap();
-    writeln!(client, "{}", describe_call(17)).unwrap();
-    writeln!(client, "{}", modern(json!(20), "tools/list", json!({}))).unwrap();
+    writeln!(client, "{}", describe_call(overflow)).unwrap();
+    writeln!(client, "{}", modern(json!("list"), "tools/list", json!({}))).unwrap();
     let invalid = next_reply(&mut reader);
-    assert_eq!(invalid["id"], 19);
+    assert_eq!(invalid["id"], "invalid");
     assert_eq!(
         invalid["result"]["structuredContent"]["error"]["code"],
         "invalid_request"
     );
     let refused = next_reply(&mut reader);
-    assert_eq!(refused["id"], 17);
+    assert_eq!(refused["id"], overflow);
     admission_failure(
         &refused,
-        "Too many queued tool calls on this connection (limit 12)",
+        "Too many queued tool calls on this connection (limit 32)",
     );
-    assert_eq!(next_reply(&mut reader)["id"], 20);
+    assert_eq!(next_reply(&mut reader)["id"], "list");
     assert!(events.try_recv().is_err());
     // A cancelled queue entry makes room without waiting for any active call.
-    writeln!(client, "{}", cancel_frame(5)).unwrap();
-    writeln!(client, "{}", describe_call(18)).unwrap();
-    assert_eq!(admission_event(&events), AdmissionEvent::Queued(18));
+    let cancelled = ACTIVE_CALLS + 13;
+    writeln!(client, "{}", cancel_frame(cancelled)).unwrap();
+    writeln!(client, "{}", describe_call(replacement)).unwrap();
+    assert_eq!(
+        admission_event(&events),
+        AdmissionEvent::Queued(replacement)
+    );
     gate.open();
     let mut answered = Vec::new();
-    for _ in 0..16 {
+    for _ in 0..CALLS_AT_CAPACITY {
         let reply = next_reply(&mut reader);
         tool(&reply, None, true);
         answered.push(reply["id"].as_i64().unwrap());
     }
+    let kept = |id: &i64| *id != cancelled && *id != overflow;
+    for id in (FIRST_WAITING_CALL..=replacement).filter(kept) {
+        assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
+    }
     answered.sort_unstable();
-    assert_eq!(
-        answered,
-        (1..=18)
-            .filter(|id| ![5, 17].contains(id))
-            .collect::<Vec<_>>()
-    );
+    assert_eq!(answered, (1..=replacement).filter(kept).collect::<Vec<_>>());
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
+    assert!(events.try_recv().is_err(), "a dropped call started");
     workers.await_idle();
 }
 
@@ -7108,19 +7447,21 @@ async fn admission_wait_expires_at_ten_seconds_without_starting_work() {
     let workers = trellis::mcp::CallWorkersForTests::default();
     let (mut client, mut reader, session) =
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
-    for id in 1..=5 {
+    for id in 1..=CALLS_AT_CAPACITY {
         writeln!(client, "{}", describe_call(id)).unwrap();
     }
-    for id in 1..=4 {
+    for id in 1..=ACTIVE_CALLS {
         assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
     }
-    assert_eq!(admission_event(&events), AdmissionEvent::Queued(5));
-    gate.await_held(4);
+    for id in FIRST_WAITING_CALL..=CALLS_AT_CAPACITY {
+        assert_eq!(admission_event(&events), AdmissionEvent::Queued(id));
+    }
+    gate.await_held(ACTIVE_CALLS as usize);
     runtime.advance_mcp_clock_for_tests(Duration::from_secs(10));
     // Wake the controlled-clock coordinator. It frees active slots at the
     // same turn as the queue expiry; a free slot must not win over expiry.
-    writeln!(client, "{}", modern(json!(7), "tools/list", json!({}))).unwrap();
-    for id in 1..=4 {
+    writeln!(client, "{}", modern(json!("list"), "tools/list", json!({}))).unwrap();
+    for id in 1..=ACTIVE_CALLS {
         let reply = next_reply(&mut reader);
         assert_eq!(reply["id"], id);
         assert_eq!(
@@ -7128,18 +7469,23 @@ async fn admission_wait_expires_at_ten_seconds_without_starting_work() {
             "deadline_exceeded"
         );
     }
-    let expired = next_reply(&mut reader);
-    assert_eq!(expired["id"], 5);
-    admission_failure(
-        &expired,
-        "Tool call exceeded the admission queue wait (limit 10 seconds)",
+    for id in FIRST_WAITING_CALL..=CALLS_AT_CAPACITY {
+        let expired = next_reply(&mut reader);
+        assert_eq!(expired["id"], id);
+        admission_failure(
+            &expired,
+            "Tool call exceeded the admission queue wait (limit 10 seconds)",
+        );
+    }
+    assert_eq!(next_reply(&mut reader)["id"], "list");
+    writeln!(client, "{}", describe_call(CALLS_AT_CAPACITY + 1)).unwrap();
+    assert_eq!(
+        admission_event(&events),
+        AdmissionEvent::Started(CALLS_AT_CAPACITY + 1)
     );
-    assert_eq!(next_reply(&mut reader)["id"], 7);
-    writeln!(client, "{}", describe_call(6)).unwrap();
-    assert_eq!(admission_event(&events), AdmissionEvent::Started(6));
     gate.open();
     let reply = next_reply(&mut reader);
-    assert_eq!(reply["id"], 6);
+    assert_eq!(reply["id"], CALLS_AT_CAPACITY + 1);
     tool(&reply, None, true);
     drop(reader);
     drop(client);
@@ -7159,23 +7505,29 @@ async fn admission_after_three_seconds_leaves_the_full_work_deadline() {
         let workers = trellis::mcp::CallWorkersForTests::default();
         let (mut client, mut reader, session) =
             served_session(&identity, &registry, 71, None, hooks, workers.clone());
-        for id in 1..=5 {
+        for id in 1..=FIRST_WAITING_CALL {
             writeln!(client, "{}", describe_call(id)).unwrap();
         }
-        for id in 1..=4 {
+        for id in 1..=ACTIVE_CALLS {
             assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
         }
-        assert_eq!(admission_event(&events), AdmissionEvent::Queued(5));
-        gate.await_held(4);
+        assert_eq!(
+            admission_event(&events),
+            AdmissionEvent::Queued(FIRST_WAITING_CALL)
+        );
+        gate.await_held(ACTIVE_CALLS as usize);
         runtime.advance_mcp_clock_for_tests(Duration::from_secs(3));
         writeln!(client, "{}", cancel_frame(1)).unwrap();
-        assert_eq!(admission_event(&events), AdmissionEvent::Started(5));
-        gate.await_held(5);
+        assert_eq!(
+            admission_event(&events),
+            AdmissionEvent::Started(FIRST_WAITING_CALL)
+        );
+        gate.await_held(FIRST_WAITING_CALL as usize);
         runtime.advance_mcp_clock_for_tests(Duration::from_millis(work_ms));
         gate.open();
-        let reply = (0..4)
+        let reply = (0..ACTIVE_CALLS)
             .map(|_| next_reply(&mut reader))
-            .find(|reply| reply["id"] == 5)
+            .find(|reply| reply["id"] == FIRST_WAITING_CALL)
             .expect("queued call was not answered");
         if work_ms == 4_999 {
             tool(&reply, None, true);
@@ -7206,7 +7558,7 @@ async fn admission_cancellation_after_grant_releases_both_permits_before_dispatc
     let (resume, release) = std::sync::mpsc::channel();
     let release = std::sync::Mutex::new(release);
     hooks.before_queued_start = Some(std::sync::Arc::new(move |id| {
-        if id == &json!(5) {
+        if id == &json!(FIRST_WAITING_CALL) {
             let _ = entered.send(());
             let _ = release.lock().unwrap().recv();
         }
@@ -7215,36 +7567,48 @@ async fn admission_cancellation_after_grant_releases_both_permits_before_dispatc
     let (mut client, mut reader, session) =
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
     let backstop = trellis::testing::HANG_BACKSTOP;
-    for id in 1..=6 {
+    for id in 1..=FIRST_WAITING_CALL + 1 {
         writeln!(client, "{}", describe_call(id)).unwrap();
         read.recv_timeout(backstop).unwrap();
     }
-    for id in 1..=4 {
+    for id in 1..=ACTIVE_CALLS {
         assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
     }
-    for id in 5..=6 {
+    for id in FIRST_WAITING_CALL..=FIRST_WAITING_CALL + 1 {
         assert_eq!(admission_event(&events), AdmissionEvent::Queued(id));
     }
-    gate.await_held(4);
+    gate.await_held(ACTIVE_CALLS as usize);
     writeln!(client, "{}", cancel_frame(1)).unwrap();
     read.recv_timeout(backstop).unwrap();
     granted.recv_timeout(backstop).unwrap();
-    writeln!(client, "{}", cancel_frame(5)).unwrap();
+    writeln!(client, "{}", cancel_frame(FIRST_WAITING_CALL)).unwrap();
     read.recv_timeout(backstop).unwrap();
     resume.send(()).unwrap();
-    assert_eq!(admission_event(&events), AdmissionEvent::Started(6));
-    gate.await_held(5);
-    assert_eq!(workers.live(), 5, "the cancelled worker permit leaked");
+    assert_eq!(
+        admission_event(&events),
+        AdmissionEvent::Started(FIRST_WAITING_CALL + 1)
+    );
+    gate.await_held(FIRST_WAITING_CALL as usize);
+    assert_eq!(
+        workers.live(),
+        FIRST_WAITING_CALL as usize,
+        "the cancelled worker permit leaked"
+    );
     gate.open();
 
     let mut answered = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..ACTIVE_CALLS {
         let reply = next_reply(&mut reader);
         tool(&reply, None, true);
         answered.push(reply["id"].as_i64().unwrap());
     }
     answered.sort_unstable();
-    assert_eq!(answered, vec![2, 3, 4, 6]);
+    assert_eq!(
+        answered,
+        (2..=ACTIVE_CALLS)
+            .chain([FIRST_WAITING_CALL + 1])
+            .collect::<Vec<_>>()
+    );
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
@@ -7262,16 +7626,16 @@ async fn admission_disconnect_removes_waiters_and_releases_every_slot() {
     let workers = trellis::mcp::CallWorkersForTests::default();
     let (mut client, reader, session) =
         served_session(&identity, &registry, 71, None, hooks, workers.clone());
-    for id in 1..=6 {
+    for id in 1..=CALLS_AT_CAPACITY {
         writeln!(client, "{}", describe_call(id)).unwrap();
     }
-    for id in 1..=4 {
+    for id in 1..=ACTIVE_CALLS {
         assert_eq!(admission_event(&events), AdmissionEvent::Started(id));
     }
-    for id in 5..=6 {
+    for id in FIRST_WAITING_CALL..=CALLS_AT_CAPACITY {
         assert_eq!(admission_event(&events), AdmissionEvent::Queued(id));
     }
-    gate.await_held(4);
+    gate.await_held(ACTIVE_CALLS as usize);
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
@@ -7285,7 +7649,7 @@ async fn admission_disconnect_removes_waiters_and_releases_every_slot() {
     registry.lock().await.attach_launch(73, &identity).unwrap();
     let (mut client, mut reader, session) =
         budgeted_session(&identity, &registry, 73, None, &workers);
-    writeln!(client, "{}", describe_call(7)).unwrap();
+    writeln!(client, "{}", describe_call(CALLS_AT_CAPACITY + 1)).unwrap();
     tool(&next_reply(&mut reader), None, true);
     drop(reader);
     drop(client);
@@ -7812,30 +8176,36 @@ fn cancel_frame(id: i64) -> Value {
     json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}})
 }
 
-/// Decision 0009 §7: capacity counts live calls only. With four calls held,
-/// a cancel for one and a fifth call in the same burst admit the fifth.
+/// Decision 0009 §7: capacity counts live calls only. With eight calls held,
+/// cancelling one lets the ninth call in the same burst start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fifth_call_after_a_cancellation_is_admitted() {
+async fn a_ninth_call_after_a_cancellation_is_admitted() {
     let temp = tempfile::tempdir().unwrap();
     let (identity, registry, runtime) = ready_registry(temp.path(), 86).await;
     let gate = ReadGate::default();
     runtime.set_mcp_read_gate_for_tests(gate.hook());
     let (mut client, mut reader, session) = socket_session(&identity, &registry, 86, None);
-    for id in 1..=4 {
+    for id in 1..=ACTIVE_CALLS {
         writeln!(client, "{}", describe_call(id)).unwrap();
     }
     let waiter = gate.clone();
-    tokio::task::spawn_blocking(move || waiter.await_held(4))
+    tokio::task::spawn_blocking(move || waiter.await_held(ACTIVE_CALLS as usize))
         .await
         .unwrap();
-    write!(client, "{}\n{}\n", cancel_frame(1), describe_call(5)).unwrap();
-    // The fifth call reaches its read: admitted, not refused.
+    write!(
+        client,
+        "{}\n{}\n",
+        cancel_frame(1),
+        describe_call(FIRST_WAITING_CALL)
+    )
+    .unwrap();
+    // The ninth call reaches its read: admitted, not refused.
     let waiter = gate.clone();
-    tokio::task::spawn_blocking(move || waiter.await_held(5))
+    tokio::task::spawn_blocking(move || waiter.await_held(FIRST_WAITING_CALL as usize))
         .await
         .unwrap();
     gate.open();
-    let mut answered: Vec<i64> = (0..4)
+    let mut answered: Vec<i64> = (0..ACTIVE_CALLS)
         .map(|_| {
             let reply = next_reply(&mut reader);
             assert!(
@@ -7846,7 +8216,7 @@ async fn a_fifth_call_after_a_cancellation_is_admitted() {
         })
         .collect();
     answered.sort_unstable();
-    assert_eq!(answered, vec![2, 3, 4, 5]);
+    assert_eq!(answered, (2..=FIRST_WAITING_CALL).collect::<Vec<_>>());
     drop(reader);
     drop(client);
     session.join().unwrap().unwrap();
@@ -15205,8 +15575,9 @@ fn object_valued_input_refs_declare_type_object() {
                 continue;
             };
             let definition = &schema["$defs"][reference.strip_prefix("#/$defs/").unwrap()];
+            // #1682: the advertised input spells a `oneOf` as `anyOf`.
             let object = definition["type"] == "object"
-                || definition["oneOf"].as_array().is_some_and(|branches| {
+                || definition["anyOf"].as_array().is_some_and(|branches| {
                     branches.iter().all(|branch| {
                         let name = branch["$ref"].as_str().unwrap_or_default();
                         schema["$defs"][name.strip_prefix("#/$defs/").unwrap_or_default()]["type"]
@@ -15235,7 +15606,7 @@ fn object_valued_input_refs_declare_type_object() {
         .unwrap();
     let destination = &explain["inputSchema"]["$defs"]["Destination"];
     assert_eq!(destination["type"], "object");
-    for branch in destination["oneOf"].as_array().unwrap() {
+    for branch in destination["anyOf"].as_array().unwrap() {
         assert_eq!(branch["type"], "object", "{branch}");
     }
     peer.assert_success("trellis mcp");
@@ -21058,6 +21429,7 @@ async fn call_graph_oversized_answer_is_byte_reduced_and_valid() {
         json!({"nodes":0,"edges":500 - k})
     );
     assert_eq!(*result, mcp.store_answer(&arguments, Some(k)));
+    assert_eq!(envelope["data"]["completeness"]["gapDocuments"], 0);
     assert!(
         result["frontier"]
             .as_array()
@@ -21065,15 +21437,67 @@ async fn call_graph_oversized_answer_is_byte_reduced_and_valid() {
             .iter()
             .all(|f| f["nextOrdinal"].is_null())
     );
-    // The next prefix is the first one the forward pass refuses.
-    let next = mcp.store_answer(&arguments, Some(k + 1));
-    let mut longer = envelope.clone();
-    longer["data"]["result"] = next;
-    let frame = json!({"jsonrpc":"2.0","id":id,
-        "result":{"isError":false,"structuredContent":longer,
-            "content":[{"type":"text","text":reply["result"]["content"][0]["text"]}],
-            "resultType":"complete"}});
-    assert!(serde_json::to_vec(&frame).unwrap().len() + 1 > trellis::mcp::wire::RESPONSE_BYTES);
+    // Measure the native candidates, not the final envelope with its smaller counters.
+    let reserved_bytes = |count| {
+        let mut candidate = envelope.clone();
+        let result = mcp.store_answer(&arguments, Some(count));
+        let edges = result["edges"].as_array().unwrap();
+        let omitted_evidence = result["omitted"]["evidence"].as_u64().unwrap_or(0);
+        let (bound, unproven) =
+            edges
+                .iter()
+                .fold((0, omitted_evidence), |(bound, unproven), edge| {
+                    let sites = edge["callSiteCount"].as_u64().unwrap();
+                    match edge["boundaryReason"].as_str().unwrap() {
+                        "none" | "external" => (bound + sites, unproven),
+                        "nodeLimit" => (bound, unproven),
+                        _ => (bound, unproven + sites),
+                    }
+                });
+        candidate["data"]["completeness"]["boundSites"] = json!(bound);
+        candidate["data"]["completeness"]["unprovenSites"] = json!(unproven);
+        let bound_note = if count < 500 {
+            "more sites than fit in one response: ask with `compact:true` or a smaller `limit`"
+        } else {
+            "the graph's depth, node, call or filter bounds cut it (see frontier)"
+        };
+        let note = if unproven == 0 {
+            format!(
+                "{}{}",
+                bound_note[..1].to_ascii_uppercase(),
+                &bound_note[1..]
+            )
+        } else {
+            let sites = if unproven == 1 { "site" } else { "sites" };
+            format!("{unproven} unproven {sites}; {bound_note}")
+        };
+        candidate["data"]["completeness"]["note"] = json!(format!(
+            "{note}. Not seen: dynamic dispatch targets, implicit calls, procedural macro output."
+        ));
+        if count == k {
+            assert_eq!(
+                candidate["data"]["completeness"],
+                envelope["data"]["completeness"]
+            );
+        }
+        candidate["data"]["responseOmitted"]["edges"] = result["omitted"]["responseBytes"].clone();
+        candidate["truncated"] = result["truncated"].clone();
+        candidate["truncationReason"] = if count < 500 {
+            json!("response_bytes")
+        } else {
+            json!("limit")
+        };
+        candidate["data"]["result"] = result;
+        let counter = 9_007_199_254_740_991_u64;
+        candidate["data"]["references"] =
+            json!({"total":counter,"omitted":counter,"items":[],"provenance":[]});
+        candidate["data"]["referenceCoverage"] = json!({"gapDocuments":counter});
+        let result = trellis::mcp::tools::result("trellis_call_graph", candidate, true);
+        let frame = json!({"jsonrpc":"2.0","id":id,"result":result});
+        serde_json::to_vec(&frame).unwrap().len() + 1
+    };
+    assert!(reserved_bytes(k) <= trellis::mcp::wire::RESPONSE_BYTES);
+    assert!(reserved_bytes(k + 1) > trellis::mcp::wire::RESPONSE_BYTES);
     // A caller's own smaller cap is honoured and not reported as a byte reduction.
     let envelope = mcp.graph(mcp.args("root", json!({"maxCalls":3})));
     assert_eq!(
@@ -21343,6 +21767,78 @@ fn call_graph_budget_child() {
             );
             mcp.record(&reply);
             mcp.finish();
+        });
+}
+
+/// #1684 after #1701: a deadline cut leaves admitted nodes unsearched, and only the nodes the
+/// expansion recorded as searched are reference subjects. The admitted, unexpanded branch
+/// gets no reference rows and adds no reference gap document.
+#[test]
+fn call_graph_budget_cut_gives_no_references_to_unexpanded_nodes() {
+    run_hook_child("call_graph_budget_references_child");
+}
+
+#[test]
+#[ignore = "runs only as the child of call_graph_budget_cut_gives_no_references_to_unexpanded_nodes"]
+fn call_graph_budget_references_child() {
+    use crate::{explore_catalog::Checkout, graph_query_store::ReferenceFanout};
+    use trellis::mcp::catalog::ToolSet;
+
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let listener = bind_phase_socket();
+            let ReferenceFanout {
+                temp,
+                identity,
+                topology,
+                entry,
+                branches,
+                ..
+            } = ReferenceFanout::publish();
+            let checkout = Checkout::published(temp, identity, topology).await;
+            let runtime = checkout
+                .registry
+                .lock()
+                .await
+                .runtime(&checkout.identity.root_key)
+                .unwrap();
+            let mut session = checkout.session(ToolSet::Default);
+            let id = session.send(
+                "tools/call",
+                json!({"name":"trellis_call_graph","arguments":{"schemaVersion":1,
+                    "symbolId":entry,"direction":"callees","depth":2,"includeTests":true}}),
+            );
+            // The root is inspected within the budget; the deadline cuts at the branch the
+            // expansion admitted next, before its relation is searched.
+            let mut gate = hold_at_node_hook(&listener);
+            gate.write_all(b"!").unwrap();
+            let mut gate = hold_at_node_hook(&listener);
+            runtime.advance_mcp_clock_for_tests(Duration::from_millis(4000));
+            gate.write_all(b"!").unwrap();
+            let reply = session.reply();
+            assert_eq!(reply["id"], id);
+            tool(&reply, None, true);
+            let envelope = &reply["result"]["structuredContent"];
+            assert_eq!(envelope["truncationReason"], "deadline", "{envelope}");
+            let data = &envelope["data"];
+            let nodes = data["result"]["nodes"].as_array().unwrap();
+            assert_eq!(nodes.len(), 2, "{envelope}");
+            let branch = nodes[1]["declaration"]["syntaxId"].as_str().unwrap();
+            assert!(branches.values().any(|id| id == branch), "{envelope}");
+            assert_eq!(data["completeness"]["unexpandedNodes"], 1, "{envelope}");
+            assert_eq!(
+                data["completeness"]["unexpanded"][0]["syntaxId"], branch,
+                "{envelope}"
+            );
+            assert_eq!(data["references"]["total"], 0, "{envelope}");
+            assert_eq!(data["references"]["items"], json!([]), "{envelope}");
+            assert_eq!(data["references"]["provenance"], json!([]), "{envelope}");
+            assert_eq!(data["referenceCoverage"]["gapDocuments"], 0, "{envelope}");
+            drop(session);
         });
 }
 

@@ -31,6 +31,15 @@ const LIMITATIONS: [&str; 4] = [
     "Access lists reference access rules only. Dependency declaration placement ($declarations and declare_only_in) depends on Cargo workspace membership, so it is left to trellis_rules_check.",
 ];
 
+/// [`LIMITATIONS`] as an Explore session reads them (#1705): it lists only `trellis_explore`,
+/// whose rule, layer and app targets run the checks the others leave to `trellis_rules_check`.
+pub(crate) const EXPLORE_LIMITATIONS: [&str; 4] = [
+    "Verdicts come from .trellis/rules.toml, the paths, and the head's Cargo.toml files, which say which nested Cargo workspaces are apps. App names are not checked against the checkout's apps here; a rule, layer or app target reports an unknown app.",
+    LIMITATIONS[1],
+    LIMITATIONS[2],
+    "Access lists reference access rules only. Dependency declaration placement ($declarations and declare_only_in) depends on Cargo workspace membership, so it is left to the $declarations rule target.",
+];
+
 /// What the admitted head holds of one asked path (#1376).
 pub(crate) struct PathFacts {
     pub(crate) path: String,

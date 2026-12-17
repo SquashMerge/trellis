@@ -27,9 +27,7 @@
               "source"
             ]
           },
-          "minItems": 1,
-          "type": "array",
-          "uniqueItems": true
+          "type": "array"
         },
         "detail": {
           "default": "compact",
@@ -46,8 +44,6 @@
               "type": "string"
             },
             "indexRevision": {
-              "maximum": 9007199254740991,
-              "minimum": 0,
               "type": "integer"
             }
           },
@@ -57,6 +53,9 @@
           ],
           "type": "object"
         },
+        "instance": {
+          "type": "object"
+        },
         "kind": {
           "enum": [
             "symbol",
@@ -64,17 +63,15 @@
             "directory",
             "endpoint",
             "layer",
-            "app"
+            "app",
+            "rule"
           ]
         },
         "limit": {
-          "maximum": 50,
-          "minimum": 1,
+          "description": "At most 50.",
           "type": "integer"
         },
         "offset": {
-          "maximum": 9007199254740991,
-          "minimum": 0,
           "type": "integer"
         },
         "paths": {
@@ -87,7 +84,6 @@
           "const": 1
         },
         "target": {
-          "minLength": 1,
           "type": "string"
         },
         "workspace": {
@@ -100,9 +96,7 @@
       ],
       "then": {
         "properties": {
-          "aspects": {
-            "maxItems": 1
-          }
+          "aspects": {}
         },
         "required": [
           "aspects"

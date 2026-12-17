@@ -512,7 +512,7 @@ fn the_basis_table_keeps_the_emitted_caller_prefix_inside_the_response_cap() {
         // #1674, #1700: the byte cut, not a limit, made this page short.
         prefix["data"]["completeness"] = page["data"]["completeness"].clone();
         prefix["data"]["page"] = page["data"]["page"].clone();
-        prefix
+        super::test_support::with_empty_references(prefix)
     };
     let completeness = &page["data"]["completeness"];
     assert_eq!(completeness["truncated"], true);
@@ -528,8 +528,10 @@ fn the_basis_table_keeps_the_emitted_caller_prefix_inside_the_response_cap() {
     assert_eq!(page["data"]["page"]["nextOffset"], emitted);
     assert_eq!(full_prefix(emitted), page);
     assert!(
-        frame_bytes(&full_prefix(emitted + 1)) > super::super::wire::RESPONSE_BYTES,
-        "the next complete caller prefix must exceed the wire cap"
+        frame_bytes(&super::test_support::with_reserved_references(full_prefix(
+            emitted + 1
+        ))) > super::super::wire::RESPONSE_BYTES,
+        "the next complete caller prefix, with the #1684 reservation, must exceed the wire cap"
     );
 
     // Compare the same emitted prefix, not all requested callers, with repeated bases.
