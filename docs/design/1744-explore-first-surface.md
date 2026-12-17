@@ -1,7 +1,9 @@
 # Design: an Explore-first MCP surface (#1744)
 
-**Status: proposed design, for the owner's answers to the open questions at the end.** No
-product code and no contract text are in this change. Section 6 lists the amendments that
+**Status: owner-answered; under design review.** The owner answered all ten open questions
+on 2026-12-17, accepting each recommendation, and section 8 records the answers. One item is
+left open: how `trellis_show` fits with Combine (§3.2). No product code and no contract text
+are in this change. Section 6 lists the amendments that
 the slices will carry, each to be written and ratified with its slice.
 
 ## The direction (owner, 2026-12-17)
@@ -87,9 +89,9 @@ Measured per tool from the checked-in envelope fixtures, with 38 bytes of fixed 
 | `trellis_references` (`groupBy` directory or package) | Explore `structure` aspect on `workspace` and `directory` (§2.3) | "Tell me how this directory is structured." The CLI has no `groupBy`, and propose-rules needs it. |
 | `trellis_rules_check` | Explore `workspace`, `rules` aspect (§2.1) | The checkout-level verdict. `app` becomes an app target, `paths` stays `paths`, and `status` is not carried (§2.4). |
 | `trellis_rules_explain` | Explore `rule` target with `instance` (#1705) | Already at parity. Every rules row's `nextCall` is the Explore call. |
-| `trellis_rules_for` | Explore `file`, `rules` aspect (governance row) | At parity for indexed files. A path that doesn't exist yet needs §2.4's prospective file (open question 5). |
+| `trellis_rules_for` | Explore `file`, `rules` aspect (governance row) | At parity for indexed files. A path that doesn't exist yet needs §2.4's prospective file (owner answer 5). |
 | `trellis_rules_diff` | CLI only (`trellis rules diff`) | Owner. A diff of two pins or a patch is a review operation, not navigation. The turn-grading hook (#1375) already runs #1373's diff from the CLI. |
-| `trellis_show` | A small targeted tool that takes Explore's target form (§3.2) | It changes what the user's viewer shows, so it is an operation and can't be a read-only, idempotent Explore aspect. Open question 2. |
+| `trellis_show` | A small targeted tool that takes Explore's target form (§3.2) | It changes what the user's viewer shows, so it is an operation and can't be a read-only, idempotent Explore aspect. Owner answer 2; its fit with Combine is open (§3.2). |
 | `trellis_endpoints` | Explore: `workspace` (all), `app` (app filter) or `endpoint` (one route): `endpoints` aspect | `method` and `pathTemplate` are the endpoint target's literal `METHOD /template`. The unfiltered list goes to the workspace. |
 | `trellis_metrics` | Explore `metrics` aspect on `workspace`, `directory`, `file`, `layer` and `app` (§2.2) | "What is complex in X." `min` and `role` stay in the CLI (`trellis metrics --rank-by`). |
 | `trellis_explore` | Stays | The surface. |
@@ -103,9 +105,9 @@ updated in §5.
 |---|---|
 | `semanticProducerId` (calls, graph) | Dropped. Explore uses each language's default producer (#483). The CLI keeps `--semantic-producer-id`. |
 | `compact` | Explore's `detail` (compact by default). Search rows are always compact. |
-| describe `coverageDocuments` (#780) | CLI: a new `trellis status --coverage-documents [--language L]` (open question 10). It's a producer diagnosis for the user, not navigation. |
+| describe `coverageDocuments` (#780) | CLI: a new `trellis status --coverage-documents [--language L]` (owner answer 10). It's a producer diagnosis for the user, not navigation. |
 | rules check `status` | Not carried. #714 already pages deviations first, and the check header's counts say how many deviate. Add it to Explore only if a measurement shows agents paging past deviations. |
-| `includeElsewhere` | Open question 6. |
+| `includeElsewhere` | Not carried. Explore lists the unproven bound-elsewhere callers instead (§2.4, owner answer 6). |
 | `includeExternal` | Not carried. Explore callees keep their current behaviour and the `externalOmitted` count. |
 
 ## 2. Explore: new kinds and aspects
@@ -120,7 +122,7 @@ frame and the 24,576-byte architecture page target.
 ### 2.1 The `workspace` kind
 
 - **Selector.** `{target:".", kind:"workspace"}`. Without `kind`, `.` still resolves as the
-  root directory, so resolution of every existing literal is unchanged (open question 1).
+  root directory, so resolution of every existing literal is unchanged (owner answer 1).
   Any other literal with `kind:"workspace"` is a lookup miss, and the miss carries the
   candidate `{kind:"workspace",target:"."}`.
 - **Identity.** `{workspace:{label:Text}}`, where the label is describe's `workspaceLabel`.
@@ -209,8 +211,7 @@ route, with matched and unmatched client sites (sample 5).
   | `file` | the file's own callables | new: the same ranked query, restricted to one document |
   | `layer` | the layer's member documents | new: the same membership the rules section uses |
 
-  `symbol`, `endpoint` and `rule` targets are `not_applicable`. Open question 4 covers
-  per-symbol values.
+  `symbol`, `endpoint` and `rule` targets are `not_applicable` (owner answer 4).
 - **Input.** An optional `metric:"cognitive"|"cyclomatic"|"loc"|"parameters"`, default
   `cognitive`. It sets the order, and is accepted only when `aspects` explicitly includes
   `metrics`. Otherwise the call fails `invalid_request`. `min` and `role` stay in the CLI.
@@ -300,7 +301,7 @@ tests, like the existing `tests/mcp/explore_parity.rs`, at one basis.
   - Without `kind`, such a path stays `not_found`, and the miss carries the candidate
     `{kind:"file",target:path}`.
   - rules_for's batch of 1–20 paths becomes one call per path, or a directory target.
-  - Open question 5.
+  - Owner answer 5 accepted this.
 - **`trellis_rules_check` with `app`** is the app target's `rules` section, which already
   holds the app's instances, policy and users (#1584).
 - **Paging callers to the end.** #1700's pinned last page counts the whole relation, so an
@@ -309,11 +310,13 @@ tests, like the existing `tests/mcp/explore_parity.rs`, at one basis.
   last section page read at `expectedBasis` counts the sites before its offset, and its
   completeness covers the whole relation. Without that, paging Explore callers can never
   prove a whole caller list, and the benchmark shows that agents grep when they don't see
-  `complete`.
+  `complete`. The owner accepted this on 2026-12-17.
 - **Callers bound elsewhere.** Explore leaves out `pointsElsewhere` callers by default
   (#1638) and only counts them. Impact analysis needs the ones whose binding doesn't prove
-  another target. Open question 6 proposes listing exactly those by default, with no new
-  input.
+  another target. By owner answer 6, Explore lists exactly those by default, with no new
+  input: the `pointsElsewhere` callers whose binding doesn't prove another target (a dispatch
+  or ambiguous boundary, or a binding that isn't fresh). Only the proven ones are left out
+  and counted.
 
 ### 2.5 Applicability, after this design
 
@@ -391,7 +394,7 @@ completeness?, searchIndex?, defaults?}`.
 - **Advertised.** The default output envelope names `hits`, `page`, `completeness` and
   `searchIndex` (#1698's trimmed rule).
 - **Other kinds.** Search returns symbols only. The `kind` field keeps the form ready for
-  other kinds (open question 7).
+  other kinds (owner answer 7).
 
 **Other rules:**
 
@@ -441,6 +444,18 @@ line?, workspace?, expectedBasis?}`.
 Taking Explore's target form means a search hit or an Explore answer can go straight to the
 viewer. Dropping the `symbolId`/`lookupKey`/`path` selector unions makes the entry about
 700 bytes smaller (a target of 768).
+
+**Open item: show and Combine.** The owner (2026-12-17): "trellis_show will need to figure
+out how it fits with Combine later." How `trellis_show` relates to Combine, the
+rules-language and composition work (#1263–#1277), will be decided later, not in this
+design. Slice 6 must not lock in a shape that prevents it:
+
+- The input keeps the view an open, named enum, so a later view can be added. It doesn't
+  encode a view as a target kind.
+- The target is Explore's target form, so whatever Combine makes addressable through Explore
+  can be shown without another selector scheme.
+- The output stays #818's typed outcome, with no new fields that a composed view would have
+  to keep.
 
 ## 4. Discovery budgets and profiles
 
@@ -542,11 +557,12 @@ is written with its slice.
 4. **`1744-explore-parity`** (slice 4).
    - The prospective file, amending #1584 resolution and #1376 rules_for.
    - Explore call sections' pinned last page, amending #1700 and #1674.
-   - Unproven bound-elsewhere callers, amending #1638 for Explore, if ruled.
+   - Unproven bound-elsewhere callers, amending #1638 for Explore.
 5. **`1744-trellis-search`** (slice 5). The new tool: input, matching, output, completeness
    and paging.
    - Amends W2, #211, #715, #1674's find labels and #1702.
-6. **`1744-show-targets`** (slice 6, if kept). Show takes Explore's target form.
+6. **`1744-show-targets`** (slice 6). Show takes Explore's target form. It leaves the
+   relation to Combine open (§3.2).
    - Amends #818.
 7. **`1744-tool-profiles`** (slice 7).
    - The new `default` set, and the renamed `full`.
@@ -576,13 +592,13 @@ Main stays shippable after every slice. Slices 1–6 are additive and change not
 
 | # | Slice | Acceptance |
 |---|---|---|
-| 0 | **Prerequisites** (their own issues): #1743, the Explore deadline regression, and #1688 (PR #1730) | The #1743 repro calls answer within the deadline on the bench corpus. #1688 completeness is in Explore's reference headers. |
+| 0 | **Prerequisites** (their own issues): #1743, the Explore deadline regression; #1688 (PR #1730); and #1740, completeness mirrored into `page` (moved to 0.3 by owner answer 8, needed before slice 8) | The #1743 repro calls answer within the deadline on the bench corpus. #1688 completeness is in Explore's reference headers. #1740 lands before the re-benchmark. |
 | 1 | **`workspace` kind:** `declaration`, `rules` and `endpoints` | Parity at one basis: `declaration` against describe's data (status, languages, apps in all four states); `rules` against unfiltered `trellis_rules_check` (rows, header counts, #714 order, pages, `nextCall`); `endpoints` against unfiltered `trellis_endpoints`. `index_not_ready` carries progress before the first snapshot. On the hard2 corpus, the workspace `rules` call is no slower than `trellis_rules_check` (median of 5). Explore discovery is re-pinned. Amendment 1 is ratified. |
 | 2 | **`metrics` aspect** | Parity with `trellis_metrics` for `revision`, `directory` and `app` scopes and each of the four metrics. File and layer populations equal the filtered revision ranking. `metric` without the aspect, and an unpinned offset, fail `invalid_request`. Amendment 2. |
 | 3 | **`structure` aspect** | The workspace rows equal `groupBy:"package"` and then `groupBy:"directory", depth:1`. A directory's rows equal `prefix` with `depth:1`. Every row end's `target` resolves in Explore. The completeness equals #1688's for the same relation. Amendment 3. |
-| 4 | **Parity:** prospective files, pinned last pages and callers elsewhere (as ruled) | rules_for parity for indexed and prospective paths. Every fixture instance's `nextCall` equals the standalone explain. A pinned last callers page is `complete` exactly when the standalone pinned last page is. Amendment 4. |
+| 4 | **Parity:** prospective files, pinned last pages and unproven callers bound elsewhere | rules_for parity for indexed and prospective paths. Every fixture instance's `nextCall` equals the standalone explain. A pinned last callers or callees page is `complete` exactly when the standalone pinned last page is. Explore callers list the unproven `pointsElsewhere` callers and count only the proven ones as omitted. Amendment 4. |
 | 5 | **`trellis_search`**, listed in `explore` sessions | `name` equals `find_symbols` and `meaning` equals `search_symbols`: same hits, ranks and labels at one basis. `auto` puts the exact-name tier first. Every hit's `{kind,target}` and `label` resolve in Explore (round trip). `name` paging and pinned completeness follow #1700. Discovery is at most 1,024 bytes. Amendment 5. |
-| 6 | **`trellis_show` retargeted**, in `explore` sessions (if kept) | The same outcomes as #818 for symbol and source views, resolved as Explore resolves. Discovery is at most 768 bytes. Amendment 6. |
+| 6 | **`trellis_show` retargeted**, in `explore` sessions | The same outcomes as #818 for symbol and source views, resolved as Explore resolves. Discovery is at most 768 bytes. The shape keeps §3.2's Combine constraints. Amendment 6. |
 | 7 | **The flip:** `default` becomes Explore, search and show; the old default becomes `full`; the usage text is profile-specific | Install plan tests for the default and `--tools full`. Doctor reports the set. The per-profile skills test. Discovery pins as §4. An installed-binary MCP smoke on both profiles (release dogfood). Amendments 7 and 8. |
 | 8 | **The re-benchmark gate** | hard2, 12 questions × 3 trials, with the arms bare, `full`, `default` and (for continuity) `explore`. It passes when `default` is exact on at least as many as `full` and at least 35/36; its geometric-mean context is at most `full`'s; no category is separated worse than `full` (stratified permutation, p < 0.05); and Explore has no `deadline_exceeded`. The owner reviews the result before slice 9. |
 | 9 | **Removal** | The legacy tools leave MCP, and the CLI keeps their operations. The `full`, `all` and `explore` sets, the frozen skills and the frozen tools block are deleted. The tests that pinned the removed tools are rewritten against Explore and search. Amendment 9. |
@@ -590,60 +606,38 @@ Main stays shippable after every slice. Slices 1–6 are additive and change not
 Slices 1–4 are independent of each other once slice 0 lands, and slice 5 is independent of
 them all. Slice 7 needs 1–6. Slice 8 needs 7, and slice 9 needs the owner's reading of 8.
 
-## 8. Open questions for the owner
+## 8. Owner answers (2026-12-17)
 
-1. **The workspace selector.**
-   - Should it be `{target:".", kind:"workspace"}`, or a call with no `target`?
-   - *Recommendation:* `.` with the explicit kind. `target` stays required, and `.` without
-     a kind stays the root directory, so no existing resolution changes. The description
-     teaches the one call.
-2. **`trellis_show`.**
-   - Should it stay as a targeted tool, and if so, in the default profile?
-   - *Recommendation:* keep it, retargeted to Explore's target form (§3.2), and keep it in the
-     default. It's the only way an agent can drive the user's viewer, the rule makes an
-     operation its own small tool, and its retargeted entry is about 768 bytes per turn. If
-     you'd rather not pay that in every session, put it in `full` only, and drop it at
-     removal.
-3. **Grouped references.**
-   - Should they be an Explore aspect (`structure`), or CLI only?
-   - *Recommendation:* the aspect. The CLI `trellis references` has no `groupBy`, and
-     propose-rules and explore-checkout both depend on the grouped view. Directory targets
-     give drill-down without new inputs.
-4. **Metrics.**
-   - Should there be a `metric` input?
-   - Should symbol targets get their own values?
-   - *Recommendation:* an optional `metric`, default `cognitive`, with all four values in
-     every row; `min` and `role` stay in the CLI. Leave symbol targets out until an agent
-     needs them: a file's metrics section already shows each callable.
-5. **Prospective file paths** (rules_for for a file not created yet).
-   - *Recommendation:* with an explicit `kind:"file"`, a well-formed unindexed path resolves
-     as a prospective file that answers only `rules` (governance). Rules for a new file
-     before writing it is rules_for's main use, and the rule keeps every other literal's
-     resolution unchanged.
-6. **Callers bound elsewhere** (#1638).
-   - Explore leaves out `pointsElsewhere` callers, and has no `includeElsewhere`.
-   - *Recommendation:* no new input. Explore lists the `pointsElsewhere` callers whose binding
-     doesn't prove another target (a dispatch or ambiguous boundary, or a binding that isn't
-     fresh), and leaves out only the proven ones. Those are exactly the callers #1674 already
-     counts as unproven, so the list then matches the completeness.
-7. **Search scope.**
-   - Should `trellis_search` also return files, endpoints, layers, apps or rules?
-   - *Recommendation:* symbols only for now. The workspace's `declaration` lists apps, its
-     `endpoints` lists routes, and Explore's misses already suggest files, layers and rules.
-     Add a kind when a trace shows the need.
-8. **The re-benchmark gate.**
-   - Are §7 slice 8's criteria the bar for removal?
-   - *Recommendation:* yes: no exact-answer loss, geometric mean at or below `full`, no
-     separated category regression, and no Explore deadline failures. Also pull #1740
-     (completeness mirrored into `page`, on 0.4) into 0.3 before the run. Re-search after
-     answers without visible completeness was the largest remaining cost in the 2026-12-17
-     trace, and Explore-first leans on completeness more.
-9. **After removal.**
-   - Do the `full` and `explore` sets survive?
-   - *Recommendation:* remove both. No backward compatibility is needed, the CLI keeps every
-     operation for humans and scripts, and one set keeps the skills, tests and budgets
-     single.
-10. **Describe's `coverageDocuments`** (#780).
-    - *Recommendation:* move it to the CLI as `trellis status --coverage-documents
-      [--language L]`. It's the user's producer diagnosis, and as Explore rows it would page
-      through the default first call.
+The owner accepted every recommendation of the first draft (PR #1751), and both behaviour
+changes it proposed. This section records the answers. The sections above already follow
+them.
+
+1. **The workspace selector** is `{target:".", kind:"workspace"}`. `target` stays required,
+   and `.` without a kind stays the root directory, so no existing resolution changes.
+2. **`trellis_show`** stays as a targeted tool, retargeted to Explore's target form (§3.2),
+   in the default profile. How it fits with Combine (#1263–#1277) is left open and decided
+   later. The show slice must not lock in a shape that prevents it (§3.2).
+3. **Grouped references** are the Explore `structure` aspect, not CLI only.
+4. **Metrics** take an optional `metric`, default `cognitive`, with all four values in every
+   row. `min` and `role` stay in the CLI. There are no symbol targets for now.
+5. **Prospective files.** With an explicit `kind:"file"`, a well-formed path that isn't
+   indexed resolves as a prospective file that answers only `rules` (governance).
+6. **Callers bound elsewhere.** There is no new input. Explore lists the `pointsElsewhere`
+   callers whose binding doesn't prove another target, and leaves out only the proven ones.
+7. **Search scope** is symbols only for now.
+8. **The re-benchmark gate** is §7 slice 8's criteria: no loss of exact answers, a
+   geometric mean at or below `full`'s, no separated category regression, and no Explore
+   deadline failures. #1740 moves to 0.3 and lands before the run (slice 0).
+9. **After removal,** the `full` and `explore` sets are removed too, leaving one set. The
+   CLI keeps every operation.
+10. **Describe's `coverageDocuments`** moves to the CLI as `trellis status
+    --coverage-documents [--language L]`.
+
+**The two behaviour changes,** also accepted:
+
+- Explore `callers` and `callees` sections reach `complete` under #1700's last-page rule. A
+  last section page read at `expectedBasis` counts the whole relation (§2.4).
+- A `workspace` call made before the first snapshot exists fails `index_not_ready`, with
+  describe's `indexState` and `progress` (§2.1).
+
+**Still open:** how `trellis_show` relates to Combine (§3.2).
