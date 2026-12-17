@@ -79,6 +79,8 @@ pub fn extraction_modules(test_support: bool) -> impl Iterator<Item = &'static s
 /// `extraction_crate_lines`.
 pub const EXTRACTION_DEPENDENCIES: &[&str] = &[
     "tree-sitter",
+    // Only the decider's packet builder parses Go; it is listed because every tree-sitter
+    // dependency must be.
     "tree-sitter-go",
     "tree-sitter-java",
     "tree-sitter-javascript",

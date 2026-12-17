@@ -131,6 +131,10 @@ enum Scope {
     Case(usize),
 }
 
+/// One definition of a symbol: the defining block, the scope it is visible in, and whether
+/// it declares a local.
+type Definition = (usize, BTreeMap<usize, Scope>, bool);
+
 /// `_link`: branch roles, error tags and syntax def/use links, in source order.
 pub(super) fn link(blocks: &[SyntaxBlock], symbols: &[Symbols]) -> Vec<SyntaxEvidence> {
     let mut fails = vec![false; blocks.len()];
@@ -143,7 +147,7 @@ pub(super) fn link(blocks: &[SyntaxBlock], symbols: &[Symbols]) -> Vec<SyntaxEvi
         }
     }
     let mut out: Vec<SyntaxEvidence> = Vec::with_capacity(blocks.len());
-    let mut history: HashMap<&str, Vec<(usize, BTreeMap<usize, Scope>, bool)>> = HashMap::new();
+    let mut history: HashMap<&str, Vec<Definition>> = HashMap::new();
     let mut guards: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
     for (k, n) in blocks.iter().enumerate() {
         let parent = n.parent;
