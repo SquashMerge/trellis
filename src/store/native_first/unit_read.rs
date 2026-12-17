@@ -418,7 +418,7 @@ impl PendingSemanticRead<'_> {
         producer: &Producer,
         admitted: &mut AdmittedBatch,
         cancel: &CancelFlag,
-    ) -> Result<crate::semantic_records::SemanticPublication> {
+    ) -> Result<super::FullRejoin> {
         super::oracle::check(
             self.store,
             self.db,

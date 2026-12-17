@@ -130,6 +130,11 @@ pub(crate) fn copy_source(
             "SELECT d.pending OR EXISTS(SELECT 1 FROM semantic_coverage_reasons r WHERE (r.payload_id=c.payload_id OR r.tuple_id=c.tuple_id) AND r.omitted=1) \
              OR COALESCE(c.state='failed' AND substr(c.diagnostic,1,length(?5)+1)=?5||':',0) \
              OR COALESCE(c.payload_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM semantic_payloads p WHERE p.payload_id=c.payload_id AND p.payload_key IS NOT NULL AND p.batch_id=?6 AND p.join_inputs=?7),0) \
+             OR EXISTS(SELECT 1 FROM revision_documents v \
+             JOIN native_version_capability_gaps g ON g.vid=v.vid AND g.kind='reference' \
+             WHERE v.revision_id=d.revision_id AND v.language=d.language AND v.path=d.path) \
+             OR EXISTS(SELECT 1 FROM semantic_reference_regions r WHERE r.payload_id=c.payload_id) \
+             OR EXISTS(SELECT 1 FROM semantic_producer_references r WHERE r.payload_id=c.payload_id) \
              OR EXISTS(SELECT 1 FROM semantic_raw_captures rc JOIN semantic_raw_shared_keys k ON k.capture_id=rc.capture_id \
              AND k.language=d.language AND k.path=d.path JOIN semantic_symbols s ON s.payload_id=c.payload_id AND s.key_symbol=k.symbol \
              WHERE rc.batch_id=?6),\
@@ -288,7 +293,7 @@ pub(crate) fn copied_document(
     scope: &ProducerScope<'_>,
     join_inputs: &str,
     document: &DocumentKey,
-) -> Result<sem::SemanticPublication> {
+) -> Result<(sem::SemanticPublication, sem::ProducerReferenceEvidence)> {
     let (basis, tuple) = copy_source(
         db,
         target,
@@ -338,16 +343,30 @@ pub(crate) fn copied_document(
         coverage.producer_id == producer.id,
         "incompatible_index: copied tuple producer differs"
     );
-    Ok(sem::SemanticPublication {
-        producers: vec![producer.clone()],
-        coverage: snapshot.coverage,
-        provenance: snapshot.provenance,
-        symbols: snapshot.symbols,
-        declaration_bindings: snapshot.declaration_bindings,
-        references: snapshot.references,
-        call_bindings: snapshot.call_bindings,
-        type_relationships: snapshot.type_relationships,
-    })
+    let evidence = semantic_payload::project_payload(
+        db,
+        &basis,
+        tuple,
+        semantic_payload::FreshnessSource::Publication(&freshness),
+    )?
+    .read_as(
+        &semantic_pin_key(target.pin),
+        &scope.destination.native_revision_id,
+    )
+    .reference_evidence(scope.documents_unchanged)?;
+    Ok((
+        sem::SemanticPublication {
+            producers: vec![producer.clone()],
+            coverage: snapshot.coverage,
+            provenance: snapshot.provenance,
+            symbols: snapshot.symbols,
+            declaration_bindings: snapshot.declaration_bindings,
+            references: snapshot.references,
+            call_bindings: snapshot.call_bindings,
+            type_relationships: snapshot.type_relationships,
+        },
+        evidence,
+    ))
 }
 
 /// The documents an admitted witnessed stage marked as copied, in canonical key order.

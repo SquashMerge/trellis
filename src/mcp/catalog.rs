@@ -65,6 +65,48 @@ impl ToolSet {
 /// here; `entries()` is what `tools/list` advertises, and validates exactly the same (#1645).
 pub fn authored() -> Vec<Value> {
     let mut entries: Vec<Value> = serde_json::from_str(CATALOG).expect("static catalog must parse");
+    for entry in &mut entries {
+        let native = match entry["name"].as_str() {
+            Some("trellis_incoming_calls") => "callers",
+            Some("trellis_outgoing_calls") => "calls",
+            Some("trellis_call_graph") => "result",
+            _ => continue,
+        };
+        let description = entry["description"]
+            .as_str()
+            .expect("call tool description");
+        entry["description"] = json!(format!(
+            "{description} Producer references are sampled separately."
+        ));
+        let schema = &mut entry["outputSchema"];
+        let defs = &mut schema["$defs"];
+        defs["ReferenceItem"] = reference_item_schema(native == "result");
+        defs["ReferenceProof"] = reference_proof_schema();
+        defs["ReferenceCoverage"] = reference_coverage_schema();
+        defs["ReferenceSample"] = json!({"type":"object","additionalProperties":false,
+            "properties":{
+                "total":{"$ref":"#/$defs/UInt"},"omitted":{"$ref":"#/$defs/UInt"},
+                "items":{"type":"array","items":{"$ref":"#/$defs/ReferenceItem"}},
+                "provenance":{"type":"array","items":{"$ref":"#/$defs/ReferenceProof"}}
+            },"required":["total","omitted","items","provenance"]});
+        for envelope in schema["oneOf"]
+            .as_array_mut()
+            .expect("call output alternatives")
+        {
+            let Some(data) = envelope.pointer_mut("/properties/data") else {
+                continue;
+            };
+            if data["properties"].get(native).is_some() {
+                data["properties"]["references"] = json!({"$ref":"#/$defs/ReferenceSample"});
+                data["properties"]["referenceCoverage"] =
+                    json!({"$ref":"#/$defs/ReferenceCoverage"});
+                data["required"]
+                    .as_array_mut()
+                    .expect("closed call data")
+                    .extend([json!("references"), json!("referenceCoverage")]);
+            }
+        }
+    }
     entries.extend(super::architecture::entries());
     entries.push(super::show::entry());
     entries.push(super::architecture::endpoints_entry());
@@ -72,6 +114,100 @@ pub fn authored() -> Vec<Value> {
     entries.push(super::architecture::rules_for_entry());
     entries.push(super::metrics::entry());
     entries
+}
+
+pub(super) fn reference_origin_schema() -> Value {
+    json!({"enum":["trellisRun","ownerPickup"]})
+}
+
+pub(super) fn reference_coverage_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"properties":{
+        "gapDocuments":{"$ref":"#/$defs/UInt"}
+    },"required":["gapDocuments"]})
+}
+
+pub(super) const REFERENCE_ROLES: [&str; 5] = ["read", "write", "type", "import", "alias"];
+
+pub(super) fn reference_item_schema(graph: bool) -> Value {
+    let mut schema = json!({"type":"object","additionalProperties":false,"properties":{
+        "document":{"$ref":"#/$defs/DocumentKey"},"revisionId":{"$ref":"#/$defs/Text"},
+        "range":{"$ref":"#/$defs/Range"},"targetDocument":{"$ref":"#/$defs/DocumentKey"},
+        "targetSyntaxId":{"$ref":"#/$defs/SyntaxId"},
+        "ownerSyntaxId":{"anyOf":[{"$ref":"#/$defs/SyntaxId"},{"type":"null"}]},
+        "roles":{"type":"array","items":{"enum":REFERENCE_ROLES}},
+        "provenanceId":{"$ref":"#/$defs/Text"},"origin":reference_origin_schema(),
+        "projection":{"anyOf":[{"$ref":"#/$defs/SemanticProjection"},{"type":"null"}]}
+    },"required":["document","revisionId","range","targetDocument","targetSyntaxId","ownerSyntaxId",
+        "roles","provenanceId","projection"]});
+    if graph {
+        schema["properties"]["subjectSyntaxId"] = json!({"$ref":"#/$defs/SyntaxId"});
+        schema["required"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("subjectSyntaxId"));
+    }
+    schema
+}
+
+pub(super) fn reference_proof_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"properties":{
+        "id":{"$ref":"#/$defs/Text"},"producerId":{"$ref":"#/$defs/Text"},
+        "document":{"$ref":"#/$defs/DocumentKey"},"revisionId":{"$ref":"#/$defs/Text"},
+        "contentHash":{"$ref":"#/$defs/Hash"},"evidenceKind":{"const":"semanticReference"},
+        "basis":{"$ref":"#/$defs/SemanticBasis"},"freshness":{"$ref":"#/$defs/Freshness"},
+        "derivedFrom":{"type":"object","additionalProperties":false,
+            "properties":{"factDigest":{"$ref":"#/$defs/Hash"},"provenanceId":{"$ref":"#/$defs/Text"},
+                "recordKind":{"const":"occurrence"}},
+            "required":["provenanceId","recordKind","factDigest"]}
+    },"required":["id","producerId","document","revisionId","contentHash","evidenceKind","basis",
+        "freshness","derivedFrom"]})
+}
+/// The producer-reference DTOs the standalone call tools advertise, with every definition they
+/// use (#1684). `trellis_explore` takes its closed reference rows, proofs and coverage from
+/// here, so one contract types them on every surface.
+pub(super) fn reference_definitions() -> serde_json::Map<String, Value> {
+    let entries: Vec<Value> = serde_json::from_str(CATALOG).expect("static catalog must parse");
+    let incoming = entries
+        .iter()
+        .find(|entry| entry["name"] == "trellis_incoming_calls")
+        .expect("incoming calls entry");
+    let mut defs = incoming["outputSchema"]["$defs"]
+        .as_object()
+        .expect("incoming calls definitions")
+        .clone();
+    defs.insert("ReferenceItem".into(), reference_item_schema(false));
+    defs.insert("ReferenceProof".into(), reference_proof_schema());
+    defs.insert("ReferenceCoverage".into(), reference_coverage_schema());
+    definition_closure(
+        &defs,
+        ["ReferenceItem", "ReferenceProof", "ReferenceCoverage"],
+    )
+}
+
+/// The named definitions and every definition they refer to, transitively.
+pub(super) fn definition_closure<'a>(
+    defs: &serde_json::Map<String, Value>,
+    roots: impl IntoIterator<Item = &'a str>,
+) -> serde_json::Map<String, Value> {
+    let mut closure = serde_json::Map::new();
+    let mut pending: Vec<String> = roots.into_iter().map(str::to_owned).collect();
+    while let Some(name) = pending.pop() {
+        if closure.contains_key(&name) {
+            continue;
+        }
+        let definition = defs
+            .get(&name)
+            .unwrap_or_else(|| panic!("definition {name}"))
+            .clone();
+        let text = definition.to_string();
+        pending.extend(
+            text.match_indices("#/$defs/")
+                .map(|(at, prefix)| &text[at + prefix.len()..])
+                .map(|rest| rest[..rest.find('"').unwrap_or(rest.len())].to_owned()),
+        );
+        closure.insert(name, definition);
+    }
+    closure
 }
 /// The full catalog: `authored()` with each output schema in its published form.
 pub fn entries() -> Vec<Value> {
@@ -507,8 +643,12 @@ mod tests {
         let full = advertised(OutputSchemas::Full, ToolSet::Explore);
         let compact_bytes = size(&compact[0]);
         let full_bytes = size(&full[0]);
-        assert!(compact_bytes <= 3_072 && compact_bytes * 10 <= default_bytes);
-        assert!(full_bytes <= 8_192);
+        assert!(
+            compact_bytes <= 3_072 && compact_bytes * 10 <= default_bytes,
+            "{compact_bytes}"
+        );
+        // #1684 (supervisor ruling 2026-12-15, under #1455): 12,288 bytes, from 8,192.
+        assert!(full_bytes <= 12_288, "{full_bytes}");
     }
 
     /// Full schemas are opt-in, stay self-contained, and remain transport-bounded.

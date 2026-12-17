@@ -30,6 +30,21 @@ test("the MCP catalog is a valid tools/list result for the MCP SDK", () => {
   }
 });
 
+test("call surfaces declare a closed reference sample without a cursor", () => {
+  for (const name of ["trellis_incoming_calls", "trellis_outgoing_calls", "trellis_call_graph"]) {
+    const schema = tools.find(tool => tool.name === name).outputSchema;
+    const data = schema.oneOf[0].properties.data;
+    assert.ok(data.required.includes("references"));
+    assert.ok(data.required.includes("referenceCoverage"));
+    const sample = ajv.compile({ $defs: schema.$defs, ...data.properties.references });
+    const coverage = ajv.compile({ $defs: schema.$defs, ...data.properties.referenceCoverage });
+    assert.ok(sample({ total: 1, omitted: 1, items: [], provenance: [] }));
+    assert.ok(!sample({ total: 1, omitted: 1, items: [], provenance: [], nextOffset: 1 }));
+    assert.ok(!sample({ total: 9007199254740992, omitted: 0, items: [], provenance: [] }));
+    assert.ok(coverage({ gapDocuments: 0 }));
+    assert.ok(!coverage({ gapDocuments: 0, gaps: [] }));
+  }
+});
 
 // These are the default small envelopes; the full catalog above is
 // `trellis mcp --tools all --full-output-schemas`.

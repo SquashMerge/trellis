@@ -24,7 +24,7 @@ use crate::{
     semantic_import::{DestinationMutations, join_staged},
     store::{Store, staging::Stage},
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use rusqlite::Connection;
 use std::{
     cell::Cell,
@@ -762,10 +762,69 @@ pub fn stage_and_join_admitted(
     Ok((admitted, joined, counters))
 }
 
+/// Runs the production continuation with fresh readers and a reopened stage on each unit.
+pub fn continue_staged_join(
+    admitted: &mut AdmittedBatch,
+    store: &Store,
+    limits: &BatchLimits,
+    cancel: &CancelFlag,
+) -> Result<JoinedBatch> {
+    use crate::semantic_import::JoinContinuation;
+
+    let captured_pin = admitted.captured_pin();
+    let destination_pin = store.index_baseline()?;
+    let mut cursor = JoinContinuation::new(
+        destination_pin,
+        limits.clone(),
+        DestinationMutations::default(),
+    );
+    let mut budget = LookupBudget::new(limits);
+    let mut counters = BatchCounters::default();
+    for _ in 0..256 {
+        let next = store.with_native_reader(captured_pin, |captured| {
+            if captured_pin == destination_pin {
+                cursor.advance(
+                    admitted,
+                    captured,
+                    captured,
+                    &mut budget,
+                    &mut counters,
+                    cancel,
+                )
+            } else {
+                store.with_native_reader(destination_pin, |destination| {
+                    cursor.advance(
+                        admitted,
+                        captured,
+                        destination,
+                        &mut budget,
+                        &mut counters,
+                        cancel,
+                    )
+                })
+            }
+        })?;
+        admitted.stage_mut().release_connection();
+        if let Some(joined) = next {
+            return Ok(joined);
+        }
+    }
+    anyhow::bail!("fixture did not reach closure in 256 continuation units")
+}
+
 /// The staged `out_*` rows, read back as the publication the in-memory join would build:
 /// the publisher's per-document rows, with provenance and references in their global contract
 /// order (raw ID then evidence kind, and reference ID).
 pub fn staged_publication(batch: &mut AdmittedBatch) -> Result<semantic::SemanticPublication> {
+    Ok(staged_publication_with_references(batch)?.0)
+}
+
+pub fn staged_publication_with_references(
+    batch: &mut AdmittedBatch,
+) -> Result<(
+    semantic::SemanticPublication,
+    semantic::ProducerReferenceEvidence,
+)> {
     let producer = batch.producer().producer();
     let conn = batch.stage_mut().conn()?;
     let mut publication = semantic::SemanticPublication {
@@ -778,20 +837,28 @@ pub fn staged_publication(batch: &mut AdmittedBatch) -> Result<semantic::Semanti
         call_bindings: vec![],
         type_relationships: vec![],
     };
-    crate::store::staging::publication::read_documents(conn, "", &producer, &mut |document| {
-        publication.coverage.extend(document.coverage);
-        publication.provenance.extend(document.provenance);
-        publication.symbols.extend(document.symbols);
-        publication
-            .declaration_bindings
-            .extend(document.declaration_bindings);
-        publication.references.extend(document.references);
-        publication.call_bindings.extend(document.call_bindings);
-        publication
-            .type_relationships
-            .extend(document.type_relationships);
-        Ok(())
-    })?;
+    let mut references = semantic::ProducerReferenceEvidence::default();
+    crate::store::staging::publication::read_documents_with_references(
+        conn,
+        "",
+        &producer,
+        &mut |document, evidence| {
+            publication.coverage.extend(document.coverage);
+            publication.provenance.extend(document.provenance);
+            publication.symbols.extend(document.symbols);
+            publication
+                .declaration_bindings
+                .extend(document.declaration_bindings);
+            publication.references.extend(document.references);
+            publication.call_bindings.extend(document.call_bindings);
+            publication
+                .type_relationships
+                .extend(document.type_relationships);
+            references.references.extend(evidence.references);
+            references.regions.extend(evidence.regions);
+            Ok(())
+        },
+    )?;
     publication.provenance.sort_by(|a, b| {
         let raw = |row: &semantic::Provenance| {
             row.derived_from
@@ -801,7 +868,7 @@ pub fn staged_publication(batch: &mut AdmittedBatch) -> Result<semantic::Semanti
         (raw(a), a.evidence_kind).cmp(&(raw(b), b.evidence_kind))
     });
     publication.references.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(publication)
+    Ok((publication, references))
 }
 
 /// The ordered cursor queries of the staged join, for query-plan tests.
@@ -857,8 +924,18 @@ pub fn delta_equals_full(
         delta_batch.descriptor.source_revision == full_batch.descriptor.source_revision,
         "the delta and the full run captured different revisions"
     );
-    let left = normalized_evidence(&delta_store.semantic_at(delta)?, producer, &delta_batch)?;
-    let right = normalized_evidence(&full_store.semantic_at(full)?, producer, &full_batch)?;
+    let left = normalized_evidence(
+        &delta_store.semantic_at(delta)?,
+        producer,
+        &delta_batch,
+        &delta_store.producer_reference_evidence_for_tests(delta, producer)?,
+    )?;
+    let right = normalized_evidence(
+        &full_store.semantic_at(full)?,
+        producer,
+        &full_batch,
+        &full_store.producer_reference_evidence_for_tests(full, producer)?,
+    )?;
     anyhow::ensure!(
         !left["provenance"].is_empty(),
         "the delta revision has no evidence of {producer}"
@@ -898,7 +975,7 @@ pub fn check_side(
     producer: &str,
     batch: &crate::store::SelectedBatchForTests,
 ) -> Result<()> {
-    normalized_evidence(snapshot, producer, batch).map(drop)
+    normalized_evidence(snapshot, producer, batch, &Default::default()).map(drop)
 }
 
 /// One side's evidence of `producer`, each family's rows normalized and sorted.
@@ -906,6 +983,7 @@ fn normalized_evidence(
     snapshot: &crate::semantic_records::SemanticSnapshot,
     producer: &str,
     batch: &crate::store::SelectedBatchForTests,
+    references: &semantic::ProducerReferenceEvidence,
 ) -> Result<BTreeMap<&'static str, Vec<String>>> {
     use serde_json::{Value, json};
     let canonical = |value: &Value| String::from_utf8(crate::native_ids::canonical(value));
@@ -1077,6 +1155,51 @@ fn normalized_evidence(
             .map(serde_json::to_value)
             .collect::<serde_json::Result<_>>()?,
     )?;
+    let mut facts = Vec::new();
+    let proofs: BTreeMap<_, _> = snapshot
+        .provenance
+        .iter()
+        .filter(|proof| proof.producer_id == producer)
+        .map(|proof| (proof.id.as_str(), proof))
+        .collect();
+    for row in &references.references {
+        let proof = proofs
+            .get(row.provenance_id.as_str())
+            .context("missing producer reference provenance in delta comparison")?;
+        anyhow::ensure!(
+            proof.derived_from.as_ref() == Some(&row.derived_from),
+            "producer reference names another proof's occurrence"
+        );
+        let mut normalized = serde_json::to_value(row)?;
+        normalized["derivedFrom"]
+            .as_object_mut()
+            .expect("a derived proof object")
+            .remove("provenanceId");
+        facts.push(normalized);
+    }
+    family("producerReferences", facts)?;
+    let mut regions = Vec::new();
+    for proof in &references.regions {
+        let key = (proof.document.language.clone(), proof.document.path.clone());
+        let (owner, assignments) = match &batch.base {
+            Some(base) if batch.inherited.contains(&key) => (base, &batch.base_assignments),
+            _ => (&batch.descriptor, &batch.assignments),
+        };
+        anyhow::ensure!(
+            proof.basis.producer_id == producer
+                && proof.basis.revision_id == owner.source_revision
+                && proof.basis.source_manifest_hash == owner.source_manifest_hash
+                && assignments.get(&key) == Some(&proof.basis.artifact_hash),
+            "producer reference region names another capture's basis"
+        );
+        let mut value = serde_json::to_value(proof)?;
+        let basis = value["basis"].as_object_mut().expect("a basis object");
+        for field in ["revisionId", "sourceManifestHash", "artifactHash"] {
+            basis.remove(field);
+        }
+        regions.push(value);
+    }
+    family("referenceRegions", regions)?;
     family(
         "callBindings",
         snapshot

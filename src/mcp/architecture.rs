@@ -1,4 +1,5 @@
 //! Closed architecture wire projections. Admission remains in the existing MCP worker.
+use anyhow::Context;
 use serde_json::{Value, json};
 
 pub const PROMPT_NAME: &str = "trellis_propose_rules";
@@ -72,6 +73,10 @@ pub fn entries() -> Vec<Value> {
     let mut entries: Vec<Value> =
         serde_json::from_str(ENTRIES).expect("static architecture catalog");
     for entry in &mut entries {
+        if entry["name"] == "trellis_references" {
+            entry["outputSchema"]["$defs"]["Site"]["properties"]["origin"] =
+                super::catalog::reference_origin_schema();
+        }
         if matches!(
             entry["name"].as_str(),
             Some("trellis_rules_check" | "trellis_rules_explain")
@@ -874,6 +879,61 @@ pub(crate) fn public_data(data: &mut Value) -> Option<Value> {
     // #1269: so are the manifests whose declarations were not judged.
     clear_internal_rule_fields(data);
     path_apps
+}
+
+/// Reference-group samples use the architecture display's inline proof. Lift it into
+/// a page-local table before compact projection removes the site's proof fields.
+pub(super) fn reference_provenance(
+    rows: &mut [Value],
+    compact: bool,
+) -> anyhow::Result<Option<Value>> {
+    let mut proofs = std::collections::BTreeMap::new();
+    for row in rows.iter_mut().filter(|row| {
+        matches!(
+            row["type"].as_str(),
+            Some("reference_production" | "reference_test" | "observed_user")
+        )
+    }) {
+        for site in row["row"]["value"]["sites"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            let Some(identity) = site[crate::references::RECOVERED_DISPLAY_SITE].as_object() else {
+                continue;
+            };
+            let id = site["provenanceId"]
+                .as_str()
+                .context("store_unavailable: recovered display proof ID absent")?;
+            let mut proof = identity.clone();
+            proof.extend(
+                [
+                    ("id", json!(id)),
+                    ("basis", site["basis"].clone()),
+                    ("contentHash", site["historicalContentHash"].clone()),
+                    ("derivedFrom", site["derivedFrom"].clone()),
+                    ("evidenceKind", site["evidenceKind"].clone()),
+                    ("freshness", site["historicalFreshness"].clone()),
+                ]
+                .map(|(key, value)| (key.to_owned(), value)),
+            );
+            let proof = Value::Object(proof);
+            if let Some(previous) = proofs.get(id) {
+                anyhow::ensure!(
+                    previous == &proof,
+                    "store_unavailable: conflicting reference proofs"
+                );
+            } else {
+                proofs.insert(id.to_owned(), proof);
+            }
+            if !compact {
+                site.as_object_mut()
+                    .expect("display site")
+                    .remove(crate::references::RECOVERED_DISPLAY_SITE);
+            }
+        }
+    }
+    Ok((!proofs.is_empty()).then(|| json!(proofs.into_values().collect::<Vec<_>>())))
 }
 
 fn clear_internal_rule_fields(data: &mut Value) {

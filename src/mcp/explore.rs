@@ -166,8 +166,8 @@ pub fn defaults(kind: &str, callable: bool) -> &'static [&'static str] {
     }
 }
 
-/// The advertisement deliberately describes only the closed outer wire objects.
-/// The amendment specifies the inherited DTOs and the finite tagged runtime rows.
+/// The full schema closes the outer wire objects and the producer-reference additions.
+/// The amendment specifies the inherited DTOs and the other tagged runtime rows.
 pub fn entry() -> Value {
     fn object(properties: Value, required: &[&str]) -> Value {
         json!({"type":"object","additionalProperties":false,
@@ -196,14 +196,39 @@ pub fn entry() -> Value {
     );
     input["if"] = json!({"required":["offset"]});
     input["then"] = json!({"required":["aspects"],"properties":{"aspects":{"maxItems":1}}});
-    let data = object(
-        json!({"resolved":{"type":["object","null"]},
+    // #1684: producer references in declaration callers/callees. Every section types its
+    // reference rows, coverage and proofs with the standalone tools' DTOs. A declaration's
+    // callers/callees always carry coverage and proofs, even on an empty or terminal page;
+    // an endpoint's HTTP callers never carry either. The resolved target's kind, not the
+    // page's rows or optional native metadata, tells the two apart.
+    let reference_tag = json!({"required":["type"],"properties":{"type":{"const":"references"}}});
+    let calls = json!({"properties":{"aspect":{"enum":["callers","callees"]}}});
+    let call_meta = json!({"required":["meta"],
+        "properties":{"meta":{"required":["referenceCoverage","referenceProvenance"]}}});
+    let http_callers = json!({"properties":{
+        "rows":{"not":{"contains":reference_tag}},
+        "meta":{"properties":{"referenceCoverage":false,"referenceProvenance":false}}}});
+    let mut data = object(
+        json!({"resolved":{"type":["object","null"],"required":["kind"],"properties":{"kind":{"enum":KINDS}}},
             "candidates":{"type":"array","items":{"type":"object"}},
-            "sections":{"type":"array","items":{"type":"object"},
+            "sections":{"type":"array","items":{"type":"object",
+                "properties":{
+                    "rows":{"type":"array","items":{"type":"object","if":reference_tag,
+                        "then":object(json!({"type":{},"row":{"$ref":"#/$defs/ReferenceItem"}}), &["type","row"])}},
+                    "meta":{"type":"object","properties":{
+                        "referenceCoverage":{"$ref":"#/$defs/ReferenceCoverage"},
+                        "referenceProvenance":{"type":"array","items":{"$ref":"#/$defs/ReferenceProof"}}}}
+                },
+                "if":calls,"else":{"properties":{"meta":{"properties":{"referenceCoverage":false}}}}},
                 "description":"In a compact section, a row (or a document or identity key in it) leaves out a field equal to its value in the section's meta.defaults; read the field from there."},
             "omitted":{"type":"array","items":{"type":"object"}},"page":page}),
         &["resolved", "candidates", "sections", "omitted", "page"],
     );
+    data["if"] = json!({"properties":{"resolved":{"type":"object","properties":{"kind":{"const":"endpoint"}}}}});
+    data["then"] = json!({"properties":{"sections":{"items":{
+        "if":{"properties":{"aspect":{"const":"callers"}}},"then":http_callers,
+        "else":{"if":calls,"then":call_meta}}}}});
+    data["else"] = json!({"properties":{"sections":{"items":{"if":calls,"then":call_meta}}}});
     let success = object(
         json!({"schemaVersion":{"const":1},"requestId":{},"workspace":{"type":"string"},
             "catchingUp":{"type":"boolean"},"basis":{"$ref":"#/$defs/Basis"},"data":data,
@@ -229,21 +254,13 @@ pub fn entry() -> Value {
         .into_iter()
         .find(|entry| entry["name"] == "trellis_rules_check")
         .expect("rules check entry");
-    let defs = &rules_check["outputSchema"]["$defs"];
-    let mut closure = serde_json::Map::new();
-    let mut pending = vec!["Failure".to_owned()];
-    while let Some(name) = pending.pop() {
-        if closure.contains_key(&name) {
-            continue;
-        }
-        let definition = defs[&name].clone();
-        let text = definition.to_string();
-        pending.extend(
-            text.match_indices("#/$defs/")
-                .map(|(at, prefix)| &text[at + prefix.len()..])
-                .map(|rest| rest[..rest.find('"').unwrap_or(rest.len())].to_owned()),
-        );
-        closure.insert(name, definition);
+    let defs = rules_check["outputSchema"]["$defs"]
+        .as_object()
+        .expect("rules check definitions");
+    let mut closure = super::catalog::definition_closure(defs, ["Failure"]);
+    for (name, definition) in super::catalog::reference_definitions() {
+        let shared = closure.entry(name.clone()).or_insert(definition.clone());
+        assert_eq!(*shared, definition, "{name} differs between tools");
     }
     let failure = closure.get_mut("Failure").expect("failure schema");
     let error = &mut failure["properties"]["error"]["properties"];

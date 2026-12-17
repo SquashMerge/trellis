@@ -20,9 +20,12 @@
 8. **Identity stays stable outside macros.** Allowlisted macros are measured after the document's ordinary walk. Within each owner and kind, facts inside an outermost measured macro take their ordinals after all the owner's other facts, each group in `(start,end)` order, and a closure inside one takes its sibling ordinal after its ordinary siblings. So, under one native producer version and extraction context, every declaration, call, control region and reference outside the measured macros has the same syntax ID, occurrence ID, owner and ordinal with or without expansion. The capability report records the outermost measured macro invocation spans as `macroExpansions` (sorted, disjoint, Rust only, omitted when empty), and the validator orders facts by `(insideMacroExpansion, start, end)`.
 9. **Joins.** No join rule changes. SCIP occurrences at newly measured spans join as usual; occurrences still inside a gap stay `unsupported`, and a document's semantic coverage becomes `complete` when no unsupported occurrence remains.
 
+   *Amended by [#1684: separate producer references in residual gaps](../../amendments/0019-rust-expression-macro-measurement/1684-producer-references-in-native-gaps.md).*
+
 ## Consequences
 
 - The native producer version is `native-v12` and the index schema is 32 (new `native_version_macro_expansions` rows). Older indexes are recreated, not migrated.
 - Rust attributes (`#[derive]`, `#[test]`, `#[serde]`) remain opaque, so a document with attributes stays natively `partial`, and rust-analyzer occurrences inside them stay `unsupported`.
+  *Amended by [#1684: native opacity does not preclude proved producer references](../../amendments/0019-rust-expression-macro-measurement/1684-producer-references-in-native-gaps.md).*
 - The sequence (behavior) view still treats every macro as a boundary; only native measurement, and the graph rows and semantic joins derived from it, change.
 - The JavaScript semantic-contract reference checker and the test-support `native-capture` export do not carry `macroExpansions`. No conformance corpus has Rust macros yet; a Rust corpus must add both.

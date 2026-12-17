@@ -93,13 +93,20 @@ CREATE TABLE g_methods(ord INTEGER PRIMARY KEY, side INTEGER NOT NULL, symbol TE
 CREATE INDEX g_methods_source ON g_methods(side,symbol,owner_doc);
 CREATE INDEX g_methods_target ON g_methods(side,symbol,local_doc);
 CREATE TABLE w_docs(source_ord INTEGER PRIMARY KEY, requested INTEGER NOT NULL, failed INTEGER NOT NULL, eligible INTEGER NOT NULL, unsupported INTEGER NOT NULL, unsupported_claims INTEGER NOT NULL, claims INTEGER NOT NULL, gaps_macro_invocation INTEGER NOT NULL, gaps_attribute_item INTEGER NOT NULL, gaps_macro_definition INTEGER NOT NULL, gaps_other INTEGER NOT NULL);
-CREATE TABLE out_coverage(ord INTEGER PRIMARY KEY, language TEXT NOT NULL, path TEXT NOT NULL, body TEXT NOT NULL, provenance TEXT);
+CREATE TABLE out_coverage(ord INTEGER PRIMARY KEY, language TEXT NOT NULL, path TEXT NOT NULL, body TEXT NOT NULL, provenance TEXT, reference_relevant INTEGER NOT NULL DEFAULT 0 CHECK(reference_relevant IN (0,1)));
 CREATE TABLE out_provenance(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, claim_id INTEGER NOT NULL, kind INTEGER NOT NULL, id BLOB NOT NULL UNIQUE);
 CREATE TABLE out_symbols(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
 CREATE TABLE out_declaration_bindings(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
 CREATE TABLE out_references(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, reference_id TEXT NOT NULL UNIQUE, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
 CREATE TABLE out_call_bindings(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
 CREATE TABLE out_type_relationships(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
+CREATE TABLE out_producer_references(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, provenance_id BLOB NOT NULL, body TEXT NOT NULL);
+CREATE TABLE out_reference_regions(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, body TEXT NOT NULL);
+CREATE TABLE out_reference_authority(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL, kind INTEGER NOT NULL, fact_ord INTEGER NOT NULL, provenance_id BLOB, body TEXT NOT NULL, UNIQUE(kind,fact_ord));
+CREATE INDEX out_reference_authority_doc ON out_reference_authority(doc,ord);
+CREATE TABLE out_reference_settlement(ord INTEGER PRIMARY KEY, doc INTEGER NOT NULL UNIQUE, coverage TEXT NOT NULL, provenance TEXT, tally TEXT NOT NULL);
+CREATE INDEX out_producer_references_doc ON out_producer_references(doc,ord);
+CREATE INDEX out_reference_regions_doc ON out_reference_regions(doc,ord);
 CREATE TABLE out_settlements(ord INTEGER PRIMARY KEY, language TEXT NOT NULL, path TEXT NOT NULL, record TEXT NOT NULL, UNIQUE(language,path));
 CREATE TABLE delta_affected(source_ord INTEGER PRIMARY KEY);
 CREATE TABLE delta_copies(source_ord INTEGER PRIMARY KEY, tuple_id INTEGER NOT NULL, payload_id INTEGER NOT NULL, freshness TEXT NOT NULL);
@@ -216,6 +223,10 @@ pub const JOIN_TABLES: &[&str] = &[
     "out_references",
     "out_call_bindings",
     "out_type_relationships",
+    "out_producer_references",
+    "out_reference_regions",
+    "out_reference_authority",
+    "out_reference_settlement",
     "out_settlements",
     "delta_affected",
 ];
