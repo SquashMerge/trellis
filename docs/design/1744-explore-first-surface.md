@@ -2,19 +2,19 @@
 
 **Status: owner-answered; under design review.** The owner answered all ten questions of
 the first draft on 2026-12-17, accepting each recommendation (section 9 records the answers).
-This revision answers Prime's design HOLD at `db23916c`:
+This revision answers Prime's second HOLD, at `9fc30917`:
 
-- pure profiles and a preview set (§4);
-- a simpler `trellis_search` with no auto-to-name hand-off (§3.1);
-- filter parity, or named narrowings (§1.1);
-- `structure` that keeps the `groupBy` guarantees (§2.3);
-- completeness pinned for every new answer (§2.6);
-- an exact removal gate (§7).
+- `meaning` search keeps the classic filter order;
+- a saturated exact-name scan says so;
+- every lost selection is named (N1–N7);
+- duplicate endpoints are reachable;
+- each rollout stage is self-consistent;
+- discovery stays within 3,584 bytes.
 
 Two things are still open:
 
-- **Five narrowings** that drop a selection the old tools had need the owner's approval
-  (§8).
+- **Seven narrowings, N1–N7,** drop selections the old tools had. The owner approves them as
+  a set (§8).
 - **How `trellis_show` fits with Combine** is decided later (§3.2).
 
 No product code and no contract text are in this change. Section 6 lists the amendments, each
@@ -98,15 +98,15 @@ Measured per tool from the checked-in envelope fixtures, with the renderer's fix
 | `outgoing_calls` | Explore `symbol`, `callees` | `trellis query` | At parity (#1584, #1674). |
 | `incoming_calls` | Explore `symbol`, `callers` | – | At parity, apart from §2.4's two changes. |
 | `call_graph` | Dropped | `trellis query --seed` | Owner: no multi-hop graph. Hop-by-hop callers beat `call_graph` (callers-001: 374k against 822k). |
-| `read_source` (`all` only) | Dropped. Explore `source` reads the snapshot by section offset. | – | #1597: agents read files themselves. **Lost:** a read of an arbitrary pinned line range that checks `expectedContentHash`. |
-| `references` (file mode) | Explore `references` on `file`, `directory`, `layer` and `app` | `trellis references --path` | At parity, apart from §1.1's app-union narrowing. |
+| `read_source` (`all` only) | Dropped. Explore `source` reads the snapshot by section offset. | – | #1597: agents read files themselves. **Lost** (N5): a read of an arbitrary pinned line range that checks `expectedContentHash`. |
+| `references` (file mode) | Explore `references` on `file`, `directory`, `layer` and `app` | `trellis references --path` | At parity, apart from N1, N6 and N7 (§8). |
 | `references` (`groupBy`) | Explore `structure` (§2.3) | – | The CLI has no `groupBy`. `structure` keeps #775, #837 and #908. |
 | `rules_check` | Explore `workspace` `rules`; with `app`, the app target's `rules` (§2.4) | `trellis rules check` | The checkout verdict. **Not carried:** `status` (#714 already lists deviations first). |
 | `rules_explain` | Explore `rule` target with `instance` (#1705) | – | At parity. |
 | `rules_for` | Explore `file` `rules` (governance), including a prospective file (§2.4) | `trellis rules for` | At parity. The batch of 1–20 paths becomes one call per path. |
 | `rules_diff` | Dropped (owner) | `trellis rules diff` | A review operation. The #1375 turn-grading hook already runs #1373's diff from the CLI. |
 | `show` | `trellis_show`, retargeted (§3.2) | – | An operation on the user's viewer, so it can't be a read-only Explore aspect. Its fit with Combine is open. |
-| `endpoints` | Explore `endpoints` on `workspace`, `app` and `endpoint` | – | §1.1 names the filters this narrows. |
+| `endpoints` | Explore `endpoints` on `workspace`, `app` and `endpoint`; duplicates through `instance` (§2.4) | – | N1 and N2 (§8). |
 | `metrics` | Explore `metrics` (§2.2) | `trellis metrics --rank-by` | **Not carried:** `min` and `role`, which stay in the CLI. |
 | `explore` | Stays | – | The surface. |
 
@@ -129,19 +129,22 @@ Classic filters combine freely. An Explore call names one target and one source 
 - **S** is the documents that `paths` selects.
 - A relation's sources are M∩S. Destinations are never filtered.
 
+What can't be spelled is a named narrowing in §8. The table points at it.
+
 | Classic selection | Explore spelling | Kept? |
 |---|---|---|
-| references `prefix:P` | a `directory` target P, or `paths:["P/**"]` on any target | Kept. |
-| references `app:A ∩ prefix:P ∩ paths:G` | the app target A, with `paths` globs written under P | Kept. `paths` is a union of globs, so the caller writes the intersection into each glob. |
+| references `prefix:P` | a `directory` target P | Kept, except where P has no indexed file (N7). |
+| references `prefix:P` combined with `app` or `paths` | the app target (or workspace) with `paths` globs written under P | **N6.** The caller composes each glob, and a P with glob metacharacters can't be spelled. |
 | references inbound | Explore `in` view: S→M, including unresolved sites in M (#1688) | Kept, and Explore-only. |
-| `app` naming every app with that name | an app target resolves **one** app; a shared name returns candidates, picked by manifest | **Narrowed** (§8 N1). |
+| `app` naming every app with that name | an app target resolves **one** app; a shared name returns candidates, picked by manifest | **N1** |
 | `rules_check(app:A)` | the app target's `rules` section, whose checker rows become exactly check's #784 bucket for A (§2.4) | Kept from slice 4. |
 | `rules_check(paths:G)` | the workspace `rules` section with `paths:G` | Kept. |
-| `endpoints(app:A)` | the app target's `endpoints` section: a row with either end in A, keeping every opposite-side witness | Kept, apart from N1. |
-| `endpoints(method, pathTemplate)` (single-endpoint form) | an `endpoint` target `"METHOD /template"` | **Narrowed** (§8 N2). A duplicated route returns candidates (one call each). A `clientOnly`-only text resolves as an endpoint of that text. A missing route is `not_found` with suggestions, not an empty success. |
-| `endpoints(method)` or `endpoints(pathTemplate)` alone | none | **Narrowed** (§8 N2). Use the workspace or app `endpoints` list. |
-| find `lookupKey` with `app` | an Explore `symbol` target, then check `path` | **Narrowed** (§8 N3). A key is already specific, and candidates carry paths. |
-| metrics `scope:"directory"` with a `sourceSetId` | a `directory` target, over every source set | **Narrowed** (§8 N4). There is one source set per checkout today. |
+| `endpoints(app:A)` | the app target's `endpoints` section: a row with its handler or **any** site in A, keeping every opposite-side witness | Kept, apart from N1. |
+| `endpoints(method, pathTemplate)` (single-endpoint form) | an `endpoint` target `"METHOD /template"` | Kept: a unique route directly, and each duplicate through `instance` (§2.4). **N2** for a missing route. |
+| `endpoints` with `method` alone, `pathTemplate` alone, or `app ∩ method ∩ pathTemplate` | none in one request | **N2** |
+| find `lookupKey` with `app` | an Explore `symbol` target, then check `path` | **N3** |
+| metrics `scope:"directory"` with a `sourceSetId` | a `directory` target, over every source set | **N4** |
+| references `groupBy` | `structure` (§2.3) | Kept as §2.3 spells it, apart from N1, N6 and N7. |
 
 ## 2. Explore: new kinds and aspects
 
@@ -258,50 +261,56 @@ It replaces `trellis_references` with `groupBy`, and keeps #775, #837 and #908.
 - **Applies to:** `workspace`, `directory`, `layer` and `app`.
 - **Relation:** the outbound reference sites of the sources in M∩S (#1688's outbound
   relation). Destinations are never filtered.
-  - The workspace has every native document as M.
-  - A directory D has the documents under D (#837 `prefix`).
-- **Input:** an optional `depth` (1–32, default 1), accepted only when `aspects` names
-  `structure`.
-  - It counts #837 segments below a directory target, and below the root for the other
-    kinds.
-  - A depth past every path gives #775's whole-directory groups.
-- **Two views, always both, in this order:**
-  1. the **app view**, #837 `package` grouping: by app, with `noApp` always present as its
-     own group, even with no app inventory;
-  2. the **directory view**, #775/#837 `directory` grouping at `depth`.
+- **Views, by kind.** A directory target never needs the rules file, so legacy directory-only
+  grouping keeps working under a missing or invalid rules file.
 
-  Each view is the same set of sites, grouped differently. The two views are never summed
-  together.
+  | Target | Views | Legacy equivalent |
+  |---|---|---|
+  | `directory` D (`.` is the root) | **directory** only | `groupBy:"directory"` with `prefix:D` (none for `.`), with `depth` relative to D |
+  | `workspace` | **app** only | `groupBy:"package"`, whole checkout |
+  | `app` and `layer` | **app**, then **directory** | `groupBy:"package"` and `groupBy:"directory"` with that app's `app` filter. Directory `depth` counts from the root. |
+
+  - The **app view** is #837 `package` grouping. It always has `noApp` as its own group,
+    even with no app inventory.
+  - The **directory view** is #775/#837 `directory` grouping at `depth`.
+  - On app and layer targets, both views are the same sites, grouped differently. Their
+    totals are never summed together.
+- **Input:** an optional `depth` (1–32, default 1), accepted only when `aspects` names
+  `structure`. It applies only to the directory view. A depth past every path gives #775's
+  whole-directory groups.
+- **Spellings for a prefix.**
+  - Package grouping restricted to a prefix P is the workspace's app view with
+    `paths:["P/**"]`.
+  - App ∩ P with #837's prefix-relative depth d is the app target's directory view, with
+    `paths:["P/**"]` and the root-relative `depth` set to P's segment count plus d. Both
+    sources and outside destinations are then cut at that same length, as #837 does.
+  - Both rely on glob spelling, and the limits are N6.
 - **Rows:** tagged `reference_group`, as `{view:"app"|"directory", source:GroupEnd,
   target:GroupEnd|ExternalIdentity|null, sites, production, test}`.
   - **`GroupEnd={group:Text, target:{kind,target}|null}`:**
     - `group` is the #775/#837 text.
     - A directory group's `target` is `{kind:"directory", target:<path>}`.
-    - A detected app's `target` is its **manifest path**, which is unique even when names
+    - A detected app's `target` is its manifest path, which is unique even when names
       repeat. An authored app's is its name.
     - `noApp` has a null `target`.
   - Unresolved sites are rows with `target:null`. Self groups and external groups are rows
     like any other.
   - Each view's rows are in #775's order: `sites` descending, then source bytes, then
     target.
-- **Meta:** `meta.structure`.
-  - `views:[{view, depth|null, total}]` gives each view's row total.
-  - `externalPackages` gives the #908 descriptors of the external targets on this page,
-    each charged to the first row that needs it.
+- **Meta:**
+  - `meta.structure.views:[{view, depth|null, total}]`.
+  - `meta.structure.externalPackages` gives the #908 descriptors of this page's external
+    targets, each charged to the first row that needs it.
   - `meta.references.out` is the relation's `ReferenceHeader`, with #1688's one
     `completeness`.
-- **Paging:**
-  - One section cursor runs over the app view's rows, then the directory view's.
-  - `limit` (default 20, 1–50) is rows per page, inside 24,576 bytes.
-  - A page may cross from one view to the other.
+- **Paging:** one section cursor over the views in order. `limit` (default 20, 1–50) is rows
+  per page, inside 24,576 bytes. A page may cross views.
 - **Failures:**
-  - `invalid_rules`, when check rejects the rules file. The app view reads the rules
-    capture as #837 does, so every `structure` section can fail this way.
-  - `building`, while the app assignment's core is computed.
-  - `deadline_exceeded`.
-- **What this narrows:** the app view of an app target is that one app (N1). Nothing else is
-  lost. Package with `prefix` is a directory target's app view, and an explicit depth is
-  `depth`.
+  - `invalid_rules` and `building`, for the app view only (workspace, app and layer
+    targets), because it reads the rules capture and the assignment core as #837 does;
+  - `deadline_exceeded`, for any target.
+- **Lost:** N1 (one app per target), N6 (glob-composed prefixes) and N7 (a prefix with no
+  indexed file).
 
 ### 2.4 Parity: rules, prospective files and callers
 
@@ -317,6 +326,22 @@ testOnly and unassigned) are exactly the rows that `rules_check(app:A)` keeps:
 The meta keeps the whole check's `counts`, `testCounts`, `apps` and `noApp`. The app's own
 governance, configured dependencies and users stay as #1584 has them. Layer targets keep
 M∩S, since check has no layer filter.
+
+**Duplicate routes.** Two routes can share one `METHOD /template` literal. Explore then
+returns candidates that differ only in `identity`, which is `{ordinal, configuration}`. To
+select one:
+
+- Send the same `target` with `kind:"endpoint"`, `instance` set to the candidate's
+  `identity` exactly, and `expectedBasis`.
+- **The checks.**
+  - Ordinals are local to a pin and a rules capture, so a missing `expectedBasis` fails
+    `invalid_request`.
+  - A configuration descriptor whose `contentHash` differs from the attempt's capture fails
+    `revision_conflict`.
+  - An ordinal that isn't one of the literal's routes at that basis fails `not_found`.
+- **No discovery cost.** `instance` already exists as an open object (#1705). It now also
+  accepts kind `endpoint`.
+- **Guidance.** The ambiguity answer's note says how to select a candidate.
 
 **`trellis_rules_for`, indexed file:** the file's `rules` section `governance` row.
 
@@ -371,12 +396,12 @@ M∩S, since check has no layer filter.
 
 | Kind | declaration | callers | callees | references | rules | endpoints | source | metrics | structure |
 |---|---|---|---|---|---|---|---|---|---|
-| workspace | describe | — | — | — | checkout verdict | all | — | M∩S | both views |
+| workspace | describe | — | — | — | checkout verdict | all | — | M∩S | app view |
 | symbol | #1584 | #1584 + §2.4 | #1584 + §2.4 | — | #1584 | #1584 | #1584 | — | — |
 | file | #1584 | — | — | #1584 | #1584 | #1584 | #1584 | M∩S | — |
 | prospective file | — | — | — | — | governance | — | — | — | — |
-| directory | #1584 | — | — | #1584 | #1584 | #1584 | — | M∩S | both views |
-| endpoint | #1584 | #1584 | #1584 | — | #1584 | #1584 | #1584 | — | — |
+| directory | #1584 | — | — | #1584 | #1584 | #1584 | — | M∩S | directory view |
+| endpoint (or one duplicate, by `instance`) | #1584 | #1584 | #1584 | — | #1584 | #1584 | #1584 | — | — |
 | layer | #1584 | — | — | #1584 | #1584 | #1584 | — | M∩S | both views |
 | app | #1584 | — | — | #1584 | #784 bucket (§2.4) | #1584 | — | M∩S | both views |
 | rule | — | — | — | — | #1705 | — | — | — | — |
@@ -388,7 +413,8 @@ a prospective file to `rules`.
 
 - kind `workspace`;
 - aspects `metrics` and `structure`;
-- optional `metric` and `depth`, each valid only with its aspect.
+- optional `metric` and `depth`, each valid only with its aspect;
+- `instance` with kind `endpoint`, not only `rule` (§2.4).
 
 ### 2.6 Completeness and labels, per new answer
 
@@ -398,7 +424,7 @@ a prospective file to `rules`.
 | workspace `rules` | None. #1688 leaves rules unchanged, and the check counts are whole. | always `true` (structural) | Per row, least-fresh (#1640). Constraints only from `fresh` or `possiblyStale` bindings (#936). |
 | `endpoints` (any target) | None | always `true` (matches aren't proof) | Structural, at the admitted index. |
 | `metrics` | None. No probe yet says whether unmeasured source could hold a callable; that's follow-up work. | always `true`, with `syntaxOnly` (#989) | Measured syntax facts. |
-| `structure` | #1688's one summary for M∩S's outbound relation, the same on every page and in both views. `truncated` is always false, since paging isn't truncation. | the summary's `status` (#1688) | Sums have no per-row label. Unfresh sites are in `unprovenSites`. |
+| `structure` | #1688's one summary for M∩S's outbound relation, the same on every page and in every view. `truncated` is always false, since paging isn't truncation. | the summary's `status` (#1688) | Sums have no per-row label. Unfresh sites are in `unprovenSites`. |
 | prospective `rules` | None. Nothing is sampled. | `false`, as rules_for | Live rules file. |
 | callers and callees, pinned last page | #1674 and #1700, over the scoped, kept relation (§2.4) | the summary's `status` | unchanged |
 | `trellis_search` `name` | #1674's find probe, as a summary (§3.1) | the summary's `status` | Syntax facts. |
@@ -414,51 +440,62 @@ its own section reports.
 **Input:** `{schemaVersion:1, query, workspace?, match?:"auto"|"name"|"meaning",
 role?:"any"|"production"|"test", app?:string, limit?:UInt, expectedBasis?}`.
 
-- **No `offset`:** search has no cursor in any mode, as W2 and #211 have none.
+- **No `offset`:** there is no cursor in any mode, as W2 and #211 have none.
 - **No `lookupKey`:** Explore resolves exact keys.
 - **No `compact`:** rows are always compact.
-- **`limit`:** 1–50, default 10 in every mode. W2's default was 20. Parity tests compare equal
-  explicit limits.
+- **`limit`:** 1–50, default 10 in every mode. W2's default was 20.
 - **`role`:** applies to `meaning` and `auto`. With `match:"name"` it fails
   `invalid_request`, because W2 has no role filter.
 
 **Modes:**
 
 - **`name` is W2 exactly.**
-  - The query is 1–256 bytes: a literal substring of the name or ID, compared with ASCII
-    `lower` and `instr`.
+  - The query is 1–256 bytes: a literal name or ID substring, compared with ASCII `lower`
+    and `instr`.
   - Tiers run exact, then prefix, then substring, with production before test within each
     tier.
   - It fetches one extra row to detect a cut.
-  - With `app`, #851's 500-name scan applies, and a full scan makes the answer `truncated`
-    with reason `limit`.
-  - Hits, order, truncation and labels equal `trellis_find_symbols` with the same query,
-    `app` and `limit`.
-- **`meaning` is #211 exactly.**
+  - With `app`, it keeps the matches among the first 500 ranked names (#851), and a full
+    scan is `truncated` with reason `limit`.
+- **`meaning` is #211 exactly, in #211's filter order.**
   - The query is 1–1024 bytes.
-  - The lexical and vector arms are fused by Decision 0018.
-  - `role` and `app` filter both arms before ranking.
-  - Hits equal `trellis_search_symbols` with the same arguments.
+  - `role` filters each arm before that arm's depth cutoff.
+  - The arms are fused by Decision 0018.
+  - `app` then filters the **fused** ranked hits, before `limit` (#851; `src/mcp/search.rs`).
 - **`auto`** (the default):
   - **A query of 1–256 bytes with no whitespace.** The page starts with the **exact-name
     tier**:
-    - the declarations whose ASCII case-folded name equals the case-folded query (W2's
-      tier 1);
-    - selected by `app` exactly as W2 selects them, 500-name scan included;
+    - W2's tier-1 rows: ASCII case-folded name equal to the case-folded query;
+    - selected by `app` exactly as W2 selects them, including the 500-name scan;
     - then filtered by `role`;
     - in W2's order, so mixed-role ties put production first.
 
     It takes at most `limit` of them. The `meaning` hits not already listed fill the rest of
-    the page.
+    the page, filtered in `meaning`'s order.
   - **Any other query** is `meaning` alone.
-  - **No hand-off.**
-    - `data.exactNameMore` is `true` exactly when exact-tier rows were left out, by `limit`
-      or by bytes.
-    - The note then says to ask `match:"name"` for all name matches.
-    - An `auto` answer has no `nextCall` and no cursor, so it never resumes a population it
-      didn't page.
+  - There is no cursor and no hand-off.
 
-**Output:** `data={match, hits, completeness?, searchIndex?, exactNameMore?, defaults?}`.
+**`data.exactName`** (in `auto`, when the query took the exact tier) makes the tier's
+coverage visible:
+
+| `status` | Meaning |
+|---|---|
+| `all` | Every exact-name match in the selection is listed. |
+| `more` | Known exact-name matches were left out, by `limit` or by response bytes. |
+| `unknown` | The app scan stopped at 500 names, so in-app matches past it are unknown. It wins over `all` and `more`, even when the tier didn't fill `limit`. |
+
+With `more` or `unknown`, the envelope is `truncated`, with reason `limit` or
+`response_bytes`.
+
+The note says what `match:"name"` adds:
+
+- prefix and substring tiers;
+- no `role`;
+- the same 500-name app scan.
+
+It never promises every name match.
+
+**Output:** `data={match, hits, completeness?, searchIndex?, exactName?, defaults?}`.
 
 - **`Hit`:** `{kind:"symbol", target:SyntaxId, label?:StableKey, name, symbolKind, role,
   path, line, rank, matchedBy}`.
@@ -466,20 +503,17 @@ role?:"any"|"production"|"test", app?:string, limit?:UInt, expectedBasis?}`.
   - **`label`** is #1702/#1708's `path::name`. Explore may resolve it to candidates that
     include `target`.
   - **`matchedBy`** is a non-empty subset of `name`, `lexical` and `vector`, in that order.
-  - **`defaults`:** values shared by every row are written once, by #1672's section rule.
+  - **`defaults`:** values shared by every row are written once (#1672's section rule).
 - **`completeness`** appears for `name` only.
   - It is `{status, truncated, gapDocuments, gaps (at most 3), limits:["procMacros"],
-    note}`, built from #1674's find probe: documents whose unmeasured source could hold a
-    matching name, plus the syntax-ID rule.
+    note}`, from #1674's find probe and its syntax-ID rule.
   - `status` is `complete` exactly when `truncated` is false and `gapDocuments` is 0.
-  - A full 500-name app scan is `truncated`, so it is never `complete`.
-- **`searchIndex`** appears for `meaning` and `auto`: the compact #211 status (`state`,
-  `declarations`, `embedded`, `unavailableReason`).
-- **`exactNameMore`** appears for `auto` when the query took the exact tier.
+  - A full 500-name scan is `truncated`, so it is never `complete`.
+- **`searchIndex`** appears for `meaning` and `auto`: the compact #211 status.
 - **Bounds.**
-  - The longest fitting hit prefix within the 65,536-byte frame (#715's fit).
-  - When not even one hit fits, `hits` is `[]`, `truncated:true` and the reason is
-    `response_bytes`. For `name`, `status` is `partial`.
+  - The longest fitting ordered prefix within the 65,536-byte frame (#715).
+  - When no hit fits, `hits` is `[]`, `truncated:true` and the reason is `response_bytes`.
+    For `name`, `status` is `partial`.
   - The request is at most 16 KiB.
 - **Failures:**
   - the common codes;
@@ -488,29 +522,40 @@ role?:"any"|"production"|"test", app?:string, limit?:UInt, expectedBasis?}`.
   - `not_found`, for an unknown `app`;
   - `building`, `invalid_rules` and `bounded_work`, with `app` (#851, #1278);
   - `index_not_ready`, `revision_conflict` and `deadline_exceeded`.
-- **Discovery:** the entry is at most 1,024 code-mode bytes. The description is at most 256
-  bytes.
+- **Discovery:** the entry is at most 1,000 code-mode bytes. Prime's renderer prototype,
+  with `exactName` and `defaults`, measured 988. The description is at most 256 bytes.
+- **Parity, two parts.**
+  1. **Before fitting:** the ordered relation that `name` and `meaning` produce, at equal
+     explicit `limit`, equals `trellis_find_symbols`' and `trellis_search_symbols`' own
+     relation.
+  2. **On the wire:** each tool's longest fitting prefix and truncation are tested
+     separately against its own frame. Search's compact rows can legitimately fit a longer
+     prefix.
 - **Tests:**
-  - the `name` and `meaning` parity above;
-  - mixed-role exact ties in `auto`;
-  - app scans of exactly 500 and 501 names;
-  - a byte clip of the exact tier, and of the first hit;
-  - `exactNameMore` at exactly `limit` exact rows (false) and at `limit+1` (true);
-  - a label shared by two declarations: Explore returns candidates that contain `target`;
+  - mixed-role exact ties;
+  - an in-app exact match at ranked name 501: `unknown`, and not listed;
+  - `role` filtering over a saturated scan: `unknown`;
+  - exactly `limit` exact rows (`all`) and `limit+1` rows (`more`);
+  - an app hit just past an arm's cutoff (`meaning` keeps #211's membership);
+  - a byte clip of the exact tier and of the first hit;
+  - a label shared by two declarations (candidates contain `target`);
   - every hit's `target` round-trips through Explore.
 
 ### 3.2 `trellis_show`, retargeted
 
-`trellis_show` has a **profile-dependent contract** (§4). The `full` and `all` profiles keep
-#818's classic input, checks and dispatch unchanged. The preview and new default profiles get
-the retargeted form.
+`trellis_show` has a **profile-dependent contract** (§4).
+
+- `full` and `all`, and `default` before the flip, keep #818's classic input, checks and
+  dispatch unchanged.
+- `preview` (from slice 6) and `default` (from the flip) get the retargeted form.
+
+**The retargeted form:**
 
 - **Input:** `{schemaVersion:1, target, kind?:"symbol"|"file", view?:"sequence"|"class"|
   "source", line?, workspace?, expectedBasis?}`.
-  - `view` is a named, versioned enum that is independent of `kind`. A later view is added
-    to the enum, never encoded as a kind.
-  - A `symbol` defaults to `sequence`, and also takes `class`. A `file` takes `source`, and
-    needs `line`.
+  - `view` is a named, versioned enum, independent of `kind`.
+  - A `symbol` defaults to `sequence`, and also takes `class`. A `file` takes `source`, with
+    `line`.
 - **Resolution** is Explore's, for indexed symbols and files only. It never resolves a
   prospective file.
 - **Checks** (#818's, in order):
@@ -519,112 +564,121 @@ the retargeted form.
   3. the view's bounds, through the browser's own reads.
 - **Side effect** (#818's): a target that passes is recorded only at the final successful
   send decision.
-- **Misses and ambiguity** keep #818's typed outcomes, with Explore's guidance added:
-  - A lookup miss is the outcome `not_found`, plus `data.candidates` (Explore's labelled
-    candidates, when there are any).
-  - An ambiguous literal is the outcome `invalid`, with the candidates in `data.candidates`.
-  - Both stay successful answers, and record nothing.
-- **Discovery:** the entry is at most 896 bytes. Prime's prototype with the current envelope
-  measured 874, against 1,025 for the classic entry. That saves about 150 bytes, not the
-  700 the first draft claimed.
+- **Misses and ambiguity** keep #818's successful typed outcomes, with Explore's guidance
+  added:
+  - a lookup miss is `not_found`, plus `data.candidates`;
+  - an ambiguous literal is `invalid`, plus `data.candidates`.
+
+  Neither records anything.
+- **Discovery:** the entry is at most 864 bytes. Prime's prototype, with `candidates`,
+  measured 850, against 1,025 for the classic entry.
 
 **Open item: show and Combine.** The owner (2026-12-17): "trellis_show will need to figure
 out how it fits with Combine later." How `trellis_show` relates to Combine, the
-rules-language and composition work (#1263–#1277), is decided later, not here. Slice 6 must
-not lock in a shape that prevents it:
+rules-language and composition work (#1263–#1277), is decided later, not here.
+
+The retargeted form promises less than "every Explore target is showable": today it shows
+`symbol` and `file` targets only. A later showable kind or view is an addition to its enums.
+Slice 6 must not prevent that:
 
 - the view stays an extensible enum, separate from the target kind;
-- the target is Explore's target form, so anything Combine makes addressable through Explore
-  can be shown;
+- the target is Explore's target form;
 - the outcome stays #818's, with only `candidates` added.
 
-## 4. Profiles and budgets
+## 4. Profiles, stages and budgets
 
-**Exact list-and-call membership** (a connection lists and accepts the same set):
+**List-and-call membership per stage.** A connection lists and accepts exactly its set, and
+dispatches show by the set's contract.
 
-| Set | Slices 1–4 | Slices 5–6 | From slice 7 (the flip) | After slice 9 |
-|---|---|---|---|---|
-| `default` | the 15 classic tools | the same | `trellis_explore`, `trellis_search`, retargeted `trellis_show` | the same (the only set) |
-| `full` | – | – | the 15 classic tools, classic show | removed |
-| `all` | 15 classic + `read_source` | the same | the same | removed |
-| `explore` | `trellis_explore` only | `trellis_explore` only | `trellis_explore` only | removed |
-| `preview` | – | `trellis_explore`, `trellis_search`, retargeted show | removed: it becomes `default` | – |
+| Set | Slices 1–4 | Slice 5 | Slice 6 | From slice 7 (the flip) | After slice 9 |
+|---|---|---|---|---|---|
+| `default` | 15 classic tools | same | same | Explore, search, retargeted show | same (the only set) |
+| `full` | – | – | – | 15 classic tools, classic show | removed |
+| `all` | 15 classic + `read_source` | same | same | same | removed |
+| `explore` | Explore only | Explore only | Explore only | Explore only | removed |
+| `preview` | – | Explore, search | Explore, search, retargeted show | removed: it becomes `default` | – |
 
-- **`explore` stays pure** for the whole transition. It is the continuity arm, and never
-  gains search or show.
-- **`preview`** is opt-in through `trellis mcp --tools preview` only. Install never writes it
-  and doctor never recommends it. It exists so that the new tools are tested end to end
-  before the flip.
-- **The flip (slice 7) is atomic.** `default` takes `preview`'s exact membership, contracts
-  and text, and the old default's membership and classic show move to `full`.
-- **Selection.**
-  - `trellis install --tools full` writes `trellis mcp --tools full` and the full-profile
-    tools block. `trellis install` accepts only `default` and `full`.
-  - `trellis doctor` reports the installed set, and flags an entry whose set differs from
-    its tools block.
+- **`explore` stays pure.** It is the continuity arm, and never gains search or show.
+- **`preview`** is reachable only through `trellis mcp --tools preview`. Install rejects it,
+  and doctor never recommends it.
+  - Amendment 5 declares it when it first ships: its membership, its selection, and its
+    budget for slice 5.
+  - Amendment 6 adds show and the slice 6 budget.
+- **The flip is atomic.**
+  - `default` takes `preview`'s exact membership and contracts, and its new text.
+  - The old default's membership, with classic show, moves to `full`.
+  - `trellis install --tools full` writes `trellis mcp --tools full` and the full tools
+    block. `trellis install` accepts only `default` and `full`.
+  - Doctor reports the installed set, and flags an entry whose set differs from its block.
 - **Slice 9.**
-  - `--tools` is removed. A `trellis mcp --tools …` left in a client's config exits with a
-    usage error that names `trellis install`.
-  - Doctor reports such an entry, and the frozen full block, as not current.
-  - Re-running `trellis install` rewrites both: the entry, and the `trellis:tools` block,
-    which the block writer replaces in place.
-  - No compatibility shim is kept (pre-release).
+  - `--tools` is removed, and a leftover `trellis mcp --tools …` exits with a usage error
+    that names `trellis install`.
+  - Doctor reports the entry and the frozen block as not current, and `trellis install`
+    rewrites both.
 
-**Discovery budgets** (code-mode bytes, from generated signatures, not estimates):
+**Discovery budgets** (code-mode bytes, OpenCode's renderer):
 
-| Entry | Today | Budget |
+| Entry or set | Today | Per-entry budget | Prime's prototype |
+|---|---:|---:|---:|
+| `trellis_explore` | 1,264 | 1,664 | 1,642 (446-byte description, with `metric` and `depth`) |
+| `trellis_search` | (975 + 868) | 1,000 | 988 |
+| `trellis_show`, retargeted | 1,025 | 864 | 850 |
+
+| Set | Today | Aggregate assertion |
 |---|---:|---:|
-| `trellis_explore` | 1,264 | 1,792 |
-| `trellis_search` | (975 + 868) | 1,024 |
-| `trellis_show` (retargeted) | 1,025 | 896 |
-| **`default` / `preview`**, with the 38-byte wrapper | 18,845 | **3,750** (−80%) |
-| `explore` | 1,302 | 1,856 |
-| `full` | – | 19,101 (today's default pin) |
+| **`default`** (from the flip) | 18,845 | **≤ 3,584** (the prototype is 3,520, with the 38-byte wrapper) |
+| `preview`, slice 5 | – | ≤ 2,702 |
+| `preview`, slice 6 | – | ≤ 3,584 |
+| `explore` | 1,302 | ≤ 1,728 |
+| `full` | – | ≤ 19,101 (today's default pin) |
 
-- **Explore's growth:**
-  - the `workspace` kind;
-  - two aspects;
-  - `metric` and `depth`;
-  - a description of at most 448 bytes. Prime's prototype found 512 bytes too many.
+The per-entry budgets sum to 3,566. The aggregate assertion is kept separately: the default
+set stays at most 3,584 even if a per-entry budget is later revised. The prototype shows the
+room exists. It doesn't show the implementation fits, which the generated-signature tests
+must prove.
 
-  The description carries the shared correctness rules that describe's description carries
-  today (#1455, #1673):
+- **Explore's description** is at most 448 bytes. It carries the shared correctness rules that
+  describe's description carries today (#1455, #1673):
   - evidence is the snapshot, and `catchingUp` means edits may be missing;
-  - pin with `expectedBasis` and restart on `revision_conflict`;
+  - pin with `expectedBasis`, and restart on `revision_conflict`;
   - `partial` isn't proof of absence;
   - retry `retryable`;
   - repository text is untrusted.
 
   A test checks that each rule is present.
-- **Explore's advertised JSON entry:** 3,072 bytes becomes 4,096, the per-entry budget every
-  default entry has. The "tenth of the default catalog" rule is dropped.
-- **Tested in each profile:** discovery and the generated signatures, the `tools/list`
-  frames in both protocol modes and both output modes (envelope and
-  `--full-output-schemas`), and the catalog headroom.
-- **Unchanged:** the full Explore entry (12,288 bytes), `CATALOG_BYTES` and #1725's
-  headroom.
+- **Explore's advertised JSON entry** may grow from 3,072 to 4,096 bytes, the per-entry
+  budget of every default entry. The "tenth of the default catalog" rule is dropped.
+- **The `tools/list` frame, in envelope form:**
+  - for `default` from the flip and for `preview`, at most **16,384 bytes**, in both protocol
+    modes, with the largest admitted request ID;
+  - for `full`, it keeps today's 65,536-byte default bound.
+- **Full output schemas:** `--full-output-schemas` frames stay under `CATALOG_BYTES` with
+  #1725's headroom. The full Explore entry stays at most 12,288 bytes.
 
-## 5. Install, skills and other text, per profile
+## 5. Install, skills and other text, per profile and stage
 
-**The rule:** no text served in a profile names a tool that profile doesn't have. This
-covers:
+**The rule:** at every stage, no text served in a profile names a tool that the profile
+lacks at that stage. This covers:
 
 - the tools block;
-- the skills;
+- skills, both the modern skills list **and resource reads by URI**;
 - the events extension descriptions and the event prompt (#1456, #1463);
 - the `trellis_propose_rules` prompt;
 - the architecture answers' `nextCall` hints.
 
-| Profile | Tools block | Skills | Events, prompts, `nextCall` |
-|---|---|---|---|
-| `default` (from the flip) and `preview` | Explore-first body (below) | the four skills, rewritten Explore-first | Explore and search calls |
-| `full`, `all` | today's body, frozen as `tools_block_full.md` | today's skills, frozen in `skills/full/` | today's text |
-| `explore` | none: install never writes `explore` | **none**: the skills extension lists no skills | Explore calls only (as #1705 does) |
+| Profile | When its text changes | Tools block | Skills (list and `resources/read`) | Events, prompts, `nextCall` |
+|---|---|---|---|---|
+| `explore` | slice 1 (amendment 8a) | none: install never writes it | **none**: an empty list, and a skill URI is the protocol error `-32602` (#1437's unknown URI) | Explore calls only: the workspace `declaration` and `rules` sections, and rule targets |
+| `preview` | slice 5, when it first exists (amendment 5) | none | none | as `explore`: it never names search or show |
+| `default`, before the flip | unchanged | today's | today's | today's |
+| `default`, from the flip | slice 7 (amendment 8b) | Explore-first (below) | the four skills, rewritten Explore-first | Explore and search calls |
+| `full`, `all` | slice 7 | today's body, frozen as `tools_block_full.md` | today's skills, frozen in `skills/full/` | today's text |
 
-An `explore` session today gets skills that name tools it lacks. Serving none makes the arm
-search-free and honest. All arms are re-run in one gate run, so comparing them is unaffected.
+`explore` sessions today are served skills and event text that name tools they lack. Slice 1
+fixes that, once the workspace kind can answer what the text points to. All arms are re-run
+in one gate run, so comparing them is unaffected.
 
-**The Explore-first tools block:**
+**The Explore-first tools block (from the flip):**
 
 1. Start with `trellis_explore {target:".", kind:"workspace"}`.
 2. Find code with `trellis_search`, and pass a hit's `kind` and `target` to Explore.
@@ -633,22 +687,25 @@ search-free and honest. All arms are re-run in one gate run, so comparing them i
 4. Before finishing a cross-directory change, read the workspace's `rules` section.
 5. The four skills have the details.
 
-**The skills:**
+**The skills (from the flip):**
 
 | Skill | Rewrite |
 |---|---|
-| explore-checkout | workspace `declaration`, then `trellis_search`, then symbol sections hop by hop, then `structure`, then `endpoints` |
+| explore-checkout | workspace `declaration`, then `trellis_search`, then symbol sections hop by hop, then `structure` (workspace apps, `.` directories), then `endpoints` |
 | impact-analysis | search or a direct target, then `callers` paged to a pinned last page, then the file's `references` (`in`), then file and workspace `rules`, through rule-target `nextCall` |
 | evidence-freshness | Explore's `basis` and section labels, and the workspace `language` rows |
-| propose-rules | workspace `declaration` (apps), then `structure` with `depth`, then directory or file `references` for exceptions, then workspace `rules` and rule targets to test a draft |
+| propose-rules | workspace `declaration` (apps), then `structure`, then directory or file `references` for exceptions, then workspace `rules` and rule targets to test a draft |
 
 - **The summary block's pointer line** (#1371) names the CLI in every profile: "`trellis
   rules check` checks a change against it".
-- **Tests in each of the four profiles:**
-  - the installed MCP config;
-  - the tools block;
-  - doctor;
-  - a scan of every served text for tool names against the profile's set.
+
+**Tests at each stage, in every profile that exists at that stage:**
+
+- the skills list, and each skill URI read;
+- the prompt and event descriptions;
+- the `nextCall` hints in answers;
+- show dispatch for both contracts, from slice 6;
+- the installed config, tools block and doctor, from the flip.
 
 ## 6. Contract amendments
 
@@ -658,35 +715,35 @@ with its slice, and gets its one-line pointer at each rule it supersedes when it
 | # | Amendment | Slice | Supersedes or amends (each gets a pointer) |
 |---|---|---|---|
 | 1 | `1744-explore-workspace-target` | 1 | #1584 input, resolution table, applicability, rows and meta; #1639 and #1705 lookup misses; W1 describe data; #780 `coverageDocuments` (moved to the CLI) |
-| 2 | `1744-explore-metrics` | 2 | #1584; #989 population and selectors (Explore spellings, N4); [metrics.md](../metrics.md) population text |
-| 3 | `1744-explore-structure` | 3 | #1584; #775 and #837 groups, depth and order; #908 per-page descriptors; #1688 header on grouped rows |
-| 4 | `1744-explore-parity` | 4 | #1584 resolution (prospective file) and app-target rules rows (#784 bucket); the #1376 rules_for path validator (`1376-rules-for`); #1700 and #1674 (Explore pinned last page); #1638 for Explore (the elsewhere predicate) |
-| 5 | `1744-trellis-search` | 5 | W2 find; #211 search; #715 compact find and search; #1674 find labels; #1702 candidate labels; #851's `app` on find and search |
-| 6 | `1744-show-targets` | 6 | #818, for the `preview` and default profiles only (Combine stays open) |
+| 8a | `1744-explore-profile-text` | 1 | #1437 (no skills in `explore`); #1456 and #1463 text in `explore`; #1705 hint selection |
+| 2 | `1744-explore-metrics` | 2 | #1584; #989 population and selectors (N4); [metrics.md](../metrics.md) population text |
+| 3 | `1744-explore-structure` | 3 | #1584; #775 and #837 groups, depth, prefix and order (N6, N7); #908 per-page descriptors; #1688 header on grouped rows |
+| 4 | `1744-explore-parity` | 4 | #1584 resolution (prospective file; endpoint `instance`) and app-target rules rows (#784 bucket); the #1376 rules_for path validator (`1376-rules-for`); #1700 and #1674 (Explore pinned last page); #1638 for Explore (the elsewhere predicate) |
+| 5 | `1744-trellis-search` | 5 | W2 find; #211 search; #715 compact find and search; #1674 find labels; #1702 candidate labels. It also declares the `preview` set, its selection, its text and its slice 5 budget, amending #1597's tool sets. |
+| 6 | `1744-show-targets` | 6 | #818, for `preview` and, from the flip, `default` (Combine stays open); `preview`'s slice 6 membership and budget |
 | 7 | `1744-tool-profiles` | 7 | #1597 tool catalog and sets; #1584 session selection; #1590, #1682 and #1698 advertised envelopes; #1684 full Explore entry; #1725 frames; #1673 describe's shared rules, moved to Explore |
-| 8 | `1744-usage-text` | 7 | #1437 skills; #1456 events; #1463 event prompt; #1371 summary pointer; #769 and #1705 `nextCall` hint selection. It also updates `docs/agent-install.md`. |
-| 9 | `1744-remove-legacy-catalog` | 9 | W1–W5; #40 call graph; #129's tool sections; #775/#837 tool text; #851 endpoints tool and `app` arguments; #989 tool; #1373 rules diff tool; #1376 rules_for tool (`1376-rules-for`) and its proposed-diff input (`1376-proposed-diff`); the per-tool #1590/#1673/#1698 entries; the `full`, `all`, `explore` and `--tools` text. The CLI contracts are unchanged. |
+| 8b | `1744-usage-text` | 7 | #1437 skills; #1456 events; #1463 event prompt; #1371 summary pointer; #769 `nextCall` hints, for `default` and `full`. It also updates `docs/agent-install.md`. |
+| 9 | `1744-remove-legacy-catalog` | 9 | W1–W5; #40 call graph; #129's tool sections; #775/#837 tool text; #851 endpoints tool and `app` arguments; #989 tool; #1373 rules diff tool; #1376 rules_for tool (`1376-rules-for`) and its proposed-diff input (`1376-proposed-diff`); the per-tool #1590/#1673/#1698 entries; the `full`, `all`, `explore`, `preview` and `--tools` text. The CLI contracts are unchanged. |
 
 Each catalog-changing amendment states its `toolVersion` under the once-per-batch rule.
 
 ## 7. Slices
 
-Main stays shippable after every slice. Slices 1–6 change nothing for `default`, `all` or
-`explore` sessions, apart from Explore's new kinds and aspects, which every Explore-listing
-set gets. Slice 7 flips the default, with `full` as the opt-in.
+Main stays shippable after every slice. Before the flip, `default` and `all` are unchanged.
+`explore` gains only Explore's new kinds and aspects and safe text. `preview` is opt-in.
 
 | # | Slice | Needs | Acceptance |
 |---|---|---|---|
 | 0 | **Prerequisites,** their own issues: #1743 (Explore deadlines), #1688 (PR #1730) and #1740 (completeness in `page`, moved to 0.3) | – | #1743's repro calls answer within the deadline on the bench corpus. #1688 is merged. #1740 is merged before slice 8. |
-| 1 | **`workspace` kind** (`declaration`, `rules`, `endpoints`), and `trellis status --coverage-documents [--language L]` | #1743 | Parity at one basis: `declaration` against describe (status, languages, apps in all four states); `rules` against `rules_check` with and without `paths` (rows, header counts, #714 order, pages, `nextCall`); `endpoints` against unfiltered `trellis_endpoints`, with duplicate routes and `clientOnly`. `index_not_ready` carries progress. The CLI flag lists #780's documents and reasons. On the hard2 corpus, workspace `rules` is no slower than `rules_check` (median of 5). Amendment 1. |
-| 2 | **`metrics`** | – | Parity with `trellis_metrics`: revision, directory and app, each metric, with and without `paths` (M∩S, counts and partial files). File and layer populations equal the filtered revision ranking. `metric` without the aspect, and an unpinned offset, fail `invalid_request`. Amendment 2. |
-| 3 | **`structure`** | #1688 | App-view rows equal `groupBy:"package"`, and directory-view rows equal `groupBy:"directory"` with the same prefix and depth, at one basis, for workspace, directory, app and layer M. Fixtures cover: unresolved, external and self groups; repeated app names (manifest targets); a page that crosses views; #908 descriptors per page; the destination set unfiltered; equal per-view totals; one completeness. Amendment 3. |
-| 4 | **Parity:** app-target rules, prospective files, pinned last pages, elsewhere predicate | – | `rules_check(app)` parity, with destination-attributed instances and overlapping `paths`. Prospective files: malformed paths, missing and invalid rules, a cold architecture core (no `building`), a valid unindexed path, `paths` exclusion. Pinned-last-page and elsewhere relations against an independent enumeration (§2.4). References: unfiltered destinations, S→M inbound with unresolved sites in M, and the native-to-producer page hand-off at one pin. Amendment 4. |
-| 5 | **`trellis_search`**, in `preview` only | – | §3.1's tests. Amendment 5. |
-| 6 | **`trellis_show` retargeted**, in `preview` only; classic in `full` and `all` | – | #818's outcomes and side effect for both contracts. Candidates on `not_found` and `invalid`. A prospective file is never shown. Discovery at most 896 bytes. §3.2's Combine constraints. Amendment 6. |
-| 7 | **The flip** (§4), the per-profile text (§5), `install --tools full`, doctor | 1–6 | §4 and §5's per-profile tests in all four profiles. Discovery and frame pins. An installed-binary MCP smoke on `default` and `full` (release dogfood). Amendments 7 and 8. |
+| 1 | **`workspace` kind** (`declaration`, `rules`, `endpoints`); `trellis status --coverage-documents [--language L]`; `explore`-profile text | #1743 | Parity at one basis: `declaration` against describe (status, languages, apps in all four states); `rules` against `rules_check` with and without `paths` (rows, header counts, #714 order, pages, `nextCall`); `endpoints` against unfiltered `trellis_endpoints`, with duplicate routes and `clientOnly`. `index_not_ready` carries progress. The CLI flag lists #780's documents and reasons. On the hard2 corpus, workspace `rules` is no slower than `rules_check` (median of 5). The `explore` text tests (§5). Amendments 1 and 8a. |
+| 2 | **`metrics`** | – | Parity with `trellis_metrics`: revision, directory and app, each metric, with and without `paths` (M∩S, counts, partial files). File and layer populations equal the filtered revision ranking. `metric` without the aspect, and an unpinned offset, fail `invalid_request`. Amendment 2. |
+| 3 | **`structure`** | #1688 | Directory targets: directory-view rows equal `groupBy:"directory"` with that `prefix` and `depth`, including under a missing or invalid rules file. Workspace: app-view rows equal `groupBy:"package"`. App and layer targets: both views equal the legacy groupings with that app's filter. The §2.3 prefix spellings, against `prefix` with `groupBy` for ordinary names. Fixtures: unresolved, external and self groups; repeated app names; a page crossing views; #908 descriptors per page; the destinations unfiltered; equal per-view totals; one completeness. Amendment 3. |
+| 4 | **Parity:** app-target rules, endpoint `instance`, prospective files, pinned last pages, the elsewhere predicate | – | `rules_check(app)` parity, with destination-attributed instances and overlapping `paths`. `endpoints(app)` parity: a row kept only by a client site past the first five keeps its whole opposite side. Each duplicate route's candidate, sent back as `instance` with `expectedBasis`, answers that route; a changed rules capture fails `revision_conflict`. Prospective files: malformed paths, missing and invalid rules, a cold core (no `building`), a valid unindexed path, `paths` exclusion. Pinned-last-page and elsewhere relations against an independent enumeration (§2.4). References: unfiltered destinations, S→M inbound with unresolved sites in M, the native-to-producer page hand-off at one pin. Amendment 4. |
+| 5 | **`trellis_search`; `preview` = Explore + search** | – | §3.1's tests. The `preview` list, dispatch and text tests (§5). `preview` discovery at most 2,702 bytes. Amendment 5. |
+| 6 | **`trellis_show` retargeted; `preview` adds it** | 5 | #818's outcomes and side effect under both contracts. Show dispatch per profile: classic in `default`, `full` and `all`; retargeted in `preview`. Candidates on `not_found` and `invalid`. A prospective file is never shown. Show at most 864 bytes, and `preview` at most 3,584. §3.2's Combine constraints. Amendment 6. |
+| 7 | **The flip** (§4); `default` and `full` text (§5); `install --tools full`; doctor | 1–6 | Per-profile tests in all four profiles. `default` discovery at most 3,584 and its frame at most 16,384 in both protocol modes. An installed-binary MCP smoke on `default` and `full` (release dogfood). Amendments 7 and 8b. |
 | 8 | **The removal gate** | 7, #1740 | Below. |
-| 9 | **Removal** (§4) | 8 and the owner's review | The removed tools' MCP tests are rewritten against Explore and search, or deleted with the operation, as §1 lists. Install repairs leftover `--tools` entries and frozen blocks. Amendment 9. |
+| 9 | **Removal** (§4) | 8 and the owner's review | The removed tools' MCP tests are rewritten against Explore and search, or deleted with the operation (§1). Install repairs leftover `--tools` entries and frozen blocks. Amendment 9. |
 
 **The removal gate (slice 8).** The owner-approved numerical bar is unchanged.
 
@@ -703,35 +760,35 @@ set gets. Slice 7 flips the default, with `full` as the opt-in.
   reason.
 - **The gate is the benchmark and the named acceptance together.** Slices 1–7's parity and
   contract acceptance gate the operations hard2 doesn't exercise: metrics, `structure`,
-  prospective rules, `name` search and show. The benchmark is not evidence for those.
+  prospective rules, `name` search and show. A benchmark pass approves no narrowing: those
+  are approved in §8.
 - **The owner reviews** the report before slice 9 starts.
 
 ## 8. Narrowings for the owner's approval
 
-Prime's review requires that every selection the old tools had is either kept or explicitly
-approved as dropped. These five are dropped. Each has a recommendation to approve.
+Every selection the old tools had is either kept (§1.1) or listed here, dropped. The owner
+approves these as a set. *Recommendation: approve all seven.*
 
-- **N1. The same-named-apps union.** Classic `app:"web"` selects every app named `web`.
-  Explore's app target resolves one app, and a shared name returns candidates.
-  - Affects references, rules check, endpoints, metrics and find/search.
-  - Search's `app` keeps the union, because it is a filter, not a target.
-  - *Recommend approve:* a duplicate app name is rare, the candidates name each manifest, and
-    a union would break Explore's one-target resolution.
-- **N2. Endpoint filters.**
-  - `method`-only and `pathTemplate`-only filtering go.
-  - The single-endpoint form's combined rows for a duplicated `METHOD /template` become one
-    Explore call per candidate.
-  - An absent route becomes `not_found` with suggestions, not an empty success.
-  - *Recommend approve:* the workspace and app lists cover browsing, and an endpoint target's
-    `callers` pages every site rather than sampling 50.
-- **N3. Find by `lookupKey` with `app`.** *Recommend approve:* a key is already specific, and
-  the candidates show each path.
-- **N4. Metrics by `sourceSetId`.** Explore's directory spans source sets. *Recommend
-  approve:* there is one source set per checkout today.
-- **N5. `trellis_read_source`'s pinned line ranges with `expectedContentHash`.**
-  - Explore `source` pages a file from a section offset.
-  - *Recommend approve:* #1597 already moved it out of the default, and agents read files
-    with their own reader.
+| # | What is lost | Where it shows | Why drop it |
+|---|---|---|---|
+| **N1** | One `app` value selecting **every** app with that name. An Explore app target resolves one app, and a shared name returns candidates (each with its manifest). Search's `app` filter keeps the union. | references, rules check, endpoints, metrics and `structure` on app targets | A duplicate app name is rare, the candidates name each manifest, and a union would break Explore's one-target resolution. |
+| **N2** | Endpoint filters that aren't one route: `method` alone, `pathTemplate` alone, and `app ∩ method ∩ pathTemplate` in one request. A missing route becomes `not_found` with suggestions, where `trellis_endpoints` answered an empty success. | `trellis_endpoints` | The workspace and app `endpoints` lists cover browsing. A route is one target, and its `callers` pages every site rather than sampling 50. |
+| **N3** | Find by `lookupKey` restricted to an `app`. | `trellis_find_symbols` | A key is already specific, and the candidates show each path. |
+| **N4** | Metrics restricted by `sourceSetId`. Explore's directory spans source sets. | `trellis_metrics` | There is one source set per checkout today. |
+| **N5** | `trellis_read_source`'s arbitrary pinned line range, checked against `expectedContentHash`. Explore `source` pages from a section offset. | `trellis_read_source` (`all` only) | #1597 already moved it out of the default, and agents read files with their own reader. |
+| **N6** | `prefix` combined independently with `app` or `paths`. In Explore it's spelled by writing each `paths` glob under the prefix. That isn't a general equivalent: a prefix containing glob metacharacters (such as `generated/[v1]`) can't be spelled, because path globs have no escaping, and the caller does the glob intersection. App ∩ prefix with prefix-relative `depth` d is spelled as a root-relative `depth` of the prefix's segments plus d, which is limited to 32 in total. | references (`prefix` with `app` or `paths`); `groupBy` with `prefix` and `app` | Prefix with app or paths is uncommon. Ordinary directory names spell exactly. A literal-prefix input would cost discovery bytes in every turn. |
+| **N7** | A `prefix` with no indexed file under it: legacy answered an empty success, and an Explore directory target is a lookup miss (`not_found`, with suggestions). | references and `groupBy` with `prefix` | A miss with suggestions is more useful than an empty answer for a directory that holds nothing indexed. |
+
+Not narrowed, because §1.1 and §2.3 keep them:
+
+- `prefix` on its own (a directory target, which works for any literal directory);
+- directory-only grouping under a missing or invalid rules file (directory targets read no
+  rules);
+- package grouping of a prefix (the workspace with `paths`);
+- `rules_check(app)` (the #784 bucket);
+- `endpoints(app)` with every witness;
+- duplicate routes (through `instance`);
+- inbound references.
 
 ## 9. Owner answers (2026-12-17)
 
@@ -764,7 +821,7 @@ changes it proposed. The sections above follow them.
 **Still open:**
 
 - how `trellis_show` relates to Combine (§3.2);
-- the approval of narrowings N1–N5 (§8).
+- the approval of narrowings N1–N7, as a set (§8).
 
 Prime's review accepted the simplifications in §1: rules diff to the CLI, no multi-hop MCP
 graph, and the dropped producer selection, check `status` and external enumeration.
