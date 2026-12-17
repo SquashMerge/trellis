@@ -95,6 +95,8 @@ impl Tally {
 }
 
 struct Goal {
+    index: u64,
+    id: String,
     language: Language,
     symbol: String,
     method: String,
@@ -109,6 +111,8 @@ fn goals(dir: &Path) -> Vec<Goal> {
         .map(|line| {
             let g = parse(line);
             Goal {
+                index: g["index"].as_u64().expect("goal index"),
+                id: g["id"].as_str().expect("goal id").to_owned(),
                 language: Language::from_name(g["source"]["language"].as_str().unwrap())
                     .expect("decider language"),
                 symbol: g["source"]["symbol"].as_str().unwrap().to_owned(),
@@ -242,7 +246,7 @@ fn packet_builder_matches_the_reference_on_the_private_slice() {
             });
             fallback.add(g.language, ok);
         }
-        ok &= fallback.report("(b) requests with syntax-fallback facts, byte for byte");
+        ok &= fallback.report("(b) syntax-fallback ablation requests (syntax depends_on only, unresolved zero; not Arm B), byte for byte");
 
         // Method text: the declaration's node span in the pinned source file.
         let manifest = derived.join("method_text.jsonl");
@@ -253,8 +257,9 @@ fn packet_builder_matches_the_reference_on_the_private_slice() {
                 let language = Language::from_name(row["language"].as_str().unwrap()).unwrap();
                 let file = std::fs::read_to_string(derived.join(row["source"].as_str().unwrap()))
                     .expect("pinned source");
-                let line = usize::try_from(row["line"].as_u64().unwrap()).unwrap();
-                let text = method_text(language, &file, line);
+                let start = usize::try_from(row["start"].as_u64().unwrap()).unwrap();
+                let admitted = u64::try_from(file.len()).unwrap();
+                let text = method_text(language, &file, start, admitted);
                 texts.add(language, text.ok() == row["method"].as_str());
             }
             ok &= texts.report("method text from pinned sources");
@@ -265,9 +270,29 @@ fn packet_builder_matches_the_reference_on_the_private_slice() {
     let tokenizer =
         tokenizers::Tokenizer::from_file(dir.join("weights/tokenizer.json")).expect("tokenizer");
     let traces = lines(&dir.join("vectors/tokens.jsonl"));
+    assert_eq!(traces.len(), goals.len(), "one token trace per goal");
+    assert_eq!(rendered.len(), goals.len(), "one rendered request per goal");
     let mut tokens = Tally::default();
     for ((g, request), trace) in rendered.iter().zip(&traces) {
         let trace = parse(trace);
+        // Bind the trace to its goal and its candidates before comparing.
+        assert_eq!(trace["index"].as_u64(), Some(g.index), "trace order");
+        assert_eq!(trace["id"].as_str(), Some(g.id.as_str()), "trace goal");
+        let suffixes = trace["suffixes"].as_object().expect("suffixes");
+        let keys: Vec<String> = (0..request.candidates()).map(super::block_id).collect();
+        let mut traced: Vec<&String> = suffixes.keys().collect();
+        let mut wanted: Vec<&String> = keys.iter().collect();
+        traced.sort();
+        wanted.sort();
+        assert_eq!(traced, wanted, "trace candidates");
+        let ids = |value: &Value| -> Vec<u32> {
+            value
+                .as_array()
+                .expect("ids")
+                .iter()
+                .map(|t| u32::try_from(t.as_u64().unwrap()).unwrap())
+                .collect()
+        };
         let prompt = request.prompt().expect("prompt");
         let built = prompt
             .tokens(|text| {
@@ -276,29 +301,12 @@ fn packet_builder_matches_the_reference_on_the_private_slice() {
                     .map(|encoding| encoding.get_ids().to_vec())
             })
             .expect("tokens");
-        let want: Vec<u32> = trace["state"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| u32::try_from(t.as_u64().unwrap()).unwrap())
-            .collect();
-        let suffixes: Vec<Vec<u32>> = trace["suffixes"]
-            .as_object()
-            .unwrap()
-            .values()
-            .map(|q| {
-                q.as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|t| u32::try_from(t.as_u64().unwrap()).unwrap())
-                    .collect()
-            })
-            .collect();
+        let questions: Vec<Vec<u32>> = keys.iter().map(|k| ids(&suffixes[k])).collect();
         let method_tokens = trace["method_tokens"].as_u64().map(|n| n as usize);
         tokens.add(
             g.language,
-            built.state == want
-                && built.questions == suffixes
+            built.state == ids(&trace["state"])
+                && built.questions == questions
                 && built.method_tokens == method_tokens,
         );
     }

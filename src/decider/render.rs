@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use sha2::{Digest, Sha256};
 
 use super::facts::{Effect, Facts};
-use super::{DeciderError, Packet, text};
+use super::{DeciderError, MAX_GOAL_BYTES, MAX_PROMPT_TOKENS, Packet, text};
 
 const CRITERIA_TRUE: &str = "Show this block as a distinct interaction, branch, state change, or outcome needed to explain the diagram goal.";
 const CRITERIA_FALSE: &str = "Omit this block or fold it into a more meaningful step because readers can follow the diagram goal without showing it separately.";
@@ -46,6 +46,9 @@ impl Packet {
     pub fn request(&self, goal: &str, facts: Vec<Facts>) -> Result<Request<'_>, DeciderError> {
         if text::strip(goal).is_empty() {
             return Err(DeciderError::Request("empty goal"));
+        }
+        if goal.len() > MAX_GOAL_BYTES {
+            return Err(DeciderError::Bounds("goal bytes"));
         }
         if facts.len() != self.blocks.len() {
             return Err(DeciderError::Request("one facts entry per block"));
@@ -145,6 +148,11 @@ fn str_list<'a>(out: &mut String, list: impl IntoIterator<Item = &'a str>) {
 }
 
 impl Request<'_> {
+    /// The number of candidate blocks, one question each.
+    pub fn candidates(&self) -> usize {
+        self.packet.blocks.len()
+    }
+
     /// The exact state string.
     pub fn state(&self) -> &str {
         &self.state
@@ -412,7 +420,10 @@ impl Prompt {
     /// tokens; control tokens are added by id, and each run of text between them is encoded
     /// once (`core.prompt.encode`). The goal prefix every question shares moves into the
     /// state, as `evaluate_brief` moves it.
-    pub fn tokens<E>(
+    ///
+    /// A prompt past [`MAX_PROMPT_TOKENS`], counting the state and every question, is a
+    /// [`DeciderError::Bounds`] failure, converted into the encoder's error type.
+    pub fn tokens<E: From<DeciderError>>(
         &self,
         mut encode: impl FnMut(&str) -> Result<Vec<u32>, E>,
     ) -> Result<Tokens, E> {
@@ -446,6 +457,10 @@ impl Prompt {
         }
         for q in &mut questions {
             q.drain(..count);
+        }
+        let total = state.len() + questions.iter().map(Vec::len).sum::<usize>();
+        if total > MAX_PROMPT_TOKENS {
+            return Err(DeciderError::Bounds("prompt tokens").into());
         }
         Ok(Tokens {
             method_tokens: (state.len() > boundary).then_some(boundary),

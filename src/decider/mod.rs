@@ -28,6 +28,10 @@ pub const MAX_METHOD_BYTES: usize = 32 * 1024;
 pub const MAX_METHOD_LINES: usize = 400;
 /// The most candidate blocks one method may have.
 pub const MAX_BLOCKS: usize = 96;
+/// The longest goal, in UTF-8 bytes (design note: a goal is 1–500 bytes).
+pub const MAX_GOAL_BYTES: usize = 500;
+/// The most tokens the state and all questions of one prompt may hold together.
+pub const MAX_PROMPT_TOKENS: usize = 8192;
 
 /// A language the decider was trained on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -35,6 +39,8 @@ pub enum Language {
     Rust,
     Java,
     TypeScript,
+    /// TypeScript in a `.tsx` document: parsed with the TSX grammar, labelled `typescript`.
+    Tsx,
     JavaScript,
     Python,
     Go,
@@ -48,6 +54,7 @@ impl Language {
             "rust" | "rs" => Language::Rust,
             "java" => Language::Java,
             "typescript" | "ts" => Language::TypeScript,
+            "tsx" => Language::Tsx,
             "javascript" | "js" | "jsx" | "mjs" | "cjs" => Language::JavaScript,
             "python" | "py" => Language::Python,
             "go" | "golang" => Language::Go,
@@ -60,10 +67,21 @@ impl Language {
         match self {
             Language::Rust => "rust",
             Language::Java => "java",
-            Language::TypeScript => "typescript",
+            Language::TypeScript | Language::Tsx => "typescript",
             Language::JavaScript => "javascript",
             Language::Python => "python",
             Language::Go => "go",
+        }
+    }
+
+    /// The parser dialect for a document at `path`: TypeScript in a `.tsx` file parses as
+    /// TSX, as the native indexer chooses its grammar (`indexer_ts::grammar`). Method text
+    /// and the packet must both be parsed with the dialect this returns.
+    pub fn for_path(self, path: &str) -> Self {
+        match self {
+            Language::TypeScript | Language::Tsx if path.ends_with(".tsx") => Language::Tsx,
+            Language::Tsx => Language::TypeScript,
+            other => other,
         }
     }
 }
@@ -144,9 +162,6 @@ impl Packet {
         }
         if extracted.blocks.is_empty() {
             return Err(DeciderError::Index("no candidate blocks"));
-        }
-        if extracted.blocks.len() > MAX_BLOCKS {
-            return Err(DeciderError::Bounds("candidate blocks"));
         }
         let state_lines = text::splitlines(&source);
         let mut previous = 0;
@@ -296,7 +311,7 @@ mod tests {
             questions: vec!["g\n\nq1".to_owned(), "g\n\nq2".to_owned()],
         };
         // One id per byte stands in for a tokenizer.
-        let encode = |s: &str| Ok::<_, ()>(s.bytes().map(u32::from).collect());
+        let encode = |s: &str| Ok::<_, DeciderError>(s.bytes().map(u32::from).collect());
         let tokens = prompt.tokens(encode).unwrap();
         let head: Vec<u32> = [BOS, TURN_OPEN]
             .into_iter()
@@ -310,6 +325,60 @@ mod tests {
             .chain("model\n".bytes().map(u32::from))
             .collect();
         assert_eq!(tokens.questions[0], tail);
+    }
+
+    #[test]
+    fn prompts_past_the_token_bound_are_refused() {
+        let encode = |s: &str| Ok::<_, DeciderError>(s.bytes().map(u32::from).collect());
+        let prompt = |questions: usize| Prompt {
+            state: "s".repeat(4000),
+            goal: "g".to_owned(),
+            questions: vec!["q".repeat(100); questions],
+        };
+        // 4,000 state bytes plus the wrapper, and 109 ids per question.
+        assert!(prompt(38).tokens(encode).is_ok());
+        assert_eq!(
+            prompt(40).tokens(encode).unwrap_err(),
+            DeciderError::Bounds("prompt tokens")
+        );
+    }
+
+    #[test]
+    fn goals_past_500_bytes_are_refused() {
+        let packet = Packet::build(Language::Rust, "Billing::charge", METHOD).unwrap();
+        assert!(
+            packet
+                .request(&"g".repeat(MAX_GOAL_BYTES), packet.syntax_fallback())
+                .is_ok()
+        );
+        assert_eq!(
+            packet
+                .request(&"g".repeat(MAX_GOAL_BYTES + 1), packet.syntax_fallback())
+                .unwrap_err(),
+            DeciderError::Bounds("goal bytes")
+        );
+    }
+
+    #[test]
+    fn packets_refuse_input_beyond_the_selected_method() {
+        assert_eq!(
+            Packet::build(
+                Language::Rust,
+                "first",
+                "fn first() { a(); } fn second() { b(); }"
+            )
+            .unwrap_err(),
+            DeciderError::Index("input is more than one method")
+        );
+    }
+
+    #[test]
+    fn tsx_methods_build_packets_labelled_typescript() {
+        let method = "function render() {\n  return <div />;\n}";
+        assert!(Packet::build(Language::TypeScript, "render", method).is_err());
+        let packet = Packet::build(Language::Tsx, "render", method).unwrap();
+        let request = packet.request("goal", packet.syntax_facts()).unwrap();
+        assert!(request.state().starts_with("Language typescript\n"));
     }
 
     #[test]
@@ -347,7 +416,16 @@ mod tests {
             DeciderError::Bounds("method bytes")
         );
         assert!(Language::from_name(".RS") == Some(Language::Rust));
-        assert!(Language::from_name("tsx").is_none());
+        assert_eq!(Language::from_name("tsx"), Some(Language::Tsx));
+        assert_eq!(Language::TypeScript.for_path("ui/App.tsx"), Language::Tsx);
+        assert_eq!(
+            Language::TypeScript.for_path("ui/app.ts"),
+            Language::TypeScript
+        );
+        assert_eq!(
+            Language::JavaScript.for_path("ui/App.tsx"),
+            Language::JavaScript
+        );
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::ops::ControlFlow;
 
 use tree_sitter::{Node, Tree};
 
-use super::{DeciderError, Language, text};
+use super::{DeciderError, Language, MAX_BLOCKS, MAX_METHOD_BYTES, MAX_METHOD_LINES, text};
 use crate::measured_parse::{self, Meter};
 
 const FUNCTIONS: &[&str] = &[
@@ -136,6 +136,7 @@ fn grammar(language: Language) -> tree_sitter::Language {
         Language::Rust => tree_sitter_rust::LANGUAGE.into(),
         Language::Java => tree_sitter_java::LANGUAGE.into(),
         Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
         Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
         Language::Python => tree_sitter_python::LANGUAGE.into(),
         Language::Go => tree_sitter_go::LANGUAGE.into(),
@@ -208,10 +209,8 @@ fn named_children(node: Node<'_>) -> Vec<Node<'_>> {
 fn first_function(root: Node<'_>) -> Option<Node<'_>> {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        if FUNCTIONS.contains(&node.kind())
-            && let Some(body) = node.child_by_field_name("body")
-        {
-            return Some(body);
+        if FUNCTIONS.contains(&node.kind()) && node.child_by_field_name("body").is_some() {
+            return Some(node);
         }
         let children = named_children(node);
         stack.extend(children.into_iter().rev());
@@ -219,42 +218,64 @@ fn first_function(root: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
-/// The text of the declaration that starts on one-based `line` of `source`: the UTF-8 slice
-/// of its node span, with no dedent. Doc comments and attributes outside the node stay out,
-/// and so do a TypeScript method's sibling decorators. For a decorated Python function the
-/// inner definition is used, from `def` or `async def`. The first function-like node in
-/// preorder that starts on the line wins.
-pub fn method_text(language: Language, source: &str, line: usize) -> Result<&str, DeciderError> {
+/// The text of the declaration that starts at byte `start` of `source`: the UTF-8 slice of
+/// its node span, with no dedent. Doc comments and attributes outside the node stay out,
+/// and so do a TypeScript method's sibling decorators. For a decorated Python function,
+/// `start` may name the decorator or the `def`; either way the inner definition is used,
+/// from `def` or `async def`. The outermost function-like node starting there wins.
+///
+/// `source` is a whole file, admitted under the checkout's source-size bound
+/// (`max_file_bytes`), which `admitted_bytes` repeats so the reparse stays within it. The
+/// method itself must be within [`MAX_METHOD_BYTES`] and [`MAX_METHOD_LINES`].
+pub fn method_text(
+    language: Language,
+    source: &str,
+    start: usize,
+    admitted_bytes: u64,
+) -> Result<&str, DeciderError> {
+    if u64::try_from(source.len()).map_or(true, |len| len > admitted_bytes) {
+        return Err(DeciderError::Bounds("source bytes"));
+    }
     let tree = parse(language, source.as_bytes())?;
-    let row = line.checked_sub(1).ok_or(DeciderError::Parse("line"))?;
     let mut stack = vec![tree.root_node()];
-    let mut decorated = None;
+    let mut found = None;
     while let Some(node) = stack.pop() {
-        if node.start_position().row == row {
+        if node.start_byte() == start {
             if FUNCTIONS.contains(&node.kind()) && node.child_by_field_name("body").is_some() {
-                return Ok(&source[node.byte_range()]);
+                found = Some(node);
+                break;
             }
-            if node.kind() == "decorated_definition" && decorated.is_none() {
-                decorated = node.child_by_field_name("definition");
+            if node.kind() == "decorated_definition" {
+                found = node
+                    .child_by_field_name("definition")
+                    .filter(|inner| FUNCTIONS.contains(&inner.kind()));
+                break;
             }
         }
-        if node.start_position().row <= row && node.end_position().row >= row {
+        if node.start_byte() <= start && start < node.end_byte() {
             let children = named_children(node);
             stack.extend(children.into_iter().rev());
         }
     }
-    decorated
-        .filter(|node| FUNCTIONS.contains(&node.kind()))
-        .map(|node| &source[node.byte_range()])
-        .ok_or(DeciderError::Parse("no declaration starts on that line"))
+    let node = found.ok_or(DeciderError::Parse("no declaration starts there"))?;
+    let text = &source[node.byte_range()];
+    if text.len() > MAX_METHOD_BYTES {
+        return Err(DeciderError::Bounds("method bytes"));
+    }
+    if text::splitlines(text).len() > MAX_METHOD_LINES {
+        return Err(DeciderError::Bounds("method lines"));
+    }
+    Ok(text)
 }
 
 /// `parse_body`: the method parsed alone or in the reference's per-language wrapper, with
-/// the number of wrapper lines before it.
+/// the number of wrapper lines before it. The function the reference selects must span the
+/// whole method, apart from surrounding whitespace: input holding more than one method, or
+/// anything around it, is refused rather than segmented in part.
 fn parse_body(language: Language, method: &str) -> Result<(Vec<u8>, Tree, usize), DeciderError> {
     let wrappers: &[(&str, &str)] = match language {
         Language::Java => &[("class Snippet {\n", "\n}"), ("", "")],
-        Language::TypeScript | Language::JavaScript => &[
+        Language::TypeScript | Language::Tsx | Language::JavaScript => &[
             ("", ""),
             ("class Snippet {\n", "\n}"),
             ("const handler = ", ";"),
@@ -262,11 +283,19 @@ fn parse_body(language: Language, method: &str) -> Result<(Vec<u8>, Tree, usize)
         Language::Go => &[("package snippet\n", "\n"), ("", "")],
         Language::Rust | Language::Python => &[("", "")],
     };
+    let lead = method.len() - method.trim_start().len();
+    let trail = method.trim_end().len();
     for (prefix, suffix) in wrappers {
         let source = [prefix.as_bytes(), method.as_bytes(), suffix.as_bytes()].concat();
         let tree = parse(language, &source)?;
-        if tree.root_node().has_error() || first_function(tree.root_node()).is_none() {
+        if tree.root_node().has_error() {
             continue;
+        }
+        let Some(function) = first_function(tree.root_node()) else {
+            continue;
+        };
+        if function.byte_range() != (prefix.len() + lead..prefix.len() + trail) {
+            return Err(DeciderError::Index("input is more than one method"));
         }
         return Ok((source, tree, prefix.matches('\n').count()));
     }
@@ -336,7 +365,9 @@ fn relation(node: Node<'_>, owner: Option<Node<'_>>) -> &'static str {
 /// header syntax of each (`method_evidence._symbols`), and its control and exit constructs.
 pub(super) fn extract(language: Language, method: &str) -> Result<Extracted, DeciderError> {
     let (source, tree, offset) = parse_body(language, method)?;
-    let body = first_function(tree.root_node()).ok_or(DeciderError::Parse("no body"))?;
+    let body = first_function(tree.root_node())
+        .and_then(|function| function.child_by_field_name("body"))
+        .ok_or(DeciderError::Parse("no body"))?;
     let rust = language == Language::Rust;
     let mut walk = Walk {
         source: &source,
@@ -419,6 +450,9 @@ impl Walk<'_> {
         let first = (node.start_position().row + 1)
             .checked_sub(self.offset)
             .ok_or(DeciderError::Parse("wrapper"))?;
+        if self.out.blocks.len() == MAX_BLOCKS {
+            return Err(DeciderError::Bounds("candidate blocks"));
+        }
         let lines = header.matches('\n').count();
         self.out.blocks.push(SyntaxBlock {
             start: first,
@@ -637,7 +671,7 @@ fn constructs(language: Language, body: Node<'_>, offset: usize, out: &mut Extra
                     | "synchronized_statement"
                     | "ternary_expression"
             ),
-            Language::TypeScript | Language::JavaScript => matches!(
+            Language::TypeScript | Language::Tsx | Language::JavaScript => matches!(
                 kind,
                 "if_statement"
                     | "for_statement"
@@ -691,7 +725,7 @@ fn constructs(language: Language, body: Node<'_>, offset: usize, out: &mut Extra
                     | "throw_statement"
                     | "yield_statement"
             ),
-            Language::TypeScript | Language::JavaScript => matches!(
+            Language::TypeScript | Language::Tsx | Language::JavaScript => matches!(
                 kind,
                 "return_statement" | "break_statement" | "continue_statement" | "throw_statement"
             ),
@@ -789,21 +823,107 @@ mod tests {
 
     #[test]
     fn method_text_is_the_declaration_node_span() {
+        let at = |source: &str, needle: &str| source.find(needle).unwrap();
+        let admitted = 2 * 1024 * 1024;
         let source = "impl A {\n    /// Docs.\n    #[inline]\n    pub fn run(&self) -> u32 {\n        1\n    }\n}\n";
         assert_eq!(
-            method_text(Language::Rust, source, 4).unwrap(),
+            method_text(Language::Rust, source, at(source, "pub fn"), admitted).unwrap(),
             "pub fn run(&self) -> u32 {\n        1\n    }"
         );
         let python = "class A:\n    @cached\n    async def run(self):\n        return 1\n";
         let inner = "async def run(self):\n        return 1";
-        assert_eq!(method_text(Language::Python, python, 3).unwrap(), inner);
-        assert_eq!(method_text(Language::Python, python, 2).unwrap(), inner);
+        assert_eq!(
+            method_text(Language::Python, python, at(python, "async"), admitted).unwrap(),
+            inner
+        );
+        assert_eq!(
+            method_text(Language::Python, python, at(python, "@cached"), admitted).unwrap(),
+            inner
+        );
         let ts = "class A {\n  @Get()\n  run(): number {\n    return 1;\n  }\n}\n";
         assert_eq!(
-            method_text(Language::TypeScript, ts, 3).unwrap(),
+            method_text(Language::TypeScript, ts, at(ts, "run()"), admitted).unwrap(),
             "run(): number {\n    return 1;\n  }"
         );
-        assert!(method_text(Language::Rust, source, 2).is_err());
+        assert!(method_text(Language::Rust, source, at(source, "#[inline]"), admitted).is_err());
+    }
+
+    #[test]
+    fn method_text_selects_the_declaration_by_its_start_byte() {
+        let line = "fn first() { a(); } fn second() { b(); }";
+        let second = line.find("fn second").unwrap();
+        assert_eq!(
+            method_text(Language::Rust, line, second, 1024).unwrap(),
+            "fn second() { b(); }"
+        );
+        assert_eq!(
+            method_text(Language::Rust, line, 0, 1024).unwrap(),
+            "fn first() { a(); }"
+        );
+    }
+
+    #[test]
+    fn input_holding_more_than_one_method_is_refused() {
+        let line = "fn first() { a(); } fn second() { b(); }";
+        assert_eq!(
+            extract(Language::Rust, line).err(),
+            Some(DeciderError::Index("input is more than one method"))
+        );
+        assert_eq!(
+            extract(Language::Python, "x = 1\ndef f():\n    return x\n").err(),
+            Some(DeciderError::Index("input is more than one method"))
+        );
+        // Surrounding whitespace is not more than the method.
+        assert!(extract(Language::Rust, "\n  fn only() { a(); }\n\n").is_ok());
+    }
+
+    #[test]
+    fn method_text_holds_spans_and_sources_to_their_bounds() {
+        let body = "    let a = 1;\n".repeat(2300);
+        let source = format!("fn big() {{\n{body}}}\n");
+        assert!(source.len() > MAX_METHOD_BYTES);
+        assert_eq!(
+            method_text(Language::Rust, &source, 0, 1 << 20).err(),
+            Some(DeciderError::Bounds("method bytes"))
+        );
+        let tall = format!("fn tall() {{\n{}}}\n", "a();\n".repeat(MAX_METHOD_LINES));
+        assert_eq!(
+            method_text(Language::Rust, &tall, 0, 1 << 20).err(),
+            Some(DeciderError::Bounds("method lines"))
+        );
+        let small = "fn f() { a(); }";
+        assert_eq!(
+            method_text(Language::Rust, small, 0, 8).err(),
+            Some(DeciderError::Bounds("source bytes"))
+        );
+    }
+
+    #[test]
+    fn segmentation_stops_at_the_first_block_past_the_bound() {
+        let at_bound = format!("fn f() {{\n{}}}", "a();\n".repeat(MAX_BLOCKS));
+        assert_eq!(
+            extract(Language::Rust, &at_bound).unwrap().blocks.len(),
+            MAX_BLOCKS
+        );
+        let over = format!("fn f() {{\n{}}}", "a();\n".repeat(MAX_BLOCKS + 1));
+        assert_eq!(
+            extract(Language::Rust, &over).err(),
+            Some(DeciderError::Bounds("candidate blocks"))
+        );
+    }
+
+    #[test]
+    fn tsx_methods_parse_with_the_tsx_grammar() {
+        let method = "function render() {\n  return <div />;\n}";
+        assert!(extract(Language::TypeScript, method).is_err());
+        let extracted = extract(Language::Tsx, method).unwrap();
+        assert_eq!(extracted.blocks.len(), 1);
+        let file = "export function render() {\n  return <div />;\n}\n";
+        let start = file.find("function").unwrap();
+        assert_eq!(
+            method_text(Language::Tsx, file, start, 1024).unwrap(),
+            method
+        );
     }
 
     #[test]
