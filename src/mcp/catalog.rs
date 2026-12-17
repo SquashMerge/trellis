@@ -34,6 +34,13 @@ pub const NAMES: [&str; 16] = [
     "trellis_rules_for",
     "trellis_metrics",
 ];
+/// The tools whose `lookupKey` miss carries `error.candidates` (#1702).
+const LOOKUP_TOOLS: [&str; 4] = [
+    "trellis_declaration",
+    "trellis_outgoing_calls",
+    "trellis_incoming_calls",
+    "trellis_call_graph",
+];
 /// A tool this server implements, in any tool set. A connection accepts only its own set.
 pub fn known(name: &str) -> bool {
     NAMES.contains(&name) || name == super::explore::NAME
@@ -105,6 +112,13 @@ pub fn authored() -> Vec<Value> {
                     .expect("closed call data")
                     .extend([json!("references"), json!("referenceCoverage")]);
             }
+        }
+    }
+    // #1702: a lookup-key miss carries labelled symbol candidates, as Explore's does.
+    for entry in &mut entries {
+        if LOOKUP_TOOLS.contains(&entry["name"].as_str().expect("tool name")) {
+            entry["outputSchema"]["$defs"]["Failure"]["properties"]["error"]["properties"]["candidates"] =
+                super::lookup_candidates::schema(&["symbol"]);
         }
     }
     entries.extend(super::architecture::entries());

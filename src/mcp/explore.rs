@@ -276,8 +276,8 @@ pub fn entry() -> Value {
     };
     error["acceptedKinds"] = json!({"const":KINDS});
     error["attemptedKind"] = json!({"enum":KINDS});
-    error["candidates"] = json!({"type":"array","maxItems":lookup_failure::SUGGESTIONS,
-        "items":selector(&["symbol","file","layer","rule"])});
+    error["candidates"] =
+        crate::mcp::lookup_candidates::schema(&["symbol", "file", "layer", "rule"]);
     error["alternative"] = selector(&["directory", "rule"]);
     json!({"name":NAME,
         "description":"Resolve one literal indexed `target` (or Rust path `a::b::f`) and read its sections. Compact by default; `detail:\"full\"` adds proofs. An ambiguous target returns candidates; `offset` needs one explicit aspect. Caller rows' `callerLookupKey` is a target.",

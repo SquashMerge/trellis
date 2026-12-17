@@ -16,6 +16,7 @@ mod semantic_batch_support;
 mod apps_endpoints;
 mod call_paging;
 mod declaration_rules;
+mod explore_candidate_labels;
 mod explore_catalog;
 mod explore_detail;
 mod explore_glob_reexports;
