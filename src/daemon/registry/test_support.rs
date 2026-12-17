@@ -355,6 +355,13 @@ impl CheckoutRuntime {
         Ok(self.resources()?.store.recovery_pending_for_tests())
     }
 
+    /// Native call relations this checkout's MCP reads have read (#1690).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn mcp_native_call_reads_for_tests(&self) -> anyhow::Result<usize> {
+        Ok(self.resources()?.store.native_call_reads_for_tests())
+    }
+
     #[cfg(feature = "test-support")]
     pub fn mcp_busy_reads_for_tests(&self, count: usize) -> anyhow::Result<()> {
         self.resources()?.store.mcp_busy_reads_for_tests(count);

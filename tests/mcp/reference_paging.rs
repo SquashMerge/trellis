@@ -222,6 +222,12 @@ async fn reference_paging_producer_segment_ends_and_basis() {
         ..
     } = ReferenceCheckout::publish_repeated(true, REFERENCES);
     let checkout = Checkout::published(temp, identity, topology).await;
+    let runtime = checkout
+        .registry
+        .lock()
+        .await
+        .runtime(&checkout.identity.root_key)
+        .unwrap();
     let mut session = checkout.session(ToolSet::Default);
     let end = usize::from(REFERENCES);
     for (tool, root) in [
@@ -282,7 +288,7 @@ async fn reference_paging_producer_segment_ends_and_basis() {
             assert_eq!(past["error"]["code"], "range_too_large", "{past}");
         }
         // A producer-only page reads no native relation; a page of the whole stream does.
-        let reads = trellis::store::EvidenceResponse::native_call_reads_for_tests;
+        let reads = || runtime.mcp_native_call_reads_for_tests().unwrap();
         let before = reads();
         for offset in [0, 3, end] {
             ask(

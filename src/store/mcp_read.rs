@@ -2708,7 +2708,7 @@ impl EvidenceResponse {
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<OutgoingPage>> {
         use crate::native_records::{DocumentKey, Provenance};
-        note_native_call_read();
+        self.note_native_call_read();
         let selected = self.selected(None)?;
         ensure!(
             expected.is_none_or(|pin| pin == selected.pin),
@@ -3544,15 +3544,6 @@ fn external_agrees_for_tests(
     Ok(())
 }
 
-#[cfg(feature = "test-support")]
-static NATIVE_CALL_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Count one native call relation read for tests; nothing in production builds.
-fn note_native_call_read() {
-    #[cfg(feature = "test-support")]
-    NATIVE_CALL_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-}
-
 /// Count one fetched ranked incoming row for tests; nothing in production builds.
 fn note_incoming_row_fetched() {
     #[cfg(feature = "test-support")]
@@ -3578,11 +3569,13 @@ impl EvidenceResponse {
         INCOMING_EXTERNAL_FAST.with(|count| count.replace(0))
     }
 
-    /// Native call relations read (ranked incoming scans and outgoing call reads) in this
-    /// process so far (#1690 tests: a `segment:"producer"` page reads none).
-    #[cfg(feature = "test-support")]
-    pub fn native_call_reads_for_tests() -> usize {
-        NATIVE_CALL_READS.load(std::sync::atomic::Ordering::SeqCst)
+    /// Count one native call relation read on this response's store, for tests; nothing in
+    /// production builds.
+    fn note_native_call_read(&self) {
+        #[cfg(feature = "test-support")]
+        self.store
+            .native_call_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// #1690: a `segment:"producer"` page of incoming calls lists no native caller, so it
@@ -3753,7 +3746,7 @@ impl EvidenceResponse {
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpIncomingWithLines>> {
         use crate::native_records::{DeclarationRole, DocumentKey, Provenance};
-        note_native_call_read();
+        self.note_native_call_read();
         let selected = self.selected(None)?;
         ensure!(
             expected.is_none_or(|pin| pin == selected.pin),
