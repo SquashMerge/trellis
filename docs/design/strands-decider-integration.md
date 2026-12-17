@@ -80,11 +80,15 @@ the first draft, and refine answer 7.
    change it later (`trellis decider install`, `enable`, `disable`, `check`). Trellis
    **downloads** the weights from a SquashMerge-hosted public location, pinned by SHA-256
    and versioned, into its local data directory.
-4. **Hosting.** GitHub Pages can't hold the weights (100 MB per file, about 1 GB per site).
-   The choice is between GitHub Releases assets (2 GiB per file) and a public object bucket
-   linked from squashmerge.ai. See [Hosting](#hosting).
+4. **Hosting on Hugging Face.** The artifact goes in a public model repository under a
+   SquashMerge organization on Hugging Face, not on R2 or GitHub Releases. Trellis pins the
+   repository's **commit revision**, never `main`, plus each file's SHA-256, compiled into
+   the binary. The repository carries a model card. Offline install with `--from` stays.
+   See [Hosting](#hosting).
 5. **Publishing the weights publicly, as is, is fine.** It is not a text-generation model:
-   it scores blocks. See [Publishing the weights](#publishing-the-weights-resolved-by-the-owner).
+   it scores blocks, and the owner does not consider reverse engineering or extraction
+   from the trained model a concern. See
+   [Publishing the weights](#publishing-the-weights-resolved-by-the-owner).
 
 ## What the bundle is
 
@@ -512,36 +516,45 @@ could cut the download, but they are a later, measured option.
 
 ### Hosting
 
-The artifact is about 4.9 GB, as one file or as `backbone.gguf` plus small files.
+**Hugging Face, by owner ruling.** The artifact is a public model repository under a
+SquashMerge organization, for example `SquashMerge/strands-diagram-decider`.
 
-- **GitHub Pages:** no. It allows 100 MB per file and about 1 GB per site.
-- **GitHub Releases on a public repository:** possible, but `backbone.gguf` exceeds the
-  2 GiB per-asset limit, so it would ship as three parts that Trellis joins and verifies.
-  - Free, and versioned with release tags.
-  - Downloads are redirected to GitHub's object storage, which serves range requests.
-- **A public object bucket (Cloudflare R2, or S3) behind `models.squashmerge.ai`:**
-  - one object per file, so no splitting;
-  - immutable versioned paths, for example `/strands-decider/1.0.0-q8_0/backbone.gguf`;
-  - range requests for resuming;
-  - R2 charges nothing for egress.
+- **Large files.** The Hub stores large files through its LFS and Xet backends, far above
+  the artifact's 4.9 GB, so `backbone.gguf` is one file and needs no splitting. GitHub Pages
+  (100 MB per file) and Releases (2 GiB per asset) would not hold it whole.
+- **Resumable.** `https://huggingface.co/<repo>/resolve/<revision>/<file>` redirects to
+  storage that serves HTTP range requests, so an interrupted download resumes.
+- **Pinned.** Trellis pins the repository's 40-hex **commit revision**, never `main` or a
+  tag, plus each file's size and SHA-256. All of these are compiled into the binary. A tag
+  such as `v1.0.0-q8_0` may mark the commit for people, but Trellis never resolves it. If
+  the repository is later changed or force-pushed, a pinned install either gets the same
+  bytes or fails verification. It never gets different weights.
+- **The model card** is the repository's `README.md`:
+  - metadata: `license: apache-2.0`, and `base_model: google/gemma-4-E2B-it`;
+  - what the model does: it scores which blocks of a method belong in a sequence diagram
+    for a given goal, at three detail levels, as a block-relevance scorer rather than a
+    text generator;
+  - how Trellis uses it, and the input and output contract;
+  - the `NOTICE` text: it is converted from the fine-tuned BF16 checkpoint to text-only
+    Q8_0 GGUF, with the tool version;
+  - the parity and accuracy results in aggregate.
 
-**Recommendation: R2 behind `models.squashmerge.ai`.** The owner's stated preference was
-Releases if the file fits under 2 GiB, else R2. With the embedding tables, the backbone
-doesn't fit. Releases with split parts is the fallback if the owner prefers no new
-infrastructure. Either way, the download URL and the hashes are compiled into Trellis, so
-the host can move without changing what users verify.
+  The card names no training corpus or repository.
+
+**The download client: plain HTTPS, not `hf-hub`.** Trellis already downloads the search
+model from the Hub with `reqwest` and `resolve/<revision>/<file>` URLs
+(`src/model_management.rs`). The decider reuses that client and adds range resume. The
+`hf-hub` crate would add a dependency with its own cache layout under
+`~/.cache/huggingface` and its own resume and verification behaviour. Trellis would still
+need its own staging, compiled pins and atomic publish on top. So the smaller choice that
+keeps the resumable-and-verified requirements is plain HTTPS.
 
 ### Publishing the weights (resolved by the owner)
 
-The model was fine-tuned partly on private source methods, which raised the question of
-whether public weights could expose that training data. **The owner ruled on 2026-12-16 that
-publishing the weights publicly, as is, is fine.** The owner's reason: it is not a
-text-generation model; Trellis uses it only to score blocks for a goal.
-
-For the record, the backbone's token embedding table also serves as Gemma's output layer
-(tied embeddings), so someone could in principle run the published weights as a generator.
-The ruling covers publishing them as is. Neither retraining nor an authenticated download
-is planned.
+The model was fine-tuned partly on private source methods. **The owner ruled on 2026-12-16
+that publishing the weights publicly, as is, is fine.** It is not a text-generation model;
+it scores blocks. The owner does not consider reverse engineering or extraction from the
+trained model a concern. Neither retraining nor an authenticated download is planned.
 
 ### Install, enable and remove
 
@@ -549,7 +562,8 @@ The CLI follows `trellis model install` for the search model (`src/model_managem
 pinned descriptor compiled into the binary, a management lock, a staged directory published
 atomically, and nothing executed from the download.
 
-- **`trellis decider install`** downloads the pinned artifact into
+- **`trellis decider install`** downloads the pinned artifact from the Hugging Face
+  repository at its pinned commit revision into
   `<data>/models/strands-diagram-decider/1.0.0-q8_0/`.
   - **Disk check.** It checks free space on the data volume first: the artifact's size plus
     a margin of 10% and at least 1 GiB. If there isn't enough it fails `insufficient_disk`,
@@ -803,8 +817,9 @@ Each is a new file under `docs/amendments/`, with a one-line pointer at the rule
 
 1. **local-topology: the decider runtime.** This is a new section beside the search model's
    paragraph in T02/T03. It covers:
-   - the pinned Q8_0 artifact: downloaded only by an explicit install, offline install from
-     a local file, verified by compiled-in pins and never executed;
+   - the pinned Q8_0 artifact: downloaded only by an explicit install, from the pinned
+     Hugging Face commit revision, or installed offline from a local file; verified by
+     compiled-in pins and never executed;
    - one daemon-wide owner, lazy load, the 600 s idle unload and the FIFO queue of 8;
    - the input bounds, the typed reasons and the in-memory caches;
    - backend selection with no silent fallback, as for search.
@@ -864,9 +879,13 @@ Estimates are agent working time, before review.
    - The installer step and the agent-install amendment.
    - Tested against a local HTTP server and a local artifact, so it does not wait on
      hosting.
-4. **Artifact publication.** About 1 day, once the owner has chosen
-   [the host](#hosting). Publishing as is is
-   [already approved](#publishing-the-weights-resolved-by-the-owner). Upload the artifact, then compile its URL and pins into Trellis.
+4. **Publish to Hugging Face.** About 1 day.
+   - Create the public model repository under the SquashMerge organization.
+   - Write the model card and `NOTICE`.
+   - Upload the artifact, and record the resulting commit revision.
+   - Compile that revision and the per-file sizes and SHA-256 digests into Trellis.
+   - Run `trellis decider install` against it on a clean machine, on macOS (Metal) and
+     Linux (CPU).
 5. **Daemon service.** About 2–3 days. The `DeciderService`, configuration, typed reasons,
    the caches and the local-topology amendment.
 6. **Sequence goal filter.** About 2–3 days, once arms B and D meet the 85% bar. The server
