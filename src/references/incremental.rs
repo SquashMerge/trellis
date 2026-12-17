@@ -12,13 +12,16 @@ pub(crate) struct SourceFacts {
     /// A projected source's semantic endpoint documents: those whose eligibility its Read B
     /// reads under its producer at the current pin (#934, #1310). Empty for a current source.
     pub(crate) eligibility: Arc<[u32]>,
-    /// What its sites resolved to, in site order (#1681): a build over a changed Rust catalog
-    /// reuses the source only when its replay resolves every site the same way.
+    /// What its sites resolved to, and what each resolution read in the source's own syntax,
+    /// in site order (#1681): a build over a changed Rust catalog reuses the source, and keeps
+    /// its charge plan, only when its replay resolves and reads every site the same way.
     pub(crate) resolutions: [u8; 32],
 }
 
 /// A digest of a source's site resolutions, in site order (#1681). Extraction and replay
-/// feed it the same [`shared::ChargedSite`] resolutions, before either takes anything out.
+/// feed it the same [`shared::ChargedSite`]s, before either takes anything out: the
+/// structural and semantic resolutions, and the private-glob read the charge plan records,
+/// which a replay from a fresh tree computes again.
 #[derive(Default)]
 pub(super) struct ResolutionDigest(sha2::Sha256);
 
@@ -27,6 +30,7 @@ impl ResolutionDigest {
         use std::hash::Hash;
         charged.structural.hash(self);
         charged.semantic.hash(self);
+        charged.glob.hash(self);
     }
     pub(super) fn finish(self) -> [u8; 32] {
         use sha2::Digest;

@@ -1163,6 +1163,46 @@ fn a_recorded_private_glob_is_replayed_only_for_the_same_names() {
     );
 }
 
+/// #1681: when the kept catalog cannot take the change, a clean source's replay reads its
+/// fresh tree. A private glob given other names, though no site uses either, is a different
+/// read than its kept charge plan records: the source is not reused with that stale plan.
+#[test]
+fn a_private_glob_read_again_from_a_fresh_tree_must_match_the_kept_plan() {
+    const LIB: (&str, &str) = ("src/lib.rs", "pub mod a;\npub mod b;\n");
+    const B: (&str, &str) = ("src/b.rs", "use crate::a::*;\npub fn g() {}\n");
+    let root = tempfile::tempdir().unwrap();
+    let before =
+        parallel_tests::snapshot_in(root.path(), &[LIB, ("src/a.rs", "pub fn x1() {}\n"), B]);
+    let (base, kept_syntax) = kept_full(&before);
+    // A new block moves later scope IDs, so the kept catalog declines and every file is parsed.
+    let after = parallel_tests::snapshot_in(
+        root.path(),
+        &[LIB, ("src/a.rs", "pub fn x2() { { let _ = 0; } }\n"), B],
+    );
+    let dirty = BTreeSet::from([after.documents[document(&after, "src/a.rs")].key.clone()]);
+    let mut preparation = kept_prepare(&after, &kept_syntax, &dirty);
+    assert!(
+        preparation.catalogs_for_tests().parsed.is_none(),
+        "the kept catalog declines"
+    );
+    assert_ne!(preparation.rust_digest, base.rust_catalog_digest());
+    preparation.rust_catalog_changed = true;
+    let error = incremental::finish_incremental(
+        &after,
+        preparation,
+        &base,
+        &dirty,
+        &BTreeSet::new(),
+        &mut || Ok(()),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        format!("{error:#}").contains("incremental clean source resolution changed"),
+        "{error:#}"
+    );
+}
+
 /// #1406: a core's resolved sites, sampled by edge or unresolved, leave no list slot unused.
 #[test]
 fn resolved_sites_hold_no_spare_capacity() {

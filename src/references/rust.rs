@@ -303,7 +303,7 @@ pub(super) enum SiteSyntax<'a> {
 /// What [`RustResolver::drop_unused`] read in a site's syntax tree, for the number of names
 /// it was given (#1315). A clean source of a later build, whose catalog has the same digest,
 /// is given the same names, so its resolution reads this instead of the tree.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub(crate) struct GlobUse {
     names: usize,
     /// The names themselves (#1681): a build over a changed catalog may give the same number
@@ -336,7 +336,7 @@ impl GlobUse {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 enum GlobOutcome {
     /// No node spans the scope.
     NoRoot,
