@@ -269,9 +269,10 @@ pub fn method_text(
 }
 
 /// `parse_body`: the method parsed alone or in the reference's per-language wrapper, with
-/// the number of wrapper lines before it. The function the reference selects must span the
-/// whole method, apart from surrounding whitespace: input holding more than one method, or
-/// anything around it, is refused rather than segmented in part.
+/// the number of wrapper lines before it. The first wrapper under which the function the
+/// reference selects spans the whole method, apart from surrounding whitespace, is used.
+/// When no wrapper gives such a parse, input holding more than one method, or anything
+/// around it, is refused rather than segmented in part.
 fn parse_body(language: Language, method: &str) -> Result<(Vec<u8>, Tree, usize), DeciderError> {
     let wrappers: &[(&str, &str)] = match language {
         Language::Java => &[("class Snippet {\n", "\n}"), ("", "")],
@@ -285,6 +286,7 @@ fn parse_body(language: Language, method: &str) -> Result<(Vec<u8>, Tree, usize)
     };
     let lead = method.len() - method.trim_start().len();
     let trail = method.trim_end().len();
+    let mut partial = false;
     for (prefix, suffix) in wrappers {
         let source = [prefix.as_bytes(), method.as_bytes(), suffix.as_bytes()].concat();
         let tree = parse(language, &source)?;
@@ -295,11 +297,18 @@ fn parse_body(language: Language, method: &str) -> Result<(Vec<u8>, Tree, usize)
             continue;
         };
         if function.byte_range() != (prefix.len() + lead..prefix.len() + trail) {
-            return Err(DeciderError::Index("input is more than one method"));
+            // A method can parse alone as something else, such as a call holding an arrow
+            // followed by a block; a later wrapper may still parse it as one method.
+            partial = true;
+            continue;
         }
         return Ok((source, tree, prefix.matches('\n').count()));
     }
-    Err(DeciderError::Parse("no complete function or method"))
+    Err(if partial {
+        DeciderError::Index("input is more than one method")
+    } else {
+        DeciderError::Parse("no complete function or method")
+    })
 }
 
 fn shape(node: Node<'_>) -> String {
@@ -875,6 +884,23 @@ mod tests {
         );
         // Surrounding whitespace is not more than the method.
         assert!(extract(Language::Rust, "\n  fn only() { a(); }\n\n").is_ok());
+    }
+
+    #[test]
+    fn a_method_whose_body_starts_on_the_next_line_parses_in_a_later_wrapper() {
+        let class = "class Demo {\n  run(cb = () => 1)\n  { return cb(); }\n}\n";
+        let start = class.find("run(").unwrap();
+        for language in [Language::TypeScript, Language::JavaScript] {
+            let method = method_text(language, class, start, 1024).unwrap();
+            assert_eq!(method, "run(cb = () => 1)\n  { return cb(); }");
+            let extracted = extract(language, method).unwrap();
+            let found: Vec<_> = extracted
+                .blocks
+                .iter()
+                .map(|b| (b.start, b.header.as_str()))
+                .collect();
+            assert_eq!(found, [(2, "return cb();")], "{language:?}");
+        }
     }
 
     #[test]
