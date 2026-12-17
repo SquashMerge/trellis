@@ -736,7 +736,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 69
+                  "const": 70
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -15031,7 +15031,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Check the reviewed architecture rules (`.trellis/rules.toml`) against pinned evidence, without writing files. `status:[\"deviates\"]` lists only deviations. Page with `offset: page.nextOffset`.",
+    "description": "Check the reviewed architecture rules (`.trellis/rules.toml`) against pinned evidence, without writing files. `status:[\"deviates\"]` lists only deviations. Page with `offset: page.nextOffset`. A nested app's own rules file governs its files; its names read `<root>:<name>`.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -17524,7 +17524,7 @@
                       "$ref": "#/$defs/Text"
                     },
                     "path": {
-                      "const": ".trellis/rules.toml"
+                      "$ref": "#/$defs/Path"
                     },
                     "range": {
                       "$ref": "#/$defs/Range"
@@ -17659,7 +17659,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Explain one rule instance: pass its `rule` and `target` (and any `destination`) from a trellis_rules_check instance. Returns its evidence, unknowns and exceptions; page with `offset`.",
+    "description": "Explain one rule instance: pass its `rule` and `target` (and any `destination`) from a trellis_rules_check instance. Returns its evidence, unknowns and exceptions; page with `offset`. A nested app's own rules file governs its files; its names read `<root>:<name>`.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -20495,7 +20495,7 @@
                       "$ref": "#/$defs/Text"
                     },
                     "path": {
-                      "const": ".trellis/rules.toml"
+                      "$ref": "#/$defs/Path"
                     },
                     "range": {
                       "$ref": "#/$defs/Range"
@@ -21774,7 +21774,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Compare architecture-rule deviations at the head with exactly one of an earlier `base` evidenceBasis or a `patch` (git diff, up to 16 KiB) applied in memory: new, fixed and unchanged rows.",
+    "description": "Compare architecture-rule deviations at the head with exactly one of an earlier `base` evidenceBasis or a `patch` (git diff, up to 16 KiB) applied in memory: new, fixed and unchanged rows. A nested app's own rules file governs its files; its names read `<root>:<name>`.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -22762,7 +22762,7 @@
                       "$ref": "#/$defs/Text"
                     },
                     "path": {
-                      "const": ".trellis/rules.toml"
+                      "$ref": "#/$defs/Path"
                     },
                     "range": {
                       "$ref": "#/$defs/Range"
@@ -22897,7 +22897,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Call before editing or adding files: for 1-20 checkout-relative `paths` (not globs; they need not exist), each path's layer, allowed and forbidden references and role under the reviewed rules.",
+    "description": "Call before editing or adding files: for 1-20 checkout-relative `paths` (not globs; they need not exist), each path's layer, allowed and forbidden references and role under the reviewed rules. A nested app's own rules file governs its files; its names read `<root>:<name>`.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -22956,6 +22956,35 @@
             "typescript"
           ]
         },
+        "LayerPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "peers": {
+              "enum": [
+                "allow",
+                "forbid"
+              ]
+            },
+            "sharedOutbound": {
+              "enum": [
+                "allow",
+                "forbid"
+              ]
+            },
+            "unassigned": {
+              "enum": [
+                "allow",
+                "forbid"
+              ]
+            }
+          },
+          "required": [
+            "peers",
+            "sharedOutbound",
+            "unassigned"
+          ],
+          "type": "object"
+        },
         "Package": {
           "additionalProperties": false,
           "properties": {
@@ -22975,6 +23004,11 @@
             "stdlib"
           ],
           "type": "object"
+        },
+        "Path": {
+          "minLength": 1,
+          "pattern": "^(?![\\s\\S]*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))[^/\\\\\\u0000]+(?:/[^/\\\\\\u0000]+)*(?![\\s\\S])",
+          "type": "string"
         },
         "RequestId": {
           "oneOf": [
@@ -23014,7 +23048,7 @@
               "$ref": "#/$defs/Text"
             },
             "path": {
-              "const": ".trellis/rules.toml"
+              "$ref": "#/$defs/Path"
             },
             "range": {
               "additionalProperties": false,
@@ -23094,33 +23128,7 @@
                   "$ref": "#/$defs/UInt"
                 },
                 "layerPolicy": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "peers": {
-                      "enum": [
-                        "allow",
-                        "forbid"
-                      ]
-                    },
-                    "sharedOutbound": {
-                      "enum": [
-                        "allow",
-                        "forbid"
-                      ]
-                    },
-                    "unassigned": {
-                      "enum": [
-                        "allow",
-                        "forbid"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "peers",
-                    "sharedOutbound",
-                    "unassigned"
-                  ],
-                  "type": "object"
+                  "$ref": "#/$defs/LayerPolicy"
                 },
                 "limitations": {
                   "$ref": "#/$defs/Texts"
@@ -23384,9 +23392,7 @@
                         ]
                       },
                       "path": {
-                        "minLength": 1,
-                        "pattern": "^(?![\\s\\S]*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))[^/\\\\\\u0000]+(?:/[^/\\\\\\u0000]+)*(?![\\s\\S])",
-                        "type": "string"
+                        "$ref": "#/$defs/Path"
                       },
                       "references": {
                         "items": {
@@ -23457,6 +23463,47 @@
                         },
                         "type": "array"
                       },
+                      "scope": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "denied": {
+                                "items": {
+                                  "$ref": "#/$defs/Package"
+                                },
+                                "type": "array"
+                              },
+                              "layerPolicy": {
+                                "$ref": "#/$defs/LayerPolicy"
+                              },
+                              "root": {
+                                "$ref": "#/$defs/Path"
+                              },
+                              "rulesFile": {
+                                "anyOf": [
+                                  {
+                                    "$ref": "#/$defs/Path"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              }
+                            },
+                            "required": [
+                              "root",
+                              "rulesFile",
+                              "layerPolicy",
+                              "denied"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "unassigned": {
                         "enum": [
                           "allow",
@@ -23475,7 +23522,8 @@
                       "unassigned",
                       "access",
                       "roles",
-                      "exceptions"
+                      "exceptions",
+                      "scope"
                     ],
                     "type": "object"
                   },
@@ -23503,7 +23551,7 @@
                   "type": "object"
                 },
                 "rulesForVersion": {
-                  "const": "rules-for:v1"
+                  "const": "rules-for:v2"
                 }
               },
               "required": [

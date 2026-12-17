@@ -3,7 +3,6 @@
 use super::{CheckoutRegistry, CheckoutRuntime};
 use crate::http;
 use crate::model::IndexPin;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -376,11 +375,10 @@ impl CheckoutRuntime {
         while Instant::now() < deadline {
             let seen = self.state_version();
             let target = (|| {
-                let resources = self.resources()?;
                 let (response, catching_up) = self.evidence_response()?;
                 let pin = response.selected_pin(None)?;
-                let root = Path::new(resources.store.workspace_root());
-                let hash = crate::rules::load(root)
+                let hash = response
+                    .rules_bundle()
                     .ok()
                     .flatten()
                     .map(|config| config.content_hash);

@@ -2707,6 +2707,15 @@ impl EvidenceResponse {
         Ok(manifests.into_values().collect())
     }
 
+    /// The checkout's rules bundle (#1569, slice 4): the root rules file, then each nested
+    /// app's own rules file, the nested apps decided against this read's head. `None` without
+    /// a root file; the head's manifests are read only when there is one.
+    pub(crate) fn rules_bundle(&self) -> Result<Option<crate::rules::Config>> {
+        crate::rules::load_bundle(Path::new(self.store.workspace_root()), || {
+            self.head_manifests(&mut || Ok(()))
+        })
+    }
+
     pub(crate) fn report_index_failure(&self, error: anyhow::Error) -> anyhow::Error {
         self.store.report_index_failure(error)
     }
@@ -14971,6 +14980,16 @@ impl Store {
 
     pub fn evidence_response(&self) -> Result<EvidenceResponse> {
         self.evidence_response_daemon_local()
+    }
+
+    /// The checkout's rules bundle (#1569, slice 4), its nested apps decided against the
+    /// published head, read in a response of its own. `None` without a root rules file.
+    pub(crate) fn rules_bundle(&self) -> Result<Option<crate::rules::Config>> {
+        crate::rules::load_bundle(Path::new(self.workspace_root()), || {
+            let response = self.evidence_response_daemon_local()?;
+            let manifests = response.head_manifests(&mut || Ok(()))?;
+            response.finish(manifests)
+        })
     }
 
     /// Where this checkout's index database is, for tests that edit it directly.

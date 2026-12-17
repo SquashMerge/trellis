@@ -219,7 +219,70 @@ fn target_valid(t: &ConfigTarget) -> bool {
 /// Parses `rules.toml`. Sections are parsed in a fixed order, which decides the first error
 /// reported and how the one glob and selector budget (`PATTERN_LIMIT`) is consumed.
 pub fn parse(text: &str) -> Result<Config> {
+    parse_raw(text, decode(text)?)
+}
+
+/// Parses a nested app's own rules file (#1569, slice 4): the root file's grammar, paths
+/// relative to its root. A key this slice does not yet evaluate is a located error, never
+/// ignored. Errors are located in `.trellis/rules.toml`; the bundle names the nested file.
+pub(super) fn parse_nested(text: &str) -> Result<Config> {
     let raw = decode(text)?;
+    refuse_later_keys(text, &raw)?;
+    parse_raw(text, raw)
+}
+
+/// A key of a nested rules file that #1569's slice 4 does not evaluate: the first in written
+/// order of the file's sections.
+fn refuse_later_keys(text: &str, raw: &Raw) -> Result<()> {
+    let mut spans: Vec<(std::ops::Range<usize>, &str)> = Vec::new();
+    if let Some(deny) = raw.external_policy.deny.first() {
+        spans.push((deny.span(), "[external_policy] deny"));
+    }
+    for layer in raw.layers.values() {
+        let inner = layer.get_ref();
+        if let Some(external) = inner.external.first() {
+            spans.push((external.span(), "a layer's external"));
+        }
+        if let Some(production) = inner.production.as_ref().filter(|value| !*value.get_ref()) {
+            spans.push((production.span(), "a layer's production = false"));
+        }
+    }
+    if let Some(role) = raw.roles.values().next() {
+        spans.push((role.span(), "[roles]"));
+    }
+    if let Some(rule) = raw.rules.first() {
+        spans.push((rule.span(), "[[rules]]"));
+    }
+    if let Some(rule) = raw.access_rules.first() {
+        spans.push((rule.span(), "[[access_rules]]"));
+    }
+    if let Some(rule) = raw.centralize.first() {
+        spans.push((rule.span(), "[[centralize]]"));
+    }
+    if let Some(wrapper) = raw.interfaces.wrappers.first() {
+        spans.push((wrapper.span(), "[interfaces] wrappers"));
+    }
+    if let Some(features) = &raw.test_features {
+        spans.push((features.span(), "test_features"));
+    }
+    if let Some(specifier) = raw.specifiers.first() {
+        spans.push((specifier.span(), "[[specifiers]]"));
+    }
+    match spans.into_iter().min_by_key(|(span, _)| span.start) {
+        None => Ok(()),
+        Some((span, key)) => Err(error(
+            text,
+            span,
+            "schema",
+            "token",
+            format!(
+                "{key} is not yet read in a nested rules file; it is evaluated from #1569 slice 5"
+            ),
+        )),
+    }
+}
+
+fn parse_raw(text: &str, raw: Raw) -> Result<Config> {
     let peers = parse_policy(text, raw.layer_policy.peers)?;
     let shared_outbound = parse_policy(text, raw.layer_policy.shared_outbound)?;
     let forbid_unassigned =
@@ -268,6 +331,8 @@ pub fn parse(text: &str) -> Result<Config> {
         wrappers,
         test_features,
         specifiers,
+        patterns,
+        nested: Default::default(),
     })
 }
 /// The size bound, the TOML and schema decode, the version and the named collection bounds.

@@ -168,7 +168,7 @@ fn a_new_path_gets_the_layer_its_glob_gives_it() {
         answer,
         ask(text, &["src/app/new/module.py", "src/app/special.py"])
     );
-    assert_eq!(answer["rulesForVersion"], "rules-for:v1");
+    assert_eq!(answer["rulesForVersion"], "rules-for:v2");
     assert_eq!(answer["rulesFile"], descriptor(&parse(text).unwrap()));
     assert_eq!(answer["limitations"].as_array().unwrap().len(), 4);
 }

@@ -98,7 +98,7 @@ impl CheckoutRuntime {
         let mut files = None;
         let core = if let Some(app) = &options.app {
             let assignment = (|| {
-                let config = crate::rules::load(Path::new(resources.store.workspace_root()))?;
+                let config = response.rules_bundle()?;
                 let core = self.architecture_core_for_read(
                     response,
                     pin,
@@ -225,7 +225,9 @@ impl CheckoutRuntime {
         resources.store.verify_root()?;
         let (response, catching_up) = self.evidence_response()?;
         let prepared = (|| {
-            let base = crate::rules_edit::load_base(root, &request.base_hash)?;
+            let base = crate::rules_edit::load_base(root, &request.base_hash, || {
+                response.head_manifests(&mut || Ok(()))
+            })?;
             let proposal = crate::rules_edit::propose(&base.config, request, check)?;
             Ok::<_, anyhow::Error>((base, proposal))
         })();
@@ -305,9 +307,7 @@ impl CheckoutRuntime {
         self.projected_response(check, hooks, max_bytes, |response, check| {
             options.validate()?;
             check()?;
-            let resources = self.resources()?;
-            let root = Path::new(resources.store.workspace_root());
-            let config = crate::rules::load(root)?;
+            let config = response.rules_bundle()?;
             use crate::architecture_core::ArchitectureSummary;
             let view = response.architecture_view_head(options, config.as_ref())?;
             let pin = match &view {
@@ -354,11 +354,10 @@ impl CheckoutRuntime {
             let (response, _) = self.evidence_response()?;
             let pin = response.selected_pin(pin)?;
             let current = pin == response.selected_pin(None)?;
-            let root = Path::new(resources.store.workspace_root());
             let config = if rules == ArchitectureRules::Unused {
                 None
             } else {
-                crate::rules::load(root)?
+                response.rules_bundle()?
             };
             response.finish((pin, current, config))
         })();
@@ -510,14 +509,12 @@ impl CheckoutRuntime {
         // mappings, none when it is missing or does not load. It takes a core of another file
         // whose mappings are the same; otherwise the current file's core, or one of none.
         let resources = self.resources()?;
-        let current = (!needs.rules).then(|| {
-            match crate::rules::load(Path::new(resources.store.workspace_root())) {
-                Ok(Some(config)) => (
-                    Some(config.content_hash.clone()),
-                    config.specifiers().to_vec(),
-                ),
-                _ => (None, Vec::new()),
-            }
+        let current = (!needs.rules).then(|| match response.rules_bundle() {
+            Ok(Some(config)) => (
+                Some(config.content_hash.clone()),
+                config.specifiers().to_vec(),
+            ),
+            _ => (None, Vec::new()),
         });
         let fits = |core: &crate::architecture_core::ArchitectureCore| {
             current

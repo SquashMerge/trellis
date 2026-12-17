@@ -525,6 +525,100 @@ async fn describe_and_check_list_a_nested_workspace_app() {
     session.finish();
 }
 
+/// #1569, slice 4: a nested app's own rules file. The check names its layers
+/// `<root>:<name>` and counts them under the nested app, `rules for` answers a nested path
+/// with its scope, and editing only the nested file at the same code pin changes the rules
+/// hash and the verdicts. An invalid nested file fails the check, located in that file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nested_rules_file_governs_its_app() {
+    let mut files = files();
+    files.push((
+        "drivers/probe/Cargo.toml",
+        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+    ));
+    files.push((
+        "drivers/probe/src/main.rs",
+        "mod io;\nfn main() { io::run(); }\n",
+    ));
+    files.push(("drivers/probe/src/io.rs", "pub fn run() {}\n"));
+    let nested = |entry: u32, io: u32| {
+        format!(
+            "version = 1\n[layers.entry]\norder = {entry}\npaths = [\"src/main.rs\"]\n\
+             [layers.io]\norder = {io}\npaths = [\"src/io.rs\"]\n"
+        )
+    };
+    let checkout = Checkout::publish(&files, Some(RULES), 15694).await;
+    let dir = checkout.identity.root.join("drivers/probe/.trellis");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("rules.toml"), nested(1, 2)).unwrap();
+    let mut session = checkout.session();
+    let probe = |check: &Value| {
+        check["data"]["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|app| app["name"] == "probe")
+            .cloned()
+            .unwrap()
+    };
+    let check = session.ask("trellis_rules_check", json!({"schemaVersion":1}), None);
+    let pair = check["data"]["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["target"]["path"] == "drivers/probe/src/main.rs")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        (
+            &pair["sourceLayer"],
+            &pair["destinationLayer"],
+            &pair["status"]
+        ),
+        (
+            &json!("drivers/probe:entry"),
+            &json!("drivers/probe:io"),
+            &json!("conforms")
+        )
+    );
+    assert_eq!(probe(&check)["counts"]["conforms"], 1, "{check}");
+    let before = check["data"]["rulesFile"]["contentHash"].clone();
+    let answer = session.ask(
+        "trellis_rules_for",
+        json!({"schemaVersion":1,"paths":["drivers/probe/src/io.rs"]}),
+        None,
+    );
+    let path = &answer["data"]["paths"][0];
+    assert_eq!(path["layer"]["name"], "drivers/probe:io");
+    assert_eq!(
+        (&path["scope"]["root"], &path["scope"]["rulesFile"]),
+        (
+            &json!("drivers/probe"),
+            &json!("drivers/probe/.trellis/rules.toml")
+        )
+    );
+    // The same code pin, an edited nested file: another rules hash, and the edit's verdict.
+    fs::write(dir.join("rules.toml"), nested(2, 1)).unwrap();
+    let edited = session.ask("trellis_rules_check", json!({"schemaVersion":1}), None);
+    assert_eq!(
+        edited["data"]["indexRevision"],
+        check["data"]["indexRevision"]
+    );
+    assert_ne!(edited["data"]["rulesFile"]["contentHash"], before);
+    assert_eq!(probe(&edited)["counts"]["deviates"], 1, "{edited}");
+    fs::write(dir.join("rules.toml"), "version = 2\n").unwrap();
+    let invalid = session.ask(
+        "trellis_rules_check",
+        json!({"schemaVersion":1}),
+        Some("invalid_rules"),
+    );
+    assert_eq!(
+        invalid["error"]["diagnostic"]["path"], "drivers/probe/.trellis/rules.toml",
+        "{invalid}"
+    );
+    session.finish();
+}
+
 /// #909: describe's `languages` leave out an app's files in authored hidden layers (here Java
 /// and Python fixtures), which still count in its `fileCount`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

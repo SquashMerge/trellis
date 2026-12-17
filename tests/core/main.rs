@@ -45,6 +45,7 @@ mod metrics_oracle;
 #[cfg(feature = "test-support")]
 mod metrics_ranked;
 mod metrics_store;
+mod nested_rules;
 mod pins;
 mod privacy;
 mod python_behavior;

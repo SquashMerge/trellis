@@ -14,6 +14,7 @@ use toml::Spanned;
 
 mod access;
 mod apps;
+mod bundle;
 mod centralize;
 mod declarations;
 mod dependency_declarations;
@@ -34,6 +35,7 @@ pub(crate) use apps::{
 };
 #[cfg(test)]
 use apps::{LayerMatcher, effective_apps, validate_apps};
+pub(crate) use bundle::{NestedFile, load_bundle, with_nested};
 pub(crate) use centralize::extract as extract_interfaces;
 #[cfg(test)]
 use declarations::evaluate_document;
@@ -452,6 +454,29 @@ pub struct Config {
     test_features: Vec<String>,
     /// The authored `[[specifiers]]` entries in written order (#1131).
     specifiers: Vec<crate::architecture_inputs::SpecifierMapping>,
+    /// How much of the one glob and selector budget (`PATTERN_LIMIT`) this file used; the
+    /// rules files of a bundle share it (#1569).
+    patterns: usize,
+    /// The rules bundle (#1569, slice 4): the root file's nested app files, as one capture
+    /// read them. Empty for a nested file, and for a root file read alone.
+    nested: bundle::Nested,
+}
+
+/// One layer of a rules bundle (#1569): the file that declares it, the nested file when that
+/// is not the root file, its local name there, and the layer.
+#[derive(Clone, Copy)]
+struct LayerRef<'a> {
+    file: &'a Config,
+    nested: Option<&'a NestedFile>,
+    local: &'a str,
+    layer: &'a Layer,
+}
+
+impl<'a> LayerRef<'a> {
+    /// The root of the nested app whose file declares the layer; `None` for the root file.
+    fn scope(&self) -> Option<&'a str> {
+        self.nested.map(|file| file.root.as_str())
+    }
 }
 
 /// Where a configured request wrapper reads its method (#855).
@@ -487,8 +512,70 @@ impl Config {
             || self.centralize.iter().any(|rule| rule.id == name)
     }
 
+    /// Every layer the rules files declare, by reported name: the root file's, then each
+    /// nested file's as `<root>:<name>` (#1569).
     pub(crate) fn layer_names(&self) -> impl Iterator<Item = &str> {
-        self.layers.keys().map(String::as_str)
+        self.layers
+            .keys()
+            .map(String::as_str)
+            .chain(self.nested.layers.keys().map(String::as_str))
+    }
+
+    /// The nested app files this bundle read (#1569, slice 4), in root order.
+    pub(crate) fn nested_files(&self) -> &[NestedFile] {
+        &self.nested.files
+    }
+
+    /// The rules file of the nested app at `root`, when the capture read one (#1569).
+    pub(crate) fn nested_file(&self, root: &str) -> Option<&NestedFile> {
+        self.nested
+            .looked_up
+            .get(root)
+            .copied()
+            .flatten()
+            .map(|at| &self.nested.files[at])
+    }
+
+    /// The layer whose reported name is `name`: the root file's, or a nested file's (#1569).
+    fn layer_of(&self, name: &str) -> Option<LayerRef<'_>> {
+        if let Some((local, layer)) = self.layers.get_key_value(name) {
+            return Some(LayerRef {
+                file: self,
+                nested: None,
+                local,
+                layer,
+            });
+        }
+        let (at, local) = self.nested.layers.get(name)?;
+        let nested = &self.nested.files[*at];
+        let (local, layer) = nested.config.layers.get_key_value(local.as_str())?;
+        Some(LayerRef {
+            file: &nested.config,
+            nested: Some(nested),
+            local,
+            layer,
+        })
+    }
+
+    /// How many layer patterns every rules file of the bundle declares: what assigning one
+    /// path can match.
+    pub(crate) fn pattern_count(&self) -> usize {
+        std::iter::once(self)
+            .chain(self.nested.files.iter().map(|file| &file.config))
+            .flat_map(|file| file.layers.values())
+            .map(|layer| layer.patterns.len())
+            .sum()
+    }
+
+    /// Every exception of the bundle: the root file's, then each nested file's, its paths
+    /// checkout-relative (#1569).
+    fn all_exceptions(&self) -> impl Iterator<Item = &Exception> {
+        self.exceptions.iter().chain(
+            self.nested
+                .files
+                .iter()
+                .flat_map(|file| file.config.exceptions.iter()),
+        )
     }
 
     /// Each authored rule's name, as [`Self::has_rule_name`] matches it.
@@ -537,9 +624,10 @@ impl Config {
         self.forbid_unassigned
     }
 
-    /// Authored `[[exceptions]]` entries, as the rules inventory lists them.
+    /// Authored `[[exceptions]]` entries of every rules file read, as the rules inventory
+    /// lists them.
     pub fn exception_count(&self) -> usize {
-        self.exceptions.len()
+        self.all_exceptions().count()
     }
 
     /// The authored request wrappers, in written order (#855).
@@ -557,9 +645,15 @@ impl Config {
         &self.specifiers
     }
 
-    /// How many `[apps.<name>]` tables the file authors (#794).
+    /// How many `[apps.<name>]` tables the rules files author (#794, #1569).
     pub(crate) fn authored_app_count(&self) -> usize {
         self.apps.len()
+            + self
+                .nested
+                .files
+                .iter()
+                .map(|file| file.config.apps.len())
+                .sum::<usize>()
     }
 
     /// The authored apps in name order, as inventory entries.
@@ -1024,6 +1118,9 @@ mod nested_workspace_tests;
 
 #[cfg(test)]
 mod nested_app_tests;
+
+#[cfg(test)]
+mod nested_rules_tests;
 
 #[cfg(test)]
 mod unassigned_tests;

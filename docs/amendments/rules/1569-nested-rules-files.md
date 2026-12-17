@@ -3,7 +3,7 @@
 - **Issue:** [#1569](https://github.com/SquashMerge/trellis/issues/1569)
 - **Owner ruling:** a nested app may carry its own `.trellis/rules.toml`, which gives it its own layers; without one it is its own single layer; Trellis's own nested apps should get rules files ([rulings of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7458955068), items 3 and 4); a nested rules file may contain whatever a rules file can contain, including apps, which then replace the one app per nested workspace; its layers are reported as `<root>:<name>` ([answers of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7459462392), items 2, 5 and 6)
 - **Date:** 2026-12-06
-- **Ratification:** proposed, for the owner's review with the [design note](../../design/1569-nested-workspace-apps.md), whose builder decisions 10 and 13 to 23 this text follows, and whose owner question 2 (rules with no root file) it answers as recommended; not built
+- **Ratification:** proposed, for the owner's review with the [design note](../../design/1569-nested-workspace-apps.md), whose builder decisions 10 and 13 to 23 this text follows, and whose owner question 2 (rules with no root file) it answers as recommended; built in part by #1569's slice 4, as [Slice 4](#slice-4) says
 - **Amends:** [One code snapshot, separately identified configuration](../../rules.md#one-code-snapshot-separately-identified-configuration), [Start with reviewed layers](../../rules.md#start-with-reviewed-layers), [Roles and constraints](../../rules.md#roles-and-constraints), [External package policy](../../rules.md#external-package-policy), [Reviewed exceptions, not count baselines](../../rules.md#reviewed-exceptions-not-count-baselines), [Amendment (#794): authored apps](../../rules.md#amendment-794-authored-apps), [Amendment (#855): interface wrappers](../../rules.md#amendment-855-interface-wrappers), [Amendment (#988): test features](../../rules.md#amendment-988-test-features), [Amendment (#1131): import specifier mappings and declared cross-app use](../../rules.md#amendment-1131-import-specifier-mappings-and-declared-cross-app-use), [Exceptions (#1266)](1266-access-rules.md#exceptions), [Scope (#1267)](1267-unassigned-forbid.md#scope), [Exceptions (#1268)](1268-non-production-layers.md#exceptions)
 
 A [nested app](1569-nested-workspace-apps.md) with no rules file is one implicit layer.
@@ -171,6 +171,24 @@ These two shape changes change the catalog text, so the implementing change take
 free `toolVersion` at the time it lands; no number is fixed here. It amends the MCP
 contract with the two shapes and the `tools/list` frames it measures against the
 then-current catalog, which must stay inside the existing budget.
+
+## Slice 4
+
+Slice 4 builds the bundle, its identity, errors and bounds, and of the grammar the keys that
+assign and judge layers: `version`, `[layers]` (`paths`, `order`, `shared`, `display`, `app`,
+`apps`), `[layer_policy]`, `[apps]` with `roots` and `may_use`, and `$layers` exceptions.
+A nested file that writes any other key is a located error in that file that names slice 5,
+never ignored: `[external_policy] deny`, a layer's `external` or `production = false`,
+`[roles]`, `[[rules]]`, `[[access_rules]]`, `[[centralize]]`, `[interfaces] wrappers`,
+`test_features` and `[[specifiers]]`. A layer's `production = false` is among them because
+`$non_production` is an access rule, which crosses scopes and is evaluated with the access
+rules.
+
+Each read captures the bundle against the head's retained `Cargo.toml` files. A revision a
+read evaluates beside the head (the base of a rules diff) decides its nested apps from its
+own manifests with the files the capture read; a nested app that only such a revision has
+keeps its implicit layer, and nothing is read again. A proposed root file (a `patch` of it,
+or a rules edit) is read with the nested files of the bundle it changes.
 
 ## Not in this amendment
 

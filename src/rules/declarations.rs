@@ -252,7 +252,7 @@ pub(super) fn evaluate_document(
 /// unassigned files and the module's stored role is not test. It deviates; evaluation reports
 /// it only when no layer assigns the file. Its target is the file module and its evidence the
 /// module's own declaration, as a declaration rule's is.
-fn unassigned_row(
+pub(super) fn unassigned_row(
     config: &Config,
     doc: &crate::references::DocumentInput,
 ) -> Result<Option<Value>> {

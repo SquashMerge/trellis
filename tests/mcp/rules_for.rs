@@ -67,7 +67,7 @@ async fn rules_for_answers_existing_and_new_paths_and_typed_failures() {
     assert_eq!(answer["partial"], false);
     assert_eq!(answer["warnings"], json!([]));
     let data = &answer["data"];
-    assert_eq!(data["rulesForVersion"], "rules-for:v1");
+    assert_eq!(data["rulesForVersion"], "rules-for:v2");
     assert_eq!(data["rulesFile"]["path"], ".trellis/rules.toml");
     let paths = data["paths"].as_array().unwrap();
     let field = |key: &str| -> Vec<Value> { paths.iter().map(|row| row[key].clone()).collect() };

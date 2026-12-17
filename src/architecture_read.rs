@@ -660,9 +660,13 @@ impl EvidenceResponse {
         strict: bool,
     ) -> Result<ArchitectureConfiguration> {
         let pin = self.selected_pin(None)?;
-        let config = match crate::rules::load(Path::new(self.store.workspace_root())) {
+        // #1569, slice 4: a lenient read keeps the root file when a nested file does not
+        // load; nothing of a nested file serves a references read yet.
+        let config = match self.rules_bundle() {
             Ok(config) => config,
-            Err(_) if !strict => None,
+            Err(_) if !strict => {
+                crate::rules::load(Path::new(self.store.workspace_root())).unwrap_or(None)
+            }
             Err(error) => return Err(error),
         };
         Ok(ArchitectureConfiguration { pin, config })
@@ -811,8 +815,7 @@ impl EvidenceResponse {
             })
             .context("invalid_request: paths")?;
         check()?;
-        let config = crate::rules::load(Path::new(self.store.workspace_root()))?
-            .context("rules_not_found")?;
+        let config = self.rules_bundle()?.context("rules_not_found")?;
         self.governance_at(&config, &paths, check)
     }
 
@@ -875,7 +878,7 @@ impl EvidenceResponse {
         let config = if kind == "references" && !parsed.apps() {
             None
         } else {
-            crate::rules::load(Path::new(self.store.workspace_root()))?
+            self.rules_bundle()?
         };
         if matches!(kind, "check" | "explain" | "diff") && config.is_none() {
             anyhow::bail!("rules_not_found");
@@ -1813,7 +1816,7 @@ impl EvidenceResponse {
     ) -> Result<serde_json::Value> {
         options.validate()?;
         check()?;
-        let config = crate::rules::load(Path::new(self.store.workspace_root()))?;
+        let config = self.rules_bundle()?;
         let view = self.architecture_view_head(options, config.as_ref())?;
         let pin = match &view {
             ArchitectureView::Ready { pin, .. } => *pin,
@@ -2159,7 +2162,8 @@ impl EvidenceResponse {
         &self,
         query: &crate::architecture_details::Query,
     ) -> Result<crate::rules::Config> {
-        let config = crate::rules::load(Path::new(self.store.workspace_root()))?
+        let config = self
+            .rules_bundle()?
             .context("rules_conflict: rules file missing")?;
         ensure!(
             config.content_hash == query.rules_hash,
@@ -2244,7 +2248,8 @@ impl EvidenceResponse {
 
     pub(crate) fn rules_edit_inventory(&self, pin: IndexPin) -> Result<serde_json::Value> {
         self.selected(Some(pin))?;
-        let config = crate::rules::load(Path::new(self.store.workspace_root()))?
+        let config = self
+            .rules_bundle()?
             .context("not_found: rules file missing")?;
         crate::rules_edit::inventory(&config, pin)
     }

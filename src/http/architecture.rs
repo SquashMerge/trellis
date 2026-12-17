@@ -617,7 +617,7 @@ impl DaemonState {
         let Ok(head) = self.store.index_baseline() else {
             return;
         };
-        let loaded = crate::rules::load(std::path::Path::new(self.store.workspace_root()));
+        let loaded = self.store.rules_bundle();
         let observed_rules = loaded
             .as_ref()
             .ok()
@@ -1063,7 +1063,7 @@ impl DaemonState {
         // it, so a core of this revision is enough, unless that core resolved references through
         // specifier mappings (#1131): a file that does not load maps nothing, so the owner then
         // builds the core of no file.
-        let loaded = crate::rules::load(std::path::Path::new(self.store.workspace_root()));
+        let loaded = response.rules_bundle();
         let unreadable = loaded.is_err();
         let config = loaded.ok().flatten();
         let specifiers = config
@@ -1487,16 +1487,18 @@ impl DaemonState {
         let selected = self
             .store
             .evidence_response_daemon_local()
-            .and_then(|response| response.selected_pin(None));
+            .and_then(|response| {
+                let rules = response.rules_bundle();
+                Ok((response.selected_pin(None)?, rules))
+            });
         drop(lease);
-        let selected = selected.map_err(|error| {
+        let (selected, loaded) = selected.map_err(|error| {
             if contention(&error) {
                 error
             } else {
                 error.context("cancelled: architecture head not admitted")
             }
         })?;
-        let loaded = crate::rules::load(std::path::Path::new(self.store.workspace_root()));
         let current = loaded.ok().flatten().map(|config| config.content_hash);
         // An observation ends the episode even when this operation cannot publish.
         // In particular, a later return to A must not resurrect its pre-B base.
@@ -1681,14 +1683,14 @@ impl DaemonState {
         self.background_lease().is_some_and(|_lease| {
             self.store
                 .evidence_response_daemon_local()
-                .and_then(|fresh| fresh.selected_pin(None))
-                .is_ok_and(|head| {
+                .and_then(|fresh| Ok((fresh.selected_pin(None)?, fresh)))
+                .is_ok_and(|(head, fresh)| {
                     if head.index_generation != pin.index_generation {
-                        let rules =
-                            crate::rules::load(std::path::Path::new(self.store.workspace_root()))
-                                .ok()
-                                .flatten()
-                                .map(|config| config.content_hash);
+                        let rules = fresh
+                            .rules_bundle()
+                            .ok()
+                            .flatten()
+                            .map(|config| config.content_hash);
                         self.architecture
                             .0
                             .state

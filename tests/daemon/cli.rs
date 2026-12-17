@@ -5147,7 +5147,7 @@ fn rules_for_answers_paths_before_an_edit() {
     let (output, answer) = rules_for(&["src/low.rs", "src/low_next.rs"]);
     crate::child::assert_cli_success(&output, "rules for");
     let payload = &answer["payload"];
-    assert_eq!(payload["rulesForVersion"], "rules-for:v1");
+    assert_eq!(payload["rulesForVersion"], "rules-for:v2");
     assert_eq!(
         payload["indexRevision"],
         indexed["publishedRevision"]["indexRevision"]

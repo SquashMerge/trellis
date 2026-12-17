@@ -640,6 +640,20 @@ pub(crate) fn valid_path(path: &str) -> bool {
 /// check` parses it, or `None` when the patch leaves it alone. Removing or renaming it is
 /// not supported; adding it where it exists is `patch_conflict`.
 pub(crate) fn proposed_rules(patch: &Patch, live: &super::Config) -> Result<Option<super::Config>> {
+    // #1569, slice 4: a nested app's own rules file is not yet applied in memory, so a patch
+    // that touches one is refused, alone or mixed with source hunks; never ignored.
+    for change in patch.changes() {
+        let nested = change
+            .path
+            .strip_suffix(super::RULES_PATH)
+            .and_then(|dir| dir.strip_suffix('/'))
+            .is_some_and(|dir| live.nested_scope_of(&format!("{dir}/-")) == Some(dir));
+        ensure!(
+            !nested,
+            "invalid_request: proposal_unsupported: a patch may not change a nested app's rules file ({}) yet",
+            change.path
+        );
+    }
     let path = super::RULES_PATH;
     let Some(change) = patch
         .changes()
@@ -662,20 +676,23 @@ pub(crate) fn proposed_rules(patch: &Patch, live: &super::Config) -> Result<Opti
             format!("rules file is larger than {} bytes", super::CONFIG_BYTES),
         ));
     }
-    super::parse(&text).map(Some).map_err(|error| {
-        // The diagnostic keeps its typed kind and coordinates; its message is the server's,
-        // since a parser's message can quote the patch's text.
-        match error.downcast::<super::RuleError>() {
-            Ok(mut rule) => {
-                rule.message = format!(
-                    "the proposed rules file is invalid here ({}); its text is not repeated",
-                    rule.kind
-                );
-                rule.into()
+    super::parse(&text)
+        .and_then(|proposed| proposed.with_nested_of(live))
+        .map(Some)
+        .map_err(|error| {
+            // The diagnostic keeps its typed kind and coordinates; its message is the server's,
+            // since a parser's message can quote the patch's text.
+            match error.downcast::<super::RuleError>() {
+                Ok(mut rule) => {
+                    rule.message = format!(
+                        "the proposed rules file is invalid here ({}); its text is not repeated",
+                        rule.kind
+                    );
+                    rule.into()
+                }
+                Err(error) => error,
             }
-            Err(error) => error,
-        }
-    })
+        })
 }
 
 #[cfg(test)]
