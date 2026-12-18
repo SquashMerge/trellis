@@ -906,25 +906,45 @@ fn producer_doctor(args: &ProducerDoctorArgs) -> Result<()> {
 }
 
 /// The major version `bash --version` reports for the `bash` at `bash`, for doctor's Maven
-/// check (#1755, owner ruling 2026-12-18). It runs with an empty environment and no input, and
-/// within a bound: one that does not exit in time, or prints no version, gives `None`.
+/// check (#1755, owner ruling 2026-12-18). It runs with an empty environment and no input, in a
+/// process group of its own, and one deadline bounds reading its output and its exit. Output
+/// still open at the deadline (a descendant can hold the pipe after the shell exits) kills the
+/// group; the reader thread is abandoned. Only a successful exit with a version gives one.
 fn bash_major_version(bash: &std::path::Path) -> Option<u32> {
     use std::io::Read;
-    const BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+    const BOUND: Duration = Duration::from_secs(5);
+    let deadline = Instant::now() + BOUND;
     let mut child = std::process::Command::new(bash)
         .arg("--version")
         .env_clear()
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
+        .process_group(0)
         .spawn()
         .ok()?;
-    let started = std::time::Instant::now();
+    let stdout = child.stdout.take();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let read = stdout.map(|out| out.take(4096).read_to_string(&mut text));
+        let _ = send.send(matches!(read, Some(Ok(_))).then_some(text));
+    });
+    let Ok(text) = receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+        // The leader is not reaped yet, so its group ID still names only the probe's group.
+        if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        }
+        let _ = child.wait();
+        return None;
+    };
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() < BOUND => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
             }
             _ => break None,
         }
@@ -932,16 +952,11 @@ fn bash_major_version(bash: &std::path::Path) -> Option<u32> {
     if status.is_none() {
         let _ = child.kill();
         let _ = child.wait();
-        return None;
     }
-    let mut text = String::new();
-    child
-        .stdout
-        .take()?
-        .take(4096)
-        .read_to_string(&mut text)
-        .ok()?;
-    trellis::producer::doctor::bash_major(&text)
+    status
+        .filter(std::process::ExitStatus::success)
+        .and(text)
+        .and_then(|text| trellis::producer::doctor::bash_major(&text))
 }
 
 /// `producer install` (#880): the only caller of the pinned install.

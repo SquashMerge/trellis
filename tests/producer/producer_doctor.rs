@@ -927,8 +927,23 @@ fn maven_warning_is_suppressed_by_the_workaround_or_a_newer_bash() {
         fs::write(&config, option).unwrap();
         assert_eq!(build_warning(&host), Value::Null, "{option}");
     }
+    // A commented-out key, or an unrelated property that mentions one, configures nothing.
+    for option in [
+        "-T 1C\n",
+        "# -Dmaven.compiler.maxmem=1024m\n",
+        "-Dfoo=meminitial -Dbar=maven.compiler.maxmem\n",
+        "-Dmaven.compiler.maxmem=\n",
+    ] {
+        fs::write(&config, option).unwrap();
+        assert_eq!(
+            build_warning(&host)["code"],
+            "scip_java_bash_unsupported",
+            "{option}"
+        );
+    }
+    fs::write(&config, "-T 1C\n-D maven.compiler.maxmem=1g\n").unwrap();
+    assert_eq!(build_warning(&host), Value::Null);
     fs::write(&config, "-T 1C\n").unwrap();
-    assert_eq!(build_warning(&host)["code"], "scip_java_bash_unsupported");
     fake_bash(&host.bin(), "5.2.37");
     assert_eq!(build_warning(&host), Value::Null);
 }
@@ -941,5 +956,65 @@ fn gradle_gets_no_bash_warning() {
     write_exe(&host.bin().join("gradle"), b"#!/bin/sh\n");
     write_exe(&host.bin().join("mvn"), b"#!/bin/sh\n");
     fake_bash(&host.bin(), "3.2.57");
+    assert_eq!(build_warning(&host), Value::Null);
+}
+
+/// #1755: `.mvn/maven.config` holds whitespace-separated Maven arguments, with `#` comment
+/// lines; only a defined `maven.compiler.maxmem` or `meminitial` with a value counts.
+#[test]
+fn maven_config_workaround_needs_a_defined_compiler_memory_key() {
+    for (config, set) in [
+        ("-Dmaven.compiler.maxmem=1024m", true),
+        ("-T 1C\n  -Dmaven.compiler.meminitial=64m -B", true),
+        ("-D maven.compiler.maxmem=1g", true),
+        ("--define maven.compiler.meminitial=64m", true),
+        ("--define=maven.compiler.maxmem=2g", true),
+        ("", false),
+        ("# -Dmaven.compiler.maxmem=1024m", false),
+        ("  # -Dmaven.compiler.meminitial=64m", false),
+        ("-Dfoo=meminitial", false),
+        ("-Dfoo=maven.compiler.maxmem", false),
+        ("-Dmaven.compiler.maxmem=", false),
+        ("-Dmaven.compiler.maxmem", false),
+        ("maven.compiler.maxmem=1g", false),
+        ("-Dmaven.compiler.maxmemory=1g", false),
+        ("-D", false),
+    ] {
+        assert_eq!(
+            doctor::maven_config_sets_compiler_memory(config),
+            set,
+            "{config:?}"
+        );
+    }
+}
+
+/// #1755: one deadline bounds the bash probe's output as well as its exit. A wrapper that
+/// prints a version and exits 0, but leaves a descendant holding its stdout, never reaches end
+/// of output: the probe kills its process group at the deadline, reports no version, and
+/// doctor gives no warning, where an unbounded read would wait out the 120-second descendant
+/// and then warn.
+#[test]
+fn a_probe_whose_descendant_holds_stdout_is_bounded_and_unknown() {
+    let host = Host::new(&["pom.xml", "src/main/java/A.java"]);
+    host.jdk();
+    write_exe(&host.bin().join("mvn"), b"#!/bin/sh\n");
+    write_exe(
+        &host.bin().join("bash"),
+        b"#!/bin/sh\n/bin/sleep 120 &\necho 'GNU bash, version 3.2.57(1)-release (fake)'\n",
+    );
+    // Unbounded, the probe would read to end of output, find bash 3 and warn.
+    assert_eq!(build_warning(&host), Value::Null);
+}
+
+/// #1755: a bash whose `--version` exits unsuccessfully has no known version, so no warning.
+#[test]
+fn a_failing_version_probe_gives_no_warning() {
+    let host = Host::new(&["pom.xml", "src/main/java/A.java"]);
+    host.jdk();
+    write_exe(&host.bin().join("mvn"), b"#!/bin/sh\n");
+    write_exe(
+        &host.bin().join("bash"),
+        b"#!/bin/sh\necho 'GNU bash, version 3.2.57(1)-release (fake)'\nexit 2\n",
+    );
     assert_eq!(build_warning(&host), Value::Null);
 }
