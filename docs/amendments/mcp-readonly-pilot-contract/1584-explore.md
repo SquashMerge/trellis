@@ -190,6 +190,7 @@ boundElsewhereOmitted?:UInt}`; `OutgoingMeta={externalOmitted?:UInt}`, with inhe
 ReferenceHeader is existing file-mode references.data minus modules/externalPackages/
 production/tests/unresolved/groups/page.
 `ReferenceMeta={out:ReferenceHeader|null,in:ReferenceHeader|null,users:ReferenceHeader|null}`.
+*Amended by [#1688: file-level references report their own completeness](1688-reference-completeness.md#labels).*
 CheckHeader is rules_check.data minus instances/testOnly/unassigned/externalPackages/
 semanticBases/rulesFile/page.
 `RulesMeta={rulesFile:existing descriptor|null,check:CheckHeader|null,semanticBases:SemanticBasisEntry[]}`.

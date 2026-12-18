@@ -280,17 +280,26 @@ export function expectedGraph(loaded, records, checked, request) {
     hints: [...hints].sort(bytes),
   };
   const evidence = selectGraphEvidence(loaded, records, checked, draft);
+  if (evidence.unmeasuredNative)
+    fail(
+      "GRAPH.COVERAGE",
+      "coverage",
+      "unmeasured native source needs the #1687 source probe, which this checker does not model",
+    );
   return {
     ok: true,
     result: {
       ...draft,
       coverage: evidence.coverage,
       provenance: evidence.provenance,
+      // #1687: an external boundary is a proven site; the checker's gap set is empty.
       partial:
         truncated ||
         omitted.filtered > 0 ||
-        evidence.selectedCoverageIncomplete ||
-        edges.some((edge) => edge.visit === "boundary"),
+        edges.some(
+          (edge) =>
+            edge.visit === "boundary" && edge.boundaryReason !== "external",
+        ),
       truncated,
     },
   };

@@ -1028,6 +1028,82 @@ fn architecture_incremental_changed_sets_and_ordered_gates() {
     );
 }
 
+/// #1681: an added private `use` changes the Rust catalog digest, yet no clean source
+/// resolves differently, so the build stays incremental and equals a full build.
+#[test]
+fn an_added_import_builds_incrementally_and_equals_a_full_build() {
+    let (_state, root, store) = incremental_checkout();
+    let config = crate::rules::parse(RULES).unwrap();
+    let base = store
+        .architecture_build_for_tests(None, Some(&config))
+        .unwrap();
+    write(
+        root.path(),
+        "crates/alpha/src/main.rs",
+        &format!("#[allow(unused_imports)]\nuse std::collections::HashSet as Set;\n{SERVER}"),
+    );
+    publish(&store, root.path());
+    let built = store
+        .architecture_build_on_bases_for_tests(&[&base.core], Some(&config))
+        .unwrap();
+    let ArchitectureBuildPath::Incremental { dirty, .. } = &built.path else {
+        panic!("expected incremental: {:?}", built.path)
+    };
+    let paths: Vec<_> = dirty.iter().map(|key| key.path.as_str()).collect();
+    assert_eq!(paths, ["crates/alpha/src/main.rs"]);
+    let candidate = built.core.canonical().unwrap();
+    assert_ne!(
+        candidate["dependencies"]["rustCatalog"],
+        base.core.canonical().unwrap()["dependencies"]["rustCatalog"],
+        "the import changes the Rust catalog"
+    );
+    let oracle = core(&store).canonical().unwrap();
+    assert_eq!(first_difference(&candidate, &oracle), None);
+}
+
+/// #1681: when a changed Rust catalog makes a clean source resolve to another target, its
+/// kept references are stale: the incremental build fails and the full build answers.
+#[test]
+fn a_clean_source_that_resolves_differently_is_never_reused() {
+    let (_state, root, store) = incremental_checkout();
+    let main = "mod one;\nmod two;\nmod util;\nfn main() { util::w(); }\n";
+    write(root.path(), "crates/alpha/src/main.rs", main);
+    write(root.path(), "crates/alpha/src/one.rs", "pub fn w() {}\n");
+    write(root.path(), "crates/alpha/src/two.rs", "pub fn w() {}\n");
+    write(
+        root.path(),
+        "crates/alpha/src/util.rs",
+        "pub use crate::one::w;\n",
+    );
+    publish(&store, root.path());
+    let base = store.architecture_build_for_tests(None, None).unwrap();
+    // The same length and declarations: only what `util::w` names changes.
+    write(
+        root.path(),
+        "crates/alpha/src/util.rs",
+        "pub use crate::two::w;\n",
+    );
+    publish(&store, root.path());
+    let built = store
+        .architecture_build_for_tests(Some(&base.core), None)
+        .unwrap();
+    assert_eq!(
+        built.path,
+        ArchitectureBuildPath::Full(FullReason::IncrementalFailure)
+    );
+    let full = store.architecture_build_for_tests(None, None).unwrap();
+    let candidate = built.core.canonical().unwrap();
+    assert_eq!(
+        first_difference(&candidate, &full.core.canonical().unwrap()),
+        None
+    );
+    assert_ne!(
+        candidate["references"],
+        base.core.canonical().unwrap()["references"],
+        "main.rs now reaches two.rs"
+    );
+}
+
 #[test]
 fn architecture_incremental_catalog_gate_and_margin() {
     let (_state, root, store) = incremental_checkout();
@@ -1037,9 +1113,16 @@ fn architecture_incremental_catalog_gate_and_margin() {
     let changed = store
         .architecture_build_for_tests(Some(&base.core), None)
         .unwrap();
+    // #1681: the rename changes the Rust catalog, and no clean source resolves differently.
+    let ArchitectureBuildPath::Incremental { dirty, .. } = &changed.path else {
+        panic!("expected incremental: {:?}", changed.path)
+    };
     assert_eq!(
-        changed.path,
-        ArchitectureBuildPath::Full(FullReason::RustCatalogChanged)
+        dirty
+            .iter()
+            .map(|key| key.path.as_str())
+            .collect::<Vec<_>>(),
+        ["idle.rs"]
     );
     assert_eq!(
         changed.core.canonical().unwrap(),
