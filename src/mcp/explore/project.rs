@@ -162,6 +162,33 @@ pub(super) fn structural_labels(semantic: bool) -> Value {
     labels
 }
 
+/// #1688: a references section's labels: each direction's own, from its header's
+/// completeness, combined under the section rules.
+fn reference_labels(meta: &Value, semantic: bool) -> Result<Value> {
+    let mut combined: Option<Value> = None;
+    for direction in ["out", "in"] {
+        let header = &meta["references"][direction];
+        if header.get("completeness").is_none() {
+            continue;
+        }
+        let envelope = architecture::envelope_with(&Value::Null, header.clone(), semantic);
+        let mut labels = header_labels(&envelope);
+        labels["semanticStatus"] = json!([]);
+        combined = Some(match combined {
+            Some(first) => label_union(&first, &labels)?,
+            None => labels,
+        });
+    }
+    Ok(combined.unwrap_or_else(|| structural_labels(semantic)))
+}
+
+fn header_labels(envelope: &Value) -> Value {
+    header(
+        envelope,
+        &["schemaVersion", "requestId", "evidenceBasis", "data"],
+    )
+}
+
 fn native_meta(data: &Value, incoming: bool) -> Value {
     let mut direction = if incoming {
         json!({"match":data["match"],"scopeCoverage":data["scopeCoverage"],
@@ -274,7 +301,7 @@ impl Section {
                         .as_u64()
                         .is_some_and(|count| count > 0)
                 });
-                meta["labels"] = structural_labels(semantic);
+                meta["labels"] = reference_labels(&meta, semantic)?;
                 rows
             }
             Rows::Source(source) => {

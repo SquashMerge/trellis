@@ -8866,6 +8866,22 @@ pub(crate) fn published_inactive_checkout(
     trellis::store::topology::WorkspaceIdentity,
     trellis::store::topology::TopologyRoots,
 ) {
+    let files: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(path, text)| (*path, text.as_bytes()))
+        .collect();
+    published_inactive_checkout_bytes(temp, &files)
+}
+
+/// [`published_inactive_checkout`] of files given as bytes, such as a source that is not
+/// UTF-8 (#1688).
+pub(crate) fn published_inactive_checkout_bytes(
+    temp: &std::path::Path,
+    files: &[(&str, &[u8])],
+) -> (
+    trellis::store::topology::WorkspaceIdentity,
+    trellis::store::topology::TopologyRoots,
+) {
     use trellis::store::{
         Store,
         topology::{TopologyRoots, WorkspaceIdentity},

@@ -208,6 +208,7 @@ fn trellis_layout_detects_daemon_herdr_mod_and_web_apps() {
         [
             "drivers/pyrefly/src/main.rs",
             "tests/fixtures/resident-ra/build-inputs/app/src/main.rs",
+            "tests/fixtures/resident-ra/expansions/app/src/main.rs",
             "tests/fixtures/scip-rust-analyzer-packages/workspace/crates/beta/src/main.rs",
         ]
     );

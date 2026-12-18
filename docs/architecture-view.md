@@ -1049,6 +1049,7 @@ Rust source is resolved again without its syntax tree: the one tree read of its 
 which of a private glob's names its scope spells (#986), is recorded in its charge plan and
 reused for the same number of names, which the unchanged catalog digest guarantees; anything
 else is an incremental failure, retried in full.
+*Amended by [#1681: a changed Rust catalog builds incrementally when every clean source resolves as before](amendments/architecture-view/1681-rust-catalog-change-incremental.md).*
 
 Interface extraction is kept per extractor (#1315): the Rust route and `reqwest` extractors,
 the JavaScript/TypeScript extractor (routes and calls), and the Python and Java extractors each
@@ -1126,6 +1127,7 @@ incrementally. Manifest provenance-only changes do not trigger the manifest gate
 JavaScript/TypeScript digest likewise leaves out its package descriptors' native revision and
 dependency hash. Each digest normalizes positions to per-document ranks while preserving
 coincident positions and all resolution-semantic fields.
+*Amended by [#1681: a changed Rust catalog builds incrementally when every clean source resolves as before](amendments/architecture-view/1681-rust-catalog-change-incremental.md).*
 
 A semantic import changes stable producer or raw-selection identity and therefore builds in
 full. A native N→semantic S catch-up preserves the raw selection and the native revision, and is

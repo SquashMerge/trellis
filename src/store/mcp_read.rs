@@ -565,6 +565,22 @@ impl EvidenceResponse {
         Ok(())
     }
 
+    /// #1688: the documents of a file-level references answer whose uncovered source could
+    /// hold another of its sites, at the answer's own pin.
+    pub(crate) fn architecture_reference_gaps(
+        &self,
+        pin: IndexPin,
+        documents: &[DocumentKey],
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<super::unmeasured::ReferenceGaps> {
+        if documents.is_empty() {
+            return Ok(Default::default());
+        }
+        let selected = self.selected(Some(pin))?;
+        let producers = reference_producers(&self.db, &selected, None)?;
+        self.mcp_reference_scope_gaps(&selected, &producers, documents, check)
+    }
+
     /// Captured display context, loaded once per referenced document by the merge, not once
     /// per site. The shared architecture core continues to own structural resolution.
     pub(crate) fn architecture_reference_document(
