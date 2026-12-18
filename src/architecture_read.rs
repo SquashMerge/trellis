@@ -69,7 +69,9 @@ impl ArchitectureConfiguration {
     }
 
     pub fn text(&self) -> Option<&str> {
-        self.config.as_ref().map(|config| config.text.as_str())
+        self.config
+            .as_ref()
+            .and_then(crate::rules::Config::root_text)
     }
 
     pub(crate) fn has_rule_name(&self, name: &str) -> bool {
@@ -516,34 +518,53 @@ impl ArchitectureContext {
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<(serde_json::Value, serde_json::Value)> {
         let selected = sources.intersection(members).cloned().collect();
+        let out = self.display_direction(response, &selected, None, sample_limit, check)?;
+        let incoming = self.display_users(response, sources, members, sample_limit, check)?;
+        Ok((out, incoming))
+    }
+
+    /// Only the inbound half of [`Self::display_references`]: an observed-users section
+    /// needs no outbound read (#1743).
+    pub fn display_users(
+        &self,
+        response: &EvidenceResponse,
+        sources: &BTreeSet<String>,
+        members: &BTreeSet<String>,
+        sample_limit: usize,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<serde_json::Value> {
+        self.display_direction(response, sources, Some(members), sample_limit, check)
+    }
+
+    fn display_direction(
+        &self,
+        response: &EvidenceResponse,
+        files: &BTreeSet<String>,
+        destinations: Option<&BTreeSet<String>>,
+        sample_limit: usize,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<serde_json::Value> {
         let test_features = self
             .configuration
             .config
             .as_ref()
             .map_or(&[][..], crate::rules::Config::test_features);
-        let mut selection = crate::references::DisplaySelection {
+        let selection = crate::references::DisplaySelection {
             paths: &[],
             prefix: None,
-            files: Some(&selected),
-            destinations: None,
+            files: Some(files),
+            destinations,
             test_features,
             sample_limit,
             checkout_partial_files: true,
             completeness: true,
         };
-        let mut out = self
+        let mut data = self
             .core
             .display_references(response, &selection, check)?
             .data;
-        selection.files = Some(sources);
-        selection.destinations = Some(members);
-        let mut incoming = self
-            .core
-            .display_references(response, &selection, check)?
-            .data;
-        out["groupBy"] = serde_json::json!("file");
-        incoming["groupBy"] = serde_json::json!("file");
-        Ok((out, incoming))
+        data["groupBy"] = serde_json::json!("file");
+        Ok(data)
     }
 
     /// The authoritative checker, with exact source selection and whole-checkout
@@ -661,10 +682,13 @@ impl EvidenceResponse {
         strict: bool,
     ) -> Result<ArchitectureConfiguration> {
         let pin = self.selected_pin(None)?;
-        let config = match crate::rules::load(Path::new(self.store.workspace_root())) {
-            Ok(config) => config,
-            Err(_) if !strict => None,
-            Err(error) => return Err(error),
+        // #1569, slice 4: a lenient read keeps the root file when only a nested file does
+        // not load, from the same capture; nothing of a nested file serves a references read
+        // yet.
+        let config = if strict {
+            self.rules_bundle_at(Some(pin))?
+        } else {
+            self.rules_lenient_at(Some(pin))
         };
         Ok(ArchitectureConfiguration { pin, config })
     }
@@ -815,8 +839,7 @@ impl EvidenceResponse {
             })
             .context("invalid_request: paths")?;
         check()?;
-        let config = crate::rules::load(Path::new(self.store.workspace_root()))?
-            .context("rules_not_found")?;
+        let config = self.rules_bundle_at(None)?.context("rules_not_found")?;
         self.governance_at(&config, &paths, check)
     }
 
@@ -876,10 +899,11 @@ impl EvidenceResponse {
         kind: &str,
         parsed: &ArchitectureArguments,
     ) -> Result<Option<crate::rules::Config>> {
+        // #1569: the nested apps are those of the revision the operation reads.
         let config = if kind == "references" && !parsed.apps() {
             None
         } else {
-            crate::rules::load(Path::new(self.store.workspace_root()))?
+            self.rules_bundle_at(parsed.pin())?
         };
         if matches!(kind, "check" | "explain" | "diff") && config.is_none() {
             anyhow::bail!("rules_not_found");
@@ -888,23 +912,25 @@ impl EvidenceResponse {
     }
 
     /// A rules diff (#1373): the production instances of `base` and `head`, two cores of the
-    /// same rules file, each evaluated as `rules check` evaluates it, then compared.
+    /// same rules file, each evaluated as `rules check` evaluates it, then compared. Each
+    /// side's bundle decides its nested apps from its own revision (#1569): `configs` is the
+    /// base's, then the head's.
     pub(crate) fn rules_diff_at(
         &self,
         parsed: &ArchitectureArguments,
-        config: &crate::rules::Config,
+        configs: (&crate::rules::Config, &crate::rules::Config),
         base: &ArchitectureCore,
         head: &ArchitectureCore,
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<serde_json::Value> {
-        let side = |core| DiffInput {
+        let side = |config, core| DiffInput {
             response: self,
             config,
             core,
             workspace: None,
             explain: true,
         };
-        Self::rules_diff_of(parsed, side(base), side(head), check)
+        Self::rules_diff_of(parsed, side(configs.0, base), side(configs.1, head), check)
     }
 
     /// The arguments a rules diff evaluates the side at `pin` with: `parsed`'s, at that pin,
@@ -1639,7 +1665,12 @@ impl EvidenceResponse {
         };
         let rows = if kind == "references" {
             let keep = display.source_filter(check)?;
-            self.architecture_producer_references(snapshot.pin, keep, check)?
+            self.architecture_producer_references(
+                snapshot.pin,
+                display.reference_paths(),
+                keep,
+                check,
+            )?
         } else {
             Vec::new()
         };
@@ -1787,8 +1818,11 @@ impl EvidenceResponse {
         let mut payload = match kind {
             "references" => references.data,
             "prompt" => serde_json::json!({
-                "rulesText": config.map(|config| &config.text),
-                "rulesFile": config.map(crate::rules::descriptor),
+                // #1569: a checkout with only nested apps' own files has no root file to show.
+                "rulesText": config.and_then(crate::rules::Config::root_text),
+                "rulesFile": config
+                    .filter(|config| config.root_text().is_some())
+                    .map(crate::rules::descriptor),
                 "references": references.data,
             }),
             "check" | "explain" => {
@@ -1829,7 +1863,7 @@ impl EvidenceResponse {
     ) -> Result<serde_json::Value> {
         options.validate()?;
         check()?;
-        let config = crate::rules::load(Path::new(self.store.workspace_root()))?;
+        let config = self.rules_bundle_at(options.pin)?;
         let view = self.architecture_view_head(options, config.as_ref())?;
         let pin = match &view {
             ArchitectureView::Ready { pin, .. } => *pin,
@@ -2175,7 +2209,8 @@ impl EvidenceResponse {
         &self,
         query: &crate::architecture_details::Query,
     ) -> Result<crate::rules::Config> {
-        let config = crate::rules::load(Path::new(self.store.workspace_root()))?
+        let config = self
+            .rules_bundle_at(Some(query.pin))?
             .context("rules_conflict: rules file missing")?;
         ensure!(
             config.content_hash == query.rules_hash,
@@ -2260,7 +2295,10 @@ impl EvidenceResponse {
 
     pub(crate) fn rules_edit_inventory(&self, pin: IndexPin) -> Result<serde_json::Value> {
         self.selected(Some(pin))?;
-        let config = crate::rules::load(Path::new(self.store.workspace_root()))?
+        // Edits write the root file: with only nested apps' own files there is none to edit.
+        let config = self
+            .rules_bundle_at(Some(pin))?
+            .filter(|config| config.root_text().is_some())
             .context("not_found: rules file missing")?;
         crate::rules_edit::inventory(&config, pin)
     }
@@ -2344,6 +2382,115 @@ fn producer_reference_display_does_not_change_shared_architecture_inputs() {
         .architecture_response_scoped("references", &arguments, &parsed, None, &mut check)
         .unwrap();
     assert_eq!(sites(&scoped), rows);
+}
+
+#[cfg(all(test, feature = "test-support"))]
+#[test]
+fn display_reads_visit_only_the_selected_producer_reference_rows() {
+    // #1743: Explore's file and observed-user display reads select their sources and
+    // destinations in SQL, so a read for documents no producer reference touches visits none.
+    use crate::store::mcp_read::{
+        producer_reference_tests::ReferenceFixture, take_producer_reference_work,
+    };
+    let fixture = ReferenceFixture::split();
+    let read = fixture.store.evidence_response().unwrap();
+    let configuration = read.capture_architecture_configuration(false).unwrap();
+    let core = Arc::new(
+        read.architecture_core_at(fixture.pin, None, false, &mut || Ok(()), &|_| {})
+            .unwrap(),
+    );
+    let context = ArchitectureContext::from_published(configuration, core, &mut || Ok(())).unwrap();
+    let caller = fixture.caller.document.path.clone();
+    let target = fixture.target.document.path.clone();
+    let unrelated = "extra.js".to_owned();
+    let sources = BTreeSet::from([caller.clone(), target.clone(), unrelated.clone()]);
+    take_producer_reference_work();
+    let whole = read
+        .architecture_producer_references(fixture.pin, Default::default(), |_, _| true, &mut || {
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(whole.len(), 1);
+    assert_eq!(take_producer_reference_work().0, 1);
+
+    let members = BTreeSet::from([unrelated]);
+    let (out, incoming) = context
+        .display_references(&read, &sources, &members, 5, &mut || Ok(()))
+        .unwrap();
+    assert!(out["production"].as_array().unwrap().is_empty());
+    assert!(incoming["production"].as_array().unwrap().is_empty());
+    assert_eq!(
+        take_producer_reference_work().0,
+        0,
+        "no row reaches extra.js"
+    );
+
+    // The target's observed users still find the caller's reference: one row, read once.
+    let members = BTreeSet::from([target.clone()]);
+    let users = context
+        .display_users(&read, &sources, &members, 5, &mut || Ok(()))
+        .unwrap();
+    let [edge] = users["production"].as_array().unwrap().as_slice() else {
+        panic!("the producer reference must reach the target's users");
+    };
+    assert_eq!(edge["source"]["path"], caller);
+    assert_eq!(edge["kindCounts"]["reference"], 1);
+    assert_eq!(take_producer_reference_work().0, 1);
+    let (_, incoming) = context
+        .display_references(&read, &sources, &members, 5, &mut || Ok(()))
+        .unwrap();
+    assert_eq!(incoming, users);
+    // Outbound reads only the target's own document, where no reference starts.
+    assert_eq!(take_producer_reference_work().0, 1);
+}
+
+#[cfg(all(test, feature = "test-support"))]
+#[test]
+fn producer_reference_suppression_work_does_not_grow_with_native_references() {
+    // #1743: the equivalent-native-reference check finds its candidate by span. It once
+    // scanned every native reference of the source version for each producer row.
+    use crate::store::mcp_read::{
+        producer_reference_tests::ReferenceFixture, take_producer_reference_work,
+    };
+    let work = |fixture: &ReferenceFixture| {
+        let read = fixture.store.evidence_response().unwrap();
+        take_producer_reference_work();
+        let rows = read
+            .architecture_producer_references(
+                fixture.pin,
+                Default::default(),
+                |_, _| true,
+                &mut || Ok(()),
+            )
+            .unwrap();
+        let native: i64 = read
+            .db
+            .query_row(
+                "SELECT count(*) FROM native_version_references r
+                 JOIN revision_documents d ON d.vid=r.vid AND d.path=?1",
+                [&fixture.caller.document.path],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (rows.len(), native, take_producer_reference_work())
+    };
+    let (rows, small_native, (visited, small_steps)) = work(&ReferenceFixture::new());
+    let filler = format!(
+        "const X: u8 = 0;\npub const FILLER: [u8; 4000] = [{}];\n",
+        vec!["X"; 4000].join(", ")
+    );
+    let (large_rows, large_native, (large_visited, large_steps)) =
+        work(&ReferenceFixture::with_source_suffix(&filler));
+    assert!(rows > 0);
+    assert_eq!((large_rows, large_visited), (rows, visited));
+    assert!(
+        large_native >= small_native + 4000,
+        "{small_native} -> {large_native} native references"
+    );
+    assert!(
+        large_steps < small_steps + 2_000,
+        "{small_steps} -> {large_steps} VM steps for {rows} rows"
+    );
 }
 
 #[cfg(all(test, feature = "test-support"))]

@@ -3,7 +3,6 @@
 use super::{CheckoutRegistry, CheckoutRuntime};
 use crate::http;
 use crate::model::IndexPin;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -355,6 +354,13 @@ impl CheckoutRuntime {
         Ok(self.resources()?.store.recovery_pending_for_tests())
     }
 
+    /// Native call relations this checkout's MCP reads have read (#1690).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn mcp_native_call_reads_for_tests(&self) -> anyhow::Result<usize> {
+        Ok(self.resources()?.store.native_call_reads_for_tests())
+    }
+
     #[cfg(feature = "test-support")]
     pub fn mcp_busy_reads_for_tests(&self, count: usize) -> anyhow::Result<()> {
         self.resources()?.store.mcp_busy_reads_for_tests(count);
@@ -376,11 +382,10 @@ impl CheckoutRuntime {
         while Instant::now() < deadline {
             let seen = self.state_version();
             let target = (|| {
-                let resources = self.resources()?;
                 let (response, catching_up) = self.evidence_response()?;
                 let pin = response.selected_pin(None)?;
-                let root = Path::new(resources.store.workspace_root());
-                let hash = crate::rules::load(root)
+                let hash = response
+                    .rules_bundle_at(None)
                     .ok()
                     .flatten()
                     .map(|config| config.content_hash);

@@ -275,6 +275,7 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
             "lookupKey",
             "limit",
             "offset",
+            "segment",
             "semanticProducerId",
             "compact",
             "includeExternal",
@@ -293,6 +294,7 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
             "lookupKey",
             "limit",
             "offset",
+            "segment",
             "semanticProducerId",
             "compact",
             "includeElsewhere",
@@ -748,6 +750,7 @@ fn field_message(name: &str, field: &str) -> &'static str {
         }
         (_, "includeExternal") => "`includeExternal` must be true or false",
         (_, "includeElsewhere") => "`includeElsewhere` must be true or false",
+        (_, "segment") => "`segment` must be \"all\" or \"producer\"",
         (_, "includeTests") => "`includeTests` must be true or false",
         (_, "includeBody") => "`includeBody` must be true or false",
         (_, "depth") => "`depth` must be an integer from 0 to 5",
@@ -1123,6 +1126,13 @@ fn calls_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
         .find(|field| o.get(*field).is_some_and(|value| !value.is_boolean()))
     {
         return Err(r.bad(field));
+    }
+    // #1690: which segments of the call stream a page lists.
+    if !o
+        .get("segment")
+        .is_none_or(|value| matches!(value.as_str(), Some("all" | "producer")))
+    {
+        return Err(r.bad("segment"));
     }
     page(o, r)
 }

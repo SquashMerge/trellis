@@ -383,9 +383,10 @@ async fn explore_reference_byte_cut_resumes_the_first_unreturned_row() {
     } = ReferenceCheckout::publish_repeated(true, REFERENCES);
     let checkout = Checkout::published(temp, identity, topology).await;
     let mut navigation = checkout.session(ToolSet::Default);
+    // #1690: a page lists its native call, then the references after it, to its byte cut.
     let sample = navigation.ask(
         "trellis_outgoing_calls",
-        json!({"schemaVersion":1,"symbolId":caller,"limit":1,"compact":true}),
+        json!({"schemaVersion":1,"symbolId":caller,"limit":50,"compact":true}),
     );
     assert!(sample.get("error").is_none(), "{sample}");
     assert_eq!(sample["data"]["calls"].as_array().unwrap().len(), 1);

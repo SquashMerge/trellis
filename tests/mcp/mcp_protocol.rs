@@ -7843,7 +7843,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 71,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 72,
             "{reply}"
         );
     }
@@ -10434,14 +10434,18 @@ fn mcp_outgoing_wire_fixture(
 
 #[derive(Default)]
 struct OutgoingFixtureTiming {
+    /// Virtual time between preparing the call and accepting it; needs
+    /// `paused_call_clock`.
     accept_delay: Duration,
     call_deadline: Option<Duration>,
+    /// One paused clock times both the call deadline and the hint budget, as
+    /// in production, so real elapsed time cannot move either (#1770).
     paused_call_clock: bool,
 }
 
-/// As `mcp_outgoing_wire_fixture`, sending the call `accept_delay` after the
-/// hint clock is frozen, so a test can show the hint budget does not depend on
-/// acceptance timing (#131).
+/// As `mcp_outgoing_wire_fixture`, accepting the call `accept_delay` of
+/// virtual time later, so a test can show the hint budget and the call
+/// deadline do not depend on acceptance timing (#131).
 fn mcp_outgoing_wire_fixture_delayed(
     files: &[(&str, &str)],
     owner: &str,
@@ -10592,7 +10596,17 @@ fn mcp_outgoing_wire_fixture_delayed(
             "fixture starts with pending recovery"
         );
     }
-    runtime.freeze_mcp_hint_clock_for_tests();
+    if timing.paused_call_clock {
+        // The hint clock reads the paused call clock; the acceptance delay
+        // passes on that clock before the call's frame is read.
+        runtime.advance_mcp_clock_for_tests(timing.accept_delay);
+    } else {
+        assert!(
+            timing.accept_delay.is_zero(),
+            "an acceptance delay needs the paused call clock"
+        );
+        runtime.freeze_mcp_hint_clock_for_tests();
+    }
     let runtime_after_hints = runtime.clone();
     let budget_gate = if let Some((stages, listener, barrier)) = hint_barrier {
         Some(std::thread::spawn(move || {
@@ -10613,9 +10627,6 @@ fn mcp_outgoing_wire_fixture_delayed(
     } else {
         None
     };
-    if !timing.accept_delay.is_zero() {
-        std::thread::sleep(timing.accept_delay);
-    }
     writeln!(
         client,
         "{}",
@@ -11226,7 +11237,7 @@ async fn mcp_outgoing_response_bytes_call_prefix_before_global_hints() {
         .iter()
         .map(|(p, s)| (p.as_str(), s.as_str()))
         .collect();
-    // Byte ordering is independent of elapsed time; deadline tests use real clocks.
+    // Byte ordering is independent of elapsed time.
     let reply = mcp_outgoing_wire_fixture_delayed(
         &borrowed,
         "Owner",
@@ -11323,9 +11334,11 @@ async fn mcp_outgoing_response_bytes_call_prefix_before_global_hints() {
     assert!(serde_json::to_vec(&reply).unwrap().len() < 65_536);
 }
 
-/// #131: the same near-deadline budget, with the call accepted 300 ms after
-/// the hint clock was frozen. The hint budget is anchored to acceptance, so
-/// the delay cannot move the cap and leak an optional hint.
+/// #131: the same near-deadline budget, with the call accepted 300 ms of
+/// virtual time after the fixture prepared it. The hint budget and the call
+/// deadline are both anchored to acceptance, so the delay can neither leak an
+/// optional hint nor expire the required call. The 300 ms exceeds the 60 ms
+/// the required call has left, so a deadline anchored before acceptance fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_outgoing_near_call_deadline_is_independent_of_acceptance_delay() {
     mcp_outgoing_near_call_deadline_body(Duration::from_millis(300)).await;
@@ -11341,6 +11354,8 @@ async fn mcp_outgoing_near_call_deadline_body(accept_delay: Duration) {
     // the virtual clock into the reserved send-decision window, without crossing
     // the overall deadline. Only optional hints may be abandoned.
     // mcp_outgoing_fixture_with_budget, with the call accepted after `accept_delay`.
+    // The call clock is paused: the 60 ms left before the deadline is virtual,
+    // so host load cannot expire the required call (#1770).
     let (reply, _) = mcp_outgoing_wire_fixture_delayed(
         &[(
             "a.js",
@@ -11356,6 +11371,7 @@ async fn mcp_outgoing_near_call_deadline_body(accept_delay: Duration) {
         false,
         OutgoingFixtureTiming {
             accept_delay,
+            paused_call_clock: true,
             ..Default::default()
         },
     );
@@ -21866,6 +21882,100 @@ fn call_graph_budget_references_child() {
             assert_eq!(data["references"]["items"], json!([]), "{envelope}");
             assert_eq!(data["references"]["provenance"], json!([]), "{envelope}");
             assert_eq!(data["referenceCoverage"]["gapDocuments"], 0, "{envelope}");
+            drop(session);
+        });
+}
+
+/// #1690 (D4): in both directions, two graph attempts at one basis that the deadline stops at
+/// different nodes hand off their subjects' producer rows without skipping any: each attempt's
+/// sample and handoff pages, read through the standalone tool at the pinned basis, cover every
+/// retained subject's rows, a prefix where an entry's offset is past 0.
+#[test]
+fn call_graph_attempts_cut_at_different_nodes_hand_off_every_row() {
+    run_hook_child("call_graph_handoff_attempts_child");
+}
+
+#[test]
+#[ignore = "runs only as the child of call_graph_attempts_cut_at_different_nodes_hand_off_every_row"]
+fn call_graph_handoff_attempts_child() {
+    use crate::{explore_catalog::Checkout, graph_query_store::ReferenceFanout};
+    use trellis::mcp::catalog::ToolSet;
+
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let listener = bind_phase_socket();
+            let ReferenceFanout {
+                temp,
+                identity,
+                topology,
+                entry,
+                target,
+                ..
+            } = ReferenceFanout::publish();
+            let checkout = Checkout::published(temp, identity, topology).await;
+            let runtime = checkout
+                .registry
+                .lock()
+                .await
+                .runtime(&checkout.identity.root_key)
+                .unwrap();
+            let mut session = checkout.session(ToolSet::Default);
+            // A call's deadline is stamped on the connection's real clock, but its expansion
+            // budget and deadline checks read the checkout's call clock, which each cut skews.
+            // Every attempt therefore first cancels the skew so far: the call clock reads real
+            // time again, held still until its own cut advances it past the budget.
+            let mut skew = Duration::ZERO;
+            for (direction, root) in [("callees", &entry), ("callers", &target)] {
+                let mut attempts = Vec::new();
+                // The first attempt searches only the root; the second also searches the
+                // first nodes it admitted.
+                for inspected in [1, 4] {
+                    runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now() - skew);
+                    let id = session.send(
+                        "tools/call",
+                        json!({"name":"trellis_call_graph","arguments":{"schemaVersion":1,
+                            "symbolId":root,"direction":direction,"depth":2,
+                            "includeTests":true,"maxNodes":150,"maxCalls":500}}),
+                    );
+                    for _ in 0..inspected {
+                        let mut gate = hold_at_node_hook(&listener);
+                        gate.write_all(b"!").unwrap();
+                    }
+                    let mut gate = hold_at_node_hook(&listener);
+                    runtime.advance_mcp_clock_for_tests(Duration::from_millis(4000));
+                    skew += Duration::from_millis(4000);
+                    gate.write_all(b"!").unwrap();
+                    let reply = session.reply();
+                    assert_eq!(reply["id"], id);
+                    tool(&reply, None, true);
+                    let envelope = reply["result"]["structuredContent"].clone();
+                    assert_eq!(envelope["truncationReason"], "deadline", "{envelope}");
+                    attempts.push(envelope);
+                }
+                assert_eq!(attempts[0]["evidenceBasis"], attempts[1]["evidenceBasis"]);
+                let nodes =
+                    |attempt: &Value| attempt["data"]["result"]["nodes"].as_array().unwrap().len();
+                assert!(
+                    nodes(&attempts[1]) >= nodes(&attempts[0]),
+                    "{direction}: the later cut keeps at least as many nodes"
+                );
+                let mut followed = Vec::new();
+                for attempt in &attempts {
+                    assert_eq!(attempt["data"]["producerHandoff"]["broadened"], json!([]));
+                    followed.push(crate::reference_paging::follow_handoff(
+                        &mut session,
+                        attempt,
+                    ));
+                }
+                assert!(
+                    followed[1].len() > followed[0].len(),
+                    "{direction}: the later cut searched more subjects: {followed:?}"
+                );
+            }
             drop(session);
         });
 }

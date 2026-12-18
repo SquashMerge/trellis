@@ -13,7 +13,6 @@ use crate::store::{EvidenceResponse, FetchedDocument, SelectedIntegrity, Store, 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -480,7 +479,7 @@ impl EvidenceResponse {
         options.validate()?;
         check()?;
         let (config, invalid_rules) = if options.workbench {
-            match crate::rules::load(Path::new(self.store.workspace_root())) {
+            match self.rules_bundle_at(options.pin) {
                 Ok(config) => (config, false),
                 Err(error) if crate::rules::diagnostic(&error).is_some() => (None, true),
                 Err(error) => return Err(error),

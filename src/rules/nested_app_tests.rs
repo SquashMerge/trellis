@@ -9,7 +9,7 @@ use crate::references::Snapshot;
 
 /// The admitted snapshot of `files`, its `Cargo.toml` and `package.json` files captured as
 /// manifests.
-fn snapshot(files: &[(&str, &str)]) -> Snapshot {
+pub(super) fn snapshot(files: &[(&str, &str)]) -> Snapshot {
     let mut snapshot = super::access_tests::snapshot(files);
     let source_set = snapshot.documents[0].key.source_set_id.clone();
     snapshot.manifests = manifests(&source_set, files);
@@ -17,7 +17,7 @@ fn snapshot(files: &[(&str, &str)]) -> Snapshot {
 }
 
 /// The `Cargo.toml` and `package.json` files of `files`, as captured manifests.
-fn manifests(source_set: &str, files: &[(&str, &str)]) -> Vec<ManifestInput> {
+pub(super) fn manifests(source_set: &str, files: &[(&str, &str)]) -> Vec<ManifestInput> {
     files
         .iter()
         .filter(|(path, _)| {
@@ -35,7 +35,7 @@ fn manifests(source_set: &str, files: &[(&str, &str)]) -> Vec<ManifestInput> {
         .collect()
 }
 
-fn package(name: &str, tables: &str) -> String {
+pub(super) fn package(name: &str, tables: &str) -> String {
     format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{tables}")
 }
 

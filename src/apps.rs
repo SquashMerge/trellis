@@ -41,10 +41,12 @@ pub(crate) struct App {
     /// directory; an authored app has the roots it lists.
     pub roots: Vec<String>,
     pub entries: Vec<String>,
-    /// A nested app (#1569): a proved nested Cargo workspace that the rules file above it
-    /// did not absorb. It is its own scope, and its one root names its implicit layer.
+    /// The root of the nested scope this app is in (#1569): a proved nested Cargo workspace
+    /// that the rules file above it did not absorb. Its detected app, or each app its own
+    /// rules file authors, is in it. Without a rules file of its own, the root names the
+    /// scope's one implicit layer.
     #[serde(skip)]
-    pub nested: bool,
+    pub scope: Option<String>,
 }
 
 impl App {
@@ -62,7 +64,7 @@ impl App {
             manifest: Some(manifest.to_owned()),
             roots: vec![directory(manifest)],
             entries,
-            nested: false,
+            scope: None,
         }
     }
 
@@ -75,16 +77,14 @@ impl App {
             manifest: None,
             roots,
             entries: Vec::new(),
-            nested: false,
+            scope: None,
         }
     }
 
-    /// The root of a nested app (#1569), which names its implicit layer; `None` for any
-    /// other app.
+    /// The root of the nested scope this app is in (#1569); `None` for an app of the
+    /// checkout's root scope.
     pub(crate) fn nested_root(&self) -> Option<&str> {
-        self.nested
-            .then(|| self.roots.first().map(String::as_str))
-            .flatten()
+        self.scope.as_deref()
     }
 }
 
@@ -324,7 +324,7 @@ fn nested_app(
         &manifest.path,
         entries.into_iter().collect(),
     );
-    app.nested = true;
+    app.scope = Some(directory(&manifest.path));
     Ok(app)
 }
 
@@ -381,6 +381,18 @@ pub(crate) fn detect(
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Detected> {
     let active = activate(candidates, hidden, authored, check)?;
+    detect_active(candidates, &active, hidden, check)
+}
+
+/// [`detect`] with each nested app candidate's activation already decided (#1569, slice 4):
+/// `active[i]` is whether `candidates.nested[i]` is an app. `hidden` is asked only of the
+/// manifests outside every active nested app.
+pub(crate) fn detect_active(
+    candidates: &Candidates,
+    active: &[bool],
+    hidden: &mut Hidden<'_>,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Detected> {
     let owner: BTreeMap<usize, usize> = candidates
         .nested
         .iter()
@@ -397,7 +409,7 @@ pub(crate) fn detect(
             continue;
         }
         let within = candidates.within.get(at).copied().flatten();
-        if within.is_some_and(|outer| active[outer]) {
+        if active_enclosing(candidates, active, within).is_some() {
             continue;
         }
         if hidden(path, check)? {
@@ -412,10 +424,28 @@ pub(crate) fn detect(
     Ok(detected)
 }
 
+/// The innermost active nested app candidate at or above candidate `start` (#1569, slice 4):
+/// an absorbed candidate is plain files of the scope around it, which a candidate further out
+/// may be. `None` when the root scope governs.
+pub(crate) fn active_enclosing(
+    candidates: &Candidates,
+    active: &[bool],
+    mut start: Option<usize>,
+) -> Option<usize> {
+    while let Some(at) = start {
+        if active[at] {
+            return Some(at);
+        }
+        start = candidates.nested[at].within;
+    }
+    None
+}
+
 /// Which nested app candidates are active (#1569), outside in: one inside an active nested
 /// app is that app's, which absorbs nothing, and `hidden` is never asked of it; one the root
 /// file governs is absorbed when an `authored` root is at or above its root or `hidden`
-/// selects its manifest. Only candidates' manifests are asked.
+/// selects its manifest. Only candidates' manifests are asked. A nested rules file's own
+/// absorption (#1569, slice 4) is decided by the rules module, which calls [`detect_active`].
 fn activate(
     candidates: &Candidates,
     hidden: &mut Hidden<'_>,
@@ -439,25 +469,6 @@ fn activate(
     Ok(active)
 }
 
-/// The active nested apps among `candidates` (#1569), as [`detect`] decides them, judging no
-/// manifest but the candidates': for `rules for`, whose answer for a path depends on these
-/// alone.
-pub(crate) fn active_nested(
-    candidates: &Candidates,
-    hidden: &mut Hidden<'_>,
-    authored: &[&str],
-    check: &mut impl FnMut() -> Result<()>,
-) -> Result<Vec<App>> {
-    let active = activate(candidates, hidden, authored, check)?;
-    Ok(candidates
-        .nested
-        .iter()
-        .zip(active)
-        .filter(|(_, active)| *active)
-        .map(|(candidate, _)| candidate.app.clone())
-        .collect())
-}
-
 /// The effective app inventory (#794): the `authored` apps, in name order, then every
 /// `detected` app whose root is not equal to or under an authored root, in manifest-path order.
 /// A nested app (#1569) is never shadowed: [`detect`] already decided whether it is absorbed.
@@ -469,7 +480,7 @@ pub(crate) fn effective(authored: Vec<App>, detected: Vec<App>) -> Vec<App> {
     let surviving: Vec<App> = detected
         .into_iter()
         .filter(|app| {
-            app.nested
+            app.scope.is_some()
                 || !app.roots.iter().any(|root| {
                     shadowing
                         .iter()
@@ -481,7 +492,7 @@ pub(crate) fn effective(authored: Vec<App>, detected: Vec<App>) -> Vec<App> {
 }
 
 /// How specifically `root` contains `path`: `None` when it does not. `.` contains every path.
-fn depth(root: &str, path: &str) -> Option<usize> {
+pub(crate) fn depth(root: &str, path: &str) -> Option<usize> {
     if root == "." {
         Some(0)
     } else if path == root

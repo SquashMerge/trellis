@@ -106,6 +106,9 @@ struct OwnerState {
     published: Vec<Published>,
     /// An older retained revision a page is showing and no published core answers.
     older: Option<CoreKey>,
+    /// Counts the requests for an older revision (#1569 review): each submission is told
+    /// apart from an equal key submitted again, so a turn decides only the one it sampled.
+    older_submission: u64,
     /// The head the owner last read.
     head: Option<IndexPin>,
     retry_at: Option<Instant>,
@@ -617,15 +620,21 @@ impl DaemonState {
         let Ok(head) = self.store.index_baseline() else {
             return;
         };
-        let loaded = crate::rules::load(std::path::Path::new(self.store.workspace_root()));
-        let observed_rules = loaded
-            .as_ref()
-            .ok()
-            .and_then(|config| config.as_ref())
-            .map(|config| config.content_hash.clone());
-        let rules = match loaded {
-            Ok(config) => config.map(|config| config.content_hash),
-            Err(_) => Some("unreadable".into()),
+        let Ok((loaded, unreadable)) =
+            self.store
+                .evidence_response_daemon_local()
+                .and_then(|response| {
+                    let rules = response.owner_rules_at(None);
+                    response.finish(rules)
+                })
+        else {
+            return;
+        };
+        let observed_rules = loaded.as_ref().map(|config| config.content_hash.clone());
+        let rules = if unreadable {
+            Some("unreadable".into())
+        } else {
+            observed_rules.clone()
         };
         let seen = Some((head, rules));
         // The head is recorded and its turn submitted under one lock, so the settled wait
@@ -899,6 +908,7 @@ impl DaemonState {
             pin,
             rules_hash: rules.hash().map(str::to_owned),
         });
+        state.older_submission += 1;
     }
 
     /// An exact captured-configuration outcome, without requesting or waiting for work.
@@ -1063,9 +1073,23 @@ impl DaemonState {
         // it, so a core of this revision is enough, unless that core resolved references through
         // specifier mappings (#1131): a file that does not load maps nothing, so the owner then
         // builds the core of no file.
-        let loaded = crate::rules::load(std::path::Path::new(self.store.workspace_root()));
-        let unreadable = loaded.is_err();
-        let config = loaded.ok().flatten();
+        // #1569: lenient per file, so a nested file that does not load leaves the root file's
+        // mappings to the references.
+        let (config, unreadable) = response.owner_rules_at(None);
+        // #1569: an older revision is built under its own bundle, its nested apps its own. The
+        // request is sampled, its bundle read without the lock, and only that exact request is
+        // decided below: one queued meanwhile is its successor, left for the next turn.
+        let (sampled, sampled_submission) = {
+            let state = owner.state.lock().unwrap();
+            (
+                state.older.clone().filter(|older| older.pin != head),
+                state.older_submission,
+            )
+        };
+        let older_config = sampled
+            .as_ref()
+            .map(|older| response.owner_rules_at(Some(older.pin)).0);
+        owner.hook("architecture_older_sampled");
         let specifiers = config
             .as_ref()
             .map_or_else(Vec::new, |config| config.specifiers().to_vec());
@@ -1082,16 +1106,29 @@ impl DaemonState {
             state.head = Some(head);
             state.observe_rules(&head_key);
             let head_done = state.published.iter().any(|p| {
-                p.key == head_key || (unreadable && p.key.pin == head && p.specifiers.is_empty())
+                p.key == head_key || (unreadable && p.key.pin == head && p.specifiers == specifiers)
             });
-            // The rules decide what an older revision shows, so that request is for this file.
-            let older = state
-                .older
-                .take()
-                .filter(|older| older.rules_hash == head_key.rules_hash)
-                .filter(|older| older.pin != head)
-                .filter(|older| !state.published.iter().any(|p| p.key == *older));
-            state.older = older;
+            // The rules decide what an older revision shows, so that request is for this
+            // file's bundle at that revision. The head's own pin and a published key need no
+            // build; the sampled request is kept only for the bundle read for it; a request
+            // queued since the sample is left as it is, for the next turn.
+            // The submission, not the key, is what was sampled: an equal key submitted again
+            // during the read is a successor too.
+            let sampled_hash = older_config
+                .as_ref()
+                .map(|config| config.as_ref().map(|config| config.content_hash.clone()));
+            let same = sampled.is_some() && state.older_submission == sampled_submission;
+            match state.older.clone() {
+                Some(older)
+                    if older.pin == head
+                        || state.published.iter().any(|p| p.key == older)
+                        || (same && sampled_hash.as_ref() != Some(&older.rules_hash)) =>
+                {
+                    state.older = None;
+                }
+                Some(_) if !same => state.ask(),
+                _ => {}
+            }
             state.asked.retain(|pin| {
                 pin.index_generation == head.index_generation
                     && pin.index_revision >= head.index_revision
@@ -1110,7 +1147,7 @@ impl DaemonState {
             state.proposal.retain_current(head, &head_key.rules_hash);
             let key = if building_head && !defer {
                 head_key
-            } else if let Some(older) = state.older.clone() {
+            } else if let Some(older) = state.older.clone().filter(|_| same) {
                 older
             } else {
                 let proposal = if defer || building_head || state.shutdown {
@@ -1156,6 +1193,12 @@ impl DaemonState {
             owner.hook("architecture_deferred_to_catchup");
         }
         let pin = key.pin;
+        // An older revision's build reads its own bundle, which the request matched.
+        let config = if pin == head {
+            config
+        } else {
+            older_config.flatten()
+        };
         #[cfg(feature = "test-support")]
         let _work_limit = owner
             .work_limit
@@ -1487,17 +1530,31 @@ impl DaemonState {
         let selected = self
             .store
             .evidence_response_daemon_local()
-            .and_then(|response| response.selected_pin(None));
+            .and_then(|response| {
+                let selected = response.selected_pin(None)?;
+                let hash = |pin| {
+                    response
+                        .owner_rules_at(pin)
+                        .0
+                        .map(|config| config.content_hash)
+                };
+                let current = hash(None);
+                // #1569: an older revision's bundle decides its nested apps from it.
+                let built = if key.pin == selected {
+                    current.clone()
+                } else {
+                    hash(Some(key.pin))
+                };
+                Ok((selected, current, built))
+            });
         drop(lease);
-        let selected = selected.map_err(|error| {
+        let (selected, current, built) = selected.map_err(|error| {
             if contention(&error) {
                 error
             } else {
                 error.context("cancelled: architecture head not admitted")
             }
         })?;
-        let loaded = crate::rules::load(std::path::Path::new(self.store.workspace_root()));
-        let current = loaded.ok().flatten().map(|config| config.content_hash);
         // An observation ends the episode even when this operation cannot publish.
         // In particular, a later return to A must not resurrect its pre-B base.
         self.architecture
@@ -1514,7 +1571,7 @@ impl DaemonState {
             "cancelled: architecture head superseded"
         );
         anyhow::ensure!(
-            current == key.rules_hash,
+            built == key.rules_hash,
             "cancelled: architecture rules superseded"
         );
         Ok(())
@@ -1681,14 +1738,13 @@ impl DaemonState {
         self.background_lease().is_some_and(|_lease| {
             self.store
                 .evidence_response_daemon_local()
-                .and_then(|fresh| fresh.selected_pin(None))
-                .is_ok_and(|head| {
+                .and_then(|fresh| Ok((fresh.selected_pin(None)?, fresh)))
+                .is_ok_and(|(head, fresh)| {
                     if head.index_generation != pin.index_generation {
-                        let rules =
-                            crate::rules::load(std::path::Path::new(self.store.workspace_root()))
-                                .ok()
-                                .flatten()
-                                .map(|config| config.content_hash);
+                        let rules = fresh
+                            .owner_rules_at(None)
+                            .0
+                            .map(|config| config.content_hash);
                         self.architecture
                             .0
                             .state
@@ -1824,6 +1880,18 @@ impl DaemonState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .packed = true;
+    }
+
+    /// Queue a page's request for an older revision under the rules `rules_hash`, as a read
+    /// queues one (#1569 review).
+    #[cfg(feature = "test-support")]
+    pub fn architecture_request_older_for_tests(
+        self: &Arc<Self>,
+        pin: IndexPin,
+        rules_hash: Option<&str>,
+    ) {
+        self.architecture_request_older(pin, CoreRules::Exactly(rules_hash));
+        self.architecture_hint();
     }
 
     #[cfg(feature = "test-support")]

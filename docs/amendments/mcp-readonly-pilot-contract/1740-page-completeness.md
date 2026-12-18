@@ -6,7 +6,7 @@
 - **Ratification:** Ratified by the supervisor on 2026-12-18 under the owner's amendment-ratification delegation (2026-11-08). It implements #1740, which the owner moved into 0.3 and asked to build on 2026-12-17 (the direction to leave agents less unsure of Trellis evidence). It mirrors the existing #1674 and #1688 summaries and adds no new semantics. Prime's source review cleared it at f54b37cd (issuecomment-7833798137).
 - **Amends:** [#1674 the summary](1674-answer-completeness.md#the-summary), [#1700 paging](1700-call-list-paging.md#paging), [#1584 closed output and rows](1584-explore.md#closed-output-and-rows), [#1688 the summary](1688-reference-completeness.md#the-summary)
 
-`toolVersion` is **71** (previously 70, [#1688](1688-reference-completeness.md)), the
+`toolVersion` is **72** (previously 71, [#1690](1690-producer-calls-and-paging.md)), the
 merge batch's value. Only the full output schemas of `trellis_incoming_calls`,
 `trellis_outgoing_calls` and `trellis_references` change. The tool descriptions and the
 default advertised envelopes, which type `page` as a bare object (#1698), are unchanged, so

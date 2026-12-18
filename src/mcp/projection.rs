@@ -83,7 +83,7 @@ pub(super) fn with_references(
     relation: &crate::store::mcp_read::McpReferenceRelation,
     subjects: Option<&[&crate::native_records::Declaration]>,
 ) -> Result<Value, &'static str> {
-    let total: usize = relation.groups.iter().map(Vec::len).sum();
+    let total: usize = relation.totals.iter().sum();
     envelope["data"]["referenceCoverage"] =
         completeness::reference_coverage(relation.unmeasured.documents);
     let mut page = ReferencePage::default();
@@ -100,6 +100,172 @@ pub(super) fn with_references(
             }
         }
     }
+    Ok(envelope)
+}
+
+/// #1690: the most producer reference rows a call graph's sample reads. A sample row is
+/// far larger than 128 bytes, so no sample that fits the response cap holds more.
+pub(super) const GRAPH_REFERENCE_ROWS: usize = super::wire::RESPONSE_BYTES / 128;
+
+/// #1690 (D4): a call graph's pinned per-subject handoff to the standalone tool of its
+/// direction. `arguments` are those every subject shares: `segment:"producer"`, the answer's
+/// basis and the scope arguments the standalone tool admits; `broadened` names the graph
+/// filters it cannot express, under which every subject restarts at offset 0.
+pub(super) struct Handoff {
+    pub tool: &'static str,
+    pub arguments: serde_json::Map<String, Value>,
+    pub broadened: Vec<&'static str>,
+}
+
+impl Handoff {
+    /// The handoff of a graph asked with `args` in `direction` and answered at `basis`, or
+    /// `None` if its arguments would not be admitted by the standalone tool.
+    pub(super) fn new(
+        args: &serde_json::Map<String, Value>,
+        direction: crate::graph_query::GraphDirection,
+        basis: crate::model::IndexPin,
+        include_tests: bool,
+    ) -> Option<Self> {
+        let tool = match direction {
+            crate::graph_query::GraphDirection::Callers => "trellis_incoming_calls",
+            crate::graph_query::GraphDirection::Callees => "trellis_outgoing_calls",
+        };
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("schemaVersion".into(), json!(1));
+        arguments.insert("segment".into(), json!("producer"));
+        arguments.insert(
+            "expectedBasis".into(),
+            json!({"indexGeneration":basis.index_generation.to_string(),
+                "indexRevision":basis.index_revision}),
+        );
+        for field in ["semanticProducerId", "workspace"] {
+            if let Some(value) = args.get(field).filter(|value| value.is_string()) {
+                arguments.insert(field.into(), value.clone());
+            }
+        }
+        let mut broadened = Vec::new();
+        if args.contains_key("app") {
+            broadened.push("app");
+        }
+        if !include_tests {
+            broadened.push("includeTests");
+        }
+        // Only arguments the standalone tool admits are handed off.
+        let mut probe = arguments.clone();
+        probe.insert(
+            "symbolId".into(),
+            json!("sid:v1:00000000000000000000000000000000"),
+        );
+        probe.insert("offset".into(), json!(super::wire::SAFE_INTEGER));
+        super::tools::validate(tool, Some(&Value::Object(probe))).ok()?;
+        Some(Self {
+            tool,
+            arguments,
+            broadened,
+        })
+    }
+
+    fn value(&self, subjects: Vec<Value>, restart: Option<u64>) -> Value {
+        json!({"tool":self.tool,"arguments":self.arguments,"broadened":self.broadened,
+            "subjects":subjects,"restartFromNode":restart})
+    }
+
+    /// The header reserved before a graph's native fit: no subjects yet, and the restart
+    /// index at its widest.
+    pub(super) fn reserve(&self) -> Value {
+        self.value(Vec::new(), Some(super::wire::SAFE_INTEGER as u64))
+    }
+}
+
+/// #1690 (D4): a call graph's producer reference sample and its handoff. Each retained
+/// subject with producer rows gets a handoff entry, fitted in subject order at worst-case
+/// digits before any sample row; the sample fills the bytes left; then each entry takes its
+/// real offset, and entries whose subject the sample emitted whole are dropped. Subjects
+/// whose entries did not fit restart at `restartFromNode`, the index in `data.result.nodes`
+/// from which every returned node is handed off at offset 0.
+pub(super) fn with_graph_references(
+    mut envelope: Value,
+    modern: bool,
+    relation: &crate::store::mcp_read::McpReferenceRelation,
+    subjects: &[&crate::native_records::Declaration],
+    handoff: &Handoff,
+) -> Result<Value, &'static str> {
+    const NAME: &str = "trellis_call_graph";
+    let nodes: std::collections::BTreeMap<String, u64> = envelope["data"]["result"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, node)| {
+            Some((
+                node["declaration"]["syntaxId"].as_str()?.to_owned(),
+                index as u64,
+            ))
+        })
+        .collect();
+    let widest = super::wire::SAFE_INTEGER;
+    let mut entries = Vec::new();
+    let mut restart = None;
+    // The sample's counters and coverage take their real values before any entry is fitted.
+    envelope["data"]["references"] = ReferencePage::default().sidecar(relation.totals.iter().sum());
+    envelope["data"]["referenceCoverage"] =
+        completeness::reference_coverage(relation.unmeasured.documents);
+    envelope["data"]["producerHandoff"] = handoff.reserve();
+    for (index, subject) in subjects.iter().enumerate() {
+        if relation.totals.get(index).copied().unwrap_or(0) == 0 {
+            continue;
+        }
+        entries.push(json!({"symbolId":subject.syntax_id,"offset":widest,"total":widest}));
+        envelope["data"]["producerHandoff"]["subjects"] = json!(entries);
+        if !frame_fits(NAME, &envelope, modern, super::wire::RESPONSE_BYTES) {
+            entries.pop();
+            envelope["data"]["producerHandoff"]["subjects"] = json!(entries);
+            restart = Some(
+                *nodes
+                    .get(&subject.syntax_id)
+                    .ok_or("store_unavailable: handoff subject not returned")?,
+            );
+            break;
+        }
+    }
+    let mut envelope = with_references(NAME, envelope, modern, relation, Some(subjects))?;
+    let mut emitted = std::collections::BTreeMap::<&str, usize>::new();
+    for item in envelope["data"]["references"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(subject) = item["subjectSyntaxId"].as_str() {
+            *emitted.entry(subject).or_default() += 1;
+        }
+    }
+    let mut kept = Vec::new();
+    for (index, subject) in subjects.iter().enumerate() {
+        if kept.len() == entries.len() {
+            break;
+        }
+        let total = relation.totals.get(index).copied().unwrap_or(0);
+        if total == 0 {
+            continue;
+        }
+        let shown = emitted
+            .get(subject.syntax_id.as_str())
+            .copied()
+            .unwrap_or(0);
+        // A subject's emitted rows are a prefix of its standalone stream only when no
+        // graph filter narrowed them.
+        let offset = if handoff.broadened.is_empty() {
+            shown
+        } else {
+            0
+        };
+        kept.push(
+            (shown < total)
+                .then(|| json!({"symbolId":subject.syntax_id,"offset":offset,"total":total})),
+        );
+    }
+    let value = handoff.value(kept.into_iter().flatten().collect(), restart);
+    envelope["data"]["producerHandoff"] = value;
     Ok(envelope)
 }
 
@@ -1086,6 +1252,28 @@ fn compact_data(data: &mut Value, items: &str) {
     }
 }
 
+/// #1690: a standalone page's place in its relation's one ordered stream: the native calls
+/// (unless `segment:"producer"`), then the producer references.
+#[derive(Clone, Copy)]
+pub struct Stream<'a> {
+    /// The stream starts with the native segment (`segment:"all"`).
+    pub native: bool,
+    /// The reference segment as read for this page: its total and its window's rows.
+    pub references: &'a crate::store::mcp_read::McpReferenceRelation,
+    /// How many of the window's rows the page lists, a prefix of them.
+    pub emitted: usize,
+}
+
+impl Stream<'_> {
+    fn read(&self) -> usize {
+        self.references.groups.first().map_or(0, Vec::len)
+    }
+
+    fn total(&self) -> usize {
+        self.references.totals.first().copied().unwrap_or(0)
+    }
+}
+
 /// #1700: how a call-list projection relates to its whole relation.
 #[derive(Clone, Copy)]
 pub enum Paging<'a> {
@@ -1093,11 +1281,13 @@ pub enum Paging<'a> {
     Section(completeness::Section),
     /// A standalone tool's page, from the relation's `offset`th call; for compact incoming
     /// rows the callers' stable keys by syntax ID; and the request's arguments, which a cut
-    /// page's `nextCall` repeats.
+    /// page's `nextCall` repeats. #1690: with `stream`, `offset` counts the rows of the whole
+    /// stream, native calls and then producer references.
     Standalone {
         offset: usize,
         caller_keys: Option<&'a std::collections::BTreeMap<String, String>>,
         arguments: Option<&'a serde_json::Map<String, Value>>,
+        stream: Option<Stream<'a>>,
     },
 }
 
@@ -1110,7 +1300,26 @@ impl Paging<'_> {
         offset: 0,
         caller_keys: None,
         arguments: None,
+        stream: None,
     };
+
+    /// The same page listing `emitted` producer references (#1690).
+    fn emitting(self, emitted: usize) -> Self {
+        match self {
+            Self::Standalone {
+                offset,
+                caller_keys,
+                arguments,
+                stream,
+            } => Self::Standalone {
+                offset,
+                caller_keys,
+                arguments,
+                stream: stream.map(|stream| Stream { emitted, ..stream }),
+            },
+            section => section,
+        }
+    }
 
     /// A standalone page's `data.page`: its offset, the offset that continues it (null on the
     /// last page), and then the ready-to-send continuation of `tool`, pinned to the answer's
@@ -1159,24 +1368,120 @@ impl Paging<'_> {
         }
     }
 
-    /// The offset that continues a cut call list, and whether a larger `limit` would also
-    /// hold more: `bytes` says the response cap cut it, `limited` that `limit` did, and
-    /// `listed` how many calls the store read for the page.
-    fn next(
-        self,
-        count: usize,
-        bytes: bool,
-        limited: bool,
-        listed: usize,
-    ) -> (Option<usize>, bool) {
+    /// Whether this page lists the native segment: not a `segment:"producer"` page (#1690).
+    fn native(self) -> bool {
         match self {
-            Self::Section(section) => (section.next, false),
-            Self::Standalone { offset, .. } => (
-                (bytes || limited).then_some(offset + count),
-                !bytes && limited && listed < CALL_MAX_LIMIT,
-            ),
+            Self::Standalone {
+                stream: Some(stream),
+                ..
+            } => stream.native,
+            _ => true,
         }
     }
+
+    /// What cut the page short of the rest of its stream, the response bytes or `limit`, and
+    /// whether a larger `limit` would also hold more. The page lists `count` of the `listed`
+    /// native calls read for it, and `has_more` says more native calls follow (#1700). #1690:
+    /// then its producer references, a prefix of those read for it.
+    fn cut(self, count: usize, listed: usize, has_more: bool) -> (Option<&'static str>, bool) {
+        let (count, listed, has_more) = if self.native() {
+            (count, listed, has_more)
+        } else {
+            (0, 0, false)
+        };
+        if count < listed {
+            return (Some("response_bytes"), false);
+        }
+        if has_more {
+            return (Some("limit"), listed < CALL_MAX_LIMIT);
+        }
+        if let Self::Standalone {
+            stream: Some(stream),
+            ..
+        } = self
+        {
+            if stream.emitted < stream.read() {
+                return (Some("response_bytes"), false);
+            }
+            if stream.references.offset + stream.emitted < stream.total() {
+                return (Some("limit"), listed + stream.read() < CALL_MAX_LIMIT);
+            }
+        }
+        (None, false)
+    }
+
+    /// The offset that continues a cut call list, and whether a larger `limit` would also
+    /// hold more (#1700): a section's own cursor, or the stream position after this page.
+    fn next(self, count: usize, listed: usize, has_more: bool) -> (Option<usize>, bool) {
+        match self {
+            Self::Section(section) => (section.next, false),
+            Self::Standalone { offset, stream, .. } => {
+                let (cut, raise_limit) = self.cut(count, listed, has_more);
+                let native = if self.native() { count } else { 0 };
+                let emitted = native + stream.map_or(0, |stream| stream.emitted);
+                (cut.map(|_| offset + emitted), raise_limit)
+            }
+        }
+    }
+
+    /// #1690: the page's producer references and their coverage; an empty sample without a
+    /// stream.
+    fn references(self, mut envelope: Value) -> Result<Value, &'static str> {
+        let Self::Standalone {
+            stream: Some(stream),
+            ..
+        } = self
+        else {
+            return Ok(empty_reference_sidecar(envelope));
+        };
+        let mut page = ReferencePage::default();
+        for reference in stream
+            .references
+            .groups
+            .first()
+            .map_or(&[][..], |rows| &rows[..stream.emitted])
+        {
+            page.push(reference, None)?;
+        }
+        envelope["data"]["references"] = page.sidecar(stream.total());
+        envelope["data"]["referenceCoverage"] =
+            completeness::reference_coverage(stream.references.unmeasured.documents);
+        Ok(envelope)
+    }
+
+    /// The most producer references a page of `count` native calls may list: none unless
+    /// the native segment ends on it (#1690).
+    fn reference_room(self, count: usize, listed: usize, has_more: bool) -> usize {
+        match self {
+            Self::Standalone {
+                stream: Some(stream),
+                ..
+            } if !self.native() || (count == listed && !has_more) => stream.read(),
+            _ => 0,
+        }
+    }
+}
+
+/// #1690: the longest prefix of a page's producer references that fits the response cap,
+/// after its native rows. `build` projects the page with that many references.
+fn fit_references(
+    name: &str,
+    modern: bool,
+    room: usize,
+    mut build: impl FnMut(usize) -> Result<Value, &'static str>,
+) -> Result<usize, &'static str> {
+    let mut emitted = 0;
+    while emitted < room
+        && frame_fits(
+            name,
+            &build(emitted + 1)?,
+            modern,
+            super::wire::RESPONSE_BYTES,
+        )
+    {
+        emitted += 1;
+    }
+    Ok(emitted)
 }
 
 /// Whether `tools/call` of `tool` with `arguments` fits the transport's request cap
@@ -1335,7 +1640,8 @@ pub fn outgoing_page(
     catching_up: bool,
     modern: bool,
 ) -> Result<Option<Value>, &'static str> {
-    let build = |count, shown: &[usize], compacted| {
+    let build = |count, shown: &[usize], compacted, emitted| {
+        let paging = paging.emitting(emitted);
         native::outgoing_rows(
             &result,
             semantic,
@@ -1349,19 +1655,20 @@ pub fn outgoing_page(
             shown,
         )
         .map(|projection| projection.envelope(id, result.owner.selected.pin, root, catching_up))
+        .and_then(|envelope| paging.references(envelope))
     };
     let fits = |envelope: &Value, cap| {
         fits_with_reference_reservation("trellis_outgoing_calls", envelope, modern, cap)
     };
     let mut count = 0;
     let mut shown = Vec::new();
-    if !fits(&build(0, &[], compact)?, super::wire::RESPONSE_BYTES) {
+    if !fits(&build(0, &[], compact, 0)?, super::wire::RESPONSE_BYTES) {
         return Ok(None);
     }
     while count < result.calls.len() {
         shown.push(0);
         if !fits(
-            &build(count + 1, &shown, compact)?,
+            &build(count + 1, &shown, compact, 0)?,
             super::wire::RESPONSE_BYTES,
         ) {
             shown.pop();
@@ -1381,7 +1688,7 @@ pub fn outgoing_page(
         for _ in 0..item.selected.candidates.len().min(8) {
             shown[index] += 1;
             if !fits(
-                &build(count, &shown, false)?,
+                &build(count, &shown, false, 0)?,
                 super::architecture::PAGE_BYTES,
             ) {
                 shown[index] -= 1;
@@ -1389,9 +1696,16 @@ pub fn outgoing_page(
             }
         }
     }
-    Ok(Some(empty_reference_sidecar(build(
-        count, &shown, compact,
-    )?)))
+    // #1690: producer references follow the native segment once it ends on this page, in
+    // the bytes the native rows left; a page whose first row cannot fit is refused.
+    let room = paging.reference_room(count, result.calls.len(), result.has_more);
+    let emitted = fit_references("trellis_outgoing_calls", modern, room, |emitted| {
+        build(count, &shown, compact, emitted)
+    })?;
+    if count == 0 && emitted == 0 && room > 0 {
+        return Ok(None);
+    }
+    Ok(Some(build(count, &shown, compact, emitted)?))
 }
 
 /// Uncapped shared DTO builder. The standalone fitter and retained-facts projection
@@ -1553,24 +1867,12 @@ fn project_outgoing(
                 &b.revision_id,
             ))
     });
-    let truncated = count < result.calls.len() || limited || clipped;
-    let reason = if count < result.calls.len() {
-        Some("response_bytes")
-    } else if limited {
-        Some("limit")
-    } else if clipped {
-        Some("callee_text")
-    } else {
-        None
-    };
+    let (cut, _) = paging.cut(count, result.calls.len(), limited);
+    let truncated = cut.is_some() || clipped;
+    let reason = cut.or(clipped.then_some("callee_text"));
     // The callee-text clip shortens a shown spelling, not the list of calls. A section counts
     // its whole relation; a standalone answer counts its calls.
-    let (next, raise_limit) = paging.next(
-        count,
-        count < result.calls.len(),
-        limited,
-        result.calls.len(),
-    );
+    let (next, raise_limit) = paging.next(count, result.calls.len(), limited);
     let (bound_sites, unproven_sites, from) =
         paging.sites(outgoing_sites(semantic, 0..count), result.before, next);
     // #1674: an external call `compact:true` left out still counts unless proven (#665).
@@ -1583,6 +1885,7 @@ fn project_outgoing(
         more: completeness::More::of(next, raise_limit),
         offset: from,
         graph: None,
+        producer_only: !paging.native(),
     };
     let warnings = call_warnings(
         sites.warning(),
@@ -1619,17 +1922,9 @@ fn project_outgoing(
     })
 }
 
-/// Project one rooted call-graph answer inside the response cap (D1, #40).
-///
-/// A complete answer that does not fit is replaced by the exact contract answer for the
-/// largest `maxCalls = k` whose frame fits (`fits(k) && !fits(k + 1)`), re-evaluated over the
-/// facts the query already read. The reduction is disclosed by `data.requested` (the caller's
-/// values), `truncationReason: "response_bytes"` and `data.responseOmitted`, the nodes and
-/// edge groups of the bounded answer left out. `None` means even `k = 0` is too large.
-///
-/// #665: each distinct semantic basis is emitted once in `data.semanticBases` and proofs
-/// carry `basisRef`, as outgoing and incoming calls do. `compact` drops the proof detail
-/// (see [`compact_graph`]) and is fitted on its own, smaller frame.
+/// [`call_graph_reserving`] for a graph that read no producer references: its handoff
+/// names no subject.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn call_graph(
     id: &Value,
@@ -1642,6 +1937,66 @@ pub fn call_graph(
     root: &std::path::Path,
     catching_up: bool,
     modern: bool,
+) -> Result<Option<Value>, &'static str> {
+    let handoff = Handoff::new(
+        &serde_json::Map::new(),
+        answer
+            .outcome
+            .as_ref()
+            .map_or(crate::graph_query::GraphDirection::Callees, |result| {
+                result.request.direction
+            }),
+        answer.basis,
+        true,
+    )
+    .ok_or("store_unavailable: producer handoff arguments")?;
+    let envelope = call_graph_reserving(
+        id,
+        answer,
+        unmeasured,
+        stable_lookup_key,
+        node_keys,
+        tiers,
+        compact,
+        root,
+        catching_up,
+        modern,
+        Some(&handoff.reserve()),
+    )?;
+    // The handoff of a graph that read no producer references.
+    Ok(envelope.map(|mut envelope| {
+        envelope["data"]["producerHandoff"] = handoff.value(Vec::new(), None);
+        envelope
+    }))
+}
+
+/// Project one rooted call-graph answer inside the response cap (D1, #40).
+///
+/// A complete answer that does not fit is replaced by the exact contract answer for the
+/// largest `maxCalls = k` whose frame fits (`fits(k) && !fits(k + 1)`), re-evaluated over the
+/// facts the query already read. The reduction is disclosed by `data.requested` (the caller's
+/// values), `truncationReason: "response_bytes"` and `data.responseOmitted`, the nodes and
+/// edge groups of the bounded answer left out. `None` means even `k = 0` is too large.
+///
+/// #665: each distinct semantic basis is emitted once in `data.semanticBases` and proofs
+/// carry `basisRef`, as outgoing and incoming calls do. `compact` drops the proof detail
+/// (see [`compact_graph`]) and is fitted on its own, smaller frame.
+///
+/// #1690 (D4): `handoff`, a producer handoff header, is reserved before the native fit. The
+/// reservation can move the native byte cut, never the fit rule.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn call_graph_reserving(
+    id: &Value,
+    answer: &mut crate::graph_query::GraphAnswer,
+    unmeasured: &crate::store::unmeasured::Unmeasured,
+    stable_lookup_key: Option<&str>,
+    node_keys: &std::collections::BTreeMap<String, String>,
+    tiers: &Tiers,
+    compact: bool,
+    root: &std::path::Path,
+    catching_up: bool,
+    modern: bool,
+    handoff: Option<&Value>,
 ) -> Result<Option<Value>, &'static str> {
     let Ok(full) = &answer.outcome else {
         return Err("store_unavailable: call graph answer is a contract failure");
@@ -1736,6 +2091,16 @@ pub fn call_graph(
             )
         };
     let fits = |envelope: &Value| -> bool {
+        let reserved;
+        let envelope = match handoff {
+            Some(handoff) => {
+                let mut with = envelope.clone();
+                with["data"]["producerHandoff"] = handoff.clone();
+                reserved = with;
+                &reserved
+            }
+            None => envelope,
+        };
         fits_with_reference_reservation(
             "trellis_call_graph",
             envelope,
@@ -1884,6 +2249,7 @@ fn graph_sites<'a>(
         },
         offset: 0,
         graph: Some(detail),
+        producer_only: false,
     }
 }
 
@@ -2121,7 +2487,8 @@ pub fn incoming_page(
     catching_up: bool,
     modern: bool,
 ) -> Result<Option<Value>, &'static str> {
-    let build = |count| {
+    let build = |count, emitted| {
+        let paging = paging.emitting(emitted);
         native::incoming_rows(
             &result,
             semantic,
@@ -2139,6 +2506,7 @@ pub fn incoming_page(
             },
         )
         .map(|projection| projection.envelope(id, result.selected.selected.pin, root, catching_up))
+        .and_then(|envelope| paging.references(envelope))
     };
     let fits = |envelope: &Value| {
         fits_with_reference_reservation(
@@ -2148,17 +2516,25 @@ pub fn incoming_page(
             super::wire::RESPONSE_BYTES,
         )
     };
-    if !fits(&build(0)?) {
+    if !fits(&build(0, 0)?) {
         return Ok(None);
     }
     let mut count = 0;
-    while count < result.calls.len() && fits(&build(count + 1)?) {
+    while count < result.calls.len() && fits(&build(count + 1, 0)?) {
         count += 1;
     }
     if count == 0 && !result.calls.is_empty() {
         return Ok(None);
     }
-    Ok(Some(empty_reference_sidecar(build(count)?)))
+    // #1690: producer references follow the native segment once it ends on this page.
+    let room = paging.reference_room(count, result.calls.len(), result.has_more);
+    let emitted = fit_references("trellis_incoming_calls", modern, room, |emitted| {
+        build(count, emitted)
+    })?;
+    if count == 0 && emitted == 0 && room > 0 {
+        return Ok(None);
+    }
+    Ok(Some(build(count, emitted)?))
 }
 
 /// #1674: the callers in `range` proven here, and those, with the `pointsElsewhere` callers
@@ -2321,21 +2697,10 @@ fn project_incoming(
                 &b.revision_id,
             ))
     });
-    let truncated = count < result.calls.len() || result.has_more;
-    let reason = if count < result.calls.len() {
-        Some("response_bytes")
-    } else if result.has_more {
-        Some("limit")
-    } else {
-        None
-    };
+    let (reason, _) = paging.cut(count, result.calls.len(), result.has_more);
+    let truncated = reason.is_some();
     // #1674: a section counts its whole relation; a standalone answer counts its callers.
-    let (next, raise_limit) = paging.next(
-        count,
-        count < result.calls.len(),
-        result.has_more,
-        result.calls.len(),
-    );
+    let (next, raise_limit) = paging.next(count, result.calls.len(), result.has_more);
     let page_sites = match paging {
         Paging::Section(_) => (0, 0),
         Paging::Standalone { .. } => incoming_sites(result, semantic, 0..count),
@@ -2349,6 +2714,7 @@ fn project_incoming(
         more: completeness::More::of(next, raise_limit),
         offset: from,
         graph: None,
+        producer_only: !paging.native(),
     };
     let warnings = call_warnings(
         sites.warning(),

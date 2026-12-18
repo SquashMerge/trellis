@@ -41,6 +41,7 @@ mod navigation_resolved;
 mod output_envelopes;
 mod page_completeness;
 mod reference_completeness;
+mod reference_paging;
 mod rules_diff;
 mod rules_for;
 mod sequence_callbacks;
