@@ -626,25 +626,52 @@ impl<'a, 'db> Pass<'a, 'db> {
     }
 
     /// What a trigger's site expands to.
-    fn expand_site(&self, site: Site) -> Expanded {
+    /// What a trigger's site expands to, within `budget` expansion requests: each is admitted
+    /// before it is made. Returns the expansion, the requests made, and whether more were
+    /// needed than the budget allowed.
+    fn expand_site(&self, site: Site, budget: usize) -> (Expanded, usize, bool) {
         match site {
-            Site::Call(call) => self.expand_call(&call),
+            Site::Call(call) => self.expand_call(&call, budget),
             Site::Attr {
                 item,
                 attr,
                 invoked,
-            } => self.expand_attr(&item, &attr, invoked),
+            } => self.expand_attr(&item, &attr, invoked, budget),
+            // Expanding a derive attribute expands all of its paths: charge them all.
+            Site::Derive { count, .. } if count > budget => (Expanded::Error, 0, true),
             Site::Derive {
                 adt,
                 meta,
                 index,
                 count,
-            } => self
-                .expand_derives(&adt, &meta, count)
-                .into_iter()
-                .nth(index)
-                .unwrap_or(Expanded::Error),
+            } => (
+                self.expand_derives(&adt, &meta, count)
+                    .into_iter()
+                    .nth(index)
+                    .unwrap_or(Expanded::Error),
+                count,
+                false,
+            ),
         }
+    }
+
+    /// Up to `budget` of `copies`, expanded with `expand`; whether some were left over.
+    fn admit<T>(
+        &self,
+        copies: Vec<T>,
+        budget: usize,
+        expand: impl Fn(T) -> Option<Root>,
+    ) -> (Expanded, usize, bool) {
+        let capped = copies.len() > budget;
+        let admitted: Vec<T> = copies.into_iter().take(budget).collect();
+        let requested = admitted.len();
+        let roots: Vec<Root> = admitted.into_iter().filter_map(expand).collect();
+        let expanded = if roots.is_empty() {
+            Expanded::Error
+        } else {
+            Expanded::Syntax(roots)
+        };
+        (expanded, requested, capped)
     }
 
     /// The attribute that invokes `item`'s attribute macro: the first whose path resolves to
@@ -669,32 +696,28 @@ impl<'a, 'db> Pass<'a, 'db> {
 
     /// A macro call's expansion, or, for a call inside another trigger's expansion (an attribute
     /// macro's item), the expansions that re-emit it.
-    fn expand_call(&self, call: &ast::MacroCall) -> Expanded {
+    fn expand_call(&self, call: &ast::MacroCall, budget: usize) -> (Expanded, usize, bool) {
         let sema = self.sema;
-        if let Some(id) = sema.to_def(call) {
-            return Expanded::Syntax(vec![self.expand_id(id)]);
-        }
-        let Some(excl) = call.excl_token() else {
-            return Expanded::Error;
+        let ids: Vec<MacroCallId> = match sema.to_def(call) {
+            Some(id) => vec![id],
+            None => {
+                let Some(excl) = call.excl_token() else {
+                    return (Expanded::Error, 0, false);
+                };
+                sema.descend_into_macros_exact_with_file(excl)
+                    .into_iter()
+                    .filter(|token| token.file_id.is_macro())
+                    .filter_map(|token| {
+                        token
+                            .value
+                            .parent_ancestors()
+                            .find_map(ast::MacroCall::cast)
+                    })
+                    .filter_map(|call| sema.to_def(&call))
+                    .collect()
+            }
         };
-        let roots: Vec<Root> = sema
-            .descend_into_macros_exact_with_file(excl)
-            .into_iter()
-            .filter(|token| token.file_id.is_macro())
-            .filter_map(|token| {
-                token
-                    .value
-                    .parent_ancestors()
-                    .find_map(ast::MacroCall::cast)
-            })
-            .filter_map(|call| sema.to_def(&call))
-            .map(|id| self.expand_id(id))
-            .collect();
-        if roots.is_empty() {
-            Expanded::Error
-        } else {
-            Expanded::Syntax(roots)
-        }
+        self.admit(ids, budget, |id| Some(self.expand_id(id)))
     }
 
     fn expand_id(&self, id: MacroCallId) -> Root {
@@ -708,19 +731,31 @@ impl<'a, 'db> Pass<'a, 'db> {
     /// An attribute's expansion: the source item's, for the attribute rust-analyzer invokes on
     /// it; otherwise that of each re-emitted copy of the item, in an earlier attribute's
     /// expansion, that this attribute exactly invokes.
-    fn expand_attr(&self, item: &ast::Item, attr: &ast::Attr, invoked: bool) -> Expanded {
+    fn expand_attr(
+        &self,
+        item: &ast::Item,
+        attr: &ast::Attr,
+        invoked: bool,
+        budget: usize,
+    ) -> (Expanded, usize, bool) {
         let sema = self.sema;
-        if invoked && let Some(result) = sema.expand_attr_macro(item) {
-            return Expanded::Syntax(vec![Root {
+        let attr_root = |item: ast::Item| {
+            sema.expand_attr_macro(&item).map(|result| Root {
                 node: result.value.value,
                 error: result.err.is_some(),
-            }]);
+            })
+        };
+        if invoked {
+            let file = sema.hir_file_for(item.syntax());
+            if sema.is_attr_macro_call(hir::InFile::new(file, item)) {
+                return self.admit(vec![item.clone()], budget, attr_root);
+            }
         }
         let Some(token) = attr.path().and_then(|path| path.syntax().last_token()) else {
-            return Expanded::Error;
+            return (Expanded::Error, 0, false);
         };
         let marker = token.text_range();
-        let roots: Vec<Root> = sema
+        let copies: Vec<ast::Item> = sema
             .descend_into_macros_exact_with_file(token)
             .into_iter()
             .filter(|token| token.file_id.is_macro())
@@ -732,17 +767,8 @@ impl<'a, 'db> Pass<'a, 'db> {
                     .and_then(|path| path.syntax().last_token())
                     .is_some_and(|it| self.source_range(&it) == Some(marker))
             })
-            .filter_map(|copy| sema.expand_attr_macro(&copy))
-            .map(|result| Root {
-                node: result.value.value,
-                error: result.err.is_some(),
-            })
             .collect();
-        if roots.is_empty() {
-            Expanded::Error
-        } else {
-            Expanded::Syntax(roots)
-        }
+        self.admit(copies, budget, attr_root)
     }
 
     /// The source range an expanded token projects onto exactly, in this document.
@@ -787,20 +813,26 @@ impl<'a, 'db> Pass<'a, 'db> {
     /// expansion is admitted against the depth and expansion bounds before it is requested;
     /// one over a bound is not requested, and the trigger records why (`depthLimit`, `capped`).
     fn expand(&mut self, at: usize, triggers: &mut [Trigger]) -> Result<(), Capped> {
-        let expanded = match triggers[at].site.take() {
-            Some(site) => self.expand_site(site),
-            None => Expanded::Error,
+        let (expanded, mut requested, over) = match triggers[at].site.take() {
+            Some(site) => self.expand_site(site, self.bounds.expansions),
+            None => (Expanded::Error, 0, false),
+        };
+        self.requests += requested;
+        // Over the budget at the trigger itself: the roots it could not request leave it
+        // `capped`, whatever the admitted ones show.
+        let floor = if over {
+            Status::Capped
+        } else {
+            Status::Complete
         };
         let status = match expanded {
-            Expanded::Error => Status::ExpandError,
+            Expanded::Error => floor.max(Status::ExpandError),
             Expanded::BuiltinDerive(adt, found) => {
                 self.builtin_derive(at, adt, found)?;
-                Status::Unobservable
+                floor.max(Status::Unobservable)
             }
             Expanded::Syntax(roots) => {
-                let mut status = Status::Complete;
-                let mut requested = roots.len();
-                self.requests += roots.len();
+                let mut status = floor;
                 let mut stack: Vec<(Root, usize)> =
                     roots.into_iter().map(|root| (root, 0)).collect();
                 while let Some((root, depth)) = stack.pop() {

@@ -44,3 +44,10 @@ macro_rules! call_closure {
 pub fn accounted() -> u32 {
     call_free!() + call_closure!()
 }
+
+/// An attribute that re-emits its item twice: the `leaf!()` inside is a source trigger with two
+/// exact copies to expand.
+#[macros::duplicated]
+pub fn duplicated_one() -> u32 {
+    leaf!()
+}

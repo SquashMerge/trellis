@@ -670,8 +670,9 @@ fn nested_expansions_are_admitted_before_they_are_requested() {
         trigger(&entry, &source, "deeper!()").1["expansion"],
         "capped"
     );
-    // Plus one each for `call_free!()` and `call_closure!()`, which nest nothing.
-    assert_eq!(requests, 6 + 2, "{entry:#}");
+    // Plus one each for `call_free!()` and `call_closure!()`, which nest nothing, and three for
+    // `#[macros::duplicated]` and the two copies of its item's `leaf!()`.
+    assert_eq!(requests, 6 + 2 + 3, "{entry:#}");
     // Depth 2: `wide!()`'s six calls are at depth 1 and complete; `deeper!()` requests its
     // first level only.
     let (entry, requests) = bounded(&driver, BOUNDED, extend::Bounds { depth: 2, ..base });
@@ -683,7 +684,80 @@ fn nested_expansions_are_admitted_before_they_are_requested() {
         trigger(&entry, &source, "deeper!()").1["expansion"],
         "depthLimit"
     );
-    assert_eq!(requests, 7 + 2 + 2, "{entry:#}");
+    assert_eq!(requests, 7 + 2 + 2 + 3, "{entry:#}");
+}
+
+#[test]
+fn re_emitted_copies_are_admitted_before_they_are_requested() {
+    let driver = loaded();
+    let source = text_of(&driver, BOUNDED);
+    let base = extend::BOUNDS;
+    // With the bounds, both exact copies of the attribute's `leaf!()` are expanded.
+    let (entry, _) = bounded(&driver, BOUNDED, base);
+    assert_eq!(
+        trigger(&entry, &source, "leaf!()").1["expansion"],
+        "complete"
+    );
+    // With room for one, the second copy is never requested and the trigger is `capped`, not
+    // `complete`; the attribute that re-emits it is not complete either.
+    let (entry, requests) = bounded(
+        &driver,
+        BOUNDED,
+        extend::Bounds {
+            expansions: 1,
+            ..base
+        },
+    );
+    assert_eq!(
+        trigger(&entry, &source, "leaf!()").1["expansion"],
+        "capped",
+        "{entry:#}"
+    );
+    assert_eq!(
+        trigger(&entry, &source, "#[macros::duplicated]").1["expansion"],
+        "capped"
+    );
+    // One request per trigger: each of the six triggers gets exactly its budget's one.
+    assert_eq!(requests, 6, "{entry:#}");
+}
+
+#[test]
+fn a_derive_attribute_is_charged_for_every_path() {
+    let driver = loaded();
+    let source = text_of(&driver, LIB);
+    let base = extend::BOUNDS;
+    // `#[derive(Debug, Clone, macros::Describe)]` expands all three paths at once: with room
+    // for two, none is requested, and each of its triggers is `capped`.
+    let (entry, _) = bounded(
+        &driver,
+        LIB,
+        extend::Bounds {
+            expansions: 2,
+            ..base
+        },
+    );
+    for path in ["Debug", "Clone", "macros::Describe"] {
+        let (at, row) = trigger(&entry, &source, path);
+        assert_eq!(row["expansion"], "capped", "{path}");
+        assert!(members_of(&entry, at).is_empty(), "{path}: {entry:#}");
+    }
+    // With room for three, they are.
+    let (entry, _) = bounded(
+        &driver,
+        LIB,
+        extend::Bounds {
+            expansions: 3,
+            ..base
+        },
+    );
+    assert_eq!(
+        trigger(&entry, &source, "Debug").1["expansion"],
+        "unobservable"
+    );
+    assert_eq!(
+        trigger(&entry, &source, "macros::Describe").1["expansion"],
+        "complete"
+    );
 }
 
 #[test]
