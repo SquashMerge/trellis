@@ -66,7 +66,7 @@ the heads alone also reproduced every probability exactly. **Q8_0 is untested.**
 original BF16 weights (about 9.5 GB, multimodal) exist on the source machine and are not
 copied.
 
-### Later owner rulings: format, install and hosting (2026-12-16)
+### Later owner rulings: format, install and hosting (2026-12-16 and 2026-12-17)
 
 These supersede the "user-supplied bundle" and "Trellis never downloads weights" parts of
 the first draft, and refine answer 7.
@@ -80,14 +80,16 @@ the first draft, and refine answer 7.
    change it later (`trellis decider install`, `enable`, `disable`, `check`). Trellis
    **downloads** the weights from a SquashMerge-hosted public location, pinned by SHA-256
    and versioned, into its local data directory.
-4. **Hosting on Hugging Face.** The artifact goes in a public model repository under a
+4. **Hosting on Hugging Face (2026-12-17).** The artifact goes in a public model repository under a
    SquashMerge organization on Hugging Face, not on R2 or GitHub Releases. Trellis pins the
    repository's **commit revision**, never `main`, plus each file's SHA-256, compiled into
    the binary. The repository carries a model card. Offline install with `--from` stays.
    See [Hosting](#hosting).
-5. **Publishing the weights publicly, as is, is fine.** It is not a text-generation model:
-   it scores blocks, and the owner does not consider reverse engineering or extraction
-   from the trained model a concern. See
+5. **Publishing the weights publicly, as is, is fine.** Trellis uses the model only to score
+   blocks, and the owner does not consider reverse engineering or extraction from the
+   trained model a concern. The retained text-decoder backbone could still be run by a
+   recipient for other purposes; the owner accepted that residual disclosure risk
+   (2026-12-17). See
    [Publishing the weights](#publishing-the-weights-resolved-by-the-owner).
 
 ## What the bundle is
@@ -551,10 +553,21 @@ keeps the resumable-and-verified requirements is plain HTTPS.
 
 ### Publishing the weights (resolved by the owner)
 
-The model was fine-tuned partly on private source methods. **The owner ruled on 2026-12-16
-that publishing the weights publicly, as is, is fine.** It is not a text-generation model;
-it scores blocks. The owner does not consider reverse engineering or extraction from the
-trained model a concern. Neither retraining nor an authenticated download is planned.
+The model was fine-tuned partly on private source methods, which raised the question of
+whether public weights could expose that training data. **The owner ruled on 2026-12-16 that
+publishing the weights publicly, as is, is fine,** and confirmed it on 2026-12-17 when
+choosing Hugging Face. The owner's reason: Trellis uses the model only to score blocks for a
+goal, and the owner does not consider reverse engineering or extraction from the trained
+model a concern.
+
+**The residual risk, accepted.** Block scoring is how Trellis uses the checkpoint, not a limit
+on what a recipient of the public checkpoint can do with it. The artifact keeps Gemma's full
+text-decoder backbone, and its token embedding table also serves as Gemma's output layer
+(tied embeddings). So someone could in principle run the published weights as a text
+generator, or probe them, beyond Trellis's block scoring, and whatever they retained of the
+private training methods could in principle surface that way. The owner's approval is
+acceptance of that residual disclosure risk, not a finding that it is absent. Neither
+retraining nor an authenticated download is planned.
 
 ### Install, enable and remove
 
@@ -565,12 +578,33 @@ atomically, and nothing executed from the download.
 - **`trellis decider install`** downloads the pinned artifact from the Hugging Face
   repository at its pinned commit revision into
   `<data>/models/strands-diagram-decider/1.0.0-q8_0/`.
-  - **Disk check.** It checks free space on the data volume first: the artifact's size plus
-    a margin of 10% and at least 1 GiB. If there isn't enough it fails `insufficient_disk`,
-    before writing anything.
+  - **Disk check.** Before writing anything, it checks free space on the data volume
+    against the bytes it still has to write, plus a margin of 10% of the artifact's size
+    and at least 1 GiB. If there isn't enough it fails `insufficient_disk` and writes
+    nothing.
+    - **Reusable staging counts.** The bytes still to write are, per file, its pinned size
+      minus what is reusable in staging. A `.partial` no longer than its pinned size is
+      reusable up to its current length. A file already at its pinned size is reusable
+      only once its SHA-256 matches. A longer partial, or a full-size one that fails its
+      hash, is deleted first and counts as nothing.
+    - **So a retry fits where the first attempt did.** A volume that passed the first check
+      and has since received part of the artifact still passes a retry, because the
+      remaining bytes plus the same margin are no more than the full size plus the margin.
+      On a fresh install, nothing is reusable and the check is the full size plus margin.
   - **Resumable.** It downloads into a staging directory, one `.partial` file per artifact
-    file. A rerun resumes each file with an HTTP range request from its current length,
-    after hashing the bytes already there.
+    file. A rerun resumes each file with an HTTP range request (`Range: bytes=<length>-`)
+    from its current length, after hashing the bytes already there.
+    - **Appended only on an exact match.** Bytes are appended only from a `206 Partial
+      Content` whose `Content-Range` starts at exactly the partial's length and whose total
+      is the file's pinned size.
+    - **A server that ignores the range.** A `200 OK` to a range request carries the whole
+      file, so that file restarts from byte 0. Its partial is discarded, the disk check is
+      rerun with that file's full pinned size counted as still to write, and the download
+      fails `insufficient_disk` if it no longer fits. Otherwise the body is written to a
+      fresh partial.
+    - **A wrong range.** A `206` with any other start or total, or any other status, is a
+      failed response: nothing from it is appended, the partial is left as it was, and the
+      install fails typed. A rerun tries again.
   - **Bounded.** Each stream is limited to its pinned size. Connect and stall timeouts are
     the same as search's (15 s and 30 s), and there is no total deadline while it makes
     progress.
@@ -705,11 +739,37 @@ proposed for the first slices.
 - **Levels in the browser.** The browser switches Overview, Standard, Detailed and All
   without another request.
 - **Response.** The response gains
-  `goal: {state, reason?, mode, threshold, blocks, kept: {overview, standard, detailed}}`.
+  `goal: {state, reason?, mode, threshold, blocks, kept: {overview, standard, detailed},
+  capped: {overview, standard, detailed, all}}`.
   Every other DTO field keeps its meaning.
 - **Bounds.** Goal-hidden steps don't count toward the visible bound, as incidental steps
   don't (#536). The status line says "N steps outside the goal hidden (model filter, not
   proof)".
+- **One response, a bounded view per level.** Today `cap_visible` keeps a pre-order prefix
+  up to the bound's last shown step and drops the rest. With a goal, a single prefix can't
+  serve every level: capped for All, goal-hidden steps early in the body would crowd out
+  kept steps later on, which Overview should show; capped for Overview, the response could
+  run far past All's bound. So, with a goal, the server caps once for all four levels:
+  - **The rule.** It walks the steps in the same pre-order with one room counter per level
+    (Overview, Standard, Detailed, All), each starting at today's limit (`MAX_STEPS`, or
+    `SEED_STEPS` for a seed that reserves room for callee bodies). A step drawable at a
+    level spends that level's room. A step is kept in the response when it is drawable at
+    some level whose room is not yet spent; a step whose levels are all spent is dropped,
+    with everything it nests. Incidentally hidden steps are kept or dropped as today,
+    relative to the last level still with room.
+  - **Why that is enough.** For every level, the response contains the prefix that
+    `cap_visible` would keep for that level alone. It may hold more of a finer level's
+    steps, kept for a sparser level, but never fewer. A step drawable at a level is also
+    drawable at every finer one, and a frame is drawable wherever a step it nests is, so
+    dropping a step never removes a step that another level still needs. The response holds
+    at most four times the limit of drawable steps.
+  - **The browser.** At a level, it applies the same count: it draws the steps drawable
+    there, in pre-order, up to the limit, which recovers exactly that level's prefix. It
+    needs no other request and no other data.
+  - **The warning per level.** `goal.capped: {overview, standard, detailed, all}` says
+    which levels hit the bound, and the browser shows today's bound warning only at those
+    levels. The view's own `limit` and warnings describe All, as they do without a goal.
+  - Without a goal, or with `goal.state: "unavailable"`, `cap_visible` runs as today.
 - **Unavailable.** When the decider is unavailable, the view is the unfiltered view with
   `goal.state: "unavailable"` and the reason.
 - **Scope.** The filter applies to the seed's own body only. Expanded callee bodies keep
@@ -827,7 +887,7 @@ Each is a new file under `docs/amendments/`, with a one-line pointer at the rule
    Downloaded weights do not expand T00, the same sentence the search model has.
 2. **sequence-slice-contract: the goal filter.** This adds the `goal` request field, the
    `goalLevel` and `goal` response fields, the frame-keeping rule, hop and exit exemptions,
-   the visible-bound treatment and the status text. It amends "no model calls": a request
+   the visible-bound treatment (the per-level cap and `goal.capped`) and the status text. It amends "no model calls": a request
    with a `goal` may run the local decider, and a request without one never does.
 3. **mcp-readonly-pilot-contract: the declaration digest.** This adds the `digest` input,
    the baseline and model digest bodies, `data.digest`, the Metal-only offer of the model
@@ -889,8 +949,13 @@ Estimates are agent working time, before review.
 5. **Daemon service.** About 2–3 days. The `DeciderService`, configuration, typed reasons,
    the caches and the local-topology amendment.
 6. **Sequence goal filter.** About 2–3 days, once arms B and D meet the 85% bar. The server
-   annotation, browser controls, level switching, the CPU progress state and the sequence
-   amendment.
+   annotation, the per-level cap, browser controls, level switching, the CPU progress state
+   and the sequence amendment.
+   - **An over-cap level-switch test.** A seed body longer than the bound, whose early steps
+     are goal-hidden and whose kept steps come after All's bound. The one response must
+     draw those kept steps at Overview, draw exactly today's capped prefix with the bound
+     warning at All, and switch between the levels in both directions without another
+     request.
 7. **Agent digests.** About 3–4 days.
    - **7a: the baseline digest.** It needs only slice 1's block extraction, so it can land
      before slices 2–6. It covers the declaration `digest` input, the catalog budget and the
