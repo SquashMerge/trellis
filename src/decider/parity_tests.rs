@@ -7,6 +7,10 @@
 //! requests behind the syntax-fallback ablation, from the reference `method_evidence.infer`
 //! and `compiler_layer.attach`) and `method_text.jsonl` with the pinned source files it
 //! names. The report gives counts only.
+//!
+//! A configured packet must not pass vacuously: when the variable is set, empty goals,
+//! requests, token traces or method-text rows fail the test, and so does any required
+//! comparison that counted nothing.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -90,7 +94,7 @@ impl Tally {
             "decider parity {name}: {matched}/{total} ({})",
             per.join(", ")
         );
-        matched == total
+        total > 0 && matched == total
     }
 }
 
@@ -125,6 +129,15 @@ fn goals(dir: &Path) -> Vec<Goal> {
         .collect()
 }
 
+/// Fails with a clear message when a configured packet file holds no rows.
+fn nonempty<T>(rows: Vec<T>, path: &str) -> Vec<T> {
+    assert!(
+        !rows.is_empty(),
+        "decider parity: {path} in the configured packet is empty, so nothing would be compared"
+    );
+    rows
+}
+
 #[test]
 fn packet_builder_matches_the_reference_on_the_private_slice() {
     let Some(dir) = std::env::var_os("TRELLIS_DECIDER_PARITY_DIR").map(PathBuf::from) else {
@@ -132,9 +145,38 @@ fn packet_builder_matches_the_reference_on_the_private_slice() {
         return;
     };
     let derived = std::env::var_os("TRELLIS_DECIDER_PARITY_DERIVED").map(PathBuf::from);
-    let goals = goals(&dir);
-    let requests = lines(&dir.join("slice0/requests.jsonl"));
-    assert_eq!(goals.len(), requests.len());
+    check_packet(&dir, derived.as_deref());
+}
+
+/// An empty packet, as a configured `TRELLIS_DECIDER_PARITY_DIR` might hold, must fail
+/// rather than pass on 0/0 counts. It needs no private data.
+#[test]
+#[should_panic(expected = "slice0/goals.jsonl in the configured packet is empty")]
+fn an_empty_configured_packet_fails() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for file in [
+        "slice0/goals.jsonl",
+        "slice0/requests.jsonl",
+        "vectors/tokens.jsonl",
+    ] {
+        let path = dir.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).expect("packet dir");
+        std::fs::write(path, "").expect("empty file");
+    }
+    check_packet(dir.path(), None);
+}
+
+fn check_packet(dir: &Path, derived: Option<&Path>) {
+    let goals = nonempty(goals(dir), "slice0/goals.jsonl");
+    let requests = nonempty(
+        lines(&dir.join("slice0/requests.jsonl")),
+        "slice0/requests.jsonl",
+    );
+    let traces = nonempty(
+        lines(&dir.join("vectors/tokens.jsonl")),
+        "vectors/tokens.jsonl",
+    );
+    assert_eq!(goals.len(), requests.len(), "one request per goal");
     let mut packets: HashMap<String, Packet> = HashMap::new();
     let (mut blocks, mut syntax, mut controls, mut exits) = (
         Tally::default(),
@@ -233,7 +275,7 @@ fn packet_builder_matches_the_reference_on_the_private_slice() {
     ok &= canonical.report("(c) requests with the original facts, byte for byte");
 
     // (b) The syntax-fallback facts: the requests behind the ablation, byte for byte.
-    if let Some(derived) = &derived {
+    if let Some(derived) = derived {
         let expected = lines(&derived.join("syntax_fallback_requests.jsonl"));
         assert_eq!(expected.len(), goals.len());
         let mut fallback = Tally::default();
@@ -252,7 +294,7 @@ fn packet_builder_matches_the_reference_on_the_private_slice() {
         let manifest = derived.join("method_text.jsonl");
         if manifest.exists() {
             let mut texts = Tally::default();
-            for line in lines(&manifest) {
+            for line in nonempty(lines(&manifest), "method_text.jsonl") {
                 let row = parse(&line);
                 let language = Language::from_name(row["language"].as_str().unwrap()).unwrap();
                 let file = std::fs::read_to_string(derived.join(row["source"].as_str().unwrap()))
@@ -269,7 +311,6 @@ fn packet_builder_matches_the_reference_on_the_private_slice() {
     // The prompt's token ids, from the packet's tokenizer, against the release trace.
     let tokenizer =
         tokenizers::Tokenizer::from_file(dir.join("weights/tokenizer.json")).expect("tokenizer");
-    let traces = lines(&dir.join("vectors/tokens.jsonl"));
     assert_eq!(traces.len(), goals.len(), "one token trace per goal");
     assert_eq!(rendered.len(), goals.len(), "one rendered request per goal");
     let mut tokens = Tally::default();
