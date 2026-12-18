@@ -18,6 +18,8 @@ Doctor always reports. An explicit `--workspace` it cannot resolve is recorded a
 
 Each entry also carries `coverageWarning` (#1511): the low-coverage warning of the producer's newest imported run in this checkout, read from the checkout's producer state, or `null`. The text report prints it as `warning:`. See [Coverage warning](#project-settings).
 
+Each entry also carries `buildWarning`, a typed `{code, message}` or `null` (#1755, owner ruling 2026-12-18). For scip-java it is `scip_java_bash_unsupported` when a trusted Maven run of the checkout would run scip-java's javac wrapper under a bash older than 4 (see [scip-java under bash 3.2](#scip-java-under-bash-32)). The text report prints it as `warning: <code>: <message>`. To find that bash's version, doctor runs `bash --version` on it, with an empty environment and a 5-second bound; this is the only thing doctor runs. Without an answer there is no warning.
+
 The scip-java JDK prerequisite is the JDK a plan without a project toolchain selects: the declared `JAVA_HOME`, else the first JDK on the declared `PATH` ([#1510](../amendments/0017-conformance-corpus-storage-and-producers/1510-scip-java-0-14-2.md)). A JDK is a directory with a `release` file and an executable `bin/java`; a `java` outside one, such as macOS's `/usr/bin/java` stub, is not.
 
 The check stands for the default profile: `restricted`, or `trusted` for rust-analyzer, which has no restricted row. Each entry lists its prerequisites with `neededFor` (`run`, `install` or `restrictedRun`) and, when it is not ready, the pinned install command. The command comes from the profile row's `installMethod`: for scip-typescript, that command with a leading `~` expanded to the declared `HOME` and no shell involved; for scip-java, a download of the release launcher at that `https` URL (#1510, see below); for rust-analyzer, whose row records the toolchain in prose, `rustup component add rust-analyzer --toolchain 1.99.1`, as the table below says. Pyrefly's is its pinned release archive for the host target (see [Pyrefly](#pyrefly)). The report also says what works without producers: native evidence only. Doctor always exits 0.
@@ -180,6 +182,26 @@ A Gradle or Maven build indexes its generated sources under its build output dir
 - **Build logic.** An edit to `buildSrc/**`, the root `gradle/**`, the wrapper or any `settings.gradle(.kts)`, `gradle.properties` or `*.gradle(.kts)` restarts the server, whose first use is a full build. A dependency that changes with no build file changing (a dynamic version) is picked up by the next reconciliation full.
 - **A failed build** (a compile error, or your own build holding the checkout's Gradle locks) ends the run `producer_failed: build_failed` or `build_tool_busy` with no batch fallback; the server stays warm and its next use is a full build.
 - **Your own builds** of the checkout use other compiler arguments, so the first warm build after one of them recompiles that task fully.
+
+#### scip-java under bash 3.2
+
+**Upstream bug [scip-code/scip-java#987](https://github.com/scip-code/scip-java/issues/987).** In Maven mode, scip-java 0.14.2 compiles through its own javac wrapper, `custom-javac.sh`. It writes the wrapper to a temporary directory and passes it as `-Dmaven.compiler.executable`.
+- The wrapper starts `#!/usr/bin/env bash` and `set -eu`, and ends `javac ... "${LAUNCHER_ARGS[@]}"`.
+- `LAUNCHER_ARGS` holds the `-J` options Maven passes javac. It is empty unless the build sets the compiler's `maxmem` or `meminitial`.
+- Bash older than 4.4 treats an empty array as unset under `set -u`. So with stock macOS `/bin/bash` 3.2, every compilation stops with `LAUNCHER_ARGS[@]: unbound variable`, and the run is `producer_failed`.
+- Maven prints the error on stdout, so it is in the failure summary's `stdoutLines`, not `stderrLines`.
+- The bash is the first on the run's child `PATH`: the JDK's `bin`, then the declared `PATH`'s `mvn` directory when the checkout has no executable `mvnw`, then `/usr/bin` and `/bin`. On a stock Mac that is `/bin/bash`.
+- Gradle builds don't use the wrapper script.
+
+**Workaround.** Give javac a `-J` option, so the array is never empty. Add the compiler's maximum heap to the checkout's `.mvn/maven.config`, which Maven reads as command-line options:
+
+```
+-Dmaven.compiler.maxmem=2048m
+```
+
+Choose a value that suits the build. It is javac's `-Xmx`, so a value below what the build needs makes compilation run out of memory. `-Dmaven.compiler.meminitial=<value>` also works.
+
+Trellis doesn't change scip-java's arguments or environment (#1528, #1510). `producer doctor` reports `scip_java_bash_unsupported` for a Maven checkout whose run would use a bash older than 4, unless `.mvn/maven.config` already sets `maven.compiler.maxmem` or `maven.compiler.meminitial`.
 
 ## Declared environment
 

@@ -2,7 +2,9 @@
 //! `producer plan` verification finds, through the same declared environment and
 //! [`detect::resolve`], the prerequisites, and the pinned install command for one that is not
 //! ready. Every check is a file read or a hash; nothing here executes anything, and nothing
-//! here installs. `ready` therefore means a plan for the producer will verify.
+//! here installs. `ready` therefore means a plan for the producer will verify. The one probe,
+//! the version of the `bash` a trusted scip-java Maven build would run (#1755), is the caller's:
+//! [`add_maven_bash_warning`] takes it as a function.
 
 use super::detect::{self, Declared, UnavailableKind};
 use super::profiles::{self, Target};
@@ -80,6 +82,9 @@ pub struct ProducerReport {
     /// The low-coverage warning of the producer's newest imported run in this checkout
     /// (#1511), or `null`.
     pub coverage_warning: Option<String>,
+    /// A typed warning about the checkout's build under this producer, or `null`: for
+    /// scip-java, [`SCIP_JAVA_BASH_UNSUPPORTED`] (#1755).
+    pub build_warning: Option<Diagnostic>,
 }
 
 /// The whole doctor reply.
@@ -108,6 +113,10 @@ pub struct Diagnostic {
 }
 
 pub const WORKSPACE_UNAVAILABLE: &str = "workspace_unavailable";
+/// A trusted scip-java Maven build of the checkout would run scip-java 0.14.2's javac wrapper
+/// under a bash older than 4, where it stops with `LAUNCHER_ARGS[@]: unbound variable`
+/// (scip-code/scip-java#987, #1755).
+pub const SCIP_JAVA_BASH_UNSUPPORTED: &str = "scip_java_bash_unsupported";
 pub const ENVIRONMENT_INVALID: &str = "environment_invalid";
 
 /// What `producer install` runs for a producer, and nothing else.
@@ -521,6 +530,7 @@ pub fn check(producer: ProducerName, declared: &Declared) -> ProducerReport {
         hint,
         prerequisites,
         coverage_warning: None,
+        build_warning: None,
     }
 }
 
@@ -556,6 +566,103 @@ pub fn add_coverage(report: &mut Report, runs: &[crate::store::producer_state::R
             })
             .and_then(|record| record.coverage.as_ref())
             .and_then(|coverage| coverage.warning.clone());
+    }
+}
+
+/// Root files besides `pom.xml` by which scip-java 0.14.2 detects another build tool: Gradle,
+/// or its own SCIP build tool.
+const NOT_MAVEN: [&str; 5] = [
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "gradlew",
+    "lsif-java.json",
+];
+/// Maven's per-project command-line options, where the workaround for #987 goes.
+const MAVEN_CONFIG: &str = ".mvn/maven.config";
+/// The largest `.mvn/maven.config` doctor reads.
+const MAX_MAVEN_CONFIG_BYTES: u64 = 64 * 1024;
+
+/// The major version in `bash --version`'s first line, such as 3 for
+/// `GNU bash, version 3.2.57(1)-release (arm64-apple-darwin26)`.
+pub fn bash_major(version: &str) -> Option<u32> {
+    let rest = version.lines().next()?.split("version ").nth(1)?;
+    rest.split('.').next()?.trim().parse().ok()
+}
+
+/// Whether the checkout's `.mvn/maven.config` sets the compiler's `maxmem` or `meminitial`, so
+/// Maven passes javac a `-J` option and the wrapper's launcher arguments are never empty.
+fn maven_compiler_memory_set(workspace: &Path) -> bool {
+    use std::io::Read;
+    let path = workspace.join(MAVEN_CONFIG);
+    // A regular file only: opening a FIFO would block.
+    if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(&path)
+        .and_then(|file| file.take(MAX_MAVEN_CONFIG_BYTES).read_to_end(&mut bytes));
+    let text = String::from_utf8_lossy(&bytes);
+    read.is_ok()
+        && (text.contains("maven.compiler.maxmem") || text.contains("maven.compiler.meminitial"))
+}
+
+/// The warning for a checkout whose trusted scip-java build is Maven's and would run scip-java
+/// 0.14.2's javac wrapper (`#!/usr/bin/env bash`) under a bash older than 4 (#1755). The bash is
+/// the first on the child's `PATH` of that run (#1510, #1528): the JDK's `bin`, the declared
+/// `PATH`'s `mvn` directory when the checkout has no executable `mvnw`, then the system
+/// directories. `probe` gives its major version; without one there is no warning. The
+/// warning is left out when `.mvn/maven.config` already sets the workaround.
+fn maven_bash_warning(
+    workspace: &Path,
+    declared: &Declared,
+    probe: &dyn Fn(&Path) -> Option<u32>,
+) -> Option<Diagnostic> {
+    let maven = workspace.join("pom.xml").is_file()
+        && NOT_MAVEN
+            .iter()
+            .all(|file| std::fs::symlink_metadata(workspace.join(file)).is_err());
+    if !maven || maven_compiler_memory_set(workspace) {
+        return None;
+    }
+    let jdk = detect::select_jdk(declared, None).ok();
+    let mvn = (!detect::is_executable_file(&workspace.join("mvnw")))
+        .then(|| detect::find_on_path("mvn", &declared.path_dirs))
+        .flatten();
+    let dirs: Vec<&Path> = jdk
+        .iter()
+        .map(|jdk| jdk.java.dir.as_path())
+        .chain(mvn.as_deref())
+        .collect();
+    let bash = detect::find_on_path("bash", &profiles::child_path_dirs(&dirs))?.join("bash");
+    let major = probe(&bash)?;
+    (major < 4).then(|| Diagnostic {
+        code: SCIP_JAVA_BASH_UNSUPPORTED,
+        message: format!(
+            "a trusted scip-java run of this Maven checkout runs scip-java 0.14.2's javac wrapper \
+             with {} (bash {major}), where it stops with `LAUNCHER_ARGS[@]: unbound variable` \
+             when Maven passes javac no -J option (scip-code/scip-java#987); add \
+             -Dmaven.compiler.maxmem=<value> to the checkout's {MAVEN_CONFIG}",
+            bash.display()
+        ),
+    })
+}
+
+/// Set scip-java's `buildWarning` for the checkout at `workspace` (#1755). `probe` gives the
+/// major version of a `bash` executable, or `None` when it cannot tell; doctor itself runs
+/// nothing.
+pub fn add_maven_bash_warning(
+    report: &mut Report,
+    workspace: &Path,
+    declared: &Declared,
+    probe: &dyn Fn(&Path) -> Option<u32>,
+) {
+    if let Some(entry) = report
+        .producers
+        .iter_mut()
+        .find(|entry| entry.name == ProducerName::ScipJava.as_str())
+    {
+        entry.build_warning = maven_bash_warning(workspace, declared, probe);
     }
 }
 
@@ -651,6 +758,9 @@ pub fn render_producer(entry: &ProducerReport) -> String {
     }
     if let Some(warning) = &entry.coverage_warning {
         let _ = writeln!(out, "  warning: {warning}");
+    }
+    if let Some(warning) = &entry.build_warning {
+        let _ = writeln!(out, "  warning: {}: {}", warning.code, warning.message);
     }
     for need in entry.prerequisites.iter().filter(|need| !need.present) {
         let _ = writeln!(

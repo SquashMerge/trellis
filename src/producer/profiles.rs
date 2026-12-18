@@ -88,10 +88,18 @@ fn text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn path_with(dirs: &[&Path]) -> String {
+/// A child's `PATH` directories: `dirs`, then the system directories.
+pub fn child_path_dirs(dirs: &[&Path]) -> Vec<PathBuf> {
     dirs.iter()
+        .map(|dir| dir.to_path_buf())
+        .chain(SYSTEM_PATH.map(PathBuf::from))
+        .collect()
+}
+
+fn path_with(dirs: &[&Path]) -> String {
+    child_path_dirs(dirs)
+        .iter()
         .map(|dir| text(dir))
-        .chain(SYSTEM_PATH.map(str::to_owned))
         .collect::<Vec<_>>()
         .join(":")
 }

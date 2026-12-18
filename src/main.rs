@@ -891,6 +891,9 @@ fn producer_doctor(args: &ProducerDoctorArgs) -> Result<()> {
     );
     if let Ok(Some(root)) = &workspace {
         doctor::add_checkout_coverage(&mut report, root);
+        if let Ok(declared) = &declared {
+            doctor::add_maven_bash_warning(&mut report, root, declared, &bash_major_version);
+        }
     }
     if args.json {
         print_json(&report)
@@ -900,6 +903,45 @@ fn producer_doctor(args: &ProducerDoctorArgs) -> Result<()> {
         stdout.write_all(doctor::render(&report).as_bytes())?;
         Ok(stdout.flush()?)
     }
+}
+
+/// The major version `bash --version` reports for the `bash` at `bash`, for doctor's Maven
+/// check (#1755, owner ruling 2026-12-18). It runs with an empty environment and no input, and
+/// within a bound: one that does not exit in time, or prints no version, gives `None`.
+fn bash_major_version(bash: &std::path::Path) -> Option<u32> {
+    use std::io::Read;
+    const BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+    let mut child = std::process::Command::new(bash)
+        .arg("--version")
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() < BOUND => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => break None,
+        }
+    };
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let mut text = String::new();
+    child
+        .stdout
+        .take()?
+        .take(4096)
+        .read_to_string(&mut text)
+        .ok()?;
+    trellis::producer::doctor::bash_major(&text)
 }
 
 /// `producer install` (#880): the only caller of the pinned install.

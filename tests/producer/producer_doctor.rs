@@ -865,3 +865,81 @@ fn install_scip_java_creates_the_local_bin_it_names() {
         "{hint}"
     );
 }
+
+/// A fake `bash` that reports `version` as `bash --version` does.
+fn fake_bash(dir: &Path, version: &str) {
+    write_exe(
+        &dir.join("bash"),
+        format!("#!/bin/sh\necho 'GNU bash, version {version}(1)-release (fake)'\n").as_bytes(),
+    );
+}
+
+fn build_warning(host: &Host) -> Value {
+    entry(&host.doctor(), "scip-java")["buildWarning"].clone()
+}
+
+/// #1755: a Maven checkout whose trusted scip-java build would run the javac wrapper under a
+/// bash older than 4 gets `scip_java_bash_unsupported`, naming upstream #987 and the
+/// `.mvn/maven.config` workaround, in the JSON and the text report. The bash is the first on
+/// the run's child `PATH`: here the declared `mvn`'s directory, as the checkout has no `mvnw`.
+#[test]
+fn maven_on_bash_3_warns_with_the_workaround() {
+    let host = Host::new(&["pom.xml", "src/main/java/A.java"]);
+    host.jdk();
+    write_exe(&host.bin().join("mvn"), b"#!/bin/sh\n");
+    fake_bash(&host.bin(), "3.2.57");
+    let warning = build_warning(&host);
+    assert_eq!(warning["code"], "scip_java_bash_unsupported", "{warning}");
+    let message = warning["message"].as_str().unwrap();
+    for part in [
+        host.bin().join("bash").display().to_string().as_str(),
+        "(bash 3)",
+        "LAUNCHER_ARGS[@]: unbound variable",
+        "scip-code/scip-java#987",
+        "-Dmaven.compiler.maxmem=<value>",
+        ".mvn/maven.config",
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    let output = host.cli(&["producer", "doctor"]);
+    assert!(
+        text(&output.stdout).contains("  warning: scip_java_bash_unsupported: "),
+        "{}",
+        text(&output.stdout)
+    );
+}
+
+/// #1755: no warning once `.mvn/maven.config` sets the compiler's `maxmem` or `meminitial`,
+/// or when the run's bash is 4 or newer.
+#[test]
+fn maven_warning_is_suppressed_by_the_workaround_or_a_newer_bash() {
+    let host = Host::new(&["pom.xml", "src/main/java/A.java"]);
+    host.jdk();
+    write_exe(&host.bin().join("mvn"), b"#!/bin/sh\n");
+    fake_bash(&host.bin(), "3.2.57");
+    assert_eq!(build_warning(&host)["code"], "scip_java_bash_unsupported");
+    let config = host.checkout().join(".mvn/maven.config");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    for option in [
+        "-Dmaven.compiler.maxmem=1024m\n",
+        "-T 1C -Dmaven.compiler.meminitial=64m\n",
+    ] {
+        fs::write(&config, option).unwrap();
+        assert_eq!(build_warning(&host), Value::Null, "{option}");
+    }
+    fs::write(&config, "-T 1C\n").unwrap();
+    assert_eq!(build_warning(&host)["code"], "scip_java_bash_unsupported");
+    fake_bash(&host.bin(), "5.2.37");
+    assert_eq!(build_warning(&host), Value::Null);
+}
+
+/// #1755: a Gradle checkout runs no javac wrapper script, so it gets no warning on bash 3.
+#[test]
+fn gradle_gets_no_bash_warning() {
+    let host = Host::new(&["build.gradle", "src/main/java/A.java"]);
+    host.jdk();
+    write_exe(&host.bin().join("gradle"), b"#!/bin/sh\n");
+    write_exe(&host.bin().join("mvn"), b"#!/bin/sh\n");
+    fake_bash(&host.bin(), "3.2.57");
+    assert_eq!(build_warning(&host), Value::Null);
+}
