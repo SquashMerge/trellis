@@ -178,7 +178,40 @@ class EditTests(unittest.TestCase):
             ast.parse(source.replace(old, new))
             self.assertEqual(step["expect"], "delta")
         self.assertTrue({"body", "signature-param", "module-constant-type"} <= {s["kind"] for s in first})
+        # One file is every document, so any edit to it may escalate (#1767).
+        self.assertTrue(all(s["allowFull"] == "everything affected" for s in first))
         json.dumps(first)
+
+    def test_a_step_may_come_back_full_only_when_every_file_depends_on_its_edit(self):
+        # producers-python: every module loads `pkg`, and b imports a (#1767).
+        root = Path(tempfile.mkdtemp())
+        (root / "pkg").mkdir()
+        (root / "pkg/__init__.py").write_text('VERSION = "1"\n')
+        (root / "pkg/a.py").write_text('def greet(name):\n    return "hello " + name\n')
+        (root / "pkg/b.py").write_text(
+            'from pkg.a import greet\n\n\ndef welcome(user):\n    return greet(user) + "!"\n')
+        steps = edits.generate(root, 99, 1508)
+        allowed = {path for step in steps if "allowFull" in step for path in step["replace"]}
+        self.assertEqual(allowed, {"pkg/__init__.py"})
+        self.assertTrue(all(step["expect"] == "delta" for step in steps))
+        self.assertTrue({"pkg/a.py", "pkg/b.py"} <= {p for step in steps for p in step["replace"]})
+        # A relative import and a parent package count; an unrelated sibling does not.
+        (root / "pkg/a.py").write_text("from . import b\n")
+        (root / "other.py").write_text("X = 1\n")
+        users = edits.dependents(root, sorted(root.rglob("*.py")))
+        self.assertEqual(users[root / "pkg/b.py"], {root / "pkg/b.py", root / "pkg/a.py"})
+        self.assertEqual(users[root / "pkg/__init__.py"],
+                         {root / "pkg/__init__.py", root / "pkg/a.py", root / "pkg/b.py"})
+        self.assertEqual(users[root / "other.py"], {root / "other.py"})
+
+    def test_the_harness_accepts_full_only_for_the_reason_the_step_allows(self):
+        step = {"expect": "delta", "allowFull": "everything affected"}
+        self.assertTrue(harness.expected_mode(step, "delta", None))
+        self.assertTrue(harness.expected_mode(step, "full", "everything affected"))
+        self.assertFalse(harness.expected_mode(step, "full", "empty delta"))
+        self.assertFalse(harness.expected_mode(step, "reload", "everything affected"))
+        self.assertFalse(harness.expected_mode({"expect": "delta"}, "full", "everything affected"))
+        self.assertFalse(harness.expected_mode({"expect": "delta"}, "full", None))
 
 
 if __name__ == "__main__":

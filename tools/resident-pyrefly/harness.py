@@ -19,7 +19,8 @@ same tree with the same arguments:
    in hover text is presentation). A step
    marked `expect: reload` must make the driver ask for a new server, after which a new
    driver's full emission equals the CLI's; `expect: escalate` must give a full emission equal
-   to the CLI's. Each step is reverted, and the revert must equal the base again;
+   to the CLI's. A step with `allowFull: REASON` may also give a full emission, equal to the
+   CLI's, for that reason (#1767). Each step is reverted, and the revert must equal the base again;
 3. cancel: a full emission cancelled in band is answered `cancelled`, for that request, within
    2 s; a delta cancelled in band is answered `cancelled` at its revision, and the next delta
    from that revision applies the cancelled step;
@@ -37,10 +38,10 @@ usage:
 
 STEPS.json is a list of {"id", "kind", "replace"?: {path: [[old, new], ...]}, "add"?: {path:
 text}, "delete"?: [path], "site"?: {path: [[old, new], ...]}, "siteAdd"?: {path: text},
-"siteLink"?: {path: name}, "linkedTarget"?: {name: [[old, new], ...]}, "expect"?}: `old` occurs
-once in the base text; `site` and `siteAdd` edit the corpus's site-packages copy. `siteLink`
-first moves each named site-packages file out of the directory, leaves a symbolic link to it in
-its place and takes a full emission; `linkedTarget` then edits the moved file through its name,
+"siteLink"?: {path: name}, "linkedTarget"?: {name: [[old, new], ...]}, "expect"?, "allowFull"?}:
+`old` occurs once in the base text; `site` and `siteAdd` edit the corpus's site-packages copy.
+`siteLink` first moves each named site-packages file out of the directory, leaves a symbolic link
+to it in its place and takes a full emission; `linkedTarget` then edits the moved file through its name,
 so the link itself is unchanged; the link is undone after the step. `--generate` makes COUNT steps from the corpus (`edits.py`).
 """
 import argparse
@@ -221,6 +222,13 @@ def echo_problems(reply, worktree):
     for path in sorted(set(docs) - echoed):
         problems.append("emitted {0} without an echo".format(path))
     return problems
+
+
+def expected_mode(step, mode, reason):
+    """Whether a step's reply mode is the one it expects, or a full emission its `allowFull`
+    reason permits."""
+    return mode == step["expect"] or (mode == "full" and reason is not None
+                                      and reason == step.get("allowFull"))
 
 
 def first_difference(left, right):
@@ -530,7 +538,7 @@ class Corpus:
             row.update(self.check_delta(reply, step_docs, cli_docs, "step {0}".format(sid)))
             row["reemitted"] = len(reply.get("reemitted", []))
         expect = step.get("expect")
-        if expect and expect != mode:
+        if expect and not expected_mode(step, mode, row["reason"]):
             self.fail("step {0} ({1}): expected {2}, got {3}".format(sid, step.get("kind"), expect, mode))
         reply["artifact"].unlink()
         self.revert(step, saved)
@@ -550,7 +558,8 @@ class Corpus:
     def cancel_delta(self, steps, cli_docs, base_cli):
         """A delta cancelled in band leaves its step pending: the driver answers `cancelled` at
         the request's revision, and the next delta from there applies it."""
-        step = next((s for s in steps if s.get("expect") == "delta" and list(s.get("replace", {}))
+        step = next((s for s in steps if s.get("expect") == "delta" and "allowFull" not in s
+                     and list(s.get("replace", {}))
                      and all(p.endswith(".py") for p in s["replace"])), None)
         if step is None:
             return

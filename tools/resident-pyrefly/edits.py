@@ -9,6 +9,12 @@ changed, a function's docstring replaced, and a module constant's type changed. 
 line that occurs once in its file. The choice is seeded, so a corpus gives the same steps every
 time.
 
+The driver escalates a delta to a full emission, with the reason `everything affected`, when the
+documents it re-solves cover every document (#1767). A step may then come back full: it carries
+`"allowFull": "everything affected"` when every corpus file depends on the edited one, through
+its imports or its parent packages. That over-approximates what Pyrefly re-solves, so a step
+without it must stay a delta.
+
 usage: edits.py WORKTREE OUT.json COUNT [SEED]
 """
 import ast
@@ -91,12 +97,67 @@ def candidates(root, path):
     return found
 
 
+def dependents(root, paths):
+    """Each file's transitive dependents: the files that import it, or a submodule of it, or
+    lie in its package, directly or through other files."""
+    dotted = {}
+    for path in paths:
+        parts = list(path.relative_to(root).with_suffix("").parts)
+        if parts[-1] == "__init__":
+            parts.pop()
+        dotted[path] = parts
+    # A module is reachable by every suffix of its path: the corpus's search roots are unknown.
+    modules = {}
+    for path, parts in dotted.items():
+        for start in range(len(parts)):
+            modules.setdefault(".".join(parts[start:]), set()).add(path)
+    used_by = {path: set() for path in paths}
+    for path, parts in dotted.items():
+        # A module loads its parent packages.
+        names = {".".join(parts[start:-1]) for start in range(len(parts) - 1)}
+        try:
+            tree = ast.parse(path.read_text())
+        except (SyntaxError, UnicodeDecodeError, ValueError):
+            tree = ast.Module(body=[], type_ignores=[])
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                base = node.module or ""
+                if node.level:
+                    package = parts if path.name == "__init__.py" else parts[:-1]
+                    package = package[:max(0, len(package) - node.level + 1)]
+                    base = ".".join(package + ([base] if base else []))
+                if base:
+                    names.add(base)
+                names.update(".".join(filter(None, [base, alias.name])) for alias in node.names)
+        for name in names:
+            pieces = name.split(".")
+            # Importing a module loads its parent packages too.
+            for end in range(1, len(pieces) + 1):
+                for used in modules.get(".".join(pieces[:end]), ()):
+                    if used != path:
+                        used_by[used].add(path)
+    closure = {}
+    for path in paths:
+        seen, todo = {path}, [path]
+        while todo:
+            for user in used_by[todo.pop()] - seen:
+                seen.add(user)
+                todo.append(user)
+        closure[path] = seen
+    return closure
+
+
 def generate(root, count, seed):
     root = Path(root)
     pool = {kind: [] for kind in KINDS}
-    for path in sorted(root.rglob("*.py")):
+    paths = sorted(root.rglob("*.py"))
+    for path in paths:
         for kind, found in candidates(root, path).items():
             pool[kind].extend(found)
+    affects_all = {str(path.relative_to(root)) for path, users in dependents(root, paths).items()
+                   if len(users) == len(paths)}
     rng = random.Random(seed)
     steps, used = [], set()
     # Round-robin over the kinds, so every kind the corpus has is represented.
@@ -110,6 +171,8 @@ def generate(root, count, seed):
             used.add(chosen["where"])
             chosen["id"] = "{0}-{1}".format(len(steps) + 1, kind)
             chosen["expect"] = "delta"
+            if set(chosen["replace"]) <= affects_all:
+                chosen["allowFull"] = "everything affected"
             steps.append(chosen)
         pool = {kind: [s for s in found if s["where"] not in used] for kind, found in pool.items()}
     return steps
