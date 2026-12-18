@@ -4,12 +4,13 @@
 - **Owner ruling:** the owner moved [#1740](https://github.com/SquashMerge/trellis/issues/1740) into milestone 0.3 ahead of the next benchmark (2026-12-17), with the direction to leave agents less unsure of Trellis's evidence; the supervisor scoped it as a compact mirror of the answer's completeness in `page`, within the discovery pins
 - **Date:** 2026-12-17
 - **Ratification:** proposed, for ratification under the supervisor's delegation
-- **Amends:** [#1674 the summary](1674-answer-completeness.md#the-summary), [#1700 paging](1700-call-list-paging.md#paging), [#1584 closed output and rows](1584-explore.md#closed-output-and-rows)
+- **Amends:** [#1674 the summary](1674-answer-completeness.md#the-summary), [#1700 paging](1700-call-list-paging.md#paging), [#1584 closed output and rows](1584-explore.md#closed-output-and-rows), [#1688 the summary](1688-reference-completeness.md#the-summary)
 
-`toolVersion` is **70** (previously 69), the merge batch's value. Only the full output
-schemas of `trellis_incoming_calls` and `trellis_outgoing_calls` change. The tool
-descriptions and the default advertised envelopes, which type `page` as a bare object
-(#1698), are unchanged, so code-mode discovery stays the same size.
+`toolVersion` is **71** (previously 70, [#1688](1688-reference-completeness.md)), the
+merge batch's value. Only the full output schemas of `trellis_incoming_calls`,
+`trellis_outgoing_calls` and `trellis_references` change. The tool descriptions and the
+default advertised envelopes, which type `page` as a bare object (#1698), are unchanged, so
+code-mode discovery stays the same size.
 
 ## Why
 
@@ -37,6 +38,7 @@ page.completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UI
     `meta.native.outgoing` carries `completeness`, in both detail modes:
     `sections[].page.completeness`, beside the section's `offset`, `nextOffset` and `total`.
     This extends #1584's closed `Page` for those sections only.
+  - `trellis_references`: `data.page.completeness`, required (see [References](#references)).
   - **Unchanged:** every other page. That includes the structural `callers` of an
     `endpoint` target (#1584's `endpoint_site` rows, with `meta.endpoints` and a null
     `meta.native`), which have no native completeness and so no mirror; none is made up
@@ -67,12 +69,20 @@ and a new advertised key would cost discovery bytes.
 
 ## References
 
-`trellis_references` and Explore's references section have no per-answer completeness to
-mirror until #1688 lands. When it does, the same mirror applies to `trellis_references`'
-`data.page`.
+`trellis_references` carries its own completeness since #1688, and its `data.page` repeats
+it the same way: `data.page.completeness` holds the summary's `status`, `truncated`
+(always false: the summary is the whole relation before paging), `boundSites`,
+`unprovenSites` and `gapDocuments`. Like the summary, the mirror is the same on every page
+of one basis and in every `groupBy` mode. `gaps`, `gapCauses`, `limits` and `note` stay only
+in `data.completeness`.
+
+Explore's `references` section is unchanged. Its `out`, `in` and `users` headers each carry
+their own completeness under `meta.references`, and its one `page` pages the rows of both
+directions, so there is no single answer completeness for it to repeat.
 
 ## Catalog
 
-The full output schemas of the two call lists add the required, closed `completeness`
-object to `data.page`, and the page's description says it repeats those fields of
-`data.completeness`. Explore's sections are open objects, so its schema is unchanged.
+The full output schemas of the two call lists and of `trellis_references` add the required,
+closed `completeness` object to `data.page`, described as repeating those fields of
+`data.completeness` (`truncated` is `const:false` for references, as in #1688's summary).
+Explore's sections are open objects, so its schema is unchanged.

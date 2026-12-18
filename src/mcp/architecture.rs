@@ -76,6 +76,7 @@ pub fn entries() -> Vec<Value> {
         if entry["name"] == "trellis_references" {
             entry["outputSchema"]["$defs"]["Site"]["properties"]["origin"] =
                 super::catalog::reference_origin_schema();
+            reference_completeness_schema(&mut entry["outputSchema"]);
         }
         if matches!(
             entry["name"].as_str(),
@@ -254,6 +255,42 @@ pub fn envelope(id: &Value, payload: Value) -> Value {
     envelope_with(id, payload, semantic)
 }
 
+/// #1688: `trellis_references` data requires its closed `completeness`.
+fn reference_completeness_schema(output: &mut Value) {
+    let uint = json!({"$ref":"#/$defs/UInt"});
+    let causes = crate::store::unmeasured::REFERENCE_GAP_CAUSES;
+    output["$defs"]["ReferenceCompleteness"] = json!({"type":"object","additionalProperties":false,
+        "properties":{"status":{"enum":["complete","partial"]},"truncated":{"const":false},
+            "boundSites":uint,"unprovenSites":uint,"gapDocuments":uint,
+            "gaps":{"type":"array","maxItems":crate::store::unmeasured::SAMPLES,"items":{"type":"object",
+                "additionalProperties":false,"properties":{"path":{"$ref":"#/$defs/Path"},"line":uint,
+                "cause":{"enum":causes}},"required":["path","line","cause"]}},
+            "gapCauses":{"type":"array","items":{"type":"object","additionalProperties":false,
+                "properties":{"cause":{"enum":causes},"count":uint},"required":["cause","count"]}},
+            "limits":{"type":"array","items":{"enum":crate::references::completeness::LIMIT_CODES}},
+            "note":{"$ref":"#/$defs/Text"}},
+        "required":["status","truncated","boundSites","unprovenSites","gapDocuments","gaps",
+            "gapCauses","limits","note"]});
+    let data = &mut output["oneOf"][0]["properties"]["data"];
+    // #1740: the page repeats the status, the cut and the counts.
+    let page = &mut data["properties"]["page"];
+    page["properties"]["completeness"] = json!({"type":"object","additionalProperties":false,
+        "properties":{"status":{"enum":["complete","partial"]},"truncated":{"const":false},
+            "boundSites":uint,"unprovenSites":uint,"gapDocuments":uint},
+        "required":super::projection::completeness::PAGE_FIELDS,
+        "description":"Repeats those fields of data.completeness."});
+    page["required"]
+        .as_array_mut()
+        .expect("references page required fields")
+        .push(json!("completeness"));
+    data["properties"]["completeness"] = json!({"$ref":"#/$defs/ReferenceCompleteness",
+        "description":"The whole relation's completeness before paging (#1688): complete when every site is proved and no uncovered source in the searched documents could hold another; gaps name causes."});
+    data["required"]
+        .as_array_mut()
+        .expect("references data required fields")
+        .push(json!("completeness"));
+}
+
 /// Whether an answer rests on semantic evidence (#523, #664): references with semantic
 /// sites, or rule evidence that cites a producer's call binding or type relationship. Read
 /// before evidence sampling, so evidence the sample leaves out still counts.
@@ -282,13 +319,35 @@ pub fn envelope_with(id: &Value, payload: Value, semantic: bool) -> Value {
     let basis = json!({"indexGeneration":payload["indexGeneration"],"indexRevision":payload["indexRevision"]});
     // An answer resting on semantic evidence is not syntax-only (#523, #664); other results
     // keep the note.
-    let warnings = if semantic {
-        json!([])
-    } else {
-        json!([{"code":"syntaxOnly","message":"Structural syntax evidence is not semantic dependency resolution","provenanceId":null}])
-    };
+    let mut warnings = Vec::new();
+    // #1688: a references answer with its own completeness is partial exactly when that
+    // completeness is, and says where uncovered source could hold another site. Every other
+    // architecture answer stays partial by its contract.
+    let completeness = payload
+        .get("completeness")
+        .filter(|_| payload.get("referencesVersion").is_some());
+    let partial = completeness.is_none_or(|completeness| completeness["status"] != "complete");
+    if let Some(warning) = completeness.and_then(reference_gap_warning) {
+        warnings.push(warning);
+    }
+    if !semantic {
+        warnings.push(json!({"code":"syntaxOnly","message":"Structural syntax evidence is not semantic dependency resolution","provenanceId":null}));
+    }
     json!({"schemaVersion":1,"requestId":id,"evidenceBasis":basis,"data":payload,
-        "warnings":warnings,"partial":true,"truncated":false,"truncationReason":null})
+        "warnings":warnings,"partial":partial,"truncated":false,"truncationReason":null})
+}
+
+/// #1688: the scoped `coverageIncomplete` warning of a references answer, present only when
+/// uncovered source in the documents it searched could hold another of its sites.
+fn reference_gap_warning(completeness: &Value) -> Option<Value> {
+    let documents = completeness["gapDocuments"].as_u64().filter(|n| *n > 0)?;
+    let first = completeness["gaps"].get(0)?;
+    Some(json!({"code":"coverageIncomplete","message":format!(
+        "Uncovered source in {documents} searched {} could hold a reference of this answer; first at {}:{} ({})",
+        if documents == 1 { "document" } else { "documents" },
+        first["path"].as_str().unwrap_or_default(),
+        first["line"],
+        first["cause"].as_str().unwrap_or_default()),"provenanceId":null}))
 }
 
 /// The envelope of a `trellis_rules_for` answer (#1376): its basis is the head it read, and
@@ -433,6 +492,13 @@ pub fn store_arguments(name: &str, arguments: &Value) -> Value {
         object.remove("compact");
         if !matches!(name, "trellis_references" | "trellis_rules_explain") {
             object.remove("limit");
+        }
+        // #1688: an MCP references answer carries its own completeness.
+        if name == "trellis_references" {
+            object.insert(
+                crate::architecture_core::COMPLETENESS_ARGUMENT.into(),
+                Value::Bool(true),
+            );
         }
     }
     arguments
@@ -1034,6 +1100,14 @@ fn paged(id: &Value, name: &str, mut envelope: Value, paging: Paging, modern: bo
     if name == "trellis_rules_check" {
         envelope["data"]["page"]["status"] = json!(status);
     }
+    // #1740: a references page repeats the answer's completeness, for projections that keep
+    // `page` and drop the rest.
+    if name == "trellis_references"
+        && let Some(summary) =
+            super::projection::completeness::page_summary(&envelope["data"]["completeness"])
+    {
+        envelope["data"]["page"]["completeness"] = summary;
+    }
     let bases = if rules {
         envelope["data"]["semanticBases"] = json!([]);
         intern_rule_bases(&mut items)
@@ -1508,6 +1582,44 @@ fn capped_whole(id: &Value, name: &str, envelope: Value, modern: bool) -> Value 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1688: a references answer is partial exactly when its own completeness is, whatever
+    /// checkout-wide catch-up the legacy `data.partial` reports; other architecture answers
+    /// stay partial by their contract.
+    #[test]
+    fn references_envelope_follows_its_own_completeness() {
+        let payload = |status: &str, gaps: Value| {
+            json!({"referencesVersion":"references:v2","indexGeneration":"g","indexRevision":1,
+                "partial":true,"completeness":{"status":status,"gapDocuments":gaps.as_array().unwrap().len(),
+                "gaps":gaps}})
+        };
+        let complete = envelope_with(&json!(1), payload("complete", json!([])), false);
+        assert_eq!(complete["partial"], false);
+        assert_eq!(complete["warnings"][0]["code"], "syntaxOnly");
+        assert_eq!(complete["data"]["partial"], true);
+        let gap = json!([{"path":"src/a.rs","line":3,"cause":"opaqueMacros"}]);
+        let partial = envelope_with(&json!(1), payload("partial", gap), true);
+        assert_eq!(partial["partial"], true);
+        let codes: Vec<_> = partial["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["code"].clone())
+            .collect();
+        assert_eq!(codes, [json!("coverageIncomplete")]);
+        assert!(
+            partial["warnings"][0]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("first at src/a.rs:3 (opaqueMacros)")
+        );
+        let check = envelope_with(
+            &json!(1),
+            json!({"indexGeneration":"g","indexRevision":1}),
+            true,
+        );
+        assert_eq!(check["partial"], true);
+    }
 
     #[test]
     fn compact_rules_catalog_schemas_validate_full_and_projected_entries() {

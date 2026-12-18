@@ -178,7 +178,7 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 70);
+  assert.equal(describe.toolVersion.const, 71);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -684,6 +684,17 @@ test("references groupBy input and group rows are closed", () => {
     (({ test, ...rest }) => rest)(row)]) {
     assert.equal(rows([invalid]), false, JSON.stringify(invalid));
   }
+  // #1740: every page repeats the answer's completeness, which is never truncated by paging.
+  assert.ok(data.properties.page.required.includes("completeness"));
+  const page = ajv.compile({ $schema: references.outputSchema.$schema, $defs: references.outputSchema.$defs,
+    ...data.properties.page });
+  const completeness = { status: "partial", truncated: false, boundSites: 4, unprovenSites: 1, gapDocuments: 0 };
+  assert.ok(page({ offset: 0, nextOffset: 5, total: 9, completeness }), JSON.stringify(page.errors));
+  for (const invalid of [{ ...completeness, truncated: true }, { ...completeness, note: "x" },
+    (({ gapDocuments, ...rest }) => rest)(completeness)]) {
+    assert.equal(page({ offset: 0, nextOffset: 5, total: 9, completeness: invalid }), false, JSON.stringify(invalid));
+  }
+  assert.equal(page({ offset: 0, nextOffset: 5, total: 9 }), false);
 });
 
 // #864: each tool advertises one closed `Failure` envelope. It accepts every failure the

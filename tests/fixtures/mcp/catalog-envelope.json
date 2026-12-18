@@ -1219,6 +1219,9 @@
         },
         "data": {
           "properties": {
+            "completeness": {
+              "type": "object"
+            },
             "counts": {
               "type": "object"
             },
