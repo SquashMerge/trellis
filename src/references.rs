@@ -3750,7 +3750,7 @@ fn prepare_file(
         let mut anchor: Option<usize> = None;
         let mut invocation: Option<usize> = None;
         let mut historical_anchor: Option<usize> = None;
-        let bound_end = underscore_import_path_end(doc, tree, &item).unwrap_or(item.end);
+        let bound_end = unnamed_import_path_end(doc, tree, &item).unwrap_or(item.end);
         for (_, indexes) in anchors_by_start.range(item.start..item.end) {
             for &index in indexes {
                 owner_step(&mut work, check)?;
@@ -3831,24 +3831,38 @@ fn prepare_file(
     })
 }
 
-/// Where the path of a Rust `path as _` import site ends (#1493). The import binds no name,
-/// and no producer names its `_`: the site is bound by the anchor of the item it brings into
-/// scope, which ends where the path does. `None` for any other site.
-fn underscore_import_path_end(doc: &DocumentInput, tree: &Tree, site: &RawSite) -> Option<usize> {
+/// Where the path of a Rust import site that names no item of its own ends (#1493, #1741).
+/// A `path as _` import binds no name, and a `path::*` glob none of its path's, at the top of
+/// a `use` or as a leaf of a use-tree group alike; no producer names the `_` or the `*`. The
+/// site is bound by the anchor where its path ends: the item `as _` brings into scope, or the
+/// module the glob reads. `None` for any other site, a glob with no path of its own included.
+fn unnamed_import_path_end(doc: &DocumentInput, tree: &Tree, site: &RawSite) -> Option<usize> {
     if site.kind != "import" || doc.key.language != "rust" {
         return None;
     }
     let node = tree
         .root_node()
         .descendant_for_byte_range(site.start, site.end)?;
-    if node.kind() != "use_as_clause" || node.byte_range() != (site.start..site.end) {
+    if node.byte_range() != (site.start..site.end) {
         return None;
     }
-    let alias = node.child_by_field_name("alias")?;
-    if doc.file.text.get(alias.byte_range()) != Some("_") {
-        return None;
+    match node.kind() {
+        "use_as_clause" => {
+            let alias = node.child_by_field_name("alias")?;
+            if doc.file.text.get(alias.byte_range()) != Some("_") {
+                return None;
+            }
+            node.child_by_field_name("path").map(|path| path.end_byte())
+        }
+        "use_wildcard" => {
+            let mut cursor = node.walk();
+            let path = node
+                .named_children(&mut cursor)
+                .find(|child| !child.is_extra())?;
+            Some(path.end_byte())
+        }
+        _ => None,
     }
-    node.child_by_field_name("path").map(|path| path.end_byte())
 }
 
 fn map_batch<T: Sync, R: Send>(
