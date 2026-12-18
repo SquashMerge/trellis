@@ -490,7 +490,12 @@ impl ArchitectureCore {
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<Projection> {
         let keep = selection.source_filter(check)?;
-        let rows = response.architecture_producer_references(self.pin, keep, check)?;
+        let rows = response.architecture_producer_references(
+            self.pin,
+            selection.reference_paths(),
+            keep,
+            check,
+        )?;
         let mut projection = self.references.select_display(
             selection,
             rows,

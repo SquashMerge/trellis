@@ -62,6 +62,29 @@ impl Default for McpReferenceScope<'_> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test hook (#1743): the rows this thread's producer reference reads visited and the
+    /// SQLite VM steps they took, since the last [`take_producer_reference_work`].
+    static PRODUCER_REFERENCE_WORK: std::cell::Cell<(usize, i64)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The producer reference rows visited and VM steps taken on this thread since the last call.
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) fn take_producer_reference_work() -> (usize, i64) {
+    PRODUCER_REFERENCE_WORK.with(|work| work.replace((0, 0)))
+}
+
+/// The source and destination documents, by path, a whole-checkout display read selects
+/// (#1743). The read filters on them in SQL, so it decodes only rows it may keep; `None`
+/// admits every path.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReferencePaths<'a> {
+    pub sources: Option<&'a BTreeSet<String>>,
+    pub destinations: Option<&'a BTreeSet<String>>,
+}
+
 #[derive(Clone)]
 pub struct McpReferenceRelation {
     /// One group per supplied subject, in the same order, after direction and scope
@@ -182,6 +205,7 @@ impl EvidenceResponse {
                 &selected,
                 &producers,
                 Some((direction, subjects, &serde_json::to_string(&rows)?)),
+                ReferencePaths::default(),
                 check,
                 |index, fact_row, row| {
                     if window.contains(&(index, fact_row)) {
@@ -205,16 +229,19 @@ impl EvidenceResponse {
         })
     }
 
+    /// The selected producer references whose source and destination paths `paths` admits
+    /// and `keep` accepts. Rows outside `paths` are never decoded (#1743).
     pub(crate) fn architecture_producer_references(
         &self,
         pin: IndexPin,
+        paths: ReferencePaths<'_>,
         keep: impl Fn(&DocumentKey, &DocumentKey) -> bool,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Vec<McpProducerReference>> {
         let selected = self.selected(Some(pin))?;
         let producers = reference_producers(&self.db, &selected, None)?;
         let mut references = Vec::new();
-        self.read_producer_references(&selected, &producers, None, check, |_, _, row| {
+        self.read_producer_references(&selected, &producers, None, paths, check, |_, _, row| {
             if keep(&row.fact.document, &row.fact.target_document) {
                 ensure!(
                     references.len() < crate::references::site_limit(),
@@ -286,6 +313,8 @@ impl EvidenceResponse {
                     selected.key,
                     producers,
                     subject_rows,
+                    None::<&str>,
+                    None::<&str>,
                     i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX)
                 ],
                 |row| row.get(0),
@@ -326,6 +355,8 @@ impl EvidenceResponse {
             selected.key,
             producers,
             subject_rows,
+            Option::<&str>::None,
+            Option::<&str>::None,
             Option::<&str>::None
         ])?;
         while let Some(row) = rows.next()? {
@@ -386,13 +417,22 @@ impl EvidenceResponse {
         selected: &ReadRevision,
         producers: &str,
         subjects: Option<(GraphDirection, &[&Declaration], &str)>,
+        paths: ReferencePaths<'_>,
         check: &mut dyn FnMut() -> Result<()>,
         mut visit: impl FnMut(usize, i64, McpProducerReference) -> Result<()>,
     ) -> Result<()> {
         check()?;
-        if subjects.is_some_and(|(_, subjects, _)| subjects.is_empty()) || producers == "{}" {
+        if subjects.is_some_and(|(_, subjects, _)| subjects.is_empty())
+            || producers == "{}"
+            || paths.sources.is_some_and(BTreeSet::is_empty)
+            || paths.destinations.is_some_and(BTreeSet::is_empty)
+        {
             return Ok(());
         }
+        let path_set =
+            |paths: Option<&BTreeSet<String>>| paths.map(serde_json::to_string).transpose();
+        let (source_paths, destination_paths) =
+            (path_set(paths.sources)?, path_set(paths.destinations)?);
         let (filter, subject_rows, fact_rows) = match subjects {
             Some((direction, subjects, rows)) => {
                 let (filter, keys) = self.reference_subjects(direction, subjects, check)?;
@@ -400,7 +440,8 @@ impl EvidenceResponse {
             }
             None => (
                 "SELECT 0 AS subject, r.rowid AS fact_row, p.* FROM payloads p
-                JOIN semantic_producer_references r ON r.payload_id=p.payload_id WHERE ?3 IS NULL",
+                JOIN semantic_producer_references r ON r.payload_id=p.payload_id WHERE ?3 IS NULL
+                AND (?5 IS NULL OR r.target_path IN (SELECT value FROM json_each(?5)))",
                 String::new(),
                 None,
             ),
@@ -425,15 +466,25 @@ impl EvidenceResponse {
             LEFT JOIN semantic_raw_batches batch ON batch.batch_id=cap.batch_id",
         );
         let mut statement = self.db.prepare_cached(&sql)?;
+        #[cfg(test)]
+        statement.reset_status(rusqlite::StatementStatus::VmStep);
         let mut rows = statement.query(params![
             selected.key,
             producers,
             subjects.map(|_| subject_rows.as_str()),
+            source_paths,
+            destination_paths,
             fact_rows
         ])?;
         let mut bases = BTreeMap::<i64, sem::SemanticBasis>::new();
+        #[cfg(test)]
+        let mut visited = 0;
         while let Some(row) = rows.next()? {
             check()?;
+            #[cfg(test)]
+            {
+                visited += 1;
+            }
             #[cfg(feature = "test-support")]
             REFERENCE_ROWS_DECODED.with(|rows| rows.set(rows.get() + 1));
             self.check_reference_dispositions(row.get(40)?, row.get(41)?)?;
@@ -561,6 +612,15 @@ impl EvidenceResponse {
                     projection,
                 },
             )?;
+        }
+        #[cfg(test)]
+        {
+            drop(rows);
+            let steps = statement.get_status(rusqlite::StatementStatus::VmStep);
+            PRODUCER_REFERENCE_WORK.with(|work| {
+                let (rows, total) = work.get();
+                work.set((rows + visited, total + i64::from(steps)));
+            });
         }
         Ok(())
     }
@@ -4416,16 +4476,22 @@ pub(crate) mod producer_reference_tests {
 
     impl ReferenceFixture {
         pub(crate) fn new() -> Self {
-            Self::publish(false)
+            Self::publish(false, "")
         }
 
         /// A synthetic two-document variant of the fixture. Move only the target's SCIP
         /// definition; leave the source's measured call without a cross-document binding.
         pub(crate) fn split() -> Self {
-            Self::publish(true)
+            Self::publish(true, "")
         }
 
-        fn publish(split: bool) -> Self {
+        /// The fixture with `filler` appended to the source document after the captured
+        /// text, which the capture's ranges never reach (#1743).
+        pub(crate) fn with_source_suffix(filler: &str) -> Self {
+            Self::publish(false, filler)
+        }
+
+        fn publish(split: bool, filler: &str) -> Self {
             let state = tempfile::tempdir().unwrap();
             let root = tempfile::tempdir().unwrap();
             let physical = root.path().canonicalize().unwrap();
@@ -4443,7 +4509,7 @@ pub(crate) mod producer_reference_tests {
                 .unwrap();
                 fs::write(physical.join("extra.js"), "function unrelated() {}\n").unwrap();
             } else {
-                fs::write(physical.join(PATH), TEXT).unwrap();
+                fs::write(physical.join(PATH), format!("{TEXT}{filler}")).unwrap();
             }
             fs::write(
                 physical.join("Cargo.toml"),
@@ -4652,7 +4718,14 @@ pub(crate) mod producer_reference_tests {
             let mut statement = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             statement
                 .query_map(
-                    params![None::<&str>, None::<&str>, None::<&str>, None::<&str>],
+                    params![
+                        None::<&str>,
+                        None::<&str>,
+                        None::<&str>,
+                        None::<&str>,
+                        None::<&str>,
+                        None::<&str>
+                    ],
                     |row| row.get::<_, String>(3),
                 )
                 .unwrap()
@@ -4747,7 +4820,14 @@ pub(crate) mod producer_reference_tests {
         let steps = |sql: &str, limit: Option<i64>| {
             let mut statement = db.prepare(sql).unwrap();
             let mut rows = statement
-                .query(params![selected.key, producers, subjects, limit])
+                .query(params![
+                    selected.key,
+                    producers,
+                    subjects,
+                    None::<&str>,
+                    None::<&str>,
+                    limit
+                ])
                 .unwrap();
             let mut first = None;
             while let Some(row) = rows.next().unwrap() {
@@ -5070,7 +5150,12 @@ pub(crate) mod producer_reference_tests {
             (
                 directional(GraphDirection::Callers, target),
                 directional(GraphDirection::Callees, &fixture.caller),
-                read.architecture_producer_references(pin, |_, _| true, &mut || Ok(())),
+                read.architecture_producer_references(
+                    pin,
+                    Default::default(),
+                    |_, _| true,
+                    &mut || Ok(()),
+                ),
             )
         };
         let rows = |pin| {
@@ -5319,7 +5404,12 @@ pub(crate) mod producer_reference_tests {
                 .err()
                 .unwrap();
             let architecture = read
-                .architecture_producer_references(fixture.pin, |_, _| true, &mut || Ok(()))
+                .architecture_producer_references(
+                    fixture.pin,
+                    Default::default(),
+                    |_, _| true,
+                    &mut || Ok(()),
+                )
                 .err()
                 .unwrap();
             for error in [directional, architecture] {
@@ -8048,8 +8138,9 @@ mod find_scope_tests {
     }
 }
 
-/// The selected producer payloads a reference read joins: `?1` is the selected revision and
-/// `?2` the JSON map of selected producers by language.
+/// The selected producer payloads a reference read joins: `?1` is the selected revision,
+/// `?2` the JSON map of selected producers by language and `?4`, when not null, the JSON
+/// array of source paths a display read selects (#1743).
 const REFERENCE_PAYLOADS: &str = "WITH payloads AS (
             SELECT d.vid,v.id AS version_id,v.content_hash,d.language,d.path,
                 n.source_set_id AS source_set,c.payload_id,c.tuple_id,c.producer_id,
@@ -8067,23 +8158,27 @@ const REFERENCE_PAYLOADS: &str = "WITH payloads AS (
             JOIN native_revisions b ON b.id=c.revision_id AND b.source_set_id=n.source_set_id
             JOIN semantic_payloads p ON p.payload_id=c.payload_id
             WHERE d.revision_id=?1 AND c.selected=1
+              AND (?4 IS NULL OR d.path IN (SELECT value FROM json_each(?4)))
               AND c.state IN ('complete','partial') AND pd.pending IS NOT 1
               AND ((d.coverage_selected=1 AND p.version_id=v.id)
                 OR (o.basis_pin IS NOT NULL AND pd.pending IS NULL))
         )";
 
 /// #1690: an index-served bound on a directional read's matching rows, before any sort: at
-/// most `?4` rows of `filter` (its subjects in `?3`) are visited, with no ORDER BY.
+/// most `?6` rows of `filter` (its subjects in `?3`) are visited, with no ORDER BY. `?4` and
+/// `?5` are the display path filters, null here.
 fn reference_bound_sql(filter: &str) -> String {
     format!(
-        "{REFERENCE_PAYLOADS}, matching AS ({filter}) SELECT count(*) FROM (SELECT 1 FROM matching LIMIT ?4)"
+        "{REFERENCE_PAYLOADS}, matching AS ({filter})
+        SELECT count(*) FROM (SELECT 1 FROM matching WHERE ?5 IS NULL LIMIT ?6)"
     )
 }
 
 /// One selected producer reference read: `filter` is the `matching` CTE (its subjects in
-/// `?3`), `columns` the selected columns and `proofs` any further joins they need. `?4`, when
-/// not null, is a JSON array of the fact rows to keep. The order is the #1690 segment order
-/// within each subject.
+/// `?3`), `columns` the selected columns and `proofs` any further joins they need. `?5`, when
+/// not null, is the JSON array of destination paths a display read selects (#1743), and
+/// `?6` the JSON array of the fact rows to keep. The order is the #1690 segment order within
+/// each subject.
 fn reference_sql(filter: &str, columns: &str, proofs: &str) -> String {
     // Current rows must reach a current declaration. A projection instead follows
     // the publisher's endpoint disposition for this producer at the same basis, in
@@ -8112,13 +8207,15 @@ fn reference_sql(filter: &str, columns: &str, proofs: &str) -> String {
         LEFT JOIN semantic_basis b ON b.payload_id=p.payload_id AND b.basis_id=p.basis_id
         LEFT JOIN semantic_coverage_freshness f ON f.revision_id=m.reading AND f.tuple_id=m.tuple_id AND f.basis_id=b.basis_id
         {proofs}
-        WHERE (?4 IS NULL OR m.fact_row IN (SELECT value FROM json_each(?4)))
+        WHERE (?6 IS NULL OR m.fact_row IN (SELECT value FROM json_each(?6)))
+          AND (?5 IS NULL OR r.target_path IN (SELECT value FROM json_each(?5)))
           AND ((m.basis_pin IS NOT NULL AND m.source_pending IS NULL)
           OR (target_language.language IS NOT NULL AND endpoint.pending IS NULL)
           OR ((m.basis_pin IS NULL OR (old.vid IS NOT NULL AND endpoint.pending=0))
             AND (target.syntax_id IS NULL OR (f.freshness IS NOT 'stale' AND NOT EXISTS (
                 SELECT 1 FROM semantic_references nr
-                JOIN native_version_references nv ON nv.vid=m.vid AND nv.id=nr.reference_id
+                JOIN native_version_references nv INDEXED BY native_version_references_span
+                  ON nv.vid=m.vid AND nv.id=nr.reference_id
                 JOIN semantic_provenance np ON np.payload_id=nr.payload_id AND np.ordinal=nr.provenance_ordinal
                 JOIN semantic_coverage_freshness nf ON nf.revision_id=m.reading AND nf.tuple_id=m.tuple_id AND nf.basis_id=np.basis_id
                 WHERE nr.payload_id=m.payload_id AND nr.site='use' AND nr.resolution='resolved'
