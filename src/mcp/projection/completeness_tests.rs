@@ -461,8 +461,10 @@ fn graph_page_in(
     let mut query = crate::mcp::tools::call_graph_query(&arguments);
     query.app_paths =
         app.map(|files| std::sync::Arc::new(files.iter().map(|file| (*file).to_owned()).collect()));
+    // The unscoped answer the MCP read projects (#1687).
+    let lean = direction == crate::graph_query::GraphDirection::Callers;
     let mut answer = read
-        .graph_query_directed(&query, direction, Some(fixture.pin), &mut || Ok(()))
+        .graph_query_reading(&query, direction, Some(fixture.pin), &mut || Ok(()), lean)
         .unwrap();
     let unmeasured = match &answer.outcome {
         Ok(result) => read
@@ -485,7 +487,95 @@ fn graph_page_in(
     .unwrap()
     .unwrap();
     super::size_tests::assert_catalog_valid("trellis_call_graph", &[&page]);
+    assert_agrees(&page);
     page
+}
+
+/// #1687: the contract-v1 `GraphResult` and the envelope agree by construction: the envelope
+/// repeats the result's `partial` and `warnings`, which follow the answer's completeness.
+fn assert_agrees(page: &Value) {
+    let result = &page["data"]["result"];
+    assert_eq!(result["partial"], page["partial"], "{page}");
+    assert_eq!(result["warnings"], page["warnings"], "{page}");
+    let historical = result["semanticProjections"]
+        .as_array()
+        .is_some_and(|projections| !projections.is_empty());
+    assert_eq!(
+        page["partial"].as_bool().unwrap(),
+        page["data"]["completeness"]["status"] == "partial" || historical,
+        "{page}"
+    );
+    assert_eq!(
+        page["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning["code"] == "coverageIncomplete"),
+        page["data"]["completeness"]["gapDocuments"] != 0,
+        "{page}"
+    );
+}
+
+/// #1687: `GraphResult.partial` and its `coverageIncomplete` are scoped to the answer's sites.
+/// The documents here have selected `partial` native tuples from opaque macros, returned in
+/// `result.coverage`, yet no gap could hold a site of an expanded node and every site is
+/// bound: the result is not partial. A gap that spells an expanded name, an unproven site or
+/// a graph bound (`maxNodes`) each makes it partial.
+#[test]
+fn graph_result_partial_follows_the_answers_sites() {
+    let quiet = "fn H() { wrap!(other()); }\n";
+    let calm = "fn U() {}\n";
+    let cases = [
+        // (hidden, u, extra, partial, gap)
+        (quiet, calm, json!({}), false, false),
+        ("fn H() { wrap!(Target()); }\n", calm, json!({}), true, true),
+        (quiet, "fn U() { Target(); }\n", json!({}), true, false),
+        (quiet, calm, json!({"maxNodes":2}), true, false),
+    ];
+    for (hidden, u, extra, partial, gap) in cases {
+        let fixture = PublishedFixture::new(
+            &[
+                ("defs/target.rs", "fn Target() { quiet![1]; }\n"),
+                ("src/a.rs", "fn A() { Target(); quiet!(1, other(2)); }\n"),
+                ("src/c.rs", "fn C() { Target(); }\n"),
+                ("src/noise.rs", "fn N() { other!(x, y()); }\n"),
+                ("src/hidden.rs", hidden),
+                ("src/u.rs", u),
+            ],
+            &[
+                ("src/a.rs", "defs/target.rs"),
+                ("src/c.rs", "defs/target.rs"),
+            ],
+        );
+        let mut arguments = json!({"direction":"callers"});
+        for (key, value) in extra.as_object().unwrap() {
+            arguments[key] = value.clone();
+        }
+        let run = graph_run(&fixture, ("defs/target.rs", "Target"), arguments, None);
+        let result = run.answer.outcome.as_ref().unwrap();
+        assert!(
+            result
+                .coverage
+                .iter()
+                .any(|row| row.selected
+                    && row.state == crate::semantic_evidence::CoverageState::Partial),
+            "{}",
+            run.full
+        );
+        for page in [&run.full, &run.compact] {
+            let labels = &page["data"]["result"];
+            assert_eq!(labels["partial"], partial, "{hidden} {u} {extra}: {page}");
+            assert_eq!(
+                labels["warnings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|warning| warning["code"] == "coverageIncomplete"),
+                gap,
+                "{page}"
+            );
+        }
+    }
 }
 
 /// Caller graphs probe each expanded node's searched scope for its name: a macro gap that
@@ -894,13 +984,11 @@ fn graph_run(
     };
     let query = crate::mcp::tools::call_graph_query(&arguments);
     crate::graph_read::take_semantic_reads();
-    let mut answer = match lean {
-        Some(lean) => {
-            read.graph_query_reading(&query, direction, Some(fixture.pin), &mut || Ok(()), lean)
-        }
-        None => read.graph_query_directed(&query, direction, Some(fixture.pin), &mut || Ok(())),
-    }
-    .unwrap();
+    // The unscoped answer the MCP read projects (#1687), lean for callers by default.
+    let lean = lean.unwrap_or(direction == crate::graph_query::GraphDirection::Callers);
+    let mut answer = read
+        .graph_query_reading(&query, direction, Some(fixture.pin), &mut || Ok(()), lean)
+        .unwrap();
     let reads = crate::graph_read::take_semantic_reads();
     let result = answer.outcome.as_ref().unwrap();
     let unmeasured = read
@@ -928,6 +1016,7 @@ fn graph_run(
         .unwrap()
         .unwrap();
         super::size_tests::assert_catalog_valid("trellis_call_graph", &[&page]);
+        assert_agrees(&page);
         page
     };
     let (full, compact) = (page(false), page(true));

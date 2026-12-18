@@ -12,6 +12,40 @@ pub(crate) struct SourceFacts {
     /// A projected source's semantic endpoint documents: those whose eligibility its Read B
     /// reads under its producer at the current pin (#934, #1310). Empty for a current source.
     pub(crate) eligibility: Arc<[u32]>,
+    /// What its sites resolved to, and what each resolution read in the source's own syntax,
+    /// in site order (#1681): a build over a changed Rust catalog reuses the source, and keeps
+    /// its charge plan, only when its replay resolves and reads every site the same way.
+    pub(crate) resolutions: [u8; 32],
+}
+
+/// A digest of a source's site resolutions, in site order (#1681). Extraction and replay
+/// feed it the same [`shared::ChargedSite`]s, before either takes anything out: the
+/// structural and semantic resolutions, and the private-glob read the charge plan records,
+/// which a replay from a fresh tree computes again.
+#[derive(Default)]
+pub(super) struct ResolutionDigest(sha2::Sha256);
+
+impl ResolutionDigest {
+    pub(super) fn site(&mut self, charged: &shared::ChargedSite) {
+        use std::hash::Hash;
+        charged.structural.hash(self);
+        charged.semantic.hash(self);
+        charged.glob.hash(self);
+    }
+    pub(super) fn finish(self) -> [u8; 32] {
+        use sha2::Digest;
+        self.0.finalize().into()
+    }
+}
+
+impl std::hash::Hasher for ResolutionDigest {
+    fn write(&mut self, bytes: &[u8]) {
+        use sha2::Digest;
+        self.0.update(bytes);
+    }
+    fn finish(&self) -> u64 {
+        unreachable!("a resolution digest is read with ResolutionDigest::finish")
+    }
 }
 
 /// Build-local owned state. All document borrows and request callbacks are made on the
@@ -34,6 +68,9 @@ pub(crate) struct ReferencePreparation {
     workers: usize,
     /// This build's syntax, for the next one (#1315), when the caller keeps it.
     pub(crate) kept: Option<KeptSyntax>,
+    /// The Rust catalog differs from the base's (#1681): every clean source must resolve as
+    /// it did, or the build fails and is retried in full.
+    pub(crate) rust_catalog_changed: bool,
 }
 
 /// What a build keeps of its syntax for the next one (#1315): each document's syntax-bounds
@@ -414,6 +451,7 @@ pub(super) fn prepare_with_workers(
             java_digest,
             workers,
             kept,
+            rust_catalog_changed: false,
         })
     })();
     request.result(result)
@@ -447,6 +485,7 @@ pub(crate) fn finish_incremental(
             java_digest,
             workers,
             kept: _,
+            rust_catalog_changed,
         } = preparation;
         ensure!(
             base.identities.len() == order.len(),
@@ -547,7 +586,7 @@ pub(crate) fn finish_incremental(
                     let retained_locate = |document, sid: &str| {
                         declared.contains(&(document, sid)).then_some(document)
                     };
-                    let (packages, sites) = replay_source_charges(
+                    let (packages, sites, resolutions) = replay_source_charges(
                         read,
                         &mut catalogs,
                         source,
@@ -555,6 +594,11 @@ pub(crate) fn finish_incremental(
                         &retained_locate,
                         check,
                     )?;
+                    // With an unchanged catalog every clean site resolves as before.
+                    ensure!(
+                        !rust_catalog_changed || resolutions == old.resolutions,
+                        "incremental clean source resolution changed"
+                    );
                     ensure!(
                         packages.keys().eq(retained.packages.iter()),
                         "incremental package membership changed"
@@ -643,10 +687,11 @@ pub(super) fn replay_source_charges(
     plan: &SourceChargePlan,
     locate: &impl Fn(usize, &str) -> Option<usize>,
     check: &mut impl FnMut() -> Result<()>,
-) -> Result<(SourcePackageDescriptors, usize)> {
+) -> Result<(SourcePackageDescriptors, usize, [u8; 32])> {
     merge_work(&mut catalogs.rust_execution.work, plan.prepared_work, check)?;
     let mut packages = SourcePackageDescriptors::new();
     let mut sites = 0;
+    let mut resolutions = ResolutionDigest::default();
     for retained in plan.sites() {
         check()?;
         let retained = &retained;
@@ -667,6 +712,7 @@ pub(super) fn replay_source_charges(
             locate,
             check,
         )?;
+        resolutions.site(&charged);
         let Some((resolution, semantic)) = charged.effective(source) else {
             continue;
         };
@@ -683,7 +729,7 @@ pub(super) fn replay_source_charges(
             owner_step(&mut catalogs.rust_execution.work, check)?;
         }
     }
-    Ok((packages, sites))
+    Ok((packages, sites, resolutions.finish()))
 }
 
 pub(super) fn patch_source_targets<'a>(
@@ -802,8 +848,9 @@ impl SourceFacts {
             sites,
             endpoints,
             eligibility,
+            resolutions,
         } = self;
-        json!({ "plan": plan.as_deref(), "work": work, "sites": sites, "endpoints": endpoints.as_ref(), "eligibility": eligibility.as_ref() })
+        json!({ "plan": plan.as_deref(), "work": work, "sites": sites, "endpoints": endpoints.as_ref(), "eligibility": eligibility.as_ref(), "resolutions": hex::encode(resolutions) })
     }
 }
 

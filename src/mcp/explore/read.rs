@@ -561,6 +561,7 @@ pub(super) fn attempt(
         pin,
         modern: cx.modern,
         tiers: &tiers,
+        compact,
     };
     let offset = args
         .get("offset")
@@ -928,7 +929,12 @@ pub(super) fn attempt(
                     "in":project::header(&incoming,&removed),"users":null});
                 let semantic = architecture::uses_semantic_evidence(&out)
                     || architecture::uses_semantic_evidence(&incoming);
-                meta["labels"] = architecture_labels(&out, semantic);
+                // #1688: each direction is partial and warns only from its own
+                // completeness; the section combines them under the section rules.
+                meta["labels"] = project::label_union(
+                    &architecture_labels(&out, semantic),
+                    &architecture_labels(&incoming, semantic),
+                )?;
                 Rows::References(
                     reference_rows(&out, "out", &members)?
                         .into_iter()

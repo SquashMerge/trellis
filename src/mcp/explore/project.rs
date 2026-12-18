@@ -162,6 +162,33 @@ pub(super) fn structural_labels(semantic: bool) -> Value {
     labels
 }
 
+/// #1688: a references section's labels: each direction's own, from its header's
+/// completeness, combined under the section rules.
+fn reference_labels(meta: &Value, semantic: bool) -> Result<Value> {
+    let mut combined: Option<Value> = None;
+    for direction in ["out", "in"] {
+        let header = &meta["references"][direction];
+        if header.get("completeness").is_none() {
+            continue;
+        }
+        let envelope = architecture::envelope_with(&Value::Null, header.clone(), semantic);
+        let mut labels = header_labels(&envelope);
+        labels["semanticStatus"] = json!([]);
+        combined = Some(match combined {
+            Some(first) => label_union(&first, &labels)?,
+            None => labels,
+        });
+    }
+    Ok(combined.unwrap_or_else(|| structural_labels(semantic)))
+}
+
+fn header_labels(envelope: &Value) -> Value {
+    header(
+        envelope,
+        &["schemaVersion", "requestId", "evidenceBasis", "data"],
+    )
+}
+
 fn native_meta(data: &Value, incoming: bool) -> Value {
     let mut direction = if incoming {
         json!({"match":data["match"],"scopeCoverage":data["scopeCoverage"],
@@ -259,7 +286,7 @@ impl Section {
                         .as_u64()
                         .is_some_and(|count| count > 0)
                 });
-                meta["labels"] = structural_labels(semantic);
+                meta["labels"] = reference_labels(&meta, semantic)?;
                 rows
             }
             Rows::Source(source) => {
@@ -485,7 +512,13 @@ impl Section {
     }
 
     fn allows(&self, count: usize) -> bool {
-        if self.offset + count >= self.total() {
+        self.allows_from(self.offset, count)
+    }
+
+    /// Whether a page of this section starting at `start` may take a row after its first
+    /// `count`; `allows` is the page at the section's own offset.
+    fn allows_from(&self, start: usize, count: usize) -> bool {
+        if start + count >= self.total() {
             return false;
         }
         if self.aspect == "rules" {
@@ -493,10 +526,10 @@ impl Section {
                 return true;
             };
             let instance = |index| matches!(rows.tag(index), "rule_instance" | "rule_test_only");
-            let instances = (self.offset..self.offset + count)
+            let instances = (start..start + count)
                 .filter(|index| instance(*index))
                 .count();
-            !instance(self.offset + count) || instances < self.limit
+            !instance(start + count) || instances < self.limit
         } else if self.aspect == "references" {
             true
         } else {
@@ -510,10 +543,20 @@ impl Section {
     }
 
     fn page_limited(&self, count: usize, tiers: &projection::Tiers) -> Result<bool> {
-        if !self.allows(count) {
+        self.page_limited_from(self.offset, count, tiers)
+    }
+
+    /// `page_limited` for a page of this section starting at `start`.
+    fn page_limited_from(
+        &self,
+        start: usize,
+        count: usize,
+        tiers: &projection::Tiers,
+    ) -> Result<bool> {
+        if !self.allows_from(start, count) {
             return Ok(false);
         }
-        let trial = self.project(count + 1, tiers, 0)?;
+        let trial = self.project_range(start..start + count + 1, tiers, 0)?;
         if self.aspect == "source" {
             let bytes: usize = trial["rows"]
                 .as_array()
@@ -606,6 +649,11 @@ fn merge_labels(sections: &[Value]) -> Result<Value> {
     Ok(combined)
 }
 
+/// The response frame a `detail:"full"` answer stays under (#1699): below the 51,200-byte
+/// tool-output cap of a code-mode host. Rows past it are cut as at the wire bound, with the
+/// section's `nextOffset` and an `over_budget` omission. Compact answers keep the wire bound.
+pub(super) const FULL_FRAME_BYTES: usize = 49_152;
+
 pub(super) struct Frame<'a> {
     pub id: &'a Value,
     pub root: &'a std::path::Path,
@@ -613,6 +661,8 @@ pub(super) struct Frame<'a> {
     pub pin: crate::model::IndexPin,
     pub modern: bool,
     pub tiers: &'a projection::Tiers,
+    /// `detail:"compact"`, bounded by the wire; full detail is bounded by `FULL_FRAME_BYTES`.
+    pub compact: bool,
 }
 
 impl Frame<'_> {
@@ -630,8 +680,16 @@ impl Frame<'_> {
 
     fn fits(&self, envelope: &Value) -> bool {
         let result = tools::result(NAME, envelope.clone(), self.modern);
-        serde_json::to_vec(&json!({"jsonrpc":"2.0","id":self.id,"result":result}))
-            .is_ok_and(|bytes| bytes.len() < wire::RESPONSE_BYTES)
+        serde_json::to_vec(&json!({"jsonrpc":"2.0","id":self.id,"result":result})).is_ok_and(
+            |bytes| {
+                bytes.len()
+                    < if self.compact {
+                        wire::RESPONSE_BYTES
+                    } else {
+                        FULL_FRAME_BYTES
+                    }
+            },
+        )
     }
 
     pub fn candidates(&self, candidates: &[Value], offset: usize, limit: usize) -> Result<Value> {
@@ -733,19 +791,21 @@ impl Frame<'_> {
                     continue;
                 }
                 counts[index] -= 1;
-                // Test the blocked prefix on its own, with the same page-local closure.
+                // Test the blocked row as its own one-aspect continuation would page it, with
+                // the same page-local closure. When that page may take another row, by the
+                // page's own `allows` and `page_limited` from the row's offset, the next row
+                // is cut by bytes, so the page carries the byte-cut labels and the
+                // `over_budget` omission (#1699): a probe without them can pass where the page
+                // can't. Otherwise the page ends at its limit and carries neither.
                 let offset = section.offset + counts[index];
                 let next = offset + 1;
+                let continues = section.allows_from(offset, 1)
+                    && !section.page_limited_from(offset, 1, self.tiers)?;
                 let mut row = section.project_range(offset..next, self.tiers, 0)?;
                 let omitted_aspect = |aspect| {
                     if aspect != section.aspect {
                         Some(json!({"aspect":aspect,"reason":"not_requested"}))
-                    } else if section
-                        .native_calls()
-                        .is_some_and(|calls| next >= calls && calls < section.total())
-                        && section.limit > 1
-                        && next < section.total()
-                    {
+                    } else if continues {
                         Some(section.budget_omission(&mut row, next))
                     } else {
                         None
@@ -768,6 +828,14 @@ impl Frame<'_> {
                 break;
             }
         }
+        // A one-section page always advances (#1699): a section cut by bytes before its first
+        // row would answer with its own offset as `nextOffset`, and following it repeats the
+        // call. That row is refused instead. A section of a larger page may still be cut
+        // there, because its one-section continuation then advances or refuses.
+        ensure!(
+            !(sections.len() == 1 && blocked[0] && counts[0] == 0),
+            "range_too_large: required explore row exceeds frame"
+        );
         for (index, section) in sections.iter().enumerate() {
             let Rows::Outgoing { facts, .. } = &section.rows else {
                 continue;
@@ -852,6 +920,7 @@ mod tests {
             pin: fixture.pin,
             modern: true,
             tiers: &Default::default(),
+            compact: true,
         };
         let omitted: Vec<_> = ASPECTS
             .iter()
@@ -962,6 +1031,7 @@ mod tests {
             pin: fixture.pin,
             modern: true,
             tiers: &Default::default(),
+            compact: true,
         };
         let resolved = json!({"kind":"symbol","path":fixture.caller.document.path});
         for compact in [false, true] {
@@ -1246,5 +1316,155 @@ mod tests {
             );
             assert_eq!(page["meta"]["labels"]["partial"], offset == 0, "{page}");
         }
+    }
+
+    /// A section of `rows` (each a `tag` row holding `sizes[i]` bytes of padding) as Explore
+    /// pages it for `aspect`: an architecture section, at `offset` and `limit`.
+    fn padded_section(
+        aspect: &'static str,
+        sizes: &[usize],
+        offset: usize,
+        limit: usize,
+    ) -> Section {
+        let row = |size: usize| {
+            let tag = if aspect == "rules" {
+                "governance"
+            } else {
+                "reference_module"
+            };
+            tagged(tag, json!({"path":"x".repeat(size)}))
+        };
+        let rows: Vec<Value> = sizes.iter().map(|size| row(*size)).collect();
+        Section {
+            aspect,
+            rows: if aspect == "rules" {
+                Rows::Check {
+                    rows: CheckRows {
+                        at: rows.len(),
+                        rows,
+                        dependencies: Vec::new(),
+                        layers: Vec::new(),
+                        configuration: None,
+                    },
+                    payload: json!({}),
+                    arguments: serde_json::Map::new(),
+                    explained: false,
+                }
+            } else {
+                Rows::References(rows)
+            },
+            meta: meta(),
+            compact: false,
+            offset,
+            limit,
+            architecture: true,
+        }
+    }
+
+    /// Pages `sections` with the target's `resolved` padded so that `probed`'s row at `at`,
+    /// alone and without a byte omission, is one byte under the wire frame: the isolated
+    /// probe then passes only when the row's continuation carries no `over_budget`.
+    fn page_with_probe_at_the_cap(
+        sections: &[Section],
+        probed: &Section,
+        at: usize,
+    ) -> Result<Value> {
+        let id = json!(1);
+        let tiers = Default::default();
+        let frame = Frame {
+            id: &id,
+            root: std::path::Path::new("/workspace"),
+            sampled: false,
+            pin: crate::model::IndexPin {
+                index_generation: uuid::Uuid::from_u128(1),
+                index_revision: 1,
+            },
+            modern: true,
+            tiers: &tiers,
+            compact: true,
+        };
+        let not_requested = |exclude: &[&str]| -> Vec<Value> {
+            ASPECTS
+                .iter()
+                .filter(|aspect| !exclude.contains(aspect))
+                .map(|aspect| json!({"aspect":aspect,"reason":"not_requested"}))
+                .collect()
+        };
+        let resolved = |padding: usize| json!({"kind":"file","path":"x".repeat(padding)});
+        let row = probed.project_range(at..at + 1, frame.tiers, 0)?;
+        let alone = frame.envelope(
+            json!({"resolved":resolved(0),"candidates":[],"sections":[row],
+                "omitted":not_requested(&[probed.aspect]),
+                "page":{"offset":0,"nextOffset":null,"total":1}}),
+            std::slice::from_ref(&row),
+        )?;
+        let bytes = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":frame.id,
+            "result":tools::result(NAME,alone,frame.modern)}))?
+        .len();
+        let aspects: Vec<&str> = sections.iter().map(|section| section.aspect).collect();
+        frame.sections(
+            &resolved(wire::RESPONSE_BYTES - 1 - bytes),
+            sections,
+            &not_requested(&aspects),
+            &mut || Ok(()),
+        )
+    }
+
+    /// #1714: a references page counts sites per edge, not rows, so at `limit:1` the blocked
+    /// row's continuation still takes the next row, is cut by bytes and carries the
+    /// `over_budget` omission. The probe measures that, and refuses the row.
+    #[test]
+    fn explore_probe_counts_the_omission_of_a_references_continuation_at_limit_one() {
+        let section = padded_section("references", &[8, 2_000, 8], 0, 1);
+        let error =
+            page_with_probe_at_the_cap(std::slice::from_ref(&section), &section, 1).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "range_too_large: required explore row exceeds frame"
+        );
+    }
+
+    /// #1714: rules support rows don't count against the instance limit, so at `limit:1` a
+    /// governance row's continuation still takes the next row and carries the omission.
+    #[test]
+    fn explore_probe_counts_the_omission_of_a_rules_support_continuation_at_limit_one() {
+        let section = padded_section("rules", &[8, 2_000, 8], 0, 1);
+        let error =
+            page_with_probe_at_the_cap(std::slice::from_ref(&section), &section, 1).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "range_too_large: required explore row exceeds frame"
+        );
+    }
+
+    /// #1714: an architecture row past the 24,576-byte page target ends its continuation
+    /// alone, by that target, with no `over_budget` omission, even at `limit:2`. Beside
+    /// another section it is blocked, and its isolated probe must not add the omission.
+    #[test]
+    fn explore_probe_leaves_out_the_omission_of_a_page_limited_architecture_singleton() {
+        let references = padded_section("references", &[8, 30_000, 8], 1, 2);
+        let source = Section {
+            aspect: "source",
+            rows: Rows::Values(vec![]),
+            meta: json!({"labels":labels(),"source":{"descriptor":"x".repeat(500)}}),
+            compact: false,
+            offset: 0,
+            limit: 2,
+            architecture: false,
+        };
+        let sections = [references, source];
+        let envelope = page_with_probe_at_the_cap(&sections, &sections[0], 1).unwrap();
+        let page = &envelope["data"]["sections"][0];
+        assert_eq!(page["rows"], json!([]), "{page}");
+        assert_eq!(page["page"]["nextOffset"], 1, "{page}");
+        let omitted = &envelope["data"]["omitted"];
+        assert!(
+            omitted.as_array().unwrap().iter().any(|omission| {
+                omission["aspect"] == "references"
+                    && omission["reason"] == "over_budget"
+                    && omission["offset"] == 1
+            }),
+            "{omitted}"
+        );
     }
 }

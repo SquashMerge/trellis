@@ -905,6 +905,20 @@ pub(super) fn navigation_calls(
     Ok(())
 }
 
+/// #1687: the engine's view of a store probe of unmeasured source: how many documents could
+/// hold a site, and the first place.
+impl From<&crate::store::unmeasured::Unmeasured> for crate::graph_query::SiteGaps {
+    fn from(unmeasured: &crate::store::unmeasured::Unmeasured) -> Self {
+        Self {
+            documents: unmeasured.documents,
+            first: unmeasured
+                .samples
+                .first()
+                .map(|place| (place.path.clone(), place.line)),
+        }
+    }
+}
+
 /// Enrich the existing syntax tree at its already selected transaction/revision.
 ///
 /// With fresh bindings from the sole producer covering the seed's language (#483), each
@@ -913,7 +927,7 @@ pub(super) fn navigation_calls(
 /// beneath it, within the view's step, depth and participant bounds (#522). Calls bound to
 /// external declarations (the standard library included) are incidental: counted, and
 /// hidden unless `show_all`. Without fresh evidence for the seed the syntax view is kept,
-/// and `semantic.reason` says why.
+/// and `semantic.reason` says why; its seed is still probed for unmeasured source (#1687).
 pub(super) fn sequence_calls(
     store: &Store,
     db: &Connection,
@@ -963,7 +977,12 @@ pub(super) fn sequence_calls(
         }
         view.semantic = SequenceSemantic::syntax(defaults.note(&key.language));
         cap_visible(view, crate::behavior::MAX_STEPS);
-        return Ok(());
+        let document = source.document(&key)?;
+        let seed = document
+            .declarations
+            .get(&view.seed.id)
+            .ok_or_else(|| SelectedIntegrity("selected sequence declaration missing".into()))?;
+        return seed_gaps(db, selected, view, seed);
     };
     let languages = defaults.languages();
     let document = source.document(&key)?;
@@ -1018,7 +1037,7 @@ pub(super) fn sequence_calls(
             mark_pending(&mut view.steps, projection);
         }
         cap_visible(view, crate::behavior::MAX_STEPS);
-        return Ok(());
+        return seed_gaps(db, selected, view, &declaration);
     };
     let seed_calls = document
         .calls
@@ -1030,7 +1049,7 @@ pub(super) fn sequence_calls(
         view.semantic = SequenceSemantic::syntax(Some(reason));
         view.semantic.documents = documents;
         cap_visible(view, crate::behavior::MAX_STEPS);
-        return Ok(());
+        return seed_gaps(db, selected, view, &declaration);
     }
     view.semantic = SequenceSemantic {
         documents: view.semantic.documents.clone(),
@@ -1091,6 +1110,7 @@ pub(super) fn sequence_calls(
         interactions,
         participants: &mut view.participants,
         warnings: &mut view.warnings,
+        searched: vec![declaration.clone()],
         nodes: vec![GraphNode {
             declaration,
             depth: 0,
@@ -1122,6 +1142,7 @@ pub(super) fn sequence_calls(
         edges,
         truncated,
         limits,
+        searched,
         ..
     } = enrichment;
     crate::behavior_columns::disambiguate(&mut view.participants);
@@ -1165,14 +1186,43 @@ pub(super) fn sequence_calls(
             }
         }
     }
-    view.semantic_warnings =
-        engine::occurrence_warnings(&request, &mut source, Some(&languages), &nodes, &edges)
-            .map_err(engine_error)?;
+    // #1687: `coverageIncomplete` only when unmeasured source in a searched body could hold
+    // a call, as a callee graph scopes it to its expanded nodes.
+    let unmeasured =
+        crate::store::unmeasured::callee_gaps(db, selected, &searched, &mut || Ok(()))?;
+    let gaps = engine::SiteGaps::from(&unmeasured);
+    view.semantic_warnings = engine::occurrence_warnings(
+        &request,
+        &mut source,
+        Some(&languages),
+        &nodes,
+        &edges,
+        &gaps,
+    )
+    .map_err(engine_error)?;
     view.warnings.extend(
         view.semantic_warnings
             .iter()
             .map(|warning| warning.message.clone()),
     );
+    Ok(())
+}
+
+/// #1687: a Sequence view that keeps syntax searched only its seed, so its `coverageIncomplete`
+/// is the seed's own: unmeasured source inside the seed that could hold a call. The fallback
+/// keeps its reason; this adds the warning an enriched view of the same seed would give.
+fn seed_gaps(
+    db: &Connection,
+    selected: &ReadRevision,
+    view: &mut crate::behavior::SequenceView,
+    seed: &crate::native_records::Declaration,
+) -> Result<()> {
+    use crate::graph_query as engine;
+    let unmeasured = crate::store::unmeasured::callee_gaps(db, selected, [seed], &mut || Ok(()))?;
+    if let Some(warning) = engine::SiteGaps::from(&unmeasured).warning(engine::SEQUENCE_GAP) {
+        view.warnings.push(warning.message.clone());
+        view.semantic_warnings.insert(0, warning);
+    }
     Ok(())
 }
 
@@ -1248,6 +1298,9 @@ struct Enrichment<'a, 'b> {
     edges: Vec<crate::graph_query::GraphEdge>,
     /// Targets whose body has been expanded once, or was refused by a bound.
     expanded: BTreeSet<String>,
+    /// #1687: the seed and every body the view searched for calls, whose unmeasured source
+    /// could hold a call the view does not show.
+    searched: Vec<crate::native_records::Declaration>,
     /// The owners on the current expansion path; a target on it is not re-entered.
     stack: Vec<String>,
     /// Shown steps in the view so far, expanded bodies included: the visible bound (#536).
@@ -1715,6 +1768,20 @@ impl Enrichment<'_, '_> {
             self.show_all,
         )?;
         if body.steps.is_empty() {
+            // #1687: searched, with no measured call to show.
+            let key = self
+                .source
+                .locate(target)?
+                .ok_or_else(|| SelectedIntegrity("selected sequence target missing".into()))?;
+            let declaration = self
+                .source
+                .document(&key)?
+                .declarations
+                .get(target)
+                .cloned();
+            self.searched.push(declaration.ok_or_else(|| {
+                SelectedIntegrity("selected sequence target declaration missing".into())
+            })?);
             return Ok(());
         }
         let work = step_count(&body.steps);
@@ -1766,6 +1833,10 @@ impl Enrichment<'_, '_> {
         }
         self.used += shown;
         self.work += work;
+        let declaration = callee.declarations.get(target).cloned();
+        self.searched.push(declaration.ok_or_else(|| {
+            SelectedIntegrity("selected sequence target declaration missing".into())
+        })?);
         fn relabel(steps: &mut [crate::behavior::SequenceStep], prefix: &str, lane: &str) {
             for step in steps {
                 step.id = format!("{prefix}>{}", step.id);
@@ -1801,6 +1872,10 @@ impl EvidenceResponse {
         self.graph_query_directed(query, GraphDirection::Callees, expected, check)
     }
 
+    /// The selected store's rooted call graph in `direction` (#1687): the engine's answer,
+    /// scoped by the store's probe of the unmeasured source that could hold a site of a node
+    /// it expanded. Its prefixes reuse that probe. `check` runs during the expansion and the
+    /// probe.
     pub fn graph_query_directed(
         &self,
         query: &GraphQuery,
@@ -1808,16 +1883,26 @@ impl EvidenceResponse {
         expected: Option<IndexPin>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<GraphAnswer> {
-        self.graph_query_reading(
+        let mut answer = self.graph_query_reading(
             query,
             direction,
             expected,
-            check,
+            &mut *check,
             direction == GraphDirection::Callers,
-        )
+        )?;
+        if let Ok(result) = &mut answer.outcome {
+            let unmeasured = self.mcp_graph_unmeasured(result, answer.basis, check)?;
+            answer.gaps = (&unmeasured).into();
+            result.scope_to_sites(&answer.gaps);
+        }
+        Ok(answer)
     }
 
-    /// [`Self::graph_query_directed`], reading documents lean or whole (#1701).
+    /// The engine's answer before the #1687 probe, reading documents lean or whole (#1701):
+    /// an internal intermediate whose `partial` and `warnings` are the engine's own labels.
+    /// `trellis_call_graph` expands it under its budget, probes it once under the hard
+    /// deadline, and scopes the answer and every byte-fitted prefix with that one probe.
+    /// [`Self::graph_query_directed`] returns it scoped.
     pub(crate) fn graph_query_reading(
         &self,
         query: &GraphQuery,
@@ -1875,6 +1960,7 @@ impl EvidenceResponse {
             requested,
             outcome,
             facts: source.facts,
+            gaps: Default::default(),
         })
     }
 }

@@ -50,3 +50,5 @@ has no callers. `omitted.evidence` sums those sites in caller mode. Evidence
 cuts set `partial`; `truncated` continues to report only bounds. The existing
 response-byte reduction retains frontier rows for retained nodes and reports
 its own omissions separately.
+
+*Amended by [#1687: a graph answer's `partial` and `coverageIncomplete` follow its own sites](../contract-v1/1687-graph-partial-scope.md).*

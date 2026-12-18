@@ -152,7 +152,9 @@ pub(super) fn evaluate_document(
     check: &mut (impl FnMut() -> Result<()> + Send),
 ) -> Result<DocumentRows> {
     let mut work = Work::new(limit);
-    let callers = crate::references::callers::Callers::new(doc, check)?;
+    // Only constraint evidence reads callers: a document no rule constrains derives none
+    // (#1681).
+    let mut callers = None;
     let mut instances = Vec::new();
     let mut test_only = Vec::new();
     let bases = if inheritance {
@@ -201,6 +203,10 @@ pub(super) fn evaluate_document(
                 check()?;
                 let (status, reason, mut evidence) =
                     constraint(config, targets, &anchors, doc, d, c, &mut work, check)?;
+                let callers = match &mut callers {
+                    Some(callers) => callers,
+                    None => callers.insert(crate::references::callers::Callers::new(doc, check)?),
+                };
                 for site in &mut evidence {
                     callers.annotate(site);
                 }

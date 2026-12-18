@@ -175,8 +175,23 @@ async fn explore_parity_references() {
         expected.as_object_mut().unwrap().remove(field);
     }
     assert_eq!(section["meta"]["references"]["out"], expected);
-    assert_eq!(section["meta"]["labels"]["warnings"], out["warnings"]);
-    assert_eq!(section["meta"]["labels"]["partial"], out["partial"]);
+    // #1688: the section's labels combine the outbound and inbound answers' own labels.
+    let incoming = &section["meta"]["references"]["in"]["completeness"];
+    let labels = &section["meta"]["labels"];
+    for warning in out["warnings"].as_array().unwrap() {
+        assert!(
+            labels["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|label| label["code"] == warning["code"]),
+            "{warning}"
+        );
+    }
+    assert_eq!(
+        labels["partial"],
+        out["partial"] == true || incoming["status"] == "partial"
+    );
 }
 
 /// A file's governance equals `trellis_rules_for`; an app's checker rows and counts equal

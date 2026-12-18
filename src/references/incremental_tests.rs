@@ -195,7 +195,7 @@ fn single(snapshot: &Snapshot, raw: bool, ambiguous: bool) -> CompletedFile {
     let sorted_locate =
         |document, sid: &str| declared.contains(&(document, sid)).then_some(document);
     let before = fresh.rust_execution.work.used;
-    let (packages, sites) = incremental::replay_source_charges(
+    let (packages, sites, resolutions) = incremental::replay_source_charges(
         read,
         &mut fresh,
         source,
@@ -210,6 +210,10 @@ fn single(snapshot: &Snapshot, raw: bool, ambiguous: bool) -> CompletedFile {
         "charge-plan Work"
     );
     assert_eq!(sites, completed.facts.sites, "charge-plan skips");
+    assert_eq!(
+        resolutions, completed.facts.resolutions,
+        "replay resolves every site as extraction did"
+    );
     assert_eq!(
         json!(packages.values().collect::<Vec<_>>()),
         json!(completed.packages.values().collect::<Vec<_>>()),
@@ -1120,6 +1124,83 @@ fn kept_rust_catalog_equals_a_fresh_one() {
     // The body edits keep the digest; the other kept cases change it (a new binding, a new
     // macro-rules name, a parser error) and build in full.
     assert_eq!(reused.len(), 2, "{reused:?}");
+}
+
+/// #1681: over a changed Rust catalog, a clean source's recorded private-glob read is replayed
+/// only for the same names, not merely as many of them.
+#[test]
+fn a_recorded_private_glob_is_replayed_only_for_the_same_names() {
+    const LIB: (&str, &str) = ("src/lib.rs", "pub mod a;\npub mod b;\n");
+    const B: (&str, &str) = ("src/b.rs", "use crate::a::*;\npub fn g() { f(); }\n");
+    let root = tempfile::tempdir().unwrap();
+    let before = parallel_tests::snapshot_in(
+        root.path(),
+        &[LIB, ("src/a.rs", "pub fn f() {}\npub fn x1() {}\n"), B],
+    );
+    let (base, kept_syntax) = kept_full(&before);
+    // `b.rs`'s glob is given `x2` in place of `x1`: as many names, other ones.
+    let after = parallel_tests::snapshot_in(
+        root.path(),
+        &[LIB, ("src/a.rs", "pub fn f() {}\npub fn x2() {}\n"), B],
+    );
+    let dirty = BTreeSet::from([after.documents[document(&after, "src/a.rs")].key.clone()]);
+    let mut preparation = kept_prepare(&after, &kept_syntax, &dirty);
+    assert_ne!(preparation.rust_digest, base.rust_catalog_digest());
+    preparation.rust_catalog_changed = true;
+    let error = incremental::finish_incremental(
+        &after,
+        preparation,
+        &base,
+        &dirty,
+        &BTreeSet::new(),
+        &mut || Ok(()),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        format!("{error:#}").contains("incremental glob names changed"),
+        "{error:#}"
+    );
+}
+
+/// #1681: when the kept catalog cannot take the change, a clean source's replay reads its
+/// fresh tree. A private glob given other names, though no site uses either, is a different
+/// read than its kept charge plan records: the source is not reused with that stale plan.
+#[test]
+fn a_private_glob_read_again_from_a_fresh_tree_must_match_the_kept_plan() {
+    const LIB: (&str, &str) = ("src/lib.rs", "pub mod a;\npub mod b;\n");
+    const B: (&str, &str) = ("src/b.rs", "use crate::a::*;\npub fn g() {}\n");
+    let root = tempfile::tempdir().unwrap();
+    let before =
+        parallel_tests::snapshot_in(root.path(), &[LIB, ("src/a.rs", "pub fn x1() {}\n"), B]);
+    let (base, kept_syntax) = kept_full(&before);
+    // A new block moves later scope IDs, so the kept catalog declines and every file is parsed.
+    let after = parallel_tests::snapshot_in(
+        root.path(),
+        &[LIB, ("src/a.rs", "pub fn x2() { { let _ = 0; } }\n"), B],
+    );
+    let dirty = BTreeSet::from([after.documents[document(&after, "src/a.rs")].key.clone()]);
+    let mut preparation = kept_prepare(&after, &kept_syntax, &dirty);
+    assert!(
+        preparation.catalogs_for_tests().parsed.is_none(),
+        "the kept catalog declines"
+    );
+    assert_ne!(preparation.rust_digest, base.rust_catalog_digest());
+    preparation.rust_catalog_changed = true;
+    let error = incremental::finish_incremental(
+        &after,
+        preparation,
+        &base,
+        &dirty,
+        &BTreeSet::new(),
+        &mut || Ok(()),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        format!("{error:#}").contains("incremental clean source resolution changed"),
+        "{error:#}"
+    );
 }
 
 /// #1406: a core's resolved sites, sampled by edge or unresolved, leave no list slot unused.

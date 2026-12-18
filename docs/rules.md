@@ -1741,6 +1741,7 @@ CallerReason = "syntax_only"|"enclosing_callable_unknown"|"stable_lookup_unavail
 ```
 
 *Amended by [#1684: include proved producer references and their provenance in reference displays](amendments/mcp-readonly-pilot-contract/1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
+*Amended by [#1688: file-level references report their own completeness](amendments/mcp-readonly-pilot-contract/1688-reference-completeness.md#the-summary).*
 
 #### Semantic bindings (#523)
 

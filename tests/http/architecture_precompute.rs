@@ -333,11 +333,11 @@ async fn architecture_incremental_declaration_edit() {
     )
     .await;
     let attempt = published_attempt(&scheduler, pin);
-    assert_eq!(
-        attempt.path,
-        ArchitectureBuildPath::Full(FullReason::RustCatalogChanged)
-    );
+    // #1681: the rename changes the Rust catalog; the caller of the renamed declaration is
+    // Dirty, and every clean source resolves as before.
+    assert_incremental(&attempt, &["src/target.rs", "src/worker.rs"], &[]);
     let after = core(&scheduler, pin).canonical().unwrap();
+    assert_eq!(after, independent_full(&runtime, pin).await);
     let target = before["dependencies"]["order"]
         .as_array()
         .unwrap()
@@ -1062,56 +1062,52 @@ async fn architecture_incremental_dirty_majority_is_strict() {
 
 #[tokio::test]
 async fn architecture_incremental_catalog_cases() {
-    for (before, after, reason) in [
-        ("fn main() { 1; }\n", "fn main() { 2; }\n", None),
+    for (before, after, catalog_changes) in [
+        ("fn main() { 1; }\n", "fn main() { 2; }\n", false),
         (
             "const MARKER: u8 = 1;\nfn main() {}\n",
             "const MARKER: u8 = 1;\n// shifted\n\nfn main() {}\n",
-            None,
+            false,
         ),
         (
             "fn main() {}\n",
             "// shifted\n\nfn main() {}\n",
             // Rank encoding preserves equal positions: leading trivia splits the
             // file-start/declaration-start tie, unlike the preceding position shift.
-            Some(FullReason::RustCatalogChanged),
+            true,
         ),
-        (
-            "fn main() {}\n",
-            "fn main() {}\nfn added() {}\n",
-            Some(FullReason::RustCatalogChanged),
-        ),
-        (
-            "fn main() {}\n",
-            "use std::fmt;\nfn main() {}\n",
-            Some(FullReason::RustCatalogChanged),
-        ),
-        (
-            "fn main() {}\n",
-            "mod added {}\nfn main() {}\n",
-            Some(FullReason::RustCatalogChanged),
-        ),
+        ("fn main() {}\n", "fn main() {}\nfn added() {}\n", true),
+        ("fn main() {}\n", "use std::fmt;\nfn main() {}\n", true),
+        ("fn main() {}\n", "mod added {}\nfn main() {}\n", true),
         (
             "fn main() {}\n",
             "macro_rules! added { () => {} }\nfn main() {}\n",
-            Some(FullReason::RustCatalogChanged),
+            true,
         ),
         (
             "enum Kind { A }\nfn main() {}\n",
             "enum Kind { A, B }\nfn main() {}\n",
-            Some(FullReason::RustCatalogChanged),
+            true,
         ),
     ] {
         let mut sources = NATIVE_SOURCES.to_vec();
         sources[0].1 = before;
         let (base, runtime, _, _) = super::architecture_http::fixture_exact_sources(&sources).await;
         let scheduler = runtime.browser_scheduler().unwrap();
+        let old = core(&scheduler, current_pin(&scheduler))
+            .canonical()
+            .unwrap();
         let pin = index_edit(&base, &runtime, &[("src/main.rs", Some(after))]).await;
-        let attempt = published_attempt(&scheduler, pin);
-        match reason {
-            Some(reason) => assert_eq!(attempt.path, ArchitectureBuildPath::Full(reason)),
-            None => assert_incremental(&attempt, &["src/main.rs"], &[]),
-        }
+        // #1681: a changed Rust catalog alone builds incrementally too, when no clean source
+        // resolves differently.
+        assert_incremental(&published_attempt(&scheduler, pin), &["src/main.rs"], &[]);
+        let new = core(&scheduler, pin).canonical().unwrap();
+        assert_eq!(
+            old["dependencies"]["rustCatalog"] != new["dependencies"]["rustCatalog"],
+            catalog_changes,
+            "{after}"
+        );
+        assert_eq!(new, independent_full(&runtime, pin).await, "{after}");
     }
 }
 

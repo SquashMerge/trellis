@@ -531,6 +531,7 @@ impl ArchitectureContext {
             test_features,
             sample_limit,
             checkout_partial_files: true,
+            completeness: true,
         };
         let mut out = self
             .core
@@ -792,6 +793,9 @@ impl EvidenceResponse {
             method: text("method", &["endpoints"])?,
             path_template: text("pathTemplate", &["endpoints"])?,
             sample_limit,
+            completeness: references
+                && arguments.get(crate::architecture_core::COMPLETENESS_ARGUMENT)
+                    == Some(&serde_json::Value::Bool(true)),
         })
     }
 
@@ -1144,6 +1148,7 @@ impl EvidenceResponse {
                     test_features,
                     sample_limit: parsed.sample_limit,
                     checkout_partial_files: false,
+                    completeness: parsed.completeness,
                 },
                 check,
             )?
@@ -1637,6 +1642,7 @@ impl EvidenceResponse {
             test_features: &test_features,
             sample_limit: parsed.sample_limit,
             checkout_partial_files: false,
+            completeness: false,
         };
         let rows = if kind == "references" {
             let keep = display.source_filter(check)?;
@@ -1662,11 +1668,21 @@ impl EvidenceResponse {
         } else {
             None
         };
-        let references = if rows.is_empty() {
+        let mut references = if rows.is_empty() {
             native_projection(check)?
         } else {
             crate::references::project_display(&snapshot, &display, rows, check)?
         };
+        // #1688: as a core's read adds it (`ArchitectureCore::display_references`).
+        if kind == "references" && parsed.completeness {
+            let mut check = || check();
+            let gaps = self.architecture_reference_gaps(
+                snapshot.pin,
+                &references.scope.documents,
+                &mut check,
+            )?;
+            references.data["completeness"] = references.scope.value(&gaps);
+        }
         if grouped {
             let config = config.expect("checked rules presence");
             let doc =
