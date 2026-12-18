@@ -717,3 +717,61 @@ fn the_owner_keeps_the_root_file_of_the_same_capture() {
     assert_eq!(config.content_hash, parse(ALL).unwrap().content_hash);
     assert!(config.nested_files().is_empty());
 }
+
+/// Owner ruling 2026-12-17: a nested app's own rules file applies with no root rules file.
+/// It governs its app; every other file is ungoverned, with no `$layers` row. With neither a
+/// root file nor a nested file there are no rules, and a root file added later reads the
+/// nested files outside in, as always.
+#[test]
+fn a_nested_file_governs_without_a_root_file() {
+    let shot = layered();
+    let dir = tempfile::tempdir().unwrap();
+    let write = |path: &str, text: &str| {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let load = || load_bundle(dir.path(), || Ok(shot.manifests.clone())).unwrap();
+    assert!(load().is_none(), "no rules file at all is no rules");
+    write(NESTED, TWO);
+    let config = load().expect("a nested file alone is rules");
+    assert_eq!(config.root_text(), None);
+    let (data, layers) = evaluated(&config, &shot).unwrap();
+    assert_eq!(layer(&layers, "inner/src/lib.rs"), Some("inner:api"));
+    assert_eq!(layer(&layers, "src/lib.rs"), None);
+    let up = row(&data, "$layers", "inner/src/b.rs", "inner/src/lib.rs");
+    assert_eq!(up["status"], "deviates");
+    assert_eq!(data["counts"]["deviates"], 1);
+    let sources: Vec<String> = super::access_tests::rows(&data, "instances", "$layers")
+        .into_iter()
+        .map(|(source, _, _)| source)
+        .collect();
+    assert!(
+        sources.iter().all(|source| source.starts_with("inner/")),
+        "{sources:?}"
+    );
+    // Its identity covers the nested file, and differs from a root file that declares nothing.
+    let alone = config.content_hash.clone();
+    write(NESTED, &TWO.replace("order = 2", "order = 3"));
+    let edited = load().unwrap().content_hash;
+    assert_ne!(edited, alone);
+    write(RULES_PATH, "version = 1\n");
+    let empty_root = load().unwrap().content_hash;
+    assert_ne!(empty_root, edited);
+    // A root file added later: outside in, as always. Its hidden layer absorbs `inner`, whose
+    // file is then not read.
+    write(
+        RULES_PATH,
+        "version = 1\n[layers.tools]\norder = 1\ndisplay = \"hidden\"\npaths = [\"inner/**\"]\n",
+    );
+    let absorbing = load().unwrap();
+    assert!(absorbing.root_text().is_some());
+    assert!(absorbing.nested_file("inner").is_none());
+    write(RULES_PATH, ALL);
+    let both = load().unwrap();
+    assert!(both.nested_file("inner").is_some());
+    let (data, layers) = evaluated(&both, &shot).unwrap();
+    assert_eq!(layer(&layers, "src/lib.rs"), Some("all"));
+    // The nested file still judges its own pair; the root file's layer adds no deviation.
+    assert_eq!(data["counts"]["deviates"], 1);
+}

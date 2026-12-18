@@ -69,7 +69,9 @@ impl ArchitectureConfiguration {
     }
 
     pub fn text(&self) -> Option<&str> {
-        self.config.as_ref().map(|config| config.text.as_str())
+        self.config
+            .as_ref()
+            .and_then(crate::rules::Config::root_text)
     }
 
     pub(crate) fn has_rule_name(&self, name: &str) -> bool {
@@ -1776,8 +1778,11 @@ impl EvidenceResponse {
         let mut payload = match kind {
             "references" => references.data,
             "prompt" => serde_json::json!({
-                "rulesText": config.map(|config| &config.text),
-                "rulesFile": config.map(crate::rules::descriptor),
+                // #1569: a checkout with only nested apps' own files has no root file to show.
+                "rulesText": config.and_then(crate::rules::Config::root_text),
+                "rulesFile": config
+                    .filter(|config| config.root_text().is_some())
+                    .map(crate::rules::descriptor),
                 "references": references.data,
             }),
             "check" | "explain" => {
@@ -2250,8 +2255,10 @@ impl EvidenceResponse {
 
     pub(crate) fn rules_edit_inventory(&self, pin: IndexPin) -> Result<serde_json::Value> {
         self.selected(Some(pin))?;
+        // Edits write the root file: with only nested apps' own files there is none to edit.
         let config = self
             .rules_bundle_at(Some(pin))?
+            .filter(|config| config.root_text().is_some())
             .context("not_found: rules file missing")?;
         crate::rules_edit::inventory(&config, pin)
     }

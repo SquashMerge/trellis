@@ -666,7 +666,8 @@ pub(crate) fn proposed_rules(patch: &Patch, live: &super::Config) -> Result<Opti
         change.change == FileChange::Modified || change.patch.old.is_none(),
         "invalid_request: proposal_unsupported: a patch may not remove or rename {path}"
     );
-    let text = change.patch.apply(Some(&live.text))?;
+    // #1569: with no root file (only nested apps' own files), a patch adds it.
+    let text = change.patch.apply(live.root_text())?;
     if text.len() > super::CONFIG_BYTES {
         return Err(super::error(
             "",

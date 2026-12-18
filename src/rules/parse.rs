@@ -333,6 +333,7 @@ fn parse_raw(text: &str, raw: Raw) -> Result<Config> {
         specifiers,
         patterns,
         nested: Default::default(),
+        root_absent: false,
     })
 }
 /// The size bound, the TOML and schema decode, the version and the named collection bounds.

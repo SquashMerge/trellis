@@ -460,6 +460,9 @@ pub struct Config {
     /// The rules bundle (#1569, slice 4): the root file's nested app files, as one capture
     /// read them. Empty for a nested file, and for a root file read alone.
     nested: bundle::Nested,
+    /// Whether the checkout has no root rules file (#1569, owner ruling 2026-12-17): its
+    /// nested apps' own files still govern them, and this empty root governs nothing.
+    root_absent: bool,
 }
 
 /// One layer of a rules bundle (#1569): the file that declares it, the nested file when that

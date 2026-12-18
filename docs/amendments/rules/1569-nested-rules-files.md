@@ -3,7 +3,7 @@
 - **Issue:** [#1569](https://github.com/SquashMerge/trellis/issues/1569)
 - **Owner ruling:** a nested app may carry its own `.trellis/rules.toml`, which gives it its own layers; without one it is its own single layer; Trellis's own nested apps should get rules files ([rulings of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7458955068), items 3 and 4); a nested rules file may contain whatever a rules file can contain, including apps, which then replace the one app per nested workspace; its layers are reported as `<root>:<name>` ([answers of 2026-12-06](https://github.com/SquashMerge/trellis/issues/1569#issuecomment-7459462392), items 2, 5 and 6)
 - **Date:** 2026-12-06
-- **Ratification:** proposed, for the owner's review with the [design note](../../design/1569-nested-workspace-apps.md), whose builder decisions 10 and 13 to 23 this text follows, and whose owner question 2 (rules with no root file) it answers as recommended; built in part by #1569's slice 4, as [Slice 4](#slice-4) says
+- **Ratification:** proposed, for the owner's review with the [design note](../../design/1569-nested-workspace-apps.md), whose builder decisions 10 and 13 to 23 this text follows, and whose owner question 2 (rules with no root file) the owner answered on 2026-12-17: a nested app's own file applies with no root file; built in part by #1569's slice 4, as [Slice 4](#slice-4) says
 - **Amends:** [One code snapshot, separately identified configuration](../../rules.md#one-code-snapshot-separately-identified-configuration), [Start with reviewed layers](../../rules.md#start-with-reviewed-layers), [Roles and constraints](../../rules.md#roles-and-constraints), [External package policy](../../rules.md#external-package-policy), [Reviewed exceptions, not count baselines](../../rules.md#reviewed-exceptions-not-count-baselines), [Amendment (#794): authored apps](../../rules.md#amendment-794-authored-apps), [Amendment (#855): interface wrappers](../../rules.md#amendment-855-interface-wrappers), [Amendment (#988): test features](../../rules.md#amendment-988-test-features), [Amendment (#1131): import specifier mappings and declared cross-app use](../../rules.md#amendment-1131-import-specifier-mappings-and-declared-cross-app-use), [Exceptions (#1266)](1266-access-rules.md#exceptions), [Scope (#1267)](1267-unassigned-forbid.md#scope), [Exceptions (#1268)](1268-non-production-layers.md#exceptions)
 
 A [nested app](1569-nested-workspace-apps.md) with no rules file is one implicit layer.
@@ -23,9 +23,13 @@ and are scoped by the table below.
 
 ## Which files are read
 
-The root file is read first, as before, and it alone decides whether there are rules:
-without it, check and explain still fail `rules_not_found`, and a nested file governs
-nothing. Then, for each nested app that is not absorbed, `<root>/.trellis/rules.toml` is
+The root file is read first, as before. **A nested app's own file applies with or without
+it** (owner ruling 2026-12-17, replacing the design's answer to its question 2): with no root
+file, each nested app is governed by its own file, and every other file of the checkout is
+ungoverned, as with no rules file today: it has no layer, no `$layers` row and no deviation.
+Only with neither a root file nor any nested file read are there no rules (`rules_not_found`).
+With no root file nothing is absorbed, so every nested app is active. Then, for each nested
+app that is not absorbed, `<root>/.trellis/rules.toml` is
 read once, live, through the same bounded read. A nested file can absorb a deeper nested
 workspace, so the files are read from the outside in. A missing file leaves the implicit
 layer. A file at the root of an absorbed nested workspace is not read, and the check says
@@ -141,7 +145,9 @@ The descriptor stays
 `{path:".trellis/rules.toml",source:"checkout-config",contentHash}`. Its `contentHash`
 covers the root file's bytes and, in root order, each nested file read with its root
 and each nested app left with its implicit layer, so
-an edit to a nested file changes the hash and every `rulesHash` that carries it. As for
+an edit to a nested file changes the hash and every `rulesHash` that carries it. With no
+root file the hash covers the nested files alone, marked as having no root file, so adding
+or removing a nested file, or adding a root file that declares nothing, changes it. As for
 the root file, the code pin does not identify these bytes.
 
 ## Errors, bounds and lenient reads
@@ -149,7 +155,8 @@ the root file, the code pin does not identify these bytes.
 A located error in a nested file names that file in its `path`. A file that cannot be
 read is `read`, and one over the configuration byte bound is `too_large`; the byte bound
 and the collection bounds are shared by the root file and every nested file. More than 64
-nested files is `too_large` at the root file. The first error wins: the root file, then
+nested files is `too_large` at the root file (with no root file, at the first nested file
+past the bound). The first error wins: the root file, then
 the nested files in root order. Evaluation is atomic, as before: one invalid nested file
 fails check, explain, `rules for` and the diff with no partial result.
 
@@ -207,7 +214,8 @@ root file's own mappings still apply, from the same capture.
   change applies it in memory as the root file's hunks are applied. It is never ignored.
 - Rules edits write the root file only; an edit whose target is in a nested scope is
   refused with a typed error. The proposal prompt and the browser do not draft or edit
-  nested files.
+  nested files. With no root file there is none to edit: the browser's rules inventory is
+  not found, a `patch` may add the root file, and the proposal prompt shows no root file.
 - An `[apps]` table cannot annotate a detected app without authoring it (#1131 unchanged),
   and an app authored at `.` absorbs every nested workspace below it. So a file whose app
   must declare `may_use` of a workspace below it authors that app at a root that does not

@@ -143,12 +143,33 @@ pub(crate) fn load_bundle(
     root: &Path,
     manifests: impl FnOnce() -> Result<Vec<ManifestInput>>,
 ) -> Result<Option<Config>> {
-    let Some(config) = super::load(root)? else {
-        return Ok(None);
-    };
+    let config = super::load(root)?.unwrap_or_else(absent_root);
     let manifests = manifests()?;
     let mut dir = crate::file_tree::SourceDir::open(root)?;
-    with_nested(config, &manifests, &mut dir, &mut || Ok(())).map(Some)
+    with_nested(config, &manifests, &mut dir, &mut || Ok(())).map(governing)
+}
+
+/// The root of a checkout with no root rules file (#1569, owner ruling 2026-12-17): an
+/// empty file that declares, absorbs and judges nothing, so each nested app's own file still
+/// governs it and every other file is ungoverned.
+pub(super) fn absent_root() -> Config {
+    let mut config = super::parse("version = 1\n").expect("the empty rules file parses");
+    config.text = String::new();
+    config.root_absent = true;
+    config
+}
+
+/// `config` when it governs anything: a root file, or with no root file at least one nested
+/// app's own file. With neither there are no rules.
+fn governing(config: Config) -> Option<Config> {
+    (!config.root_absent || !config.nested.files.is_empty()).then_some(config)
+}
+
+impl Config {
+    /// The root rules file's text; `None` when the checkout has none (#1569).
+    pub(crate) fn root_text(&self) -> Option<&str> {
+        (!self.root_absent).then_some(self.text.as_str())
+    }
 }
 
 /// `root`, a root rules file read alone, with the rules file of each nested app of
@@ -162,7 +183,7 @@ pub(crate) fn with_nested(
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Config> {
     if let Some(nested) = capture_nested(&root, manifests, source, check)? {
-        root.content_hash = bundle_hash(&root.text, &nested);
+        root.content_hash = bundle_hash(&root, &nested);
         root.nested = nested;
     }
     Ok(root)
@@ -201,7 +222,7 @@ pub(super) fn load_owner_from(
     // The root file is read once: the lenient result is these bytes, never a second read.
     let mut config = match super::load(root) {
         Ok(Some(config)) => config,
-        Ok(None) => return (None, false),
+        Ok(None) => absent_root(),
         Err(_) => return (None, true),
     };
     let nested = manifests().and_then(|manifests| {
@@ -210,12 +231,12 @@ pub(super) fn load_owner_from(
     });
     match nested {
         Ok(Some(nested)) => {
-            config.content_hash = bundle_hash(&config.text, &nested);
+            config.content_hash = bundle_hash(&config, &nested);
             config.nested = nested;
-            (Some(config), false)
+            (governing(config), false)
         }
-        Ok(None) => (Some(config), false),
-        Err(_) => (Some(config), true),
+        Ok(None) => (governing(config), false),
+        Err(_) => (governing(config), true),
     }
 }
 
@@ -281,13 +302,14 @@ fn capture_nested(
             }
         };
         if nested.files.len() == NESTED_FILE_LIMIT {
-            return Err(error(
-                &root.text,
-                0..0,
-                "too_large",
-                "file",
-                format!("more than {NESTED_FILE_LIMIT} nested rules files"),
-            ));
+            let message = format!("more than {NESTED_FILE_LIMIT} nested rules files");
+            // At the root file, or with none at the first nested file past the bound.
+            let located = error(&root.text, 0..0, "too_large", "file", message);
+            return Err(if root.root_absent {
+                relocate(&path, located)
+            } else {
+                located
+            });
         }
         bytes = bytes.saturating_add(text.len());
         if bytes > CONFIG_BYTES {
@@ -409,9 +431,14 @@ fn index_reported(root: &Config, nested: &mut Nested) -> Result<()> {
 
 /// The bundle's identity: the root file's bytes alone without a nested app; otherwise those
 /// bytes, then each nested app looked up, in root order, with its file's bytes or none.
-fn bundle_hash(root: &str, nested: &Nested) -> String {
+fn bundle_hash(root: &Config, nested: &Nested) -> String {
     let mut hash = Sha256::new();
-    hash.update(root.as_bytes());
+    // A checkout with no root file is told apart from one with an empty root file.
+    if root.root_absent {
+        hash.update(b"\0no root rules file\0");
+    } else {
+        hash.update(root.text.as_bytes());
+    }
     if nested.looked_up.is_empty() {
         return hex::encode(hash.finalize());
     }
