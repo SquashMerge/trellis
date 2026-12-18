@@ -3774,7 +3774,7 @@ mod site_tests {
     #[test]
     fn site_counts_sum_the_selected_tuples() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V55).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V56).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for (tuple, path, selected, state, bound, unresolved) in [
             (1, "a.rs", 1, "complete", 3, 1),
@@ -3903,7 +3903,7 @@ mod site_tests {
         const MAX: i64 = 9_007_199_254_740_991;
         const ROWS: i64 = 1_025;
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V55).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V56).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for row in 1..=ROWS {
             let path = format!("f{row}.rs");
@@ -3979,7 +3979,7 @@ mod site_tests {
     #[test]
     fn measured_calls_sum_each_language_at_the_revision() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V55).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V56).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for (ordinal, (revision, language, path, vid, calls)) in [
             ("r", "rust", "a.rs", 1, 2),

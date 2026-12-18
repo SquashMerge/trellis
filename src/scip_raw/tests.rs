@@ -2276,3 +2276,354 @@ fn aggregate_and_index_level_caps_still_refuse_the_artifact() {
         limit("repeated field")
     );
 }
+
+fn varint_field(n: u8, value: u8) -> Vec<u8> {
+    vec![n << 3, value]
+}
+/// A typed range message: `SingleLineRange` or `MultiLineRange` fields in order.
+fn typed(n: u8, values: &[u8]) -> Vec<u8> {
+    let fields: Vec<u8> = values
+        .iter()
+        .enumerate()
+        .flat_map(|(at, value)| varint_field(at as u8 + 1, *value))
+        .collect();
+    message(n, &fields)
+}
+/// An occurrence with a legacy primary range and, optionally, an enclosing range field.
+fn java_occ(range: &[u8], enclosing: Option<Vec<u8>>, symbol: &str, roles: u8) -> Vec<u8> {
+    let mut body = [
+        message(1, range),
+        message(2, symbol.as_bytes()),
+        vec![0x18, roles],
+    ]
+    .concat();
+    body.extend(enclosing.unwrap_or_default());
+    message(2, &body)
+}
+fn java_info(symbol: &str, signature: &str) -> Vec<u8> {
+    let signature = [message(4, b"java"), message(5, signature.as_bytes())].concat();
+    message(
+        3,
+        &[
+            message(1, symbol.as_bytes()),
+            vec![0x28, 26],
+            message(7, &signature),
+        ]
+        .concat(),
+    )
+}
+fn java_doc(path: &str, fields: &[Vec<u8>]) -> Vec<u8> {
+    let mut doc = message(1, path.as_bytes());
+    doc.extend(message(4, b"java"));
+    doc.extend(fields.concat());
+    message(2, &doc)
+}
+fn decode_java(
+    producer: &str,
+    bytes: &[u8],
+    sources: &[(&str, &'static [u8])],
+    limits: &BatchLimits,
+) -> Result<CapturedScipInventory, ScipCaptureError> {
+    let input = AuthenticatedScipInput {
+        artifact_hash: sha(bytes),
+        artifact_bytes: bytes,
+        producer_id: producer.into(),
+        profile_id: "synthetic-test-profile".into(),
+        profile_languages: vec!["java".into()],
+        source_set_id: "app".into(),
+        source_revision: "r1".into(),
+        source_manifest_hash: "pinned-source".into(),
+        decoder_version: DECODER_VERSION,
+        completion: Completion::Complete,
+        exclusions: vec![],
+        project_root_uri: "file:///synthetic".into(),
+        producer_version: "1.0.0".into(),
+        position_encoding: 2,
+        protocol_version: 0,
+        text_document_encoding: 1,
+        documents: sources
+            .iter()
+            .map(|(path, source)| AuthenticatedScipDocument {
+                language: "java".into(),
+                relative_path: (*path).into(),
+                source_bytes: source,
+                content_hash: sha(source),
+            })
+            .collect(),
+    };
+    decode_authenticated_with(&input, limits, &Arc::new(AtomicBool::new(false)))
+}
+/// A captured range as `[startLine, startCharacter, endLine, endCharacter]`, whatever its shape.
+fn captured_range(range: &Value) -> [i64; 4] {
+    let at = |key: &str| range[key].as_i64().unwrap();
+    match range["encoding"].as_str().unwrap() {
+        "legacy" => {
+            let values: Vec<i64> = range["values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_i64().unwrap())
+                .collect();
+            match values[..] {
+                [line, start, end] => [line, start, line, end],
+                [start_line, start, end_line, end] => [start_line, start, end_line, end],
+                _ => panic!("{range}"),
+            }
+        }
+        "singleLine" => [
+            at("line"),
+            at("startCharacter"),
+            at("line"),
+            at("endCharacter"),
+        ],
+        _ => [
+            at("startLine"),
+            at("startCharacter"),
+            at("endLine"),
+            at("endCharacter"),
+        ],
+    }
+}
+fn occurrence_claim<'a>(inventory: &'a CapturedScipInventory, symbol: &str) -> Option<&'a Value> {
+    inventory
+        .claims
+        .iter()
+        .find(|claim| {
+            claim.envelope.record_kind == "occurrence" && claim.envelope.raw["symbol"] == symbol
+        })
+        .map(|claim| &claim.envelope.raw)
+}
+
+const TABBED_JAVA: &[u8] =
+    b"class A {\n\tvoid f() {\n\t\tint x = g(\n\t\t\t1);\n\t\tint\ty = 0;\n\t}\n}\n";
+/// Occurrences of [`TABBED_JAVA`] in scip-java 0.14.2's columns: javac's, with a tab to the
+/// next multiple of 8, less 7 per leading tab of the range's start line.
+fn tabbed_java(extra: &[Vec<u8>]) -> Vec<u8> {
+    let mut fields = vec![
+        java_occ(&[0, 6, 7], None, "scip-java maven . . A#", 1),
+        java_occ(
+            &[1, 6, 7],
+            Some(message(7, &[1, 1, 5, 2])),
+            "scip-java maven . . A#f().",
+            1,
+        ),
+        // `int x = g(\n1);`: the statement ends on a deeper-indented line, at column 6.
+        java_occ(&[2, 6, 7], Some(typed(11, &[2, 2, 3, 13])), "local 0", 1),
+        // `int\ty = 0;`: a tab after the indentation moves every later column.
+        java_occ(&[4, 10, 11], Some(typed(10, &[4, 2, 16])), "local 1", 1),
+    ];
+    fields.extend(extra.iter().cloned());
+    java_doc("src/main/java/A.java", &fields)
+}
+
+/// #1754: scip-java's columns on tab-indented lines decode to UTF-16 columns, so a range
+/// ending on a deeper-indented line, or after a tab inside a line, imports at its true place.
+/// The same artifact from any other producer still fails, as every malformed range does.
+#[test]
+fn scip_java_tab_columns_decode_to_utf16_columns() {
+    let source = [("src/main/java/A.java", TABBED_JAVA)];
+    let bytes = tabbed_java(&[]);
+    let inventory = decode_java("scip-java", &bytes, &source, &BatchLimits::PRODUCTION).unwrap();
+    let ranges = |symbol: &str| {
+        let raw = occurrence_claim(&inventory, symbol).unwrap();
+        (
+            captured_range(&raw["range"]),
+            (!raw["enclosingRange"].is_null()).then(|| captured_range(&raw["enclosingRange"])),
+        )
+    };
+    assert_eq!(ranges("scip-java maven . . A#"), ([0, 6, 0, 7], None));
+    assert_eq!(
+        ranges("scip-java maven . . A#f()."),
+        ([1, 6, 1, 7], Some([1, 1, 5, 2]))
+    );
+    assert_eq!(ranges("local 0"), ([2, 6, 2, 7], Some([2, 2, 3, 6])));
+    assert_eq!(ranges("local 1"), ([4, 6, 4, 7], Some([4, 2, 4, 12])));
+    assert!(inventory.capped_documents.is_empty());
+    assert_eq!(
+        decode_java("scip-test", &bytes, &source, &BatchLimits::PRODUCTION).unwrap_err(),
+        ScipCaptureError::InvalidArtifact("range column outside source".into())
+    );
+    // A column inside a tab's expansion names no source position.
+    let inside = tabbed_java(&[java_occ(&[4, 7, 8], None, "local 2", 1)]);
+    assert_eq!(
+        decode_java("scip-java", &inside, &source, &BatchLimits::PRODUCTION).unwrap_err(),
+        ScipCaptureError::InvalidArtifact("range column inside a tab".into())
+    );
+}
+
+const LOMBOK_JAVA: &[u8] = b"@Data\npublic class P {\n    private long total;\n}\n";
+const LOMBOK_PATH: &str = "src/main/java/P.java";
+const GET_TOTAL: &str = "scip-java maven . . P#getTotal().";
+const SET_TOTAL: &str = "scip-java maven . . P#setTotal().";
+/// `@Data class P` as scip-java indexes it. Lombok's getter starts at the end of its field and
+/// spans `getTotal`'s length from there, past the source's last line (`range`); its setter
+/// starts after `@Data` and ends inside the class's first line.
+fn lombok_fields(range: &[u8], symbol: &str, roles: u8, signature: &str) -> Vec<Vec<u8>> {
+    vec![
+        java_occ(&[1, 13, 14], None, "scip-java maven . . P#", 1),
+        java_occ(&[1, 13, 14], None, "scip-java maven . . P#", 0),
+        java_occ(&[2, 17, 22], None, "scip-java maven . . P#total.", 1),
+        java_occ(&[2, 17, 22], None, "scip-java maven . . P#total.", 0),
+        java_occ(range, Some(typed(10, &[2, 17, 22])), symbol, roles),
+        java_occ(&[0, 5, 1, 7], None, SET_TOTAL, 1),
+        java_info("scip-java maven . . P#", "public class P"),
+        java_info("scip-java maven . . P#total.", "private long total"),
+        java_info(symbol, signature),
+        java_info(
+            SET_TOTAL,
+            "@SuppressWarnings(\"all\")\npublic void setTotal(long total)",
+        ),
+    ]
+}
+const GETTER_SIGNATURE: &str = "@SuppressWarnings(\"all\")\npublic long getTotal()";
+fn lombok_artifact(p: &[Vec<u8>]) -> Vec<u8> {
+    [
+        java_doc(LOMBOK_PATH, p),
+        java_doc(
+            "src/main/java/Q.java",
+            &[
+                java_occ(&[0, 6, 7], None, "scip-java maven . . Q#", 1),
+                java_info("scip-java maven . . Q#", "class Q"),
+            ],
+        ),
+    ]
+    .concat()
+}
+fn decode_lombok(
+    producer: &str,
+    p: &[Vec<u8>],
+    limits: &BatchLimits,
+) -> Result<CapturedScipInventory, ScipCaptureError> {
+    decode_java(
+        producer,
+        &lombok_artifact(p),
+        &[
+            (LOMBOK_PATH, LOMBOK_JAVA),
+            ("src/main/java/Q.java", b"class Q {}\n"),
+        ],
+        limits,
+    )
+}
+
+/// #1753: a Lombok-generated member's definition whose synthesized range runs past the
+/// source is skipped on its own. Its document keeps every other claim, the getter's symbol
+/// information included, and is reported under `synthesized_range_skipped`; the rest of the
+/// artifact imports unchanged.
+#[test]
+fn lombok_synthesized_overrun_skips_one_occurrence_and_the_rest_imports() {
+    let p = lombok_fields(&[2, 23, 3, 7], GET_TOTAL, 1, GETTER_SIGNATURE);
+    let inventory = decode_lombok("scip-java", &p, &BatchLimits::PRODUCTION).unwrap();
+    assert_eq!(
+        inventory.capped_documents,
+        BTreeMap::from([(
+            ("java".to_owned(), LOMBOK_PATH.to_owned()),
+            DocumentCap::SynthesizedRange
+        )])
+    );
+    assert_eq!(
+        DocumentCap::SynthesizedRange.diagnostic(),
+        SYNTHESIZED_RANGE_SKIPPED
+    );
+    assert!(!DocumentCap::SynthesizedRange.excludes());
+    assert_eq!(
+        DocumentCap::from_code(DocumentCap::code(Some(DocumentCap::SynthesizedRange))),
+        Some(DocumentCap::SynthesizedRange)
+    );
+    assert!(occurrence_claim(&inventory, GET_TOTAL).is_none());
+    assert!(inventory.claims.iter().any(|claim| {
+        claim.envelope.record_kind == "symbolInformation"
+            && claim.envelope.raw["symbol"] == GET_TOTAL
+    }));
+    // The in-source synthesized setter and every other occurrence are claimed.
+    assert_eq!(
+        captured_range(&occurrence_claim(&inventory, SET_TOTAL).unwrap()["range"]),
+        [0, 5, 1, 7]
+    );
+    let occurrences = |path: &str| {
+        claims_of(&inventory, path)
+            .into_iter()
+            .filter(|claim| claim.envelope.record_kind == "occurrence")
+            .count()
+    };
+    assert_eq!(occurrences(LOMBOK_PATH), 5);
+    assert_eq!(occurrences("src/main/java/Q.java"), 1);
+}
+
+/// Only that shape is skipped: without Lombok's marker, for a member of a type the document
+/// does not define, for a reference, for a range starting outside the source, from another
+/// producer, or for another overrunning range next to a skipped one, the artifact still fails.
+#[test]
+fn other_overrunning_ranges_still_reject_the_artifact() {
+    let skipped = lombok_fields(&[2, 23, 3, 7], GET_TOTAL, 1, GETTER_SIGNATURE);
+    let mut cases = vec![
+        (
+            "no marker",
+            lombok_fields(&[2, 23, 3, 7], GET_TOTAL, 1, "public long getTotal()"),
+        ),
+        (
+            "owner not defined here",
+            lombok_fields(
+                &[2, 23, 3, 7],
+                "scip-java maven . . R#getTotal().",
+                1,
+                GETTER_SIGNATURE,
+            ),
+        ),
+        (
+            "a reference",
+            lombok_fields(&[2, 23, 3, 7], GET_TOTAL, 0, GETTER_SIGNATURE),
+        ),
+        (
+            "starts outside",
+            lombok_fields(&[2, 24, 3, 7], GET_TOTAL, 1, GETTER_SIGNATURE),
+        ),
+        ("another overrun", {
+            let mut fields = skipped.clone();
+            fields.push(java_occ(&[2, 4, 3, 5], None, "local 0", 1));
+            fields
+        }),
+    ];
+    for (case, fields) in cases.drain(..) {
+        assert_eq!(
+            decode_lombok("scip-java", &fields, &BatchLimits::PRODUCTION).unwrap_err(),
+            ScipCaptureError::InvalidArtifact("range column outside source".into()),
+            "{case}"
+        );
+    }
+    assert_eq!(
+        decode_lombok("scip-test", &skipped, &BatchLimits::PRODUCTION).unwrap_err(),
+        ScipCaptureError::InvalidArtifact("range column outside source".into())
+    );
+}
+
+/// The skip holds in a document admitted under another cap, whose occurrences are walked from
+/// its wire bytes: over the occurrence cap it keeps its other definitions, and with a reversed
+/// range it is excluded under `invalid_range`, without rejecting the artifact.
+#[test]
+fn lombok_synthesized_overrun_skips_under_the_other_caps() {
+    let p = lombok_fields(&[2, 23, 3, 7], GET_TOTAL, 1, GETTER_SIGNATURE);
+    let capped = decode_lombok(
+        "scip-java",
+        &p,
+        &BatchLimits {
+            document_occurrences: 5,
+            ..BatchLimits::PRODUCTION
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        capped.capped_documents.values().collect::<Vec<_>>(),
+        [&DocumentCap::Occurrences]
+    );
+    assert!(occurrence_claim(&capped, GET_TOTAL).is_none());
+    assert!(occurrence_claim(&capped, SET_TOTAL).is_some());
+    let mut reversed = p.clone();
+    reversed.push(java_occ(&[1, 14, 1, 13], None, "local 9", 0));
+    let excluded = decode_lombok("scip-java", &reversed, &BatchLimits::PRODUCTION).unwrap();
+    assert_eq!(
+        excluded.capped_documents.values().collect::<Vec<_>>(),
+        [&DocumentCap::InvalidRange]
+    );
+    assert!(claims_of(&excluded, LOMBOK_PATH).is_empty());
+    assert_eq!(claims_of(&excluded, "src/main/java/Q.java").len(), 2);
+}

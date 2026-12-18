@@ -15,6 +15,7 @@ use std::sync::atomic::Ordering;
 
 pub mod cargo_targets;
 pub mod module_roots;
+mod scip_java;
 pub(crate) use cargo_targets::CargoTargetsContinuation;
 pub use cargo_targets::{CargoSource, CargoTarget, CargoTargets, CargoTargetsBuilder};
 pub use module_roots::{
@@ -1033,6 +1034,14 @@ pub const DOCUMENT_CAP_EXCEEDED: &str = "document_cap_exceeded";
 /// malformation rejects the artifact; the rest of the artifact imports.
 pub const INVALID_RANGE: &str = "invalid_range";
 
+/// Coverage diagnostic of a document admitted without some of its definition occurrences:
+/// scip-java definitions of Lombok-generated members whose synthesized range starts in the
+/// source and ends past it (#1753). Each is skipped on its own; the document keeps every other
+/// claim, including the skipped members' symbol information, and every other occurrence is
+/// fully validated, so any other malformed range still rejects the artifact. The other caps
+/// take precedence over it.
+pub const SYNTHESIZED_RANGE_SKIPPED: &str = "synthesized_range_skipped";
+
 /// The per-document cap a document was admitted under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DocumentCap {
@@ -1042,6 +1051,8 @@ pub enum DocumentCap {
     Document,
     /// [`INVALID_RANGE`]: the document keeps no claim.
     InvalidRange,
+    /// [`SYNTHESIZED_RANGE_SKIPPED`]: only synthesized definition occurrences are dropped.
+    SynthesizedRange,
 }
 impl DocumentCap {
     /// The coverage diagnostic of a document admitted under this cap.
@@ -1050,19 +1061,21 @@ impl DocumentCap {
             Self::Occurrences => OCCURRENCE_CAP_EXCEEDED,
             Self::Document => DOCUMENT_CAP_EXCEEDED,
             Self::InvalidRange => INVALID_RANGE,
+            Self::SynthesizedRange => SYNTHESIZED_RANGE_SKIPPED,
         }
     }
     /// Whether the document is admitted with no claims, so it proves nothing absent.
     pub fn excludes(self) -> bool {
-        self != Self::Occurrences
+        !matches!(self, Self::Occurrences | Self::SynthesizedRange)
     }
-    /// The stored `capped` value: 0 for none, 1 to 3 for these caps.
+    /// The stored `capped` value: 0 for none, 1 to 4 for these caps.
     pub fn code(cap: Option<Self>) -> i64 {
         match cap {
             None => 0,
             Some(Self::Occurrences) => 1,
             Some(Self::Document) => 2,
             Some(Self::InvalidRange) => 3,
+            Some(Self::SynthesizedRange) => 4,
         }
     }
     /// The cap of a stored `capped` value.
@@ -1071,6 +1084,7 @@ impl DocumentCap {
             1 => Some(Self::Occurrences),
             2 => Some(Self::Document),
             3 => Some(Self::InvalidRange),
+            4 => Some(Self::SynthesizedRange),
             _ => None,
         }
     }
@@ -1532,6 +1546,86 @@ fn entry_within_budget(
     Ok(())
 }
 
+/// The possibly Lombok-generated symbols of a capped document's wire bytes (#1753), read
+/// within the same per-entry bounds as the document's other walks.
+fn capped_candidates(
+    bytes: &[u8],
+    limits: &BatchLimits,
+    cancel: &CancelFlag,
+) -> Result<BTreeSet<String>, ScipCaptureError> {
+    let marker = b"@SuppressWarnings(\"all\")";
+    if !bytes.windows(marker.len()).any(|window| window == marker) {
+        return Ok(BTreeSet::new());
+    }
+    let (mut definitions, mut described) = (Vec::new(), Vec::new());
+    let mut at = 0;
+    let mut walked = 0usize;
+    while at < bytes.len() {
+        let (number, span, payload) = next_field(bytes, at)?;
+        at = span.end;
+        walked += 1;
+        if walked.is_multiple_of(1024) {
+            cancelled(cancel)?;
+        }
+        if number == 2 {
+            entry_within_budget(&bytes[payload.clone()], Node::Occurrence, limits, cancel)?;
+            let o = types::Occurrence::parse_from_bytes(&bytes[payload])
+                .map_err(|_| invalid("protobuf parse"))?;
+            if o.symbol_roles & 1 != 0 {
+                definitions.push(o.symbol);
+            }
+        } else if number == 3 {
+            entry_within_budget(&bytes[payload.clone()], Node::Symbol, limits, cancel)?;
+            let s = types::SymbolInformation::parse_from_bytes(&bytes[payload])
+                .map_err(|_| invalid("protobuf parse"))?;
+            let signature = s
+                .signature_documentation
+                .as_ref()
+                .map_or(String::new(), |signature| signature.text.clone());
+            described.push((s.symbol, signature));
+        }
+    }
+    Ok(scip_java::candidates(
+        definitions.iter().map(String::as_str),
+        described
+            .iter()
+            .map(|(symbol, signature)| (symbol.as_str(), signature.as_str())),
+    ))
+}
+
+/// Decodes a scip-java document's columns in place (#1754) and returns, in order, the
+/// ordinals of its Lombok-generated definitions whose synthesized range runs past the source
+/// (#1753). Any other producer's document is left as it is.
+fn java_document(
+    artifact: &AuthenticatedArtifact<'_>,
+    d: &mut types::Document,
+    source: &DocumentSource<'_>,
+    cancel: &CancelFlag,
+) -> Result<Vec<usize>, ScipCaptureError> {
+    if artifact.producer_id != scip_java::PRODUCER
+        || artifact.position_encoding != scip_java::ENCODING
+    {
+        return Ok(Vec::new());
+    }
+    let text = std::str::from_utf8(&source.bytes).map_err(|_| invalid("non-UTF8 source"))?;
+    let candidates = scip_java::document_candidates(d);
+    if candidates.is_empty() && !text.contains('\t') {
+        return Ok(Vec::new());
+    }
+    let mut java = scip_java::JavaColumns::new(text, candidates, cancel)?;
+    let mut skipped = Vec::new();
+    for (ordinal, o) in d.occurrences.iter_mut().enumerate() {
+        if ordinal.is_multiple_of(1024) {
+            cancelled(cancel)?;
+        }
+        java.decode(o)?;
+        if java.synthesized_overrun(o) {
+            skipped.push(ordinal);
+        }
+    }
+    Ok(skipped)
+}
+
 /// Admits an over-cap `Document` unit partially, in place: validates every occurrence exactly
 /// as an admitted one is validated, then keeps every other field and only the definition
 /// occurrences (none if they alone exceed the cap), in wire order. Under
@@ -1582,6 +1676,16 @@ fn cap_document(
         }
     }
     let keep_definitions = !excluded && definitions <= occurrence_cap;
+    let mut java = match text {
+        Some(text)
+            if artifact.producer_id == scip_java::PRODUCER
+                && artifact.position_encoding == scip_java::ENCODING =>
+        {
+            let candidates = capped_candidates(bytes, limits, cancel)?;
+            Some(scip_java::JavaColumns::new(text, candidates, cancel)?)
+        }
+        _ => None,
+    };
     let mut positions = Vec::new();
     let mut unresolved_markers = Vec::new();
     let mut write = 0;
@@ -1594,10 +1698,18 @@ fn cap_document(
                 cancelled(cancel)?;
             }
             entry_within_budget(&bytes[payload.clone()], Node::Occurrence, limits, cancel)?;
-            let o = types::Occurrence::parse_from_bytes(&bytes[payload])
+            let mut o = types::Occurrence::parse_from_bytes(&bytes[payload])
                 .map_err(|_| invalid("protobuf parse"))?;
+            let mut skip = false;
+            if let Some(java) = &mut java {
+                java.decode(&mut o)?;
+                skip = java.synthesized_overrun(&o);
+            }
             let first = positions.len();
             occurrence(&o, &mut positions, lenient)?;
+            if skip {
+                positions.remove(first + 1);
+            }
             if unresolved_module_marker(artifact, language, path, &o) {
                 unresolved_markers.push((positions[first], positions[first + 1]));
             }
@@ -1886,7 +1998,7 @@ impl<R: Read> ScipDecodeContinuation<R> {
         let wire_digest = sha(&unit.bytes);
         // A skipped document authors nothing: no claim, no symbol and no document row, so a
         // delta's re-emitted copy replaces its base copy whole (#1416). Its source is not read.
-        let (d, source, cap) =
+        let (mut d, source, cap) =
             match self.admit_document(artifact, resolve, unit, budget, limits, cancel) {
                 Err(ScipCaptureError::Skip) => {
                     return sink.skipped_document(self.skipped.take().as_deref());
@@ -1897,6 +2009,13 @@ impl<R: Read> ScipDecodeContinuation<R> {
         // file, so its text and positions can't be bound to the stored placeholder, and
         // nothing it said there can be anchored. Every source-independent check still runs.
         let read = !unread(&source);
+        let skipped = if read {
+            java_document(artifact, &mut d, &source, cancel)?
+        } else {
+            Vec::new()
+        };
+        scip_java::report_skipped(&source.language, &d.relative_path, &skipped);
+        let cap = cap.or((!skipped.is_empty()).then_some(DocumentCap::SynthesizedRange));
         sink.begin_document(&UnitDocument {
             path: &d.relative_path,
             language: &source.language,
@@ -1920,7 +2039,7 @@ impl<R: Read> ScipDecodeContinuation<R> {
         } else {
             None
         };
-        self.emit_occurrences(artifact, &d, &source, read, text, sink, cancel)?;
+        self.emit_occurrences(artifact, &d, &source, read, text, &skipped, sink, cancel)?;
         self.emit_symbols(artifact, &d, &source, read, sink, cancel)?;
         sink.end_document()?;
         self.documents += 1;
@@ -2023,7 +2142,8 @@ impl<R: Read> ScipDecodeContinuation<R> {
     }
 
     /// The document's occurrences, claimed in order when its source was read, then their
-    /// positions checked against the source text.
+    /// positions checked against the source text. A `skipped` occurrence (by ordinal) is
+    /// validated but not claimed, and its primary range's end, past the source, is not checked.
     #[allow(clippy::too_many_arguments)]
     fn emit_occurrences(
         &mut self,
@@ -2032,18 +2152,23 @@ impl<R: Read> ScipDecodeContinuation<R> {
         source: &DocumentSource<'_>,
         read: bool,
         text: Option<&str>,
+        skipped: &[usize],
         sink: &mut dyn ClaimSink,
         cancel: &CancelFlag,
     ) -> Result<(), ScipCaptureError> {
         let mut positions = Vec::with_capacity(d.occurrences.len() * 4);
         let mut unresolved_markers = Vec::new();
-        for o in &d.occurrences {
+        for (ordinal, o) in d.occurrences.iter().enumerate() {
             self.traversed += 1;
             if self.traversed.is_multiple_of(1024) {
                 cancelled(cancel)?;
             }
             let first = positions.len();
             let raw = occurrence(o, &mut positions, false)?;
+            if skipped.binary_search(&ordinal).is_ok() {
+                positions.remove(first + 1);
+                continue;
+            }
             if unresolved_module_marker(artifact, &source.language, &d.relative_path, o) {
                 unresolved_markers.push((positions[first], positions[first + 1]));
             }

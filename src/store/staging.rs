@@ -29,7 +29,7 @@ const STAGE_DB: &str = "stage.db";
 
 /// `documents.capped` is `scip_raw::DocumentCap::code` of the per-document cap a document was
 /// admitted under: 0 for none, 1 for `OCCURRENCE_CAP_EXCEEDED`, 2 for `DOCUMENT_CAP_EXCEEDED`,
-/// 3 for `INVALID_RANGE`.
+/// 3 for `INVALID_RANGE`, 4 for `SYNTHESIZED_RANGE_SKIPPED`.
 ///
 /// `claims.symbol`/`presence` index each admitted claim's symbol presence: a symbol-information
 /// claim's symbol (`PRESENCE_INFORMATION`) and a definition occurrence's (`PRESENCE_DECLARED`),
@@ -68,7 +68,7 @@ CREATE INDEX coverage_artifact ON coverage(artifact, source_ord);
 CREATE TABLE artifacts(ordinal INTEGER PRIMARY KEY, path TEXT NOT NULL, languages TEXT NOT NULL, sha256 TEXT NOT NULL, byte_length INTEGER NOT NULL, documents INTEGER NOT NULL DEFAULT 0, claims INTEGER NOT NULL DEFAULT 0, base INTEGER NOT NULL DEFAULT 0 CHECK(base IN (0,1)), UNIQUE(sha256, base));
 CREATE TABLE delta_base(singleton INTEGER PRIMARY KEY CHECK(singleton=1), batch_id INTEGER NOT NULL, descriptor_sha256 TEXT NOT NULL, descriptor_bytes BLOB NOT NULL, captured_revision TEXT NOT NULL, captured_generation TEXT NOT NULL, captured_index_revision INTEGER NOT NULL);
 CREATE TABLE base_documents(language TEXT NOT NULL, path TEXT NOT NULL, content_hash TEXT, byte_length INTEGER, artifact INTEGER, exclusion TEXT, PRIMARY KEY(language, path)) WITHOUT ROWID;
-CREATE TABLE documents(source_ord INTEGER PRIMARY KEY, artifact INTEGER NOT NULL, path TEXT NOT NULL, wire_digest TEXT NOT NULL, capped INTEGER NOT NULL CHECK(capped IN (0,1,2,3)), UNIQUE(artifact,path));
+CREATE TABLE documents(source_ord INTEGER PRIMARY KEY, artifact INTEGER NOT NULL, path TEXT NOT NULL, wire_digest TEXT NOT NULL, capped INTEGER NOT NULL CHECK(capped IN (0,1,2,3,4)), UNIQUE(artifact,path));
 CREATE TABLE claims(claim_id INTEGER PRIMARY KEY, artifact INTEGER NOT NULL, source_ord INTEGER NOT NULL, record_kind TEXT NOT NULL, fact_digest TEXT NOT NULL, proof_id TEXT NOT NULL, canonical_bytes BLOB NOT NULL, symbol TEXT, presence INTEGER NOT NULL, target_root INTEGER, target_lib INTEGER NOT NULL DEFAULT 0, target_package TEXT, target_version TEXT, UNIQUE(artifact,fact_digest));
 CREATE INDEX claims_order ON claims(source_ord, canonical_bytes);
 CREATE UNIQUE INDEX claims_proof ON claims(proof_id);
