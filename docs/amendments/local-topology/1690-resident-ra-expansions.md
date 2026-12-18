@@ -60,7 +60,8 @@ pin.
     10,000 `members`. Over any of these, the document is `capped:<bound>` and has no records.
   - The trigger bound is checked while the inventory is taken, before any trigger is resolved
     or expanded.
-  - A nested expansion is admitted against the depth and expansion bounds before it is
-    requested. One over a bound is never requested, and the trigger records `depthLimit` or
-    `capped`. A derive attribute is charged for all of its paths, because expanding it
-    expands them all.
+  - Every expansion is admitted against the depth and expansion bounds before it is
+    requested. That covers a trigger's own roots (each exact re-emitted copy counts) as well
+    as nested expansions. One over a bound is never requested, and the trigger records
+    `depthLimit` or `capped`. A derive attribute, at the source or nested, is charged for all
+    of its paths, because expanding it expands them all.
