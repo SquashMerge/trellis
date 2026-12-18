@@ -39,7 +39,10 @@ draft:
    answered: see [Method text and candidates](#method-text-and-candidates).
 7. **Memory.** Aim for Q8_0 (about 2 GB resident) if it passes the same parity gate, and
    unload after 10 minutes idle. The later rulings below refine this: Q8_0 converted from
-   BF16 is the one product format, and bf16 is used only in development.
+   BF16 is the one product format, and bf16 is used only in development. *Correction:* the
+   "about 2 GB" counted the decoder layers only. The whole 8-bit backbone is 4.58 GiB on
+   disk, and Q8_0 of it is about the same, so plan for about 4.6 GiB resident plus
+   runtime (see [Expected cost](#expected-cost)).
 8. **Licence.** The Apache 2.0 statement at the pinned base revision is a sufficient
    record.
 9. **Expanded callee bodies.** Later; out of scope for now.
@@ -65,6 +68,25 @@ minimum level and selection under both presets. Replaying the saved hidden state
 the heads alone also reproduced every probability exactly. **Q8_0 is untested.** The
 original BF16 weights (about 9.5 GB, multimodal) exist on the source machine and are not
 copied.
+
+**Every quality number is the 8-bit model's (confirmed by the bundle's author, 2026-12-18).**
+All of the author's comparisons ran the MLX 8-bit backbone, not BF16; the BF16 weights were
+packaged separately, for the Rust port only. A fresh rerun of all 1,379 decisions, with the
+8-bit backbone explicitly confirmed loaded, matched the original exactly:
+
+| 1,379 decisions, 8-bit MLX | Result |
+|---|---|
+| Accuracy | 88.03% |
+| Brier | 0.09014 |
+| Goal ranking | 96.37% |
+| Whole-goal p95 | 435 ms (461 ms in the original run) |
+| Probabilities | identical to the saved ones |
+
+So the reference Trellis matches is **the 8-bit model's probabilities**, which is what the
+packet records, and 8-bit quantization of this backbone is already shown to keep the
+model's accuracy. Q8_0 is another 8-bit quantization of the same backbone, so it is expected
+to hold; the [parity gate](#parity-gate) confirms it against the 8-bit packet with stated
+tolerances, never against BF16.
 
 ### Later owner rulings: format, install and hosting (2026-12-16 and 2026-12-17)
 
@@ -94,7 +116,7 @@ the first draft, and refine answer 7.
 
 ## What the bundle is
 
-The bundle is a relocatable directory, `strands-diagram-decider-v1/` (4.6 GB), with a
+The bundle is a relocatable directory, `strands-diagram-decider-v1/` (about 4.6 GiB), with a
 `SHA256SUMS` over every file and a `RELEASE.json` that names its head and backbone hashes.
 It is offline and has no network code.
 
@@ -102,8 +124,8 @@ It is offline and has no network code.
   (`google/gemma-4-E2B-it`, base revision `3e22461f`), MLX affine 8-bit with group size 64.
   It holds the language model only: 1,096 tensors and 4.63 B parameters, of which about
   2.35 B are the per-layer embedding table, 0.40 B the token embedding table and about
-  1.9 B the 35 decoder layers. Its file is 4.9 GB.
-- **Heads.**
+  1.9 B the 35 decoder layers. Its file is 4.58 GiB (4.9 GB).
+- **Heads.** They are small and stay at higher precision than the backbone:
   - A bf16 readout (`original_net/readout.safetensors`), of which two codes (false, true)
     are read.
   - A logistic context head with hand-built features (`original_net/context.json`, 88
@@ -343,16 +365,20 @@ Yes. Nothing in it needs Python at inference time.
 - **The weights.** By the later owner rulings, the product format is **Q8_0 converted once
   from the original BF16 weights** (about 9.5 GB, multimodal; text tensors only are kept).
   - **Q8_0.** GGML Q8_0 (32-value blocks, symmetric) for Candle's `QMatMul` on CPU and
-    Metal, read from a GGUF file, which Candle loads directly. The decoder-layer matrices
-    are about 2.0 GB, which is what stays resident. The two embedding tables, also Q8_0, add
-    about 2.9 GB. They stay memory-mapped, and only the rows a request's tokens use are
-    dequantized, as the reference does and as Trellis already does for voyage's token table
-    (#1247). Q8_0 is **untested**: it ships only if it passes the parity gate against the
-    MLX reference.
+    Metal, read from a GGUF file, which Candle loads directly. Q8_0 of this backbone is
+    about the size of the MLX 8-bit one, 4.58 GiB: the decoder-layer matrices are about
+    2.0 GB, and the two embedding tables, also Q8_0, add about 2.9 GB. The tables stay
+    memory-mapped, and only the rows a request's tokens use are dequantized, as the
+    reference does and as Trellis already does for voyage's token table (#1247). Q8_0 is
+    **untested**: it ships only if it passes the parity gate against the 8-bit MLX
+    reference.
+  - **The heads are not quantized.** The readout stays bf16 and the context and ordinal
+    heads stay at their stored f64 precision, as in the bundle.
   - **The heads were fitted on the MLX 8-bit backbone's hidden states.** A BF16-sourced
     Q8_0 backbone is a different quantization of the same BF16 weights, so its hidden
     states differ slightly from those the heads saw. The staged gate measures exactly that
-    drift.
+    drift, against the 8-bit model's saved hidden rows and probabilities. BF16 is only the
+    conversion's source; no BF16 output is a parity reference.
   - **bf16 from the MLX bundle (development only).** Dequantizing the MLX codes to bf16 as
     the PyTorch reference does gives byte-identical weights to that reference. Slice 2
     builds this form first, locally, to separate port errors from quantization error. It
@@ -399,9 +425,12 @@ shared layers add about 40 GFLOP.
 | M2 Max, Candle Metal | Q8_0 | about 0.5–1.5 s | Candle Metal at 1–3× MLX; to be measured |
 | Linux or macOS CPU, Candle | Q8_0 | about 2–8 s | 0.3–1 TFLOP/s effective; to be measured |
 
-Memory for Q8_0 is about 2.0 GB of layer weights, plus activations and the page cache of
-the embedding rows touched. With the input bounds below, attention needs about 0.5 GB at
-worst, using query-chunked attention.
+**Memory: plan for about 4.6 GiB resident, plus runtime.** That is the Q8_0 backbone, about
+the size of the 4.58 GiB 8-bit one, plus the small heads, activations and caches. The
+decoder layers (about 2.0 GB) are touched on every request. The memory-mapped embedding
+tables (about 2.9 GB) are paged in as their rows are used, so the working set can be lower,
+but the guidance, the installer and `check` use the full size. With the input bounds below,
+attention needs about 0.5 GB at worst, using query-chunked attention.
 
 **The MLX question (ruling 2).** If Candle Metal's p95 per goal is around 1 s or more, an
 optional Apple-Silicon MLX path is considered. It would need its own design, since Trellis
@@ -433,7 +462,8 @@ Python side.
 | 6. Level logits | The saved features | The saved three ordered logits per block | Within 1e-9. The probabilities then pass `compare.py --gate 0`: the head port alone is exact. |
 | 7. End to end | The reference requests | The recorded MLX outputs | See below |
 
-Stage 7 is the full model with the reference's own packets, judged against MLX:
+Stage 7 is the full model with the reference's own packets, judged against the 8-bit MLX
+outputs (not BF16), with these tolerances:
 - `compare.py --gate 0.05` passes: every probability is within 0.05 of MLX at all three
   levels, the bundle's own portable tolerance.
   - That command also fails on any changed minimum level. Five standard probabilities lie
@@ -509,7 +539,8 @@ SquashMerge builds one versioned artifact, once, with a committed conversion too
   - `LICENSE` and `NOTICE`, the latter saying what was converted (text tensors only, Q8_0);
   - `manifest.json`: the artifact version, the source commit, and each file's size and
     SHA-256.
-- **Size:** about 4.9 GB, almost all of it `backbone.gguf`.
+- **Size:** about 4.6 GiB (4.9 GB), almost all of it `backbone.gguf`, about the size of the
+  MLX 8-bit backbone. The heads are small and stay at their stored precision, not Q8_0.
 - **Version:** `1.0.0-q8_0`, tied to the decider release and the conversion tool version.
 
 The conversion is reproducible: the tool records its inputs' hashes, and running it again
@@ -522,7 +553,7 @@ could cut the download, but they are a later, measured option.
 SquashMerge organization, for example `SquashMerge/strands-diagram-decider`.
 
 - **Large files.** The Hub stores large files through its LFS and Xet backends, far above
-  the artifact's 4.9 GB, so `backbone.gguf` is one file and needs no splitting. GitHub Pages
+  the artifact's 4.6 GiB, so `backbone.gguf` is one file and needs no splitting. GitHub Pages
   (100 MB per file) and Releases (2 GiB per asset) would not hold it whole.
 - **Resumable.** `https://huggingface.co/<repo>/resolve/<revision>/<file>` redirects to
   storage that serves HTTP range requests, so an interrupted download resumes.
@@ -581,7 +612,7 @@ atomically, and nothing executed from the download.
   - **Disk check.** Before writing anything, it checks free space on the data volume
     against the bytes it still has to write, plus a margin of 10% of the artifact's size
     and at least 1 GiB. If there isn't enough it fails `insufficient_disk` and writes
-    nothing.
+    nothing. For the about 4.6 GiB artifact, a fresh install needs about 5.6 GiB free.
     - **Reusable staging counts.** The bytes still to write are, per file, its pinned size
       minus what is reusable in staging. A `.partial` no longer than its pinned size is
       reusable up to its current length. A file already at its pinned size is reusable
@@ -631,7 +662,8 @@ atomically, and nothing executed from the download.
 - **`status`** asks the daemon whether the model is loaded, its idle deadline and its last
   failure.
 - **The installer.** `trellis install` (agent setup) gains an optional decider step. It
-  shows the download size and free disk space and asks; `--decider` and `--no-decider`
+  shows the download size, the free disk space and the memory the decider needs (about
+  4.6 GiB plus runtime) and asks; `--decider` and `--no-decider`
   answer it without a prompt. Today the installer writes only agent client files, so this
   is an amendment to its contract. It never runs without consent, and declining leaves the
   decider off.
@@ -655,7 +687,7 @@ development overrides, as for search. Configuration is daemon-wide and read at s
 
 **Pin.** Trellis pins one artifact version: its manifest's per-file sizes and SHA-256
 digests. A missing file, a different version or a digest mismatch makes the decider
-unavailable, with a typed reason. Hashing about 4.9 GB takes seconds, so it is done at
+unavailable, with a typed reason. Hashing about 4.6 GiB takes seconds, so it is done at
 install, at `check` and once per model load, never per request.
 
 **Typed unavailability.** Every consumer gets one closed reason:
@@ -681,8 +713,9 @@ service. That makes it one model per host, because there is one daemon per user.
 
 - **Load.** Lazy, on the first goal request; never at daemon start.
 - **Unload.** 600 s (10 minutes) after the last request, as for search, or on
-  `daemon stop` (owner answer 7). Both models may be resident at once. On a
-  memory-constrained host the user keeps the decider off by not configuring it.
+  `daemon stop` (owner answer 7). Both models may be resident at once. The decider needs
+  about 4.6 GiB plus runtime while loaded. On a memory-constrained host the user keeps the
+  decider off by not configuring it.
 - **One job at a time.** The service owns the model and runs requests FIFO from a bounded
   queue of 8. A full queue answers `busy`. A request names one method and one goal, and
   inference for different goals is never batched across requests.
