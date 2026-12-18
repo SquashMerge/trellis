@@ -25,16 +25,23 @@ or a run of whole tokens, so it starts at a token.
   never hold a call. Measured as Rust, a literal is a literal, and a declarative macro
   cannot turn one into an identifier. A procedural macro can, for example serde's
   `default = "path"`; that is the answer's stated `procMacros` limit.
-- **The name of a `name = value` format argument** labels the argument. It is not a call.
-- A literal or comment the scan cannot close leaves the rest of the region as code.
+- **Everything else is code.** That includes the name of a `name = value` format argument:
+  the extractor recognizes `format!` and its kin by path, so a bare `format!` may be a user
+  `macro_rules!` that calls the name.
+- **Uncertainty is code.** Wherever the scan cannot be sure of a token boundary, it stops,
+  and the rest of the region stays code. That covers a literal or comment it cannot close, a
+  `'` that is neither a well-formed character literal nor an ASCII lifetime, and a word (a
+  raw identifier such as `r#r` included) directly before a quote, unless the word is a
+  literal prefix (`b`, `c`, `r`, `br`, `cr`, or `b` before a byte literal). A false `partial`
+  is safe; a false `complete` is not.
 
 So:
 
-- **A call of a name** (incoming calls, caller graphs) skips all four above. Only the
+- **A call of a name** (incoming calls, caller graphs) skips comments and literals. Only the
   rest of the region is searched for the name, with #1674's identifier-boundary and
   other-spelling rules.
 - **A call inside a declaration** (outgoing calls, callee graphs) needs a `(` outside
-  them.
+  comments and literals.
 - **A reference of a name** (incoming references, #1684) skips comments, character
   literals and the text of string literals, but keeps the inside of each `{…}`
   placeholder: an implicit capture (`{NAME}`) or a width or precision (`{:WIDTH$}`) may
@@ -42,10 +49,11 @@ So:
   to every string literal, not only recorded format strings, since a declarative macro may
   pass a literal on to a format macro. As in Decision 0019 item 4, a non-raw literal is
   judged by its decoded value, so `"\x7bNAME}"` holds the capture `NAME`; one whose escapes
-  do not decode is kept whole. A format argument's name is kept too; it costs little to keep.
+  do not decode is kept whole.
 
-A capture never makes a call, so the call probes skip format strings whole. Decision
-0019 still records format strings with captures, and argument names, as gaps. Their
+A capture never makes a call, so the call probes skip format strings whole, even under a
+user `format!`: a declarative macro cannot turn a literal into an identifier. Decision 0019
+still records format strings with captures, and argument names, as gaps. Their
 reference coverage is unchanged, and the producer may still prove them (#1684).
 
 ## Effect

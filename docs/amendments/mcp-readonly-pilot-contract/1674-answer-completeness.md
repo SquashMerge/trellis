@@ -74,7 +74,7 @@ Whether unmeasured source could hold a site is conservative:
 - **A call inside a declaration** (outgoing calls, callee graphs): an opaque Rust region
   that overlaps the declaration and holds a `(`, since a Rust call always has one. Any other
   unmeasured region that overlaps it matches.
-  *Amended by [#1738: call probes skip literals, comments and format argument names in opaque Rust regions](1738-probes-skip-literals.md).*
+  *Amended by [#1738: call probes skip literals and comments in opaque Rust regions](1738-probes-skip-literals.md).*
 - **A declaration name** (find): the region holds the query, ignoring ASCII case, with the
   same other-spelling rule. W2 also matches literal substrings of syntax IDs, which a
   declaration hidden in unmeasured source would have but no source spells. So a query that

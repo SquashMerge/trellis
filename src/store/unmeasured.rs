@@ -45,13 +45,6 @@ pub enum Probe<'a> {
 /// stay byte-identical; `recorded_only_diagnostic_is_the_extractors` checks the two agree.
 pub(crate) const OPAQUE_ONLY_DIAGNOSTIC: &str = "opaque Rust macro/attribute token trees skipped; calls and definitions inside were not measured";
 
-/// The diagnostic of the gap native extraction records for the name of a `name = value`
-/// format argument (Decision 0019 item 4), repeated here for the same reason;
-/// `named_argument_diagnostic_is_the_extractors` checks the two agree. The name labels a
-/// format argument: it is neither a call nor a reference.
-const NAMED_ARGUMENT_DIAGNOSTIC: &str =
-    "opaque Rust named format argument skipped; argument names require format interpretation";
-
 /// Whether a selected tuple's only unmeasured source is its recorded gap ranges: a `partial`
 /// tuple whose diagnostic says its sole gaps are opaque Rust token trees. Parser recovery,
 /// walk bounds, a kept file module and a failed tuple can leave unrecorded source unmeasured,
@@ -186,13 +179,18 @@ fn min(a: Option<usize>, b: Option<usize>) -> Option<usize> {
 /// bytes with the rest blanked to spaces, so offsets are kept. A comment, a character literal
 /// and a string literal can never hold a call: measured as Rust, a literal is a literal, and a
 /// declarative macro cannot turn one into an identifier (a procedural macro can; that is the
-/// stated `procMacros` limit). So `calls` blanks them, and the names of `name = value` format
-/// arguments (`labels`, relative to `text`). `references` blanks comments and character
-/// literals, and every string literal except the inside of its `{…}` placeholders, where a
-/// format macro reads implicit captures and `name$` widths, which may name a `const` or
-/// `static`. A non-raw literal is judged by its decoded value. The region starts at a token, since every gap is a whole syntax node or token
-/// run; a literal or comment the scan cannot close leaves the rest of the region unblanked.
-fn rust_masks(text: &[u8], labels: &[(usize, usize)]) -> (Vec<u8>, Vec<u8>) {
+/// stated `procMacros` limit). So `calls` blanks them. `references` blanks comments and
+/// character literals, and every string literal except the inside of its `{…}` placeholders,
+/// where a format macro reads implicit captures and `name$` widths, which may name a `const`
+/// or `static`. A non-raw literal is judged by its decoded value.
+///
+/// Everything else is code, including the name of a `name = value` format argument: a bare
+/// `format!` may be a user macro that calls it. The region starts at a token, since every gap
+/// is a whole syntax node or token run. Wherever the scan is unsure of a token boundary (a
+/// literal or comment it cannot close, a quote it cannot classify, an identifier directly
+/// before a quote that is not a literal prefix), it stops and the rest of the region stays
+/// code: a false `partial` is safe, a false `complete` is not.
+fn rust_masks(text: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let mut calls = text.to_vec();
     let mut references = text.to_vec();
     let mut at = 0;
@@ -215,41 +213,57 @@ fn rust_masks(text: &[u8], labels: &[(usize, usize)]) -> (Vec<u8>, Vec<u8>) {
                 None => break,
             },
             b'\'' => match char_end(text, at) {
-                Some(end) => (end, None),
-                // A lifetime or label.
-                None => {
+                Some(Quote::Char(end)) => (end, None),
+                Some(Quote::Lifetime) => {
                     at += 1;
                     continue;
                 }
+                None => break,
             },
-            byte if identifier_byte(byte) => {
-                let word = text[at..]
+            // A word: ASCII identifier bytes, and any non-ASCII byte (an identifier character
+            // or rare whitespace), so a word directly before a quote is always seen whole.
+            byte if word_byte(byte) => {
+                let mut word = text[at..]
                     .iter()
-                    .position(|&byte| !identifier_byte(byte))
+                    .position(|&byte| !word_byte(byte))
                     .map_or(text.len(), |n| at + n);
                 let hashes = text[word..].iter().take_while(|&&b| b == b'#').count();
-                match &text[at..word] {
-                    b"r" | b"br" | b"cr" if text.get(word + hashes) == Some(&b'"') => {
-                        let open = word + hashes + 1;
-                        let mut closing = vec![b'"'];
-                        closing.resize(hashes + 1, b'#');
-                        match occurrences(&text[open..], &closing).next() {
-                            Some(n) => (open + n + closing.len(), Some((open, open + n, true))),
-                            None => break,
-                        }
+                let prefix = &text[at..word];
+                let next = text.get(word + hashes);
+                if matches!(prefix, b"r" | b"br" | b"cr") && next == Some(&b'"') {
+                    // A raw string, `r"…"` or `r#"…"#`.
+                    let open = word + hashes + 1;
+                    let mut closing = vec![b'"'];
+                    closing.resize(hashes + 1, b'#');
+                    match occurrences(&text[open..], &closing).next() {
+                        Some(n) => (open + n + closing.len(), Some((open, open + n, true))),
+                        None => break,
                     }
-                    b"b" | b"c" if text.get(word) == Some(&b'"') => {
-                        match string_end(text, word + 1) {
-                            Some(end) => (end, Some((word + 1, end - 1, false))),
-                            None => break,
-                        }
+                } else if matches!(prefix, b"b" | b"c") && hashes == 0 && next == Some(&b'"') {
+                    match string_end(text, word + 1) {
+                        Some(end) => (end, Some((word + 1, end - 1, false))),
+                        None => break,
                     }
-                    // Code, a raw identifier `r#name`, or a byte literal `b'x'` whose quote is
-                    // scanned next.
-                    _ => {
-                        at = word;
-                        continue;
+                } else {
+                    if prefix == b"r"
+                        && hashes == 1
+                        && next.is_some_and(|&byte| identifier_byte(byte))
+                    {
+                        // A raw identifier, `r#name`, is one token.
+                        word = text[word + 1..]
+                            .iter()
+                            .position(|&byte| !word_byte(byte))
+                            .map_or(text.len(), |n| word + 1 + n);
                     }
+                    // A byte literal `b'x'` is scanned from its quote. Any other identifier
+                    // directly before a quote is not a token boundary this scan knows.
+                    match text.get(word) {
+                        Some(b'\'') if &text[at..word] == b"b" => {}
+                        Some(b'"' | b'\'') => break,
+                        _ => {}
+                    }
+                    at = word;
+                    continue;
                 }
             }
             _ => {
@@ -264,10 +278,11 @@ fn rust_masks(text: &[u8], labels: &[(usize, usize)]) -> (Vec<u8>, Vec<u8>) {
         }
         at = end;
     }
-    for &(start, end) in labels {
-        calls[start..end].fill(b' ');
-    }
     (calls, references)
+}
+
+fn word_byte(byte: u8) -> bool {
+    identifier_byte(byte) || byte >= 0x80
 }
 
 /// The end of the nested block comment opening at `at`, past its `*/`.
@@ -306,25 +321,49 @@ fn string_end(text: &[u8], open: usize) -> Option<usize> {
     None
 }
 
-/// The end, past its closing quote, of the character literal opening at `at`, or `None` for a
-/// lifetime or label.
-fn char_end(text: &[u8], at: usize) -> Option<usize> {
-    if text.get(at + 1) == Some(&b'\\') {
-        // From `'\n'` and `'\''` up to `'\u{10FFFF}'`.
-        let from = at + 3;
-        let to = text.len().min(at + 12);
-        return (from < to)
-            .then(|| text[from..to].iter().position(|&byte| byte == b'\''))
-            .flatten()
-            .map(|n| from + n + 1);
+/// What a `'` starts.
+enum Quote {
+    /// A character or byte literal, ending at this offset past its closing quote.
+    Char(usize),
+    /// A lifetime or label: `'` and an ASCII identifier with no closing quote.
+    Lifetime,
+}
+
+/// What the `'` at `at` starts, or `None` when it is neither a well-formed character literal
+/// nor an ASCII lifetime.
+fn char_end(text: &[u8], at: usize) -> Option<Quote> {
+    let closed = |end: usize| (text.get(end) == Some(&b'\'')).then_some(Quote::Char(end + 1));
+    let first = *text.get(at + 1)?;
+    if first == b'\\' {
+        return match *text.get(at + 2)? {
+            b'n' | b'r' | b't' | b'\\' | b'0' | b'\'' | b'"' => closed(at + 3),
+            b'x' => text
+                .get(at + 3..at + 5)
+                .filter(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+                .and_then(|_| closed(at + 5)),
+            b'u' if text.get(at + 3) == Some(&b'{') => {
+                let digits = text[at + 4..]
+                    .iter()
+                    .take_while(|&&byte| byte.is_ascii_hexdigit() || byte == b'_')
+                    .count();
+                (text.get(at + 4 + digits) == Some(&b'}'))
+                    .then(|| closed(at + 5 + digits))
+                    .flatten()
+            }
+            _ => None,
+        };
     }
-    let width = match *text.get(at + 1)? {
+    let width = match first {
         0x00..=0x7f => 1,
-        0xc0..=0xdf => 2,
+        0xc2..=0xdf => 2,
         0xe0..=0xef => 3,
-        _ => 4,
+        0xf0..=0xf4 => 4,
+        _ => return None,
     };
-    (text.get(at + 1 + width) == Some(&b'\'')).then_some(at + 2 + width)
+    if let Some(quote) = closed(at + 1 + width) {
+        return Some(quote);
+    }
+    (first.is_ascii_alphabetic() || first == b'_').then_some(Quote::Lifetime)
 }
 
 /// Restore into a string literal's blanked text the inside of each `{…}` placeholder of its
@@ -493,11 +532,9 @@ pub(crate) fn unmeasured_regions(
     let gaps = if recorded {
         db
                 .prepare_cached(
-                    "SELECT start_byte,end_byte,diagnostic FROM native_version_capability_gaps WHERE vid=?1 AND kind='callee' ORDER BY start_byte,end_byte",
+                    "SELECT start_byte,end_byte FROM native_version_capability_gaps WHERE vid=?1 AND kind='callee' ORDER BY start_byte,end_byte",
                 )?
-                .query_map([vid], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)? == NAMED_ARGUMENT_DIAGNOSTIC))
-                })?
+                .query_map([vid], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
     } else {
         Vec::new()
@@ -518,7 +555,6 @@ pub(crate) fn unmeasured_regions(
 }
 
 /// Read one document's regions through `blob`, reopened on its row: the regions' own bytes.
-/// Each gap is sorted by start and says whether it is a format argument's name.
 #[allow(clippy::too_many_arguments)]
 fn read_regions<'b>(
     db: &'b Connection,
@@ -528,19 +564,10 @@ fn read_regions<'b>(
     path: &str,
     language: &str,
     recorded: bool,
-    gaps: &[(i64, i64, bool)],
+    gaps: &[(i64, i64)],
 ) -> Result<DocumentRegions> {
-    let spans: Vec<_> = gaps.iter().map(|&(start, end, _)| (start, end)).collect();
-    let ranges = ranges(recorded, length, &spans)?;
-    // `ranges` checked every gap's bounds.
-    let labels = gaps
-        .iter()
-        .filter(|gap| gap.2)
-        .map(|&(start, end, _)| Ok((usize::try_from(start)?, usize::try_from(end)?)))
-        .collect::<Result<Vec<_>>>()?;
-    read_region_bytes(
-        db, blob, vid, length, path, language, recorded, ranges, &labels,
-    )
+    let ranges = ranges(recorded, length, gaps)?;
+    read_region_bytes(db, blob, vid, length, path, language, recorded, ranges)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -553,7 +580,6 @@ fn read_region_bytes<'b>(
     language: &str,
     recorded: bool,
     ranges: Vec<(usize, usize)>,
-    labels: &[(usize, usize)],
 ) -> Result<DocumentRegions> {
     let handle = match blob {
         Some(handle) => {
@@ -578,14 +604,7 @@ fn read_region_bytes<'b>(
         .map(|(start, end)| {
             let mut bytes = vec![0; end - start];
             handle.read_at_exact(&mut bytes, start)?;
-            let masks = rust_opaque.then(|| {
-                let labels: Vec<_> = labels
-                    .iter()
-                    .filter(|label| start <= label.0 && label.1 <= end)
-                    .map(|label| (label.0 - start, label.1 - start))
-                    .collect();
-                rust_masks(&bytes, &labels)
-            });
+            let masks = rust_opaque.then(|| rust_masks(&bytes));
             Ok(Region {
                 start,
                 bytes,
@@ -693,10 +712,10 @@ impl EvidenceResponse {
         }
         // Native extraction records the same gaps under every measurement family, so the
         // callee family's rows are all of them. Only the kept documents' rows are held.
-        let mut gaps: BTreeMap<i64, Vec<(i64, i64, bool)>> = BTreeMap::new();
+        let mut gaps: BTreeMap<i64, Vec<(i64, i64)>> = BTreeMap::new();
         if !recorded_vids.is_empty() {
             let mut statement = self.db.prepare_cached(
-                "SELECT g.vid,g.start_byte,g.end_byte,g.diagnostic FROM revision_documents m
+                "SELECT g.vid,g.start_byte,g.end_byte FROM revision_documents m
                  JOIN native_version_capability_gaps g ON g.vid=m.vid AND g.kind='callee'
                  WHERE m.revision_id=?1 AND m.coverage_selected=1 AND m.coverage_state='partial'
                    AND m.coverage_diagnostic=?2",
@@ -710,11 +729,9 @@ impl EvidenceResponse {
                 }
                 let vid: i64 = row.get(0)?;
                 if recorded_vids.contains(&vid) {
-                    gaps.entry(vid).or_default().push((
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get::<_, String>(3)? == NAMED_ARGUMENT_DIAGNOSTIC,
-                    ));
+                    gaps.entry(vid)
+                        .or_default()
+                        .push((row.get(1)?, row.get(2)?));
                 }
             }
         }
@@ -896,9 +913,6 @@ impl EvidenceResponse {
                 &key.language,
                 recorded,
                 regions,
-                // A format argument's name is not a call, and it is not a reference either;
-                // only calls skip it, so this reader needs no gap diagnostics.
-                &[],
             )?;
             document.unread = unread;
             self.mcp_probe_any(&document, probes, &mut unmeasured)?;
@@ -1185,8 +1199,8 @@ mod tests {
         );
     }
 
-    /// One opaque Rust region spanning `text`, with `labels` as its named format arguments.
-    fn opaque(text: &str, labels: &[(usize, usize)]) -> DocumentRegions {
+    /// One opaque Rust region spanning `text`.
+    fn opaque(text: &str) -> DocumentRegions {
         let bytes = text.as_bytes().to_vec();
         DocumentRegions {
             vid: 0,
@@ -1196,17 +1210,17 @@ mod tests {
             rust_opaque: true,
             regions: vec![Region {
                 start: 0,
-                masks: Some(rust_masks(&bytes, labels)),
+                masks: Some(rust_masks(&bytes)),
                 bytes,
             }],
         }
     }
 
-    /// #1738: string literals, format strings and named format arguments in opaque regions
-    /// cannot hold a call. These are the issue's spurious gap samples.
+    /// #1738: string literals, so format strings, and comments in opaque regions cannot hold
+    /// a call. These are the issue's spurious gap samples.
     #[test]
-    fn a_call_probe_skips_literals_comments_and_format_argument_names() {
-        let call = |text: &str, name| opaque(text, &[]).first(Probe::Name(name));
+    fn a_call_probe_skips_literals_and_comments() {
+        let call = |text: &str, name| opaque(text).first(Probe::Name(name));
         // A format string gap (tests/daemon/cli.rs:2855) and its captures.
         let format = r#""{name}: prior selected source: {source_at}""#;
         assert_eq!(call(format, "source_at"), None);
@@ -1233,10 +1247,6 @@ mod tests {
         ] {
             assert_eq!(call(text, "open_for_tests"), None, "{text}");
         }
-        // The name of a `name = value` format argument labels it; its value stays code.
-        let named = "x";
-        assert_eq!(opaque(named, &[(0, 1)]).first(Probe::Name("x")), None);
-        assert_eq!(opaque(named, &[]).first(Probe::Name("x")), Some(0));
         // A Kelvin sign in a literal spells nothing.
         assert_eq!(call("m!(\"\u{212A}\")", "K"), None);
         assert_eq!(call("m!(\"\u{212A}\", \u{212A}())", "K"), Some(10));
@@ -1246,7 +1256,7 @@ mod tests {
     /// scan must close correctly, and anything the scan cannot close stays code.
     #[test]
     fn a_call_probe_still_matches_calls_in_token_trees() {
-        let call = |text: &str, name| opaque(text, &[]).first(Probe::Name(name));
+        let call = |text: &str, name| opaque(text).first(Probe::Name(name));
         assert_eq!(call("vec![foo()]", "foo"), Some(5));
         assert_eq!(call("assert_eq!(bar(), 1)", "bar"), Some(11));
         assert_eq!(call(r#"m!("{x}", foo())"#, "foo"), Some(10));
@@ -1263,27 +1273,24 @@ mod tests {
         assert_eq!(call("m!(/* foo()", "foo"), Some(6));
         assert_eq!(call(r##"m!(r#"foo()"##, "foo"), Some(6));
         // Outgoing calls: a `(` counts only outside literals and comments.
-        let within = |text: &str| opaque(text, &[]).first(Probe::CallWithin(0, text.len()));
+        let within = |text: &str| opaque(text).first(Probe::CallWithin(0, text.len()));
         assert_eq!(within(r#"#[doc = "see f()"]"#), None);
         assert_eq!(within(r#""calls f() {x}""#), None);
         assert_eq!(within("m![/* f() */ 1]"), None);
         assert_eq!(within(r#"m!["(", f(1)]"#), Some(9));
         // Find and whole-record probes still read the region's own bytes.
         let text = r#"m!("open_for_tests")"#;
-        assert_eq!(
-            opaque(text, &[]).first(Probe::Contains("FOR_TESTS")),
-            Some(9)
-        );
-        assert_eq!(opaque(text, &[]).first(Probe::Within(0, 3)), Some(0));
+        assert_eq!(opaque(text).first(Probe::Contains("FOR_TESTS")), Some(9));
+        assert_eq!(opaque(text).first(Probe::Within(0, 3)), Some(0));
     }
 
     /// #1738: a reference probe skips comments and literal text, but a format placeholder may
     /// capture a `const` or `static` by name (`{NAME}`, `{:NAME$}`), so it still matches there,
     /// in any string literal (a declarative macro may pass one to a format macro). A non-raw
-    /// literal is judged by its decoded value; a named argument's name is kept too.
+    /// literal is judged by its decoded value.
     #[test]
     fn a_reference_probe_keeps_format_placeholders() {
-        let reference = |text: &str, name| opaque(text, &[]).first(Probe::Reference(name));
+        let reference = |text: &str, name| opaque(text).first(Probe::Reference(name));
         let format = r#""{name}: prior selected source: {source_at}""#;
         assert_eq!(reference(format, "source_at"), Some(33));
         assert_eq!(reference(format, "name"), Some(2));
@@ -1317,36 +1324,49 @@ mod tests {
         assert_eq!(reference("m!(/* {LIMIT} */ 1)", "LIMIT"), None);
         assert_eq!(reference("m!(// {LIMIT}\n1)", "LIMIT"), None);
         assert_eq!(reference("m!(LIMIT)", "LIMIT"), Some(3));
-        // A named format argument's name stays.
-        assert_eq!(opaque("x", &[(0, 1)]).first(Probe::Reference("x")), Some(0));
     }
 
-    /// The gap diagnostic this module keys named format arguments on is the one native
-    /// extraction writes for them.
+    /// #1738: wherever the scan cannot be sure of a token boundary it stops, and the rest of
+    /// the region stays code. A format argument's name is always code: a bare `format!` may be
+    /// a user macro that calls it.
     #[test]
-    fn named_argument_diagnostic_is_the_extractors() {
-        use crate::store::mcp_read::explore_semantic_tests::PublishedFixture;
-        let fixture = PublishedFixture::new(
-            &[("src/a.rs", "fn A() { let _ = format!(\"{x}\", x = 1); }\n")],
-            &[],
-        );
-        let read = fixture.store.evidence_response().unwrap();
-        let gaps: Vec<(i64, i64, String)> = read
-            .db
-            .prepare(
-                "SELECT start_byte,end_byte,diagnostic FROM native_version_capability_gaps
-                 WHERE kind='callee' ORDER BY start_byte",
+    fn an_uncertain_token_boundary_leaves_the_rest_as_code() {
+        let both = |text: &str, name| {
+            let document = opaque(text);
+            (
+                document.first(Probe::Name(name)).is_some(),
+                document.first(Probe::Reference(name)).is_some(),
             )
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        let [_, (start, end, diagnostic)] = gaps.as_slice() else {
-            panic!("expected the format string and the argument name: {gaps:?}");
         };
-        assert_eq!((*start, *end), (32, 33));
-        assert_eq!(diagnostic, NAMED_ARGUMENT_DIAGNOSTIC);
+        for text in [
+            // A raw identifier directly before an escaped literal (valid Rust 2024).
+            r#"pass!(r#r"first\"inside" first_target(), "tail")"#,
+            // Any other word directly before a quote, ASCII or not.
+            r#"m!(x"first\"inside" first_target(), "tail")"#,
+            "m!(\u{e9}\"first\\\"inside\" first_target(), \"tail\")",
+            // A quote that is neither a character literal nor an ASCII lifetime.
+            r#"m!(' "', first_target(), "tail")"#,
+            "m!('\u{e9}x \"a\\\" first_target(), \"tail\")",
+            r#"m!('\q', "a\" first_target(), "tail")"#,
+        ] {
+            assert_eq!(both(text, "first_target"), (true, true), "{text}");
+        }
+        // A long `\u{…}` escape with underscores is one character literal; the scan goes on.
+        let text = r#"m!('\u{0_0_0_0_0_0_2_2}', "first_target", first_target())"#;
+        assert_eq!(opaque(text).first(Probe::Name("first_target")), Some(42));
+        assert_eq!(
+            opaque(r#"m!('\u{0_0_2_2}', "first_target")"#).first(Probe::Name("first_target")),
+            None
+        );
+        // A raw identifier and a raw lifetime are code, and the scan goes on after them.
+        assert_eq!(
+            opaque(r#"m!(r#match, 'r#a, "first_target")"#).first(Probe::Name("first_target")),
+            None
+        );
+        assert_eq!(
+            opaque("second_target").first(Probe::Name("second_target")),
+            Some(0)
+        );
     }
 
     #[cfg(feature = "test-support")]

@@ -1262,9 +1262,8 @@ fn a_dangling_declaration_proof_fails_typed_in_both_readings() {
     }
 }
 
-/// #1738: the issue's spurious gap samples. A format string, its captures, a named format
-/// argument's name, and string literals and comments in an opaque token tree cannot hold a
-/// call, so documents that spell the name only there leave incoming calls and caller graphs
+/// #1738: the issue's spurious gap samples. A format string, its captures, and string
+/// literals and comments in an opaque token tree cannot hold a call, so documents that spell the name only there leave incoming calls and caller graphs
 /// complete. A real call inside an opaque token tree still counts.
 #[test]
 fn names_in_literals_comments_and_format_strings_are_not_call_gaps() {
@@ -1280,10 +1279,6 @@ fn names_in_literals_comments_and_format_strings_are_not_call_gaps() {
         (
             "src/json.rs",
             "fn J() { let _ = json!({\"displayName\":\"Target\", \"call\": \"Target()\"}); }\n",
-        ),
-        (
-            "src/named.rs",
-            "fn N() { let _ = format!(\"{Target}\", Target = 1); }\n",
         ),
         (
             "src/comment.rs",
@@ -1346,5 +1341,33 @@ fn a_parenthesis_in_a_format_string_is_not_an_outgoing_gap() {
         assert_eq!(completeness["gaps"], gaps, "{root} {page}");
         assert_eq!(completeness["boundSites"], 1, "{root} {page}");
         assert_eq!(page["partial"], gaps != json!([]), "{root} {page}");
+    }
+}
+
+/// #1738: two valid Rust 2024 sources whose real calls hide in opaque regions. A raw
+/// identifier directly before an escaped literal must not shift the scan's literal boundaries,
+/// and the name of a `name = value` argument to a bare `format!` stays code, since a user
+/// `format!` may call it.
+#[test]
+fn a_hidden_call_beside_tricky_tokens_or_a_user_format_stays_a_gap() {
+    let source = "macro_rules! pass { ($prefix:tt $first:literal $e:expr, $last:literal) => { $e }; }\n\
+        macro_rules! format { ($fmt:literal, $fun:ident = $v:expr) => { $fun() }; }\n\
+        pub fn first_target() -> i32 { 1 }\n\
+        pub fn second_target() -> i32 { 1 }\n\
+        pub fn caller() {\n\
+        let _ = pass!(r#r\"first\\\"inside\" first_target(), \"tail\");\n\
+        let _ = format!(\"unused\", second_target = 0);\n\
+        }\n";
+    let fixture = PublishedFixture::new(&[("src/lib.rs", source)], &[]);
+    for (name, line) in [("first_target", 6), ("second_target", 7)] {
+        let page = incoming_page(&fixture, ("src/lib.rs", name), 50, false);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["status"], "partial", "{name} {page}");
+        assert_eq!(completeness["gapDocuments"], 1, "{name} {page}");
+        assert_eq!(
+            completeness["gaps"],
+            json!([{"path":"src/lib.rs","line":line}]),
+            "{name} {page}"
+        );
     }
 }
