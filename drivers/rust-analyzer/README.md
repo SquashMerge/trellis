@@ -93,7 +93,8 @@ its order (a delta's sidecar holds exactly the documents in `emitted`). An entry
   region has no trigger). Each has its SCIP `range`, the `macro`'s symbol or null, the `annotated` item's
   name range for `attr` and `derive` (null for `fnLike`), its `expansion` status (`complete`,
   `unobservable`, `expandError`, `depthLimit` or `capped`), and counts: `descended`, `uses`, `generated`,
-  `members` and `unresolvedLocal`.
+  `members`, `unresolvedLocal` and `unrepresentedCalls` (invocations with no callee name that
+  classifies, such as a closure literal called in place).
 - `uses`, by occurrence index: each non-definition SCIP occurrence inside a trigger that
   descends into an expansion, with `call` (any exact descent with the same symbol is the final
   segment of a call's callee path or a method call's name) and `origin: "source"`.

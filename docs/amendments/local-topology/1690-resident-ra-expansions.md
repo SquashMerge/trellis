@@ -49,9 +49,18 @@ pin.
   does not walk it either, so that trigger is at least `unobservable`. An omitted trigger is never evidence of an empty
   expansion. SCIP can still resolve the derived member, as in `Conditional.describe()`; the
   sidecar records no evidence for it.
+- **Unrepresented invocations (A1, C5).** Each trigger counts `unrepresentedCalls`: every
+  call or method call in its walked expansions, the expansion's root included, whose callee
+  has no name that classifies to a definition. A closure literal called in place,
+  `(|| {})()`, is one example. Such an invocation adds no use or generated record, so a
+  region is call-free only when this count is 0.
 - **Bounds (A3).**
   - Depth 16 (`depthLimit`), and 4,096 expansions per trigger (`capped`).
   - Per document: 10,000 triggers, 1,000,000 expanded tokens, 50,000 `generated` records and
     10,000 `members`. Over any of these, the document is `capped:<bound>` and has no records.
   - The trigger bound is checked while the inventory is taken, before any trigger is resolved
     or expanded.
+  - A nested expansion is admitted against the depth and expansion bounds before it is
+    requested. One over a bound is never requested, and the trigger records `depthLimit` or
+    `capped`. A derive attribute is charged for all of its paths, because expanding it
+    expands them all.
