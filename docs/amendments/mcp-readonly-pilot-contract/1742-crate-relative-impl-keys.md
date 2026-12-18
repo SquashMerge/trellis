@@ -1,7 +1,7 @@
 # Amendment (#1742): crate-relative impl self types in stable lookup keys
 
 - **Issue:** [#1742](https://github.com/SquashMerge/trellis/issues/1742)
-- **Owner ruling:** [#1742](https://github.com/SquashMerge/trellis/issues/1742) asks that a method in `impl super::Type` get the canonical `path::Type::method` key, so that spelling resolves and lookup candidates teach it; keys are not a compatibility surface before release.
+- **Owner ruling:** [#1742](https://github.com/SquashMerge/trellis/issues/1742) asks that a method in `impl super::Type` get the canonical `path::Type::method` key, so that spelling resolves and lookup candidates carry it as their label; keys are not a compatibility surface before release.
 - **Date:** 2026-12-17
 - **Ratification:** proposed, for ratification under the supervisor's delegation
 - **Amends:** [Amendment (#593): stable declaration lookup keys](../../mcp-readonly-pilot-contract.md#amendment-593-stable-declaration-lookup-keys)
@@ -33,4 +33,10 @@ segments:
 
 This is spelling, not type resolution: no module or import is resolved to build a key.
 The written `super::`, `self::` and `crate::` spellings are not kept as aliases; they now
-miss with `not_found`, and the miss's candidates carry the canonical key as `label`.
+miss with `not_found`. That miss gets the ordinary lookup candidates of
+[#1639](1639-explore-lookup-failures.md#lookup-failures) and
+[#1702](1702-labelled-lookup-candidates.md#candidate-labels), within their existing bounds: no
+candidate is added for an old spelling. A candidate that is suggested carries the canonical
+key as its `label`, never the written path. A miss can still have no candidates. For example,
+the ranked suggestions need a leaf name of at least three characters, so a miss on
+`path::super::Store::go` answers `candidates: []`.
