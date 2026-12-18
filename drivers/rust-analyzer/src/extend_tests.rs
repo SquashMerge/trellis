@@ -86,6 +86,10 @@ fn emission(
     (entries, emitted)
 }
 
+fn entry_of<'a>(entries: &'a [(String, Value)], path: &str) -> &'a Value {
+    entry(entries, path)
+}
+
 fn entry<'a>(entries: &'a [(String, Value)], path: &str) -> &'a Value {
     &entries.iter().find(|(p, _)| p == path).expect(path).1
 }
@@ -666,7 +670,8 @@ fn nested_expansions_are_admitted_before_they_are_requested() {
         trigger(&entry, &source, "deeper!()").1["expansion"],
         "capped"
     );
-    assert_eq!(requests, 6, "{entry:#}");
+    // Plus one each for `call_free!()` and `call_closure!()`, which nest nothing.
+    assert_eq!(requests, 6 + 2, "{entry:#}");
     // Depth 2: `wide!()`'s six calls are at depth 1 and complete; `deeper!()` requests its
     // first level only.
     let (entry, requests) = bounded(&driver, BOUNDED, extend::Bounds { depth: 2, ..base });
@@ -678,5 +683,28 @@ fn nested_expansions_are_admitted_before_they_are_requested() {
         trigger(&entry, &source, "deeper!()").1["expansion"],
         "depthLimit"
     );
-    assert_eq!(requests, 7 + 2, "{entry:#}");
+    assert_eq!(requests, 7 + 2 + 2, "{entry:#}");
+}
+
+#[test]
+fn an_invocation_with_no_callee_name_is_counted() {
+    let driver = loaded();
+    let (entries, _) = emission(&driver, None, None);
+    let entry = entry(&entries, BOUNDED);
+    let source = text_of(&driver, BOUNDED);
+    // Only the call-free expansion can prove zero calls: the closure literal called in place
+    // has no callee name, so no use or generated record shows it.
+    let (_, free) = trigger(entry, &source, "call_free!()");
+    assert_eq!(free["expansion"], "complete");
+    assert_eq!(free["unrepresentedCalls"], 0);
+    let (at, closure) = trigger(entry, &source, "call_closure!()");
+    assert_eq!(closure["expansion"], "complete");
+    assert_eq!(closure["unrepresentedCalls"], 1, "{entry:#}");
+    assert!(generated_of(entry, at).is_empty(), "{entry:#}");
+    // Named calls are represented: `wide!()`'s six are macro calls, not invocations, and the
+    // fixture's path, method and constructor calls count none.
+    let lib = entry_of(&entries, LIB);
+    for row in triggers(lib) {
+        assert_eq!(row["unrepresentedCalls"], 0, "{row}");
+    }
 }

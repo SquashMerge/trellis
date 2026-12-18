@@ -182,6 +182,9 @@ struct Trigger {
     generated: u64,
     members: u64,
     unresolved_local: u64,
+    /// Invocations in the walked expansions with no callee name that classifies: a closure
+    /// literal called in place, a field or indexed callee, an unresolved name.
+    unrepresented_calls: u64,
 }
 
 struct Member {
@@ -362,6 +365,7 @@ fn records<'db>(
                 "generated": trigger.generated,
                 "members": trigger.members,
                 "unresolvedLocal": trigger.unresolved_local,
+                "unrepresentedCalls": trigger.unrepresented_calls,
             })
         })
         .collect();
@@ -805,10 +809,6 @@ impl<'a, 'db> Pass<'a, 'db> {
                     }
                     for pending in self.walk(at, &root.node, &mut triggers[at])? {
                         let cost = match &pending {
-                            Pending::Error => {
-                                status = status.max(Status::ExpandError);
-                                continue;
-                            }
                             Pending::Unobservable => {
                                 status = status.max(Status::Unobservable);
                                 continue;
@@ -881,7 +881,6 @@ impl<'a, 'db> Pass<'a, 'db> {
                     }
                 }
             }
-            Pending::Error => nested.push(Nested::Error),
             Pending::Unobservable => nested.push(Nested::Unobservable),
         }
         Ok(nested)
@@ -909,6 +908,9 @@ impl<'a, 'db> Pass<'a, 'db> {
                 NodeOrToken::Node(child) => {
                     if &child == node {
                         continue;
+                    }
+                    if !self.represented(&child) {
+                        trigger.unrepresented_calls += 1;
                     }
                     if let Some(call) = ast::MacroCall::cast(child.clone()) {
                         if !self.reemitted(at, call.excl_token()) {
@@ -965,6 +967,30 @@ impl<'a, 'db> Pass<'a, 'db> {
             }
         }
         Ok(nested)
+    }
+
+    /// Whether `node`, if it is an invocation, has a callee name that classifies to a
+    /// definition: the final segment of a call's callee path, or a method call's name. Any
+    /// other node is trivially represented.
+    fn represented(&self, node: &SyntaxNode) -> bool {
+        let name = if let Some(call) = ast::CallExpr::cast(node.clone()) {
+            match call.expr() {
+                Some(ast::Expr::PathExpr(callee)) => callee
+                    .path()
+                    .and_then(|path| path.segment())
+                    .and_then(|segment| segment.name_ref()),
+                _ => None,
+            }
+        } else if let Some(call) = ast::MethodCallExpr::cast(node.clone()) {
+            call.name_ref()
+        } else {
+            return true;
+        };
+        let Some(token) = name.and_then(|name| name.syntax().first_token()) else {
+            return false;
+        };
+        IdentClass::classify_token(self.sema, &token)
+            .is_some_and(|class| !class.definitions().is_empty())
     }
 
     /// Whether `marker`, a token of trigger `at`'s expansion, is another source-level trigger's
@@ -1286,7 +1312,6 @@ enum Pending {
         indexes: Vec<usize>,
         count: usize,
     },
-    Error,
     Unobservable,
 }
 
@@ -1319,6 +1344,7 @@ impl Trigger {
             generated: 0,
             members: 0,
             unresolved_local: 0,
+            unrepresented_calls: 0,
         }
     }
 }
