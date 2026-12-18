@@ -1,9 +1,9 @@
 # Amendment (#1753): scip-java's tab columns and Lombok's synthesized definitions
 
 - **Issue:** [#1753](https://github.com/SquashMerge/trellis/issues/1753), [#1754](https://github.com/SquashMerge/trellis/issues/1754)
-- **Owner ruling:** none yet. The supervisor directed the fix for #1753 and #1754 (2026-12-17): decode scip-java's columns correctly instead of loosening validation, and make a Lombok-generated definition whose range cannot be mapped a per-occurrence typed skip, reported like the per-document caps (#634), while every other malformed range stays artifact-fatal (#652). This changes a ratified contract-v1 rule, so it needs ratification.
+- **Owner ruling:** The owner ratified the exact scip-java column decoding, the per-occurrence skip of Lombok-synthesized definitions that overrun the source, and the `synthesized_range_skipped` cap (2026-12-18).
 - **Date:** 2026-12-17
-- **Ratification:** proposed, for ratification under the supervisor's delegation or by the owner
+- **Ratification:** Ratified by the owner on 2026-12-18
 - **Amends:** [Per-document invalid ranges (#652)](../../semantic-evidence/contract-v1.md#per-document-invalid-range-652), [Coverage reasons (#520)](../../semantic-evidence/contract-v1.md#coverage-reasons-520)
 
 ## scip-java's columns
