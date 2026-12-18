@@ -590,34 +590,44 @@ pub fn bash_major(version: &str) -> Option<u32> {
     rest.split('.').next()?.trim().parse().ok()
 }
 
-/// Whether Maven arguments `config`, as `.mvn/maven.config` holds them, define the compiler's
-/// `maxmem` or `meminitial` with a value, so Maven passes javac a `-J` option and the wrapper's
-/// launcher arguments are never empty. The arguments are whitespace-separated; a line starting
-/// with `#` is a comment. A property is `-Dkey=value`, or `-D` (or `--define`) followed by
-/// `key=value`.
+/// Whether `.mvn/maven.config` text `config` leaves the compiler's `maxmem` or `meminitial`
+/// with a non-empty value, so Maven passes javac a `-J` option and the wrapper's launcher
+/// arguments are never empty. Maven 3.9 reads the file one argument per line: each line is
+/// trimmed, and blank lines and lines starting with `#` are skipped. A property is
+/// `-Dkey=value` or `-D key=value` on one line, or `-D` (or `--define`) on a line followed by
+/// `key=value` on the next, or `--define=key=value`; the value is the rest of the argument, and
+/// a key without `=` is `true`. The last definition of a key wins. The older
+/// whitespace-separated form, several arguments on one line, is not read.
 pub fn maven_config_sets_compiler_memory(config: &str) -> bool {
     let mut define = false;
-    config
+    let mut maxmem: Option<&str> = None;
+    let mut meminitial: Option<&str> = None;
+    for arg in config
         .lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .flat_map(str::split_whitespace)
-        .any(|arg| {
-            let property = if std::mem::take(&mut define) {
-                Some(arg)
-            } else if arg == "-D" || arg == "--define" {
-                define = true;
-                None
-            } else {
-                arg.strip_prefix("-D")
-                    .or_else(|| arg.strip_prefix("--define="))
-            };
-            property
-                .and_then(|property| property.split_once('='))
-                .is_some_and(|(key, value)| {
-                    matches!(key, "maven.compiler.maxmem" | "maven.compiler.meminitial")
-                        && !value.is_empty()
-                })
-        })
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let property = if std::mem::take(&mut define) {
+            Some(arg)
+        } else if arg == "-D" || arg == "--define" {
+            define = true;
+            None
+        } else {
+            arg.strip_prefix("--define=")
+                .or_else(|| arg.strip_prefix("-D"))
+        };
+        let Some(property) = property else { continue };
+        let (key, value) = property.split_once('=').unwrap_or((property, "true"));
+        match key.trim() {
+            "maven.compiler.maxmem" => maxmem = Some(value),
+            "maven.compiler.meminitial" => meminitial = Some(value),
+            _ => {}
+        }
+    }
+    [maxmem, meminitial]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.is_empty())
 }
 
 /// [`maven_config_sets_compiler_memory`] for the checkout's `.mvn/maven.config`, a regular file

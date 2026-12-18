@@ -21,7 +21,7 @@ Each entry also carries `coverageWarning` (#1511): the low-coverage warning of t
 Each entry also carries `buildWarning`, a typed `{code, message}` or `null` (#1755, owner ruling 2026-12-18). For scip-java it is `scip_java_bash_unsupported` when a trusted Maven run of the checkout would run scip-java's javac wrapper under a bash older than 4 (see [scip-java under bash 3.2](#scip-java-under-bash-32)). The text report prints it as `warning: <code>: <message>`. To find that bash's version, doctor runs `bash --version` on it. This is the only thing doctor runs. The probe:
 - runs with an empty environment, in a process group of its own;
 - has one 5-second deadline that covers both reading its output and its exit;
-- has its group killed if output is still open at the deadline.
+- has its whole group killed if, at the deadline, its output is still open or its leader is still running.
 
 Without a successful exit that reports a version, there is no warning.
 
@@ -206,7 +206,7 @@ A Gradle or Maven build indexes its generated sources under its build output dir
 
 Choose a value that suits the build. It is javac's `-Xmx`, so a value below what the build needs makes compilation run out of memory. `-Dmaven.compiler.meminitial=<value>` also works.
 
-Trellis doesn't change scip-java's arguments or environment (#1528, #1510). `producer doctor` reports `scip_java_bash_unsupported` for a Maven checkout whose run would use a bash older than 4, unless `.mvn/maven.config` already defines `maven.compiler.maxmem` or `maven.compiler.meminitial` with a value. Doctor reads the file as Maven arguments: separated by whitespace, with `#` lines as comments, and a property given as `-Dkey=value` or `-D key=value`.
+Trellis doesn't change scip-java's arguments or environment (#1528, #1510). `producer doctor` reports `scip_java_bash_unsupported` for a Maven checkout whose run would use a bash older than 4, unless `.mvn/maven.config` already defines `maven.compiler.maxmem` or `maven.compiler.meminitial` with a value. Doctor reads the file as Maven 3.9 does, one argument per line. Each line is trimmed, and blank lines and `#` lines are skipped. A property is `-Dkey=value` or `-D key=value` on one line, `-D` or `--define` followed by `key=value` on the next line, or `--define=key=value`. Its value is the rest of the argument, and the last definition of a key wins. The older form with several whitespace-separated arguments on one line is not read, so write the workaround on a line of its own.
 
 ## Declared environment
 

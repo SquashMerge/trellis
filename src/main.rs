@@ -908,8 +908,9 @@ fn producer_doctor(args: &ProducerDoctorArgs) -> Result<()> {
 /// The major version `bash --version` reports for the `bash` at `bash`, for doctor's Maven
 /// check (#1755, owner ruling 2026-12-18). It runs with an empty environment and no input, in a
 /// process group of its own, and one deadline bounds reading its output and its exit. Output
-/// still open at the deadline (a descendant can hold the pipe after the shell exits) kills the
-/// group; the reader thread is abandoned. Only a successful exit with a version gives one.
+/// still open at the deadline (a descendant can hold the pipe after the shell exits), or a
+/// leader still running then, kills the whole group; the reader thread is abandoned. Only a
+/// successful exit with a version gives one.
 fn bash_major_version(bash: &std::path::Path) -> Option<u32> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
@@ -932,12 +933,16 @@ fn bash_major_version(bash: &std::path::Path) -> Option<u32> {
         let read = stdout.map(|out| out.take(4096).read_to_string(&mut text));
         let _ = send.send(matches!(read, Some(Ok(_))).then_some(text));
     });
-    let Ok(text) = receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
-        // The leader is not reaped yet, so its group ID still names only the probe's group.
+    // At the deadline the probe's whole group is killed while the leader is still unreaped, so
+    // its group ID still names only the probe's group; then the leader is reaped.
+    let kill_group = |child: &mut std::process::Child| {
         if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
             unsafe { libc::killpg(pgid, libc::SIGKILL) };
         }
         let _ = child.wait();
+    };
+    let Ok(text) = receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+        kill_group(&mut child);
         return None;
     };
     let status = loop {
@@ -946,13 +951,13 @@ fn bash_major_version(bash: &std::path::Path) -> Option<u32> {
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            _ => break None,
+            Ok(None) => {
+                kill_group(&mut child);
+                break None;
+            }
+            Err(_) => break None,
         }
     };
-    if status.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
     status
         .filter(std::process::ExitStatus::success)
         .and(text)

@@ -922,7 +922,7 @@ fn maven_warning_is_suppressed_by_the_workaround_or_a_newer_bash() {
     fs::create_dir_all(config.parent().unwrap()).unwrap();
     for option in [
         "-Dmaven.compiler.maxmem=1024m\n",
-        "-T 1C -Dmaven.compiler.meminitial=64m\n",
+        "-T\n1C\n-Dmaven.compiler.meminitial=64m\n",
     ] {
         fs::write(&config, option).unwrap();
         assert_eq!(build_warning(&host), Value::Null, "{option}");
@@ -933,6 +933,8 @@ fn maven_warning_is_suppressed_by_the_workaround_or_a_newer_bash() {
         "# -Dmaven.compiler.maxmem=1024m\n",
         "-Dfoo=meminitial -Dbar=maven.compiler.maxmem\n",
         "-Dmaven.compiler.maxmem=\n",
+        "-Dexample=some text -Dmaven.compiler.maxmem=1g\n",
+        "-Dmaven.compiler.maxmem=1g\n-Dmaven.compiler.maxmem=\n",
     ] {
         fs::write(&config, option).unwrap();
         assert_eq!(
@@ -959,23 +961,38 @@ fn gradle_gets_no_bash_warning() {
     assert_eq!(build_warning(&host), Value::Null);
 }
 
-/// #1755: `.mvn/maven.config` holds whitespace-separated Maven arguments, with `#` comment
-/// lines; only a defined `maven.compiler.maxmem` or `meminitial` with a value counts.
+/// #1755: Maven 3.9 reads `.mvn/maven.config` one argument per line, skipping blank and `#`
+/// lines; the last definition of a key wins, and only a non-empty effective `maxmem` or
+/// `meminitial` counts. Prime2's Maven 3.9.12 cases: a property value holding the text
+/// `-Dmaven.compiler.maxmem=1g` defines only its own key, and a later empty definition leaves
+/// the effective value empty.
 #[test]
 fn maven_config_workaround_needs_a_defined_compiler_memory_key() {
     for (config, set) in [
         ("-Dmaven.compiler.maxmem=1024m", true),
-        ("-T 1C\n  -Dmaven.compiler.meminitial=64m -B", true),
+        ("-T\n1C\n  -Dmaven.compiler.meminitial=64m  ", true),
         ("-D maven.compiler.maxmem=1g", true),
-        ("--define maven.compiler.meminitial=64m", true),
+        ("-D\nmaven.compiler.maxmem=1g", true),
+        ("--define\nmaven.compiler.meminitial=64m", true),
         ("--define=maven.compiler.maxmem=2g", true),
+        // Maven defines a key given without `=` as `true`.
+        ("-Dmaven.compiler.maxmem", true),
+        ("-Dmaven.compiler.maxmem=\n-Dmaven.compiler.maxmem=1g", true),
+        (
+            "-Dmaven.compiler.maxmem=\n-Dmaven.compiler.meminitial=64m",
+            true,
+        ),
         ("", false),
         ("# -Dmaven.compiler.maxmem=1024m", false),
         ("  # -Dmaven.compiler.meminitial=64m", false),
         ("-Dfoo=meminitial", false),
         ("-Dfoo=maven.compiler.maxmem", false),
+        ("-Dexample=some text -Dmaven.compiler.maxmem=1g", false),
+        (
+            "-Dmaven.compiler.maxmem=1g\n-Dmaven.compiler.maxmem=",
+            false,
+        ),
         ("-Dmaven.compiler.maxmem=", false),
-        ("-Dmaven.compiler.maxmem", false),
         ("maven.compiler.maxmem=1g", false),
         ("-Dmaven.compiler.maxmemory=1g", false),
         ("-D", false),
@@ -986,6 +1003,20 @@ fn maven_config_workaround_needs_a_defined_compiler_memory_key() {
             "{config:?}"
         );
     }
+}
+
+/// The processes still alive (not zombies) in process group `pgid`.
+fn live_in_group(pgid: &str) -> Vec<String> {
+    let output = Command::new("/bin/ps")
+        .args(["-A", "-o", "pid=,pgid=,stat="])
+        .output()
+        .unwrap();
+    text(&output.stdout)
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .filter(|fields| fields.len() == 3 && fields[1] == pgid && !fields[2].starts_with('Z'))
+        .map(|fields| fields.join(" "))
+        .collect()
 }
 
 /// #1755: one deadline bounds the bash probe's output as well as its exit. A wrapper that
@@ -1000,10 +1031,39 @@ fn a_probe_whose_descendant_holds_stdout_is_bounded_and_unknown() {
     write_exe(&host.bin().join("mvn"), b"#!/bin/sh\n");
     write_exe(
         &host.bin().join("bash"),
-        b"#!/bin/sh\n/bin/sleep 120 &\necho 'GNU bash, version 3.2.57(1)-release (fake)'\n",
+        format!(
+            "#!/bin/sh\necho $$ > '{group}'\n/bin/sleep 120 &\necho 'GNU bash, version 3.2.57(1)-release (fake)'\n",
+            group = host.record().display()
+        )
+        .as_bytes(),
     );
     // Unbounded, the probe would read to end of output, find bash 3 and warn.
     assert_eq!(build_warning(&host), Value::Null);
+    let group = host.recorded().unwrap();
+    assert_eq!(live_in_group(group.trim()), Vec::<String>::new());
+}
+
+/// #1755: a wrapper that prints a version, closes its stdout and then waits for a descendant
+/// whose output goes elsewhere reaches end of output, but its leader is still running at the
+/// deadline. The probe kills the whole group there too: no process of the group survives
+/// doctor, and the version is unknown, so there is no warning.
+#[test]
+fn a_probe_whose_leader_outlives_its_output_is_group_killed() {
+    let host = Host::new(&["pom.xml", "src/main/java/A.java"]);
+    host.jdk();
+    write_exe(&host.bin().join("mvn"), b"#!/bin/sh\n");
+    write_exe(
+        &host.bin().join("bash"),
+        format!(
+            "#!/bin/sh\necho $$ > '{group}'\n/bin/sleep 120 >/dev/null 2>&1 &\n\
+             echo 'GNU bash, version 3.2.57(1)-release (fake)'\nexec >&-\nwait\n",
+            group = host.record().display()
+        )
+        .as_bytes(),
+    );
+    assert_eq!(build_warning(&host), Value::Null);
+    let group = host.recorded().unwrap();
+    assert_eq!(live_in_group(group.trim()), Vec::<String>::new());
 }
 
 /// #1755: a bash whose `--version` exits unsuccessfully has no known version, so no warning.
