@@ -3,7 +3,7 @@
 - **Issue:** [#1740](https://github.com/SquashMerge/trellis/issues/1740)
 - **Owner ruling:** the owner moved [#1740](https://github.com/SquashMerge/trellis/issues/1740) into milestone 0.3 ahead of the next benchmark (2026-12-17), with the direction to leave agents less unsure of Trellis's evidence; the supervisor scoped it as a compact mirror of the answer's completeness in `page`, within the discovery pins
 - **Date:** 2026-12-17
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-18 under the owner's amendment-ratification delegation (2026-11-08). It implements #1740, which the owner moved into 0.3 and asked to build on 2026-12-17 (the direction to leave agents less unsure of Trellis evidence). It mirrors the existing #1674 and #1688 summaries and adds no new semantics. Prime's source review cleared it at f54b37cd (issuecomment-7833798137).
 - **Amends:** [#1674 the summary](1674-answer-completeness.md#the-summary), [#1700 paging](1700-call-list-paging.md#paging), [#1584 closed output and rows](1584-explore.md#closed-output-and-rows), [#1688 the summary](1688-reference-completeness.md#the-summary)
 
 `toolVersion` is **71** (previously 70, [#1688](1688-reference-completeness.md)), the
