@@ -494,12 +494,17 @@ matching-level packet's recorded MLX outputs (never BF16), with these tolerances
 - The decision agrees with MLX on at least 99% of the 1,379 decisions at each level.
 
 **The shipping gate.** The Candle artifact's outputs on the same 1,379 decisions, compared
-with the 8-bit MLX reference, whatever the artifact's level. **These bounds are proposed,
-for the owner to confirm:**
+with the 8-bit MLX reference, whatever the artifact's level.
+
+<a id="quality-bounds"></a>**The quality bounds.** This is the single list of quality bounds;
+the 4-bit [selection gate](#the-quantization-level-a-measured-parameter) uses it unchanged.
+**These bounds are proposed, for the owner to confirm.** Accuracy, Brier and ranking are
+one-sided floors against the 8-bit MLX reference, so doing better always passes; the
+per-decision difference is an absolute bound.
 - accuracy on the gold labels no more than 0.5 point below 8-bit MLX's 88.03% (default)
-  and 87.74% (concise);
-- Brier within about 0.005 of 0.09014;
-- goal ranking no more than 0.5 point below 96.37%;
+  and 87.74% (concise), so at least 87.53% and 87.24%;
+- Brier no more than about 0.005 above 0.09014;
+- goal ranking no more than 0.5 point below 96.37%, so at least 95.87%;
 - the maximum per-decision probability difference from the 8-bit probabilities, at all three
   levels, no more than 0.05, with every changed minimum level listed.
 
@@ -594,25 +599,19 @@ fixed choice. Exactly one level ships per decider release; Trellis pins that one
 - **The 4-bit format** is one Candle's `QMatMul` supports on Metal and CPU: Q4_K, or Q4_0 if
   Q4_K's results or kernels fall short. Whichever is chosen is converted from BF16 by the
   same tool. The heads stay at their stored precision at every level.
-- **There are two separate gates.** Both use the same bounds, and both judge against the
-  8-bit MLX baseline.
+- **There are two separate gates.** Both use the
+  [quality bounds](#quality-bounds) listed under the parity gate, unchanged, and both judge
+  against the 8-bit MLX baseline. The selection gate has no bounds of its own.
   1. **Selection: is 4-bit even tried?** The bundle's author is measuring an MLX 4-bit
      backbone on the same 1,379 decisions. A 4-bit level is tried only if those MLX 4-bit
-     results stay within the bounds of the 8-bit MLX baseline. If any bound fails, or the
-     owner does not confirm them, the level stays `q8_0`.
+     results meet every quality bound against the 8-bit MLX baseline. If any bound fails,
+     or the owner does not confirm them, the level stays `q8_0`.
   2. **Shipping: does the Candle artifact hold?** The final Candle artifact, at either
      level, must independently meet the same bounds against the 8-bit MLX reference
      ([the shipping gate](#parity-gate)). Passing selection does not count toward it, so
      no cumulative loss is allowed. A selected 4-bit artifact that fails falls back to
      `q8_0`, which runs the same gate. If `q8_0` also fails, the slice does not ship and
      gets a typed report.
-- **The bounds are proposed, for the owner to confirm:**
-  - accuracy within 0.5 point of 88.03%;
-  - Brier within about 0.005 of 0.09014;
-  - goal ranking within 0.5 point of 96.37%;
-  - the maximum per-decision probability difference from the 8-bit probabilities, at all
-    three levels, no more than 0.05, the bundle's portable tolerance, with changed minimum
-    levels listed.
 - **Per-decision parity follows the level; quality never does.** The
   [conversion check](#parity-gate) runs against the reference packet that matches the
   level: the 8-bit packet for `q8_0`, or the author's 4-bit packet (the same requests with
