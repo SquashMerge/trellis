@@ -19,67 +19,68 @@ The region is scanned as Rust tokens from its start. Every gap is a whole syntax
 or a run of whole tokens, so it starts at a token.
 
 - **Comments** (line, block, nested block and doc comments) never hold a site.
-- **Literals in known macros.** String and character literals are skipped only where every
-  macro invocation around them in the region is on a closed list:
+- **Literals in proved known macros.** String and character literals are skipped only where
+  every macro invocation around them in the region is a proved macro from a closed list:
   - **std and core format and assertion macros:** `format!`, `print!`, `println!`, `eprint!`,
     `eprintln!`, `write!`, `writeln!`, `format_args!`, `panic!`, `unreachable!`, `todo!`,
     `unimplemented!`, `assert!`, `assert_eq!`, `assert_ne!` and the `debug_assert` forms;
   - **std and core data macros:** `concat!`, `stringify!`, `env!`, `option_env!`,
     `include_str!`, `include_bytes!`, `line!`, `file!`, `column!`, `module_path!`, `cfg!`,
     `compile_error!`, `matches!`, `vec!`, `dbg!`;
-  - **conventional ecosystem macros, by name:** `json!`, `anyhow!`, `bail!`, `ensure!`, the
-    `log` and `tracing` macros `trace!`, `debug!`, `info!`, `warn!`, `error!` and `event!`,
-    `rusqlite`'s `params!` and `named_params!`, and `proptest`'s `proptest!`,
-    `prop_assert!`, `prop_assert_eq!`, `prop_assert_ne!`, `prop_assume!` and `prop_oneof!`.
+  - **conventional ecosystem macros:** `json!` (`serde_json`), `anyhow!`, `bail!`, `ensure!`
+    (`anyhow`), `trace!`, `debug!`, `info!`, `warn!`, `error!` (`log` or `tracing`),
+    `event!` (`tracing`), `params!` and `named_params!` (`rusqlite`), and `proptest!`,
+    `prop_assert!`, `prop_assert_eq!`, `prop_assert_ne!`, `prop_assume!` and `prop_oneof!`
+    (`proptest`).
 
-  A macro is known by its last path segment. A skipped literal never holds a call, since a
-  literal is a literal to these macros.
+  A listed macro is proved in two cases. It may be invoked unqualified, with a name the
+  document does not define or import otherwise (below). Or it may be qualified by exactly
+  its own crate (`serde_json::json!`, `std::format!`). Any other qualifier
+  (`helper::json!`, `$crate::format!`) makes it a user macro. A skipped literal never holds
+  a call, since a literal is a literal to these macros.
 
   Some literals outside such a macro are skipped too:
   - A region that is one string literal is the format string of a Decision 0019 format
     macro.
   - Literals in attributes, `macro_rules!` bodies and `matches!` patterns are skipped; a
     derive or attribute macro that reads them is the stated `procMacros` limit.
-- **The document's own macros.** A `macro_rules!` the document defines and does not also
-  import (a one-segment `use name;` re-exports it, which is not an import) is trusted like a listed macro when every definition of it there is transparent.
-  Its body must not say `include` or `concat`, and every macro it invokes must be a trusted
-  listed one. A declarative macro can turn a literal into code only through another macro,
-  so the literals it is given stay literals.
-- **Identity.** A listed name loses its place on the list in a document if the document:
+- **Identity.** A listed name, or `include`, is unproved when invoked unqualified in a
+  document that:
   - defines it with `macro_rules!`;
   - imports it from outside `std`, `core`, `alloc`, `serde_json`, `log`, `tracing`,
     `anyhow`, `rusqlite` and `proptest` (`use crate::…::json`), or renames anything to it
     (`use pass as json;`);
   - or brings in a crate's macros with `#[macro_use] extern crate` from outside those crates,
-    which takes every listed name off the list.
+    which unproves every name.
 
-  The whole document text is read for this. If a format macro's name is off the list, lone
-  format-string regions in the document stay code too.
-- **Literals in any other macro** (a user `macro_rules!` included) stay code, because such a
-  macro may forward a literal to `include!` or concatenate it into an identifier:
-  - **calls inside a declaration:** every such literal could hold a call, since the macro
-    could make one from it;
-  - **names and references:** a literal given straight to such a macro that could be a file
-    path (not empty, no whitespace or control byte, with a `.` or `/`) could hold any name.
-    Any other literal is matched by name.
-- **`include!`**, by any path (`include!`, `std::include!`, `::core::include!`), compiles
+  The whole document text is read for this, with comments and literals blanked. A lone
+  format string is code only when the document invokes an unproved format macro name.
+- **Any other macro** is a user macro, a `macro_rules!` of the same document included. It
+  may emit any call, forward a literal to `include!`, or concatenate it into an identifier.
+  - **Calls inside a declaration:** the invocation itself, and every literal in it, could
+    hold a call, even with no `(` in its token tree (`relay! { target }`).
+  - **Names and references:** every string literal in it could hold any name. Its other text
+    is matched by name.
+- **The built-in `include!`** (proved as above, with `std` or `core` as its crates) compiles
   another file's text in place. Its literal is a path, so the name test cannot see what it
   brings in.
-  - **Inside a declaration**, an `include!` is always a gap for its outgoing calls: an
+  - **Inside a declaration**, it is always a gap for the declaration's outgoing calls: an
     included call is measured under the included document, never under the declaration.
-  - **For names and references**, an `include!` is looked up when its whole argument is one
-    plain string literal (ordinary without escapes, or raw).
-    - The path is resolved against the including document's directory, as rustc does.
-    - It names a captured, read document of the same revision, source set and language.
-    - Then the include could hold the site only where that document's whole text, measured
-      parts included, could, scanned with these same rules and following its own
-      `include!`s. Its measured occurrence may have another owner, role or count than the
-      included one, so the text, not the measurement, decides.
-  - **Bounds.** Each target is read once per answer, at most 4 deep, 64 documents and 8 MiB
-    in all, under the answer's deadline. Past any bound, and for a computed path
-    (`concat!(env!("OUT_DIR"), …)`), a path outside the checkout, or a file that is not
-    captured, the `include!` is a gap.
-  - **`include_str!` and `include_bytes!`** bring in data, not code.
+  - **For names and references**, it is looked up only when its whole argument is one plain
+    string literal (ordinary without escapes, or raw) and the path only descends: no `..`
+    segment, since rustc resolves `..` through the file system, where a symbolic link may lead
+    elsewhere than the lexical path. The path, joined to the including document's directory,
+    must name a captured, read document of the same revision, source set and language. Then
+    the include could hold the site only where that document's whole text could spell it,
+    measured parts included. The text is scanned with these same rules, its own `include!`s
+    followed. Its measured occurrence may have another owner, role or count than the
+    included one, so the text, not the measurement, decides. Only then is the path literal
+    blanked.
+  - **Bounds.** What each target could spell is computed once per answer and remaining
+    depth, so a probe never walks the include tree. The walk goes at most 4 edges deep, reads
+    at most 64 documents and 8 MiB in all, and checks the answer's deadline at each read.
+    Past any bound, and for a computed path (`concat!(env!("OUT_DIR"), …)`), a path with
+    `..`, outside the checkout or not captured, the `include!` is a gap.
 - **`${concat(…)}` and `concat_idents!`** (both unstable) build identifiers from literals and
   other tokens. A document whose opaque regions use either keeps every literal in all its
   regions as code.
@@ -93,22 +94,18 @@ or a run of whole tokens, so it starts at a token.
   literal prefix (`b`, `c`, `r`, `br`, `cr`, or `b` before a byte literal). A false `partial`
   is safe; a false `complete` is not.
 
-**Known limits:**
-- A listed name brought in from another document without a `use` in this one is not seen:
-  a `#[macro_use] mod` whose module shadows it, or a glob or crate-level re-export.
-- A user macro that forwards to `include!` a literal naming an extensionless file in the
-  same directory, or a literal it takes apart from a known macro's tokens
-  (`user!(format!("x.rs"))`).
-- A user macro defined in another document is never transparent, so its literals stay code
-  even when it only passes them on.
+**Known limit:** a listed name brought in from another document without a `use` in this one
+is not seen: a `#[macro_use] mod` whose module shadows it, or a glob or crate-level
+re-export.
 
 So:
 
 - **A call of a name** (incoming calls, caller graphs) skips comments and skipped literals.
   Only the rest of the region is searched for the name, with #1674's identifier-boundary and
-  other-spelling rules, plus the `include!` and path-literal rules above.
+  other-spelling rules, plus the `include!` and user-macro string rules above.
 - **A call inside a declaration** (outgoing calls, callee graphs) needs a `(` outside
-  comments and skipped literals, an `include!`, or a literal kept as code.
+  comments and skipped literals, an `include!`, a user macro invocation, or a literal kept as
+  code.
 - **A reference of a name** (incoming references, #1684) skips comments, and skipped
   character literals and the text of skipped string literals, but keeps the inside of each
   `{…}` placeholder: an implicit capture (`{NAME}`) or a width or precision (`{:WIDTH$}`)
@@ -131,19 +128,23 @@ the 18 answers agents saw with `gapDocuments > 0`. The caller graph of `map_orde
 134 to 12–14. Those figures predate the exceptions above.
 
 With these rules, on this repository at `ac89885a` (native index only), nine incoming-calls
-answers went from 901 gap documents to 319: `mcp/events.rs::error` 224 → 28,
-`scip_vocab.rs::path` 295 → 159, `producer_profiles.rs::Target::name` 271 → 96,
-`Store::status` 82 → 25, `SourceRow::check` 23 → 6, `SourceDir::open` 4 → 1,
-`EvidenceResponse::source_at` 2 → 2, and `read_frame` and `map_ordered` 0 → 1. The caller
-graphs of `map_ordered`, `callee_gaps` and `read_frame` went 0 → 1. The
+answers went from 901 gap documents to 506: `mcp/events.rs::error` 224 → 47,
+`scip_vocab.rs::path` 295 → 168, `producer_profiles.rs::Target::name` 271 → 114,
+`Store::status` 82 → 47, `SourceRow::check` 23 → 30, `SourceDir::open` 4 → 25,
+`EvidenceResponse::source_at` 2 → 25, and `read_frame` and `map_ordered` 0 → 25. The caller
+graphs of `map_ordered`, `callee_gaps` and `read_frame` went 0 → 25. The
 `tests/daemon/cli.rs` format capture is gone.
 
-- **The 1 in the small answers** is a test fixture's
-  `include!(concat!(env!("OUT_DIR"), "/generated.rs"))`, a computed path.
-- **`build.rs`** counts only for the names its included `build/*.rs` files spell (`error`,
-  `path`, `name`).
+- **Every name answer counts about 24 documents.** Each holds a string literal in a user or
+  unlisted ecosystem macro (`tokio::select!`, the repository's own `selected_ensure!` and
+  test macros), any of which could forward it to `include!`.
+- **One fixture** counts for its `include!(concat!(env!("OUT_DIR"), "/generated.rs"))`.
+- **`build.rs`** counts only for the names its included `build/*.rs` files spell.
 - **Everything else** holds the name in real code inside `json!`, `matches!` or user macros
   (#1739).
+
+Recovering those documents needs a proved identity for more macros, or a resolution of user
+macros' bodies, which this reader does not have.
 
 `toolVersion` is unchanged: no input, output shape or catalog text changes,
 only which documents an answer counts and names.

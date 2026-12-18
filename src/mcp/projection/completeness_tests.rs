@@ -402,13 +402,13 @@ fn a_cut_or_unproven_answer_is_partial_with_the_reason() {
 }
 
 /// Outgoing calls probe the owner's own range: an opaque token tree with a `(` could hold a
-/// call, and one without cannot.
+/// call, and a known macro's without one cannot (#1738: a user macro's always could).
 #[test]
 fn an_opaque_gap_with_a_call_shape_in_the_body_makes_outgoing_partial() {
     let fixture = PublishedFixture::new(
         &[(
             "src/o.rs",
-            "fn Target() {}\nfn O() {\n    Target();\n    wrap!(hidden());\n}\nfn P() {\n    Target();\n    quiet![1, 2];\n}\nfn Q() { wrap!(elsewhere()); }\n",
+            "fn Target() {}\nfn O() {\n    Target();\n    wrap!(hidden());\n}\nfn P() {\n    Target();\n    json![1, 2];\n}\nfn Q() { wrap!(elsewhere()); }\n",
         )],
         &[("src/o.rs", "src/o.rs")],
     );
@@ -620,13 +620,14 @@ fn a_caller_graph_lists_a_macro_gap_spelling_an_expanded_name() {
 }
 
 /// Callee graphs probe each expanded node's own range: an opaque token tree with a `(` in
-/// the root's body makes the graph partial and is listed; one without cannot hold a call.
+/// the root's body makes the graph partial and is listed; a known macro's without one cannot
+/// hold a call.
 #[test]
 fn a_callee_graph_lists_an_opaque_gap_with_a_call_shape_in_an_expanded_body() {
     let fixture = PublishedFixture::new(
         &[(
             "src/o.rs",
-            "fn Target() {}\nfn O() {\n    Target();\n    wrap!(hidden());\n}\nfn P() {\n    Target();\n    quiet![1, 2];\n}\n",
+            "fn Target() {}\nfn O() {\n    Target();\n    wrap!(hidden());\n}\nfn P() {\n    Target();\n    json![1, 2];\n}\n",
         )],
         &[("src/o.rs", "src/o.rs")],
     );
@@ -1443,49 +1444,49 @@ fn literals_in_user_or_shadowed_macros_could_hold_a_call() {
 
 /// #1738: an `include!` whose literal names a captured document brings in that document's
 /// text: it could hold a name only where that text, measured parts included, could spell it.
-/// Any other `include!` is a gap.
+/// A path with `..` is not looked up (a symbolic link may lead elsewhere), and any other
+/// `include!` is a gap.
 #[test]
 fn an_include_of_a_captured_document_could_hold_only_what_its_text_could() {
-    let lib =
-        "pub fn target() -> i32 { 1 }\npub fn caller() { include!(\"../build/inputs.rs\"); }\n";
-    for (inputs, gaps) in [
-        ("pub fn helper() -> i32 { 2 }\n", json!([])),
-        ("pub fn helper() { wrap!(other()); }\n", json!([])),
+    let lib = "pub fn target() -> i32 { 1 }\npub fn caller() { include!(\"inputs.rs\"); }\n";
+    for (lib, inputs, gaps) in [
+        (lib, "pub fn helper() -> i32 { 2 }\n", json!([])),
+        (lib, "pub fn helper() { wrap!(other()); }\n", json!([])),
         (
+            lib,
             "pub fn helper() -> i32 { target() }\n",
             json!([{"path":"src/lib.rs","line":2}]),
         ),
         (
+            lib,
             "pub fn helper() { wrap!(target()); }\n",
-            json!([{"path":"build/inputs.rs","line":1},{"path":"src/lib.rs","line":2}]),
+            json!([{"path":"src/inputs.rs","line":1},{"path":"src/lib.rs","line":2}]),
+        ),
+        (
+            "pub fn target() -> i32 { 1 }\npub fn caller() { include!(\"sub/../inputs.rs\"); }\n",
+            "pub fn helper() -> i32 { 2 }\n",
+            json!([{"path":"src/lib.rs","line":2}]),
+        ),
+        (
+            "pub fn target() -> i32 { 1 }\npub fn caller() { include!(concat!(env!(\"OUT_DIR\"), \"/inputs.rs\")); }\n",
+            "pub fn helper() -> i32 { 2 }\n",
+            json!([{"path":"src/lib.rs","line":2}]),
         ),
     ] {
-        let fixture =
-            PublishedFixture::new(&[("src/lib.rs", lib), ("build/inputs.rs", inputs)], &[]);
+        let fixture = PublishedFixture::new(&[("src/lib.rs", lib), ("src/inputs.rs", inputs)], &[]);
         let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
         let completeness = &page["data"]["completeness"];
-        assert_eq!(completeness["gaps"], gaps, "{inputs} {page}");
+        assert_eq!(completeness["gaps"], gaps, "{lib} {inputs} {page}");
         let documents = gaps.as_array().unwrap().len();
-        assert_eq!(completeness["gapDocuments"], documents, "{inputs} {page}");
+        assert_eq!(
+            completeness["gapDocuments"], documents,
+            "{lib} {inputs} {page}"
+        );
         if documents == 0 {
             assert_eq!(completeness["unprovenSites"], 0, "{inputs} {page}");
             assert_eq!(completeness["status"], "complete", "{inputs} {page}");
         }
     }
-    // A computed path is not looked up.
-    let fixture = PublishedFixture::new(
-        &[(
-            "src/lib.rs",
-            "pub fn target() -> i32 { 1 }\npub fn caller() { include!(concat!(env!(\"OUT_DIR\"), \"/inputs.rs\")); }\n",
-        )],
-        &[],
-    );
-    let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
-    assert_eq!(
-        page["data"]["completeness"]["gaps"],
-        json!([{"path":"src/lib.rs","line":2}]),
-        "{page}"
-    );
 }
 
 /// #1738: a call in included text belongs to the included document, never to the
@@ -1612,4 +1613,93 @@ fn include_reads_are_shared_and_bounded() {
             assert!(completeness["gapDocuments"].as_u64().unwrap() > 0, "{page}");
         }
     }
+}
+
+/// #1738: a user macro may forward any string literal to `include!` (here one with a space
+/// in it), emit a call from an identifier or with no argument at all, and a listed name
+/// qualified by another crate is a user macro too. Incoming and outgoing answers stay partial.
+#[test]
+fn user_macros_could_hold_a_site_whatever_their_arguments() {
+    for (lib, incoming, outgoing) in [
+        (
+            "pub fn target() -> i32 { 1 }\npub fn caller() -> i32 { relay! { \"code parts/piece.inc\" } }\n",
+            true,
+            true,
+        ),
+        (
+            "macro_rules! relay { ($f:ident) => { $f() }; }\npub fn target() -> i32 { 1 }\npub fn caller() -> i32 { relay! { target } }\n",
+            true,
+            true,
+        ),
+        (
+            "macro_rules! relay { ($x:literal) => { target() + $x }; }\npub fn target() -> i32 { 1 }\npub fn caller() -> i32 { relay! { 1 } }\n",
+            true,
+            true,
+        ),
+        (
+            "pub fn target() -> i32 { 1 }\npub fn caller() -> i32 { helper::json! { \"piece.inc\" } }\n",
+            true,
+            true,
+        ),
+        (
+            "pub fn target() -> i32 { 1 }\npub fn caller() -> i32 { helper::params! { \"piece.inc\" } }\n",
+            true,
+            true,
+        ),
+    ] {
+        let fixture = PublishedFixture::new(&[("src/lib.rs", lib)], &[]);
+        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+        assert_eq!(
+            page["data"]["completeness"]["status"] == "partial",
+            incoming,
+            "{lib} {page}"
+        );
+        let page = outgoing_page(&fixture, "src/lib.rs", "caller", false);
+        let line = lib
+            .lines()
+            .position(|line| line.contains("caller"))
+            .unwrap()
+            + 1;
+        assert_eq!(
+            page["data"]["completeness"]["gaps"],
+            json!([{"path":"src/lib.rs","line":line}]),
+            "{lib} {page}"
+        );
+        assert_eq!(page["partial"], outgoing, "{lib} {page}");
+    }
+}
+
+/// #1738: a chain of five `include!`s passes the four-deep bound, even when the documents of
+/// the chain were read first and cached at a greater remaining depth.
+#[test]
+fn an_include_chain_past_the_depth_bound_is_a_gap() {
+    let mut files: Vec<(String, String)> = vec![
+        (
+            "src/lib.rs".into(),
+            "pub fn target() -> i32 { 1 }\ninclude!(\"a0.rs\");\n".into(),
+        ),
+        (
+            "src/leaf.rs".into(),
+            "pub fn leaf() -> i32 { target() }\n".into(),
+        ),
+    ];
+    for a in 0..4 {
+        let next = if a == 3 {
+            "leaf".to_owned()
+        } else {
+            format!("a{}", a + 1)
+        };
+        files.push((
+            format!("src/a{a}.rs"),
+            format!("include!(\"{next}.rs\");\npub fn a{a}() {{}}\n"),
+        ));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let fixture = PublishedFixture::new(&files, &[]);
+    let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+    // `a0.rs` to `a3.rs` reach `leaf.rs` within four edges; `lib.rs` needs five.
+    assert_eq!(page["data"]["completeness"]["gapDocuments"], 5, "{page}");
 }
