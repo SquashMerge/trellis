@@ -39,6 +39,7 @@ mod metrics_ranked;
 mod metrics_ranked_parity;
 mod navigation_resolved;
 mod output_envelopes;
+mod reference_completeness;
 mod rules_diff;
 mod rules_for;
 mod sequence_callbacks;
