@@ -481,8 +481,8 @@ impl Section {
             super::compact::page(&mut rows, &mut meta)?;
         }
         let mut page = json!({"offset":range.start,"nextOffset":next,"total":self.total()});
-        // #1740: a callers or callees page repeats its relation's completeness, for
-        // projections that keep `page` and drop `meta`.
+        // #1740: a page of a native call relation repeats its completeness, for projections
+        // that keep `page` and drop `meta`. Structural endpoint callers have none to repeat.
         if let Some(summary) = ["incoming", "outgoing"].iter().find_map(|direction| {
             projection::completeness::page_summary(&meta["native"][*direction]["completeness"])
         }) {

@@ -22,8 +22,8 @@ answer whose `complete` the agent saw.
 
 ## The mirror
 
-Every `page` of a call list carries `completeness`, a copy of the answer's own
-`completeness` reduced to its status, its cut and its counts:
+A call list's `page` carries `completeness` exactly where the answer carries a native
+`completeness` (#1674): a copy of it reduced to its status, its cut and its counts:
 
 ```
 page.completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
@@ -33,19 +33,26 @@ page.completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UI
 - **Where.**
   - `trellis_incoming_calls` and `trellis_outgoing_calls`: `data.page.completeness`,
     required in `data.page`, which is present on every standalone page (#1700).
-  - Explore's `callers` and `callees` sections, in both detail modes:
+  - Explore's `callers` and `callees` sections whose `meta.native.incoming` or
+    `meta.native.outgoing` carries `completeness`, in both detail modes:
     `sections[].page.completeness`, beside the section's `offset`, `nextOffset` and `total`.
-    This extends #1584's closed `Page` for those sections only; other sections' pages, and
-    `data.page`, are unchanged.
+    This extends #1584's closed `Page` for those sections only.
+  - **Unchanged:** every other page. That includes the structural `callers` of an
+    `endpoint` target (#1584's `endpoint_site` rows, with `meta.endpoints` and a null
+    `meta.native`), which have no native completeness and so no mirror; none is made up
+    for them. Other sections' pages and Explore's `data.page` are unchanged too.
 - **Equal by construction.** Each field is the value of the same field of the answer's
   `completeness` (`data.completeness`, or the section's
   `meta.native.incoming|outgoing.completeness`), on every page, whatever the paging, the
   detail mode or `compact`. The mirror adds no evidence and never disagrees with its source.
 - **What it leaves out.** `gaps`, `limits` and `note` stay only in the full `completeness`.
-  `gapDocuments > 0` is exactly when the answer carries `coverageIncomplete` (#1674), so
-  the mirror keeps that signal without the warning's text.
+  For the mirrored relation, `gapDocuments > 0` is exactly when its `coverageIncomplete`
+  applies (#1674), so the mirror keeps that signal without the warning's text. The
+  signal is per relation: a multi-aspect Explore envelope's `coverageIncomplete` may come
+  from another section, so each section's mirror speaks only for its own relation.
 - **Cost.** About 105 bytes of JSON per page (106 for a complete page of 60 sites, 107 for
-  a partial one with four-digit counts), for one answer or one callers or callees section.
+  a partial one with four-digit counts), for one answer or one native callers or callees
+  section.
   It does not grow with the rows; each count is a bounded integer.
 
 ## Call graphs

@@ -441,6 +441,15 @@ pub fn target() {}
             assert!(callers["meta"].get("referenceProvenance").is_none());
             let sites = rows(callers, "endpoint_site");
             assert_eq!(sites.len(), 1);
+            // #1740: structural endpoint callers carry no native completeness, so their page
+            // repeats none; the handler's callees, a native relation, do.
+            assert!(callers["meta"]["native"].is_null(), "{callers}");
+            assert_eq!(
+                callers["page"],
+                json!({"offset":0,"nextOffset":null,"total":1}),
+                "{detail}"
+            );
+            crate::page_completeness::section_cursor(section(&endpoint, "callees"));
             let http = sites[0]["site"]["caller"]["stableLookupKey"].clone();
             assert_eq!(http, "web/app.js::load");
             if let Some(prior) = &baseline {
