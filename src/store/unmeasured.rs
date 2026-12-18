@@ -177,7 +177,8 @@ fn min(a: Option<usize>, b: Option<usize>) -> Option<usize> {
 
 /// #1738: the macros whose literal arguments stay literals, by their last path segment: the
 /// std and core format, assertion and data macros, Decision 0019's measured macros, and the
-/// conventional ecosystem data and event macros (`json!`, `anyhow!`, `log` and `tracing`).
+/// conventional ecosystem data, event and test macros (`json!`, `anyhow!`, `log`, `tracing`,
+/// `rusqlite`'s `params!` and `proptest`).
 /// Any other macro, a user `macro_rules!` included, may turn a literal into code: forward it
 /// to `include!`, or concatenate it into an identifier.
 const LITERAL_MACROS: &[&[u8]] = &[
@@ -224,6 +225,14 @@ const LITERAL_MACROS: &[&[u8]] = &[
     b"warn",
     b"error",
     b"event",
+    b"params",
+    b"named_params",
+    b"proptest",
+    b"prop_assert",
+    b"prop_assert_eq",
+    b"prop_assert_ne",
+    b"prop_assume",
+    b"prop_oneof",
 ];
 
 /// The names of [`LITERAL_MACROS`] that have a format string. A region that is one string
@@ -257,6 +266,15 @@ const FORMAT_MACROS: &[&[u8]] = &[
     b"error",
 ];
 
+/// Which literals a scan may skip: none, those [`rust_masks`] trusts, or all (to find a
+/// document's own structure).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trust {
+    Nothing,
+    Known,
+    Everything,
+}
+
 /// What the token at a scan position is.
 enum Token {
     Comment,
@@ -265,18 +283,41 @@ enum Token {
     Str(usize, usize, bool),
 }
 
+/// An open delimiter of a scanned region: a plain group, or the token tree of a macro
+/// invocation that is on [`LITERAL_MACROS`], is not, or is `include!`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Plain,
+    Trusted,
+    Untrusted,
+    Include,
+}
+
+/// One scanned opaque Rust region: [`rust_masks`] for calls and for references, and the first
+/// literal kept as code because a macro outside [`LITERAL_MACROS`] may turn it into code, and
+/// the first such string literal that could be a file path.
+struct Scan {
+    calls: Vec<u8>,
+    references: Vec<u8>,
+    code_literal: Option<usize>,
+    path_literal: Option<usize>,
+}
+
 /// #1738: what measuring an opaque Rust region as Rust could find there, as two copies of its
 /// bytes with the rest blanked to spaces, so offsets are kept.
 ///
 /// - **Comments** never hold a site, so both copies blank them.
 /// - **Literals** are blanked only where every macro invocation around them in the region is
-///   one of [`LITERAL_MACROS`] and not shadowed by a `macro_rules!` of the same name in the
-///   document (`shadowed`). There a literal is a literal: it cannot hold a call, so `calls`
-///   blanks it. `references` keeps the inside of each `{…}` placeholder of a string
+///   one of [`LITERAL_MACROS`] whose name the document does not otherwise define or import
+///   (`untrusted`), and `trust` is set. There a literal is a literal: it cannot hold a call, so
+///   `calls` blanks it. `references` keeps the inside of each `{…}` placeholder of a string
 ///   literal, where a format macro reads implicit captures and `name$` widths, which may name
 ///   a `const` or `static`; a non-raw literal is judged by its decoded value. A region that is
 ///   one string literal is a format string (Decision 0019 item 4), blanked unless a format
-///   macro's name is shadowed. Inside any other macro, literals stay code.
+///   macro's name is untrusted. Literals outside any macro (attributes, `macro_rules!` bodies,
+///   `matches!` patterns) are blanked too.
+/// - **Inside any other macro**, literals stay code, and the scan notes them: such a macro may
+///   forward a literal to `include!` or concatenate it into an identifier.
 /// - **Everything else is code**, including the name of a `name = value` format argument: a
 ///   bare `format!` may be a user macro that calls it.
 ///
@@ -284,17 +325,29 @@ enum Token {
 /// the scan is unsure of a token boundary (a literal or comment it cannot close, a quote it
 /// cannot classify, a word directly before a quote that is not a literal prefix), it stops and
 /// the rest of the region stays code: a false `partial` is safe, a false `complete` is not.
-fn rust_masks(text: &[u8], shadowed: &BTreeSet<Vec<u8>>) -> (Vec<u8>, Vec<u8>) {
-    let trusted = |name: &[u8]| {
+fn rust_masks(text: &[u8], identity: &Identity, trust: Trust) -> Scan {
+    let untrusted = &identity.untrusted;
+    let group = |name: &[u8]| {
         let name = name.strip_prefix(b"r#").unwrap_or(name);
-        LITERAL_MACROS.contains(&name) && !shadowed.contains(name)
+        if name == b"include" {
+            Group::Include
+        } else if (LITERAL_MACROS.contains(&name) && !untrusted.contains(name))
+            || identity.transparent.contains(name)
+        {
+            Group::Trusted
+        } else {
+            Group::Untrusted
+        }
     };
-    let format_shadowed = FORMAT_MACROS.iter().any(|name| shadowed.contains(*name));
-    let mut calls = text.to_vec();
-    let mut references = text.to_vec();
-    // Each open delimiter: whether its group may hold skipped literals (false inside an
-    // untrusted macro invocation). The last word, and whether a `!` followed it.
-    let mut groups: Vec<bool> = Vec::new();
+    let format_untrusted = identity.format_untrusted;
+    let mut scan = Scan {
+        calls: text.to_vec(),
+        references: text.to_vec(),
+        code_literal: None,
+        path_literal: None,
+    };
+    // Each open delimiter, and the last word with whether a `!` followed it.
+    let mut groups: Vec<Group> = Vec::new();
     let mut invocation: Option<(usize, usize, bool)> = None;
     let mut at = 0;
     while at < text.len() {
@@ -377,11 +430,10 @@ fn rust_masks(text: &[u8], shadowed: &BTreeSet<Vec<u8>>) -> (Vec<u8>, Vec<u8>) {
                             .map(|(from, to, _)| (from, to, true));
                     }
                     b'(' | b'[' | b'{' => {
-                        let group = match invocation {
-                            Some((from, to, true)) => trusted(&text[from..to]),
-                            _ => true,
-                        };
-                        groups.push(group);
+                        groups.push(match invocation {
+                            Some((from, to, true)) => group(&text[from..to]),
+                            _ => Group::Plain,
+                        });
                         invocation = None;
                     }
                     b')' | b']' | b'}' => {
@@ -398,48 +450,86 @@ fn rust_masks(text: &[u8], shadowed: &BTreeSet<Vec<u8>>) -> (Vec<u8>, Vec<u8>) {
         let skip = match token {
             Token::Comment => true,
             Token::Char | Token::Str(..) => {
-                let bare = at == 0 && end == text.len() && matches!(token, Token::Str(..));
                 invocation = None;
-                groups.iter().all(|&group| group) && !(bare && format_shadowed)
+                let bare = at == 0 && end == text.len() && matches!(token, Token::Str(..));
+                let skip = trust == Trust::Everything
+                    || (trust == Trust::Known
+                        && groups
+                            .iter()
+                            .all(|group| matches!(group, Group::Plain | Group::Trusted))
+                        && !(bare && format_untrusted));
+                let innermost = groups.iter().rev().find(|group| **group != Group::Plain);
+                // An `include!`'s own argument is judged as an include, not as a literal.
+                if !skip && innermost != Some(&Group::Include) {
+                    scan.code_literal.get_or_insert(at);
+                    // A path given straight to a user macro could be forwarded to `include!`.
+                    if let Token::Str(open, close, _) = token
+                        && innermost != Some(&Group::Trusted)
+                        && could_be_path(&text[open..close])
+                    {
+                        scan.path_literal.get_or_insert(at);
+                    }
+                }
+                skip
             }
         };
         if skip {
-            calls[at..end].fill(b' ');
-            references[at..end].fill(b' ');
+            scan.calls[at..end].fill(b' ');
+            scan.references[at..end].fill(b' ');
             if let Token::Str(open, close, raw) = token {
-                keep_placeholders(&text[open..close], &mut references[open..close], raw);
+                keep_placeholders(&text[open..close], &mut scan.references[open..close], raw);
             }
         }
         at = end;
     }
-    (calls, references)
+    scan
 }
 
-/// #1738: the masks of one document's opaque Rust regions. A `macro_rules!` in them shadows a
-/// [`LITERAL_MACROS`] name in the whole document. Two constructs turn a literal into code:
-/// - `include!` (by any path) compiles another file's text in place. Its literal is a path,
-///   so no name test can see the calls it brings in: a region that invokes it could hold any
-///   call or reference, as [`Probe::Within`] does. `include_str!` and `include_bytes!` bring
-///   in data, not code.
+/// Whether a string literal's text could be a file path an `include!` reads: not empty, no
+/// whitespace or control byte, and a `.` or `/`. A bare extensionless file name in the same
+/// directory is the stated limit.
+fn could_be_path(text: &[u8]) -> bool {
+    !text.is_empty()
+        && text.len() <= 4096
+        && !text
+            .iter()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        && text.iter().any(|byte| matches!(byte, b'.' | b'/'))
+}
+
+/// #1738: the masks of one document's opaque Rust regions, given the whole `document` (a
+/// `macro_rules!` or import there takes a [`LITERAL_MACROS`] name off the list for the
+/// document). Two constructs turn a literal into code:
+/// - `include!` (by any path) compiles another file's text in place. Its literal is a path;
+///   [`Include`] says what the included text could hold.
 /// - `${concat(…)}` and `concat_idents!` build identifiers from literals and other tokens. A
 ///   document whose regions use either keeps every literal as code.
-///
-/// A user macro defined in another document stays untrusted, so its literals stay code; a
-/// `macro_rules!` that shadows a [`LITERAL_MACROS`] name from another document is not seen.
-fn rust_regions(regions: Vec<(usize, Vec<u8>)>, path: &str) -> Vec<Region> {
-    let shadowed: BTreeSet<Vec<u8>> = regions
-        .iter()
-        .flat_map(|(_, bytes)| macro_definitions(bytes))
-        .collect();
-    let mut regions: Vec<_> = regions
+fn rust_regions(regions: Vec<(usize, Vec<u8>)>, path: &str, document: &[u8]) -> Vec<Region> {
+    let identity = Identity::of(document);
+    let scan = |bytes: &[u8], trust: Trust| rust_masks(bytes, &identity, trust);
+    let concat = regions.iter().any(|(_, bytes)| {
+        let calls = scan(bytes, Trust::Known).calls;
+        macro_call(&calls, b"concat_idents").is_some() || concat_expr(&calls)
+    });
+    regions
         .into_iter()
         .map(|(start, bytes)| {
-            let (calls, references) = rust_masks(&bytes, &shadowed);
+            let Scan {
+                calls,
+                references,
+                code_literal,
+                path_literal,
+            } = scan(&bytes, if concat { Trust::Nothing } else { Trust::Known });
             let includes = macro_calls(&calls, b"include")
                 .map(|at| {
                     let include = include_literal(&calls, at)
-                        .and_then(|literal| include_path(path, literal))
-                        .map_or(Include::Gap, Include::Path);
+                        .and_then(|(from, to)| {
+                            include_path(path, &calls[from..to]).map(|path| Include::Path {
+                                path,
+                                literal: (from, to),
+                            })
+                        })
+                        .unwrap_or(Include::Gap);
                     (at, include)
                 })
                 .collect();
@@ -449,25 +539,252 @@ fn rust_regions(regions: Vec<(usize, Vec<u8>)>, path: &str) -> Vec<Region> {
                     calls,
                     references,
                     includes,
+                    code_literal,
+                    path_literal,
                 }),
                 bytes,
             }
         })
-        .collect();
-    let concat = regions.iter().any(|region| {
-        region.masks.as_ref().is_some_and(|masks| {
-            macro_call(&masks.calls, b"concat_idents").is_some() || concat_expr(&masks.calls)
-        })
-    });
-    if concat {
-        for region in &mut regions {
-            if let Some(masks) = &mut region.masks {
-                masks.calls.clone_from(&region.bytes);
-                masks.references.clone_from(&region.bytes);
+        .collect()
+}
+
+/// Which [`LITERAL_MACROS`] names a document does not prove are the known macros
+/// (`untrusted`), and whether a lone format-string region there could belong to one of them:
+/// an untrusted format macro name the document invokes (`format_untrusted`).
+#[derive(Default)]
+struct Identity {
+    untrusted: BTreeSet<Vec<u8>>,
+    format_untrusted: bool,
+    /// The document's own `macro_rules!` that cannot turn a literal into code, trusted like
+    /// [`LITERAL_MACROS`].
+    transparent: BTreeSet<Vec<u8>>,
+}
+
+impl Identity {
+    /// Read from the whole text, with its comments and literals blanked as a region's are. A
+    /// name is untrusted when the document defines it with `macro_rules!`, imports it from
+    /// outside the known crates, or renames anything to it; every name is, when it brings in a
+    /// crate's macros with `#[macro_use] extern crate` from outside them.
+    fn of(document: &[u8]) -> Self {
+        const KNOWN: &[&[u8]] = &[
+            b"std",
+            b"core",
+            b"alloc",
+            b"serde_json",
+            b"log",
+            b"tracing",
+            b"anyhow",
+            b"rusqlite",
+            b"proptest",
+        ];
+        let code = rust_masks(document, &Identity::default(), Trust::Known).calls;
+        let mut untrusted: BTreeSet<Vec<u8>> = macro_definitions(&code).into_iter().collect();
+        let words = |text: &[u8]| -> Vec<(usize, usize)> {
+            let mut words = Vec::new();
+            let mut at = 0;
+            while at < text.len() {
+                if identifier_byte(text[at]) {
+                    let end = text[at..]
+                        .iter()
+                        .position(|&byte| !identifier_byte(byte))
+                        .map_or(text.len(), |n| at + n);
+                    words.push((at, end));
+                    at = end;
+                } else {
+                    at += 1;
+                }
+            }
+            words
+        };
+        let boundary = |at: usize, len: usize| {
+            (at == 0 || !identifier_byte(code[at - 1]))
+                && code
+                    .get(at + len)
+                    .is_none_or(|&byte| !identifier_byte(byte))
+        };
+        let mut imported = BTreeSet::new();
+        for at in occurrences(&code, b"use").filter(|&at| boundary(at, 3)) {
+            let tail = &code[at + 3..code.len().min(at + 3 + 4096)];
+            let Some(end) = tail.iter().position(|&byte| byte == b';') else {
+                continue;
+            };
+            let item = &tail[..end];
+            let words = words(item);
+            let root = words.first().map(|&(from, to)| &item[from..to]);
+            let known = root.is_some_and(|root| KNOWN.contains(&root));
+            for (index, &(from, to)) in words.iter().enumerate() {
+                let word = &item[from..to];
+                let renamed = index > 0 && &item[words[index - 1].0..words[index - 1].1] == b"as";
+                // A segment before `::` is a module, not an imported item.
+                let segment =
+                    item[to..].iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b':');
+                // `use name;` re-exports an item in scope, such as the document's own macro.
+                if renamed || (!segment && words.len() > 1) {
+                    imported.insert(word.to_vec());
+                }
+                if LITERAL_MACROS.contains(&word) && (renamed || (!known && !segment)) {
+                    untrusted.insert(word.to_vec());
+                }
             }
         }
+        for at in occurrences(&code, b"macro_use").filter(|&at| boundary(at, 9)) {
+            let tail = &code[at..code.len().min(at + 512)];
+            let words = words(tail);
+            let crate_name = words.windows(3).find_map(|window| {
+                (&tail[window[0].0..window[0].1] == b"extern"
+                    && &tail[window[1].0..window[1].1] == b"crate")
+                    .then(|| &tail[window[2].0..window[2].1])
+            });
+            if crate_name.is_some_and(|name| !KNOWN.contains(&name)) {
+                untrusted.extend(LITERAL_MACROS.iter().map(|name| name.to_vec()));
+            }
+        }
+        let format_untrusted = FORMAT_MACROS
+            .iter()
+            .any(|name| untrusted.contains(*name) && macro_call(&code, name).is_some());
+        let transparent = transparent_macros(document, &untrusted, &imported);
+        Self {
+            untrusted,
+            format_untrusted,
+            transparent,
+        }
     }
-    regions
+}
+
+/// The names of the `macro_rules!` in `document`, none of them on [`LITERAL_MACROS`] or
+/// imported, whose every definition there is transparent: its body says neither `include`
+/// nor `concat`, and every macro it invokes is a trusted [`LITERAL_MACROS`] name. A
+/// declarative macro can turn a literal into code only through another macro, so the
+/// literals given to such a macro stay literals.
+fn transparent_macros(
+    document: &[u8],
+    untrusted: &BTreeSet<Vec<u8>>,
+    imported: &BTreeSet<Vec<u8>>,
+) -> BTreeSet<Vec<u8>> {
+    const KEYWORDS: &[&[u8]] = &[
+        b"as",
+        b"async",
+        b"await",
+        b"break",
+        b"const",
+        b"continue",
+        b"crate",
+        b"dyn",
+        b"else",
+        b"enum",
+        b"extern",
+        b"false",
+        b"fn",
+        b"for",
+        b"if",
+        b"impl",
+        b"in",
+        b"let",
+        b"loop",
+        b"match",
+        b"mod",
+        b"move",
+        b"mut",
+        b"pub",
+        b"ref",
+        b"return",
+        b"self",
+        b"Self",
+        b"static",
+        b"struct",
+        b"super",
+        b"trait",
+        b"true",
+        b"type",
+        b"unsafe",
+        b"use",
+        b"where",
+        b"while",
+    ];
+    let code = rust_masks(document, &Identity::default(), Trust::Everything).calls;
+    let skip = |mut at: usize| {
+        while code.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        at
+    };
+    let mut good = BTreeSet::new();
+    let mut bad = BTreeSet::new();
+    for at in
+        occurrences(&code, b"macro_rules").filter(|&at| at == 0 || !identifier_byte(code[at - 1]))
+    {
+        let bang = skip(at + b"macro_rules".len());
+        if code.get(bang) != Some(&b'!') {
+            continue;
+        }
+        let mut from = skip(bang + 1);
+        if code[from..].starts_with(b"r#") {
+            from += 2;
+        }
+        let to = code[from..]
+            .iter()
+            .position(|&byte| !identifier_byte(byte))
+            .map_or(code.len(), |n| from + n);
+        let name = code[from..to].to_vec();
+        if name.is_empty() {
+            continue;
+        }
+        // The body, to its matching delimiter; an unclosed one is not transparent.
+        let open = skip(to);
+        let mut depth = 0_usize;
+        let mut close = None;
+        for (index, &byte) in code.iter().enumerate().skip(open) {
+            match byte {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close = Some(index);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let body = close.map(|close| &code[open..close]);
+        let transparent = body.is_some_and(|body| {
+            let mut at = 0;
+            while at < body.len() {
+                if !identifier_byte(body[at]) {
+                    at += 1;
+                    continue;
+                }
+                let end = body[at..]
+                    .iter()
+                    .position(|&byte| !identifier_byte(byte))
+                    .map_or(body.len(), |n| at + n);
+                let word = &body[at..end];
+                if word == b"include" || word.starts_with(b"concat") {
+                    return false;
+                }
+                let mut next = end;
+                while body.get(next).is_some_and(u8::is_ascii_whitespace) {
+                    next += 1;
+                }
+                if body.get(next) == Some(&b'!')
+                    && body.get(next + 1) != Some(&b'=')
+                    && !KEYWORDS.contains(&word)
+                    && (!LITERAL_MACROS.contains(&word) || untrusted.contains(word))
+                {
+                    return false;
+                }
+                at = end;
+            }
+            true
+        });
+        if transparent && !LITERAL_MACROS.contains(&name.as_slice()) && !imported.contains(&name) {
+            good.insert(name);
+        } else {
+            bad.insert(name);
+        }
+    }
+    good.retain(|name| !bad.contains(name));
+    good
 }
 
 /// The names `macro_rules!` defines in `text`, read from its bytes (a mention in a literal or
@@ -514,11 +831,11 @@ fn macro_calls<'c>(code: &'c [u8], name: &'c [u8]) -> impl Iterator<Item = usize
     })
 }
 
-/// The text of the one plain string literal that is the whole argument of the `include!` at
-/// `at` in `code` (comments blank): `include!("path")`, with any delimiter, an optional
-/// trailing comma, and a raw literal allowed. `None` for any other argument, or a literal
-/// with an escape.
-fn include_literal(code: &[u8], at: usize) -> Option<&[u8]> {
+/// The range of the text of the one plain string literal that is the whole argument of the
+/// `include!` at `at` in `code` (comments blank): `include!("path")`, with any delimiter, an
+/// optional trailing comma, and a raw literal allowed. `None` for any other argument, or a
+/// literal with an escape.
+fn include_literal(code: &[u8], at: usize) -> Option<(usize, usize)> {
     let skip = |mut at: usize| {
         while code.get(at).is_some_and(u8::is_ascii_whitespace) {
             at += 1;
@@ -549,15 +866,14 @@ fn include_literal(code: &[u8], at: usize) -> Option<&[u8]> {
     let mut closing = vec![b'"'];
     closing.resize(hashes + 1, b'#');
     let end = text + occurrences(&code[text..], &closing).next()?;
-    let literal = &code[text..end];
-    if !raw && literal.contains(&b'\\') {
+    if !raw && code[text..end].contains(&b'\\') {
         return None;
     }
     let mut after = skip(end + closing.len());
     if code.get(after) == Some(&b',') {
         after = skip(after + 1);
     }
-    (code.get(after) == Some(&close)).then_some(literal)
+    (code.get(after) == Some(&close)).then_some((text, end))
 }
 
 /// The checkout path `include!(literal)` in the document at `path` names, resolved against
@@ -788,52 +1104,82 @@ struct Region {
     masks: Option<Masks>,
 }
 
-/// What an opaque Rust region could hold: [`rust_masks`] for calls and for references, and
-/// each `include!` in it, by offset.
+/// What an opaque Rust region could hold: [`rust_masks`] for calls and for references, each
+/// `include!` in it by offset, and its first literal that a macro may turn into code and
+/// first such literal that could be a file path (see [`Scan`]).
 struct Masks {
     calls: Vec<u8>,
     references: Vec<u8>,
     includes: Vec<(usize, Include)>,
+    code_literal: Option<usize>,
+    path_literal: Option<usize>,
 }
 
 /// One `include!` in an opaque Rust region: what its included text could hold.
+#[derive(Clone)]
 enum Include {
-    /// Unknown: the argument is not one plain literal, or the path does not resolve to a
-    /// measured document in the answer's scope. It could hold any site.
+    /// Unknown: the argument is not one plain literal, or the path does not name a captured
+    /// document. It could hold any site.
     Gap,
-    /// A checkout path, not yet looked up (outside a store read, it stays a gap).
-    Path(String),
-    /// The selected document at that path, in the same revision and scope: its own
-    /// unmeasured source, or `None` when it measured everything. The included text is that
-    /// document's text, whose measured sites the answer already counts.
-    Measured(Option<Box<DocumentRegions>>),
+    /// A checkout path, with its literal's range in the region, not yet looked up (outside a
+    /// store read, or for a probe that does not follow includes, it stays a gap).
+    Path {
+        path: String,
+        literal: (usize, usize),
+    },
+    /// The captured text at that path in the same revision, scanned whole, measured parts
+    /// included, with these same rules: the included occurrence's owner, role and count may
+    /// differ from the document's own, so only what the text could spell counts.
+    Text(Arc<DocumentRegions>),
 }
 
 impl Include {
-    /// Whether the included text could hold a site of `probe`.
+    /// Whether the included text could hold a site of a name or reference probe.
     fn could_hold(&self, probe: Probe<'_>) -> bool {
         match self {
-            Include::Gap | Include::Path(_) => true,
-            Include::Measured(None) => false,
-            Include::Measured(Some(target)) => match probe {
-                Probe::CallWithin(..) => target.first(Probe::CallWithin(0, usize::MAX)).is_some(),
-                probe => target.first(probe).is_some(),
-            },
+            Include::Gap | Include::Path { .. } => true,
+            Include::Text(text) => text.first(probe).is_some(),
         }
     }
 }
 
-/// Where `include!` targets are looked up: the selected revision, the documents the answer
-/// searches (a target outside them is not counted there, so it stays a gap), and how many
-/// more nested `include!`s may be followed.
+/// How the `include!`s of the documents one answer reads are followed: in the selected
+/// revision, at most [`INCLUDE_DEPTH`] deep, each captured target read once, within a
+/// total of [`INCLUDE_DOCUMENTS`] documents and [`INCLUDE_BYTES`] bytes and the answer's
+/// deadline (`check`). A target past any bound is a gap.
 pub(crate) struct IncludeScope<'a> {
     revision: &'a str,
-    keep: &'a dyn Fn(&crate::native_records::DocumentKey) -> bool,
-    depth: usize,
+    check: &'a dyn Fn() -> Result<()>,
+    depth: std::cell::Cell<usize>,
+    walk: std::cell::RefCell<IncludeWalk>,
+}
+
+#[derive(Default)]
+struct IncludeWalk {
+    /// Each target path looked up, and what it could hold; a gap while it is being read, so a
+    /// cycle is a gap.
+    seen: BTreeMap<(String, String), Include>,
+    documents: usize,
+    bytes: usize,
+}
+
+impl<'a> IncludeScope<'a> {
+    fn new(revision: &'a str, check: &'a dyn Fn() -> Result<()>) -> Self {
+        Self {
+            revision,
+            check,
+            depth: std::cell::Cell::new(INCLUDE_DEPTH),
+            walk: Default::default(),
+        }
+    }
 }
 
 /// How many nested `include!`s a probe follows before it counts one as a gap.
 const INCLUDE_DEPTH: usize = 4;
+/// How many `include!` targets one answer reads.
+const INCLUDE_DOCUMENTS: usize = 64;
+/// How many bytes of `include!` targets one answer reads.
+const INCLUDE_BYTES: usize = 8 << 20;
 
 impl DocumentRegions {
     /// The first byte offset where `probe` could match, conservatively.
@@ -860,19 +1206,36 @@ impl DocumentRegions {
                 .then(|| &bytes[from - start..to - start])
                 .and_then(|text| first_match(text, &self.language, self.rust_opaque, probe))
                 .map(|offset| from + offset);
-            // Text brought in by `include!` could hold what its source could.
-            let include = region.masks.as_ref().and_then(|masks| {
-                masks.includes.iter().find_map(|(at, include)| {
-                    let at = start + at;
-                    let here = match probe {
-                        Probe::Name(_) | Probe::Reference(_) => true,
-                        Probe::CallWithin(..) => from <= at && at < to,
-                        Probe::Contains(_) | Probe::Within(..) => false,
-                    };
-                    (here && include.could_hold(probe)).then_some(at)
-                })
-            });
-            min(found, include)
+            let Some(masks) = &region.masks else {
+                return found;
+            };
+            let inside = |at: &usize| from <= *at && *at < to;
+            let code = match probe {
+                // An included text's sites are counted where that text is measured, under
+                // its own document; a forwarded literal could name any file.
+                Probe::Name(_) | Probe::Reference(_) => min(
+                    masks
+                        .includes
+                        .iter()
+                        .filter(|(_, include)| include.could_hold(probe))
+                        .map(|(at, _)| start + at)
+                        .min(),
+                    masks.path_literal.map(|at| start + at),
+                ),
+                // A call in included text is never attributed to the declaration that
+                // includes it, and a macro may build a call from any literal it keeps.
+                Probe::CallWithin(..) => min(
+                    masks
+                        .includes
+                        .iter()
+                        .map(|(at, _)| start + at)
+                        .filter(inside)
+                        .min(),
+                    masks.code_literal.map(|at| start + at).filter(inside),
+                ),
+                Probe::Contains(_) | Probe::Within(..) => None,
+            };
+            min(found, code)
         })
     }
 }
@@ -881,22 +1244,19 @@ impl EvidenceResponse {
     /// [`unmeasured_regions`] over this response's snapshot.
     pub(crate) fn mcp_unmeasured_regions(
         &self,
-        selected: &ReadRevision,
         version_id: &str,
         coverage: &crate::native_records::Coverage,
     ) -> Result<Option<DocumentRegions>> {
-        unmeasured_regions(&self.db, selected, version_id, coverage)
+        unmeasured_regions(&self.db, version_id, coverage)
     }
 }
 
 /// The unmeasured source of the selected document version `version_id`, whose selected
 /// native tuple is `coverage` (already read and checked by the caller), or `None` when it
-/// measured everything. Only the regions' own bytes are read. Its `include!` targets are
-/// looked up in `selected`, in any document: these probes look for calls inside one
-/// declaration, which no other document's answer counts.
+/// measured everything. Only the regions' own bytes are read. These probes look for calls
+/// inside one declaration, where every `include!` is a gap, so none is followed.
 pub(crate) fn unmeasured_regions(
     db: &Connection,
-    selected: &ReadRevision,
     version_id: &str,
     coverage: &crate::native_records::Coverage,
 ) -> Result<Option<DocumentRegions>> {
@@ -924,11 +1284,6 @@ pub(crate) fn unmeasured_regions(
         language: coverage.language.clone(),
         path: coverage.document_path.clone(),
     };
-    let scope = IncludeScope {
-        revision: &selected.key,
-        keep: &|_| true,
-        depth: INCLUDE_DEPTH,
-    };
     let mut blob = None;
     let mut regions = read_regions(
         db,
@@ -938,32 +1293,38 @@ pub(crate) fn unmeasured_regions(
         &key,
         recorded,
         &gaps,
-        &scope,
+        None,
     )?;
     regions.unread = unread(coverage.diagnostic.as_deref());
     Ok(Some(regions))
 }
 
-/// What the text an `include!` brings in from `path` could hold, for a document `key` of
-/// `scope`: its document's own unmeasured source, in the same revision, source set and
-/// language, when the answer searches it. Anything else is a gap.
-fn measured_include(
+/// What the text an `include!` in document `key` brings in from `path` could hold: the
+/// captured text of the selected document at that path in the same revision, source set and
+/// language, read whole within `scope`'s bounds. Anything else is a gap.
+fn included(
     db: &Connection,
     key: &crate::native_records::DocumentKey,
     path: String,
     scope: &IncludeScope<'_>,
 ) -> Result<Include> {
+    let seen = (key.source_set_id.clone(), path);
+    if let Some(include) = scope.walk.borrow().seen.get(&seen) {
+        return Ok(include.clone());
+    }
+    let depth = scope.depth.get();
+    if depth == 0 {
+        return Ok(Include::Gap);
+    }
+    (scope.check)()?;
     let target = crate::native_records::DocumentKey {
         source_set_id: key.source_set_id.clone(),
         language: key.language.clone(),
-        path,
+        path: seen.1.clone(),
     };
-    if scope.depth == 0 || !(scope.keep)(&target) {
-        return Ok(Include::Gap);
-    }
-    let row: Option<(i64, i64, String, Option<String>)> = db
+    let row: Option<(i64, i64, Option<String>)> = db
         .prepare_cached(
-            "SELECT m.vid,d.byte_length,m.coverage_state,m.coverage_diagnostic
+            "SELECT m.vid,d.byte_length,m.coverage_diagnostic
              FROM revision_documents m
              JOIN native_revisions r ON r.id=m.revision_id
              JOIN document_versions d ON d.vid=m.vid AND d.language=m.language AND d.path=m.path
@@ -977,43 +1338,41 @@ fn measured_include(
                 target.language,
                 target.path
             ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((vid, length, state, diagnostic)) = row else {
+    let mut walk = scope.walk.borrow_mut();
+    let readable = row.and_then(|(vid, length, diagnostic)| {
+        let length = usize::try_from(length).ok()?;
+        (!unread(diagnostic.as_deref())
+            && walk.documents < INCLUDE_DOCUMENTS
+            && walk.bytes.saturating_add(length) <= INCLUDE_BYTES)
+            .then_some((vid, length))
+    });
+    // A gap until it is read, so a cycle is a gap.
+    walk.seen.insert(seen.clone(), Include::Gap);
+    let Some((vid, length)) = readable else {
         return Ok(Include::Gap);
     };
-    if state == "complete" {
-        return Ok(Include::Measured(None));
-    }
-    let recorded = recorded_only(&state, diagnostic.as_deref());
-    let gaps = if recorded {
-        db.prepare_cached(
-            "SELECT start_byte,end_byte FROM native_version_capability_gaps WHERE vid=?1 AND kind='callee' ORDER BY start_byte,end_byte",
-        )?
-        .query_map([vid], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
-    let nested = IncludeScope {
-        revision: scope.revision,
-        keep: scope.keep,
-        depth: scope.depth - 1,
-    };
+    walk.documents += 1;
+    walk.bytes += length;
+    drop(walk);
+    scope.depth.set(depth - 1);
     let mut blob = None;
-    let mut regions = read_regions(
+    let text = read_region_bytes(
         db,
         &mut blob,
         vid,
-        usize::try_from(length)?,
+        length,
         &target,
-        recorded,
-        &gaps,
-        &nested,
-    )?;
-    regions.unread = unread(diagnostic.as_deref());
-    Ok(Include::Measured(Some(Box::new(regions))))
+        true,
+        vec![(0, length)],
+        Some(scope),
+    );
+    scope.depth.set(depth);
+    let include = Include::Text(Arc::new(text?));
+    scope.walk.borrow_mut().seen.insert(seen, include.clone());
+    Ok(include)
 }
 
 /// Read one document's regions through `blob`, reopened on its row: the regions' own bytes.
@@ -1026,7 +1385,7 @@ fn read_regions<'b>(
     key: &crate::native_records::DocumentKey,
     recorded: bool,
     gaps: &[(i64, i64)],
-    scope: &IncludeScope<'_>,
+    scope: Option<&IncludeScope<'_>>,
 ) -> Result<DocumentRegions> {
     let ranges = ranges(recorded, length, gaps)?;
     read_region_bytes(db, blob, vid, length, key, recorded, ranges, scope)
@@ -1041,7 +1400,7 @@ fn read_region_bytes<'b>(
     key: &crate::native_records::DocumentKey,
     recorded: bool,
     ranges: Vec<(usize, usize)>,
-    scope: &IncludeScope<'_>,
+    scope: Option<&IncludeScope<'_>>,
 ) -> Result<DocumentRegions> {
     let handle = match blob {
         Some(handle) => {
@@ -1061,36 +1420,51 @@ fn read_region_bytes<'b>(
         SelectedIntegrity("store_unavailable: unmeasured source length".into())
     );
     let rust_opaque = key.language == "rust" && recorded;
-    let regions = ranges
-        .into_iter()
-        .map(|(start, end)| {
-            let mut bytes = vec![0; end - start];
-            handle.read_at_exact(&mut bytes, start)?;
-            Ok((start, bytes))
-        })
-        .collect::<Result<Vec<_>>>()?;
     let regions = if rust_opaque {
-        let mut regions = rust_regions(regions, &key.path);
+        // The whole text says which macro names the document defines or imports.
+        let mut document = vec![0; length];
+        handle.read_at_exact(&mut document, 0)?;
+        let regions = ranges
+            .into_iter()
+            .map(|(start, end)| (start, document[start..end].to_vec()))
+            .collect();
+        let mut regions = rust_regions(regions, &key.path, &document);
+        drop(document);
         for masks in regions
             .iter_mut()
             .filter_map(|region| region.masks.as_mut())
         {
-            for (_, include) in &mut masks.includes {
-                if let Include::Path(path) = include {
-                    *include = measured_include(db, key, std::mem::take(path), scope)?;
+            for index in 0..masks.includes.len() {
+                let Include::Path { path, literal } = &mut masks.includes[index].1 else {
+                    continue;
+                };
+                let (path, (from, to)) = (std::mem::take(path), *literal);
+                let include = match scope {
+                    Some(scope) => included(db, key, path, scope)?,
+                    None => Include::Gap,
+                };
+                if matches!(include, Include::Text(_)) {
+                    // A resolved path names a file, not a site.
+                    masks.calls[from..to].fill(b' ');
+                    masks.references[from..to].fill(b' ');
                 }
+                masks.includes[index].1 = include;
             }
         }
         regions
     } else {
-        regions
+        ranges
             .into_iter()
-            .map(|(start, bytes)| Region {
-                start,
-                bytes,
-                masks: None,
+            .map(|(start, end)| {
+                let mut bytes = vec![0; end - start];
+                handle.read_at_exact(&mut bytes, start)?;
+                Ok(Region {
+                    start,
+                    bytes,
+                    masks: None,
+                })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?
     };
     Ok(DocumentRegions {
         vid,
@@ -1127,13 +1501,12 @@ impl EvidenceResponse {
     /// Probe one document version's unmeasured source, read for this probe alone.
     pub(crate) fn mcp_probe_version(
         &self,
-        selected: &ReadRevision,
         version_id: &str,
         coverage: &crate::native_records::Coverage,
         probe: Probe<'_>,
         unmeasured: &mut Unmeasured,
     ) -> Result<()> {
-        if let Some(document) = self.mcp_unmeasured_regions(selected, version_id, coverage)? {
+        if let Some(document) = self.mcp_unmeasured_regions(version_id, coverage)? {
             self.mcp_probe_unmeasured(&document, probe, unmeasured)?;
         }
         Ok(())
@@ -1144,11 +1517,13 @@ impl EvidenceResponse {
     /// documents and the recorded gaps of the kept ones; then each document's regions are read
     /// through one reopened blob handle, visited and dropped before the next, so at most one
     /// document's source is held. `check` runs every [`CHECK_ROWS`] grouped rows and before
-    /// each document, so the call's deadline bounds all of it.
+    /// each document, so the call's deadline bounds all of it. With `follow`, for name and
+    /// reference probes, each `include!` target is read too, within [`IncludeScope`]'s bounds.
     pub(crate) fn mcp_scope_each(
         &self,
         selected: &ReadRevision,
         keep: &dyn Fn(&crate::native_records::DocumentKey) -> bool,
+        follow: bool,
         check: &mut dyn FnMut() -> Result<()>,
         visit: &mut dyn FnMut(&crate::native_records::DocumentKey, &DocumentRegions) -> Result<()>,
     ) -> Result<()> {
@@ -1216,15 +1591,15 @@ impl EvidenceResponse {
                 }
             }
         }
-        // An `include!` target counts here only if this answer searches it too.
-        let scope = IncludeScope {
-            revision: &selected.key,
-            keep,
-            depth: INCLUDE_DEPTH,
+        let check = std::cell::RefCell::new(check);
+        let tick = || {
+            let mut check = check.borrow_mut();
+            (*check)()
         };
+        let scope = follow.then(|| IncludeScope::new(&selected.key, &tick));
         let mut blob = None;
         for (key, vid, length, recorded, unread) in documents {
-            check()?;
+            tick()?;
             let mut document_gaps = gaps.remove(&vid).unwrap_or_default();
             document_gaps.sort_unstable();
             let mut regions = read_regions(
@@ -1235,7 +1610,7 @@ impl EvidenceResponse {
                 &key,
                 recorded,
                 &document_gaps,
-                &scope,
+                scope.as_ref(),
             )?;
             regions.unread = unread;
             visit(&key, &regions)?;
@@ -1309,15 +1684,13 @@ impl EvidenceResponse {
         let candidates = candidates
             .map(|keys| serde_json::to_string(&keys))
             .transpose()?;
-        // An `include!` target counts only if this answer searches it too.
-        let keep = |key: &crate::native_records::DocumentKey| {
-            scope.documents.is_none_or(|keys| keys.contains(key))
+        let check = std::cell::RefCell::new(check);
+        let tick = || {
+            let mut check = check.borrow_mut();
+            (*check)()
         };
-        let include_scope = IncludeScope {
-            revision: &selected.key,
-            keep: &keep,
-            depth: INCLUDE_DEPTH,
-        };
+        let include_scope =
+            (direction == GraphDirection::Callers).then(|| IncludeScope::new(&selected.key, &tick));
         let mut statement = self.db.prepare_cached(
             "SELECT n.source_set_id,m.language,m.path,m.vid,v.byte_length,m.coverage_state,
                     m.coverage_diagnostic,f.available,
@@ -1354,7 +1727,7 @@ impl EvidenceResponse {
         let mut next = rows.next()?;
         let mut blob = None;
         while let Some(first) = next {
-            check()?;
+            tick()?;
             let key = crate::native_records::DocumentKey {
                 source_set_id: first.get(0)?,
                 language: first.get(1)?,
@@ -1380,7 +1753,7 @@ impl EvidenceResponse {
                 if row.get::<_, i64>(3)? != vid {
                     break;
                 }
-                check()?;
+                tick()?;
                 // The published region row is the settlement seal, including Covered input,
                 // scope, exclusions and authenticated inheritance. A tuple's state alone is
                 // not a seal, and only that exact native gap is discharged by it.
@@ -1408,7 +1781,7 @@ impl EvidenceResponse {
                 &key,
                 recorded,
                 regions,
-                &include_scope,
+                include_scope.as_ref(),
             )?;
             document.unread = unread;
             self.mcp_probe_any(&document, probes, &mut unmeasured)?;
@@ -1446,7 +1819,7 @@ impl EvidenceResponse {
         } else {
             Probe::Within(range.start, range.end)
         };
-        self.mcp_probe_version(selected, &scope.version_id, tuple, probe, &mut unmeasured)?;
+        self.mcp_probe_version(&scope.version_id, tuple, probe, &mut unmeasured)?;
         Ok(unmeasured)
     }
 }
@@ -1473,7 +1846,7 @@ impl EvidenceResponse {
             Probe::Contains(query)
         };
         let mut unmeasured = Unmeasured::default();
-        self.mcp_scope_each(&selected, &keep, check, &mut |_, document| {
+        self.mcp_scope_each(&selected, &keep, false, check, &mut |_, document| {
             self.mcp_probe_unmeasured(document, probe, &mut unmeasured)
         })?;
         Ok(unmeasured)
@@ -1540,7 +1913,7 @@ pub(crate) fn callee_gaps<'d>(
             SelectedIntegrity("store_unavailable: graph node scope absent".into())
         })?;
         let coverage = read_native_coverage_v8(db, &scope)?;
-        if let Some(document) = unmeasured_regions(db, selected, &scope.version_id, &coverage)? {
+        if let Some(document) = unmeasured_regions(db, &scope.version_id, &coverage)? {
             probe_any(db, &document, &probes, &mut unmeasured)?;
         }
     }
@@ -1593,7 +1966,7 @@ impl EvidenceResponse {
                     by_scope.contains_key(&(key.source_set_id.clone(), key.language.clone()))
                         && app.is_none_or(|files| files.contains(&key.path))
                 };
-                self.mcp_scope_each(&selected, &keep, check, &mut |key, document| {
+                self.mcp_scope_each(&selected, &keep, true, check, &mut |key, document| {
                     let probes = &by_scope[&(key.source_set_id.clone(), key.language.clone())];
                     self.mcp_probe_any(document, probes, &mut unmeasured)
                 })?;
@@ -1714,6 +2087,12 @@ mod tests {
                     .map(|(start, text)| (*start, text.as_bytes().to_vec()))
                     .collect(),
                 "src/a.rs",
+                regions
+                    .iter()
+                    .map(|(_, text)| *text)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .as_bytes(),
             ),
         }
     }
@@ -1787,6 +2166,7 @@ mod tests {
         let format = regions(&[
             (0, "macro_rules! r#format { ($s:literal) => { $s }; }"),
             (100, r#""{target}""#),
+            (150, "format!(x)"),
         ]);
         assert_eq!(format.first(Probe::Name("target")), Some(102));
         assert_eq!(
@@ -1834,8 +2214,11 @@ mod tests {
         assert_eq!(within("json![/* f() */ 1]"), None);
         let text = r#"json!["(", f(1)]"#;
         assert_eq!(within(text), at(text, "(1)"));
+        // Another macro may build a call from any literal it keeps.
         let text = r#"other!["(", 1]"#;
-        assert_eq!(within(text), at(text, "(\""));
+        assert_eq!(within(text), at(text, "\"("));
+        let text = r#"other![x, "target"]"#;
+        assert_eq!(within(text), at(text, "\"target"));
         // Find and whole-record probes still read the region's own bytes.
         let text = r#"json!("open_for_tests")"#;
         assert_eq!(
@@ -1941,7 +2324,8 @@ mod tests {
     fn an_include_resolves_only_a_plain_literal_inside_the_checkout() {
         let literal = |text: &str| {
             let code = text.as_bytes();
-            include_literal(code, text.find("include").unwrap()).map(<[u8]>::to_vec)
+            include_literal(code, text.find("include").unwrap())
+                .map(|(from, to)| code[from..to].to_vec())
         };
         assert_eq!(literal(r#"include!("a.rs")"#), Some(b"a.rs".to_vec()));
         assert_eq!(
@@ -1976,6 +2360,135 @@ mod tests {
         for literal in ["../../x.rs", "/etc/x.rs", "", "..", "C:\\x.rs", "a\\b.rs"] {
             assert_eq!(path("src/a.rs", literal), None, "{literal}");
         }
+    }
+
+    /// #1738: a macro outside the list may forward a literal to `include!`: a literal it keeps
+    /// that could be a file path could bring in any name.
+    #[test]
+    fn a_forwarded_path_literal_could_hold_any_name() {
+        for text in [r#"pass!("piece.inc")"#, r#"pass! { "gen/piece" }"#] {
+            let document = opaque(text);
+            assert_eq!(
+                document.first(Probe::Name("target")),
+                at(text, "\""),
+                "{text}"
+            );
+            assert_eq!(
+                document.first(Probe::Reference("target")),
+                at(text, "\""),
+                "{text}"
+            );
+        }
+        for text in [
+            r#"pass!("not a path.")"#,
+            r#"pass!("piece")"#,
+            r#"json!("piece.inc")"#,
+            r#"include_str!("piece.inc")"#,
+        ] {
+            assert_eq!(opaque(text).first(Probe::Name("target")), None, "{text}");
+        }
+    }
+
+    /// #1738: a document's own `macro_rules!` whose body cannot turn a literal into code (no
+    /// `include`, no `concat`, only trusted macros) keeps its literals literal. A literal given
+    /// to a known macro inside a user macro is matched by name only.
+    #[test]
+    fn a_transparent_local_macro_keeps_literals_literal() {
+        let call = r#"check![x, "gen/target.inc"]"#;
+        let document = |definition| regions(&[(0, definition), (200, call)]);
+        let transparent = document(
+            "macro_rules! check { ($c:expr, $($m:tt)+) => { if !$c { panic!($($m)+) } }; }\npub(crate) use check;",
+        );
+        assert_eq!(transparent.first(Probe::Name("target")), None);
+        assert_eq!(transparent.first(Probe::CallWithin(200, 300)), None);
+        for definition in [
+            "macro_rules! check { ($c:expr, $f:literal) => { other!($f) }; }",
+            "macro_rules! check { ($c:expr, $f:literal) => { ${concat($f)}() }; }",
+            "macro_rules! check { ($c:expr, $f:tt) => { $f }; }\nuse helpers::check;",
+        ] {
+            let at = Some(200 + call.find('"').unwrap());
+            let found = document(definition).first(Probe::Name("other_name"));
+            assert!(found.is_some(), "{definition}");
+            assert_eq!(
+                document(definition).first(Probe::CallWithin(200, 300)),
+                at,
+                "{definition}"
+            );
+        }
+        let nested = r#"user!(format!("gen/piece.inc"))"#;
+        assert_eq!(opaque(nested).first(Probe::Name("target")), None);
+        assert!(
+            opaque(nested)
+                .first(Probe::CallWithin(0, nested.len()))
+                .is_some()
+        );
+    }
+
+    /// #1738: a list name the document defines, imports from outside the known crates, or
+    /// renames loses its place on the list there.
+    #[test]
+    fn a_document_that_defines_or_imports_a_list_name_does_not_trust_it() {
+        let untrusted = |text: &str| {
+            Identity::of(text.as_bytes())
+                .untrusted
+                .into_iter()
+                .map(|name| String::from_utf8(name).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            untrusted("#[macro_use] mod macros;\nuse pass as json;\n"),
+            ["json"]
+        );
+        assert_eq!(untrusted("use crate::util::{json, Thing};"), ["json"]);
+        assert_eq!(untrusted("use std::format as info;"), ["info"]);
+        assert_eq!(untrusted("macro_rules! vec { () => {}; }"), ["vec"]);
+        for text in [
+            "use serde_json::json;",
+            "use ::log::{info, warn};",
+            "pub use tracing::{debug, error};",
+            "use anyhow::{bail, Context};",
+            "use rusqlite::{params, named_params};",
+            "#[macro_use]\nextern crate log;",
+            "use crate::util::Thing;",
+        ] {
+            assert!(untrusted(text).is_empty(), "{text}");
+        }
+        assert_eq!(
+            untrusted("#[macro_use]\nextern crate helpers;").len(),
+            LITERAL_MACROS.len()
+        );
+        // Comments are not imports, and a module segment is not an imported item.
+        assert!(
+            untrusted("//! fails the use (#1) of `error`\nuse serde_json::{Value, json};")
+                .is_empty()
+        );
+        assert!(untrusted("use crate::error::Error;").is_empty());
+        // An imported function takes the name off the list, but a lone format string is
+        // code only where the document invokes that name as a macro.
+        let imported = Identity::of(b"use api_error::{ApiError, error};\nfn f() {}");
+        assert!(imported.untrusted.contains(b"error".as_slice()));
+        assert!(!imported.format_untrusted);
+        assert!(Identity::of(b"use api_error::error;\nfn f() { error!(\"x\"); }").format_untrusted);
+        // In such a document, the name's literals stay code.
+        let document = "use pass as json;\npub fn caller() { json! { \"target.inc\" } }";
+        let gap = "json! { \"target.inc\" }";
+        let start = document.find(gap).unwrap();
+        let regions = DocumentRegions {
+            vid: 0,
+            unread: false,
+            path: "src/lib.rs".into(),
+            language: "rust".into(),
+            rust_opaque: true,
+            regions: rust_regions(
+                vec![(start, gap.as_bytes().to_vec())],
+                "src/lib.rs",
+                document.as_bytes(),
+            ),
+        };
+        let literal = Some(start + gap.find('"').unwrap());
+        assert_eq!(regions.first(Probe::Name("target")), literal);
+        assert_eq!(regions.first(Probe::Name("other")), literal);
+        assert_eq!(regions.first(Probe::CallWithin(0, document.len())), literal);
     }
 
     /// #1738: `${concat(…)}` and `concat_idents!` build identifiers from literals, so a

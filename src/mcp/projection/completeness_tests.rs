@@ -1441,16 +1441,20 @@ fn literals_in_user_or_shadowed_macros_could_hold_a_call() {
     }
 }
 
-/// #1738: an `include!` of a document the index measures and the answer searches brings in
-/// that document's own text, whose measured sites the answer already counts: it could hide
-/// only what that document's unmeasured source could. Any other `include!` is a gap.
+/// #1738: an `include!` whose literal names a captured document brings in that document's
+/// text: it could hold a name only where that text, measured parts included, could spell it.
+/// Any other `include!` is a gap.
 #[test]
-fn an_include_of_a_measured_document_could_hold_only_what_it_could() {
+fn an_include_of_a_captured_document_could_hold_only_what_its_text_could() {
     let lib =
         "pub fn target() -> i32 { 1 }\npub fn caller() { include!(\"../build/inputs.rs\"); }\n";
     for (inputs, gaps) in [
         ("pub fn helper() -> i32 { 2 }\n", json!([])),
         ("pub fn helper() { wrap!(other()); }\n", json!([])),
+        (
+            "pub fn helper() -> i32 { target() }\n",
+            json!([{"path":"src/lib.rs","line":2}]),
+        ),
         (
             "pub fn helper() { wrap!(target()); }\n",
             json!([{"path":"build/inputs.rs","line":1},{"path":"src/lib.rs","line":2}]),
@@ -1463,15 +1467,10 @@ fn an_include_of_a_measured_document_could_hold_only_what_it_could() {
         assert_eq!(completeness["gaps"], gaps, "{inputs} {page}");
         let documents = gaps.as_array().unwrap().len();
         assert_eq!(completeness["gapDocuments"], documents, "{inputs} {page}");
-        assert_eq!(
-            completeness["status"],
-            if documents == 0 {
-                "complete"
-            } else {
-                "partial"
-            },
-            "{inputs} {page}"
-        );
+        if documents == 0 {
+            assert_eq!(completeness["unprovenSites"], 0, "{inputs} {page}");
+            assert_eq!(completeness["status"], "complete", "{inputs} {page}");
+        }
     }
     // A computed path is not looked up.
     let fixture = PublishedFixture::new(
@@ -1487,4 +1486,130 @@ fn an_include_of_a_measured_document_could_hold_only_what_it_could() {
         json!([{"path":"src/lib.rs","line":2}]),
         "{page}"
     );
+}
+
+/// #1738: a call in included text belongs to the included document, never to the
+/// declaration that includes it, so an `include!` in a body is always an outgoing gap,
+/// whether or not its target is captured, complete or partial.
+#[test]
+fn an_include_in_a_body_is_always_an_outgoing_gap() {
+    for (lib, piece) in [
+        (
+            "pub fn target() -> i32 { 1 }\npub fn caller() -> i32 { include! { \"piece.rs\" } }\n",
+            // The fixture builder needs a declaration in every document.
+            "{ target() }\npub fn piece() {}\n",
+        ),
+        (
+            "macro_rules! wrap { ($s:expr) => { $s }; }\npub fn target() -> i32 { 1 }\npub fn caller() -> i32 { include! { \"piece.rs\" } }\n",
+            "{ let _ = wrap!{ 2 }; target() }\npub fn piece() {}\n",
+        ),
+    ] {
+        let fixture = PublishedFixture::new(&[("src/lib.rs", lib), ("src/piece.rs", piece)], &[]);
+        let page = outgoing_page(&fixture, "src/lib.rs", "caller", false);
+        let completeness = &page["data"]["completeness"];
+        let line = lib
+            .lines()
+            .position(|line| line.contains("include!"))
+            .unwrap()
+            + 1;
+        assert_eq!(completeness["status"], "partial", "{page}");
+        assert_eq!(
+            completeness["gaps"],
+            json!([{"path":"src/lib.rs","line":line}]),
+            "{page}"
+        );
+    }
+}
+
+/// #1738: a list name renamed from a user macro (`use pass as json;`) is not the known
+/// macro, so its literal stays code: here it is forwarded to `include!`.
+#[test]
+fn a_renamed_list_name_keeps_its_literals() {
+    let fixture = PublishedFixture::new(
+        &[
+            (
+                "src/lib.rs",
+                "#[macro_use]\nmod macros;\nuse pass as json;\npub fn target() -> i32 { 1 }\npub fn caller() -> i32 { json! { \"target.inc\" } }\n",
+            ),
+            (
+                "src/macros.rs",
+                "macro_rules! pass { ($file:literal) => { include!($file) }; }\npub fn helper() {}\n",
+            ),
+            ("src/target.inc", "target()\n"),
+        ],
+        &[],
+    );
+    let page = outgoing_page(&fixture, "src/lib.rs", "caller", false);
+    assert_eq!(
+        page["data"]["completeness"]["gaps"],
+        json!([{"path":"src/lib.rs","line":5}]),
+        "{page}"
+    );
+    // The forwarding definition's `include!($file)` has no literal to look up, so it is a
+    // gap too.
+    let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+    assert_eq!(
+        page["data"]["completeness"]["gaps"],
+        json!([{"path":"src/lib.rs","line":5},{"path":"src/macros.rs","line":1}]),
+        "{page}"
+    );
+}
+
+/// #1738: each `include!` target is read once per answer, and the reads are bounded: ten
+/// documents that each include the same ten are all read, while ten that each include ten
+/// others pass the bound, and the rest stay gaps.
+#[test]
+fn include_reads_are_shared_and_bounded() {
+    for shared in [true, false] {
+        let mut files: Vec<(String, String)> = vec![(
+            "src/lib.rs".into(),
+            format!(
+                "pub fn target() -> i32 {{ 1 }}\npub fn caller() {{\n{}}}\n",
+                (0..10)
+                    .map(|a| format!("    include!(\"a{a}.rs\");\n"))
+                    .collect::<String>()
+            ),
+        )];
+        for a in 0..10 {
+            let names: Vec<String> = (0..10)
+                .map(|b| {
+                    if shared {
+                        format!("b{b}")
+                    } else {
+                        format!("b{a}_{b}")
+                    }
+                })
+                .collect();
+            files.push((
+                format!("src/a{a}.rs"),
+                names
+                    .iter()
+                    .map(|name| format!("include!(\"{name}.rs\");\n"))
+                    .chain([format!("pub fn a{a}() {{}}\n")])
+                    .collect(),
+            ));
+            for name in names {
+                files.push((
+                    format!("src/{name}.rs"),
+                    format!("pub fn f_{name}() {{}}\n"),
+                ));
+            }
+        }
+        files.sort();
+        files.dedup();
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let fixture = PublishedFixture::new(&files, &[]);
+        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+        let completeness = &page["data"]["completeness"];
+        if shared {
+            assert_eq!(completeness["gapDocuments"], 0, "{page}");
+            assert_eq!(completeness["status"], "complete", "{page}");
+        } else {
+            assert_eq!(completeness["status"], "partial", "{page}");
+            assert!(completeness["gapDocuments"].as_u64().unwrap() > 0, "{page}");
+        }
+    }
 }
