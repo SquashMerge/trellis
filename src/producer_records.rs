@@ -72,6 +72,10 @@ pub struct Failure {
     pub exit: String,
     pub peak_rss_bytes: u64,
     pub stderr_lines: Vec<String>,
+    /// The last ten non-empty lines of the stdout tail, bounded as `stderr_lines` (#1755): a
+    /// build tool such as Maven prints its compiler's error there, with nothing on stderr.
+    #[serde(default)]
+    pub stdout_lines: Vec<String>,
 }
 
 /// How much of the checkout a TypeScript run covered (#1511): its documents among the

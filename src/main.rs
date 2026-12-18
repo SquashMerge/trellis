@@ -891,6 +891,9 @@ fn producer_doctor(args: &ProducerDoctorArgs) -> Result<()> {
     );
     if let Ok(Some(root)) = &workspace {
         doctor::add_checkout_coverage(&mut report, root);
+        if let Ok(declared) = &declared {
+            doctor::add_maven_bash_warning(&mut report, root, declared, &bash_major_version);
+        }
     }
     if args.json {
         print_json(&report)
@@ -900,6 +903,65 @@ fn producer_doctor(args: &ProducerDoctorArgs) -> Result<()> {
         stdout.write_all(doctor::render(&report).as_bytes())?;
         Ok(stdout.flush()?)
     }
+}
+
+/// The major version `bash --version` reports for the `bash` at `bash`, for doctor's Maven
+/// check (#1755, owner ruling 2026-12-18). It runs with an empty environment and no input, in a
+/// process group of its own, and one deadline bounds reading its output and its exit. Output
+/// still open at the deadline (a descendant can hold the pipe after the shell exits), or a
+/// leader still running then, kills the whole group; the reader thread is abandoned. Only a
+/// successful exit with a version gives one.
+fn bash_major_version(bash: &std::path::Path) -> Option<u32> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+    const BOUND: Duration = Duration::from_secs(5);
+    let deadline = Instant::now() + BOUND;
+    let mut child = std::process::Command::new(bash)
+        .arg("--version")
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let read = stdout.map(|out| out.take(4096).read_to_string(&mut text));
+        let _ = send.send(matches!(read, Some(Ok(_))).then_some(text));
+    });
+    // At the deadline the probe's whole group is killed while the leader is still unreaped, so
+    // its group ID still names only the probe's group; then the leader is reaped.
+    let kill_group = |child: &mut std::process::Child| {
+        if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        }
+        let _ = child.wait();
+    };
+    let Ok(text) = receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+        kill_group(&mut child);
+        return None;
+    };
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                kill_group(&mut child);
+                break None;
+            }
+            Err(_) => break None,
+        }
+    };
+    status
+        .filter(std::process::ExitStatus::success)
+        .and(text)
+        .and_then(|text| trellis::producer::doctor::bash_major(&text))
 }
 
 /// `producer install` (#880): the only caller of the pinned install.

@@ -407,6 +407,9 @@ fn spawn_sites_are_closed_inventory() {
         (("src/daemon/registry.rs", "executable"), 1),
         (("src/git_status.rs", "&self.executable"), 1),
         (("src/main.rs", "&compiler"), 1),
+        // `bash --version` of the bash a trusted scip-java Maven build would run, for
+        // `producer doctor`'s warning (#1755, owner ruling 2026-12-18).
+        (("src/main.rs", "bash"), 1),
         // `start_daemon`, and the daemon's one re-exec into the opted-in allocator mode
         // (owner ruling on #1397, 2026-11-29).
         (("src/main.rs", "std::env::current_exe()?"), 2),

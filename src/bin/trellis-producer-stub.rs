@@ -9,6 +9,7 @@
 //! - `which`: names searched on the stub's own `PATH`, recorded in the dump;
 //! - `stderr`: number of lines to write to stderr;
 //! - `stderrText`: text to write to stderr as it is;
+//! - `stdoutText`: text to write to stdout as it is;
 //! - `alloc`: MiB to allocate and touch;
 //! - `grow`: bytes to write to the `--output` file;
 //! - `emit`: SCIP file to copy to the `--output` file;
@@ -156,6 +157,9 @@ fn main() {
     }
     if let Some(text) = mode["stderrText"].as_str() {
         let _ = std::io::stderr().write_all(text.as_bytes());
+    }
+    if let Some(text) = mode["stdoutText"].as_str() {
+        let _ = std::io::stdout().write_all(text.as_bytes());
     }
     let _held = mode["alloc"].as_u64().map(|mib| {
         let block = vec![1_u8; mib as usize * 1024 * 1024];
