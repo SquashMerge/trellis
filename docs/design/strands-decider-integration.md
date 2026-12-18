@@ -80,11 +80,11 @@ the first draft, and refine answer 7.
    change it later (`trellis decider install`, `enable`, `disable`, `check`). Trellis
    **downloads** the weights from a SquashMerge-hosted public location, pinned by SHA-256
    and versioned, into its local data directory.
-4. **Hosting on Hugging Face (2026-12-17).** The artifact goes in a public model repository under a
-   SquashMerge organization on Hugging Face, not on R2 or GitHub Releases. Trellis pins the
-   repository's **commit revision**, never `main`, plus each file's SHA-256, compiled into
-   the binary. The repository carries a model card. Offline install with `--from` stays.
-   See [Hosting](#hosting).
+4. **Hosting on Hugging Face (2026-12-17).** The artifact goes in a public model repository
+   under a SquashMerge organization on Hugging Face, not on R2 or GitHub Releases. Trellis
+   pins the repository's **commit revision**, never `main`, plus each file's SHA-256,
+   compiled into the binary. The repository carries a model card. Offline install with
+   `--from` stays. See [Hosting](#hosting).
 5. **Publishing the weights publicly, as is, is fine.** Trellis uses the model only to score
    blocks, and the owner does not consider reverse engineering or extraction from the
    trained model a concern. The retained text-decoder backbone could still be run by a
@@ -887,8 +887,9 @@ Each is a new file under `docs/amendments/`, with a one-line pointer at the rule
    Downloaded weights do not expand T00, the same sentence the search model has.
 2. **sequence-slice-contract: the goal filter.** This adds the `goal` request field, the
    `goalLevel` and `goal` response fields, the frame-keeping rule, hop and exit exemptions,
-   the visible-bound treatment (the per-level cap and `goal.capped`) and the status text. It amends "no model calls": a request
-   with a `goal` may run the local decider, and a request without one never does.
+   the visible-bound treatment (the per-level cap and `goal.capped`) and the status text.
+   It amends "no model calls": a request with a `goal` may run the local decider, and a
+   request without one never does.
 3. **mcp-readonly-pilot-contract: the declaration digest.** This adds the `digest` input,
    the baseline and model digest bodies, `data.digest`, the Metal-only offer of the model
    digest, the fallback to the baseline with a typed reason, the catalog budget check and
