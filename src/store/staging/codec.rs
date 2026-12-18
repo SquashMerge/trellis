@@ -137,6 +137,7 @@ provenance_owned!(
     semantic::Symbol,
     semantic::DeclarationBinding,
     semantic::Reference,
+    semantic::ProducerReference,
     semantic::CallBinding,
     semantic::TypeRelationship
 );

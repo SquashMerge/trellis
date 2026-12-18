@@ -24,6 +24,7 @@ different: every input and output schema accepts exactly the instances it accept
   - **Unchanged.** Each schema stays self-contained, with local `$ref`s only and no
     `$schema` (#836). The 262,144-byte cap is not raised; raising it needs a check of
     client message-size limits first.
+    *Amended by [#1725: a 512 KiB catalog cap with a named full-catalog headroom](1725-catalog-cap.md): the client check is done, and the cap is 524,288 bytes.*
 - **Exact cleanups.** These rewrites keep what each schema accepts:
   1. **Shorter Basis pattern.** `indexGeneration` uses
      `^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\s\S])`. A string of the

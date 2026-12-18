@@ -19,6 +19,53 @@ use crate::{
 };
 use serde_json::json;
 
+#[cfg(feature = "test-support")]
+pub(super) fn selected_reference_evidence(
+    db: &Connection,
+    revision: &str,
+    producer: &str,
+) -> Result<sem::ProducerReferenceEvidence> {
+    let mut statement = db.prepare_cached(
+        "SELECT c.tuple_id FROM semantic_coverage c \
+         JOIN semantic_payloads p ON p.payload_id=c.payload_id \
+         JOIN revision_documents d ON d.revision_id=c.revision_id AND d.language=c.language AND d.path=c.path \
+         JOIN document_versions v ON v.vid=d.vid AND v.id=p.version_id \
+         WHERE c.revision_id=?1 AND c.producer_id=?2 AND c.selected=1 AND c.state IN ('complete','partial') \
+         AND NOT EXISTS(SELECT 1 FROM semantic_projection_documents o \
+           WHERE o.revision_id=c.revision_id AND o.producer_id=c.producer_id \
+             AND o.language=c.language AND o.path=c.path AND o.pending=1) \
+         ORDER BY c.language,c.path",
+    )?;
+    let mut rows = statement.query(params![revision, producer])?;
+    let mut evidence = sem::ProducerReferenceEvidence::default();
+    while let Some(row) = rows.next()? {
+        let tuple = row.get(0)?;
+        let document = semantic_payload::project_payload(
+            db,
+            revision,
+            tuple,
+            semantic_payload::FreshnessSource::Stored,
+        )?
+        .reference_evidence(true)?;
+        evidence.references.extend(document.references);
+        evidence.regions.extend(document.regions);
+    }
+    Ok(evidence)
+}
+
+#[cfg(feature = "test-support")]
+impl Store {
+    pub fn producer_reference_evidence_for_tests(
+        &self,
+        pin: IndexPin,
+        producer: &str,
+    ) -> Result<sem::ProducerReferenceEvidence> {
+        self.native_at(pin, |db, selected| {
+            selected_reference_evidence(db, &selected.key, producer)
+        })
+    }
+}
+
 /// An explicitly requested producer that the selected revision does not publish.
 #[derive(Debug)]
 pub struct ProducerNotPublished;
@@ -3727,7 +3774,7 @@ mod site_tests {
     #[test]
     fn site_counts_sum_the_selected_tuples() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V54).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V56).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for (tuple, path, selected, state, bound, unresolved) in [
             (1, "a.rs", 1, "complete", 3, 1),
@@ -3856,7 +3903,7 @@ mod site_tests {
         const MAX: i64 = 9_007_199_254_740_991;
         const ROWS: i64 = 1_025;
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V54).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V56).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for row in 1..=ROWS {
             let path = format!("f{row}.rs");
@@ -3932,7 +3979,7 @@ mod site_tests {
     #[test]
     fn measured_calls_sum_each_language_at_the_revision() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V54).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V56).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for (ordinal, (revision, language, path, vid, calls)) in [
             ("r", "rust", "a.rs", 1, 2),

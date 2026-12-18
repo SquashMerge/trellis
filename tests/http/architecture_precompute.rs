@@ -333,11 +333,11 @@ async fn architecture_incremental_declaration_edit() {
     )
     .await;
     let attempt = published_attempt(&scheduler, pin);
-    assert_eq!(
-        attempt.path,
-        ArchitectureBuildPath::Full(FullReason::RustCatalogChanged)
-    );
+    // #1681: the rename changes the Rust catalog; the caller of the renamed declaration is
+    // Dirty, and every clean source resolves as before.
+    assert_incremental(&attempt, &["src/target.rs", "src/worker.rs"], &[]);
     let after = core(&scheduler, pin).canonical().unwrap();
+    assert_eq!(after, independent_full(&runtime, pin).await);
     let target = before["dependencies"]["order"]
         .as_array()
         .unwrap()
@@ -504,6 +504,134 @@ async fn architecture_incremental_base_selection_older_requests() {
         "choose the newest revision, not the most recently published older request"
     );
     assert_incremental(&next_build, &["src/main.rs"], &[]);
+}
+
+/// #1569 review: the owner samples an older request, reads that revision's rules bundle
+/// without its lock, and then decides only the request it sampled. A request queued during
+/// that read is its successor: it is never cleared, and the next turn serves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_request_queued_during_the_bundle_read_is_served() {
+    let mut sources = NATIVE_SOURCES.to_vec();
+    sources.push((".trellis/rules.toml", RULES));
+    let (base, runtime, _browser, _key) =
+        super::architecture_http::fixture_exact_sources(&sources).await;
+    let scheduler = runtime.browser_scheduler().unwrap();
+    scheduler.set_architecture_on_demand_for_tests();
+    let mut pins = Vec::new();
+    for value in 2..=4 {
+        let text = format!("fn main() {{ let _value = {value}; }}\n");
+        pins.push(index_edit(&base, &runtime, &[("src/main.rs", Some(text.as_str()))]).await);
+    }
+    let (first, second, head) = (pins[0], pins[1], pins[2]);
+    reference_answer(&runtime, head, &[], None).await;
+    runtime.settled_for_tests(Some(head)).await.unwrap();
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let once = std::sync::atomic::AtomicBool::new(false);
+    scheduler.set_architecture_hook_for_tests(Arc::new(move |point| {
+        if point == "architecture_older_sampled"
+            && !once.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            reached_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(trellis::testing::HANG_BACKSTOP)
+                .unwrap();
+        }
+    }));
+    // A request for `first`, queued as a page's read queues it: the owner samples it and
+    // pauses while it reads that revision's bundle.
+    let hash = trellis::rules::parse(RULES).unwrap().content_hash;
+    scheduler.architecture_request_older_for_tests(first, Some(&hash));
+    tokio::task::spawn_blocking(move || {
+        reached_rx
+            .recv_timeout(trellis::testing::HANG_BACKSTOP)
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    // Meanwhile a request for `second` replaces the one the owner sampled.
+    scheduler.architecture_request_older_for_tests(second, Some(&hash));
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + trellis::testing::HANG_BACKSTOP;
+    while scheduler.architecture_core_for_tests(second).is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the request queued during the read was never served"
+        );
+        runtime.settled_for_tests(Some(head)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// #1569 review: a submission, not a key, is what the owner sampled. A request whose rules
+/// do not match the bundle the owner reads for it is dropped; the same key submitted again
+/// during that read, once the rules are back, is a successor and is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_equal_older_request_resubmitted_during_the_bundle_read_is_served() {
+    let mut sources = NATIVE_SOURCES.to_vec();
+    sources.push((".trellis/rules.toml", RULES));
+    let (base, runtime, _browser, _key) =
+        super::architecture_http::fixture_exact_sources(&sources).await;
+    let scheduler = runtime.browser_scheduler().unwrap();
+    scheduler.set_architecture_on_demand_for_tests();
+    let older = index_edit(
+        &base,
+        &runtime,
+        &[("src/main.rs", Some("fn main() { let _value = 2; }\n"))],
+    )
+    .await;
+    let head = index_edit(
+        &base,
+        &runtime,
+        &[("src/main.rs", Some("fn main() { let _value = 3; }\n"))],
+    )
+    .await;
+    reference_answer(&runtime, head, &[], None).await;
+    runtime.settled_for_tests(Some(head)).await.unwrap();
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let once = std::sync::atomic::AtomicBool::new(false);
+    scheduler.set_architecture_hook_for_tests(Arc::new(move |point| {
+        if point == "architecture_older_sampled"
+            && !once.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            reached_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(trellis::testing::HANG_BACKSTOP)
+                .unwrap();
+        }
+    }));
+    // The owner reads the revision's bundle while the rules file is briefly another one, so
+    // the request it sampled (for the usual rules) does not match it.
+    let hash = trellis::rules::parse(RULES).unwrap().content_hash;
+    write_rules(&base, OTHER_RULES);
+    scheduler.architecture_request_older_for_tests(older, Some(&hash));
+    tokio::task::spawn_blocking(move || {
+        reached_rx
+            .recv_timeout(trellis::testing::HANG_BACKSTOP)
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    // The rules are back, and a page submits the same key again.
+    write_rules(&base, RULES);
+    scheduler.architecture_request_older_for_tests(older, Some(&hash));
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + trellis::testing::HANG_BACKSTOP;
+    while scheduler.architecture_core_for_tests(older).is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the equal request submitted during the read was cleared"
+        );
+        runtime.settled_for_tests(Some(head)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test]
@@ -934,56 +1062,52 @@ async fn architecture_incremental_dirty_majority_is_strict() {
 
 #[tokio::test]
 async fn architecture_incremental_catalog_cases() {
-    for (before, after, reason) in [
-        ("fn main() { 1; }\n", "fn main() { 2; }\n", None),
+    for (before, after, catalog_changes) in [
+        ("fn main() { 1; }\n", "fn main() { 2; }\n", false),
         (
             "const MARKER: u8 = 1;\nfn main() {}\n",
             "const MARKER: u8 = 1;\n// shifted\n\nfn main() {}\n",
-            None,
+            false,
         ),
         (
             "fn main() {}\n",
             "// shifted\n\nfn main() {}\n",
             // Rank encoding preserves equal positions: leading trivia splits the
             // file-start/declaration-start tie, unlike the preceding position shift.
-            Some(FullReason::RustCatalogChanged),
+            true,
         ),
-        (
-            "fn main() {}\n",
-            "fn main() {}\nfn added() {}\n",
-            Some(FullReason::RustCatalogChanged),
-        ),
-        (
-            "fn main() {}\n",
-            "use std::fmt;\nfn main() {}\n",
-            Some(FullReason::RustCatalogChanged),
-        ),
-        (
-            "fn main() {}\n",
-            "mod added {}\nfn main() {}\n",
-            Some(FullReason::RustCatalogChanged),
-        ),
+        ("fn main() {}\n", "fn main() {}\nfn added() {}\n", true),
+        ("fn main() {}\n", "use std::fmt;\nfn main() {}\n", true),
+        ("fn main() {}\n", "mod added {}\nfn main() {}\n", true),
         (
             "fn main() {}\n",
             "macro_rules! added { () => {} }\nfn main() {}\n",
-            Some(FullReason::RustCatalogChanged),
+            true,
         ),
         (
             "enum Kind { A }\nfn main() {}\n",
             "enum Kind { A, B }\nfn main() {}\n",
-            Some(FullReason::RustCatalogChanged),
+            true,
         ),
     ] {
         let mut sources = NATIVE_SOURCES.to_vec();
         sources[0].1 = before;
         let (base, runtime, _, _) = super::architecture_http::fixture_exact_sources(&sources).await;
         let scheduler = runtime.browser_scheduler().unwrap();
+        let old = core(&scheduler, current_pin(&scheduler))
+            .canonical()
+            .unwrap();
         let pin = index_edit(&base, &runtime, &[("src/main.rs", Some(after))]).await;
-        let attempt = published_attempt(&scheduler, pin);
-        match reason {
-            Some(reason) => assert_eq!(attempt.path, ArchitectureBuildPath::Full(reason)),
-            None => assert_incremental(&attempt, &["src/main.rs"], &[]),
-        }
+        // #1681: a changed Rust catalog alone builds incrementally too, when no clean source
+        // resolves differently.
+        assert_incremental(&published_attempt(&scheduler, pin), &["src/main.rs"], &[]);
+        let new = core(&scheduler, pin).canonical().unwrap();
+        assert_eq!(
+            old["dependencies"]["rustCatalog"] != new["dependencies"]["rustCatalog"],
+            catalog_changes,
+            "{after}"
+        );
+        assert_eq!(new, independent_full(&runtime, pin).await, "{after}");
     }
 }
 

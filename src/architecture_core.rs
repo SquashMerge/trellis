@@ -174,7 +174,14 @@ pub(crate) struct ArchitectureArguments {
     pub(crate) method: Option<String>,
     pub(crate) path_template: Option<String>,
     pub(crate) sample_limit: usize,
+    /// References only (#1688): add the answer's `completeness`. Only an MCP read asks for
+    /// it, through [`COMPLETENESS_ARGUMENT`]; the CLI keeps its own contract.
+    pub(crate) completeness: bool,
 }
+
+/// #1688: the internal argument an MCP `trellis_references` read passes to ask for the
+/// answer's `completeness`. MCP input validation rejects it from a client.
+pub(crate) const COMPLETENESS_ARGUMENT: &str = "_answerCompleteness";
 
 impl ArchitectureArguments {
     pub(crate) fn pin(&self) -> Option<IndexPin> {
@@ -476,6 +483,39 @@ impl ArchitectureCore {
         )
     }
 
+    pub(crate) fn display_references(
+        &self,
+        response: &EvidenceResponse,
+        selection: &crate::references::DisplaySelection<'_>,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<Projection> {
+        let keep = selection.source_filter(check)?;
+        let rows = response.architecture_producer_references(
+            self.pin,
+            selection.reference_paths(),
+            keep,
+            check,
+        )?;
+        let mut projection = self.references.select_display(
+            selection,
+            rows,
+            |key| response.architecture_reference_document(self.pin, key),
+            check,
+        )?;
+        // #1688: the answer's own completeness, from its partitioned sites and the uncovered
+        // source of the documents it searched, at this core's pin.
+        if selection.completeness {
+            let mut check = || check();
+            let gaps = response.architecture_reference_gaps(
+                self.pin,
+                &projection.scope.documents,
+                &mut check,
+            )?;
+            projection.data["completeness"] = projection.scope.value(&gaps);
+        }
+        Ok(projection)
+    }
+
     /// The rules part for exactly this file.
     pub(crate) fn rules(&self, config: &Config) -> Result<&RulesBase> {
         match &self.rules {
@@ -688,7 +728,7 @@ impl EvidenceResponse {
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn architecture_full_for_tests(&self, pin: IndexPin) -> Result<serde_json::Value> {
-        let config = crate::rules::load(std::path::Path::new(self.store.workspace_root()))?;
+        let config = self.rules_bundle_at(Some(pin))?;
         self.architecture_core_at(pin, config.as_ref(), true, &mut || Ok(()), &|_| {})?
             .canonical()
     }
@@ -1194,7 +1234,9 @@ mod engine {
                 read_a
             },
         };
-        // The first catalog that differs from a base's, in the gates' order.
+        // The first catalog that differs from a base's, in the gates' order. A changed Rust
+        // catalog alone builds incrementally, and every clean source must then resolve as it
+        // did (#1681); with any other catalog changed too, it stays the reason.
         let catalog_change =
             |base: &ArchitectureCore,
              changed: &dependencies::ChangedDocuments,
@@ -1202,7 +1244,7 @@ mod engine {
                 if changed.native.is_empty() {
                     return None;
                 }
-                [
+                let reason = [
                     (
                         references.rust_digest,
                         base.dependencies.rust_catalog,
@@ -1225,7 +1267,21 @@ mod engine {
                     ),
                 ]
                 .into_iter()
-                .find_map(|(current, old, reason)| (current != old).then_some(reason))
+                .find_map(|(current, old, reason)| (current != old).then_some(reason));
+                match reason {
+                    Some(FullReason::RustCatalogChanged) => [
+                        (references.python_digest, base.dependencies.python_catalog),
+                        (
+                            references.javascript_digest,
+                            base.dependencies.javascript_catalog,
+                        ),
+                        (references.java_digest, base.dependencies.java_catalog),
+                    ]
+                    .into_iter()
+                    .any(|(current, old)| current != old)
+                    .then_some(FullReason::RustCatalogChanged),
+                    reason => reason,
+                }
             };
         let mut newest_reason = None;
         let mut chosen = None;
@@ -1266,6 +1322,8 @@ mod engine {
                     newest_reason.get_or_insert(reason);
                 }
                 None => {
+                    references.rust_catalog_changed =
+                        references.rust_digest != base.dependencies.rust_catalog;
                     chosen = Some((i, changed, references));
                     break;
                 }

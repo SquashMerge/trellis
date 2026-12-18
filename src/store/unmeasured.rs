@@ -23,6 +23,81 @@ pub struct UnmeasuredPlace {
     pub line: u64,
 }
 
+/// #1688: the documents of a file-level references answer whose uncovered source could hold
+/// another of its sites, with why each is uncovered.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReferenceGaps {
+    pub documents: u64,
+    /// The first [`SAMPLES`] of them, in document order, each at its first uncovered place.
+    pub samples: Vec<ReferenceGap>,
+    /// How many documents each cause leaves uncovered.
+    pub causes: BTreeMap<&'static str, u64>,
+}
+
+/// One document's first uncovered place, and why it is uncovered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReferenceGap {
+    pub path: String,
+    pub line: u64,
+    pub cause: &'static str,
+}
+
+impl ReferenceGaps {
+    /// The causes, most documents first, then by code.
+    pub fn causes(&self) -> Vec<(&'static str, u64)> {
+        let mut causes: Vec<_> = self.causes.iter().map(|(c, n)| (*c, *n)).collect();
+        causes.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        causes
+    }
+}
+
+/// #1688: every reference gap cause code, closed.
+pub const REFERENCE_GAP_CAUSES: [&str; 11] = [
+    "opaqueMacros",
+    "syntaxError",
+    "walkBounds",
+    "parseBudget",
+    "evidenceBudget",
+    "oversized",
+    "notUtf8",
+    "nonRegular",
+    "extractionFailed",
+    "noReferenceInventory",
+    "other",
+];
+
+/// #1688: why a document's source is uncovered for references, as a stable code, from its
+/// selected native tuple. Recorded opaque gaps the producer did not prove are
+/// `opaqueMacros`; the whole document is uncovered for every other cause.
+fn reference_gap_cause(
+    state: &str,
+    diagnostic: Option<&str>,
+    available: Option<bool>,
+) -> &'static str {
+    if let Some(skip) = crate::skipped_source::SKIPS
+        .iter()
+        .find(|skip| Some(skip.diagnostic()) == diagnostic)
+    {
+        return match skip {
+            crate::skipped_source::Skip::Oversized => "oversized",
+            crate::skipped_source::Skip::NotUtf8 => "notUtf8",
+            crate::skipped_source::Skip::NonRegular => "nonRegular",
+        };
+    }
+    if state == "failed" {
+        return "extractionFailed";
+    }
+    match diagnostic {
+        Some(text) if text.starts_with("parser recovered") => "syntaxError",
+        Some(text) if text.starts_with("syntax beyond native walk bounds") => "walkBounds",
+        Some(text) if text == crate::measured_parse::DIAGNOSTIC => "parseBudget",
+        Some(text) if text == crate::evidence_limits::DIAGNOSTIC => "evidenceBudget",
+        Some(OPAQUE_ONLY_DIAGNOSTIC) => "opaqueMacros",
+        _ if available != Some(true) => "noReferenceInventory",
+        _ => "other",
+    }
+}
+
 /// What an answer's site would look like in unmeasured source.
 #[derive(Clone, Copy, Debug)]
 pub enum Probe<'a> {
@@ -207,96 +282,121 @@ impl DocumentRegions {
 }
 
 impl EvidenceResponse {
-    /// The unmeasured source of the selected document version `version_id`, whose selected
-    /// native tuple is `coverage` (already read and checked by the caller), or `None` when it
-    /// measured everything. Only the regions' own bytes are read.
+    /// [`unmeasured_regions`] over this response's snapshot.
     pub(crate) fn mcp_unmeasured_regions(
         &self,
         version_id: &str,
         coverage: &crate::native_records::Coverage,
     ) -> Result<Option<DocumentRegions>> {
-        if !coverage.selected || coverage.state == "complete" {
-            return Ok(None);
-        }
-        let (vid, length): (i64, i64) = self
-            .db
-            .prepare_cached("SELECT vid,byte_length FROM document_versions WHERE id=?1")?
-            .query_row([version_id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?
-            .ok_or_else(|| self.corrupt_evidence("store_unavailable: unmeasured version absent"))?;
-        let recorded = recorded_only(&coverage.state, coverage.diagnostic.as_deref());
-        let gaps = if recorded {
-            self.db
+        unmeasured_regions(&self.db, version_id, coverage)
+    }
+}
+
+/// The unmeasured source of the selected document version `version_id`, whose selected
+/// native tuple is `coverage` (already read and checked by the caller), or `None` when it
+/// measured everything. Only the regions' own bytes are read.
+pub(crate) fn unmeasured_regions(
+    db: &Connection,
+    version_id: &str,
+    coverage: &crate::native_records::Coverage,
+) -> Result<Option<DocumentRegions>> {
+    if !coverage.selected || coverage.state == "complete" {
+        return Ok(None);
+    }
+    let (vid, length): (i64, i64) = db
+        .prepare_cached("SELECT vid,byte_length FROM document_versions WHERE id=?1")?
+        .query_row([version_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .ok_or_else(|| SelectedIntegrity("store_unavailable: unmeasured version absent".into()))?;
+    let recorded = recorded_only(&coverage.state, coverage.diagnostic.as_deref());
+    let gaps = if recorded {
+        db
                 .prepare_cached(
                     "SELECT start_byte,end_byte FROM native_version_capability_gaps WHERE vid=?1 AND kind='callee' ORDER BY start_byte,end_byte",
                 )?
                 .query_map([vid], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
-        } else {
-            Vec::new()
-        };
-        let mut blob = None;
-        let mut regions = self.read_regions(
-            &mut blob,
-            vid,
-            usize::try_from(length)?,
-            &coverage.document_path,
-            &coverage.language,
-            recorded,
-            &gaps,
-        )?;
-        regions.unread = unread(coverage.diagnostic.as_deref());
-        Ok(Some(regions))
-    }
+    } else {
+        Vec::new()
+    };
+    let mut blob = None;
+    let mut regions = read_regions(
+        db,
+        &mut blob,
+        vid,
+        usize::try_from(length)?,
+        &coverage.document_path,
+        &coverage.language,
+        recorded,
+        &gaps,
+    )?;
+    regions.unread = unread(coverage.diagnostic.as_deref());
+    Ok(Some(regions))
+}
 
-    /// Read one document's regions through `blob`, reopened on its row: the regions' own bytes.
-    #[allow(clippy::too_many_arguments)]
-    fn read_regions<'b>(
-        &'b self,
-        blob: &mut Option<rusqlite::blob::Blob<'b>>,
-        vid: i64,
-        length: usize,
-        path: &str,
-        language: &str,
-        recorded: bool,
-        gaps: &[(i64, i64)],
-    ) -> Result<DocumentRegions> {
-        let ranges = ranges(recorded, length, gaps)?;
-        let handle = match blob {
-            Some(handle) => {
-                handle.reopen(vid)?;
-                handle
-            }
-            None => blob.insert(self.db.blob_open(
-                rusqlite::MAIN_DB,
-                "document_versions",
-                "source_bytes",
-                vid,
-                true,
-            )?),
-        };
-        ensure!(
-            handle.len() == length,
-            SelectedIntegrity("store_unavailable: unmeasured source length".into())
-        );
-        let regions = ranges
-            .into_iter()
-            .map(|(start, end)| {
-                let mut bytes = vec![0; end - start];
-                handle.read_at_exact(&mut bytes, start)?;
-                Ok((start, bytes))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(DocumentRegions {
+/// Read one document's regions through `blob`, reopened on its row: the regions' own bytes.
+#[allow(clippy::too_many_arguments)]
+fn read_regions<'b>(
+    db: &'b Connection,
+    blob: &mut Option<rusqlite::blob::Blob<'b>>,
+    vid: i64,
+    length: usize,
+    path: &str,
+    language: &str,
+    recorded: bool,
+    gaps: &[(i64, i64)],
+) -> Result<DocumentRegions> {
+    let ranges = ranges(recorded, length, gaps)?;
+    read_region_bytes(db, blob, vid, length, path, language, recorded, ranges)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_region_bytes<'b>(
+    db: &'b Connection,
+    blob: &mut Option<rusqlite::blob::Blob<'b>>,
+    vid: i64,
+    length: usize,
+    path: &str,
+    language: &str,
+    recorded: bool,
+    ranges: Vec<(usize, usize)>,
+) -> Result<DocumentRegions> {
+    let handle = match blob {
+        Some(handle) => {
+            handle.reopen(vid)?;
+            handle
+        }
+        None => blob.insert(db.blob_open(
+            rusqlite::MAIN_DB,
+            "document_versions",
+            "source_bytes",
             vid,
-            unread: false,
-            path: path.to_owned(),
-            language: language.to_owned(),
-            rust_opaque: language == "rust" && recorded,
-            regions,
+            true,
+        )?),
+    };
+    ensure!(
+        handle.len() == length,
+        SelectedIntegrity("store_unavailable: unmeasured source length".into())
+    );
+    let regions = ranges
+        .into_iter()
+        .map(|(start, end)| {
+            let mut bytes = vec![0; end - start];
+            handle.read_at_exact(&mut bytes, start)?;
+            Ok((start, bytes))
         })
-    }
+        .collect::<Result<Vec<_>>>()?;
+    Ok(DocumentRegions {
+        vid,
+        unread: false,
+        path: path.to_owned(),
+        language: language.to_owned(),
+        rust_opaque: language == "rust" && recorded,
+        regions,
+    })
+}
 
+impl EvidenceResponse {
     /// Add `document` to `unmeasured` when `probe` could match its unmeasured source. Only a
     /// sampled document's line is counted, from its leading bytes.
     pub(crate) fn mcp_probe_unmeasured(
@@ -308,38 +408,14 @@ impl EvidenceResponse {
         self.mcp_probe_any(document, &[probe], unmeasured)
     }
 
-    /// Add `document` once when any of `probes` could match, at the earliest such place.
+    /// [`probe_any`] over this response's snapshot.
     pub(crate) fn mcp_probe_any(
         &self,
         document: &DocumentRegions,
         probes: &[Probe<'_>],
         unmeasured: &mut Unmeasured,
     ) -> Result<()> {
-        let Some(at) = probes
-            .iter()
-            .filter_map(|probe| document.first(*probe))
-            .min()
-        else {
-            return Ok(());
-        };
-        unmeasured.documents += 1;
-        if unmeasured.samples.len() < SAMPLES {
-            let blob = self.db.blob_open(
-                rusqlite::MAIN_DB,
-                "document_versions",
-                "source_bytes",
-                document.vid,
-                true,
-            )?;
-            let mut prefix = vec![0; at];
-            blob.read_at_exact(&mut prefix, 0)?;
-            let lines = prefix.iter().filter(|&&byte| byte == b'\n').count();
-            unmeasured.samples.push(UnmeasuredPlace {
-                path: document.path.clone(),
-                line: u64::try_from(lines)? + 1,
-            });
-        }
-        Ok(())
+        probe_any(&self.db, document, probes, unmeasured)
     }
 
     /// Probe one document version's unmeasured source, read for this probe alone.
@@ -438,7 +514,8 @@ impl EvidenceResponse {
             check()?;
             let mut document_gaps = gaps.remove(&vid).unwrap_or_default();
             document_gaps.sort_unstable();
-            let mut regions = self.read_regions(
+            let mut regions = read_regions(
+                &self.db,
                 &mut blob,
                 vid,
                 length,
@@ -451,6 +528,307 @@ impl EvidenceResponse {
             visit(&key, &regions)?;
         }
         Ok(())
+    }
+}
+
+impl EvidenceResponse {
+    /// Probe the union of reference-relevant documents for the subjects actually retained
+    /// by the display. A single subject uses exactly the same inventory and proof read.
+    pub(super) fn mcp_reference_unmeasured(
+        &self,
+        selected: &ReadRevision,
+        producers: &str,
+        direction: crate::graph_query::GraphDirection,
+        subjects: &[&crate::native_records::Declaration],
+        scope: &super::mcp_read::McpReferenceScope<'_>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Unmeasured> {
+        use crate::{graph_query::GraphDirection, native_records::DeclarationRole};
+        let mut names = BTreeMap::<_, Vec<_>>::new();
+        let mut owners = BTreeMap::<_, Vec<_>>::new();
+        for subject in subjects {
+            check()?;
+            match direction {
+                GraphDirection::Callers => {
+                    if let Some(name) = subject.lookup_key.as_deref() {
+                        names
+                            .entry((
+                                subject.document.source_set_id.as_str(),
+                                subject.document.language.as_str(),
+                            ))
+                            .or_default()
+                            .push(Probe::Name(name));
+                    }
+                }
+                GraphDirection::Callees => {
+                    if (!scope.include_tests
+                        && subject.role == DeclarationRole::Test
+                        && scope.test_root != Some(subject.syntax_id.as_str()))
+                        || scope
+                            .owners
+                            .is_some_and(|owners| !owners.contains(&subject.syntax_id))
+                    {
+                        continue;
+                    }
+                    let mut start = subject.range.start;
+                    let mut end = subject.range.end;
+                    if let Some(range) = scope.range {
+                        start = start.max(range.start);
+                        end = end.min(range.end);
+                    }
+                    if start < end {
+                        owners
+                            .entry(subject.document.as_ref())
+                            .or_default()
+                            .push(Probe::Within(start, end));
+                    }
+                }
+            }
+        }
+        let mut unmeasured = Unmeasured::default();
+        if names.is_empty() && owners.is_empty() {
+            return Ok(unmeasured);
+        }
+        let candidates = match direction {
+            GraphDirection::Callers => scope.documents.map(|keys| keys.iter().collect::<Vec<_>>()),
+            GraphDirection::Callees => Some(owners.keys().copied().collect()),
+        };
+        let candidates = candidates
+            .map(|keys| serde_json::to_string(&keys))
+            .transpose()?;
+        let mut statement = self.db.prepare_cached(
+            "SELECT n.source_set_id,m.language,m.path,m.vid,v.byte_length,m.coverage_state,
+                    m.coverage_diagnostic,f.available,
+                    EXISTS(SELECT 1 FROM native_version_capability_gaps known WHERE known.vid=m.vid),
+                    g.start_byte,g.end_byte,proof.start_byte IS NOT NULL
+             FROM revision_documents m
+             JOIN native_revisions n ON n.id=m.revision_id
+             JOIN document_versions v ON v.vid=m.vid
+             LEFT JOIN native_version_capability_families f ON f.vid=m.vid AND f.kind='reference'
+             LEFT JOIN native_version_capability_gaps g ON g.vid=m.vid AND g.kind='reference'
+             LEFT JOIN json_each(?2) producer ON producer.key=m.language
+             LEFT JOIN semantic_coverage c ON c.revision_id=m.revision_id AND c.producer_id=producer.value
+                AND c.language=m.language AND c.path=m.path AND c.requested=1 AND c.selected=1
+                AND c.state IN ('complete','partial')
+             LEFT JOIN semantic_payloads p ON p.payload_id=c.payload_id AND p.version_id=v.id
+             LEFT JOIN semantic_reference_regions proof ON proof.payload_id=p.payload_id
+                AND proof.start_byte=g.start_byte AND proof.end_byte=g.end_byte
+                AND NOT EXISTS (
+                    SELECT 1 FROM semantic_projection_origins o
+                    WHERE o.revision_id=c.revision_id AND o.producer_id=c.producer_id
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM semantic_coverage_freshness cf
+                    WHERE cf.revision_id=c.revision_id AND cf.tuple_id=c.tuple_id AND cf.freshness<>'fresh'
+                )
+             WHERE m.revision_id=?1 AND m.coverage_selected=1
+               AND (m.coverage_state IN ('partial','failed') OR f.available IS NOT 1 OR g.vid IS NOT NULL)
+               AND (?3 IS NULL OR (m.language,m.path) IN
+                   (SELECT value->>'language',value->>'path' FROM json_each(?3)
+                    WHERE value->>'sourceSetId'=n.source_set_id))
+             ORDER BY m.path,m.language,g.start_byte,g.end_byte",
+        )?;
+        let mut rows = statement.query(params![selected.key, producers, candidates])?;
+        let mut next = rows.next()?;
+        let mut blob = None;
+        while let Some(first) = next {
+            check()?;
+            let key = crate::native_records::DocumentKey {
+                source_set_id: first.get(0)?,
+                language: first.get(1)?,
+                path: first.get(2)?,
+            };
+            let vid: i64 = first.get(3)?;
+            let length = usize::try_from(first.get::<_, i64>(4)?)?;
+            let state: String = first.get(5)?;
+            let diagnostic: Option<String> = first.get(6)?;
+            let available: Option<bool> = first.get(7)?;
+            let has_inventory: bool = first.get(8)?;
+            let recorded = available == Some(true)
+                && (state == "complete"
+                    || (has_inventory && recorded_only(&state, diagnostic.as_deref())));
+            let probes = match direction {
+                GraphDirection::Callers => {
+                    names.get(&(key.source_set_id.as_str(), key.language.as_str()))
+                }
+                GraphDirection::Callees => owners.get(&key),
+            };
+            let mut gaps = Vec::new();
+            while let Some(row) = next {
+                if row.get::<_, i64>(3)? != vid {
+                    break;
+                }
+                check()?;
+                // The published region row is the settlement seal, including Covered input,
+                // scope, exclusions and authenticated inheritance. A tuple's state alone is
+                // not a seal, and only that exact native gap is discharged by it.
+                if recorded
+                    && probes.is_some()
+                    && !row.get::<_, bool>(11)?
+                    && let Some(start) = row.get::<_, Option<i64>>(9)?
+                {
+                    gaps.push((start, row.get(10)?));
+                }
+                next = rows.next()?;
+            }
+            let Some(probes) = probes else { continue };
+            let unread = unread(diagnostic.as_deref());
+            let regions = if recorded && gaps.is_empty() && !unread {
+                continue;
+            } else {
+                ranges(recorded, length, &gaps)?
+            };
+            let mut document = read_region_bytes(
+                &self.db,
+                &mut blob,
+                vid,
+                length,
+                &key.path,
+                &key.language,
+                recorded,
+                regions,
+            )?;
+            document.unread = unread;
+            self.mcp_probe_any(&document, probes, &mut unmeasured)?;
+        }
+        Ok(unmeasured)
+    }
+}
+
+impl EvidenceResponse {
+    /// #1688: which of `documents` have uncovered source that could hold a file-level
+    /// reference: any region #1684's reference inventory leaves unproved, or the whole
+    /// document when that inventory cannot be credited (a failed or otherwise partial tuple,
+    /// an unread source, no reference inventory). No name or call test narrows it: under
+    /// re-exports and aliases a reference need not spell its destination. Rows of documents
+    /// outside `documents` are read and skipped, never probed; only a sampled document's
+    /// leading bytes are read, for its line.
+    pub(super) fn mcp_reference_scope_gaps(
+        &self,
+        selected: &ReadRevision,
+        producers: &str,
+        documents: &[crate::native_records::DocumentKey],
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<ReferenceGaps> {
+        let mut gaps = ReferenceGaps::default();
+        if documents.is_empty() {
+            return Ok(gaps);
+        }
+        let wanted: BTreeSet<(&str, &str, &str)> = documents
+            .iter()
+            .map(|key| {
+                (
+                    key.source_set_id.as_str(),
+                    key.language.as_str(),
+                    key.path.as_str(),
+                )
+            })
+            .collect();
+        let mut statement = self.db.prepare_cached(
+            "SELECT n.source_set_id,m.language,m.path,m.vid,m.coverage_state,
+                    m.coverage_diagnostic,f.available,
+                    EXISTS(SELECT 1 FROM native_version_capability_gaps known WHERE known.vid=m.vid),
+                    g.start_byte,proof.start_byte IS NOT NULL
+             FROM revision_documents m
+             JOIN native_revisions n ON n.id=m.revision_id
+             LEFT JOIN native_version_capability_families f ON f.vid=m.vid AND f.kind='reference'
+             LEFT JOIN native_version_capability_gaps g ON g.vid=m.vid AND g.kind='reference'
+             LEFT JOIN json_each(?2) producer ON producer.key=m.language
+             LEFT JOIN semantic_coverage c ON c.revision_id=m.revision_id AND c.producer_id=producer.value
+                AND c.language=m.language AND c.path=m.path AND c.requested=1 AND c.selected=1
+                AND c.state IN ('complete','partial')
+             LEFT JOIN document_versions v ON v.vid=m.vid
+             LEFT JOIN semantic_payloads p ON p.payload_id=c.payload_id AND p.version_id=v.id
+             LEFT JOIN semantic_reference_regions proof ON proof.payload_id=p.payload_id
+                AND proof.start_byte=g.start_byte AND proof.end_byte=g.end_byte
+                AND NOT EXISTS (
+                    SELECT 1 FROM semantic_projection_origins o
+                    WHERE o.revision_id=c.revision_id AND o.producer_id=c.producer_id
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM semantic_coverage_freshness cf
+                    WHERE cf.revision_id=c.revision_id AND cf.tuple_id=c.tuple_id AND cf.freshness<>'fresh'
+                )
+             WHERE m.revision_id=?1 AND m.coverage_selected=1
+               AND (m.coverage_state IN ('partial','failed') OR f.available IS NOT 1 OR g.vid IS NOT NULL)
+             ORDER BY m.path,m.language,n.source_set_id,g.start_byte,g.end_byte",
+        )?;
+        let mut rows = statement.query(params![selected.key, producers])?;
+        let mut next = rows.next()?;
+        while let Some(first) = next {
+            check()?;
+            let key = crate::native_records::DocumentKey {
+                source_set_id: first.get(0)?,
+                language: first.get(1)?,
+                path: first.get(2)?,
+            };
+            let vid: i64 = first.get(3)?;
+            let state: String = first.get(4)?;
+            let diagnostic: Option<String> = first.get(5)?;
+            let available: Option<bool> = first.get(6)?;
+            let has_inventory: bool = first.get(7)?;
+            let recorded = available == Some(true)
+                && (state == "complete"
+                    || (has_inventory && recorded_only(&state, diagnostic.as_deref())));
+            let mut first_gap = None;
+            while let Some(row) = next {
+                if row.get::<_, i64>(3)? != vid {
+                    break;
+                }
+                check()?;
+                // Only the exact native gap a published region proves is discharged (#1684).
+                if recorded
+                    && first_gap.is_none()
+                    && !row.get::<_, bool>(9)?
+                    && let Some(start) = row.get::<_, Option<i64>>(8)?
+                {
+                    first_gap = Some(usize::try_from(start)?);
+                }
+                next = rows.next()?;
+            }
+            if !wanted.contains(&(
+                key.source_set_id.as_str(),
+                key.language.as_str(),
+                key.path.as_str(),
+            )) {
+                continue;
+            }
+            let unread = unread(diagnostic.as_deref());
+            let (at, cause) = if !unread && recorded {
+                match first_gap {
+                    Some(at) => (at, "opaqueMacros"),
+                    None => continue,
+                }
+            } else {
+                (
+                    0,
+                    reference_gap_cause(&state, diagnostic.as_deref(), available),
+                )
+            };
+            gaps.documents += 1;
+            *gaps.causes.entry(cause).or_default() += 1;
+            if gaps.samples.len() < SAMPLES {
+                let mut lines = 0;
+                if at > 0 {
+                    let blob = self.db.blob_open(
+                        rusqlite::MAIN_DB,
+                        "document_versions",
+                        "source_bytes",
+                        vid,
+                        true,
+                    )?;
+                    let mut prefix = vec![0; at];
+                    blob.read_at_exact(&mut prefix, 0)?;
+                    lines = prefix.iter().filter(|&&byte| byte == b'\n').count();
+                }
+                gaps.samples.push(ReferenceGap {
+                    path: key.path.clone(),
+                    line: u64::try_from(lines)? + 1,
+                    cause,
+                });
+            }
+        }
+        Ok(gaps)
     }
 }
 
@@ -517,6 +895,73 @@ impl EvidenceResponse {
     }
 }
 
+/// Add `document` once when any of `probes` could match, at the earliest such place.
+pub(crate) fn probe_any(
+    db: &Connection,
+    document: &DocumentRegions,
+    probes: &[Probe<'_>],
+    unmeasured: &mut Unmeasured,
+) -> Result<()> {
+    let Some(at) = probes
+        .iter()
+        .filter_map(|probe| document.first(*probe))
+        .min()
+    else {
+        return Ok(());
+    };
+    unmeasured.documents += 1;
+    if unmeasured.samples.len() < SAMPLES {
+        let blob = db.blob_open(
+            rusqlite::MAIN_DB,
+            "document_versions",
+            "source_bytes",
+            document.vid,
+            true,
+        )?;
+        let mut prefix = vec![0; at];
+        blob.read_at_exact(&mut prefix, 0)?;
+        let lines = prefix.iter().filter(|&&byte| byte == b'\n').count();
+        unmeasured.samples.push(UnmeasuredPlace {
+            path: document.path.clone(),
+            line: u64::try_from(lines)? + 1,
+        });
+    }
+    Ok(())
+}
+
+/// #1687: the documents whose unmeasured source could hold a call inside one of
+/// `declarations`, probed in their own ranges. A call graph's callee mode probes its expanded
+/// nodes; a Sequence view probes the bodies it searched.
+pub(crate) fn callee_gaps<'d>(
+    db: &Connection,
+    selected: &ReadRevision,
+    declarations: impl IntoIterator<Item = &'d crate::native_records::Declaration>,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Unmeasured> {
+    let mut by_document: BTreeMap<_, Vec<Probe<'_>>> = BTreeMap::new();
+    for declaration in declarations {
+        by_document
+            .entry((*declaration.document).clone())
+            .or_default()
+            .push(Probe::CallWithin(
+                declaration.range.start,
+                declaration.range.end,
+            ));
+    }
+    let mut unmeasured = Unmeasured::default();
+    for (key, probes) in by_document {
+        check()?;
+        let scope = v8_native_scope_for(db, &key, selected)?.ok_or_else(|| {
+            SelectedIntegrity("store_unavailable: graph node scope absent".into())
+        })?;
+        let coverage = read_native_coverage_v8(db, &scope)?;
+        if let Some(document) = unmeasured_regions(db, &scope.version_id, &coverage)? {
+            probe_any(db, &document, &probes, &mut unmeasured)?;
+        }
+    }
+    Ok(unmeasured)
+}
+
 impl EvidenceResponse {
     /// #1674: the documents whose unmeasured source could hold a site of a node the graph
     /// expanded: the nodes whose relation it searched below the requested depth (#1701), never
@@ -541,29 +986,7 @@ impl EvidenceResponse {
         let mut unmeasured = Unmeasured::default();
         match result.request.direction {
             GraphDirection::Callees => {
-                let mut by_document: BTreeMap<_, Vec<Probe<'_>>> = BTreeMap::new();
-                for declaration in expanded {
-                    by_document
-                        .entry((*declaration.document).clone())
-                        .or_default()
-                        .push(Probe::CallWithin(
-                            declaration.range.start,
-                            declaration.range.end,
-                        ));
-                }
-                for (key, probes) in by_document {
-                    check()?;
-                    let scope =
-                        v8_native_scope_for(&self.db, &key, &selected)?.ok_or_else(|| {
-                            self.corrupt_evidence("store_unavailable: graph node scope absent")
-                        })?;
-                    let coverage = read_native_coverage_v8(&self.db, &scope)?;
-                    if let Some(document) =
-                        self.mcp_unmeasured_regions(&scope.version_id, &coverage)?
-                    {
-                        self.mcp_probe_any(&document, &probes, &mut unmeasured)?;
-                    }
-                }
+                unmeasured = callee_gaps(&self.db, &selected, expanded, check)?;
             }
             GraphDirection::Callers => {
                 let mut by_scope: BTreeMap<(String, String), Vec<Probe<'_>>> = BTreeMap::new();
@@ -685,5 +1108,138 @@ mod tests {
             first_match(b"oPen", "rust", true, Probe::Contains("OPEN")),
             Some(0)
         );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn reference_coverage_uses_the_same_selected_regions_for_single_and_grouped_probes() {
+        use crate::{
+            graph_query::GraphDirection::{Callees, Callers},
+            store::mcp_read::{McpReferenceScope, producer_reference_tests::ReferenceFixture},
+        };
+        let fixture = ReferenceFixture::split();
+        let sources = BTreeSet::from([(*fixture.caller.document).clone()]);
+        let scope = McpReferenceScope {
+            documents: Some(&sources),
+            ..Default::default()
+        };
+        let published = fixture
+            .store
+            .producer_reference_evidence_for_tests(fixture.pin, "rust-analyzer")
+            .unwrap();
+        let [covered] = published.regions.as_slice() else {
+            panic!("expected only the zero-use macro definition region to be covered");
+        };
+        let within = |pin, range| {
+            fixture
+                .relation(
+                    pin,
+                    Callees,
+                    &[&fixture.module],
+                    &McpReferenceScope {
+                        range: Some(range),
+                        ..Default::default()
+                    },
+                )
+                .unmeasured
+        };
+        let counts = |pin, direction, subjects: &[&crate::native_records::Declaration]| {
+            fixture
+                .relation(pin, direction, subjects, &scope)
+                .unmeasured
+        };
+        let expr = fixture.endpoint("expr");
+        let absent = fixture.endpoint("absent");
+        let before = counts(fixture.native_pin, Callers, &[&expr]);
+        assert_eq!(before.documents, 1);
+        assert_eq!(counts(fixture.native_pin, Callers, &[&absent]).documents, 0);
+        assert_eq!(
+            counts(fixture.native_pin, Callers, &[&absent, &expr]),
+            before
+        );
+        assert_eq!(counts(fixture.pin, Callers, &[&expr]).documents, 0);
+        assert_eq!(counts(fixture.pin, Callers, &[&absent, &expr]).documents, 0);
+        assert_eq!(
+            counts(fixture.native_pin, Callers, &[&fixture.target]).documents,
+            1
+        );
+        assert_eq!(
+            counts(fixture.pin, Callers, &[&fixture.target]).documents,
+            1,
+            "the recovered use shares its region with an independent skip"
+        );
+        assert_eq!(within(fixture.native_pin, &covered.range).documents, 1);
+        assert_eq!(within(fixture.pin, &covered.range).documents, 0);
+
+        // A reference-only region with no settlement seal. Its name could matter to
+        // `caller` but not `target`, while the enclosing owner's outgoing probe has no
+        // name or parenthesis requirement.
+        let name = fixture.caller.name_range.as_ref().unwrap();
+        fixture.edit(&format!(
+            "INSERT INTO native_version_capability_gaps(vid,kind,ordinal,start_byte,end_byte,diagnostic)
+             SELECT vid,'reference',1000,{},{},'synthetic unproved reference region'
+             FROM document_versions WHERE path='src/lib.rs'",
+            name.start, name.end,
+        ));
+        let target = counts(fixture.pin, Callers, &[&fixture.target]);
+        let caller = counts(fixture.pin, Callers, &[&fixture.caller]);
+        assert_eq!(
+            target.documents, 1,
+            "the invocation still has a reference-relevant skip"
+        );
+        assert_eq!(caller.documents, 1);
+        let grouped = counts(fixture.pin, Callers, &[&fixture.target, &fixture.caller]);
+        assert_eq!(grouped.documents, 1, "each document counts only once");
+        assert_eq!(grouped.samples, caller.samples, "the earliest match wins");
+        assert_eq!(within(fixture.pin, name).documents, 1);
+        assert_eq!(within(fixture.pin, &covered.range).documents, 0);
+
+        fixture.edit("UPDATE semantic_coverage_freshness SET freshness='possiblyStale'");
+        assert_eq!(within(fixture.pin, &covered.range).documents, 1);
+        assert_eq!(counts(fixture.pin, Callers, &[&expr]).documents, 1);
+        assert_eq!(counts(fixture.pin, Callers, &[&absent, &expr]), before);
+        assert_eq!(
+            counts(fixture.pin, Callers, &[&fixture.target]).documents,
+            1
+        );
+        assert_eq!(
+            counts(fixture.pin, Callers, &[&fixture.target, &fixture.caller]).documents,
+            1
+        );
+
+        // Removing just the reference family gaps does not remove the independent native
+        // call inventory. Conversely, an unknown family falls back to the whole document.
+        fixture.edit("DELETE FROM native_version_capability_gaps WHERE kind='reference'");
+        assert_eq!(
+            counts(fixture.pin, Callers, &[&fixture.target, &fixture.caller]).documents,
+            0
+        );
+        fixture.edit("DELETE FROM native_version_capability_families WHERE kind='reference'");
+        assert_eq!(
+            counts(fixture.pin, Callers, &[&fixture.target]).documents,
+            1
+        );
+        assert_eq!(
+            counts(fixture.pin, Callees, &[&fixture.caller]).documents,
+            1
+        );
+        assert_eq!(counts(fixture.pin, Callers, &[&absent]).documents, 0);
+        // The unread diagnostic stands for absent bytes, not the spelling in the stored
+        // placeholder. Even a name the available bytes did not contain may occur.
+        fixture.edit(&format!(
+            "UPDATE revision_documents SET coverage_diagnostic='{}' WHERE path='src/lib.rs'",
+            crate::skipped_source::Skip::NotUtf8.diagnostic(),
+        ));
+        let unread = counts(fixture.pin, Callers, &[&absent]);
+        assert_eq!(unread.documents, 1);
+        assert_eq!(
+            unread.samples,
+            [UnmeasuredPlace {
+                path: "src/lib.rs".into(),
+                line: 1
+            }]
+        );
+        assert_eq!(counts(fixture.pin, Callers, &[&absent, &expr]), unread);
+        assert_eq!(within(fixture.pin, &covered.range), unread);
     }
 }

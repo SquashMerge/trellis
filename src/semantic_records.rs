@@ -414,6 +414,41 @@ pub struct Reference {
     pub candidates: Vec<Target>,
     pub provenance_id: String,
 }
+
+/// A source association established by a producer, not a native occurrence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProducerReference {
+    pub document: native::DocumentKey,
+    pub revision_id: String,
+    pub content_hash: String,
+    pub range: native::Range,
+    pub target_document: native::DocumentKey,
+    pub target_syntax_id: String,
+    pub owner_syntax_id: Option<String>,
+    pub roles: Vec<Role>,
+    pub provenance_id: String,
+    pub derived_from: DerivedFrom,
+    pub(crate) matched_claims: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReferenceRegionProof {
+    pub document: native::DocumentKey,
+    pub revision_id: String,
+    pub content_hash: String,
+    pub range: native::Range,
+    pub basis: SemanticBasis,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProducerReferenceEvidence {
+    pub references: Vec<ProducerReference>,
+    pub regions: Vec<ReferenceRegionProof>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CallBinding {

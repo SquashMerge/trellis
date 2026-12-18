@@ -300,3 +300,163 @@ async fn explore_paging_shared_layer_policy_rows_page_compactly() {
         assert!(row["destination"].get("apps").is_none(), "{row}");
     }
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_call_page_continues_after_native_rows_without_call_truncation() {
+    use crate::explore_catalog::{Checkout, section, success};
+    use crate::graph_query_store::ReferenceCheckout;
+    use serde_json::json;
+    use trellis::mcp::catalog::ToolSet;
+
+    let ReferenceCheckout {
+        temp,
+        identity,
+        topology,
+        ..
+    } = ReferenceCheckout::publish(true);
+    let checkout = Checkout::published(temp, identity, topology).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for detail in ["compact", "full"] {
+        let mut arguments = json!({"schemaVersion":1,"kind":"symbol","target":"src/lib.rs::caller",
+            "aspects":["callees"],"limit":1,"detail":detail});
+        let first = session.explore(arguments.clone());
+        success(&first);
+        let first = section(&first, "callees");
+        assert_eq!(first["rows"][0]["type"], "outgoing_call");
+        assert_eq!(first["page"], json!({"offset":0,"nextOffset":1,"total":2}));
+        assert_eq!(
+            first["meta"]["native"]["outgoing"]["completeness"]["truncated"],
+            false
+        );
+        assert_eq!(first["meta"]["referenceProvenance"], json!([]));
+        arguments["offset"] = first["page"]["nextOffset"].clone();
+        let next = session.explore(arguments.clone());
+        success(&next);
+        let next = section(&next, "callees");
+        assert_eq!(next["rows"][0]["type"], "references");
+        assert_eq!(
+            next["page"],
+            json!({"offset":1,"nextOffset":null,"total":2})
+        );
+        assert_eq!(
+            next["meta"]["native"]["outgoing"]["completeness"]["boundSites"],
+            1
+        );
+        assert_eq!(next["meta"]["labels"]["truncated"], false);
+        assert_eq!(
+            next["rows"][0]["row"]["provenanceId"],
+            next["meta"]["referenceProvenance"][0]["id"]
+        );
+        arguments["offset"] = json!(2);
+        let end = session.explore(arguments.clone());
+        success(&end);
+        let end = section(&end, "callees");
+        assert_eq!(end["rows"], json!([]));
+        assert_eq!(end["page"], json!({"offset":2,"nextOffset":null,"total":2}));
+        assert_eq!(end["meta"]["referenceProvenance"], json!([]));
+
+        arguments["offset"] = json!(3);
+        assert_eq!(
+            session.explore(arguments)["error"]["code"],
+            "range_too_large"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_reference_byte_cut_resumes_the_first_unreturned_row() {
+    use crate::graph_query_store::ReferenceCheckout;
+    use std::collections::BTreeSet;
+
+    const REFERENCES: u16 = 90;
+    let ReferenceCheckout {
+        temp,
+        identity,
+        topology,
+        caller,
+        ..
+    } = ReferenceCheckout::publish_repeated(true, REFERENCES);
+    let checkout = Checkout::published(temp, identity, topology).await;
+    let mut navigation = checkout.session(ToolSet::Default);
+    // #1690: a page lists its native call, then the references after it, to its byte cut.
+    let sample = navigation.ask(
+        "trellis_outgoing_calls",
+        json!({"schemaVersion":1,"symbolId":caller,"limit":50,"compact":true}),
+    );
+    assert!(sample.get("error").is_none(), "{sample}");
+    assert_eq!(sample["data"]["calls"].as_array().unwrap().len(), 1);
+    let sample = &sample["data"]["references"];
+    assert_eq!(sample["total"], REFERENCES);
+    let sample_items = sample["items"].as_array().unwrap();
+    assert!(!sample_items.is_empty());
+    assert!(sample_items.len() < usize::from(REFERENCES));
+    assert_eq!(
+        sample["omitted"],
+        usize::from(REFERENCES) - sample_items.len()
+    );
+    let graph = navigation.ask(
+        "trellis_call_graph",
+        json!({"schemaVersion":1,"symbolId":caller,"direction":"callees","compact":true,"depth":1}),
+    );
+    assert!(graph.get("error").is_none(), "{graph}");
+    assert_eq!(
+        graph["data"]["result"]["edges"].as_array().unwrap().len(),
+        1
+    );
+    let graph = &graph["data"]["references"];
+    let items = graph["items"].as_array().unwrap();
+    assert_eq!(graph["total"], REFERENCES);
+    assert!(!items.is_empty() && items.len() < usize::from(REFERENCES));
+    assert_eq!(graph["omitted"], usize::from(REFERENCES) - items.len());
+    assert!(items.iter().all(|item| item["subjectSyntaxId"] == caller));
+
+    let mut session = checkout.session(ToolSet::Explore);
+    for detail in ["compact", "full"] {
+        let mut offset = 0;
+        let mut emitted = Vec::new();
+        loop {
+            let answer = bounded_explore(
+                &mut session,
+                json!({"schemaVersion":1,
+                "kind":"symbol","target":"src/lib.rs::caller","aspects":["callees"],
+                "limit":50,"detail":detail,"offset":offset}),
+            );
+            success(&answer);
+            let page = section(&answer, "callees");
+            assert_eq!(page["page"]["total"], REFERENCES + 1);
+            assert_eq!(page["page"]["offset"], offset);
+            let rows = page["rows"].as_array().unwrap();
+            let proof_ids = page["meta"]["referenceProvenance"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|proof| proof["id"].as_str().unwrap())
+                .collect::<BTreeSet<_>>();
+            let mut used = BTreeSet::new();
+            for row in rows {
+                if row["type"] == "references" {
+                    used.insert(row["row"]["provenanceId"].as_str().unwrap());
+                    emitted.push(row["row"].clone());
+                } else {
+                    assert_eq!(offset, 0, "native row appeared after a reference");
+                    assert_eq!(row["type"], "outgoing_call");
+                }
+            }
+            assert_eq!(used, proof_ids);
+            assert_eq!(page["meta"]["labels"]["truncated"], false, "{page}");
+            let Some(next) = page["page"]["nextOffset"].as_u64() else {
+                break;
+            };
+            assert_eq!(next, offset + rows.len() as u64);
+            assert!(next > offset);
+            if offset == 0 {
+                assert!(
+                    next < 50,
+                    "the first page must cut on bytes, not just limit"
+                );
+            }
+            offset = next;
+        }
+        assert_eq!(emitted.len(), usize::from(REFERENCES));
+        assert_eq!(&emitted[..sample_items.len()], sample_items);
+    }
+}

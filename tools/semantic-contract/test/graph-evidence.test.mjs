@@ -319,7 +319,8 @@ test("failed refresh selects latest declaration proofs only, plus zero-fact cove
       "proof:symbol",
     ],
   );
-  assert.equal(out.selectedCoverageIncomplete, true);
+  // #1687: the failed P tuple adds nothing; native N measured everything.
+  assert.equal(out.unmeasuredNative, false);
   assert.equal(
     out.provenance.some((x) => x.revisionId === "r0"),
     false,
@@ -348,7 +349,7 @@ test("failed refresh selects latest declaration proofs only, plus zero-fact cove
     false,
   );
 });
-test("changed bytes stale, partial earlier coverage warns, omitted alone does not", () => {
+test("changed bytes stale; semantic coverage state alone never counts as unmeasured (#1687)", () => {
   assert.ok(
     select(specimen({ changed: true }))
       .provenance.filter((x) => x.producerId === "P")
@@ -356,11 +357,11 @@ test("changed bytes stale, partial earlier coverage warns, omitted alone does no
   );
   assert.equal(
     select(specimen({ previousState: "partial", currentState: "omitted" }))
-      .selectedCoverageIncomplete,
-    true,
+      .unmeasuredNative,
+    false,
   );
   assert.equal(
-    select(specimen({ currentState: "omitted" })).selectedCoverageIncomplete,
+    select(specimen({ currentState: "omitted" })).unmeasuredNative,
     false,
   );
   const s = specimen({ currentState: "complete" });
@@ -1001,16 +1002,8 @@ const expectedCall = occurrenceId({
       evidence.provenance.find((row) => row.id === "r1-proof")?.freshness,
       options.zero ? undefined : options.changed ? "stale" : "possiblyStale",
     );
+    // #1687: a failed refresh adds no coverageIncomplete; native measured every site.
     r.warnings = [
-      ...(options.state === "omitted"
-        ? []
-        : [
-            {
-              code: "coverageIncomplete",
-              provenanceId: null,
-              message: "refresh unavailable",
-            },
-          ]),
       ...(options.zero
         ? []
         : [

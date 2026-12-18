@@ -495,6 +495,478 @@ fn four_measured_families_retain_exact_native_identity_and_capability_authority(
 }
 
 #[test]
+fn pinned_rust_analyzer_capture_has_a_reference_inside_a_native_gap() {
+    use protobuf::Message;
+
+    const TEXT: &str =
+        include_str!("../fixtures/scip-rust-analyzer-reference-gap/workspace/src/lib.rs");
+    const DOCUMENTS: &[u8] =
+        include_bytes!("../fixtures/scip-rust-analyzer-reference-gap/documents.scip");
+    let producer = trellis::scip_admission::pinned_producer_by_id("rust-analyzer").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let physical = fs::canonicalize(root.path()).unwrap();
+    fs::create_dir(physical.join("src")).unwrap();
+    fs::write(physical.join("src/lib.rs"), TEXT).unwrap();
+    fs::write(
+        physical.join("Cargo.toml"),
+        include_str!("../fixtures/scip-rust-analyzer-reference-gap/workspace/Cargo.toml"),
+    )
+    .unwrap();
+    let mut wire = scip::types::Index {
+        metadata: Some(scip::types::Metadata {
+            tool_info: Some(scip::types::ToolInfo {
+                name: producer.name,
+                version: producer.version,
+                ..Default::default()
+            })
+            .into(),
+            project_root: format!("file://{}", physical.display()),
+            text_document_encoding: protobuf::EnumOrUnknown::from_i32(1),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    }
+    .write_to_bytes()
+    .unwrap();
+    wire.extend_from_slice(DOCUMENTS);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let capture = Capture::admit(&IndexOptions::new(physical.clone()), &cancel, &|_| {}).unwrap();
+    let inventory = admit(&capture, "rust-analyzer", "rust", &wire, &cancel);
+    let identity =
+        trellis::store::topology::WorkspaceIdentity::discover(Some(&physical), &physical).unwrap();
+    let artifact = native::from_capture(&capture, &physical, &identity.record_id, &cancel).unwrap();
+    let report = artifact
+        .capability_reports
+        .iter()
+        .find(|report| report.document.path == "src/lib.rs")
+        .unwrap();
+    let sources = [(report.document.clone(), TEXT.as_bytes().to_vec())].into();
+    let measured = MeasuredFacts::new(&artifact, &sources).unwrap();
+    let claims: Vec<_> = inventory
+        .claims
+        .iter()
+        .filter(|claim| {
+            claim.envelope.record_kind == "occurrence"
+                && claim.envelope.raw["symbol"]
+                    == "rust-analyzer cargo reference-gap 0.1.0 target()."
+        })
+        .collect();
+    assert_eq!(claims.len(), 3);
+    for (line, start, end, role, family, status) in [
+        (
+            1,
+            7,
+            13,
+            1,
+            semantic::JoinKind::DeclarationName,
+            semantic::JoinStatus::Exact,
+        ),
+        (
+            3,
+            17,
+            23,
+            0,
+            semantic::JoinKind::Reference,
+            semantic::JoinStatus::Unsupported,
+        ),
+        (
+            4,
+            4,
+            10,
+            0,
+            semantic::JoinKind::Callee,
+            semantic::JoinStatus::Exact,
+        ),
+    ] {
+        let base = TEXT
+            .split_inclusive('\n')
+            .take(line)
+            .map(str::len)
+            .sum::<usize>();
+        let span = native::Range {
+            start: base + start,
+            end: base + end,
+        };
+        assert!(claims.iter().any(|claim| {
+            claim.envelope.raw["symbolRoles"] == role
+                && trellis::semantic_import::occurrence_range(
+                    claim,
+                    TEXT.as_bytes(),
+                    producer.position_encoding,
+                )
+                .unwrap()
+                    == span
+        }));
+        if line == 3 {
+            let reference = report
+                .families
+                .iter()
+                .find(|family| family.kind == native::MeasurementKind::Reference)
+                .unwrap();
+            assert!(reference.available);
+            assert!(
+                reference
+                    .gaps
+                    .iter()
+                    .any(|gap| gap.range.start <= span.start && span.end <= gap.range.end)
+            );
+        }
+        assert_eq!(
+            measured
+                .join(&report.document, span, family)
+                .unwrap()
+                .status,
+            status
+        );
+    }
+    let joined =
+        join_inventory(&inventory, &artifact, &sources, producer.position_encoding).unwrap();
+    assert_eq!(joined.call_bindings.len(), 1);
+    assert!(joined.call_bindings[0].call_id.is_some());
+    let publication = rejoin_reference_fixture("rust-analyzer", &inventory, &artifact, &sources);
+    let [reference] = publication.1.references.as_slice() else {
+        panic!(
+            "expected the single reference inside passthrough!: {:?}",
+            publication.1
+        );
+    };
+    assert_eq!(&TEXT[reference.range.start..reference.range.end], "target");
+    assert_eq!(
+        reference.target_syntax_id,
+        artifact
+            .declarations
+            .iter()
+            .find(|d| d.name.as_deref() == Some("target"))
+            .unwrap()
+            .syntax_id
+    );
+    assert_eq!(
+        reference.owner_syntax_id.as_ref(),
+        Some(
+            &artifact
+                .declarations
+                .iter()
+                .find(|d| d.name.as_deref() == Some("caller"))
+                .unwrap()
+                .syntax_id
+        )
+    );
+    assert_eq!(reference.roles, [semantic::Role::Read]);
+    let raw = inventory
+        .lookup(
+            &reference.derived_from.provenance_id,
+            "occurrence",
+            &reference.derived_from.fact_digest,
+        )
+        .unwrap();
+    assert_eq!(
+        trellis::semantic_import::occurrence_range(
+            raw,
+            TEXT.as_bytes(),
+            producer.position_encoding
+        )
+        .unwrap(),
+        reference.range,
+    );
+    assert_eq!(publication.0.publication.call_bindings.len(), 1);
+}
+
+fn rejoin_reference_fixture(
+    producer: &str,
+    inventory: &CapturedScipInventory,
+    artifact: &native::Artifact,
+    sources: &BTreeMap<native::DocumentKey, Vec<u8>>,
+) -> (
+    trellis::semantic_import::RejoinResult,
+    semantic::ProducerReferenceEvidence,
+) {
+    let pin = trellis::scip_admission::pinned_producer_by_id(producer).unwrap();
+    let encoding = pin.position_encoding;
+    let language =
+        serde_json::from_value(json!(artifact.revision.documents[0].key.language)).unwrap();
+    let producer = semantic::Producer {
+        id: pin.name,
+        version: pin.version,
+        executable_hash: pin.executable_hash,
+        kind: semantic::SemanticKind::Semantic,
+        languages: vec![language],
+        position_encoding: if encoding == 1 {
+            semantic::PositionEncoding::Utf8
+        } else {
+            semantic::PositionEncoding::Utf16
+        },
+    };
+    let revision = &artifact.revision;
+    let doc = revision.documents[0].key.clone();
+    let basis = semantic::SemanticBasis {
+        producer_id: producer.id.clone(),
+        producer_version: producer.version.clone(),
+        producer_hash: producer.executable_hash.clone(),
+        artifact_hash: inventory.artifact_hashes[0].clone(),
+        language,
+        source_set_id: revision.source_set_id.clone(),
+        revision_id: revision.id.clone(),
+        source_manifest_hash: inventory.source_manifest_hash.clone(),
+        toolchain_hash: revision.toolchain_hash.clone(),
+        config_hash: revision.config_hash.clone(),
+        dependency_hash: revision.dependency_hash.clone(),
+        lookup_dependencies: Vec::new(),
+    };
+    trellis::semantic_import::RejoinResult::with_reference_evidence_for_tests(
+        inventory,
+        artifact,
+        sources,
+        artifact,
+        sources,
+        producer,
+        &[(doc.clone(), basis)].into(),
+        encoding,
+        &[doc].into(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn synthetic_typescript_reference_gap_uses_the_same_producer_claim_as_native_control() {
+    const TEXT: &str = "const target = 1;\nconst rendered = `${target}`;\n";
+    let line = TEXT.find('\n').unwrap() + 1;
+    let use_span = native::Range {
+        start: line + 20,
+        end: line + 26,
+    };
+    let region = native::Range {
+        start: line + 18,
+        end: line + 27,
+    };
+    let (_root, artifact, sources, inventory) = admitted_case(
+        "typescript",
+        TEXT,
+        vec![
+            (6, 12, "local 0", 1),
+            (use_span.start, use_span.end, "local 0", 0),
+        ],
+        vec![("local 0", 0, vec![])],
+    );
+    let native = rejoin_reference_fixture("scip-typescript", &inventory, &artifact, &sources);
+    assert!(native.1.references.is_empty());
+    assert!(
+        native
+            .0
+            .publication
+            .references
+            .iter()
+            .any(|r| r.range == use_span)
+    );
+    assert!(native.0.publication.call_bindings.is_empty());
+
+    let mut synthetic = artifact;
+    let doc = synthetic.revision.documents[0].key.clone();
+    let native_count = synthetic.references.len();
+    synthetic
+        .references
+        .retain(|r| !(*r.document == doc && r.range == use_span));
+    assert_eq!(synthetic.references.len() + 1, native_count);
+    assert!(!synthetic.references.iter().any(|r| {
+        *r.document == doc && region.start <= r.range.start && r.range.end <= region.end
+    }));
+    synthetic
+        .capability_reports
+        .iter_mut()
+        .find(|report| report.document == doc)
+        .unwrap()
+        .families
+        .iter_mut()
+        .find(|f| f.kind == native::MeasurementKind::Reference)
+        .unwrap()
+        .gaps
+        .push(native::MeasurementGap {
+            range: region.clone(),
+            diagnostic: "synthetic_typescript_test_gap".into(),
+        });
+
+    let recovered = rejoin_reference_fixture("scip-typescript", &inventory, &synthetic, &sources);
+    let [fact] = recovered.1.references.as_slice() else {
+        panic!("expected one producer reference: {:?}", recovered.1);
+    };
+    assert_eq!(fact.range, use_span);
+    assert_eq!(fact.roles, [semantic::Role::Read]);
+    assert!(recovered.0.publication.call_bindings.is_empty());
+    assert!(recovered.0.publication.provenance.iter().any(|proof| {
+        proof.id == fact.provenance_id && proof.derived_from.as_ref() == Some(&fact.derived_from)
+    }));
+
+    // Adjacent gaps cover every byte of the use, but neither contains the use.
+    let family = synthetic
+        .capability_reports
+        .iter_mut()
+        .find(|report| report.document == doc)
+        .unwrap()
+        .families
+        .iter_mut()
+        .find(|f| f.kind == native::MeasurementKind::Reference)
+        .unwrap();
+    family.gaps.pop().unwrap();
+    family.gaps.extend([
+        native::MeasurementGap {
+            range: native::Range {
+                start: region.start,
+                end: line + 23,
+            },
+            diagnostic: "synthetic_typescript_test_gap".into(),
+        },
+        native::MeasurementGap {
+            range: native::Range {
+                start: line + 23,
+                end: region.end,
+            },
+            diagnostic: "synthetic_typescript_test_gap".into(),
+        },
+    ]);
+    let crossing = rejoin_reference_fixture("scip-typescript", &inventory, &synthetic, &sources);
+    assert!(crossing.1.references.is_empty());
+    assert!(crossing.1.regions.is_empty());
+    assert_eq!(crossing.0.report["languages"][0]["unsupported"], 0);
+    assert_eq!(crossing.0.report["languages"][0]["skipped"], 1);
+}
+
+#[test]
+fn synthetic_typescript_reference_skips_only_block_intersected_regions() {
+    const SOURCE: &str = "const target = 1;\nconst other = 2;\nconst first = `${target}`;\nconst last = `${other}`;\n";
+    let declaration = SOURCE.find("target").unwrap();
+    let other = SOURCE.find("other").unwrap();
+    let start = SOURCE.rfind("target").unwrap();
+    let last = SOURCE.rfind("other").unwrap();
+    let use_span = native::Range {
+        start,
+        end: start + 6,
+    };
+    let unused_region = native::Range {
+        start: last - 2,
+        end: last + 6,
+    };
+    for (target_symbol, distinct_definition, import_only, expected_opaque) in [
+        ("local 1", false, false, 1),
+        ("pkg external.", false, false, 1),
+        ("local 0", true, false, 1),
+        ("local 0", false, true, 0),
+    ] {
+        let mut occurrences = vec![
+            (declaration, declaration + 6, "local 0", 1),
+            (
+                start,
+                start + 6,
+                target_symbol,
+                if import_only { 2 } else { 0 },
+            ),
+        ];
+        if distinct_definition {
+            occurrences.push((other, other + 5, "local 0", 1));
+        }
+        let (_root, mut artifact, sources, inventory) = admitted_case(
+            "typescript",
+            SOURCE,
+            occurrences,
+            vec![("local 0", 0, vec![])],
+        );
+        let affected_region = if import_only {
+            // An exact native candidate straddles the region but cannot authorize
+            // the claim's import role. It is still a located reference skip.
+            native::Range {
+                start: start + 1,
+                end: start + 7,
+            }
+        } else {
+            use_span.clone()
+        };
+        artifact
+            .references
+            .retain(|row| row.range.start != last && (import_only || row.range != use_span));
+        let family = artifact.capability_reports[0]
+            .families
+            .iter_mut()
+            .find(|family| family.kind == native::MeasurementKind::Reference)
+            .unwrap();
+        family
+            .gaps
+            .extend(
+                [affected_region, unused_region.clone()].map(|range| native::MeasurementGap {
+                    range,
+                    diagnostic: "synthetic_typescript_test_gap".into(),
+                }),
+            );
+        let (rejoin, evidence) =
+            rejoin_reference_fixture("scip-typescript", &inventory, &artifact, &sources);
+        assert!(evidence.references.is_empty(), "{target_symbol}");
+        assert_eq!(
+            evidence
+                .regions
+                .iter()
+                .map(|row| &row.range)
+                .collect::<Vec<_>>(),
+            [&unused_region]
+        );
+        assert_eq!(
+            rejoin.report["languages"][0]["unsupported"],
+            expected_opaque
+        );
+        assert_eq!(
+            rejoin.report["languages"][0]["skipped"],
+            1 - expected_opaque
+        );
+    }
+}
+
+#[test]
+fn synthetic_typescript_reference_aliases_share_one_canonical_fact() {
+    const SOURCE: &str = "const target = 1;\nconst rendered = `${target}`;\n";
+    let declaration = SOURCE.find("target").unwrap();
+    let start = SOURCE.rfind("target").unwrap();
+    let span = native::Range {
+        start,
+        end: start + 6,
+    };
+    let (_root, mut artifact, sources, inventory) = admitted_case(
+        "typescript",
+        SOURCE,
+        vec![
+            (declaration, declaration + 6, "local 0", 1),
+            (declaration, declaration + 6, "local 1", 1),
+            (start, start + 6, "local 0", 0),
+            (start, start + 6, "local 1", 0),
+        ],
+        vec![("local 0", 0, vec![]), ("local 1", 0, vec![])],
+    );
+    artifact.references.retain(|row| row.range != span);
+    artifact.capability_reports[0]
+        .families
+        .iter_mut()
+        .find(|family| family.kind == native::MeasurementKind::Reference)
+        .unwrap()
+        .gaps
+        .push(native::MeasurementGap {
+            range: span.clone(),
+            diagnostic: "synthetic_typescript_test_gap".into(),
+        });
+    let (rejoin, evidence) =
+        rejoin_reference_fixture("scip-typescript", &inventory, &artifact, &sources);
+    let [row] = evidence.references.as_slice() else {
+        panic!("both claims must name one fact: {:?}", evidence.references);
+    };
+    let expected = inventory
+        .claims
+        .iter()
+        .filter(|row| row.envelope.raw["symbolRoles"] == 0)
+        .min_by_key(|row| (&row.fact_digest, &row.captured_proof_id))
+        .unwrap();
+    assert_eq!(row.range, span);
+    assert_eq!(row.derived_from.fact_digest, expected.fact_digest);
+    assert_eq!(row.derived_from.provenance_id, expected.captured_proof_id);
+    assert_eq!(rejoin.report["languages"][0]["matched"], 4);
+    assert_eq!(rejoin.report["languages"][0]["unsupported"], 0);
+}
+
+#[test]
 fn duplicate_and_conflicting_authenticated_claims_preserve_raw_proofs() {
     let (_root, native, sources, inventory) = fixture();
     let original = inventory
@@ -594,6 +1066,7 @@ fn admitted_case_with_calls(
     let (path, producer_name, encoding) = match language {
         "java" => ("src/A.java", "scip-java", 2),
         "javascript" => ("src/A.js", "scip-typescript", 2),
+        "typescript" => ("src/A.ts", "scip-typescript", 2),
         // Pyrefly counts Unicode scalar values (#1506).
         "python" => ("src/A.py", "pyrefly", 3),
         "rust" => ("src/A.rs", "rust-analyzer", 1),

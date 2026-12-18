@@ -225,7 +225,12 @@ fn unit() {}
             "flags external={external} tests={tests}"
         );
         assert_eq!(result.omitted.filtered, omitted);
-        assert!(result.partial); // Either filtering or the returned external boundary.
+        // Filtering omissions make it partial; #1687: a returned external boundary does not.
+        assert_eq!(
+            result.partial,
+            omitted > 0,
+            "external={external} tests={tests}"
+        );
         assert!(!result.truncated);
         assert_eq!(
             result

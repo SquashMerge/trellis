@@ -1,6 +1,7 @@
 //! View-time, source-witnessed module references. Structural mappings are not bindings.
 use crate::model::IndexPin;
 use crate::native_evidence::{Declaration, DeclarationRole, DocumentKey};
+use crate::store::mcp_read::McpProducerReference;
 use crate::syntax_bounds::{self, DEPTH, VISITS};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -15,6 +16,7 @@ mod canonical;
 mod cargo_workspace;
 mod catalog_digest;
 mod charge_plan;
+pub(crate) mod completeness;
 pub(crate) mod declaration_owners;
 use declaration_owners::{Attribution, OwnerCounts};
 pub mod external;
@@ -85,6 +87,9 @@ pub struct Projection {
     pub(crate) paths: BTreeMap<(bool, usize, usize), EdgePaths>,
     /// The path selections `paths` answers, sorted and distinct.
     pub(crate) path_selections: Vec<PathSelection>,
+    /// #1688: the answer's sites, partitioned once before sampling, and the documents whose
+    /// uncovered source could hold another site of it. Never serialized here.
+    pub(crate) scope: completeness::Scope,
 }
 
 /// Each Rust document's proved crate and what that crate's own manifest binds (#1274): how
@@ -363,6 +368,8 @@ struct SourceReferences {
     /// below this file, from each glob site's structural resolution: never the names a
     /// glob passes on, which a lookup reads from the source module on demand.
     globs: BTreeMap<String, ModuleGlobs>,
+    /// #1688: what proves each recorded site, in ordinal order, before sampling.
+    proofs: Vec<completeness::SiteProof>,
 }
 #[cfg(all(test, feature = "test-support"))]
 impl ReferenceBase {
@@ -389,6 +396,7 @@ impl SourceReferences {
     /// most edges sample one site in a list that grew to four.
     fn shrink_to_fit(&mut self) {
         self.unresolved.shrink_to_fit();
+        self.proofs.shrink_to_fit();
         for edge in self.edges.values_mut() {
             edge.calls.shrink_to_fit();
             edge.others.shrink_to_fit();
@@ -598,12 +606,12 @@ pub(crate) struct RawSite {
     #[serde(skip)]
     attributed: Option<(usize, usize)>,
 }
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Target {
     Native(usize),
     External(external::ExternalIdentity),
 }
-#[derive(Default)]
+#[derive(Default, Hash)]
 struct SiteResolution {
     targets: BTreeSet<Target>,
     proof: BTreeSet<usize>,
@@ -619,12 +627,14 @@ struct SiteResolution {
 /// A Rust module's `pub` or `pub(crate)` glob import (#1717), as its own site's resolution
 /// proved it: the module's key below its file (`""`, or `inline` inside inline modules),
 /// the names that module binds without a declaration of its own, and the glob's source.
+#[derive(Hash)]
 struct GlobSite {
     suffix: String,
     named: BTreeSet<String>,
     resolution: GlobResolution<(usize, String)>,
 }
 /// What a glob's path names (#1717).
+#[derive(Hash)]
 enum GlobResolution<T> {
     /// Its source modules, all in the importing crate: one, or one per `cfg` variant.
     Modules(BTreeSet<T>),
@@ -651,12 +661,14 @@ pub(crate) enum GlobSource {
 /// A Rust module's named `pub` or `pub(crate)` import (#1712), as its own site's resolution
 /// proved it: the key it spells below its file (`B`, or `inline::B` inside inline modules)
 /// and what that binds.
+#[derive(Hash)]
 struct ReexportSite {
     suffix: String,
     /// The import's range, when it renames (`as C`): its alias is a declaration too.
     alias: Option<(usize, usize)>,
     resolution: ReexportResolution,
 }
+#[derive(Hash)]
 enum ReexportResolution {
     /// Every declaration the import binds, in either namespace, by document and syntax ID,
     /// all in the importing crate.
@@ -834,6 +846,93 @@ struct Sources<'a> {
     test_features: &'a [String],
 }
 
+/// The opt-in display projection never feeds rules, calls, or a shared architecture core.
+pub(crate) struct DisplaySelection<'a> {
+    pub paths: &'a [String],
+    pub prefix: Option<&'a str>,
+    pub files: Option<&'a BTreeSet<String>>,
+    pub destinations: Option<&'a BTreeSet<String>>,
+    pub test_features: &'a [String],
+    pub sample_limit: usize,
+    pub checkout_partial_files: bool,
+    /// #1688: whether the read adds `completeness`, which probes the index. MCP answers do;
+    /// the CLI keeps its own contract.
+    pub completeness: bool,
+}
+
+impl<'a> DisplaySelection<'a> {
+    fn sources(&self) -> Sources<'_> {
+        Sources {
+            paths: self.paths,
+            prefix: self.prefix,
+            files: self.files,
+            test_features: self.test_features,
+        }
+    }
+
+    /// The exact source and destination paths this selection admits, for the store to
+    /// filter on before it decodes a row (#1743). Globs and the prefix stay in
+    /// [`Self::source_filter`].
+    pub(crate) fn reference_paths(&self) -> crate::store::mcp_read::ReferencePaths<'a> {
+        crate::store::mcp_read::ReferencePaths {
+            sources: self.files,
+            destinations: self.destinations,
+        }
+    }
+
+    pub(crate) fn source_filter<F: FnMut() -> Result<()>>(
+        &self,
+        check: &mut F,
+    ) -> Result<impl Fn(&DocumentKey, &DocumentKey) -> bool + use<'a, F>> {
+        let globs = path_globs(self.paths, check)?;
+        let sources = Sources {
+            paths: self.paths,
+            prefix: self.prefix,
+            files: self.files,
+            test_features: self.test_features,
+        };
+        let destinations = self.destinations;
+        Ok(move |source: &DocumentKey, target: &DocumentKey| {
+            sources.selects(&globs, &source.path)
+                && destinations.is_none_or(|paths| paths.contains(&target.path))
+        })
+    }
+}
+
+pub(crate) fn project_display(
+    snapshot: &Snapshot,
+    selection: &DisplaySelection<'_>,
+    rows: Vec<McpProducerReference>,
+    check: &mut (impl FnMut() -> Result<()> + Send),
+) -> Result<Projection> {
+    let request = parallel_check::RequestCheck::new(check);
+    let workers = crate::parallel::default_workers().clamp(1, crate::parallel::MAX_WORKERS);
+    let result = resolve(
+        snapshot,
+        selection.sources(),
+        MAX_SAMPLE_LIMIT,
+        workers,
+        &request,
+    );
+    let base = request.result(result)?;
+    let documents: BTreeMap<_, _> = snapshot
+        .documents
+        .iter()
+        .map(|doc| (&doc.key, doc))
+        .collect();
+    base.select_display(
+        selection,
+        rows,
+        |key| {
+            documents
+                .get(key)
+                .copied()
+                .context("store_unavailable: reference display document absent")
+        },
+        check,
+    )
+}
+
 impl Sources<'_> {
     fn all() -> Self {
         Sources {
@@ -917,7 +1016,7 @@ pub fn set_site_limit_for_tests(limit: usize) -> SiteLimitGuardForTests {
     }
 }
 
-fn site_limit() -> usize {
+pub(crate) fn site_limit() -> usize {
     #[cfg(feature = "test-support")]
     return TEST_SITE_LIMIT.get();
     #[cfg(not(feature = "test-support"))]
@@ -2001,12 +2100,14 @@ fn file_references<'a>(
         semantic: 0,
         reexports: BTreeMap::new(),
         globs: BTreeMap::new(),
+        proofs: Vec::new(),
     };
     let mut source_packages = SourcePackageDescriptors::new();
     // Whether a site carries semantic metadata, which a later core rebases (#1310).
     let mut materialized = false;
     // The target syntax IDs of this source's call facts (#1266), each allocated once.
     let mut interned: BTreeMap<String, Arc<str>> = BTreeMap::new();
+    let mut resolutions = incremental::ResolutionDigest::default();
     for (
         ordinal,
         PreparedSite {
@@ -2038,6 +2139,7 @@ fn file_references<'a>(
             locate,
             check,
         )?;
+        resolutions.site(&charged);
         incremental::resolution_endpoints(&mut endpoints, &charged);
         charge.glob = charged.glob.take();
         plan.push(read, charge)?;
@@ -2055,6 +2157,10 @@ fn file_references<'a>(
         {
             record_glob(&mut found, glob, docs, check)?;
         }
+        // #1688: whether the structural resolution alone proves the same link, a fallback
+        // when the semantic proof is not fresh.
+        let structural_proof =
+            completeness::structural_proves(charged.semantic.as_ref(), charged.structural.as_ref());
         let Some((resolution, semantic)) = charged.effective(source) else {
             continue;
         };
@@ -2107,6 +2213,7 @@ fn file_references<'a>(
             &mut found,
             site,
             resolution,
+            structural_proof,
             sample_limit,
             &mut catalogs.rust_execution.work,
             check,
@@ -2130,6 +2237,7 @@ fn file_references<'a>(
                 .map(u32::try_from)
                 .collect::<std::result::Result<_, _>>()?,
             eligibility,
+            resolutions: resolutions.finish(),
         },
     })
 }
@@ -2323,10 +2431,12 @@ fn apply_semantic(site: &mut Site, anchor: &SemanticAnchor) {
 /// One resolved site into its source's tallies: coverage by role and gates, the proof, and
 /// per target the edge counts and a sample while the edge has room; an unresolved site is
 /// kept with its reason.
+#[allow(clippy::too_many_arguments)]
 fn record_site(
     found: &mut SourceReferences,
     site: Site,
     resolution: SiteResolution,
+    structural_proof: bool,
     sample_limit: usize,
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
@@ -2336,6 +2446,12 @@ fn record_site(
     let bound = site.mapping == "semantic";
     let semantic = bound && resolution.residual.is_none();
     let mapped = !resolution.targets.is_empty();
+    found.proofs.push(completeness::SiteProof::of(
+        &site,
+        mapped,
+        resolution.residual.is_some(),
+        structural_proof,
+    )?);
     let covered = found
         .coverage
         .entry((test, site.gates.clone()))
@@ -2457,6 +2573,151 @@ fn drop_trees(trees: Vec<Tree>, workers: usize) {
 }
 
 impl ReferenceBase {
+    /// Append admitted occurrences to the already resolved sites. They never enter the
+    /// structural anchor matcher or call classifier. Copy only the sources with new sites.
+    pub(crate) fn select_display<D: std::borrow::Borrow<DocumentInput> + Sync>(
+        &self,
+        selection: &DisplaySelection<'_>,
+        rows: Vec<McpProducerReference>,
+        mut document: impl FnMut(&DocumentKey) -> Result<D>,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<Projection> {
+        let mut display = BTreeMap::new();
+        if !rows.is_empty() {
+            ensure!(
+                rows.len() <= site_limit(),
+                "bounded_work: reference site count"
+            );
+            let mut identities = BTreeMap::new();
+            for (index, identity) in self.identities.iter().enumerate() {
+                check()?;
+                identities.insert(
+                    (
+                        identity.source_set_id.as_str(),
+                        identity.language.as_str(),
+                        identity.path.as_str(),
+                    ),
+                    index,
+                );
+            }
+            let index = |key: &DocumentKey| {
+                identities
+                    .get(&(
+                        key.source_set_id.as_str(),
+                        key.language.as_str(),
+                        key.path.as_str(),
+                    ))
+                    .copied()
+                    .context("store_unavailable: reference display identity absent")
+            };
+            let mut native = BTreeMap::new();
+            let mut bytes = 0usize;
+            for row in &rows {
+                for key in [&row.fact.document, &row.fact.target_document] {
+                    check()?;
+                    if let std::collections::btree_map::Entry::Vacant(entry) = native.entry(key) {
+                        let doc = document(key)?;
+                        let length = doc.borrow().file.text.len();
+                        bytes = bytes.saturating_add(length);
+                        ensure!(
+                            bytes <= TOTAL_BYTES,
+                            "bounded_work: reference display source bytes"
+                        );
+                        entry.insert(doc);
+                    }
+                }
+            }
+            let declarations: BTreeMap<_, _> = native
+                .iter()
+                .map(|(&key, doc)| (key, TargetDocument::new(doc.borrow())))
+                .collect();
+            let mut work = Work::new(work::reference_limit(native.len(), bytes));
+            // Each source document's syntax and lookup keys are pure per-document work, so
+            // prepare them on the reference workers before the sequential merge (#1743).
+            let mut order = Vec::new();
+            let mut seen = BTreeSet::new();
+            for row in &rows {
+                check()?;
+                if seen.insert(&row.fact.document) {
+                    order.push(&row.fact.document);
+                }
+            }
+            let mut prepared: BTreeMap<_, _> = {
+                let request = parallel_check::RequestCheck::new(check);
+                let workers = crate::parallel::default_workers();
+                let result = map_all(&order, workers, &request, |&key| {
+                    let check = &mut request.worker();
+                    let doc = native[key].borrow();
+                    let tree = if doc.key.language == "rust" {
+                        Some(syntax(doc, false, check)?.0)
+                    } else {
+                        None
+                    };
+                    Ok((tree, callers::lookup_keys(doc, check)?))
+                });
+                order.iter().copied().zip(request.result(result)?).collect()
+            };
+            let mut sources = BTreeMap::new();
+            for row in rows.iter() {
+                owner_step(&mut work, check)?;
+                let source = index(&row.fact.document)?;
+                let target = index(&row.fact.target_document)?;
+                let doc = native[&row.fact.document].borrow();
+                let (tree, keys, ordinal) = match sources.entry(source) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let base = self.sources[source]
+                            .as_deref()
+                            .context("store_unavailable: reference display source absent")?;
+                        // #1688: after every recorded site, not only those with a native
+                        // target, so no display site shares an external or unresolved
+                        // site's ordinal.
+                        let ordinal = completeness::next_ordinal(base);
+                        display.insert(source, base.clone());
+                        let (tree, keys) = prepared
+                            .remove(&row.fact.document)
+                            .context("store_unavailable: reference display source unprepared")?;
+                        entry.insert((tree, keys, ordinal))
+                    }
+                };
+                let site = producer_site(
+                    doc,
+                    &declarations[&doc.key],
+                    tree.as_ref(),
+                    keys,
+                    &declarations[&row.fact.target_document],
+                    row,
+                    *ordinal,
+                    &mut work,
+                    check,
+                )?;
+                *ordinal += 1;
+                let found = display.get_mut(&source).expect("display source");
+                record_site(
+                    found,
+                    site,
+                    SiteResolution {
+                        targets: BTreeSet::from([Target::Native(target)]),
+                        ..Default::default()
+                    },
+                    false,
+                    self.sample_limit,
+                    &mut work,
+                    check,
+                )?;
+            }
+        }
+        self.select_direction(
+            selection.sources(),
+            selection.sample_limit,
+            SiteRules::default(),
+            selection.destinations,
+            selection.checkout_partial_files,
+            &display,
+            check,
+        )
+    }
+
     /// The references of the sources `paths` selects, with at most `sample_limit` sites per
     /// edge: what `project` returns for the same arguments.
     pub fn select(
@@ -2536,7 +2797,15 @@ impl ReferenceBase {
         rules: SiteRules<'_>,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Projection> {
-        self.select_direction(sources, sample_limit, rules, None, false, check)
+        self.select_direction(
+            sources,
+            sample_limit,
+            rules,
+            None,
+            false,
+            &BTreeMap::new(),
+            check,
+        )
     }
 
     pub(crate) fn select_files(
@@ -2558,6 +2827,7 @@ impl ReferenceBase {
             rules,
             None,
             true,
+            &BTreeMap::new(),
             check,
         )
     }
@@ -2581,10 +2851,12 @@ impl ReferenceBase {
             SiteRules::default(),
             Some(destinations),
             true,
+            &BTreeMap::new(),
             check,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn select_direction(
         &self,
         sources: Sources<'_>,
@@ -2592,6 +2864,7 @@ impl ReferenceBase {
         rules: SiteRules<'_>,
         destinations: Option<&BTreeSet<String>>,
         checkout_partial_files: bool,
+        display: &BTreeMap<usize, SourceReferences>,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Projection> {
         let classifier = rules.calls;
@@ -2631,13 +2904,23 @@ impl ReferenceBase {
         let mut owners = BTreeMap::new();
         let mut unresolved_owners = [OwnerCounts::default(), OwnerCounts::default()];
         let (mut scanned, mut mapped, mut semantic_sites) = (0usize, 0usize, 0usize);
-        for (source, found) in self.sources.iter().enumerate() {
+        // #1688: an inbound relation into no destination is empty.
+        let applicable = destinations.is_none_or(|members| !members.is_empty());
+        let mut scope = completeness::Scope::default();
+        for (source, native) in self.sources.iter().enumerate() {
             check()?;
-            let Some(found) = found else { continue };
             let path = &identities[source].path;
             if !sources.selects(&globs, path) {
                 continue;
             }
+            // #1688: every selected document is searched, read or not: a source capture
+            // admitted without its text (#576) has no site rows, and is still a gap.
+            if applicable {
+                scope.document(&identities[source]);
+            }
+            let Some(found) = display.get(&source).or(native.as_deref()) else {
+                continue;
+            };
             let grouped = rules.group_path == Some(path.as_str());
             let selected_sites: BTreeMap<u32, (bool, bool)> = if destinations.is_some() {
                 let mut sites = BTreeMap::new();
@@ -2654,6 +2937,13 @@ impl ReferenceBase {
             } else {
                 BTreeMap::new()
             };
+            if applicable {
+                scope.add(
+                    found,
+                    |ordinal| destinations.is_none() || selected_sites.contains_key(&ordinal),
+                    check,
+                )?;
+            }
             if destinations.is_some() && selected_sites.is_empty() {
                 continue;
             }
@@ -2691,7 +2981,23 @@ impl ReferenceBase {
                     unresolved_owners[usize::from(*test || gated(gates))].merge(counts);
                 }
             }
-            for (identity, package) in self.external_packages.selected(source, &found.packages) {
+            // Incoming package descriptors belong to the legacy source membership, not
+            // to sources admitted only by a display-side internal relationship.
+            let mut legacy_member = destinations.is_none() || !display.contains_key(&source);
+            if !legacy_member && let Some(native) = native {
+                for ((target, _, _), edge) in &native.edges {
+                    check()?;
+                    if target_selected(target) && !edge.membership.is_empty() {
+                        legacy_member = true;
+                        break;
+                    }
+                }
+            }
+            let packages = legacy_member.then_some(&found.packages);
+            for (identity, package) in packages
+                .into_iter()
+                .flat_map(|packages| self.external_packages.selected(source, packages))
+            {
                 match external_packages.get_mut(identity) {
                     Some(existing) if existing.evidence != package.evidence => {
                         existing.evidence.extend(package.evidence.iter().cloned());
@@ -2881,8 +3187,147 @@ impl ReferenceBase {
             rust_crates: self.rust_crates.clone(),
             paths: path_matches,
             path_selections: rules.paths.to_vec(),
+            scope,
         })
     }
+}
+
+pub(crate) const RECOVERED_DISPLAY_SITE: &str = "_recoveredDisplaySite";
+
+thread_local! {
+    static MARK_RECOVERED_DISPLAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Explore's synchronous display read needs to distinguish recovered sites before
+/// compacting them. Standalone display and shared rule reads never request the marker.
+pub(crate) fn mark_recovered_display_sites<T>(read: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MARK_RECOVERED_DISPLAY.set(self.0);
+        }
+    }
+    let _restore = Restore(MARK_RECOVERED_DISPLAY.replace(true));
+    read()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn producer_site(
+    doc: &DocumentInput,
+    source: &TargetDocument<'_>,
+    tree: Option<&Tree>,
+    keys: &BTreeMap<String, String>,
+    target: &TargetDocument<'_>,
+    row: &McpProducerReference,
+    ordinal: usize,
+    work: &mut Work,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Site> {
+    let fact = &row.fact;
+    let decl = target
+        .by_sid
+        .get(fact.target_syntax_id.as_str())
+        .context("store_unavailable: reference display target absent")?;
+    let owner = fact
+        .owner_syntax_id
+        .as_deref()
+        .map(|id| {
+            source
+                .by_sid
+                .get(id)
+                .context("store_unavailable: reference display owner absent")
+        })
+        .transpose()?;
+    let (start, end) = (fact.range.start, fact.range.end);
+    let spelling = doc
+        .file
+        .text
+        .get(start..end)
+        .context("store_unavailable: reference display span")?;
+    let mut role = owner.map(|d| match d.role {
+        DeclarationRole::Test => "test",
+        DeclarationRole::Production => "production",
+    });
+    let mut gates = Vec::new();
+    if role != Some("test")
+        && let Some(tree) = tree
+    {
+        let marks = rust::site_marks(doc, tree, start, end, work, check)?;
+        if marks.test {
+            role = Some("test");
+        } else {
+            gates = marks.features;
+        }
+    }
+    let mut fields = BTreeMap::new();
+    let freshness = serde_json::to_value(row.provenance.freshness)?;
+    crate::architecture_inputs::set_freshness_fields(
+        &mut fields,
+        freshness.as_str().expect("freshness enum"),
+        row.projection.as_ref(),
+    )?;
+    let mut metadata = SemanticMetadata::default();
+    for (key, value) in fields {
+        metadata.insert(key, value);
+    }
+    metadata.insert(
+        "historicalContentHash".into(),
+        json!(row.provenance.content_hash),
+    );
+    metadata.insert("basis".into(), json!(row.provenance.basis));
+    metadata.insert("derivedFrom".into(), json!(row.provenance.derived_from));
+    metadata.insert("evidenceKind".into(), json!(row.provenance.evidence_kind));
+    if MARK_RECOVERED_DISPLAY.get() {
+        metadata.insert(
+            RECOVERED_DISPLAY_SITE.into(),
+            json!({
+                "producerId":row.provenance.producer_id,
+                "document":row.provenance.document,
+                "revisionId":row.provenance.revision_id,
+            }),
+        );
+    }
+    if let Some(origin) = row.origin {
+        metadata.insert("origin".into(), json!(origin));
+    }
+    Ok(Site {
+        owner_syntax_id: fact.owner_syntax_id.clone(),
+        role,
+        range: fact.range.clone(),
+        lines: Some(lines_of(&source.newlines, start, end)),
+        relation_kind: if fact.roles.contains(&crate::semantic_records::Role::Type) {
+            RelationKind::Type
+        } else {
+            RelationKind::Reference
+        },
+        spelling: spelling.to_owned(),
+        call_id: None,
+        caller: None,
+        caller_reason: Some("syntax_only"),
+        owner: owner.map(|d| SiteOwner {
+            syntax_id: d.syntax_id.clone(),
+            name: (d.kind != "module").then(|| d.name.clone()).flatten(),
+            stable_lookup_key: keys.get(&d.syntax_id).cloned(),
+        }),
+        target: Some(ReferenceTarget {
+            syntax_id: decl.syntax_id.clone(),
+            display_key: display_key(decl),
+            document: (*decl.document).clone(),
+            lines: lines_of(&target.newlines, decl.range.start, decl.range.end),
+        }),
+        target_reason: None,
+        mapping: "semantic",
+        provenance_id: Some(row.provenance.id.clone()),
+        semantic_metadata: metadata,
+        gates,
+        ordinal,
+        owner_index: None,
+        anonymous: false,
+        target_declaration: None,
+        item: None,
+        // Display-only: a grouped explanation (#1703) never reads producer sites.
+        attribution: Attribution::default(),
+    })
 }
 
 const STRUCTURAL_LIMITATION: &str = "Structural file conventions are not compiler, package, type or call resolution; missing sites do not prove absence.";
@@ -3338,7 +3783,7 @@ fn prepare_file(
         let mut anchor: Option<usize> = None;
         let mut invocation: Option<usize> = None;
         let mut historical_anchor: Option<usize> = None;
-        let bound_end = underscore_import_path_end(doc, tree, &item).unwrap_or(item.end);
+        let bound_end = unnamed_import_path_end(doc, tree, &item).unwrap_or(item.end);
         for (_, indexes) in anchors_by_start.range(item.start..item.end) {
             for &index in indexes {
                 owner_step(&mut work, check)?;
@@ -3419,24 +3864,38 @@ fn prepare_file(
     })
 }
 
-/// Where the path of a Rust `path as _` import site ends (#1493). The import binds no name,
-/// and no producer names its `_`: the site is bound by the anchor of the item it brings into
-/// scope, which ends where the path does. `None` for any other site.
-fn underscore_import_path_end(doc: &DocumentInput, tree: &Tree, site: &RawSite) -> Option<usize> {
+/// Where the path of a Rust import site that names no item of its own ends (#1493, #1741).
+/// A `path as _` import binds no name, and a `path::*` glob none of its path's, at the top of
+/// a `use` or as a leaf of a use-tree group alike; no producer names the `_` or the `*`. The
+/// site is bound by the anchor where its path ends: the item `as _` brings into scope, or the
+/// module the glob reads. `None` for any other site, a glob with no path of its own included.
+fn unnamed_import_path_end(doc: &DocumentInput, tree: &Tree, site: &RawSite) -> Option<usize> {
     if site.kind != "import" || doc.key.language != "rust" {
         return None;
     }
     let node = tree
         .root_node()
         .descendant_for_byte_range(site.start, site.end)?;
-    if node.kind() != "use_as_clause" || node.byte_range() != (site.start..site.end) {
+    if node.byte_range() != (site.start..site.end) {
         return None;
     }
-    let alias = node.child_by_field_name("alias")?;
-    if doc.file.text.get(alias.byte_range()) != Some("_") {
-        return None;
+    match node.kind() {
+        "use_as_clause" => {
+            let alias = node.child_by_field_name("alias")?;
+            if doc.file.text.get(alias.byte_range()) != Some("_") {
+                return None;
+            }
+            node.child_by_field_name("path").map(|path| path.end_byte())
+        }
+        "use_wildcard" => {
+            let mut cursor = node.walk();
+            let path = node
+                .named_children(&mut cursor)
+                .find(|child| !child.is_extra())?;
+            Some(path.end_byte())
+        }
+        _ => None,
     }
-    node.child_by_field_name("path").map(|path| path.end_byte())
 }
 
 fn map_batch<T: Sync, R: Send>(
@@ -3818,6 +4277,89 @@ mod nested_workspace_tests;
 #[cfg(test)]
 mod read_pins_tests;
 
+#[cfg(all(test, feature = "test-support"))]
+#[test]
+fn producer_display_keeps_overlapping_structural_residuals_and_test_membership() {
+    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+    let fixture = ReferenceFixture::split();
+    let response = fixture.store.evidence_response().unwrap();
+    let mut snapshot = response
+        .architecture_snapshot(Some(fixture.pin), &mut || Ok(()))
+        .unwrap();
+    let selection = DisplaySelection {
+        paths: &[],
+        prefix: None,
+        files: None,
+        destinations: None,
+        test_features: &[],
+        sample_limit: 5,
+        checkout_partial_files: false,
+        completeness: false,
+    };
+    let rows = response
+        .architecture_producer_references(fixture.pin, Default::default(), |_, _| true, &mut || {
+            Ok(())
+        })
+        .unwrap();
+    let [row] = rows.as_slice() else {
+        panic!("expected the fixture's selected reference")
+    };
+    let owner = snapshot
+        .documents
+        .iter_mut()
+        .find(|doc| doc.key == row.fact.document)
+        .unwrap()
+        .declarations
+        .iter_mut()
+        .find(|decl| Some(&decl.syntax_id) == row.fact.owner_syntax_id.as_ref())
+        .unwrap();
+    owner.role = DeclarationRole::Test;
+    let baseline = project_display(&snapshot, &selection, vec![], &mut || Ok(()))
+        .unwrap()
+        .data;
+    let residual = baseline["unresolved"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["site"]["spelling"]
+                .as_str()
+                .is_some_and(|s| s.contains("Something"))
+        })
+        .expect("the independent structural residual");
+    // At the display boundary, put a producer site on the same bytes as that
+    // structural residual. It has no proved declaration owner at this span.
+    let mut overlapping = row.clone();
+    overlapping.fact.range = serde_json::from_value(residual["site"]["range"].clone()).unwrap();
+    overlapping.fact.owner_syntax_id = None;
+    let display = project_display(
+        &snapshot,
+        &selection,
+        vec![row.clone(), overlapping],
+        &mut || Ok(()),
+    )
+    .unwrap()
+    .data;
+    assert_eq!(display["unresolved"], baseline["unresolved"]);
+    let target_sites = |field: &str| {
+        display[field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|edge| edge["sites"].as_array().unwrap())
+            .filter(|site| site["target"]["syntaxId"] == fixture.target.syntax_id)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let production = target_sites("production");
+    let tests = target_sites("tests");
+    assert_eq!(production.len(), 1);
+    assert_eq!(production[0]["range"], residual["site"]["range"]);
+    assert_eq!(tests.len(), 1);
+    assert_eq!(tests[0]["role"], "test");
+    assert_eq!(tests[0]["range"], json!(row.fact.range));
+}
+
 #[test]
 fn explore_context_source_direction_deduplicates_unsampled_membership() {
     let snapshot = parallel_tests::snapshot_of(&[
@@ -3872,6 +4414,7 @@ fn explore_context_source_direction_deduplicates_unsampled_membership() {
                 residual: (ordinal == 60).then_some("retained residual"),
                 ..SiteResolution::default()
             },
+            false,
             1,
             &mut work,
             &mut || Ok(()),

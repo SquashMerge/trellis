@@ -176,3 +176,12 @@ Semantic captures (scip-typescript 0.4.0 covers JavaScript and TypeScript),
 scenario annotations, rooted answers and the full floors await the final corpus
 change, which sets `profile:"corpus"`. Never use `-infer-tsconfig` for that capture;
 preserve the explicit project configuration and hashes.
+
+## Producer-reference admission control (#1684)
+
+The template-literal use in `synthetic_typescript_reference_gap_uses_the_same_producer_claim_as_native_control`
+is measured by the unmodified native extractor. The second variant removes the
+measured reference from a test-only copy of the same-version snapshot before
+recording a `reference` capability gap. Both variants use the same ordinary
+scip-typescript-form claim. This is not a TypeScript extraction gap or a producer
+capture, and it does not change the normalized corpus.

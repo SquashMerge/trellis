@@ -71,6 +71,7 @@ fn fixture(calls: usize, has_more: bool, diagnostic: usize) -> McpIncomingWithLi
         points_elsewhere_unproven: 0,
         unmeasured: Default::default(),
         before: None,
+        end: None,
     }
 }
 fn project(result: McpIncomingWithLines, modern: bool) -> Option<Value> {
@@ -91,8 +92,13 @@ fn incoming_empty_and_required_item_closed_shape() {
     for modern in [false, true] {
         let empty = project(fixture(0, false, 0), modern).unwrap();
         let data = &empty["data"];
-        // #1700 adds the page.
-        assert_eq!(data.as_object().unwrap().len(), 14);
+        // #1700 adds the page; #1684 the reference sample and its coverage.
+        assert_eq!(data.as_object().unwrap().len(), 16);
+        assert_eq!(
+            data["references"],
+            json!({"total":0,"omitted":0,"items":[],"provenance":[]})
+        );
+        assert_eq!(data["referenceCoverage"], json!({"gapDocuments":0}));
         assert_eq!(data["page"], json!({"offset":0,"nextOffset":null}));
         assert!(data.get("stableLookupKey").is_some_and(Value::is_null));
         assert_eq!(data["semanticBases"], json!([]));
@@ -250,12 +256,16 @@ fn incoming_exact_wire_budget_and_first_item_refusal() {
         assert!(fits(low));
         assert!(!fits(high));
         let exact = project(fixture(0, false, low), modern).unwrap();
-        let frame = json!({"jsonrpc":"2.0","id":1,
-            "result":crate::mcp::tools::result("trellis_incoming_calls",exact,modern)});
-        assert_eq!(
-            serde_json::to_vec(&frame).unwrap().len() + 1,
-            crate::mcp::wire::RESPONSE_BYTES
-        );
+        let bytes = |envelope| {
+            let frame = json!({"jsonrpc":"2.0","id":1,
+                "result":crate::mcp::tools::result("trellis_incoming_calls",envelope,modern)});
+            serde_json::to_vec(&frame).unwrap().len()
+        };
+        // #1684: the fit reserves the reference sidecar at worst-case counters, so the
+        // emitted frame is that much smaller than the cap.
+        let reserved = super::test_support::with_reserved_references(exact.clone());
+        assert_eq!(bytes(reserved) + 1, crate::mcp::wire::RESPONSE_BYTES);
+        assert!(bytes(exact) < crate::mcp::wire::RESPONSE_BYTES);
         assert!(project(fixture(1, false, low), modern).is_none());
         let mut result = fixture(1, false, 0);
         result.calls[0].callee_text = "x".repeat(crate::mcp::wire::RESPONSE_BYTES);

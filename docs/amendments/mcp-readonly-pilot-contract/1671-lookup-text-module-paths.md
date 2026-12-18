@@ -33,6 +33,8 @@ empty candidate list adds nothing. This applies to every tool whose failure carr
 these fields; at this writing only `trellis_explore` does. `structuredContent` is
 unchanged, and the text is still not a result to decode.
 
+*Amended by [#1702: labelled lookup candidates](1702-labelled-lookup-candidates.md#failure-text): candidates carry a `label`, within the same bound, and the classic lookup-key tools' failures now carry candidates too.*
+
 ## Rust module paths
 
 A symbol target that is a crate-relative Rust module path also names the stable lookup
@@ -76,6 +78,8 @@ needs the core, so an explicit `kind:"symbol"` with a module-path literal captur
 configuration strictly and waits for the core as an unrestricted lookup does.
 
 *Proposed amendment [#1712: Explore follows Rust `pub use` re-exports](1712-follow-rust-reexports.md#re-exports) follows a module's named `pub` and `pub(crate)` re-exports as the final segment, through the references core's bounded chains.*
+
+*Amended by [#1702: labelled lookup candidates](1702-labelled-lookup-candidates.md#re-exported-module-paths): a re-exported path that still returns `not_found` (one that neither #1712 nor #1717 follows) has its suggestion labelled with the defining key; #1712 and #1717 lookup and cardinality are unchanged.*
 
 ## Caller lookup keys
 

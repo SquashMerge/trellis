@@ -1,6 +1,84 @@
 use super::test_support::{pending_tiers, rust_semantic};
 use super::*;
 
+#[test]
+#[cfg(feature = "test-support")]
+fn producer_reference_sample_keeps_only_the_fitting_prefix_and_its_proofs() {
+    use crate::graph_query::GraphDirection;
+    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+
+    let fixture = ReferenceFixture::new();
+    let mut relation = fixture.relation(
+        fixture.pin,
+        GraphDirection::Callees,
+        &[&fixture.caller],
+        &Default::default(),
+    );
+    let original = relation.groups[0][0].clone();
+    // A second proof would require another large dependency in the proof table.
+    let mut other = original.clone();
+    other.fact.provenance_id.push_str("-second");
+    other.provenance.id.clone_from(&other.fact.provenance_id);
+    other.provenance.basis.as_mut().unwrap().lookup_dependencies =
+        vec!["x".repeat(super::super::wire::RESPONSE_BYTES)];
+    relation.groups[0].push(other);
+    relation.totals[0] += 1;
+    let native = json!([{"callId":"native"}]);
+    let envelope = with_references(
+        "trellis_outgoing_calls",
+        json!({"requestId":1,"truncated":false,"data":{"calls":native}}),
+        true,
+        &relation,
+        None,
+    )
+    .unwrap();
+    let data = &envelope["data"];
+    assert_eq!(data["calls"], native);
+    let references = &data["references"];
+    assert_eq!(references["total"], 2);
+    assert_eq!(references["omitted"], 1);
+    assert_eq!(references["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        references["items"][0]["provenanceId"],
+        original.provenance.id
+    );
+    assert_eq!(references["provenance"], json!([original.provenance]));
+}
+
+#[test]
+#[cfg(feature = "test-support")]
+fn producer_reference_origin_is_only_the_authenticated_capture_origin() {
+    use crate::batch_descriptor::GenerationOrigin;
+    use crate::graph_query::GraphDirection::Callees;
+    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+
+    let fixture = ReferenceFixture::new();
+    let mut relation = fixture.relation(
+        fixture.pin,
+        Callees,
+        &[&fixture.caller],
+        &Default::default(),
+    );
+    let row = &mut relation.groups[0][0];
+    for (origin, expected) in [
+        (None, None),
+        (Some(GenerationOrigin::TrellisRun), Some("trellisRun")),
+        (Some(GenerationOrigin::OwnerPickup), Some("ownerPickup")),
+    ] {
+        row.origin = origin;
+        let mut page = ReferencePage::default();
+        page.push(row, None).unwrap();
+        assert_eq!(
+            page.items[0].get("origin").and_then(Value::as_str),
+            expected
+        );
+        assert_eq!(page.items[0]["provenanceId"], row.provenance.id);
+        if origin.is_none() {
+            assert!(page.items[0].get("origin").is_none());
+        }
+    }
+}
+
 /// #660: only the answer's pending languages are listed, in #22 order, and `[]` when none.
 #[test]
 fn semantic_status_lists_the_answers_pending_languages_in_order() {
@@ -140,7 +218,7 @@ fn describe_closed_ready_and_missing_head() {
     );
     assert_eq!(ready["evidenceBasis"], basis);
     assert_eq!(ready["data"]["watcherDegraded"], true);
-    assert_eq!(ready["data"]["toolVersion"], 69);
+    assert_eq!(ready["data"]["toolVersion"], 71);
     assert_eq!(
         ready["data"]["languages"][1]["coverage"],
         json!({
@@ -564,4 +642,157 @@ fn describe_reports_the_imported_semantic_tier_per_language() {
         stale["data"]["languages"][1]["semantic"]["freshness"],
         "stale"
     );
+}
+
+/// #1690 (D4): a call graph's handoff header is reserved before the native fit and its
+/// subject entries before the sample, so a byte-full answer still hands every subject off:
+/// through an entry when one fits, else from `restartFromNode` at offset 0.
+#[test]
+#[cfg(feature = "test-support")]
+fn a_byte_full_graph_hands_its_subjects_off_from_the_restart_node() {
+    use crate::graph_query::GraphDirection::Callees;
+    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+
+    let fixture = ReferenceFixture::new();
+    let relation = fixture.relation(
+        fixture.pin,
+        Callees,
+        &[&fixture.caller],
+        &Default::default(),
+    );
+    assert_eq!(relation.totals, [1]);
+    let subjects = [&fixture.caller];
+    let mut args = serde_json::Map::new();
+    args.insert("semanticProducerId".into(), json!("rust-analyzer"));
+    args.insert("app".into(), Value::Null);
+    let handoff = Handoff::new(&args, Callees, fixture.pin, true).unwrap();
+    assert_eq!(handoff.tool, "trellis_outgoing_calls");
+    assert_eq!(handoff.broadened, ["app"]);
+    // A graph `semanticProducerId` of null is not a standalone argument, so it is not copied.
+    args.insert("semanticProducerId".into(), Value::Null);
+    args.remove("app");
+    let plain = Handoff::new(&args, Callees, fixture.pin, true).unwrap();
+    assert!(plain.broadened.is_empty());
+    assert!(!plain.arguments.contains_key("semanticProducerId"));
+    let nodes = json!([{"declaration":{"syntaxId":fixture.target.syntax_id}},
+        {"declaration":{"syntaxId":fixture.caller.syntax_id}}]);
+    let envelope = |pad: usize| {
+        json!({"requestId":1,"truncated":false,"data":{"result":{"nodes":nodes,"edges":[]},
+            "pad":"x".repeat(pad)}})
+    };
+    // The widest pad whose native answer still fits beside the reserved header and counters.
+    let fits = |pad| {
+        let mut reserved = envelope(pad);
+        reserved["data"]["producerHandoff"] = plain.reserve();
+        fits_with_reference_reservation(
+            "trellis_call_graph",
+            &reserved,
+            true,
+            super::super::wire::RESPONSE_BYTES,
+        )
+    };
+    let mut full = super::super::wire::RESPONSE_BYTES;
+    while !fits(full) {
+        full -= 1;
+    }
+    let answer =
+        |pad| with_graph_references(envelope(pad), true, &relation, &subjects, &plain).unwrap();
+    let byte_full = answer(full);
+    let shown = &byte_full["data"]["producerHandoff"];
+    assert_eq!(shown["subjects"], json!([]), "{shown}");
+    assert_eq!(shown["restartFromNode"], 1, "the caller is node 1: {shown}");
+    assert_eq!(byte_full["data"]["references"]["items"], json!([]));
+    assert_eq!(byte_full["data"]["references"]["total"], 1);
+    assert!(frame_fits(
+        "trellis_call_graph",
+        &byte_full,
+        true,
+        super::super::wire::RESPONSE_BYTES
+    ));
+    // Room for an entry but not the row: the entry starts the subject at 0.
+    let entry = answer(full - 200);
+    let shown = &entry["data"]["producerHandoff"];
+    assert_eq!(
+        shown["subjects"],
+        json!([{"symbolId":fixture.caller.syntax_id,"offset":0,"total":1}]),
+        "{shown}"
+    );
+    assert_eq!(shown["restartFromNode"], Value::Null);
+    assert_eq!(entry["data"]["references"]["items"], json!([]));
+    // Room for the row: the sample emits the subject whole and no entry remains.
+    let whole = answer(0);
+    let shown = &whole["data"]["producerHandoff"];
+    assert_eq!(shown["subjects"], json!([]), "{shown}");
+    assert_eq!(shown["restartFromNode"], Value::Null);
+    assert_eq!(
+        whole["data"]["references"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(shown["arguments"]["segment"], "producer");
+    assert_eq!(shown["arguments"]["schemaVersion"], 1);
+}
+
+/// #1690 (D2): a call list page whose first row, here a producer reference, cannot fit even
+/// alone is refused, never a success that makes no progress; one that fits is listed.
+#[test]
+#[cfg(feature = "test-support")]
+fn a_page_whose_first_reference_cannot_fit_is_refused() {
+    use crate::graph_query::GraphDirection::Callees;
+    use crate::store::mcp_read::{McpOutgoing, producer_reference_tests::ReferenceFixture};
+
+    let fixture = ReferenceFixture::new();
+    let mut relation = fixture.relation(
+        fixture.pin,
+        Callees,
+        &[&fixture.caller],
+        &Default::default(),
+    );
+    let page = |relation: &crate::store::mcp_read::McpReferenceRelation| {
+        let mut result = super::test_support::with_lines(McpOutgoing {
+            owner: super::test_support::owner(),
+            calls: vec![],
+            has_more: false,
+        });
+        result.end = Some(0);
+        outgoing_page(
+            &json!(1),
+            result,
+            &super::outgoing_tests::syntax_only(),
+            &Tiers::default(),
+            false,
+            Paging::Standalone {
+                offset: 0,
+                caller_keys: None,
+                arguments: None,
+                stream: Some(Stream {
+                    native: true,
+                    references: relation,
+                    emitted: 0,
+                }),
+            },
+            std::path::Path::new("/workspace"),
+            false,
+            true,
+        )
+        .unwrap()
+    };
+    let listed = page(&relation).unwrap();
+    assert_eq!(
+        listed["data"]["references"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(listed["data"]["page"]["nextOffset"].is_null());
+    relation.groups[0][0]
+        .provenance
+        .basis
+        .as_mut()
+        .unwrap()
+        .lookup_dependencies = vec!["x".repeat(super::super::wire::RESPONSE_BYTES)];
+    assert!(page(&relation).is_none(), "a zero-progress page is refused");
 }

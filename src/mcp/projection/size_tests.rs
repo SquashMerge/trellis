@@ -207,6 +207,7 @@ fn incoming(callers: usize) -> (McpIncomingWithLines, crate::store::McpSemantic)
             points_elsewhere_unproven: 0,
             unmeasured: Default::default(),
             before: None,
+            end: None,
         },
         crate::store::McpSemantic {
             documents: vec![],
@@ -512,7 +513,7 @@ fn the_basis_table_keeps_the_emitted_caller_prefix_inside_the_response_cap() {
         // #1674, #1700: the byte cut, not a limit, made this page short.
         prefix["data"]["completeness"] = page["data"]["completeness"].clone();
         prefix["data"]["page"] = page["data"]["page"].clone();
-        prefix
+        super::test_support::with_empty_references(prefix)
     };
     let completeness = &page["data"]["completeness"];
     assert_eq!(completeness["truncated"], true);
@@ -528,8 +529,10 @@ fn the_basis_table_keeps_the_emitted_caller_prefix_inside_the_response_cap() {
     assert_eq!(page["data"]["page"]["nextOffset"], emitted);
     assert_eq!(full_prefix(emitted), page);
     assert!(
-        frame_bytes(&full_prefix(emitted + 1)) > super::super::wire::RESPONSE_BYTES,
-        "the next complete caller prefix must exceed the wire cap"
+        frame_bytes(&super::test_support::with_reserved_references(full_prefix(
+            emitted + 1
+        ))) > super::super::wire::RESPONSE_BYTES,
+        "the next complete caller prefix, with the #1684 reservation, must exceed the wire cap"
     );
 
     // Compare the same emitted prefix, not all requested callers, with repeated bases.
@@ -843,6 +846,7 @@ fn graph(fanout: usize, max_nodes: u64, max_calls: u64) -> crate::graph_query::G
         requested,
         outcome,
         facts,
+        gaps: Default::default(),
     }
 }
 
@@ -959,6 +963,8 @@ fn historical_graph_proofs_share_bases_and_compact_keeps_projection_status() {
         Freshness::Fresh,
     ));
     result.semantic_projections.push(projection.clone());
+    // As the engine labels it: a historical overlay is partial.
+    result.partial = true;
     result.semantic_documents.push(status);
     result.edges[0].projection = Some(projection.clone());
     result.edges[0].historical_freshness = Some(Freshness::Fresh);
@@ -1869,6 +1875,7 @@ fn outgoing_answer(calls: usize) -> crate::store::mcp_read::McpOutgoingWithLines
         external_unproven: 0,
         unmeasured: Default::default(),
         before: None,
+        end: None,
     }
 }
 

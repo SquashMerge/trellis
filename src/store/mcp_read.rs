@@ -1,6 +1,672 @@
 //! Narrow MCP projections over the already admitted selected SQLite snapshot.
 use super::*;
 
+use crate::{
+    batch_descriptor::GenerationOrigin,
+    graph_query::GraphDirection,
+    native_records::{Declaration, DocumentKey},
+    semantic_records as sem,
+};
+
+/// An indexed producer occurrence and its authenticated proof, distinct from a native call.
+#[derive(Debug, Clone)]
+pub struct McpProducerReference {
+    pub version_id: String,
+    pub fact: sem::ProducerReference,
+    pub provenance: sem::Provenance,
+    pub origin: Option<GenerationOrigin>,
+    pub projection: Option<crate::model::SemanticProjection>,
+}
+
+/// #1690: which rows of the ordered reference segment a read returns. Rows before `offset`
+/// in each subject's segment, and every row past the first `limit` returned in all, are
+/// counted but not read, so a read holds at most `limit` rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReferenceWindow {
+    pub offset: usize,
+    pub limit: usize,
+}
+
+impl ReferenceWindow {
+    /// Every row: for the tests and fixtures that read a whole small relation.
+    pub const ALL: Self = Self {
+        offset: 0,
+        limit: usize::MAX,
+    };
+}
+
+pub struct McpReferenceScope<'a> {
+    /// Eligible opposite-end documents (source for callers, destination for callees).
+    pub documents: Option<&'a BTreeSet<DocumentKey>>,
+    pub include_tests: bool,
+    /// The root of an outgoing graph may itself be a test declaration.
+    pub test_root: Option<&'a str>,
+    /// If supplied, start and end must both be in this handler's range.
+    pub range: Option<&'a crate::native_records::Range>,
+    /// Eligible owners in the selected source scope. Unowned rows are never promoted.
+    pub owners: Option<&'a BTreeSet<String>>,
+    /// #1690: the rows to read; every row of the scoped segment is still counted.
+    pub window: ReferenceWindow,
+}
+
+impl Default for McpReferenceScope<'_> {
+    fn default() -> Self {
+        Self {
+            documents: None,
+            include_tests: true,
+            test_root: None,
+            range: None,
+            owners: None,
+            window: ReferenceWindow::ALL,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook (#1743): the rows this thread's producer reference reads visited and the
+    /// SQLite VM steps they took, since the last [`take_producer_reference_work`].
+    static PRODUCER_REFERENCE_WORK: std::cell::Cell<(usize, i64)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The producer reference rows visited and VM steps taken on this thread since the last call.
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) fn take_producer_reference_work() -> (usize, i64) {
+    PRODUCER_REFERENCE_WORK.with(|work| work.replace((0, 0)))
+}
+
+/// The source and destination documents, by path, a whole-checkout display read selects
+/// (#1743). The read filters on them in SQL, so it decodes only rows it may keep; `None`
+/// admits every path.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReferencePaths<'a> {
+    pub sources: Option<&'a BTreeSet<String>>,
+    pub destinations: Option<&'a BTreeSet<String>>,
+}
+
+#[derive(Clone)]
+pub struct McpReferenceRelation {
+    /// One group per supplied subject, in the same order, after direction and scope
+    /// filtering: the window's rows of that subject's ordered segment (#1690).
+    pub groups: Vec<Vec<McpProducerReference>>,
+    /// #1690: each subject's whole scoped segment, counted on every read.
+    pub totals: Vec<usize>,
+    /// #1690: the segment position of each group's first row: the window's offset.
+    pub offset: usize,
+    pub unmeasured: super::unmeasured::Unmeasured,
+}
+
+/// Use the same per-language producer selection as calls. In particular, a language with
+/// ambiguous defaults has no selected producer.
+pub(super) fn reference_producers(
+    db: &Connection,
+    selected: &ReadRevision,
+    producer: Option<&str>,
+) -> Result<String> {
+    let selection = semantic_display::select_producers(db, &selected.key, producer)?;
+    let producers: BTreeMap<_, _> = sem::LANGUAGE_ORDER
+        .iter()
+        .filter_map(|language| selection.producer(language).map(|id| (*language, id)))
+        .collect();
+    Ok(serde_json::to_string(&producers)?)
+}
+
+/// What the cheap first pass of a directional reference read sees of one matching row: its
+/// keys, endpoints and roles, before its fact or proof is decoded.
+struct ReferenceKey {
+    subject: usize,
+    fact_row: i64,
+    document: DocumentKey,
+    range: crate::native_records::Range,
+    target_document: DocumentKey,
+    owner: Option<Vec<u8>>,
+    source_test: bool,
+    target_test: bool,
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    /// Producer reference rows decoded in full on this thread (#1690 tests).
+    static REFERENCE_ROWS_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl EvidenceResponse {
+    /// The producer reference rows decoded in full on this thread since the last call: a
+    /// paged read decodes only its window (#1690 tests).
+    #[cfg(feature = "test-support")]
+    pub fn take_reference_rows_decoded_for_tests() -> usize {
+        REFERENCE_ROWS_DECODED.with(|rows| rows.replace(0))
+    }
+
+    /// Directional references for a list, or for exactly the graph subjects retained after
+    /// native fit. Pass one subject for a standalone list or an Explore section.
+    ///
+    /// #1690: each subject's rows form one ordered segment: by source path, language, start
+    /// and end, then by target language, path and ID (for callees the subject is the owner,
+    /// so the owner comes first). A first pass reads only keys, applies the scope, counts
+    /// every subject's segment and picks the window's rows; only those are decoded. More
+    /// matching rows than the reference site bound fail `bounded_work`.
+    pub fn mcp_producer_references(
+        &self,
+        pin: IndexPin,
+        producer: Option<&str>,
+        direction: GraphDirection,
+        subjects: &[&Declaration],
+        scope: &McpReferenceScope<'_>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<McpReferenceRelation> {
+        let selected = self.selected(Some(pin))?;
+        let producers = reference_producers(&self.db, &selected, producer)?;
+        let mut totals = vec![0_usize; subjects.len()];
+        let mut window = BTreeSet::new();
+        let owners = scope
+            .owners
+            .map(|owners| {
+                owners
+                    .iter()
+                    .filter_map(|id| id_codec::encode_sid(id))
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+        // The key pass sorts its matching rows before yielding the first, so their number is
+        // bounded first, by an index-served count that sorts nothing.
+        self.bound_reference_keys(&selected, &producers, direction, subjects, check)?;
+        self.read_reference_keys(&selected, &producers, direction, subjects, check, |key| {
+            let subject = subjects[key.subject];
+            let (other, test) = match direction {
+                GraphDirection::Callers => (&key.document, key.source_test),
+                GraphDirection::Callees => (
+                    &key.target_document,
+                    key.target_test
+                        || (key.source_test && scope.test_root != Some(&subject.syntax_id)),
+                ),
+            };
+            if (scope.include_tests || !test)
+                && scope.documents.is_none_or(|keys| keys.contains(other))
+                && (scope.owners.is_none()
+                    || key.owner.as_ref().is_some_and(|id| owners.contains(id)))
+                && scope.range.is_none_or(|range| {
+                    range.start <= key.range.start && key.range.end <= range.end
+                })
+            {
+                let position = totals[key.subject];
+                totals[key.subject] += 1;
+                if position >= scope.window.offset && window.len() < scope.window.limit {
+                    window.insert((key.subject, key.fact_row));
+                }
+            }
+            Ok(())
+        })?;
+        let mut groups: Vec<Vec<_>> = (0..subjects.len()).map(|_| Vec::new()).collect();
+        if !window.is_empty() {
+            let rows: Vec<i64> = window.iter().map(|(_, row)| *row).collect();
+            self.read_producer_references(
+                &selected,
+                &producers,
+                Some((direction, subjects, &serde_json::to_string(&rows)?)),
+                ReferencePaths::default(),
+                check,
+                |index, fact_row, row| {
+                    if window.contains(&(index, fact_row)) {
+                        groups[index].push(row);
+                    }
+                    Ok(())
+                },
+            )?;
+            ensure!(
+                groups.iter().map(Vec::len).sum::<usize>() == window.len(),
+                self.corrupt_evidence("store_unavailable: producer reference window changed")
+            );
+        }
+        let unmeasured = self
+            .mcp_reference_unmeasured(&selected, &producers, direction, subjects, scope, check)?;
+        Ok(McpReferenceRelation {
+            groups,
+            totals,
+            offset: scope.window.offset,
+            unmeasured,
+        })
+    }
+
+    /// The selected producer references whose source and destination paths `paths` admits
+    /// and `keep` accepts. Rows outside `paths` are never decoded (#1743).
+    pub(crate) fn architecture_producer_references(
+        &self,
+        pin: IndexPin,
+        paths: ReferencePaths<'_>,
+        keep: impl Fn(&DocumentKey, &DocumentKey) -> bool,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Vec<McpProducerReference>> {
+        let selected = self.selected(Some(pin))?;
+        let producers = reference_producers(&self.db, &selected, None)?;
+        let mut references = Vec::new();
+        self.read_producer_references(&selected, &producers, None, paths, check, |_, _, row| {
+            if keep(&row.fact.document, &row.fact.target_document) {
+                ensure!(
+                    references.len() < crate::references::site_limit(),
+                    "bounded_work: reference site count"
+                );
+                references.push(row);
+            }
+            Ok(())
+        })?;
+        Ok(references)
+    }
+
+    /// The selected rows that match `subjects` in `direction`, as the `matching` CTE of a
+    /// reference read, and its JSON subject keys.
+    fn reference_subjects(
+        &self,
+        direction: GraphDirection,
+        subjects: &[&Declaration],
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<(&'static str, String)> {
+        let mut keys = Vec::with_capacity(subjects.len());
+        for subject in subjects {
+            check()?;
+            let id = id_codec::encode_sid(&subject.syntax_id)
+                .ok_or_else(|| self.corrupt_evidence("store_unavailable: reference subject ID"))?;
+            keys.push((
+                &subject.document.source_set_id,
+                &subject.document.language,
+                &subject.document.path,
+                hex::encode(id),
+            ));
+        }
+        let filter = match direction {
+            GraphDirection::Callers => "SELECT s.key AS subject, r.rowid AS fact_row, p.* FROM json_each(?3) s
+                CROSS JOIN semantic_producer_references r INDEXED BY semantic_producer_references_target
+                  ON r.target_id=unhex(s.value->>3)
+                  AND r.target_language=s.value->>1 AND r.target_path=s.value->>2
+                CROSS JOIN semantic_payloads rp ON rp.payload_id=r.payload_id
+                CROSS JOIN payloads p ON p.payload_id=r.payload_id AND p.path=rp.path
+                  AND p.language=rp.language AND p.source_set=s.value->>0 AND p.language=s.value->>1",
+            GraphDirection::Callees => "SELECT s.key AS subject, r.rowid AS fact_row, p.* FROM json_each(?3) s
+                JOIN payloads p ON p.source_set=s.value->>0 AND p.language=s.value->>1 AND p.path=s.value->>2
+                JOIN semantic_producer_references r ON r.payload_id=p.payload_id AND r.owner_id=unhex(s.value->>3)",
+        };
+        Ok((filter, serde_json::to_string(&keys)?))
+    }
+
+    /// #1690: fail `bounded_work` when more rows match `subjects` than the reference site
+    /// bound, counting at most one past it through the target or owner index.
+    fn bound_reference_keys(
+        &self,
+        selected: &ReadRevision,
+        producers: &str,
+        direction: GraphDirection,
+        subjects: &[&Declaration],
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        check()?;
+        if subjects.is_empty() || producers == "{}" {
+            return Ok(());
+        }
+        let (filter, subject_rows) = self.reference_subjects(direction, subjects, check)?;
+        let limit = crate::references::site_limit();
+        let matched: i64 = self
+            .db
+            .prepare_cached(&reference_bound_sql(filter))?
+            .query_row(
+                params![
+                    selected.key,
+                    producers,
+                    subject_rows,
+                    None::<&str>,
+                    None::<&str>,
+                    i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX)
+                ],
+                |row| row.get(0),
+            )?;
+        ensure!(
+            usize::try_from(matched).unwrap_or(usize::MAX) <= limit,
+            "bounded_work: reference site count"
+        );
+        check()
+    }
+
+    /// #1690: the first pass of a directional read: each matching row's keys, endpoints and
+    /// roles in segment order, without decoding its fact or proof.
+    fn read_reference_keys(
+        &self,
+        selected: &ReadRevision,
+        producers: &str,
+        direction: GraphDirection,
+        subjects: &[&Declaration],
+        check: &mut dyn FnMut() -> Result<()>,
+        mut visit: impl FnMut(ReferenceKey) -> Result<()>,
+    ) -> Result<()> {
+        check()?;
+        if subjects.is_empty() || producers == "{}" {
+            return Ok(());
+        }
+        let (filter, subject_rows) = self.reference_subjects(direction, subjects, check)?;
+        let sql = reference_sql(
+            filter,
+            "m.subject,m.fact_row,m.source_set,m.language,m.path,r.start_byte,r.end_byte,
+                r.target_language,r.target_path,r.owner_id,owner.role,target.role,
+                m.basis_pin IS NOT NULL AND m.source_pending IS NULL,
+                target_language.language IS NOT NULL AND endpoint.pending IS NULL",
+            "",
+        );
+        let mut statement = self.db.prepare_cached(&sql)?;
+        let mut rows = statement.query(params![
+            selected.key,
+            producers,
+            subject_rows,
+            Option::<&str>::None,
+            Option::<&str>::None,
+            Option::<&str>::None
+        ])?;
+        while let Some(row) = rows.next()? {
+            check()?;
+            self.check_reference_dispositions(row.get(12)?, row.get(13)?)?;
+            let target_role: String = row.get::<_, Option<_>>(11)?.ok_or_else(|| {
+                self.corrupt_evidence(
+                    "store_unavailable: selected producer reference target absent",
+                )
+            })?;
+            let source_set: String = row.get(2)?;
+            visit(ReferenceKey {
+                subject: usize::try_from(row.get::<_, i64>(0)?)?,
+                fact_row: row.get(1)?,
+                document: DocumentKey {
+                    source_set_id: source_set.clone(),
+                    language: row.get(3)?,
+                    path: row.get(4)?,
+                },
+                range: crate::native_records::Range {
+                    start: usize::try_from(row.get::<_, i64>(5)?)?,
+                    end: usize::try_from(row.get::<_, i64>(6)?)?,
+                },
+                target_document: DocumentKey {
+                    source_set_id: source_set,
+                    language: row.get(7)?,
+                    path: row.get(8)?,
+                },
+                owner: row.get(9)?,
+                source_test: row.get::<_, Option<String>>(10)?.as_deref() == Some("test"),
+                target_test: target_role == "test",
+            })?;
+        }
+        Ok(())
+    }
+
+    fn check_reference_dispositions(&self, source: bool, target: bool) -> Result<()> {
+        ensure!(
+            !source,
+            self.corrupt_evidence(
+                "store_unavailable: source projection document disposition missing"
+            )
+        );
+        ensure!(
+            !target,
+            self.corrupt_evidence(
+                "store_unavailable: target projection document disposition missing"
+            )
+        );
+        Ok(())
+    }
+
+    /// Decode and check each matching row: with `subjects`, only the rows named by the JSON
+    /// array of fact rows (a directional read's window); without, every selected row.
+    #[allow(clippy::too_many_arguments)]
+    fn read_producer_references(
+        &self,
+        selected: &ReadRevision,
+        producers: &str,
+        subjects: Option<(GraphDirection, &[&Declaration], &str)>,
+        paths: ReferencePaths<'_>,
+        check: &mut dyn FnMut() -> Result<()>,
+        mut visit: impl FnMut(usize, i64, McpProducerReference) -> Result<()>,
+    ) -> Result<()> {
+        check()?;
+        if subjects.is_some_and(|(_, subjects, _)| subjects.is_empty())
+            || producers == "{}"
+            || paths.sources.is_some_and(BTreeSet::is_empty)
+            || paths.destinations.is_some_and(BTreeSet::is_empty)
+        {
+            return Ok(());
+        }
+        let path_set =
+            |paths: Option<&BTreeSet<String>>| paths.map(serde_json::to_string).transpose();
+        let (source_paths, destination_paths) =
+            (path_set(paths.sources)?, path_set(paths.destinations)?);
+        let (filter, subject_rows, fact_rows) = match subjects {
+            Some((direction, subjects, rows)) => {
+                let (filter, keys) = self.reference_subjects(direction, subjects, check)?;
+                (filter, keys, Some(rows))
+            }
+            None => (
+                "SELECT 0 AS subject, r.rowid AS fact_row, p.* FROM payloads p
+                JOIN semantic_producer_references r ON r.payload_id=p.payload_id WHERE ?3 IS NULL
+                AND (?5 IS NULL OR r.target_path IN (SELECT value FROM json_each(?5)))",
+                String::new(),
+                None,
+            ),
+        };
+        let sql = reference_sql(
+            filter,
+            "m.subject,m.version_id,m.content_hash,m.language,m.path,m.source_set,m.native,m.basis_pin,
+                r.body,r.start_byte,r.end_byte,r.target_language,r.target_path,r.target_id,r.owner_id,
+                owner.role,target.role,m.producer_id,p.evidence_kind,raw.record_kind,raw.fact_digest,raw.proof_id,
+                f.freshness,b.basis_id,b.producer_id,b.producer_version,b.producer_hash,b.artifact_hash,
+                b.language,b.source_set_id,b.captured_native_revision_id,b.source_manifest_hash,
+                b.toolchain_hash,b.config_hash,b.dependency_hash,
+                json_extract(CAST(batch.descriptor_bytes AS TEXT),'$.generation.origin'),
+                rd.language,rd.path,cap.capture_id,m.basis_revision,
+                m.basis_pin IS NOT NULL AND m.source_pending IS NULL,
+                target_language.language IS NOT NULL AND endpoint.pending IS NULL,m.fact_row",
+            "LEFT JOIN semantic_raw_proofs raw ON raw.capture_id=p.capture_id AND raw.proof_id=p.derived_from_provenance_id
+            LEFT JOIN semantic_raw_proof_documents rd ON rd.document_id=raw.document_id
+            LEFT JOIN semantic_raw_captures cap ON cap.capture_id=raw.capture_id
+                AND cap.artifact_hash=b.artifact_hash AND cap.captured_revision=b.captured_native_revision_id
+                AND cap.producer_id=m.producer_id AND cap.source_set_id=m.source_set
+            LEFT JOIN semantic_raw_batches batch ON batch.batch_id=cap.batch_id",
+        );
+        let mut statement = self.db.prepare_cached(&sql)?;
+        #[cfg(test)]
+        statement.reset_status(rusqlite::StatementStatus::VmStep);
+        let mut rows = statement.query(params![
+            selected.key,
+            producers,
+            subjects.map(|_| subject_rows.as_str()),
+            source_paths,
+            destination_paths,
+            fact_rows
+        ])?;
+        let mut bases = BTreeMap::<i64, sem::SemanticBasis>::new();
+        #[cfg(test)]
+        let mut visited = 0;
+        while let Some(row) = rows.next()? {
+            check()?;
+            #[cfg(test)]
+            {
+                visited += 1;
+            }
+            #[cfg(feature = "test-support")]
+            REFERENCE_ROWS_DECODED.with(|rows| rows.set(rows.get() + 1));
+            self.check_reference_dispositions(row.get(40)?, row.get(41)?)?;
+            row.get::<_, Option<String>>(16)?.ok_or_else(|| {
+                self.corrupt_evidence(
+                    "store_unavailable: selected producer reference target absent",
+                )
+            })?;
+            let corrupt =
+                || self.corrupt_evidence("store_unavailable: invalid selected producer reference");
+            let mut fact: sem::ProducerReference =
+                serde_json::from_str(row.get_ref(8)?.as_str()?).map_err(|_| corrupt())?;
+            let source_set: String = row.get(5)?;
+            let language: String = row.get(3)?;
+            let path: String = row.get(4)?;
+            let owner: Option<Vec<u8>> = row.get(14)?;
+            let owner_role: Option<String> = row.get(15)?;
+            let matches_id =
+                |stored: Vec<u8>, id: &str| id_codec::encode_sid(id).as_ref() == Some(&stored);
+            ensure!(
+                fact.document.source_set_id == source_set
+                    && fact.document.language == language
+                    && fact.document.path == path
+                    && fact.content_hash == row.get::<_, String>(2)?
+                    && fact.range.start == usize::try_from(row.get::<_, i64>(9)?)?
+                    && fact.range.end == usize::try_from(row.get::<_, i64>(10)?)?
+                    && fact.target_document.source_set_id == source_set
+                    && fact.target_document.language == row.get::<_, String>(11)?
+                    && fact.target_document.path == row.get::<_, String>(12)?
+                    && matches_id(row.get(13)?, &fact.target_syntax_id)
+                    && owner.is_some() == owner_role.is_some()
+                    && owner.is_some() == fact.owner_syntax_id.is_some()
+                    && owner
+                        == fact
+                            .owner_syntax_id
+                            .as_deref()
+                            .and_then(id_codec::encode_sid)
+                    && row.get::<_, Option<String>>(18)?.as_deref() == Some("semanticReference")
+                    && row.get::<_, Option<String>>(19)?.as_deref() == Some("occurrence")
+                    && fact.derived_from.record_kind == sem::RecordKind::Occurrence
+                    && row
+                        .get::<_, Option<Vec<u8>>>(20)?
+                        .is_some_and(|digest| hex::encode(digest) == fact.derived_from.fact_digest)
+                    && row
+                        .get::<_, Option<Vec<u8>>>(21)?
+                        .is_some_and(|id| hex::encode(id) == fact.derived_from.provenance_id)
+                    && row.get::<_, Option<String>>(36)?.as_deref() == Some(&language)
+                    && row.get::<_, Option<String>>(37)?.as_deref() == Some(&path)
+                    && row.get::<_, Option<i64>>(38)?.is_some(),
+                corrupt()
+            );
+            let producer_id: String = row.get(17)?;
+            let basis_id: i64 = row.get::<_, Option<_>>(23)?.ok_or_else(corrupt)?;
+            let basis = match bases.entry(basis_id) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(sem::SemanticBasis {
+                        producer_id: row.get(24)?,
+                        producer_version: row.get(25)?,
+                        producer_hash: row.get(26)?,
+                        artifact_hash: row.get(27)?,
+                        language: semantic_enum(row.get(28)?)?,
+                        source_set_id: row.get(29)?,
+                        revision_id: row.get(30)?,
+                        source_manifest_hash: row.get(31)?,
+                        toolchain_hash: row.get(32)?,
+                        config_hash: row.get(33)?,
+                        dependency_hash: row.get(34)?,
+                        lookup_dependencies: semantic_lookup_dependencies(&self.db, basis_id)?,
+                    })
+                }
+            };
+            ensure!(
+                basis.producer_id == producer_id
+                    && basis.source_set_id == source_set
+                    && basis.language.as_str() == language,
+                corrupt()
+            );
+            let freshness = semantic_enum(row.get::<_, Option<String>>(22)?.ok_or_else(corrupt)?)?;
+            fact.revision_id = row.get(6)?;
+            fact.provenance_id = sem::rejoin_provenance_id(
+                &fact.derived_from.provenance_id,
+                &fact.revision_id,
+                sem::EvidenceKind::SemanticReference,
+            );
+            let projection = row
+                .get::<_, Option<String>>(7)?
+                .map(|pin| -> Result<_> {
+                    let basis_pin = IndexPin {
+                        index_generation: selected.pin.index_generation,
+                        index_revision: u64::try_from(row.get::<_, i64>(39)?)?,
+                    };
+                    ensure!(semantic_pin_key(basis_pin) == pin, corrupt());
+                    Ok(crate::model::SemanticProjection {
+                        current_pin: selected.pin,
+                        semantic_basis_pin: basis_pin,
+                        basis_native_revision_id: fact.revision_id.clone(),
+                        semantic_status: crate::model::SemanticStatus::OlderBasis,
+                    })
+                })
+                .transpose()?;
+            let provenance = sem::Provenance {
+                id: fact.provenance_id.clone(),
+                producer_id,
+                document: fact.document.clone(),
+                revision_id: fact.revision_id.clone(),
+                content_hash: fact.content_hash.clone(),
+                evidence_kind: sem::EvidenceKind::SemanticReference,
+                basis: Some(basis.clone()),
+                freshness,
+                derived_from: Some(fact.derived_from.clone()),
+            };
+            let origin = row
+                .get::<_, Option<String>>(35)?
+                .map(semantic_enum)
+                .transpose()?;
+            visit(
+                usize::try_from(row.get::<_, i64>(0)?)?,
+                row.get(42)?,
+                McpProducerReference {
+                    version_id: row.get(1)?,
+                    fact,
+                    provenance,
+                    origin,
+                    projection,
+                },
+            )?;
+        }
+        #[cfg(test)]
+        {
+            drop(rows);
+            let steps = statement.get_status(rusqlite::StatementStatus::VmStep);
+            PRODUCER_REFERENCE_WORK.with(|work| {
+                let (rows, total) = work.get();
+                work.set((rows + visited, total + i64::from(steps)));
+            });
+        }
+        Ok(())
+    }
+
+    /// #1688: the documents of a file-level references answer whose uncovered source could
+    /// hold another of its sites, at the answer's own pin.
+    pub(crate) fn architecture_reference_gaps(
+        &self,
+        pin: IndexPin,
+        documents: &[DocumentKey],
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<super::unmeasured::ReferenceGaps> {
+        if documents.is_empty() {
+            return Ok(Default::default());
+        }
+        let selected = self.selected(Some(pin))?;
+        let producers = reference_producers(&self.db, &selected, None)?;
+        self.mcp_reference_scope_gaps(&selected, &producers, documents, check)
+    }
+
+    /// Captured display context, loaded once per referenced document by the merge, not once
+    /// per site. The shared architecture core continues to own structural resolution.
+    pub(crate) fn architecture_reference_document(
+        &self,
+        pin: IndexPin,
+        key: &DocumentKey,
+    ) -> Result<crate::architecture_inputs::DocumentInput> {
+        let selected = self.selected(Some(pin))?;
+        let scope = v8_native_scope_for(&self.db, key, &selected)?.ok_or_else(|| {
+            self.corrupt_evidence("store_unavailable: reference document missing")
+        })?;
+        let file = self
+            .store
+            .selected_source_row_for(&self.db, &key.path, &selected)?
+            .filter(|file| file.language == key.language)
+            .ok_or_else(|| self.corrupt_evidence("store_unavailable: reference source missing"))?;
+        Ok(crate::architecture_inputs::DocumentInput {
+            key: key.clone(),
+            file,
+            declarations: read_native_declarations_v8(&self.db, &scope, None, true)?,
+            calls: Vec::new(),
+            semantic: Default::default(),
+        })
+    }
+}
+
 impl EvidenceResponse {
     pub fn mcp_language_counts(&self) -> Result<[[u64; 5]; 5]> {
         #[cfg(feature = "test-support")]
@@ -700,6 +1366,13 @@ impl EvidenceResponse {
     }
 }
 
+/// A document's stable keys refused for its own bounds or encoding: the same on every run,
+/// so a suggestion only goes without a label.
+fn lookup_keys_refused(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    message.starts_with("input_bounds_exceeded:") || message.starts_with("unsupported_encoding:")
+}
+
 impl EvidenceResponse {
     fn mcp_document_lookup_keys(
         &self,
@@ -995,14 +1668,15 @@ impl EvidenceResponse {
         Ok(documents)
     }
 
-    /// The standalone find index's bounded hits, with only names and exact symbol IDs.
-    /// Suggestions do not need hydrated declarations, provenance or source lines.
+    /// The standalone find index's bounded hits, with only names, exact symbol IDs and their
+    /// document version IDs. Suggestions do not need hydrated declarations, provenance or
+    /// source lines.
     pub(crate) fn mcp_indexed_symbol_names(
         &self,
         probes: &[&str],
         max_name_bytes: usize,
         check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Vec<(String, String, String)>> {
         const PROBE_HITS: i64 = 32;
         let max_name_bytes = i64::try_from(max_name_bytes)?;
         let selected = self.selected(None)?;
@@ -1027,10 +1701,95 @@ impl EvidenceResponse {
                 |row| row.get(0),
             )?;
             if let Some(name) = name {
-                names.push((name, id));
+                names.push((name, id, version));
             }
         }
         Ok(names)
+    }
+
+    /// The stable lookup keys of suggested symbols (#1702), by syntax ID, each from its own
+    /// document version's key map; `hits` are `(version, syntax ID)` pairs from
+    /// [`Self::mcp_indexed_symbol_names`]. A document whose keys are refused gives its
+    /// suggestions no key, so a label never turns a lookup miss into another failure.
+    pub(crate) fn mcp_suggestion_lookup_keys(
+        &self,
+        hits: &[(&str, &str)],
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut keys = BTreeMap::new();
+        if hits.is_empty() {
+            return Ok(keys);
+        }
+        let selected = self.selected(None)?;
+        let scope = self.mcp_find_scope(&selected, check)?;
+        for (version, id) in hits {
+            check()?;
+            let Some(document) = scope.scopes.get(*version) else {
+                continue;
+            };
+            match self.mcp_document_lookup_keys(&selected, document, None) {
+                Ok(document_keys) => {
+                    if let Some(key) = document_keys.get(*id) {
+                        keys.insert((*id).to_owned(), key.clone());
+                    }
+                }
+                Err(error) if lookup_keys_refused(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(keys)
+    }
+
+    /// The one callable named `name` directly in a type or impl of an indexed document
+    /// `path`, for a literal `path::name` that names no declaration (#1702): a file-qualified
+    /// key missing only its type. Every document whose path the literal starts with, followed
+    /// by `::` and one further segment, is considered; `None` unless exactly one such member
+    /// exists among them, and only when it has a stable key. Never a resolution.
+    pub(crate) fn mcp_type_member_candidate(
+        &self,
+        literal: &str,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<(String, String)>> {
+        let selected = self.selected(None)?;
+        let scope = self.mcp_find_scope(&selected, check)?;
+        let mut found = Vec::new();
+        for document in scope.scopes.values() {
+            check()?;
+            let Some(name) = literal
+                .strip_prefix(document.key.path.as_str())
+                .and_then(|suffix| suffix.strip_prefix("::"))
+                .filter(|name| !name.is_empty() && !name.contains("::"))
+            else {
+                continue;
+            };
+            for declaration in read_native_declarations_v8(&self.db, document, None, true)? {
+                check()?;
+                if declaration.name.as_deref() == Some(name)
+                    && matches!(
+                        declaration.kind.as_str(),
+                        "function" | "method" | "constructor"
+                    )
+                    && declaration.ancestors.last().is_some_and(|parent| {
+                        matches!(parent.kind.as_str(), "type" | "implementation")
+                    })
+                {
+                    found.push((document, declaration.syntax_id));
+                    if found.len() > 1 {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let Some((document, id)) = found.pop() else {
+            return Ok(None);
+        };
+        Ok(
+            match self.mcp_document_lookup_keys(&selected, document, None) {
+                Ok(keys) => keys.get(&id).map(|key| (id, key.clone())),
+                Err(error) if lookup_keys_refused(&error) => None,
+                Err(error) => Err(error)?,
+            },
+        )
     }
 
     /// Exhaustive literal matching, never a ranked search or a first-page uniqueness test.
@@ -1857,11 +2616,20 @@ pub struct McpOutgoingWithLines {
     /// #1700: the bound and unproven calls before a page's `offset`, counted only for a page
     /// past 0 read at an `expectedBasis`, else `None`.
     pub before: Option<(u64, u64)>,
+    /// #1690: the kept calls' count when this page reached their end, so that the producer
+    /// references after them can be paged; `None` when more calls follow, or unknown.
+    pub end: Option<usize>,
 }
 
 /// An outgoing page, its left-out external calls and those of them unproven (#1674), and the
 /// bound and unproven calls before a pinned page (#1700).
-type OutgoingPage = (McpOutgoing, (usize, usize), Option<(u64, u64)>);
+/// #1690: and the kept calls' count when the page reached their end.
+type OutgoingPage = (
+    McpOutgoing,
+    (usize, usize),
+    Option<(u64, u64)>,
+    Option<usize>,
+);
 
 fn mcp_callee_text(
     source: &str,
@@ -2016,6 +2784,7 @@ impl EvidenceResponse {
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<OutgoingPage>> {
         use crate::native_records::{DocumentKey, Provenance};
+        self.note_native_call_read();
         let selected = self.selected(None)?;
         ensure!(
             expected.is_none_or(|pin| pin == selected.pin),
@@ -2081,11 +2850,10 @@ impl EvidenceResponse {
                 !external
             });
         }
-        // #1700: a page continues the same ordered relation; an offset past its end is
-        // `range_too_large`, as architecture paging is.
-        if offset > measured.len() {
-            anyhow::bail!("range_too_large: outgoing calls offset past the end");
-        }
+        // #1700: a page continues the same ordered relation. #1690: a page past its end
+        // continues the producer references after it; the reader decides whether the offset
+        // is past the whole stream.
+        let ahead = offset.min(measured.len());
         // #1700: the calls before a pinned page, counted as the projection counts a listed
         // call (#1674).
         let before = match count_before {
@@ -2093,20 +2861,21 @@ impl EvidenceResponse {
                 let semantic = self.mcp_call_semantics(
                     producer,
                     &owner.declaration.document,
-                    measured[..offset].iter(),
+                    measured[..ahead].iter(),
                 )?;
-                let bound = (0..offset)
+                let bound = (0..ahead)
                     .filter(|index| {
                         semantic
                             .call(*index)
                             .is_some_and(super::semantic_display::CallSemantic::names_target)
                     })
                     .count() as u64;
-                Some((bound, offset as u64 - bound))
+                Some((bound, ahead as u64 - bound))
             }
             _ => None,
         };
-        let has_more = measured.len() - offset > limit;
+        let has_more = measured.len() - ahead > limit;
+        let end = (!has_more).then_some(measured.len());
         let mut calls = Vec::new();
         for call in measured.into_iter().skip(offset).take(limit) {
             check()?;
@@ -2493,6 +3262,7 @@ impl EvidenceResponse {
             },
             (external_omitted, external_unproven),
             before,
+            end,
         )))
     }
 }
@@ -2534,7 +3304,7 @@ impl EvidenceResponse {
         hint_now: &dyn Fn() -> std::time::Instant,
         required_deadline: std::time::Instant,
     ) -> Result<Option<McpOutgoingWithLines>> {
-        let Some((outgoing, (external_omitted, external_unproven), before)) = self
+        let Some((outgoing, (external_omitted, external_unproven), before, end)) = self
             .mcp_outgoing_excluding(
                 symbol_id,
                 offset,
@@ -2556,6 +3326,7 @@ impl EvidenceResponse {
         )?;
         if let Some(result) = result.as_mut() {
             result.before = before;
+            result.end = end;
         }
         Ok(result)
     }
@@ -2701,6 +3472,7 @@ impl EvidenceResponse {
             external_unproven,
             unmeasured,
             before: None,
+            end: None,
         }))
     }
 }
@@ -2746,6 +3518,9 @@ pub struct McpIncomingWithLines {
     /// counted only for a page past 0 read at an `expectedBasis` (so every page was read from
     /// the same index), else `None`.
     pub before: Option<(u64, u64)>,
+    /// #1690: the kept callers' count when this page reached their end, so that the producer
+    /// references after them can be paged; `None` when more callers follow.
+    pub end: Option<usize>,
 }
 
 /// Complete kept relation and the exclusion counts at every ranked kept position.
@@ -2870,6 +3645,63 @@ impl EvidenceResponse {
         INCOMING_EXTERNAL_FAST.with(|count| count.replace(0))
     }
 
+    /// Count one native call relation read on this response's store, for tests; nothing in
+    /// production builds.
+    fn note_native_call_read(&self) {
+        #[cfg(feature = "test-support")]
+        self.store
+            .native_call_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// #1690: a `segment:"producer"` page of incoming calls lists no native caller, so it
+    /// reads only the selected declaration and its lines: no caller is ranked, filtered or
+    /// counted, and no searched document is probed.
+    pub fn mcp_incoming_producer_page(
+        &self,
+        symbol_id: &str,
+        expected: Option<IndexPin>,
+    ) -> Result<Option<McpIncomingWithLines>> {
+        let Some(selected) = self.mcp_declaration_with_lines(symbol_id, expected, false)? else {
+            return Ok(None);
+        };
+        Ok(Some(McpIncomingWithLines {
+            selected,
+            calls: Vec::new(),
+            same_name_declarations: 0,
+            scope: [[0; 5]; 5],
+            has_more: false,
+            bound_elsewhere_omitted: 0,
+            points_elsewhere_omitted: 0,
+            points_elsewhere_unproven: 0,
+            unmeasured: Default::default(),
+            before: None,
+            end: Some(0),
+        }))
+    }
+
+    /// #1690: a `segment:"producer"` page of outgoing calls: the owner and its lines, with no
+    /// native call read.
+    pub fn mcp_outgoing_producer_page(
+        &self,
+        symbol_id: &str,
+        expected: Option<IndexPin>,
+    ) -> Result<Option<McpOutgoingWithLines>> {
+        let Some(owner) = self.mcp_declaration_with_lines(symbol_id, expected, false)? else {
+            return Ok(None);
+        };
+        Ok(Some(McpOutgoingWithLines {
+            owner,
+            calls: Vec::new(),
+            has_more: false,
+            external_omitted: None,
+            external_unproven: 0,
+            unmeasured: Default::default(),
+            before: None,
+            end: Some(0),
+        }))
+    }
+
     /// Name-matched incoming calls, every caller kept (no semantic exclusion).
     pub fn mcp_incoming_with_lines(
         &self,
@@ -2990,6 +3822,7 @@ impl EvidenceResponse {
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpIncomingWithLines>> {
         use crate::native_records::{DeclarationRole, DocumentKey, Provenance};
+        self.note_native_call_read();
         let selected = self.selected(None)?;
         ensure!(
             expected.is_none_or(|pin| pin == selected.pin),
@@ -3374,11 +4207,10 @@ impl EvidenceResponse {
                 }
             }
         }
-        // #1700: an offset past the kept callers is `range_too_large`, as architecture
-        // paging is; the offset just past the last one is an empty page.
-        if skipped < offset {
-            anyhow::bail!("range_too_large: incoming calls offset past the end");
-        }
+        // #1700: the offset just past the last kept caller is an empty page. #1690: a page
+        // past them continues the producer references after them; the reader decides whether
+        // the offset is past the whole stream.
+        let end = (!has_more).then_some(skipped + calls.len());
         if let Some((bound, elsewhere, unproven)) = excluded_before {
             bound.push(bound_elsewhere_omitted);
             elsewhere.push(points_elsewhere_omitted);
@@ -3399,6 +4231,7 @@ impl EvidenceResponse {
             points_elsewhere_unproven,
             unmeasured,
             before,
+            end,
         }))
     }
 }
@@ -3615,6 +4448,982 @@ mod outgoing_tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) mod producer_reference_tests {
+    use super::*;
+    use crate::semantic_batch::{BatchLimits, testing};
+    use protobuf::Message;
+    use std::{fs, sync::atomic::AtomicBool};
+
+    const PATH: &str = "src/lib.rs";
+    const ENDPOINT: &str = "src/endpoint.rs";
+    const TEXT: &str =
+        include_str!("../../tests/fixtures/scip-rust-analyzer-reference-gap/workspace/src/lib.rs");
+
+    pub(crate) struct ReferenceFixture {
+        _state: tempfile::TempDir,
+        _root: tempfile::TempDir,
+        pub store: Store,
+        pub pin: IndexPin,
+        pub native_pin: IndexPin,
+        pub caller: Declaration,
+        pub target: Declaration,
+        pub module: Declaration,
+    }
+
+    impl ReferenceFixture {
+        pub(crate) fn new() -> Self {
+            Self::publish(false, "")
+        }
+
+        /// A synthetic two-document variant of the fixture. Move only the target's SCIP
+        /// definition; leave the source's measured call without a cross-document binding.
+        pub(crate) fn split() -> Self {
+            Self::publish(true, "")
+        }
+
+        /// The fixture with `filler` appended to the source document after the captured
+        /// text, which the capture's ranges never reach (#1743).
+        pub(crate) fn with_source_suffix(filler: &str) -> Self {
+            Self::publish(false, filler)
+        }
+
+        fn publish(split: bool, filler: &str) -> Self {
+            let state = tempfile::tempdir().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let physical = root.path().canonicalize().unwrap();
+            fs::create_dir(physical.join("src")).unwrap();
+            if split {
+                fs::write(
+                    physical.join(PATH),
+                    format!("{TEXT}use std::fmt;\nuse missing::Something;\n"),
+                )
+                .unwrap();
+                fs::write(
+                    physical.join(ENDPOINT),
+                    "pub fn target() {}\npub fn alternate() {}\npub fn expr() {}\npub fn absent() {}\n",
+                )
+                .unwrap();
+                fs::write(physical.join("extra.js"), "function unrelated() {}\n").unwrap();
+            } else {
+                fs::write(physical.join(PATH), format!("{TEXT}{filler}")).unwrap();
+            }
+            fs::write(
+                physical.join("Cargo.toml"),
+                include_str!(
+                    "../../tests/fixtures/scip-rust-analyzer-reference-gap/workspace/Cargo.toml"
+                ),
+            )
+            .unwrap();
+            let store = Store::open_for_tests(state.path(), &physical).unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (graph, native, capture) = crate::indexer::index_workspace_bundle(
+                &crate::model::IndexOptions::new(physical.clone()),
+                store.root_id(),
+                &cancel,
+                |_| {},
+            )
+            .unwrap();
+            let writer = store.writer().unwrap();
+            let native_pin = store
+                .publish_native(
+                    &graph,
+                    &capture,
+                    &native,
+                    &writer,
+                    store.index_baseline().unwrap(),
+                    &cancel,
+                )
+                .unwrap();
+            let producer = crate::scip_admission::pinned_producer_by_id("rust-analyzer").unwrap();
+            let mut artifact = scip::types::Index {
+                metadata: Some(scip::types::Metadata {
+                    tool_info: Some(scip::types::ToolInfo {
+                        name: producer.name,
+                        version: producer.version,
+                        ..Default::default()
+                    })
+                    .into(),
+                    project_root: format!("file://{}", physical.display()),
+                    text_document_encoding: protobuf::EnumOrUnknown::from_i32(1),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            }
+            .write_to_bytes()
+            .unwrap();
+            artifact.extend_from_slice(include_bytes!(
+                "../../tests/fixtures/scip-rust-analyzer-reference-gap/documents.scip"
+            ));
+            if split {
+                let mut index = scip::types::Index::parse_from_bytes(&artifact).unwrap();
+                let source = &mut index.documents[0];
+                let definition = source.occurrences.remove(
+                    source
+                        .occurrences
+                        .iter()
+                        .position(|row| {
+                            row.range == [1, 7, 13] && row.symbol.ends_with(" target().")
+                        })
+                        .unwrap(),
+                );
+                source
+                    .occurrences
+                    .retain(|row| !(row.range == [4, 4, 10] && row.symbol == definition.symbol));
+                let symbols = std::mem::take(&mut source.symbols);
+                let (moved, retained) = symbols
+                    .into_iter()
+                    .partition(|row| row.symbol == definition.symbol);
+                source.symbols = retained;
+                let endpoint = scip::types::Document {
+                    relative_path: ENDPOINT.into(),
+                    language: source.language.clone(),
+                    symbols: moved,
+                    occurrences: vec![scip::types::Occurrence {
+                        range: vec![0, 7, 13],
+                        enclosing_range: vec![0, 0, 18],
+                        ..definition
+                    }],
+                    ..Default::default()
+                };
+                index.documents.push(endpoint);
+                artifact = index.write_to_bytes().unwrap();
+            }
+            let (descriptor, pages) =
+                testing::single_artifact_batch(&capture, "rust-analyzer", "rust", &artifact)
+                    .unwrap();
+            let descriptor_path = physical.join("descriptor.json");
+            fs::write(&descriptor_path, &descriptor).unwrap();
+            for (name, bytes) in ["source-00000.json", "coverage-00000.json"]
+                .into_iter()
+                .zip(pages)
+            {
+                fs::write(physical.join(name), bytes).unwrap();
+            }
+            fs::write(physical.join("artifact.scip"), artifact).unwrap();
+            let (mut admitted, joined, _) = testing::stage_and_join_admitted(
+                &store,
+                &physical,
+                &descriptor_path,
+                &crate::scip_raw::sha(&descriptor),
+                &BatchLimits::PRODUCTION,
+                Default::default(),
+                &cancel,
+            )
+            .unwrap();
+            let pin = store
+                .publish_semantic_batch(&joined, admitted.stage_mut(), native_pin, &writer, &cancel)
+                .unwrap();
+            drop(writer);
+            let declaration = |path, name| {
+                native
+                    .declarations
+                    .iter()
+                    .find(|d| d.document.path == path && d.name.as_deref() == Some(name))
+                    .unwrap()
+                    .clone()
+            };
+            Self {
+                _state: state,
+                _root: root,
+                store,
+                pin,
+                native_pin,
+                caller: declaration(PATH, "caller"),
+                target: declaration(if split { ENDPOINT } else { PATH }, "target"),
+                module: native
+                    .declarations
+                    .iter()
+                    .find(|d| {
+                        d.kind == "module" && d.ancestors.is_empty() && d.document.path == PATH
+                    })
+                    .unwrap()
+                    .clone(),
+            }
+        }
+
+        pub(crate) fn advance(&self) -> IndexPin {
+            // Change the native inventory without changing the source or endpoint versions.
+            fs::write(
+                self._root.path().join("extra.js"),
+                "function unrelated() { return 1; }\n",
+            )
+            .unwrap();
+            self.serve(self.pin)
+        }
+
+        fn serve(&self, prior: IndexPin) -> IndexPin {
+            let root = self._root.path().canonicalize().unwrap();
+            crate::index_coordinator::IndexJobCoordinator::prepare_with_session(
+                &self.store,
+                Some(prior),
+                self.store.writer_session_for_tests().unwrap(),
+            )
+            .unwrap()
+            .run_serving(
+                &crate::model::IndexOptions::new(root),
+                &Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .unwrap()
+        }
+
+        pub(crate) fn endpoint(&self, name: &str) -> Declaration {
+            self.store
+                .evidence_response()
+                .unwrap()
+                .architecture_reference_document(self.pin, &self.target.document)
+                .unwrap()
+                .declarations
+                .into_iter()
+                .find(|decl| decl.name.as_deref() == Some(name))
+                .unwrap()
+        }
+
+        pub(crate) fn edit(&self, sql: &str) {
+            Connection::open(self.store.index_db_path_for_tests())
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap();
+        }
+
+        pub(crate) fn relation(
+            &self,
+            pin: IndexPin,
+            direction: GraphDirection,
+            subjects: &[&Declaration],
+            scope: &McpReferenceScope<'_>,
+        ) -> McpReferenceRelation {
+            self.store
+                .evidence_response()
+                .unwrap()
+                .mcp_producer_references(pin, None, direction, subjects, scope, &mut || Ok(()))
+                .unwrap()
+        }
+    }
+
+    /// #1690: the key pass sorts its matching rows before it yields the first, so a bound
+    /// that only counted yielded rows could not bound that sort. The site bound is checked
+    /// first by a count that the target or owner index serves without any temporary B-tree.
+    #[test]
+    fn the_site_bound_is_index_served_before_the_sorting_key_pass() {
+        let fixture = ReferenceFixture::new();
+        let read = fixture.store.evidence_response().unwrap();
+        let db = Connection::open(fixture.store.index_db_path_for_tests()).unwrap();
+        let plan = |sql: &str| {
+            let mut statement = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            statement
+                .query_map(
+                    params![
+                        None::<&str>,
+                        None::<&str>,
+                        None::<&str>,
+                        None::<&str>,
+                        None::<&str>,
+                        None::<&str>
+                    ],
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        for (direction, subject) in [
+            (GraphDirection::Callers, &fixture.target),
+            (GraphDirection::Callees, &fixture.caller),
+        ] {
+            let (filter, _) = read
+                .reference_subjects(direction, &[subject], &mut || Ok(()))
+                .unwrap();
+            let bound = plan(&reference_bound_sql(filter));
+            assert!(
+                bound.iter().all(|step| !step.contains("TEMP B-TREE")),
+                "{direction:?}: {bound:#?}"
+            );
+            let index = match direction {
+                GraphDirection::Callers => "semantic_producer_references_target",
+                GraphDirection::Callees => "semantic_producer_references_owner",
+            };
+            assert!(
+                bound.iter().any(|step| step.contains(index)),
+                "{direction:?}: {bound:#?}"
+            );
+            let keys = plan(&reference_sql(filter, "m.fact_row", ""));
+            assert!(
+                keys.iter()
+                    .any(|step| step.contains("TEMP B-TREE FOR ORDER BY")),
+                "{direction:?}: the key pass sorts: {keys:#?}"
+            );
+        }
+    }
+
+    /// #1690 review: the bound and the key pass seek each reference's selected document by
+    /// the reference's own payload path, so their work stays flat however many documents the
+    /// selected revision holds. With 1,024 matching references, the VM steps at 64, 1,024 and
+    /// 4,096 documents are equal.
+    #[test]
+    fn the_bound_and_key_pass_do_not_scale_with_the_revision_documents() {
+        let fixture = ReferenceFixture::new();
+        let read = fixture.store.evidence_response().unwrap();
+        let selected = read.selected(Some(fixture.pin)).unwrap();
+        let producers = reference_producers(&read.db, &selected, None).unwrap();
+        let (filter, subjects) = read
+            .reference_subjects(GraphDirection::Callers, &[&fixture.target], &mut || Ok(()))
+            .unwrap();
+        drop(read);
+        let db = Connection::open(fixture.store.index_db_path_for_tests()).unwrap();
+        // Synthetic documents share one version's rows: only the read's work is measured.
+        db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        // 1,023 more uses of the target in the same document, 1,024 in all.
+        db.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1023)
+             INSERT INTO semantic_producer_references
+             SELECT r.payload_id,1000000+2*n.i,1000001+2*n.i,r.target_language,r.target_path,
+                 r.target_id,r.owner_id,r.provenance_ordinal,r.body
+             FROM semantic_producer_references r, n",
+            [],
+        )
+        .unwrap();
+        let documents = |count: i64| {
+            let existing: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM revision_documents WHERE revision_id=?1 AND language='rust'",
+                    [&selected.key],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "WITH RECURSIVE n(i) AS (SELECT ?2 UNION ALL SELECT i+1 FROM n WHERE i<?3)
+                 INSERT INTO revision_documents
+                 SELECT d.revision_id,d.language,'gen/'||n.i||'.rs',d.vid,d.gid,d.cid,
+                     d.capture_stat,d.coverage_requested,d.coverage_selected,d.coverage_state,
+                     d.coverage_diagnostic,1000000+n.i,d.class_complete
+                 FROM revision_documents d, n
+                 WHERE d.revision_id=?1 AND d.language='rust' AND d.path='src/lib.rs'",
+                params![selected.key, existing, count - 1],
+            )
+            .unwrap();
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM revision_documents WHERE revision_id=?1 AND language='rust'",
+                    [&selected.key],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+                count
+            );
+        };
+        let steps = |sql: &str, limit: Option<i64>| {
+            let mut statement = db.prepare(sql).unwrap();
+            let mut rows = statement
+                .query(params![
+                    selected.key,
+                    producers,
+                    subjects,
+                    None::<&str>,
+                    None::<&str>,
+                    limit
+                ])
+                .unwrap();
+            let mut first = None;
+            while let Some(row) = rows.next().unwrap() {
+                first.get_or_insert(row.get::<_, i64>(0).unwrap());
+            }
+            drop(rows);
+            (
+                first,
+                statement.get_status(rusqlite::StatementStatus::VmStep),
+            )
+        };
+        let bound = reference_bound_sql(filter);
+        let keys = reference_sql(filter, "m.fact_row", "");
+        let mut measured = Vec::new();
+        for count in [64, 1024, 4096] {
+            documents(count);
+            let (matched, bound_steps) = steps(&bound, Some(1_000_000));
+            assert_eq!(matched, Some(1024), "{count} documents");
+            measured.push((count, bound_steps, steps(&keys, None).1));
+        }
+        for (count, bound_steps, key_steps) in &measured[1..] {
+            assert_eq!(
+                (*bound_steps, *key_steps),
+                (measured[0].1, measured[0].2),
+                "work is flat in the documents: {count} vs 64, {measured:?}"
+            );
+        }
+    }
+
+    /// #1690: a read decodes only its window's rows, and still counts the whole scoped
+    /// segment; more matching rows than the reference site bound fail `bounded_work`.
+    #[test]
+    fn a_window_decodes_only_its_rows_and_counts_the_whole_segment() {
+        let fixture = ReferenceFixture::new();
+        let read = |window| {
+            fixture.relation(
+                fixture.pin,
+                GraphDirection::Callers,
+                &[&fixture.target],
+                &McpReferenceScope {
+                    window,
+                    ..Default::default()
+                },
+            )
+        };
+        EvidenceResponse::take_reference_rows_decoded_for_tests();
+        for (window, rows) in [
+            (
+                ReferenceWindow {
+                    offset: 0,
+                    limit: 0,
+                },
+                0,
+            ),
+            (
+                ReferenceWindow {
+                    offset: 1,
+                    limit: 5,
+                },
+                0,
+            ),
+            (
+                ReferenceWindow {
+                    offset: 0,
+                    limit: 5,
+                },
+                1,
+            ),
+            (ReferenceWindow::ALL, 1),
+        ] {
+            let relation = read(window);
+            assert_eq!(relation.totals, [1], "{window:?}");
+            assert_eq!(relation.offset, window.offset);
+            assert_eq!(relation.groups[0].len(), rows, "{window:?}");
+            assert_eq!(
+                EvidenceResponse::take_reference_rows_decoded_for_tests(),
+                rows,
+                "only the window's rows are decoded: {window:?}"
+            );
+        }
+        // A scope filter applies before counting.
+        let none = BTreeSet::new();
+        let scoped = fixture.relation(
+            fixture.pin,
+            GraphDirection::Callers,
+            &[&fixture.target],
+            &McpReferenceScope {
+                documents: Some(&none),
+                ..Default::default()
+            },
+        );
+        assert_eq!(scoped.totals, [0]);
+        let _limit = crate::references::set_site_limit_for_tests(0);
+        let error = fixture
+            .store
+            .evidence_response()
+            .unwrap()
+            .mcp_producer_references(
+                fixture.pin,
+                None,
+                GraphDirection::Callers,
+                &[&fixture.target],
+                &McpReferenceScope {
+                    window: ReferenceWindow {
+                        offset: 0,
+                        limit: 0,
+                    },
+                    ..Default::default()
+                },
+                &mut || Ok(()),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "bounded_work: reference site count");
+    }
+
+    #[test]
+    fn owned_reference_respects_handler_range_without_changing_calls() {
+        let fixture = ReferenceFixture::new();
+        let relation = |scope: &McpReferenceScope<'_>| {
+            fixture.relation(
+                fixture.pin,
+                GraphDirection::Callees,
+                &[&fixture.caller],
+                scope,
+            )
+        };
+        let outgoing = relation(&McpReferenceScope::default());
+        assert_eq!(outgoing.groups[0].len(), 1);
+        let row = &outgoing.groups[0][0];
+        assert_eq!(&TEXT[row.fact.range.start..row.fact.range.end], "target");
+        assert_eq!(
+            row.fact.owner_syntax_id.as_deref(),
+            Some(fixture.caller.syntax_id.as_str())
+        );
+        assert_eq!(row.fact.target_syntax_id, fixture.target.syntax_id);
+        assert_eq!(row.provenance.id, row.fact.provenance_id);
+        assert_eq!(
+            row.provenance.derived_from.as_ref(),
+            Some(&row.fact.derived_from)
+        );
+        assert_eq!(row.origin, None);
+        let in_range = |range| {
+            relation(&McpReferenceScope {
+                range: Some(range),
+                ..Default::default()
+            })
+            .groups[0]
+                .len()
+        };
+        assert_eq!(in_range(&row.fact.range), 1, "an exact fit is included");
+        assert_eq!(
+            in_range(&crate::native_records::Range {
+                start: row.fact.range.start,
+                end: row.fact.range.end - 1,
+            }),
+            0,
+            "clipping only the end excludes the occurrence"
+        );
+        let clipped = crate::native_records::Range {
+            start: row.fact.range.start + 1,
+            end: row.fact.range.end,
+        };
+        assert!(
+            relation(&McpReferenceScope {
+                range: Some(&clipped),
+                ..Default::default()
+            })
+            .groups[0]
+                .is_empty(),
+            "a handler must contain the whole producer span"
+        );
+        let read = fixture.store.evidence_response().unwrap();
+        let native = read
+            .mcp_outgoing(
+                &fixture.caller.syntax_id,
+                10,
+                Some(fixture.pin),
+                &std::time::Instant::now,
+                std::time::Instant::now() + crate::testing::HANG_BACKSTOP,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            native.calls.len(),
+            1,
+            "only the independently measured call"
+        );
+    }
+
+    #[test]
+    fn incoming_keeps_unowned_facts_but_filters_owned_tests_and_documents() {
+        let fixture = ReferenceFixture::new();
+        let read = |direction, subject: &Declaration, scope: &McpReferenceScope<'_>| {
+            fixture
+                .relation(fixture.pin, direction, &[subject], scope)
+                .groups
+                .remove(0)
+        };
+        let incoming = GraphDirection::Callers;
+        let outgoing = GraphDirection::Callees;
+        let no_tests = McpReferenceScope {
+            include_tests: false,
+            ..Default::default()
+        };
+        let no_files = BTreeSet::new();
+        let no_apps = McpReferenceScope {
+            documents: Some(&no_files),
+            ..Default::default()
+        };
+        assert_eq!(read(incoming, &fixture.target, &no_tests).len(), 1);
+        assert!(read(incoming, &fixture.target, &no_apps).is_empty());
+        assert!(read(outgoing, &fixture.caller, &no_apps).is_empty());
+
+        fixture.edit(
+            "UPDATE native_version_declarations SET role='test'
+                      WHERE syntax_id IN (SELECT owner_id FROM semantic_producer_references)",
+        );
+        assert!(read(incoming, &fixture.target, &no_tests).is_empty());
+        assert!(read(outgoing, &fixture.caller, &no_tests).is_empty());
+        assert_eq!(
+            read(
+                outgoing,
+                &fixture.caller,
+                &McpReferenceScope {
+                    test_root: Some(&fixture.caller.syntax_id),
+                    ..no_tests
+                }
+            )
+            .len(),
+            1
+        );
+        let only_outer = BTreeSet::from([fixture.module.syntax_id.clone()]);
+        let eligible = McpReferenceScope {
+            owners: Some(&only_outer),
+            ..Default::default()
+        };
+        assert!(read(incoming, &fixture.target, &eligible).is_empty());
+
+        // The read-side representation of an ambiguous owner is the same as no owner.
+        // A containing declaration still exists, but the read must never promote it.
+        fixture.edit(
+            "UPDATE semantic_producer_references
+                      SET owner_id=NULL,body=json_set(body,'$.ownerSyntaxId',NULL)",
+        );
+        let unowned = read(incoming, &fixture.target, &McpReferenceScope::default());
+        assert_eq!(unowned.len(), 1);
+        assert_eq!(unowned[0].fact.owner_syntax_id, None);
+        assert!(read(incoming, &fixture.target, &eligible).is_empty());
+        assert!(read(outgoing, &fixture.caller, &McpReferenceScope::default()).is_empty());
+        assert!(read(outgoing, &fixture.module, &McpReferenceScope::default()).is_empty());
+    }
+
+    #[test]
+    fn only_equivalent_resolved_native_reference_suppresses_a_producer_row() {
+        let fixture = ReferenceFixture::new();
+        let count = || {
+            fixture
+                .relation(
+                    fixture.pin,
+                    GraphDirection::Callers,
+                    &[&fixture.target],
+                    &McpReferenceScope::default(),
+                )
+                .groups[0]
+                .len()
+        };
+        assert_eq!(count(), 1);
+        // An index-only witness lets the read see the nearby/same-span alternative states
+        // without changing the producer's independently admitted reference.
+        fixture.edit(
+            "INSERT INTO native_version_references
+               SELECT d.vid,zeroblob(16),f.owner_id,1000,f.start_byte-1,f.end_byte,'target','target'
+               FROM semantic_producer_references f JOIN semantic_payloads p USING(payload_id)
+               JOIN document_versions d ON d.id=p.version_id;
+             INSERT INTO semantic_references(
+                 payload_id,reference_id,ordinal,owner_id,start_byte,end_byte,spelling,
+                 lookup_key,site,resolution,declared_kind,declared_internal_syntax_id,
+                 declared_internal_language,declared_internal_path,provenance_ordinal)
+               SELECT payload_id,zeroblob(16),1000,owner_id,start_byte-1,end_byte,'target',
+                 'target','use','resolved','internal',target_id,target_language,target_path,provenance_ordinal
+               FROM semantic_producer_references;",
+        );
+        assert_eq!(count(), 1, "overlap alone is not logical equivalence");
+        fixture.edit(
+            "UPDATE native_version_references SET start_byte=start_byte+1 WHERE id=zeroblob(16);
+             UPDATE semantic_references SET start_byte=start_byte+1,
+                 declared_internal_syntax_id=owner_id WHERE reference_id=zeroblob(16);",
+        );
+        assert_eq!(
+            count(),
+            1,
+            "the same span can resolve to another declaration"
+        );
+        fixture.edit(
+            "UPDATE semantic_references SET resolution='unresolved' WHERE reference_id=zeroblob(16);",
+        );
+        assert_eq!(count(), 1, "unresolved syntax is not a native proof");
+        fixture.edit(
+            "UPDATE semantic_references SET resolution='resolved',declared_internal_syntax_id=
+                 (SELECT target_id FROM semantic_producer_references) WHERE reference_id=zeroblob(16);",
+        );
+        assert_eq!(count(), 0, "an equivalent resolved native reference wins");
+    }
+
+    #[test]
+    fn selected_reference_requires_eligible_older_basis_endpoints() {
+        let fixture = ReferenceFixture::split();
+        let head = fixture.advance();
+        assert_ne!(head, fixture.pin);
+        let scope = McpReferenceScope::default();
+        let try_rows = |pin, target: &Declaration| {
+            let read = fixture.store.evidence_response().unwrap();
+            let directional = |direction, subject| {
+                read.mcp_producer_references(pin, None, direction, &[subject], &scope, &mut || {
+                    Ok(())
+                })
+                .map(|mut relation| relation.groups.remove(0))
+            };
+            (
+                directional(GraphDirection::Callers, target),
+                directional(GraphDirection::Callees, &fixture.caller),
+                read.architecture_producer_references(
+                    pin,
+                    Default::default(),
+                    |_, _| true,
+                    &mut || Ok(()),
+                ),
+            )
+        };
+        let rows = |pin| {
+            let (incoming, outgoing, architecture) = try_rows(pin, &fixture.target);
+            (incoming.unwrap(), outgoing.unwrap(), architecture.unwrap())
+        };
+        let (incoming, outgoing, architecture) = rows(head);
+        let (pinned_in, pinned_out, pinned_arch) = rows(fixture.pin);
+        for (historical, pinned) in [
+            (incoming, pinned_in),
+            (outgoing, pinned_out),
+            (architecture, pinned_arch),
+        ] {
+            let [historical] = historical.as_slice() else {
+                panic!("missing eligible historical fact")
+            };
+            let [pinned] = pinned.as_slice() else {
+                panic!("missing pinned fact")
+            };
+            let projection = historical.projection.as_ref().unwrap();
+            assert_eq!(projection.current_pin, head);
+            assert_eq!(projection.semantic_basis_pin, fixture.pin);
+            assert_eq!(
+                projection.semantic_status,
+                crate::model::SemanticStatus::OlderBasis
+            );
+            assert_eq!(
+                projection.effective_freshness(historical.provenance.freshness),
+                sem::Freshness::PossiblyStale
+            );
+            assert_eq!(historical.fact, pinned.fact);
+            assert_eq!(historical.version_id, pinned.version_id);
+            assert!(pinned.projection.is_none());
+        }
+        let display = |pin| {
+            let payload = fixture
+                .store
+                .evidence_response()
+                .unwrap()
+                .architecture_response(
+                    "references",
+                    &serde_json::json!({"expectedBasis":pin,"paths":[PATH]}),
+                    &mut || Ok(()),
+                )
+                .unwrap();
+            payload["production"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|edge| edge["sites"].as_array().unwrap())
+                .filter(|site| site["target"]["syntaxId"] == fixture.target.syntax_id)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let projected = display(head);
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0]["projection"]["semanticStatus"], "olderBasis");
+        assert_eq!(projected[0]["freshness"], "possiblyStale");
+        assert_eq!(display(fixture.pin).len(), 1);
+        assert!(display(fixture.pin)[0].get("projection").is_none());
+
+        let expr = fixture.endpoint("expr");
+        let count = |pin| {
+            fixture
+                .relation(pin, GraphDirection::Callers, &[&expr], &scope)
+                .unmeasured
+                .documents
+        };
+        assert_eq!(count(fixture.pin), 0);
+        assert_eq!(
+            count(head),
+            1,
+            "older-basis region proof cannot cover current source"
+        );
+
+        // Exercise a dependency-pending endpoint with an unchanged native version. The
+        // source remains eligible, and the exact same proof remains visible at its pin.
+        let pending = |path, pending| {
+            fixture.edit(&format!(
+                "UPDATE semantic_projection_documents SET pending={pending}
+             WHERE revision_id='{}' AND producer_id='rust-analyzer' AND path='{path}'",
+                semantic_pin_key(head),
+            ))
+        };
+        let assert_omitted = || {
+            let (a, b, c) = rows(head);
+            assert!(a.is_empty() && b.is_empty() && c.is_empty());
+            let (a, b, c) = rows(fixture.pin);
+            assert_eq!((a.len(), b.len(), c.len()), (1, 1, 1));
+        };
+        pending(ENDPOINT, 1);
+        assert_omitted();
+        assert!(display(head).is_empty());
+        pending(ENDPOINT, 0);
+        assert_eq!(rows(head).0.len(), 1);
+        pending(PATH, 1);
+        assert_omitted();
+        assert!(display(head).is_empty());
+        assert_eq!(count(head), 1);
+        pending(PATH, 0);
+        assert_eq!(rows(head).2.len(), 1);
+
+        let assert_corrupt = |target, message: &str| {
+            let (incoming, outgoing, architecture) = try_rows(head, target);
+            for result in [incoming, outgoing, architecture] {
+                let error = result.unwrap_err();
+                assert!(
+                    error.downcast_ref::<SelectedIntegrity>().is_some(),
+                    "{error:#}"
+                );
+                assert!(error.to_string().contains(message), "{error:#}");
+            }
+        };
+        for (path, message) in [
+            (PATH, "source projection document disposition missing"),
+            (ENDPOINT, "target projection document disposition missing"),
+        ] {
+            fixture.edit(&format!(
+                "DELETE FROM semantic_projection_documents
+                 WHERE revision_id='{}' AND producer_id='rust-analyzer' AND path='{path}'",
+                semantic_pin_key(head),
+            ));
+            assert_corrupt(&fixture.target, message);
+            fixture.edit(&format!(
+                "INSERT INTO semantic_projection_documents VALUES('{}','rust-analyzer','rust','{path}',0)",
+                semantic_pin_key(head),
+            ));
+            assert_eq!(rows(head).2.len(), 1);
+        }
+
+        // The endpoint version and disposition are still eligible. Break the selected
+        // fact's declaration link without damaging the admitted native manifest.
+        fixture.edit(
+            "UPDATE semantic_producer_references SET target_id=zeroblob(16),
+             body=json_set(body,'$.targetSyntaxId','sid:v1:00000000000000000000000000000000')",
+        );
+        let mut missing = fixture.target.clone();
+        missing.syntax_id = "sid:v1:00000000000000000000000000000000".into();
+        assert_corrupt(&missing, "selected producer reference target absent");
+        let target_hex = hex::encode(id_codec::encode_sid(&fixture.target.syntax_id).unwrap());
+        fixture.edit(&format!(
+            "UPDATE semantic_producer_references SET target_id=x'{target_hex}',
+             body=json_set(body,'$.targetSyntaxId','{}')",
+            fixture.target.syntax_id,
+        ));
+        assert_eq!(rows(head).2.len(), 1);
+
+        // Read real later manifests with a changed, then removed endpoint. Force only
+        // the source eligible to exercise the endpoint guard instead of source pending.
+        let force_source_eligible = |pin| {
+            fixture.edit(&format!(
+                "UPDATE semantic_projection_documents SET pending=0
+                 WHERE revision_id='{}' AND producer_id='rust-analyzer' AND path='{PATH}'",
+                semantic_pin_key(pin),
+            ));
+        };
+        let endpoint = fixture._root.path().join(ENDPOINT);
+        let text = fs::read_to_string(&endpoint).unwrap();
+        fs::write(&endpoint, format!("{text}// changed endpoint version\n")).unwrap();
+        let changed = fixture.serve(head);
+        force_source_eligible(changed);
+        // Even an eligible disposition cannot authorize an older endpoint version.
+        fixture.edit(&format!(
+            "UPDATE semantic_projection_documents SET pending=0
+             WHERE revision_id='{}' AND producer_id='rust-analyzer' AND path='{ENDPOINT}'",
+            semantic_pin_key(changed),
+        ));
+        fs::remove_file(fixture._root.path().join(ENDPOINT)).unwrap();
+        let removed = fixture.serve(changed);
+        force_source_eligible(removed);
+        let read = fixture.store.evidence_response().unwrap();
+        let version = |pin, document| {
+            v8_native_scope_for(&read.db, document, &read.selected(Some(pin)).unwrap())
+                .unwrap()
+                .map(|scope| scope.version_id)
+        };
+        let source = fixture.caller.document.as_ref();
+        let target = fixture.target.document.as_ref();
+        assert_eq!(version(changed, source), version(fixture.pin, source));
+        assert_eq!(version(removed, source), version(fixture.pin, source));
+        assert_ne!(
+            version(changed, target).unwrap(),
+            version(fixture.pin, target).unwrap()
+        );
+        assert!(version(removed, target).is_none());
+        drop(read);
+        for pin in [changed, removed] {
+            let projection = fixture
+                .store
+                .semantic_projection_at(pin, "rust-analyzer", "rust", PATH)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                projection.semantic_status,
+                crate::model::SemanticStatus::OlderBasis
+            );
+            assert_eq!(projection.semantic_basis_pin, fixture.pin);
+            let (incoming, outgoing, architecture) = rows(pin);
+            assert!(incoming.is_empty() && outgoing.is_empty() && architecture.is_empty());
+        }
+        let (incoming, outgoing, architecture) = rows(fixture.pin);
+        assert_eq!(
+            (incoming.len(), outgoing.len(), architecture.len()),
+            (1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn missing_current_reference_target_returns_selected_integrity() {
+        for missing_document in [false, true] {
+            let fixture = ReferenceFixture::split();
+            assert_eq!(
+                fixture
+                    .relation(
+                        fixture.pin,
+                        GraphDirection::Callees,
+                        &[&fixture.caller],
+                        &McpReferenceScope::default(),
+                    )
+                    .groups[0]
+                    .len(),
+                1
+            );
+            // Break only the stored fact's endpoint, not the admitted native manifest.
+            if missing_document {
+                fixture.edit(
+                    "UPDATE semantic_producer_references SET target_path='src/missing.rs',
+                     body=json_set(body,'$.targetDocument.path','src/missing.rs')",
+                );
+            } else {
+                fixture.edit(
+                    "UPDATE semantic_producer_references SET target_id=zeroblob(16),
+                     body=json_set(body,'$.targetSyntaxId','sid:v1:00000000000000000000000000000000')",
+                );
+            }
+            let read = fixture.store.evidence_response().unwrap();
+            let directional = read
+                .mcp_producer_references(
+                    fixture.pin,
+                    None,
+                    GraphDirection::Callees,
+                    &[&fixture.caller],
+                    &McpReferenceScope::default(),
+                    &mut || Ok(()),
+                )
+                .err()
+                .unwrap();
+            let architecture = read
+                .architecture_producer_references(
+                    fixture.pin,
+                    Default::default(),
+                    |_, _| true,
+                    &mut || Ok(()),
+                )
+                .err()
+                .unwrap();
+            for error in [directional, architecture] {
+                assert!(
+                    error.downcast_ref::<SelectedIntegrity>().is_some(),
+                    "{error:#}"
+                );
+                assert!(
+                    error
+                        .to_string()
+                        .contains("selected producer reference target absent")
+                );
+            }
+        }
     }
 }
 
@@ -4395,6 +6204,7 @@ mod enriched_read_tests {
                 .unwrap();
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].0, "Target");
+            assert!(!hits[0].2.is_empty());
         });
     }
 
@@ -6326,4 +8136,95 @@ mod find_scope_tests {
         let error = read.mcp_find("Alpha", 20, Some(pin)).err().unwrap();
         assert!(error.downcast_ref::<SelectedIntegrity>().is_some());
     }
+}
+
+/// The selected producer payloads a reference read joins: `?1` is the selected revision,
+/// `?2` the JSON map of selected producers by language and `?4`, when not null, the JSON
+/// array of source paths a display read selects (#1743).
+const REFERENCE_PAYLOADS: &str = "WITH payloads AS (
+            SELECT d.vid,v.id AS version_id,v.content_hash,d.language,d.path,
+                n.source_set_id AS source_set,c.payload_id,c.tuple_id,c.producer_id,
+                c.revision_id AS reading,b.native_revision_id AS native,o.basis_pin,
+                b.published_index_revision AS basis_revision,pd.pending AS source_pending
+            FROM revision_documents d
+            JOIN native_revisions n ON n.id=d.revision_id
+            JOIN document_versions v ON v.vid=d.vid
+            JOIN json_each(?2) producer ON producer.key=d.language
+            LEFT JOIN semantic_projection_origins o ON o.revision_id=d.revision_id AND o.producer_id=producer.value
+            LEFT JOIN semantic_projection_documents pd ON pd.revision_id=o.revision_id
+                AND pd.producer_id=o.producer_id AND pd.language=d.language AND pd.path=d.path
+            JOIN semantic_coverage c ON c.revision_id=coalesce(o.basis_pin,d.revision_id)
+                AND c.producer_id=producer.value AND c.language=d.language AND c.path=d.path
+            JOIN native_revisions b ON b.id=c.revision_id AND b.source_set_id=n.source_set_id
+            JOIN semantic_payloads p ON p.payload_id=c.payload_id
+            WHERE d.revision_id=?1 AND c.selected=1
+              AND (?4 IS NULL OR d.path IN (SELECT value FROM json_each(?4)))
+              AND c.state IN ('complete','partial') AND pd.pending IS NOT 1
+              AND ((d.coverage_selected=1 AND p.version_id=v.id)
+                OR (o.basis_pin IS NOT NULL AND pd.pending IS NULL))
+        )";
+
+/// #1690: an index-served bound on a directional read's matching rows, before any sort: at
+/// most `?6` rows of `filter` (its subjects in `?3`) are visited, with no ORDER BY. `?4` and
+/// `?5` are the display path filters, null here.
+fn reference_bound_sql(filter: &str) -> String {
+    format!(
+        "{REFERENCE_PAYLOADS}, matching AS ({filter})
+        SELECT count(*) FROM (SELECT 1 FROM matching WHERE ?5 IS NULL LIMIT ?6)"
+    )
+}
+
+/// One selected producer reference read: `filter` is the `matching` CTE (its subjects in
+/// `?3`), `columns` the selected columns and `proofs` any further joins they need. `?5`, when
+/// not null, is the JSON array of destination paths a display read selects (#1743), and
+/// `?6` the JSON array of the fact rows to keep. The order is the #1690 segment order within
+/// each subject.
+fn reference_sql(filter: &str, columns: &str, proofs: &str) -> String {
+    // Current rows must reach a current declaration. A projection instead follows
+    // the publisher's endpoint disposition for this producer at the same basis, in
+    // addition to checking the endpoint's native version (Decision 0021 D4).
+    // Keep damaged rows visible to the decoder: as in semantic_projection_for, a
+    // current document covered by the projecting producer must have a disposition.
+    format!(
+        "{REFERENCE_PAYLOADS}, matching AS ({filter})
+        SELECT {columns}
+        FROM matching m
+        JOIN semantic_producer_references r ON r.rowid=m.fact_row
+        LEFT JOIN native_version_declarations owner ON owner.vid=m.vid AND owner.syntax_id=r.owner_id
+        LEFT JOIN revision_documents td ON td.revision_id=?1 AND td.language=r.target_language AND td.path=r.target_path
+        LEFT JOIN native_version_declarations target ON target.vid=td.vid AND target.syntax_id=r.target_id
+        LEFT JOIN revision_documents old
+          ON old.revision_id=m.basis_pin AND old.language=td.language AND old.path=td.path AND old.vid=td.vid
+        LEFT JOIN semantic_projection_documents endpoint
+          ON m.basis_pin IS NOT NULL AND endpoint.revision_id=td.revision_id
+          AND endpoint.producer_id=m.producer_id AND endpoint.language=td.language AND endpoint.path=td.path
+        LEFT JOIN semantic_revision_producers target_producer
+          ON m.basis_pin IS NOT NULL AND target_producer.revision_id=td.revision_id AND target_producer.id=m.producer_id
+        LEFT JOIN semantic_producer_languages target_language
+          ON target_language.id=target_producer.id AND target_language.version=target_producer.version
+          AND target_language.language=td.language
+        LEFT JOIN semantic_provenance p ON p.payload_id=r.payload_id AND p.ordinal=r.provenance_ordinal
+        LEFT JOIN semantic_basis b ON b.payload_id=p.payload_id AND b.basis_id=p.basis_id
+        LEFT JOIN semantic_coverage_freshness f ON f.revision_id=m.reading AND f.tuple_id=m.tuple_id AND f.basis_id=b.basis_id
+        {proofs}
+        WHERE (?6 IS NULL OR m.fact_row IN (SELECT value FROM json_each(?6)))
+          AND (?5 IS NULL OR r.target_path IN (SELECT value FROM json_each(?5)))
+          AND ((m.basis_pin IS NOT NULL AND m.source_pending IS NULL)
+          OR (target_language.language IS NOT NULL AND endpoint.pending IS NULL)
+          OR ((m.basis_pin IS NULL OR (old.vid IS NOT NULL AND endpoint.pending=0))
+            AND (target.syntax_id IS NULL OR (f.freshness IS NOT 'stale' AND NOT EXISTS (
+                SELECT 1 FROM semantic_references nr
+                JOIN native_version_references nv INDEXED BY native_version_references_span
+                  ON nv.vid=m.vid AND nv.id=nr.reference_id
+                JOIN semantic_provenance np ON np.payload_id=nr.payload_id AND np.ordinal=nr.provenance_ordinal
+                JOIN semantic_coverage_freshness nf ON nf.revision_id=m.reading AND nf.tuple_id=m.tuple_id AND nf.basis_id=np.basis_id
+                WHERE nr.payload_id=m.payload_id AND nr.site='use' AND nr.resolution='resolved'
+                  AND nr.declared_kind='internal' AND nf.freshness<>'stale'
+                  AND nv.start_byte=r.start_byte AND nv.end_byte=r.end_byte
+                  AND nr.start_byte=r.start_byte AND nr.end_byte=r.end_byte
+                  AND nr.declared_internal_language=r.target_language AND nr.declared_internal_path=r.target_path
+                  AND nr.declared_internal_syntax_id=r.target_id
+            )))))
+        ORDER BY m.subject,m.path,m.language,r.start_byte,r.end_byte,r.target_language,r.target_path,r.target_id"
+    )
 }

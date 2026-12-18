@@ -3,9 +3,8 @@
 use super::{
     Config, DocumentEvaluation, ExceptionKind, ExplanationGroups, ExternalSelector, RulesBase,
     Targets,
-    apps::{
-        AppScope, LayerMatcher, Scopes, authored_roots, detect_under, effective_apps, validate_apps,
-    },
+    apps::{AppScope, LayerMatcher, Scopes, detect_under, effective_apps, validate_apps},
+    bundle::relocate,
     declarations::package_closure,
     error, glob_matches,
     parse::{descriptor, pattern},
@@ -57,16 +56,20 @@ pub(super) fn layer_verdict(
             None => ("unknown", "cross_app"),
         };
     }
-    let from = &config.layers[s];
-    let to = &config.layers[t];
+    // Two layers that share an app are of one rules file, whose policy decides (#1569).
+    let (Some(from), Some(to)) = (config.layer_of(s), config.layer_of(t)) else {
+        return ("unknown", "cross_app");
+    };
+    let file = from.file;
+    let (from, to) = (from.layer, to.layer);
     if to.order.is_none() {
         return ("conforms", "shared");
     }
     let (policy, key) = match (from.order, to.order) {
         (Some(a), Some(b)) if a < b => return ("conforms", "order"),
         (Some(a), Some(b)) if a > b => return ("deviates", "order"),
-        (Some(_), Some(_)) => (config.peers.as_deref(), "peers"),
-        _ => (config.shared_outbound.as_deref(), "shared_outbound"),
+        (Some(_), Some(_)) => (file.peers.as_deref(), "peers"),
+        _ => (file.shared_outbound.as_deref(), "shared_outbound"),
     };
     if policy == Some("allow") {
         ("conforms", key)
@@ -80,15 +83,25 @@ pub(super) fn portable_source_set<'a>(
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Option<&'a str>> {
-    let Some(span) = config
-        .exceptions
-        .iter()
-        .find_map(|exception| match &exception.kind {
-            ExceptionKind::ModulePair { span, .. } => Some(span),
+    // The first pair exception of the bundle, the root file's first, locates the errors.
+    let files = std::iter::once((config, None)).chain(
+        config
+            .nested_files()
+            .iter()
+            .map(|file| (&file.config, Some(file.path.as_str()))),
+    );
+    let Some((text, path, span)) = files
+        .flat_map(|(file, path)| file.exceptions.iter().map(move |e| (file, path, e)))
+        .find_map(|(file, path, exception)| match &exception.kind {
+            ExceptionKind::ModulePair { span, .. } => Some((&file.text, path, span)),
             ExceptionKind::Declaration(_) => None,
         })
     else {
         return Ok(None);
+    };
+    let located = |error: anyhow::Error| match path {
+        Some(path) => relocate(path, error),
+        None => error,
     };
     let mut scope = None;
     for source_set in snapshot
@@ -108,28 +121,30 @@ pub(super) fn portable_source_set<'a>(
             "bounded_work: portable exception scope budget"
         );
         if scope.is_some_and(|current| current != source_set) {
-            return Err(error(
-                &config.text,
+            return Err(located(error(
+                text,
                 span.clone(),
                 "ambiguity",
                 "token",
                 "portable layer exceptions require one source set across the full checkout",
-            ));
+            )));
         }
         scope = Some(source_set);
     }
     scope.map(Some).ok_or_else(|| {
-        error(
-            &config.text,
+        located(error(
+            text,
             span.clone(),
             "reference",
             "token",
             "portable layer exceptions require an admitted source set",
-        )
+        ))
     })
 }
 pub(super) fn decorate(config: &Config, source_set: Option<&str>, row: &mut Value) {
-    if let Some(e) = config.exceptions.iter().find(|e| {
+    // A pair belongs in one file (#1569), so the first matching exception of the bundle is
+    // the only one.
+    if let Some(e) = config.all_exceptions().find(|e| {
         row["rule"] == e.rule
             && match &e.kind {
                 ExceptionKind::Declaration(target) => {
@@ -517,8 +532,7 @@ fn prepare_with_workers(
             crate::apps::candidates(&snapshot.manifests, &document_paths, &mut work, check)?;
         // #1569: absorption and hidden manifests are decided outside in, so the root file's
         // patterns never judge a manifest a nested app governs.
-        let authored = config.authored_apps();
-        let detected = detect_under(config, &candidates, &authored_roots(&authored), check)?;
+        let detected = detect_under(config, &candidates, check)?;
         (
             effective_apps(config, detected.apps, &document_paths)?,
             detected.unread,
@@ -530,11 +544,24 @@ fn prepare_with_workers(
     let scopes = Scopes::new(&apps.0);
     let mut source_bytes = 0usize;
     let mut documents = Vec::new();
+    // #1569, slice 4: the `$unassigned` rows of a nested scope whose own file forbids
+    // unassigned files.
+    let mut nested_unassigned = Vec::new();
     for doc in &snapshot.documents {
         check()?;
-        if !glob_matches(&filter, &doc.key.path)
-            || scopes.nested(&doc.key.path, &mut work, check)?.is_some()
-        {
+        if !glob_matches(&filter, &doc.key.path) {
+            continue;
+        }
+        if let Some(root) = scopes.nested(&doc.key.path, &mut work, check)? {
+            if let Some(file) = config
+                .nested_file(root)
+                .filter(|file| file.config.forbid_unassigned)
+            {
+                nested_unassigned.push(std::sync::Arc::new(super::DocumentRuleRows {
+                    unassigned: super::declarations::unassigned_row(&file.config, doc)?,
+                    ..Default::default()
+                }));
+            }
             continue;
         }
         source_bytes = source_bytes.saturating_add(doc.file.text.len());
@@ -579,6 +606,8 @@ fn prepare_with_workers(
         before_document: None,
     }
     .run(&documents, &mut work, workers, check)?;
+    let mut documents = documents;
+    documents.extend(nested_unassigned);
     let file_modules = super::centralize::file_modules(config, snapshot, &mut work, check)?;
     Ok(RulesBase {
         limit,
@@ -685,11 +714,7 @@ fn evaluate_filtered<'a>(
     let source_set = base.source_set.as_deref();
     let semantic = base.semantic;
     let modules = &refs.modules;
-    let layer_patterns: usize = config
-        .layers
-        .values()
-        .map(|layer| layer.patterns.len())
-        .sum();
+    let layer_patterns = config.pattern_count();
     let mut work = Work::new(base.limit);
     ensure!(
         work.charge(base.work_used),
@@ -829,6 +854,17 @@ fn evaluate_filtered<'a>(
     check()?;
     let partial_files = &refs.data["partialFiles"];
     let mut limitations = limitations(semantic);
+    // #1569, slice 4: a nested rules file the file above it absorbed is not read.
+    let unread_files = config.nested.unread;
+    if unread_files > 0 {
+        let n = unread_files;
+        limitations.push(format!(
+            "{n} nested rules file{} {} not read: the rules file above {} absorbs its Cargo workspace, by an authored app root or a hidden layer.",
+            if n == 1 { "" } else { "s" },
+            if n == 1 { "was" } else { "were" },
+            if n == 1 { "it" } else { "each" },
+        ));
+    }
     if base.unread_manifests > 0 {
         let n = base.unread_manifests;
         limitations.push(format!(
@@ -1097,8 +1133,9 @@ impl PolicyJoin<'_, '_> {
         }
         let source_layer = assignments.get(path).copied().flatten();
         // #1569: a source in a nested app is that app's: of this file's policies only the
-        // rules that protect a layer judge it, and its external packages are in no layer.
-        let nested = source_layer.is_some_and(|layer| scope.nested_layer(layer));
+        // rules that protect a layer judge it, and its external packages are in no layer. It
+        // is the app's with or without a layer of its own file (slice 4).
+        let nested = scope.nested_path(path);
         let external = ExternalSelector::from_identity(target);
         let target_layer = if nested && external.is_some() {
             None
@@ -1129,7 +1166,7 @@ impl PolicyJoin<'_, '_> {
                 .access_index
                 .matching(external.as_ref(), target_layer)
         };
-        let layered = nested || !config.layers.is_empty();
+        let layered = scope.layered(path);
         if !layered && !denied && access.is_empty() {
             return Ok(());
         }
@@ -1157,7 +1194,7 @@ impl PolicyJoin<'_, '_> {
             let mut row = json!({"rule":"$layers","target":source,"destination":target,"sourceLayer":source_layer,"destinationLayer":target_layer,"status":status,
                 "excepted":false,"exceptionReason":null,"constraints":[],"evidence":&evidence,"unresolved":unresolved,"referenceCount":edge["count"],"kindCounts":edge["kindCounts"],"projection":edge["projection"]});
             ensure!(
-                work.charge(config.exceptions.len()),
+                work.charge(config.exception_count()),
                 "bounded_work: exception match budget"
             );
             decorate(config, source_set, &mut row);
@@ -1291,7 +1328,7 @@ impl PolicyJoin<'_, '_> {
                 (row, owners)
             };
             ensure!(
-                work.charge(1 + config.exceptions.len()),
+                work.charge(1 + config.exception_count()),
                 "bounded_work: exception match budget"
             );
             decorate(config, source_set, &mut row);
@@ -1314,7 +1351,6 @@ impl PolicyJoin<'_, '_> {
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
         let Self {
-            config,
             scope,
             filter,
             assignments,
@@ -1333,11 +1369,9 @@ impl PolicyJoin<'_, '_> {
                 .as_str()
                 .context("store_unavailable: unresolved source path absent")?;
             let source_layer = assignments.get(path).copied().flatten();
-            // A file with no layers has no `$layers` rows; a nested app has its one (#1569).
-            if !glob_matches(filter, path)
-                || (config.layers.is_empty()
-                    && !source_layer.is_some_and(|layer| scope.nested_layer(layer)))
-            {
+            // A file with no layers has no `$layers` rows; a nested app has its one (#1569),
+            // or its own file's (slice 4).
+            if !glob_matches(filter, path) || !scope.layered(path) {
                 continue;
             }
             let module = module_by_id

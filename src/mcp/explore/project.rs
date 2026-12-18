@@ -1,8 +1,10 @@
 //! Page-local projection and frame fitting. Nothing here opens a read or loads configuration.
 use super::{ASPECTS, NAME};
 use crate::mcp::{architecture, projection, tools, wire};
-use crate::store::mcp_read::{McpDeclarationWithLines, McpNativeIncoming, McpOutgoingWithLines};
-use anyhow::{Result, ensure};
+use crate::store::mcp_read::{
+    McpDeclarationWithLines, McpNativeIncoming, McpOutgoingWithLines, McpReferenceRelation,
+};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -49,10 +51,12 @@ pub(super) enum Rows {
         /// Compact rows only: the stable lookup keys of the requested window's callers, by
         /// syntax ID (#1671).
         keys: BTreeMap<String, String>,
+        references: McpReferenceRelation,
     },
     Outgoing {
         facts: Box<McpOutgoingWithLines>,
         semantic: crate::store::McpSemantic,
+        references: McpReferenceRelation,
     },
     Check {
         rows: CheckRows,
@@ -128,8 +132,12 @@ impl Rows {
             }
             Self::Check { rows, .. } => rows.len(),
             Self::Source(source) => source.as_ref().map_or(0, |source| source.total_lines()),
-            Self::Incoming { facts, .. } => facts.relation.calls.len(),
-            Self::Outgoing { facts, .. } => facts.calls.len(),
+            Self::Incoming {
+                facts, references, ..
+            } => facts.relation.calls.len() + reference_total(references),
+            Self::Outgoing {
+                facts, references, ..
+            } => facts.calls.len() + reference_total(references),
         }
     }
 }
@@ -152,6 +160,33 @@ pub(super) fn structural_labels(semantic: bool) -> Value {
     );
     labels["semanticStatus"] = json!([]);
     labels
+}
+
+/// #1688: a references section's labels: each direction's own, from its header's
+/// completeness, combined under the section rules.
+fn reference_labels(meta: &Value, semantic: bool) -> Result<Value> {
+    let mut combined: Option<Value> = None;
+    for direction in ["out", "in"] {
+        let header = &meta["references"][direction];
+        if header.get("completeness").is_none() {
+            continue;
+        }
+        let envelope = architecture::envelope_with(&Value::Null, header.clone(), semantic);
+        let mut labels = header_labels(&envelope);
+        labels["semanticStatus"] = json!([]);
+        combined = Some(match combined {
+            Some(first) => label_union(&first, &labels)?,
+            None => labels,
+        });
+    }
+    Ok(combined.unwrap_or_else(|| structural_labels(semantic)))
+}
+
+fn header_labels(envelope: &Value) -> Value {
+    header(
+        envelope,
+        &["schemaVersion", "requestId", "evidenceBasis", "data"],
+    )
 }
 
 fn native_meta(data: &Value, incoming: bool) -> Value {
@@ -182,7 +217,59 @@ fn native_meta(data: &Value, incoming: bool) -> Value {
         "outgoing":if incoming {Value::Null}else{direction}})
 }
 
+/// #1690: the section's whole reference segment, counted on every read.
+fn reference_total(relation: &McpReferenceRelation) -> usize {
+    relation.totals.first().copied().unwrap_or(0)
+}
+
+fn native_window(range: &std::ops::Range<usize>, calls: usize) -> std::ops::Range<usize> {
+    range.start.min(calls)..range.end.min(calls)
+}
+
+fn append_references(
+    rows: &mut Vec<Value>,
+    meta: &mut Value,
+    range: &std::ops::Range<usize>,
+    calls: usize,
+    references: &McpReferenceRelation,
+) -> Result<()> {
+    // #1690: the read holds only the page's window of the segment, from `offset`.
+    let window = references.groups.first().map_or(&[][..], Vec::as_slice);
+    let requested = range
+        .start
+        .saturating_sub(calls)
+        .saturating_sub(references.offset)
+        ..range
+            .end
+            .saturating_sub(calls)
+            .saturating_sub(references.offset);
+    let listed = if requested.is_empty() {
+        &[][..]
+    } else {
+        window
+            .get(requested)
+            .context("store_unavailable: reference rows outside the read window")?
+    };
+    let mut page = projection::ReferencePage::default();
+    for reference in listed {
+        page.push(reference, None).map_err(anyhow::Error::msg)?;
+    }
+    rows.extend(page.items.into_iter().map(|row| tagged("references", row)));
+    meta["referenceCoverage"] =
+        projection::completeness::reference_coverage(references.unmeasured.documents);
+    meta["referenceProvenance"] = json!(page.provenance.into_values().collect::<Vec<_>>());
+    Ok(())
+}
+
 impl Section {
+    fn native_calls(&self) -> Option<usize> {
+        match &self.rows {
+            Rows::Incoming { facts, .. } => Some(facts.relation.calls.len()),
+            Rows::Outgoing { facts, .. } => Some(facts.calls.len()),
+            _ => None,
+        }
+    }
+
     pub fn total(&self) -> usize {
         self.rows.len()
     }
@@ -214,7 +301,7 @@ impl Section {
                         .as_u64()
                         .is_some_and(|count| count > 0)
                 });
-                meta["labels"] = structural_labels(semantic);
+                meta["labels"] = reference_labels(&meta, semantic)?;
                 rows
             }
             Rows::Source(source) => {
@@ -275,22 +362,25 @@ impl Section {
                 facts,
                 semantic,
                 keys,
+                references,
             } => {
+                let calls = facts.relation.calls.len();
+                let window = native_window(&range, calls);
                 let projected = projection::native::incoming_rows(
                     &facts.relation,
                     semantic,
                     tiers,
                     projection::native::RetainedRows {
-                        range: range.clone(),
+                        range: window.clone(),
                         compact: false,
                         local_closure: true,
                         paging: None,
                     },
                     projection::native::IncomingOmitted {
-                        bound_elsewhere: facts.bound_elsewhere_omitted(range.start, self.limit),
-                        points_elsewhere: facts.points_elsewhere_omitted(range.start, self.limit),
+                        bound_elsewhere: facts.bound_elsewhere_omitted(window.start, self.limit),
+                        points_elsewhere: facts.points_elsewhere_omitted(window.start, self.limit),
                         points_elsewhere_unproven: facts
-                            .points_elsewhere_unproven(range.start, self.limit),
+                            .points_elsewhere_unproven(window.start, self.limit),
                     },
                 )
                 .map_err(anyhow::Error::msg)?;
@@ -298,7 +388,7 @@ impl Section {
                 meta["native"]["root"]["document"] =
                     json!(facts.relation.selected.selected.declaration.document);
                 meta["labels"] = label_union(&meta["labels"], &projected.labels)?;
-                projected.data["callers"]
+                let mut rows = projected.data["callers"]
                     .as_array()
                     .into_iter()
                     .flatten()
@@ -317,10 +407,18 @@ impl Section {
                         }
                         tagged("incoming_call", row)
                     })
-                    .collect()
+                    .collect();
+                append_references(&mut rows, &mut meta, &range, calls, references)?;
+                rows
             }
-            Rows::Outgoing { facts, semantic } => {
-                let shown: Vec<_> = facts.calls[range.clone()]
+            Rows::Outgoing {
+                facts,
+                semantic,
+                references,
+            } => {
+                let calls = facts.calls.len();
+                let window = native_window(&range, calls);
+                let shown: Vec<_> = facts.calls[window.clone()]
                     .iter()
                     .map(|call| {
                         let shown = hints.min(call.selected.candidates.len());
@@ -333,7 +431,7 @@ impl Section {
                     semantic,
                     tiers,
                     projection::native::RetainedRows {
-                        range: range.clone(),
+                        range: window,
                         compact: false,
                         local_closure: true,
                         paging: None,
@@ -345,13 +443,15 @@ impl Section {
                 meta["native"]["root"]["document"] =
                     json!(facts.owner.selected.declaration.document);
                 meta["labels"] = label_union(&meta["labels"], &projected.labels)?;
-                projected.data["calls"]
+                let mut rows = projected.data["calls"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .cloned()
                     .map(|row| tagged("outgoing_call", row))
-                    .collect()
+                    .collect();
+                append_references(&mut rows, &mut meta, &range, calls, references)?;
+                rows
             }
             Rows::Check {
                 rows,
@@ -406,10 +506,18 @@ impl Section {
             }
         };
         let next = (range.end < self.total()).then_some(range.end);
-        if next.is_some() && !self.architecture {
+        if next.is_some()
+            && !self.architecture
+            && self.native_calls().is_none_or(|calls| range.end < calls)
+        {
             meta["labels"]["partial"] = json!(true);
             meta["labels"]["truncated"] = json!(true);
             meta["labels"]["truncationReason"] = json!("limit");
+        }
+        if self.architecture
+            && let Some(proofs) = architecture::reference_provenance(&mut rows, self.compact)?
+        {
+            meta["referenceProvenance"] = proofs;
         }
         if self.compact {
             super::compact::page(&mut rows, &mut meta)?;
@@ -419,7 +527,13 @@ impl Section {
     }
 
     fn allows(&self, count: usize) -> bool {
-        if self.offset + count >= self.total() {
+        self.allows_from(self.offset, count)
+    }
+
+    /// Whether a page of this section starting at `start` may take a row after its first
+    /// `count`; `allows` is the page at the section's own offset.
+    fn allows_from(&self, start: usize, count: usize) -> bool {
+        if start + count >= self.total() {
             return false;
         }
         if self.aspect == "rules" {
@@ -427,10 +541,10 @@ impl Section {
                 return true;
             };
             let instance = |index| matches!(rows.tag(index), "rule_instance" | "rule_test_only");
-            let instances = (self.offset..self.offset + count)
+            let instances = (start..start + count)
                 .filter(|index| instance(*index))
                 .count();
-            !instance(self.offset + count) || instances < self.limit
+            !instance(start + count) || instances < self.limit
         } else if self.aspect == "references" {
             true
         } else {
@@ -444,10 +558,20 @@ impl Section {
     }
 
     fn page_limited(&self, count: usize, tiers: &projection::Tiers) -> Result<bool> {
-        if !self.allows(count) {
+        self.page_limited_from(self.offset, count, tiers)
+    }
+
+    /// `page_limited` for a page of this section starting at `start`.
+    fn page_limited_from(
+        &self,
+        start: usize,
+        count: usize,
+        tiers: &projection::Tiers,
+    ) -> Result<bool> {
+        if !self.allows_from(start, count) {
             return Ok(false);
         }
-        let trial = self.project(count + 1, tiers, 0)?;
+        let trial = self.project_range(start..start + count + 1, tiers, 0)?;
         if self.aspect == "source" {
             let bytes: usize = trial["rows"]
                 .as_array()
@@ -460,6 +584,16 @@ impl Section {
         Ok(self.architecture
             && count > 0
             && serde_json::to_vec(&trial)?.len() > architecture::PAGE_BYTES)
+    }
+
+    fn budget_omission(&self, page: &mut Value, next: usize) -> Value {
+        if self.native_calls().is_none_or(|calls| next < calls) {
+            page["meta"]["labels"]["partial"] = json!(true);
+            page["meta"]["labels"]["truncated"] = json!(true);
+            page["meta"]["labels"]["truncationReason"] = json!("response_bytes");
+        }
+        json!({"aspect":self.aspect,"reason":"over_budget","offset":next,
+            "count":self.total()-next})
     }
 }
 
@@ -530,6 +664,11 @@ fn merge_labels(sections: &[Value]) -> Result<Value> {
     Ok(combined)
 }
 
+/// The response frame a `detail:"full"` answer stays under (#1699): below the 51,200-byte
+/// tool-output cap of a code-mode host. Rows past it are cut as at the wire bound, with the
+/// section's `nextOffset` and an `over_budget` omission. Compact answers keep the wire bound.
+pub(super) const FULL_FRAME_BYTES: usize = 49_152;
+
 pub(super) struct Frame<'a> {
     pub id: &'a Value,
     pub root: &'a std::path::Path,
@@ -537,6 +676,8 @@ pub(super) struct Frame<'a> {
     pub pin: crate::model::IndexPin,
     pub modern: bool,
     pub tiers: &'a projection::Tiers,
+    /// `detail:"compact"`, bounded by the wire; full detail is bounded by `FULL_FRAME_BYTES`.
+    pub compact: bool,
 }
 
 impl Frame<'_> {
@@ -554,8 +695,16 @@ impl Frame<'_> {
 
     fn fits(&self, envelope: &Value) -> bool {
         let result = tools::result(NAME, envelope.clone(), self.modern);
-        serde_json::to_vec(&json!({"jsonrpc":"2.0","id":self.id,"result":result}))
-            .is_ok_and(|bytes| bytes.len() < wire::RESPONSE_BYTES)
+        serde_json::to_vec(&json!({"jsonrpc":"2.0","id":self.id,"result":result})).is_ok_and(
+            |bytes| {
+                bytes.len()
+                    < if self.compact {
+                        wire::RESPONSE_BYTES
+                    } else {
+                        FULL_FRAME_BYTES
+                    }
+            },
+        )
     }
 
     pub fn candidates(&self, candidates: &[Value], offset: usize, limit: usize) -> Result<Value> {
@@ -619,14 +768,8 @@ impl Frame<'_> {
                     || (section.allows(counts[index])
                         && !section.page_limited(counts[index], self.tiers)?)
                 {
-                    let next = section.offset + counts[index];
-                    page["meta"]["labels"]["partial"] = json!(true);
-                    page["meta"]["labels"]["truncated"] = json!(true);
-                    page["meta"]["labels"]["truncationReason"] = json!("response_bytes");
-                    omissions.push(
-                        json!({"aspect":section.aspect,"reason":"over_budget","offset":next,
-                        "count":section.total()-next}),
-                    );
+                    omissions
+                        .push(section.budget_omission(&mut page, section.offset + counts[index]));
                 }
                 projected.push(page);
             }
@@ -663,17 +806,28 @@ impl Frame<'_> {
                     continue;
                 }
                 counts[index] -= 1;
-                // Test the blocked prefix on its own, with the same page-local closure.
-                let row = section.project_range(
-                    section.offset + counts[index]..section.offset + counts[index] + 1,
-                    self.tiers,
-                    0,
-                )?;
-                let alone_omitted: Vec<_> = ASPECTS
-                    .iter()
-                    .filter(|aspect| **aspect != section.aspect)
-                    .map(|aspect| json!({"aspect":aspect,"reason":"not_requested"}))
-                    .collect();
+                // Test the blocked row as its own one-aspect continuation would page it, with
+                // the same page-local closure. When that page may take another row, by the
+                // page's own `allows` and `page_limited` from the row's offset, the next row
+                // is cut by bytes, so the page carries the byte-cut labels and the
+                // `over_budget` omission (#1699): a probe without them can pass where the page
+                // can't. Otherwise the page ends at its limit and carries neither.
+                let offset = section.offset + counts[index];
+                let next = offset + 1;
+                let continues = section.allows_from(offset, 1)
+                    && !section.page_limited_from(offset, 1, self.tiers)?;
+                let mut row = section.project_range(offset..next, self.tiers, 0)?;
+                let omitted_aspect = |aspect| {
+                    if aspect != section.aspect {
+                        Some(json!({"aspect":aspect,"reason":"not_requested"}))
+                    } else if continues {
+                        Some(section.budget_omission(&mut row, next))
+                    } else {
+                        None
+                    }
+                };
+                let alone_omitted: Vec<_> =
+                    ASPECTS.iter().copied().filter_map(omitted_aspect).collect();
                 let envelope = self.envelope(
                     json!({"resolved":resolved,"candidates":[],"sections":[row],
                     "omitted":alone_omitted,"page":{"offset":0,"nextOffset":null,"total":1}}),
@@ -689,11 +843,20 @@ impl Frame<'_> {
                 break;
             }
         }
+        // A one-section page always advances (#1699): a section cut by bytes before its first
+        // row would answer with its own offset as `nextOffset`, and following it repeats the
+        // call. That row is refused instead. A section of a larger page may still be cut
+        // there, because its one-section continuation then advances or refuses.
+        ensure!(
+            !(sections.len() == 1 && blocked[0] && counts[0] == 0),
+            "range_too_large: required explore row exceeds frame"
+        );
         for (index, section) in sections.iter().enumerate() {
             let Rows::Outgoing { facts, .. } = &section.rows else {
                 continue;
             };
-            let maximum: usize = facts.calls[section.offset..section.offset + counts[index]]
+            let range = section.offset..section.offset + counts[index];
+            let maximum: usize = facts.calls[native_window(&range, facts.calls.len())]
                 .iter()
                 .map(|call| call.selected.candidates.len())
                 .sum();
@@ -722,6 +885,310 @@ impl Frame<'_> {
 mod tests {
     use super::*;
     use crate::store::mcp_read::explore_semantic_tests::PublishedFixture;
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn explore_rejects_a_reference_page_when_the_first_proof_cannot_fit() {
+        reference_frame_cases(false);
+    }
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn explore_measures_an_isolated_reference_with_its_continuation() {
+        reference_frame_cases(true);
+    }
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn explore_measures_the_last_native_row_with_its_reference_continuation() {
+        use crate::graph_query::GraphDirection::Callees;
+        use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+
+        let fixture = ReferenceFixture::new();
+        let read = fixture.store.evidence_response().unwrap();
+        let mut check = || Ok(());
+        let facts = read
+            .mcp_native_outgoing(
+                &fixture.caller.syntax_id,
+                Some(fixture.pin),
+                None,
+                std::time::Instant::now() + crate::testing::HANG_BACKSTOP,
+                &mut check,
+            )
+            .unwrap()
+            .unwrap();
+        let offset = facts
+            .calls
+            .len()
+            .checked_sub(1)
+            .expect("native control call");
+        let relation = fixture.relation(
+            fixture.pin,
+            Callees,
+            &[&fixture.caller],
+            &Default::default(),
+        );
+        let frame = Frame {
+            id: &json!(1),
+            root: std::path::Path::new("/workspace"),
+            sampled: false,
+            pin: fixture.pin,
+            modern: true,
+            tiers: &Default::default(),
+            compact: true,
+        };
+        let omitted: Vec<_> = ASPECTS
+            .iter()
+            .filter(|&&aspect| aspect != "callees")
+            .map(|aspect| json!({"aspect":aspect,"reason":"not_requested"}))
+            .collect();
+        for compact in [false, true] {
+            let semantic = read
+                .mcp_native_call_semantics(
+                    None,
+                    &fixture.caller.document,
+                    facts.calls.iter().map(|row| &row.selected.call),
+                    std::iter::empty(),
+                    &mut check,
+                )
+                .unwrap();
+            let mut section = Section {
+                aspect: "callees",
+                rows: Rows::Outgoing {
+                    facts: Box::new(facts.clone()),
+                    semantic,
+                    references: relation.clone(),
+                },
+                meta: meta(),
+                compact,
+                offset,
+                limit: 1,
+                architecture: false,
+            };
+            let resolved = |padding: usize| {
+                json!({"kind":"symbol","path":fixture.caller.document.path,
+                "displayKey":"x".repeat(padding)})
+            };
+            let page = section.project(1, frame.tiers, 0).unwrap();
+            assert_eq!(page["rows"][0]["type"], "outgoing_call");
+            assert_eq!(page["page"]["nextOffset"], offset + 1);
+            assert_eq!(page["page"]["total"], offset + 2);
+            let first = frame
+                .envelope(
+                    json!({"resolved":resolved(0),"candidates":[],"sections":[page],
+                        "omitted":omitted,"page":{"offset":0,"nextOffset":null,"total":1}}),
+                    &[page],
+                )
+                .unwrap();
+            let bytes = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":frame.id,
+                "result":tools::result(NAME,first,frame.modern)}))
+            .unwrap()
+            .len();
+            let resolved = resolved(wire::RESPONSE_BYTES - 1 - bytes);
+            // At limit one the continuation carries no byte omission and fits.
+            assert!(
+                frame
+                    .sections(
+                        &resolved,
+                        std::slice::from_ref(&section),
+                        &omitted,
+                        &mut check
+                    )
+                    .is_ok()
+            );
+            section.limit = 2;
+            let error = match frame.sections(&resolved, &[section], &omitted, &mut check) {
+                Err(error) => error,
+                Ok(answer) => panic!(
+                    "expected a bounded refusal, got page {}",
+                    answer["data"]["sections"][0]["page"]
+                ),
+            };
+            assert_eq!(
+                error.to_string(),
+                "range_too_large: required explore row exceeds frame"
+            );
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    fn reference_frame_cases(near_cap: bool) {
+        use crate::graph_query::GraphDirection::Callees;
+        use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+
+        let fixture = ReferenceFixture::new();
+        let read = fixture.store.evidence_response().unwrap();
+        let mut check = || Ok(());
+        let facts = read
+            .mcp_native_outgoing(
+                &fixture.caller.syntax_id,
+                Some(fixture.pin),
+                None,
+                std::time::Instant::now() + crate::testing::HANG_BACKSTOP,
+                &mut check,
+            )
+            .unwrap()
+            .unwrap();
+        let references = fixture.relation(
+            fixture.pin,
+            Callees,
+            &[&fixture.caller],
+            &Default::default(),
+        );
+        let offset = facts.calls.len();
+        let frame = Frame {
+            id: &json!(1),
+            root: std::path::Path::new("/workspace"),
+            sampled: false,
+            pin: fixture.pin,
+            modern: true,
+            tiers: &Default::default(),
+            compact: true,
+        };
+        let resolved = json!({"kind":"symbol","path":fixture.caller.document.path});
+        for compact in [false, true] {
+            let semantic = read
+                .mcp_native_call_semantics(
+                    None,
+                    &fixture.caller.document,
+                    facts.calls.iter().map(|row| &row.selected.call),
+                    std::iter::empty(),
+                    &mut check,
+                )
+                .unwrap();
+            let mut section = Section {
+                aspect: "callees",
+                rows: Rows::Outgoing {
+                    facts: Box::new(facts.clone()),
+                    semantic,
+                    references: references.clone(),
+                },
+                meta: meta(),
+                compact,
+                offset,
+                limit: if near_cap { 2 } else { 1 },
+                architecture: false,
+            };
+            let padding = |section: &mut Section, bytes| {
+                let Rows::Outgoing { references, .. } = &mut section.rows else {
+                    unreachable!()
+                };
+                let dependencies = &mut references.groups[0][0]
+                    .provenance
+                    .basis
+                    .as_mut()
+                    .unwrap()
+                    .lookup_dependencies;
+                dependencies.last_mut().unwrap().clear();
+                dependencies
+                    .last_mut()
+                    .unwrap()
+                    .push_str(&"x".repeat(bytes));
+            };
+            let Rows::Outgoing { references, .. } = &mut section.rows else {
+                unreachable!()
+            };
+            if near_cap {
+                let mut second = references.groups[0][0].clone();
+                second.provenance.id.push_str("-second");
+                second.fact.provenance_id.push_str("-second");
+                references.groups[0].push(second);
+                references.totals[0] += 1;
+            }
+            references.groups[0][0]
+                .provenance
+                .basis
+                .as_mut()
+                .unwrap()
+                .lookup_dependencies
+                .push(String::new());
+            let not_requested: Vec<_> = ASPECTS
+                .iter()
+                .filter(|aspect| **aspect != "callees")
+                .map(|aspect| json!({"aspect":aspect,"reason":"not_requested"}))
+                .collect();
+            let first_without_omission = |section: &Section| {
+                let row = section.project(1, frame.tiers, 0).unwrap();
+                frame
+                    .envelope(
+                        json!({"resolved":resolved,"candidates":[],"sections":[row],
+                    "omitted":not_requested,"page":{"offset":0,"nextOffset":null,"total":1}}),
+                        &[row],
+                    )
+                    .unwrap()
+            };
+            let bytes_without_padding = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":frame.id,
+                "result":tools::result(NAME,first_without_omission(&section),frame.modern)}))
+            .unwrap()
+            .len();
+            padding(
+                &mut section,
+                if near_cap {
+                    wire::RESPONSE_BYTES - 1 - bytes_without_padding
+                } else {
+                    wire::RESPONSE_BYTES
+                },
+            );
+            if near_cap {
+                let alone = first_without_omission(&section);
+                assert!(frame.fits(&alone));
+                assert_eq!(
+                    alone["data"]["sections"][0]["page"]["nextOffset"],
+                    offset + 1
+                );
+            }
+            let error = frame
+                .sections(
+                    &resolved,
+                    std::slice::from_ref(&section),
+                    &not_requested,
+                    &mut check,
+                )
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "range_too_large: required explore row exceeds frame"
+            );
+            if near_cap {
+                // Make the isolated continuation pageable, but leave insufficient space
+                // beside a requested source descriptor in a composite response.
+                padding(
+                    &mut section,
+                    wire::RESPONSE_BYTES - bytes_without_padding - 150,
+                );
+                let isolated = frame
+                    .sections(
+                        &resolved,
+                        std::slice::from_ref(&section),
+                        &not_requested,
+                        &mut check,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    isolated["data"]["sections"][0]["page"]["nextOffset"],
+                    offset + 1
+                );
+                let source = Section {
+                    aspect: "source",
+                    rows: Rows::Values(vec![]),
+                    meta: json!({"labels":labels(),"source":{"descriptor":"x".repeat(500)}}),
+                    compact,
+                    offset: 0,
+                    limit: 2,
+                    architecture: false,
+                };
+                let envelope = frame
+                    .sections(&resolved, &[section, source], &[], &mut check)
+                    .unwrap();
+                assert_eq!(envelope["data"]["sections"][0]["rows"], json!([]));
+                assert_eq!(
+                    envelope["data"]["sections"][0]["page"]["nextOffset"],
+                    offset
+                );
+                assert_eq!(envelope["data"]["omitted"][0]["reason"], "over_budget");
+            }
+        }
+    }
 
     /// #1638: a callers page whose name matches all point elsewhere is empty, yet its
     /// `meta.native.incoming` says how many were left out, in `pointsElsewhereOmitted` and
@@ -767,6 +1234,12 @@ mod tests {
                 facts: Box::new(facts),
                 semantic,
                 keys: BTreeMap::new(),
+                references: McpReferenceRelation {
+                    groups: Vec::new(),
+                    totals: Vec::new(),
+                    offset: 0,
+                    unmeasured: Default::default(),
+                },
             },
             meta: meta(),
             compact: false,
@@ -834,6 +1307,12 @@ mod tests {
                     facts: Box::new(facts),
                     semantic,
                     keys: BTreeMap::new(),
+                    references: McpReferenceRelation {
+                        groups: Vec::new(),
+                        totals: Vec::new(),
+                        offset: 0,
+                        unmeasured: Default::default(),
+                    },
                 },
                 meta: meta(),
                 compact: false,
@@ -851,5 +1330,155 @@ mod tests {
             );
             assert_eq!(page["meta"]["labels"]["partial"], offset == 0, "{page}");
         }
+    }
+
+    /// A section of `rows` (each a `tag` row holding `sizes[i]` bytes of padding) as Explore
+    /// pages it for `aspect`: an architecture section, at `offset` and `limit`.
+    fn padded_section(
+        aspect: &'static str,
+        sizes: &[usize],
+        offset: usize,
+        limit: usize,
+    ) -> Section {
+        let row = |size: usize| {
+            let tag = if aspect == "rules" {
+                "governance"
+            } else {
+                "reference_module"
+            };
+            tagged(tag, json!({"path":"x".repeat(size)}))
+        };
+        let rows: Vec<Value> = sizes.iter().map(|size| row(*size)).collect();
+        Section {
+            aspect,
+            rows: if aspect == "rules" {
+                Rows::Check {
+                    rows: CheckRows {
+                        at: rows.len(),
+                        rows,
+                        dependencies: Vec::new(),
+                        layers: Vec::new(),
+                        configuration: None,
+                    },
+                    payload: json!({}),
+                    arguments: serde_json::Map::new(),
+                    explained: false,
+                }
+            } else {
+                Rows::References(rows)
+            },
+            meta: meta(),
+            compact: false,
+            offset,
+            limit,
+            architecture: true,
+        }
+    }
+
+    /// Pages `sections` with the target's `resolved` padded so that `probed`'s row at `at`,
+    /// alone and without a byte omission, is one byte under the wire frame: the isolated
+    /// probe then passes only when the row's continuation carries no `over_budget`.
+    fn page_with_probe_at_the_cap(
+        sections: &[Section],
+        probed: &Section,
+        at: usize,
+    ) -> Result<Value> {
+        let id = json!(1);
+        let tiers = Default::default();
+        let frame = Frame {
+            id: &id,
+            root: std::path::Path::new("/workspace"),
+            sampled: false,
+            pin: crate::model::IndexPin {
+                index_generation: uuid::Uuid::from_u128(1),
+                index_revision: 1,
+            },
+            modern: true,
+            tiers: &tiers,
+            compact: true,
+        };
+        let not_requested = |exclude: &[&str]| -> Vec<Value> {
+            ASPECTS
+                .iter()
+                .filter(|aspect| !exclude.contains(aspect))
+                .map(|aspect| json!({"aspect":aspect,"reason":"not_requested"}))
+                .collect()
+        };
+        let resolved = |padding: usize| json!({"kind":"file","path":"x".repeat(padding)});
+        let row = probed.project_range(at..at + 1, frame.tiers, 0)?;
+        let alone = frame.envelope(
+            json!({"resolved":resolved(0),"candidates":[],"sections":[row],
+                "omitted":not_requested(&[probed.aspect]),
+                "page":{"offset":0,"nextOffset":null,"total":1}}),
+            std::slice::from_ref(&row),
+        )?;
+        let bytes = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":frame.id,
+            "result":tools::result(NAME,alone,frame.modern)}))?
+        .len();
+        let aspects: Vec<&str> = sections.iter().map(|section| section.aspect).collect();
+        frame.sections(
+            &resolved(wire::RESPONSE_BYTES - 1 - bytes),
+            sections,
+            &not_requested(&aspects),
+            &mut || Ok(()),
+        )
+    }
+
+    /// #1714: a references page counts sites per edge, not rows, so at `limit:1` the blocked
+    /// row's continuation still takes the next row, is cut by bytes and carries the
+    /// `over_budget` omission. The probe measures that, and refuses the row.
+    #[test]
+    fn explore_probe_counts_the_omission_of_a_references_continuation_at_limit_one() {
+        let section = padded_section("references", &[8, 2_000, 8], 0, 1);
+        let error =
+            page_with_probe_at_the_cap(std::slice::from_ref(&section), &section, 1).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "range_too_large: required explore row exceeds frame"
+        );
+    }
+
+    /// #1714: rules support rows don't count against the instance limit, so at `limit:1` a
+    /// governance row's continuation still takes the next row and carries the omission.
+    #[test]
+    fn explore_probe_counts_the_omission_of_a_rules_support_continuation_at_limit_one() {
+        let section = padded_section("rules", &[8, 2_000, 8], 0, 1);
+        let error =
+            page_with_probe_at_the_cap(std::slice::from_ref(&section), &section, 1).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "range_too_large: required explore row exceeds frame"
+        );
+    }
+
+    /// #1714: an architecture row past the 24,576-byte page target ends its continuation
+    /// alone, by that target, with no `over_budget` omission, even at `limit:2`. Beside
+    /// another section it is blocked, and its isolated probe must not add the omission.
+    #[test]
+    fn explore_probe_leaves_out_the_omission_of_a_page_limited_architecture_singleton() {
+        let references = padded_section("references", &[8, 30_000, 8], 1, 2);
+        let source = Section {
+            aspect: "source",
+            rows: Rows::Values(vec![]),
+            meta: json!({"labels":labels(),"source":{"descriptor":"x".repeat(500)}}),
+            compact: false,
+            offset: 0,
+            limit: 2,
+            architecture: false,
+        };
+        let sections = [references, source];
+        let envelope = page_with_probe_at_the_cap(&sections, &sections[0], 1).unwrap();
+        let page = &envelope["data"]["sections"][0];
+        assert_eq!(page["rows"], json!([]), "{page}");
+        assert_eq!(page["page"]["nextOffset"], 1, "{page}");
+        let omitted = &envelope["data"]["omitted"];
+        assert!(
+            omitted.as_array().unwrap().iter().any(|omission| {
+                omission["aspect"] == "references"
+                    && omission["reason"] == "over_budget"
+                    && omission["offset"] == 1
+            }),
+            "{omitted}"
+        );
     }
 }

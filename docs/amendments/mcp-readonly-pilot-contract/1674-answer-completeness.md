@@ -48,6 +48,8 @@ From the admitted snapshot only, for a selected tuple:
   #576): the whole document, and it matches every probe at line 1. The stored placeholder is
   not the file, which could hold anything.
 
+*Amended by [#1684: subtract proved regions only from the separate reference inventory](1684-producer-references-in-native-gaps.md#reference-coverage).*
+
 The reader takes the documents and the kept documents' recorded gaps in two grouped reads
 per call. Then, one document at a time, it reads only that document's region bytes from the
 captured source in the index, probes them and drops them, so at most one document's source
@@ -78,6 +80,8 @@ Whether unmeasured source could hold a site is conservative:
   could occur in a syntax ID (a substring of `sid:v1:`, or a suffix of it followed by 1-32 hex
   digits) counts every unmeasured region in the searched scope.
 
+*Amended by [#1684: apply name and owner probes separately for references](1684-producer-references-in-native-gaps.md#reference-coverage).*
+
 ## The summary
 
 `trellis_incoming_calls`, `trellis_outgoing_calls` and `trellis_call_graph` add a required
@@ -98,6 +102,7 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
   rest: raise `limit`, ask with `compact:true` (response bytes), page an Explore section from
   its `nextOffset`, or see a graph's `frontier`.
   *Amended by [#1700: completeness of a page](1700-call-list-paging.md#completeness-of-a-page): call lists page with `offset`, and a pinned last page counts the whole relation.*
+  *Amended by [#1690: a call list's `truncated` also covers its producer references](1690-producer-calls-and-paging.md#standalone-call-lists).*
 - **Incoming calls.** `boundSites` counts the listed `boundHere` callers. `unprovenSites`
   counts the listed `pointsHere` and `noTarget` callers, plus the `pointsElsewhere` callers,
   listed or left out by #1638, whose binding does not prove another target: a dispatch or
@@ -132,6 +137,7 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
   `match.limitations` on incoming calls is unchanged. Opaque macros are no longer a blind
   limit: their token trees are probed.
 
+*Amended by [#1684: report reference coverage apart from native call completeness](1684-producer-references-in-native-gaps.md#reference-coverage).*
 *Amended by [#1701: call graphs answer what they built by the deadline, and name what is unproven](1701-call-graph-partial-on-deadline.md).*
 
 ## Labels
@@ -162,6 +168,9 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
 - **Unchanged:** every `scopeCoverage` row and its #1637 `sites`, describe, the full-mode
   `coverage` tables, architecture answers (`trellis_references`, rules and endpoints, which
   stay `partial:true` by their own contract), and every bound and budget.
+  *Amended by [#1688: file-level references report their own completeness](1688-reference-completeness.md).*
+
+*Amended by [#1687: a graph answer's `partial` and `coverageIncomplete` follow its own sites](../contract-v1/1687-graph-partial-scope.md).*
 
 ## What `partial` means, now
 

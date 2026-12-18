@@ -145,9 +145,10 @@ fourteen tools by default, in this order: `trellis_workspace_describe`, `trellis
 `trellis_search_symbols`, `trellis_declaration`, `trellis_outgoing_calls`, `trellis_incoming_calls`,
 `trellis_call_graph`, `trellis_references`, `trellis_rules_check`,
 `trellis_rules_explain`, `trellis_show`, `trellis_endpoints`, `trellis_rules_diff` and
-`trellis_rules_for`. By default each tool advertises a small, open output schema, because
-code-mode clients turn output schemas into types the model reads;
-`trellis mcp --full-output-schemas` advertises the full, closed schemas instead (#1590).
+`trellis_rules_for`. By default each tool advertises a small, open output schema and an input
+schema without patterns or length and range bounds, because code-mode clients turn schemas
+into types the model reads; the server still validates every call in full (#1590, #1682).
+`trellis mcp --full-output-schemas` advertises the full input and output schemas instead.
 Clients without their own file reader can add `--tools all` to enable `trellis_read_source`.
 `--tools explore` lists only `trellis_explore`, one tool that resolves a literal target (a
 symbol, file, directory, endpoint, layer or app) and returns its declaration, callers, callees,

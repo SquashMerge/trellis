@@ -271,8 +271,13 @@ export function selectGraphEvidence(loaded, records, checked, result) {
   return {
     coverage: coverageRows,
     provenance: proofRows,
-    selectedCoverageIncomplete: coverageRows.some(
-      (row) => row.selected && ["failed", "partial"].includes(row.state),
+    // #1687: only unmeasured native source could hide a site, and only through a source
+    // probe this checker does not model; a semantic tuple's state adds nothing.
+    unmeasuredNative: coverageRows.some(
+      (row) =>
+        row.producerId === nativeId &&
+        row.selected &&
+        ["failed", "partial"].includes(row.state),
     ),
   };
 }

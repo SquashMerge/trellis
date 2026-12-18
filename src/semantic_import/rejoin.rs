@@ -3,7 +3,9 @@
 use super::work::count_publication_work;
 use super::{
     coordinates::{CoordinateMaps, InventoryIndex},
-    join::{JoinedFacts, join_into_facts},
+    join::{
+        ProducerUse, SettledFacts, destination_reference, join_into_facts, prefer_producer_proof,
+    },
     join_store::{BasisFor, IndexedJoinStore, NativeFacts, ProofIdentities, PublicationSink},
     measured::MeasuredFacts,
     memory::MemoryJoinStore,
@@ -36,34 +38,116 @@ pub fn rejoin_inventory(
     basis: &BTreeMap<native::DocumentKey, semantic::SemanticBasis>,
     admitted_encoding: u8,
 ) -> Result<RejoinResult> {
-    // The destination facts are measured first, as before: their error precedes the rest.
-    let r2 = MeasuredFacts::new(destination_native, destination_sources)?;
-    ensure!(
-        inventory.source_manifest_hash == manifest_hash(&captured_native.revision)
-            && captured_native.revision.source_set_id == destination_native.revision.source_set_id,
-        "captured source manifest/source set mismatch"
-    );
-    let r1 = MeasuredFacts::new(captured_native, captured_sources)?;
-    let raw_index = InventoryIndex::new(inventory)?;
-    let coordinates = CoordinateMaps::new(
+    Ok(RejoinResult::from_inventory(
         inventory,
         captured_native,
         captured_sources,
-        admitted_encoding,
-    )?;
-    let captured_store = MemoryJoinStore::new(&raw_index, &coordinates, &r1, captured_sources);
-    let destination_store =
-        MemoryJoinStore::new(&raw_index, &coordinates, &r2, destination_sources);
-    rejoin_with_stores(
-        inventory,
-        captured_native,
         destination_native,
+        destination_sources,
         producer,
         basis,
         admitted_encoding,
-        &captured_store,
-        &destination_store,
-    )
+        None,
+    )?
+    .0)
+}
+
+impl RejoinResult {
+    #[cfg(feature = "test-support")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_reference_evidence_for_tests(
+        inventory: &CapturedScipInventory,
+        captured_native: &native::Artifact,
+        captured_sources: &BTreeMap<native::DocumentKey, Vec<u8>>,
+        destination_native: &native::Artifact,
+        destination_sources: &BTreeMap<native::DocumentKey, Vec<u8>>,
+        producer: semantic::Producer,
+        basis: &BTreeMap<native::DocumentKey, semantic::SemanticBasis>,
+        admitted_encoding: u8,
+        covered: &BTreeSet<native::DocumentKey>,
+    ) -> Result<(Self, semantic::ProducerReferenceEvidence)> {
+        Self::from_covered_inventory(
+            inventory,
+            captured_native,
+            captured_sources,
+            destination_native,
+            destination_sources,
+            producer,
+            basis,
+            admitted_encoding,
+            covered,
+        )
+    }
+
+    #[cfg(feature = "test-support")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_covered_inventory(
+        inventory: &CapturedScipInventory,
+        captured_native: &native::Artifact,
+        captured_sources: &BTreeMap<native::DocumentKey, Vec<u8>>,
+        destination_native: &native::Artifact,
+        destination_sources: &BTreeMap<native::DocumentKey, Vec<u8>>,
+        producer: semantic::Producer,
+        basis: &BTreeMap<native::DocumentKey, semantic::SemanticBasis>,
+        admitted_encoding: u8,
+        covered: &BTreeSet<native::DocumentKey>,
+    ) -> Result<(Self, semantic::ProducerReferenceEvidence)> {
+        Self::from_inventory(
+            inventory,
+            captured_native,
+            captured_sources,
+            destination_native,
+            destination_sources,
+            producer,
+            basis,
+            admitted_encoding,
+            Some(covered),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_inventory(
+        inventory: &CapturedScipInventory,
+        captured_native: &native::Artifact,
+        captured_sources: &BTreeMap<native::DocumentKey, Vec<u8>>,
+        destination_native: &native::Artifact,
+        destination_sources: &BTreeMap<native::DocumentKey, Vec<u8>>,
+        producer: semantic::Producer,
+        basis: &BTreeMap<native::DocumentKey, semantic::SemanticBasis>,
+        admitted_encoding: u8,
+        covered: Option<&BTreeSet<native::DocumentKey>>,
+    ) -> Result<(Self, semantic::ProducerReferenceEvidence)> {
+        // The destination facts are measured first, as before: their error precedes the rest.
+        let r2 = MeasuredFacts::new(destination_native, destination_sources)?;
+        ensure!(
+            inventory.source_manifest_hash == manifest_hash(&captured_native.revision)
+                && captured_native.revision.source_set_id
+                    == destination_native.revision.source_set_id,
+            "captured source manifest/source set mismatch"
+        );
+        let r1 = MeasuredFacts::new(captured_native, captured_sources)?;
+        let raw_index = InventoryIndex::new(inventory)?;
+        let coordinates = CoordinateMaps::new(
+            inventory,
+            captured_native,
+            captured_sources,
+            admitted_encoding,
+        )?;
+        let captured_store = MemoryJoinStore::new(&raw_index, &coordinates, &r1, captured_sources);
+        let destination_store =
+            MemoryJoinStore::new(&raw_index, &coordinates, &r2, destination_sources);
+        rejoin_with_stores(
+            inventory,
+            captured_native,
+            destination_native,
+            producer,
+            basis,
+            admitted_encoding,
+            &captured_store,
+            &destination_store,
+            covered,
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -76,7 +160,8 @@ fn rejoin_with_stores<S: IndexedJoinStore + NativeFacts>(
     admitted_encoding: u8,
     captured_store: &S,
     destination_store: &S,
-) -> Result<RejoinResult> {
+    covered: Option<&BTreeSet<native::DocumentKey>>,
+) -> Result<(RejoinResult, semantic::ProducerReferenceEvidence)> {
     let captured = join_into_facts(admitted_encoding, captured_store)?;
     let captured_declaration_proofs: BTreeSet<_> = captured
         .declaration_bindings
@@ -196,6 +281,22 @@ fn rejoin_with_stores<S: IndexedJoinStore + NativeFacts>(
             let mut measured_operation = destination_store.operation()?;
             let first = captured_store.join(&doc, range.clone(), required)?;
             let second = destination_store.join(&doc, range, required)?;
+            if covered.is_some()
+                && roles & 1 == 0
+                && let Some(associated) = super::join::producer_source_rejoins(
+                    captured.producer_uses.get(&claim.captured_proof_id),
+                    captured_association_proofs.contains(claim.captured_proof_id.as_str()),
+                    destination_store,
+                    &second,
+                )?
+            {
+                if associated {
+                    eligible.insert(doc);
+                } else {
+                    failed.insert(doc);
+                }
+                continue;
+            }
             // Only claims without a captured semantic association may keep their
             // unavailable outcome without failing the caller tuple.
             let authored_association =
@@ -313,6 +414,7 @@ fn rejoin_with_stores<S: IndexedJoinStore + NativeFacts>(
     let metadata = inventory.proof_identities();
     let filtered_metadata = filtered.proof_identities();
     let mut publication = empty_publication(&producer);
+    let mut reference_evidence = semantic::ProducerReferenceEvidence::default();
     let report = finish_rejoin(
         &metadata,
         captured_native,
@@ -332,11 +434,16 @@ fn rejoin_with_stores<S: IndexedJoinStore + NativeFacts>(
         unsupported_claims,
         unsupported_documents,
         &mut publication,
+        &mut reference_evidence,
+        covered,
     )?;
-    Ok(RejoinResult {
-        publication,
-        report,
-    })
+    Ok((
+        RejoinResult {
+            publication,
+            report,
+        },
+        reference_evidence,
+    ))
 }
 
 /// Test-support edits to the destination's measured facts, applied only when the captured and
@@ -439,13 +546,15 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
     filtered_index: &Q,
     filtered: &crate::scip_raw::ProofInventory,
     exclusions: &BTreeMap<(&str, &str), &str>,
-    captured: JoinedFacts,
-    destination: JoinedFacts,
+    captured: SettledFacts,
+    destination: SettledFacts,
     requested: BTreeSet<native::DocumentKey>,
     failed: BTreeSet<native::DocumentKey>,
     unsupported_claims: BTreeSet<String>,
-    unsupported_documents: BTreeMap<native::DocumentKey, [u64; 4]>,
+    mut unsupported_documents: BTreeMap<native::DocumentKey, [u64; 4]>,
     sink: &mut impl PublicationSink,
+    reference_evidence: &mut semantic::ProducerReferenceEvidence,
+    covered: Option<&BTreeSet<native::DocumentKey>>,
 ) -> Result<serde_json::Value> {
     let mut captured_targets: BTreeMap<(native::DocumentKey, String), Vec<semantic::Target>> =
         BTreeMap::new();
@@ -538,7 +647,7 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
         provenance_sources.insert((raw_id.clone(), semantic::EvidenceKind::SemanticReference));
     }
     let mut symbol_rows = Vec::new();
-    for mut symbol in facts.symbols {
+    for mut symbol in facts.native.symbols {
         let raw = filtered_index.proof(&symbol.provenance_id)?;
         if let Some(claim) = raw {
             let doc = native::DocumentKey {
@@ -565,7 +674,7 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
         }
     }
     let mut bindings = Vec::new();
-    for binding in facts.declaration_bindings {
+    for binding in facts.native.declaration_bindings {
         if binding.syntax_id.is_some()
             && captured_declarations.get(&binding.provenance_id) == binding.syntax_id.as_ref()
         {
@@ -609,7 +718,7 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
     let mut calls = Vec::new();
     // Each destination call's join-time dispatch and the target it was classified against.
     let mut joined_dispatch = BTreeMap::new();
-    for mut call in facts.call_bindings {
+    for mut call in facts.native.call_bindings {
         let Some((resolution, target, candidates)) = old_targets.get(&call.provenance_id) else {
             continue;
         };
@@ -646,8 +755,18 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
     let mut reference_targets = BTreeMap::<String, Vec<semantic::Target>>::new();
     let mut reference_proofs = BTreeMap::<String, Vec<String>>::new();
     let mut accepted_reference_ids = BTreeMap::new();
-    for (raw_id, mut reference) in facts.reference_claims {
+    let mut omitted_reference_spans = BTreeMap::<native::DocumentKey, Vec<native::Range>>::new();
+    let mut note_reference_skip = |reference: &semantic::Reference| {
+        if reference.site != semantic::ReferenceSite::Declaration {
+            omitted_reference_spans
+                .entry(reference.document.clone())
+                .or_default()
+                .push(reference.range.clone());
+        }
+    };
+    for (raw_id, mut reference) in facts.native.reference_claims {
         let Some(prior) = captured.reference_claims.get(&raw_id) else {
+            note_reference_skip(&reference);
             continue;
         };
         ensure!(
@@ -706,6 +825,11 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
             }
         } else {
             reference_rows.insert(reference.id.clone(), reference);
+        }
+    }
+    for (raw, row) in &captured.reference_claims {
+        if !accepted_reference_ids.contains_key(raw) {
+            note_reference_skip(row);
         }
     }
     let mut references = Vec::new();
@@ -806,6 +930,59 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
                 path: claim.path,
             }));
         }
+    }
+    let mut reference_outcomes = BTreeSet::new();
+    let mut selected = BTreeMap::<_, (&semantic::ProducerReference, u64)>::new();
+    for (raw, item) in captured.producer_uses.iter().filter(|_| covered.is_some()) {
+        let ProducerUse::Reference(original) = item else {
+            continue;
+        };
+        if failed.contains(&original.document) {
+            continue;
+        }
+        let Some(row) = destination_reference(original, facts.producer_uses.get(raw)) else {
+            omitted.insert(Some(original.document.clone()));
+            continue;
+        };
+        let mut target = semantic::Target::Internal {
+            document: original.target_document.clone(),
+            syntax_id: original.target_syntax_id.clone(),
+            revision_id: captured_native.revision.id.clone(),
+        };
+        if !retarget(&mut target) {
+            omitted.insert(Some(original.document.clone()));
+            continue;
+        }
+        raw_index.check_proof(raw, "occurrence", &row.derived_from.fact_digest)?;
+        reference_outcomes.insert(raw);
+        let identity = (
+            &original.document,
+            original.range.start,
+            original.range.end,
+            &original.target_document,
+            &original.target_syntax_id,
+        );
+        match selected.entry(identity) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let (winner, count) = entry.get_mut();
+                *count += 1;
+                if prefer_producer_proof(row, winner) {
+                    *winner = row;
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert((row, 1));
+            }
+        }
+    }
+    for (row, count) in selected.into_values() {
+        provenance_sources.insert((
+            row.derived_from.provenance_id.clone(),
+            semantic::EvidenceKind::SemanticReference,
+        ));
+        let mut row = row.clone();
+        row.matched_claims = count;
+        reference_evidence.references.push(row);
     }
     let mut provenance = Vec::new();
     // Freshness rule 2 (as amended, #1327): only the documents of the producer's languages,
@@ -922,8 +1099,24 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
     for (raw_id, outcome) in &additional_reference_proofs {
         outcomes.insert(raw_id.clone(), *outcome);
     }
+    for raw in &reference_outcomes {
+        outcomes.insert((*raw).clone(), 1);
+    }
     for row in &relationships {
         outcomes.insert(row.provenance_id.clone(), 1);
+    }
+    for (raw, item) in facts.producer_uses.iter().filter(|_| covered.is_some()) {
+        if matches!(item, ProducerUse::Skip { .. })
+            && let Some(outcome) = outcomes.get_mut(raw)
+        {
+            *outcome = if let Some(kind) = item.opaque_gap() {
+                let (document, _) = item.site();
+                unsupported_documents.entry(document.clone()).or_default()[kind] += 1;
+                4
+            } else {
+                2
+            };
+        }
     }
     for row in &mut symbol_rows {
         row.provenance_id = ids[&(
@@ -1009,6 +1202,70 @@ fn finish_rejoin<F: NativeFacts, P: ProofIdentities, Q: ProofIdentities, B: Basi
         }
         for row in references.iter().filter(|r| r.document == doc.key) {
             observed.extend(row.roles.iter().copied());
+        }
+        for row in reference_evidence
+            .references
+            .iter()
+            .filter(|r| r.document == doc.key)
+        {
+            observed.extend(row.roles.iter().copied());
+        }
+        if covered.is_some_and(|covered| covered.contains(&doc.key))
+            && requested
+            && !failed
+            && !capped
+            && excluded.is_none()
+            && producer_documents_unchanged
+            && !reasons.captured_diagnostics
+            && let Some(basis) = basis.basis_for(&doc.key)?
+            && basis.toolchain_hash == destination_native.revision.toolchain_hash
+            && basis.config_hash == destination_native.revision.config_hash
+            && basis.dependency_hash == destination_native.revision.dependency_hash
+            && basis.producer_version == producer.version
+            && basis.producer_hash == producer.executable_hash
+        {
+            let support = destination_native
+                .capability_reports
+                .iter()
+                .find(|report| {
+                    report.document == doc.key
+                        && report.revision_id == destination_native.revision.id
+                })
+                .and_then(|report| {
+                    report.families.iter().find(|family| {
+                        family.kind == native::MeasurementKind::Reference && family.available
+                    })
+                });
+            if let Some(support) = support {
+                for gap in &support.gaps {
+                    let blocked = captured
+                        .producer_uses
+                        .iter()
+                        .chain(&facts.producer_uses)
+                        .any(|(raw, item)| {
+                            let (document, range) = item.site();
+                            item.blocks_region(reference_outcomes.contains(raw))
+                                && document == &doc.key
+                                && super::measured::intersects(range, &gap.range)
+                        });
+                    let native_skip = omitted_reference_spans.get(&doc.key).is_some_and(|spans| {
+                        spans
+                            .iter()
+                            .any(|range| super::measured::intersects(range, &gap.range))
+                    });
+                    if !blocked && !native_skip {
+                        reference_evidence
+                            .regions
+                            .push(semantic::ReferenceRegionProof {
+                                document: doc.key.clone(),
+                                revision_id: destination_native.revision.id.clone(),
+                                content_hash: doc.content_hash.clone(),
+                                range: gap.range.clone(),
+                                basis: basis.clone(),
+                            });
+                    }
+                }
+            }
         }
         if calls.iter().any(|b| b.join.anchor.document == doc.key) {
             observed.insert(semantic::Role::Call);

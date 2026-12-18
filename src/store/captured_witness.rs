@@ -10,20 +10,30 @@ use super::*;
 use crate::native_records::DocumentKey;
 use crate::semantic_records as sem;
 
-const STAGE_TABLE: &str = "CREATE TABLE IF NOT EXISTS capture_witness_documents(language TEXT NOT NULL,path TEXT NOT NULL,snapshot_json TEXT NOT NULL,PRIMARY KEY(language,path))";
+const STAGE_TABLE: &str = "CREATE TABLE IF NOT EXISTS capture_witness_documents(language TEXT NOT NULL,path TEXT NOT NULL,snapshot_json TEXT NOT NULL,reference_evidence TEXT,PRIMARY KEY(language,path))";
 
 /// Keep a captured==captured staged join's documents in the producer's private stage.
 pub(crate) fn stage_documents(conn: &Connection, producer: &sem::Producer) -> Result<()> {
     conn.execute_batch(STAGE_TABLE)?;
     conn.execute("DELETE FROM capture_witness_documents", [])?;
     let mut insert = conn.prepare(
-        "INSERT INTO capture_witness_documents(language,path,snapshot_json) VALUES(?1,?2,?3)",
+        "INSERT INTO capture_witness_documents(language,path,snapshot_json,reference_evidence) VALUES(?1,?2,?3,?4)",
     )?;
-    crate::store::staging::publication::read_documents(conn, "", producer, &mut |publication| {
-        let (language, path, json) = snapshot_row(publication)?;
-        insert.execute(params![language, path, json])?;
-        Ok(())
-    })
+    crate::store::staging::publication::read_documents_with_references(
+        conn,
+        "",
+        producer,
+        &mut |publication, evidence| {
+            let (language, path, json) = snapshot_row(publication)?;
+            let evidence = if evidence.references.is_empty() && evidence.regions.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&evidence)?)
+            };
+            insert.execute(params![language, path, json, evidence])?;
+            Ok(())
+        },
+    )
 }
 
 /// Publish a staged capture witness inside the S commit, unless one is already complete.
@@ -36,21 +46,46 @@ pub(crate) fn publish_staged(tx: &Connection, stage: &Connection, batch_id: i64)
         [batch_id],
     )?;
     let mut rows = stage.prepare(
-        "SELECT language,path,snapshot_json FROM capture_witness_documents ORDER BY language,path",
+        "SELECT language,path,snapshot_json,reference_evidence FROM capture_witness_documents ORDER BY language,path",
     )?;
     let mut rows = rows.query([])?;
     let mut insert = tx.prepare_cached(
-        "INSERT INTO semantic_batch_witness_documents(batch_id,language,path,snapshot_json) VALUES(?1,?2,?3,?4)",
+        "INSERT INTO semantic_batch_witness_documents(batch_id,language,path,snapshot_json,reference_evidence) VALUES(?1,?2,?3,?4,?5)",
     )?;
     while let Some(row) = rows.next()? {
         insert.execute(params![
             batch_id,
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?
         ])?;
     }
     complete(tx, batch_id)
+}
+
+pub(crate) fn reference_evidence(
+    db: &Connection,
+    batch: i64,
+    document: &DocumentKey,
+    reserve: &mut dyn FnMut(u64) -> Result<()>,
+) -> Result<sem::ProducerReferenceEvidence> {
+    let mut statement = db.prepare_cached(
+        "SELECT d.reference_evidence FROM semantic_batch_witness_documents d \
+         JOIN semantic_batch_witnesses w ON w.batch_id=d.batch_id \
+         WHERE d.batch_id=?1 AND d.language=?2 AND d.path=?3",
+    )?;
+    let mut rows = statement.query(params![batch, document.language, document.path])?;
+    let row = rows
+        .next()?
+        .context("missing complete reference witness document")?;
+    let Some(body) = row.get_ref(0)?.as_str_or_null()? else {
+        return Ok(sem::ProducerReferenceEvidence::default());
+    };
+    reserve((body.len() as u64).saturating_mul(8))?;
+    serde_json::from_str(body).context(SelectedIntegrity(
+        "incompatible_index: corrupt captured reference witness".into(),
+    ))
 }
 
 /// The keyed snapshot row of one validated captured==captured document.
@@ -160,7 +195,7 @@ mod tests {
     #[test]
     fn orphan_witness_chunk_invalidates_marker_and_allows_complete_rebuild() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V54).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V56).unwrap();
         db.pragma_update(None, "foreign_keys", "ON").unwrap();
         db.execute(
             "INSERT INTO semantic_raw_batches VALUES(1,'producer','1','profile',
@@ -231,7 +266,7 @@ mod tests {
     #[test]
     fn orphan_witness_cleanup_defers_batches_past_the_header_chunk() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V54).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V56).unwrap();
         db.pragma_update(None, "foreign_keys", "ON").unwrap();
         let hash = "a".repeat(64);
         // One more header than a release chunk; the first batch keeps its capture through

@@ -30,9 +30,38 @@ test("the MCP catalog is a valid tools/list result for the MCP SDK", () => {
   }
 });
 
+test("call surfaces declare a closed reference sample without a cursor", () => {
+  for (const name of ["trellis_incoming_calls", "trellis_outgoing_calls", "trellis_call_graph"]) {
+    const schema = tools.find(tool => tool.name === name).outputSchema;
+    const data = schema.oneOf[0].properties.data;
+    assert.ok(data.required.includes("references"));
+    assert.ok(data.required.includes("referenceCoverage"));
+    const sample = ajv.compile({ $defs: schema.$defs, ...data.properties.references });
+    const coverage = ajv.compile({ $defs: schema.$defs, ...data.properties.referenceCoverage });
+    assert.ok(sample({ total: 1, omitted: 1, items: [], provenance: [] }));
+    assert.ok(!sample({ total: 1, omitted: 1, items: [], provenance: [], nextOffset: 1 }));
+    assert.ok(!sample({ total: 9007199254740992, omitted: 0, items: [], provenance: [] }));
+    assert.ok(coverage({ gapDocuments: 0 }));
+    assert.ok(!coverage({ gapDocuments: 0, gaps: [] }));
+  }
+});
 
 // These are the default small envelopes; the full catalog above is
 // `trellis mcp --tools all --full-output-schemas`.
+// #1682: the bound keywords an advertised input schema leaves out, outside `not` and `if`.
+const BOUNDS = ["pattern", "minLength", "maxLength", "minimum", "maximum", "exclusiveMinimum",
+  "exclusiveMaximum", "multipleOf", "minItems", "maxItems", "uniqueItems"];
+const boundsOf = (schema, pointer = "", names = false) => {
+  if (Array.isArray(schema)) return schema.flatMap((item, index) => boundsOf(item, `${pointer}/${index}`));
+  if (schema === null || typeof schema !== "object") return [];
+  return Object.entries(schema).flatMap(([key, value]) => {
+    const at = `${pointer}/${key}`;
+    if (names) return boundsOf(value, at);
+    const found = BOUNDS.includes(key) ? [at] : [];
+    if (["not", "if", "const", "enum", "default"].includes(key)) return found;
+    return [...found, ...boundsOf(value, at, key === "properties" || key === "$defs")];
+  });
+};
 const envelopes = JSON.parse(readFileSync(new URL("./fixtures/mcp/catalog-envelope.json", import.meta.url)));
 
 test("the default envelope catalog is a valid tools/list result for the MCP SDK", () => {
@@ -44,16 +73,27 @@ test("the default envelope catalog is a valid tools/list result for the MCP SDK"
   assert.equal(envelopes.length, 15);
   assert.deepEqual(envelopes.map(tool => tool.name), defaults.map(tool => tool.name));
   envelopes.forEach((envelope, index) => {
-    const { outputSchema, ...rest } = envelope;
-    const { outputSchema: full, ...same } = defaults[index];
+    const { outputSchema, inputSchema, ...rest } = envelope;
+    const { outputSchema: full, inputSchema: fullInput, ...same } = defaults[index];
     assert.deepEqual(rest, same, envelope.name);
+    // #1682: the advertised input keeps every property and required field, without bounds.
+    assert.deepEqual(Object.keys(inputSchema.properties), Object.keys(fullInput.properties), envelope.name);
+    assert.deepEqual(inputSchema.required, fullInput.required, envelope.name);
+    assert.deepEqual(boundsOf(inputSchema), [], envelope.name);
+    assert.ok(boundsOf(fullInput).length > 0, envelope.name);
     assert.equal(outputSchema.type, "object", envelope.name);
     const text = JSON.stringify(outputSchema);
     for (const keyword of ["$defs", "$ref", "oneOf", "anyOf", "allOf", "additionalProperties"]) {
       assert.ok(!text.includes(`"${keyword}"`), `${envelope.name}: ${keyword}`);
     }
-    // #1673: `data` is typed, and its keys are left to the full schema.
-    assert.deepEqual(outputSchema.properties.data, { type: "object" }, envelope.name);
+    // #1698: `data` names its top-level keys, each a coarse type and nothing deeper.
+    const { data } = outputSchema.properties;
+    assert.equal(data.type, "object", envelope.name);
+    assert.ok(Object.keys(data.properties).length > 0, envelope.name);
+    for (const [key, loose] of Object.entries(data.properties)) {
+      assert.ok(Object.keys(loose).every(name => name === "type" || name === "items"), `${envelope.name}: ${key}`);
+      assert.ok(!JSON.stringify(loose).includes("integer"), `${envelope.name}: ${key}`);
+    }
     // The shared envelope fields every tool answers with are named.
     const named = Object.keys(outputSchema.properties);
     for (const field of ["schemaVersion", "requestId", "data", "error"]) {
@@ -79,7 +119,10 @@ test("the explore catalog is a valid one-tool tools/list result for the MCP SDK"
   for (const keyword of ["$defs", "$ref", "oneOf", "anyOf", "allOf", "additionalProperties"]) {
     assert.ok(!text.includes(`"${keyword}"`), keyword);
   }
-  assert.deepEqual(entry.outputSchema.properties.data, { type: "object" });
+  const objects = { type: "array", items: { type: "object" } };
+  assert.deepEqual(entry.outputSchema.properties.data, { type: "object", properties: {
+    candidates: objects, omitted: objects, page: { type: "object" }, resolved: { type: ["null", "object"] }, sections: objects,
+  } });
   assert.ok("basis" in entry.outputSchema.properties);
 });
 
@@ -135,7 +178,7 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 69);
+  assert.equal(describe.toolVersion.const, 71);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -249,7 +292,8 @@ test("declaration advertises a boolean body opt-in and has a closed body schema"
   assert.ok(args({...base, includeBody: true}));
   assert.ok(args({...base, includeBody: false}));
   assert.equal(args({...base, includeBody: "true"}), false);
-  assert.deepEqual(compact.outputSchema.properties.data, {type: "object"});
+  // #1698: the advertised `data` names `body`, coarsely; the full schema describes it.
+  assert.deepEqual(compact.outputSchema.properties.data.properties.body, {type: "object"});
   const full = declaration.outputSchema;
   const body = ajv.compile({...full.oneOf[0].properties.data.properties.body, $defs: full.$defs});
   assert.ok(body({text: "", truncated: true, omittedLines: 1}));
@@ -654,11 +698,14 @@ test("each tool's one failure schema accepts exactly the #864 failure shape", ()
   const appFiltered = ["trellis_find_symbols", "trellis_search_symbols", "trellis_call_graph", "trellis_metrics"];
   // #1376: rules_for fails as the rules tools do, but reads no core, so never `building`.
   const rulesFor = ["trellis_rules_for"];
+  // #1690: a call list's producer reference read past the site bound is `bounded_work`.
+  const referencePaged = ["trellis_incoming_calls", "trellis_outgoing_calls"];
   // #930: every tool may answer `response_too_large` for a finished answer over the cap.
   const codesOf = (name) => [...resolved,
     ...(architecture.includes(name) || rulesFor.includes(name)
       ? ["invalid_rules", "rules_not_found", "bounded_work"]
-      : appFiltered.includes(name) ? ["invalid_rules", "bounded_work"] : []),
+      : appFiltered.includes(name) ? ["invalid_rules", "bounded_work"]
+        : referencePaged.includes(name) ? ["bounded_work"] : []),
     "response_too_large", "workspace_selection_failed",
     ...(architecture.includes(name) || appFiltered.includes(name) ? ["building"] : [])];
   const keys = (object, allowed) => Object.keys(object).every((key) => allowed.includes(key));
@@ -814,7 +861,7 @@ test("trellis_endpoints input is closed and its rows are structural evidence", (
 // branches rendered as `unknown`, hiding every parameter, so a tool's selector choice is
 // advertised as `allOf:[{oneOf:[...]}]` instead, which validates the same.
 test("every tool's input renders with its parameters in code mode", () => {
-  for (const tool of [...tools, ...explore]) {
+  for (const tool of [...tools, ...envelopes, ...explore]) {
     const rendered = inputType(tool);
     assert.notEqual(rendered, "unknown", tool.name);
     const required = new Set(tool.inputSchema.required);
@@ -852,11 +899,73 @@ test("a selector choice wrapped in allOf validates as the bare oneOf did", () =>
   }
 });
 
+// #1682: the advertised input schemas leave out patterns and length and range bounds, and the
+// server still enforces them. The Rust test `every_dropped_bound_is_still_enforced` generates,
+// from the full input schemas, valid calls and calls that each break one bound, and checks the
+// server accepts the first and rejects the second (with the code recorded here). The full
+// schema must agree with the server on every case, and the advertised schema must accept
+// every case: it leaves the bounds to the server and never refuses a call the full one allows.
+// A long string of one repeated character is written as `{"$repeat":[character, count]}`.
+const unfold = value => Array.isArray(value) ? value.map(unfold)
+  : value === null || typeof value !== "object" ? value
+  : Array.isArray(value.$repeat) && Object.keys(value).length === 1 ? value.$repeat[0].repeat(value.$repeat[1])
+  : Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, unfold(inner)]));
+const inputCases = unfold(JSON.parse(readFileSync(new URL("./fixtures/mcp/input-cases.json", import.meta.url))));
+test("advertised inputs accept every call the full inputs judge, and the full inputs agree with the server", () => {
+  // The fixture carries each tool's full and advertised input schema; where a catalog fixture
+  // has the tool, they are that fixture's.
+  const { schemas } = inputCases;
+  assert.deepEqual(Object.keys(schemas).sort(), [...tools, ...explore].map(tool => tool.name).sort());
+  for (const tool of tools) assert.deepEqual(schemas[tool.name].full, tool.inputSchema, tool.name);
+  for (const tool of [...envelopes, ...explore]) {
+    assert.deepEqual(schemas[tool.name].advertised, tool.inputSchema, tool.name);
+  }
+  const compiled = Object.fromEntries(Object.entries(schemas).map(([name, { full, advertised }]) =>
+    [name, { full: ajv.compile(full), advertised: ajv.compile(advertised) }]));
+  const full = name => compiled[name].full;
+  const advertised = name => compiled[name].advertised;
+  assert.deepEqual(new Set(inputCases.valid.map(({ tool }) => tool)), new Set(Object.keys(schemas)));
+  for (const { tool, arguments: args } of inputCases.valid) {
+    assert.ok(full(tool)(args), `${tool} full refuses ${JSON.stringify(args)}`);
+    assert.ok(advertised(tool)(args), `${tool} advertised refuses ${JSON.stringify(args)}`);
+  }
+  const broken = new Set();
+  for (const { tool, keyword, pointer, arguments: args, code } of inputCases.invalid) {
+    assert.ok(["invalid_request", "range_too_large"].includes(code), `${tool} ${pointer}: ${code}`);
+    assert.ok(!full(tool)(args), `${tool} full accepts ${pointer}: ${JSON.stringify(args)}`);
+    assert.ok(advertised(tool)(args), `${tool} advertised refuses ${pointer}: ${JSON.stringify(args)}`);
+    broken.add(keyword);
+  }
+  assert.deepEqual([...broken].sort(), ["maxItems", "maxLength", "maximum", "minItems", "minLength", "minimum", "pattern", "uniqueItems"]);
+  // Every `oneOf` is advertised as `anyOf`: without its bounds, a second alternative can match a
+  // call only one matched in full, which a `oneOf` would refuse.
+  for (const { inputSchema } of [...envelopes, ...explore]) {
+    assert.ok(!JSON.stringify(inputSchema).includes('"oneOf"'));
+  }
+  const { overlap } = inputCases;
+  const overlapFull = ajv.compile(overlap.full);
+  const overlapAdvertised = ajv.compile(overlap.advertised);
+  const keptOneOf = ajv.compile(JSON.parse(JSON.stringify(overlap.advertised).replaceAll('"anyOf"', '"oneOf"')));
+  for (const args of overlap.valid) {
+    assert.ok(overlapFull(args), JSON.stringify(args));
+    assert.ok(overlapAdvertised(args), JSON.stringify(args));
+  }
+  assert.ok(!keptOneOf(overlap.valid[0]), "a kept oneOf refuses the overlap");
+});
+
 // #1673: what `search({namespace:"trellis"})` returns for the whole default catalog, and for
-// `--tools explore`, in UTF-8 bytes. It was 29,304 and 1,560 bytes at toolVersion 62, and is
-// 18,474 and 1,187 at toolVersion 63. #1705 adds Explore's `rule` kind and `instance` (+29).
-const DISCOVERY_BYTES = 18_944;
-const EXPLORE_DISCOVERY_BYTES = 1_296;
+// `--tools explore`, in UTF-8 bytes. It was 29,304 and 1,560 bytes at toolVersion 62, and
+// 18,474 and 1,187 at toolVersion 63 (#1673). #1682 leaves bounds out of the advertised inputs:
+// 18,474 and 1,256 at toolVersion 66, 15,326 and 1,160 at toolVersion 67; after #1700 added
+// `offset`, 18,604 and 1,256 without #1682 and 15,434 and 1,160 with it (toolVersion 69).
+// #1705 adds Explore's `rule` kind and `instance`: 15,434 and 1,189, and #1721's producer
+// references make it 15,566 and 1,189. #1698 names `data`'s top-level keys except the
+// bookkeeping ones and #1699 rewrites Explore's description: 18,845 and 1,302 (+3,279 and
+// +113). #1690 adds a bare `segment` to both call lists and names the graph's
+// `producerHandoff`, with shorter call tool sentences: 18,941 and 1,302 (+96). The default pin
+// leaves 256 bytes of headroom over #1698/#1699; the Explore pin rounds up to 64 bytes.
+const DISCOVERY_BYTES = 19_101;
+const EXPLORE_DISCOVERY_BYTES = 1_344;
 test("code-mode discovery of the default and explore catalogs stays small", () => {
   const bytes = catalog => Buffer.byteLength(discovery("trellis", catalog));
   assert.ok(bytes(envelopes) <= DISCOVERY_BYTES, `default discovery is ${bytes(envelopes)} bytes`);
@@ -865,5 +974,42 @@ test("code-mode discovery of the default and explore catalogs stays small", () =
   for (const tool of [...tools, ...explore]) {
     const budget = tool.name === "trellis_workspace_describe" ? 512 : 256;
     assert.ok(Buffer.byteLength(tool.description) <= budget, tool.name);
+  }
+});
+
+// #1690: call lists page one stream with `segment`; a call graph hands its producer rows off.
+test("call lists accept segment and the graph declares a closed producer handoff", () => {
+  const expectedBasis = { indexGeneration: "123e4567-e89b-42d3-a456-426614174000", indexRevision: 7 };
+  for (const name of ["trellis_incoming_calls", "trellis_outgoing_calls"]) {
+    const tool = tools.find(tool => tool.name === name);
+    const input = ajv.compile(tool.inputSchema);
+    const valid = { schemaVersion: 1, lookupKey: "src/a.rs::f" };
+    for (const segment of ["all", "producer"]) assert.ok(input({ ...valid, segment }), JSON.stringify(input.errors));
+    for (const segment of ["native", "", null, 1]) assert.equal(input({ ...valid, segment }), false, `${name} ${segment}`);
+    const data = tool.outputSchema.oneOf[0].properties.data;
+    const page = ajv.compile({ $defs: tool.outputSchema.$defs, ...data.properties.page });
+    assert.ok(page({ offset: 0, nextOffset: 5,
+      nextCall: { tool: name, arguments: { ...valid, offset: 5, expectedBasis, segment: "producer" } } }),
+      JSON.stringify(page.errors));
+    assert.equal(data.properties.producerHandoff, undefined, name);
+    // A reference read past the site bound is typed (the published schema may inline Failure).
+    assert.ok(JSON.stringify(tool.outputSchema).includes('"bounded_work"'), name);
+  }
+  const graph = tools.find(tool => tool.name === "trellis_call_graph").outputSchema;
+  for (const alternative of graph.oneOf.filter(alternative => alternative.properties?.data?.properties?.result)) {
+    const data = alternative.properties.data;
+    assert.ok(data.required.includes("producerHandoff"));
+    const handoff = ajv.compile({ $defs: graph.$defs, ...data.properties.producerHandoff });
+    const valid = { tool: "trellis_incoming_calls",
+      arguments: { schemaVersion: 1, segment: "producer", expectedBasis, semanticProducerId: "rust-analyzer" },
+      broadened: ["app", "includeTests"],
+      subjects: [{ symbolId: `sid:v1:${"a".repeat(32)}`, offset: 3, total: 9 }], restartFromNode: null };
+    assert.ok(handoff(valid), JSON.stringify(handoff.errors));
+    assert.ok(handoff({ ...valid, subjects: [], restartFromNode: 4 }), JSON.stringify(handoff.errors));
+    assert.equal(handoff({ ...valid, arguments: { ...valid.arguments, segment: "all" } }), false);
+    assert.equal(handoff({ ...valid, arguments: { ...valid.arguments, offset: 0 } }), false);
+    assert.equal(handoff({ ...valid, broadened: ["depth"] }), false);
+    assert.equal(handoff({ ...valid, cursor: "x" }), false);
+    assert.equal(handoff({ ...valid, restartFromNode: -1 }), false);
   }
 });

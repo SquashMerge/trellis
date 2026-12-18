@@ -438,9 +438,10 @@ struct McpArgs {
     /// Select the MCP tool catalog. Use `all` to enable bounded snapshot file-range reads.
     #[arg(long, value_enum, default_value = "default")]
     tools: trellis::mcp::catalog::ToolSet,
-    /// Advertise each tool's full, closed output schema in `tools/list`, for clients that
-    /// validate or generate code from it. By default each tool advertises a small, open
-    /// envelope, because code-mode clients put output schemas in model context.
+    /// Advertise each tool's full input and output schemas in `tools/list`, for clients that
+    /// validate or generate code from them. By default each tool advertises a small, open output
+    /// envelope and its input schema without patterns or length and range bounds, because
+    /// code-mode clients put schemas in model context. Calls are always validated in full.
     #[arg(long)]
     full_output_schemas: bool,
 }

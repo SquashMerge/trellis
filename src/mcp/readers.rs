@@ -7,6 +7,9 @@ use super::{
     call_graph_failure, lookup_root, producer_failure, projection, show, tools,
     validated_expected_basis, wire,
 };
+use crate::graph_query::GraphDirection;
+use crate::store::mcp_read::McpReferenceScope;
+use std::collections::BTreeSet;
 
 /// `trellis_metrics`: one selected-pin query inside the admitted read.
 pub(super) fn metrics_read<'a>(
@@ -249,23 +252,44 @@ pub(super) fn find_read<'a>(
     }))
 }
 
+/// The cancellation and deadline check of a lookup-key miss's candidates (#1702).
+fn lookup_check<'a>(
+    runtime: &'a crate::daemon::registry::CheckoutRuntime,
+    cancel: &'a std::sync::atomic::AtomicBool,
+    deadline: std::time::Instant,
+) -> impl FnMut() -> anyhow::Result<()> + 'a {
+    move || {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) || runtime.mcp_clock_now() >= deadline
+        {
+            anyhow::bail!("deadline_exceeded: MCP lookup deadline");
+        }
+        Ok(())
+    }
+}
+
 /// `trellis_declaration`: one declaration by symbol ID or stable lookup key.
 pub(super) fn declaration_read<'a>(
     cx: ReadCx<'a>,
     args: &'a serde_json::Map<String, serde_json::Value>,
 ) -> Option<EvidenceToolRead<'a>> {
     let ReadCx {
-        id, root, modern, ..
+        id,
+        root,
+        modern,
+        deadline,
+        cancel,
+        ..
     } = cx;
     let symbol_id = args.get("symbolId").and_then(|value| value.as_str());
     let lookup_key = args.get("lookupKey").and_then(|value| value.as_str());
     let expected = validated_expected_basis(args);
     let include_body = args.get("includeBody").and_then(|value| value.as_bool()) == Some(true);
-    Some(Box::new(move |_, response, sampled, _query| {
+    Some(Box::new(move |runtime, response, sampled, _query| {
         let resolved;
         let symbol_id = if let Some(key) = lookup_key {
             resolved = match lookup_root(
                 response,
+                &mut lookup_check(runtime, cancel, deadline),
                 id,
                 "trellis_declaration",
                 key,
@@ -305,6 +329,68 @@ fn call_offset(args: &serde_json::Map<String, serde_json::Value>) -> usize {
         .map_or(0, |offset| usize::try_from(offset).unwrap_or(usize::MAX))
 }
 
+/// #1690: whether a call list pages only its producer segments (`segment:"producer"`).
+fn producer_segment(args: &serde_json::Map<String, serde_json::Value>) -> bool {
+    args.get("segment").and_then(|value| value.as_str()) == Some("producer")
+}
+
+/// #1690 (D2): where a call list's page meets its producer reference segment. The stream is
+/// the native calls, unless `producer_only`, then the references. `end` is the native
+/// segment's length once the native read reached it, and `native` the native rows read for
+/// the page. The window starts at the page's offset into the references and holds the rest
+/// of the page's `limit`; a page still inside the native segment reads no reference rows but
+/// counts them.
+fn reference_window(
+    producer_only: bool,
+    offset: usize,
+    limit: usize,
+    end: Option<usize>,
+    native: usize,
+) -> (crate::store::mcp_read::ReferenceWindow, Option<usize>) {
+    use crate::store::mcp_read::ReferenceWindow;
+    let end = if producer_only { Some(0) } else { end };
+    match end {
+        Some(end) => (
+            ReferenceWindow {
+                offset: offset.saturating_sub(end),
+                limit: limit.saturating_sub(native),
+            },
+            Some(end),
+        ),
+        None => (
+            ReferenceWindow {
+                offset: 0,
+                limit: 0,
+            },
+            None,
+        ),
+    }
+}
+
+/// #1690: a producer reference read past the reference site bound answers `bounded_work`,
+/// never a timeout; any other failure stays the read's error.
+fn bounded_references(
+    id: &serde_json::Value,
+    error: anyhow::Error,
+) -> anyhow::Result<serde_json::Value> {
+    if tools::bounded_work_message(&error).is_some() {
+        Ok(tools::failure_for(id, "bounded_work", &error))
+    } else {
+        Err(error)
+    }
+}
+
+/// #1690: an offset past the whole stream, native calls and producer references.
+fn past_stream(
+    offset: usize,
+    end: Option<usize>,
+    references: &crate::store::mcp_read::McpReferenceRelation,
+) -> bool {
+    end.is_some_and(|end| {
+        offset.saturating_sub(end) > references.totals.first().copied().unwrap_or(0)
+    })
+}
+
 /// `trellis_outgoing_calls`: a declaration's calls with their semantic evidence.
 pub(super) fn outgoing_read<'a>(
     cx: ReadCx<'a>,
@@ -316,6 +402,7 @@ pub(super) fn outgoing_read<'a>(
         modern,
         deadline,
         accepted,
+        cancel,
         ..
     } = cx;
     let symbol_id = args.get("symbolId").and_then(|value| value.as_str());
@@ -333,11 +420,14 @@ pub(super) fn outgoing_read<'a>(
         .unwrap_or(!compact);
     let expected = validated_expected_basis(args);
     let producer = args.get("semanticProducerId").and_then(|v| v.as_str());
+    // #1690: `segment:"producer"` reads no native call.
+    let producer_only = producer_segment(args);
     Some(Box::new(move |runtime, response, sampled, _query| {
         let resolved;
         let symbol_id = if let Some(key) = lookup_key {
             resolved = match lookup_root(
                 response,
+                &mut lookup_check(runtime, cancel, deadline),
                 id,
                 "trellis_outgoing_calls",
                 key,
@@ -353,16 +443,22 @@ pub(super) fn outgoing_read<'a>(
         } else {
             symbol_id.expect("validated symbol ID")
         };
-        let found = match response.mcp_outgoing_with_lines_excluding(
-            symbol_id,
-            offset,
-            limit,
-            (!include_external).then_some(producer),
-            producer,
-            expected,
-            &|| runtime.mcp_hint_clock_now(accepted),
-            deadline,
-        ) {
+        // #1690: a producer-only page reads the owner, never its native calls.
+        let found = if producer_only {
+            response.mcp_outgoing_producer_page(symbol_id, expected)
+        } else {
+            response.mcp_outgoing_with_lines_excluding(
+                symbol_id,
+                offset,
+                limit,
+                (!include_external).then_some(producer),
+                producer,
+                expected,
+                &|| runtime.mcp_hint_clock_now(accepted),
+                deadline,
+            )
+        };
+        let found = match found {
             Err(error) if error.is::<crate::store::ProducerNotPublished>() => {
                 return Ok(producer_failure(id));
             }
@@ -381,7 +477,35 @@ pub(super) fn outgoing_read<'a>(
             }
             semantic => semantic?,
         };
-        Ok(projection::outgoing_page(
+        let mut check = || {
+            anyhow::ensure!(
+                !cancel.load(std::sync::atomic::Ordering::Acquire)
+                    && runtime.mcp_clock_now() < deadline,
+                "deadline_exceeded: MCP outgoing references"
+            );
+            Ok(())
+        };
+        let (window, end) =
+            reference_window(producer_only, offset, limit, found.end, found.calls.len());
+        let references = match response.mcp_producer_references(
+            found.owner.selected.pin,
+            producer,
+            GraphDirection::Callees,
+            &[&found.owner.selected.declaration],
+            &McpReferenceScope {
+                window,
+                ..Default::default()
+            },
+            &mut check,
+        ) {
+            Ok(references) => references,
+            Err(error) => return bounded_references(id, error),
+        };
+        // #1700, #1690: an offset past the whole stream is `range_too_large`.
+        if past_stream(offset, end, &references) {
+            return Ok(tools::failure(id, "range_too_large"));
+        }
+        let envelope = projection::outgoing_page(
             id,
             found,
             &semantic,
@@ -391,13 +515,18 @@ pub(super) fn outgoing_read<'a>(
                 offset,
                 caller_keys: None,
                 arguments: Some(args),
+                stream: Some(projection::Stream {
+                    native: !producer_only,
+                    references: &references,
+                    emitted: 0,
+                }),
             },
             root,
             sampled,
             modern,
         )
-        .map_err(|error| anyhow::anyhow!(error))?
-        .unwrap_or_else(|| tools::failure(id, "range_too_large")))
+        .map_err(anyhow::Error::msg)?;
+        Ok(envelope.unwrap_or_else(|| tools::failure(id, "range_too_large")))
     }))
 }
 
@@ -426,11 +555,14 @@ pub(super) fn incoming_read<'a>(
     let include_elsewhere = args.get("includeElsewhere").and_then(|v| v.as_bool()) == Some(true);
     let expected = validated_expected_basis(args);
     let producer = args.get("semanticProducerId").and_then(|v| v.as_str());
+    // #1690: `segment:"producer"` lists no native caller.
+    let producer_only = producer_segment(args);
     Some(Box::new(move |runtime, response, sampled, _query| {
         let resolved;
         let symbol_id = if let Some(key) = lookup_key {
             resolved = match lookup_root(
                 response,
+                &mut lookup_check(runtime, cancel, deadline),
                 id,
                 "trellis_incoming_calls",
                 key,
@@ -456,15 +588,21 @@ pub(super) fn incoming_read<'a>(
             }
             Ok(())
         };
-        let found = match response.mcp_incoming_excluding_bound_elsewhere(
-            symbol_id,
-            offset,
-            limit,
-            expected,
-            producer,
-            include_elsewhere,
-            &mut check,
-        ) {
+        // #1690: a producer-only page reads the declaration, never its native callers.
+        let found = if producer_only {
+            response.mcp_incoming_producer_page(symbol_id, expected)
+        } else {
+            response.mcp_incoming_excluding_bound_elsewhere(
+                symbol_id,
+                offset,
+                limit,
+                expected,
+                producer,
+                include_elsewhere,
+                &mut check,
+            )
+        };
+        let found = match found {
             Err(error) if error.is::<crate::store::ProducerNotPublished>() => {
                 return Ok(producer_failure(id));
             }
@@ -492,7 +630,27 @@ pub(super) fn incoming_read<'a>(
         } else {
             Default::default()
         };
-        Ok(projection::incoming_page(
+        let (window, end) =
+            reference_window(producer_only, offset, limit, found.end, found.calls.len());
+        let references = match response.mcp_producer_references(
+            found.selected.selected.pin,
+            producer,
+            GraphDirection::Callers,
+            &[&found.selected.selected.declaration],
+            &McpReferenceScope {
+                window,
+                ..Default::default()
+            },
+            &mut check,
+        ) {
+            Ok(references) => references,
+            Err(error) => return bounded_references(id, error),
+        };
+        // #1700, #1690: an offset past the whole stream is `range_too_large`.
+        if past_stream(offset, end, &references) {
+            return Ok(tools::failure(id, "range_too_large"));
+        }
+        let envelope = projection::incoming_page(
             id,
             found,
             &semantic,
@@ -502,13 +660,18 @@ pub(super) fn incoming_read<'a>(
                 offset,
                 caller_keys: Some(&keys),
                 arguments: Some(args),
+                stream: Some(projection::Stream {
+                    native: !producer_only,
+                    references: &references,
+                    emitted: 0,
+                }),
             },
             root,
             sampled,
             modern,
         )
-        .map_err(|error| anyhow::anyhow!(error))?
-        .unwrap_or_else(|| tools::failure(id, "range_too_large")))
+        .map_err(anyhow::Error::msg)?;
+        Ok(envelope.unwrap_or_else(|| tools::failure(id, "range_too_large")))
     }))
 }
 
@@ -557,6 +720,7 @@ pub(super) fn call_graph_read<'a>(
         if let Some(key) = lookup_key {
             query.root_syntax_id = match lookup_root(
                 response,
+                &mut lookup_check(runtime, cancel, deadline),
                 id,
                 "trellis_call_graph",
                 key,
@@ -583,7 +747,14 @@ pub(super) fn call_graph_read<'a>(
             }
             Ok(())
         };
-        let mut answer = response.graph_query_directed(&query, direction, expected, &mut expand)?;
+        // #1687: the unscoped answer; `projection::call_graph` scopes it with the probe below.
+        let mut answer = response.graph_query_reading(
+            &query,
+            direction,
+            expected,
+            &mut expand,
+            direction == crate::graph_query::GraphDirection::Callers,
+        )?;
         let mut check = || {
             if cancel.load(std::sync::atomic::Ordering::Acquire)
                 || runtime.mcp_clock_now() >= deadline
@@ -617,7 +788,11 @@ pub(super) fn call_graph_read<'a>(
             Ok(result) => response.mcp_graph_unmeasured(result, answer.basis, &mut check)?,
             Err(_) => Default::default(),
         };
-        Ok(projection::call_graph(
+        // #1690 (D4): the pinned per-subject handoff of the producer rows, its header
+        // reserved before the native fit.
+        let handoff = projection::Handoff::new(args, direction, answer.basis, query.include_tests)
+            .ok_or_else(|| anyhow::anyhow!("store_unavailable: producer handoff arguments"))?;
+        let envelope = projection::call_graph_reserving(
             id,
             &mut answer,
             &unmeasured,
@@ -628,10 +803,73 @@ pub(super) fn call_graph_read<'a>(
             root,
             sampled,
             modern,
+            Some(&handoff.reserve()),
         )
-        .map_err(|error| anyhow::anyhow!(error))?
-        .unwrap_or_else(|| tools::failure(id, "range_too_large")))
+        .map_err(anyhow::Error::msg)?;
+        let Some(envelope) = envelope else {
+            return Ok(tools::failure(id, "range_too_large"));
+        };
+        let result = answer.outcome.as_ref().expect("successful native graph");
+        let retained = envelope["data"]["result"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|node| node["declaration"]["syntaxId"].as_str())
+            .collect::<BTreeSet<_>>();
+        let subjects = graph_reference_subjects(result, &retained);
+        let documents = match &query.app_paths {
+            Some(paths) if !subjects.is_empty() => Some(
+                response
+                    .mcp_native_documents(Some(answer.basis), &mut check)?
+                    .into_iter()
+                    .filter(|key| paths.contains(&key.path))
+                    .collect(),
+            ),
+            _ => None,
+        };
+        let references = match response.mcp_producer_references(
+            answer.basis,
+            query.semantic_producer_id.as_deref(),
+            direction,
+            &subjects,
+            &McpReferenceScope {
+                documents: documents.as_ref(),
+                include_tests: query.include_tests,
+                test_root: Some(&query.root_syntax_id),
+                window: crate::store::mcp_read::ReferenceWindow {
+                    offset: 0,
+                    limit: projection::GRAPH_REFERENCE_ROWS,
+                },
+                ..Default::default()
+            },
+            &mut check,
+        ) {
+            Ok(references) => references,
+            Err(error) => return bounded_references(id, error),
+        };
+        projection::with_graph_references(envelope, modern, &references, &subjects, &handoff)
+            .map_err(anyhow::Error::msg)
     }))
+}
+
+fn graph_reference_subjects<'a>(
+    result: &'a crate::graph_query::GraphResult,
+    retained: &BTreeSet<&str>,
+) -> Vec<&'a crate::native_records::Declaration> {
+    // #1701: the expansion records the nodes whose relation it searched below the depth
+    // bound. A deadline cut leaves admitted nodes unsearched, and dispatch targets and leaves
+    // at the depth limit are never searched, so only recorded, still-retained nodes are
+    // reference subjects; admission order and depth do not prove a search.
+    let expanded: BTreeSet<&str> = result.expanded.iter().map(String::as_str).collect();
+    result
+        .nodes
+        .iter()
+        .map(|node| &node.declaration)
+        .filter(|declaration| {
+            let id = declaration.syntax_id.as_str();
+            retained.contains(id) && expanded.contains(id)
+        })
+        .collect()
 }
 
 /// `trellis_show`: checks the target and leaves it in `show_target` for the finished read.

@@ -109,8 +109,9 @@ impl CheckoutRuntime {
     /// The rules file's content hash now, if it has a valid one.
     fn rules_hash(&self) -> Option<String> {
         let resources = self.resources().ok()?;
-        let root = std::path::Path::new(resources.store.workspace_root());
-        crate::rules::load(root)
+        resources
+            .store
+            .rules_bundle()
             .ok()
             .flatten()
             .map(|config| config.content_hash)

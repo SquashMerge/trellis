@@ -4,6 +4,10 @@
 use crate::store::unmeasured::Unmeasured;
 use serde_json::{Value, json};
 
+pub(in crate::mcp) fn reference_coverage(documents: u64) -> Value {
+    json!({"gapDocuments":documents})
+}
+
 /// Which relation the sites belong to, for the limits and the note's wording.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Relation {
@@ -66,6 +70,9 @@ pub struct Sites<'a> {
     pub offset: usize,
     /// #1701: a call graph's named unproven sites and unexpanded nodes; `None` elsewhere.
     pub graph: Option<GraphDetail>,
+    /// #1690: a `segment:"producer"` page, which lists no native call: its counts never
+    /// prove the native relation.
+    pub producer_only: bool,
 }
 
 /// How many unproven groups and unexpanded nodes a call graph's completeness names.
@@ -115,6 +122,7 @@ const CALLEE_LIMITS: [&str; 3] = ["dynamicDispatch", "implicitCalls", "procMacro
 impl Sites<'_> {
     pub fn complete(&self) -> bool {
         self.more == More::None
+            && !self.producer_only
             && self.offset == 0
             && self.unproven == 0
             && self.unmeasured.documents == 0
@@ -148,6 +156,9 @@ impl Sites<'_> {
                 ),
             });
         } else {
+            if self.producer_only {
+                clauses.push("native calls are not listed with segment \"producer\"".into());
+            }
             if self.unproven > 0 {
                 clauses.push(format!(
                     "{} unproven {}",
@@ -246,9 +257,8 @@ impl Sites<'_> {
 /// `coverageIncomplete`, scoped to the documents whose unmeasured source could hold `what`.
 pub fn unmeasured_warning(unmeasured: &Unmeasured, what: &str) -> Option<Value> {
     let first = unmeasured.samples.first()?;
-    Some(json!({"code":"coverageIncomplete","message":format!(
-        "Unmeasured source in {} searched {} could hold {what}; first at {}:{}",
-        unmeasured.documents,
-        if unmeasured.documents == 1 { "document" } else { "documents" },
-        first.path, first.line),"provenanceId":null}))
+    Some(
+        json!({"code":"coverageIncomplete","message":crate::graph_query::unmeasured_message(
+        unmeasured.documents, &first.path, first.line, what),"provenanceId":null}),
+    )
 }

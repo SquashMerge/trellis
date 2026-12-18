@@ -32,6 +32,8 @@ underlying relation. Compact sections retain:
 | Endpoints, handlers and endpoint sites | The structural DTO fields, including method and template, handler and caller locations and keys, client confidence (including `unresolved`), site samples and original totals. |
 | Source | Path, line numbers, byte range, text, evidence tier and freshness; `meta.source` retains the content hash and line bounds. |
 
+*Amended by [#1684: append reference rows to declaration caller and callee sections](1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
+
 *Proposed amendment [#1671: caller lookup keys](1671-lookup-text-module-paths.md#caller-lookup-keys) replaces `callerDisplayKey` with `callerLookupKey` in compact incoming calls.*
 
 *Proposed amendment [#1672: slim compact rows](1672-slim-compact-rows.md) replaces the Declaration, Calls, Membership and References rows and adds section `meta.defaults`.*
@@ -50,6 +52,8 @@ keep `partialFileCount`. Warnings keep codes and messages without provenance
 references; `semanticStatus` retains pending-language status. Detailed proofs,
 bindings, coverage and provenance tables, document tables and semantic bases
 are full-only.
+
+*Amended by [#1684: retain separate reference coverage and proof metadata in compact and full detail](1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
 
 *Proposed amendment [#1672: compact metadata](1672-slim-compact-rows.md#compact-metadata) gives compact reference limitations as codes.*
 
@@ -71,3 +75,4 @@ alone keeps the typed refusal. Existing work/deadline and sample bounds remain,
 as do `limit` 1–50, the 24,576-byte architecture page target with its lone-row
 exception, the 200-line/16,384-byte source cap, the 65,536-byte JSON-RPC frame
 cap including LF, and the 512-byte text summary cap. Catalog budgets are unchanged.
+*Amended by [#1698: `data`'s top-level keys and a full-detail Explore frame](1698-data-keys-and-full-detail-bound.md): a `detail:"full"` answer is fitted under a 49,152-byte frame, below a host's 51,200-byte output cap, and cut there with `nextOffset` and the `over_budget` omission.*

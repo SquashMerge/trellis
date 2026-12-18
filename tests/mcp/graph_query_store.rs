@@ -440,6 +440,191 @@ fn sequence_uses_engine_boundary_precedence_and_warnings() {
 
 /// #522: a seed whose calls have no fresh selected binding keeps the syntax view (its
 /// source-hint lanes included), and says why, instead of drawing every call as a boundary.
+/// #1687: the Sequence view's `coverageIncomplete` is scoped like a callee graph's: only
+/// unmeasured source inside the seed or a body the view expanded, that could hold a call,
+/// warns. An opaque token tree without a `(`, or one in a function the view never searched,
+/// leaves the document's `partial` native tuple silent.
+#[test]
+fn sequence_coverage_warning_is_scoped_to_the_bodies_it_searched() {
+    for (source, line) in [
+        (
+            "fn a() { b(); wrap!(c()); }\nfn b() {}\nfn c() {}\n",
+            Some(1),
+        ),
+        (
+            "fn a() { b(); }\nfn b() { d(); wrap!(c()); }\nfn c() {}\nfn d() {}\n",
+            Some(2),
+        ),
+        (
+            "fn a() { b(); quiet![1]; }\nfn b() {}\nfn z() { wrap!(c()); }\nfn c() {}\n",
+            None,
+        ),
+    ] {
+        let (state, root) = workspace();
+        let mut publisher = Publisher::open(state.path(), root.path());
+        let mut spec = Spec::new(&[("a.rs", source)]);
+        spec.bindings = vec![bind("a", 0, "b")];
+        let pin = publisher.publish(&spec);
+        let seed = syntax_id(publisher.native(), "a");
+        let view = publisher
+            .store
+            .sequence_at(&seed, pin, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            view.semantic.tier,
+            trellis::behavior::EvidenceTier::Semantic,
+            "{source}"
+        );
+        let coverage: Vec<_> = view
+            .semantic_warnings
+            .iter()
+            .filter(|warning| warning.code == WarningCode::CoverageIncomplete)
+            .map(|warning| warning.message.clone())
+            .collect();
+        assert_eq!(
+            coverage,
+            line.map(|line| format!(
+                "Unmeasured source in 1 searched document could hold a call of this view; first at a.rs:{line}"
+            ))
+            .into_iter()
+            .collect::<Vec<_>>(),
+            "{source}"
+        );
+        assert!(
+            view.warnings
+                .iter()
+                .all(|warning| !warning.contains("Selected coverage")),
+            "{source}"
+        );
+    }
+}
+
+/// The opaque call-shaped gap in the seed `a` that the #1687 tests below share.
+const SEED_GAP: &str = "fn a() { b(); wrap!(c()); }\nfn b() {}\nfn c() {}\n";
+
+/// #1687: a Sequence view that keeps syntax still probes its seed. With no producer, or a
+/// selected producer and no fresh binding, the seed's opaque call-shaped gap warns exactly
+/// as it does when a fresh binding enriches the view, and the fallback keeps its reason.
+#[test]
+fn sequence_syntax_fallback_still_probes_the_seed() {
+    let warning =
+        "Unmeasured source in 1 searched document could hold a call of this view; first at a.rs:1";
+    for mode in ["fresh", "unbound", "no producer"] {
+        let (state, root) = workspace();
+        let mut publisher = Publisher::open(state.path(), root.path());
+        let mut spec = match mode {
+            "no producer" => Spec::syntax_only(&[("a.rs", SEED_GAP)]),
+            _ => Spec::new(&[("a.rs", SEED_GAP)]),
+        };
+        if mode == "fresh" {
+            spec.bindings = vec![bind("a", 0, "b")];
+        }
+        let pin = publisher.publish(&spec);
+        let seed = syntax_id(publisher.native(), "a");
+        let view = publisher
+            .store
+            .sequence_at(&seed, pin, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            view.semantic.tier,
+            if mode == "fresh" {
+                trellis::behavior::EvidenceTier::Semantic
+            } else {
+                trellis::behavior::EvidenceTier::Syntax
+            },
+            "{mode}"
+        );
+        assert_eq!(view.semantic.reason.is_some(), mode != "fresh", "{mode}");
+        let coverage: Vec<_> = view
+            .semantic_warnings
+            .iter()
+            .filter(|warning| warning.code == WarningCode::CoverageIncomplete)
+            .map(|warning| warning.message.as_str())
+            .collect();
+        assert_eq!(coverage, [warning], "{mode}");
+        assert_eq!(
+            view.warnings.iter().filter(|w| *w == warning).count(),
+            1,
+            "{mode}"
+        );
+    }
+}
+
+/// #1687: the selected store's `graph_query` returns the record the engine scoped with the
+/// store's probe: an opaque call-shaped gap in an expanded node makes the answer `partial`
+/// and adds `coverageIncomplete`, even with every measured call bound.
+#[test]
+fn store_graph_query_scopes_partial_to_a_proved_gap() {
+    let (state, root) = workspace();
+    let mut publisher = Publisher::open(state.path(), root.path());
+    let mut spec = Spec::new(&[("a.rs", SEED_GAP)]);
+    spec.bindings = vec![bind("a", 0, "b")];
+    publisher.publish(&spec);
+    let seed = syntax_id(publisher.native(), "a");
+    let graph = result(run(&publisher.store, &query(&seed, true)).unwrap());
+    assert_eq!(graph.expanded.len(), 2);
+    assert!(graph.partial);
+    assert_eq!(
+        graph
+            .warnings
+            .iter()
+            .filter(|warning| warning.code == WarningCode::CoverageIncomplete)
+            .map(|warning| warning.message.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Unmeasured source in 1 searched document could hold a site of this answer; first at a.rs:1"
+        ]
+    );
+    // A graph with no gap keeps the engine's labels.
+    let (state, root) = workspace();
+    let mut publisher = Publisher::open(state.path(), root.path());
+    let mut spec = Spec::new(&[("a.rs", CHAIN)]);
+    spec.bindings = vec![bind("a", 0, "b"), bind("b", 0, "c")];
+    publisher.publish(&spec);
+    let seed = syntax_id(publisher.native(), "a");
+    let graph = result(run(&publisher.store, &query(&seed, true)).unwrap());
+    assert!(!graph.partial);
+    assert!(graph.warnings.is_empty(), "{:?}", graph.warnings);
+}
+
+/// #1687: a shorter prefix of the store's scoped answer reuses the uncut answer's probe, as a
+/// response-bytes prefix does: `a → b → c`, both calls bound, with an opaque call-shaped gap
+/// in `b`. The prefix that keeps only `a → b` still expands `b` and warns exactly once.
+#[test]
+fn store_graph_prefix_keeps_the_uncut_probe() {
+    let (state, root) = workspace();
+    let mut publisher = Publisher::open(state.path(), root.path());
+    let mut spec = Spec::new(&[(
+        "a.rs",
+        "fn a() { b(); }\nfn b() { c(); opaque!(c()); }\nfn c() {}\n",
+    )]);
+    spec.bindings = vec![bind("a", 0, "b"), bind("b", 0, "c")];
+    publisher.publish(&spec);
+    let seed = syntax_id(publisher.native(), "a");
+    let b = syntax_id(publisher.native(), "b");
+    let answer = run(&publisher.store, &query(&seed, true)).unwrap();
+    let warning = "Unmeasured source in 1 searched document could hold a site of this answer; first at a.rs:2";
+    let coverage = |graph: &GraphResult| -> Vec<String> {
+        graph
+            .warnings
+            .iter()
+            .filter(|warning| warning.code == WarningCode::CoverageIncomplete)
+            .map(|warning| warning.message.clone())
+            .collect()
+    };
+    let full = answer.outcome.as_ref().unwrap();
+    assert_eq!(full.edges.len(), 2);
+    assert_eq!(coverage(full), [warning]);
+    for count in [1, 2] {
+        let prefix = answer.prefix(count).unwrap();
+        assert!(prefix.expanded.contains(&b), "{count}");
+        assert!(prefix.partial, "{count}");
+        assert_eq!(coverage(&prefix), [warning], "{count}");
+    }
+}
+
 #[test]
 fn sequence_without_fresh_bindings_falls_back_to_syntax_with_its_reason() {
     for (mode, reason) in [
@@ -1393,14 +1578,87 @@ fn failed_refresh_returns_labelled_history_and_no_old_bindings() {
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].id, "decl-a");
     assert_eq!(history[0].freshness, s::Freshness::Stale);
+    // #1687: the failed tuple adds no `coverageIncomplete`; its unbound calls are unproven.
     assert_eq!(
         warning_keys(&result),
-        vec![
-            (WarningCode::CoverageIncomplete, None),
-            (WarningCode::StaleEvidence, Some("decl-a".to_string())),
-        ]
+        vec![(WarningCode::StaleEvidence, Some("decl-a".to_string()))]
     );
     assert!(result.partial);
+}
+
+/// #1687: a failed semantic tuple hides no site that native measurement saw. A measured call
+/// in it that names the target has no proven binding, so it is unproven and the graph is
+/// partial, in both directions. A node in the same failed document with no such call is not.
+#[test]
+fn a_failed_semantic_tuple_is_partial_only_through_its_unproven_sites() {
+    let (state, root) = workspace();
+    let mut publisher = Publisher::open(state.path(), root.path());
+    let mut spec = Spec::new(&[("a.rs", "fn a() { b(); }\nfn b() {}\nfn c() {}\n")]);
+    spec.states.insert("a.rs".into(), CoverageState::Failed);
+    publisher.publish(&spec);
+    let native = publisher.native();
+    let failed = |result: &GraphResult| {
+        assert!(
+            result
+                .coverage
+                .iter()
+                .any(|row| row.producer_id == graph_fixtures::PRODUCER
+                    && row.selected
+                    && row.state == CoverageState::Failed)
+        );
+    };
+    // Callees of `a`: its call to `b` is unbound.
+    let callees = result(run(&publisher.store, &query(&syntax_id(native, "a"), true)).unwrap());
+    failed(&callees);
+    assert_eq!(callees.edges.len(), 1);
+    assert_eq!(
+        callees.edges[0].boundary_reason,
+        BoundaryReason::MissingEvidence
+    );
+    assert!(callees.partial);
+    // Callers of `b`: the same unbound site names it.
+    let callers = result(
+        publisher
+            .store
+            .evidence_response()
+            .unwrap()
+            .graph_query_directed(
+                &query(&syntax_id(native, "b"), true),
+                trellis::graph_query::GraphDirection::Callers,
+                None,
+                &mut || Ok(()),
+            )
+            .unwrap(),
+    );
+    failed(&callers);
+    assert_eq!(callers.omitted.evidence, Some(1));
+    assert!(callers.partial);
+    // `c` has no call and none names it: the failed tuple alone does not make it partial.
+    for direction in [
+        trellis::graph_query::GraphDirection::Callees,
+        trellis::graph_query::GraphDirection::Callers,
+    ] {
+        let alone = result(
+            publisher
+                .store
+                .evidence_response()
+                .unwrap()
+                .graph_query_directed(
+                    &query(&syntax_id(native, "c"), true),
+                    direction,
+                    None,
+                    &mut || Ok(()),
+                )
+                .unwrap(),
+        );
+        failed(&alone);
+        assert!(alone.edges.is_empty(), "{direction:?}");
+        assert!(!alone.partial, "{direction:?}");
+        assert!(
+            !warning_keys(&alone).contains(&(WarningCode::CoverageIncomplete, None)),
+            "{direction:?}"
+        );
+    }
 }
 
 #[test]
@@ -1925,7 +2183,8 @@ fn check_closure_runs_for_nodes_and_local_calls_and_its_error_aborts() {
             },
         )
         .unwrap();
-    assert_eq!(calls, 5); // Three nodes and two scanned local calls.
+    // Three nodes, two scanned local calls, and the #1687 probe of the one expanded document.
+    assert_eq!(calls, 6);
     assert_eq!(result(answer).nodes.len(), 3);
 
     let mut calls = 0;
@@ -2144,6 +2403,483 @@ fn import_scip_capture(home: &Path, root: &Path, index_db: &Path) {
             &digest,
         ],
     );
+}
+
+pub(super) struct ReferenceCheckout {
+    pub temp: tempfile::TempDir,
+    pub identity: trellis::store::topology::WorkspaceIdentity,
+    pub topology: trellis::store::topology::TopologyRoots,
+    pub caller: String,
+    pub target: String,
+    pub entry: String,
+}
+
+impl ReferenceCheckout {
+    pub(super) fn publish(with_native_call: bool) -> Self {
+        Self::publish_repeated(with_native_call, 1)
+    }
+
+    pub(super) fn publish_repeated(with_native_call: bool, references: u16) -> Self {
+        Self::prepare(with_native_call, references, None)
+    }
+
+    /// The same indexed bytes with no producer, a covered capture, or a capture
+    /// with an independent uncovered region. Only the generated import knows origin.
+    pub(super) fn coverage_case(publish: bool, mixed: bool) -> Self {
+        Self::prepare(true, 1, Some((publish, mixed)))
+    }
+
+    fn prepare(with_native_call: bool, references: u16, coverage: Option<(bool, bool)>) -> Self {
+        use protobuf::Message;
+        use std::{
+            fs,
+            sync::{Arc, atomic::AtomicBool},
+        };
+        use trellis::semantic_batch::{BatchLimits, testing};
+
+        const SOURCE: &str = "src/lib.rs";
+        const ENDPOINT: &str = "src/endpoint.rs";
+        const USE: &str = "    passthrough!(target());\n";
+        let extra = i32::from(references - 1);
+        let mut text =
+            include_str!("../fixtures/scip-rust-analyzer-reference-gap/workspace/src/lib.rs")
+                .replace("fn target() {}", "fn unused() {}")
+                .replace(USE, &USE.repeat(usize::from(references)));
+        if !with_native_call {
+            text = text.replace("    target();\n", "\n");
+        }
+        text.push_str("pub fn entry() { caller(); }\n");
+        if coverage.is_some() {
+            text.push_str("use crate::endpoint::target;\nmod endpoint;\n");
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut files = vec![
+            (
+                "Cargo.toml",
+                include_str!("../fixtures/scip-rust-analyzer-reference-gap/workspace/Cargo.toml"),
+            ),
+            (SOURCE, text.as_str()),
+            (ENDPOINT, "pub fn target() {}\n"),
+        ];
+        if coverage.is_some() {
+            files.extend([
+                (
+                    "src/uncovered.rs",
+                    "pub fn unchecked() { passthrough!(target()); }\n",
+                ),
+                (
+                    "src/test_refs.rs",
+                    "#[test]\nfn test_ref() { passthrough!(target()); }\n",
+                ),
+                (
+                    ".trellis/rules.toml",
+                    "version = 1\n[layers.api]\norder = 1\npaths = [\"src/endpoint.rs\"]\n",
+                ),
+            ]);
+        }
+        let (identity, topology) =
+            crate::mcp_protocol::published_inactive_checkout(temp.path(), &files);
+        let root = &identity.root;
+        let store = trellis::testing::retry_admission(|| {
+            Store::open(
+                topology.clone(),
+                trellis::store::topology::WorkspaceIdentity::discover(Some(root), root)?,
+            )
+        });
+        let native = store.index_baseline().unwrap();
+        let mut batch = BatchFixture::from_published(&topology.index_db(&identity), root)
+            .reference("rust-analyzer");
+        let docs = batch.paths("rust");
+        let mut capture =
+            scip::types::Index::parse_from_bytes(&batch.scip_bytes("rust", &docs)).unwrap();
+        capture.documents = scip::types::Index::parse_from_bytes(include_bytes!(
+            "../fixtures/scip-rust-analyzer-reference-gap/documents.scip"
+        ))
+        .unwrap()
+        .documents;
+        // Split the captured target into another indexed file. Keep the original
+        // use and its byte offsets, including the measured call in the mixed case.
+        let source = &mut capture.documents[0];
+        let mut definition = source.occurrences.remove(
+            source
+                .occurrences
+                .iter()
+                .position(|row| row.range == [1, 7, 13] && row.symbol.ends_with(" target()."))
+                .unwrap(),
+        );
+        source.occurrences.retain(|row| {
+            row.range == [2, 7, 13]
+                || (row.symbol == definition.symbol
+                    && (with_native_call || row.range.first() != Some(&4)))
+        });
+        if extra != 0 {
+            // Scale just the captured in-macro use for a frame-boundary fixture.
+            let mut usage = None;
+            for row in &mut source.occurrences {
+                match row.range[0] {
+                    2 => {
+                        if let [_, _, end_line, _] = row.enclosing_range.as_mut_slice() {
+                            *end_line += extra;
+                        }
+                    }
+                    3 => usage = Some(row.clone()),
+                    4 => row.range[0] += extra,
+                    _ => unreachable!("captured witness range"),
+                }
+            }
+            let usage = usage.expect("captured macro reference");
+            source.occurrences.extend((1..=extra).map(|lines| {
+                let mut use_at = usage.clone();
+                use_at.range[0] += lines;
+                use_at
+            }));
+            source.occurrences.sort_by(|a, b| a.range.cmp(&b.range));
+        }
+        // A measured edge into the recovered use's owner, independent of that use.
+        let caller_symbol = source
+            .occurrences
+            .iter()
+            .find(|row| row.range == [2, 7, 13])
+            .unwrap()
+            .symbol
+            .clone();
+        source.occurrences.push(scip::types::Occurrence {
+            range: vec![6 + extra, 17, 23],
+            enclosing_range: vec![6 + extra, 17, 25],
+            symbol: caller_symbol,
+            ..Default::default()
+        });
+        if coverage.is_some() {
+            source.occurrences.push(scip::types::Occurrence {
+                range: vec![7, 21, 27],
+                symbol: definition.symbol.clone(),
+                ..Default::default()
+            });
+        }
+        let (symbols, retained) = std::mem::take(&mut source.symbols)
+            .into_iter()
+            .partition(|symbol| symbol.symbol == definition.symbol);
+        source.symbols = retained;
+        definition.range = vec![0, 7, 13];
+        definition.enclosing_range = vec![0, 0, 18];
+        if let Some((_, mixed)) = coverage {
+            let occurrence = |line, start, symbol| scip::types::Occurrence {
+                range: vec![line, start, start + 6],
+                symbol,
+                ..Default::default()
+            };
+            let mut unproved = scip::types::Document {
+                relative_path: "src/uncovered.rs".into(),
+                language: "rust".into(),
+                ..Default::default()
+            };
+            if mixed {
+                unproved.occurrences.push(occurrence(
+                    0,
+                    34,
+                    "rust-analyzer cargo reference-gap 0.1.0 missing().".into(),
+                ));
+            }
+            capture.documents.extend([
+                unproved,
+                scip::types::Document {
+                    relative_path: "src/test_refs.rs".into(),
+                    language: "rust".into(),
+                    occurrences: vec![occurrence(1, 29, definition.symbol.clone())],
+                    ..Default::default()
+                },
+            ]);
+        }
+        capture.documents.push(scip::types::Document {
+            relative_path: ENDPOINT.into(),
+            language: "rust".into(),
+            symbols,
+            occurrences: vec![definition],
+            ..Default::default()
+        });
+        let dir = root.join(".trellis-semantic-batch");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pin = match coverage {
+            Some((false, _)) => native,
+            Some((true, _)) => {
+                use trellis::{
+                    producer::batch::{self, BatchSpec},
+                    semantic_batch::{
+                        BatchCounters, StageInput, StageOwner, descriptor::GenerationOrigin,
+                        stage_batch,
+                    },
+                };
+                const ID: &str = "16840000000000000000000000000000";
+                fs::create_dir_all(dir.join("out")).unwrap();
+                fs::write(
+                    dir.join(batch::ARTIFACT_PATH),
+                    capture.write_to_bytes().unwrap(),
+                )
+                .unwrap();
+                let pin = trellis::scip_admission::pinned_producer_by_id("rust-analyzer").unwrap();
+                let written = store
+                    .with_native_reader(native, |reader| {
+                        batch::write_batch(
+                            reader,
+                            &BatchSpec {
+                                pin: &pin,
+                                languages: &["rust"],
+                                workspace: root,
+                                dir: &dir,
+                                generation: batch::pickup_generation(ID),
+                                snapshot: false,
+                                delta: None,
+                                nested: None,
+                            },
+                        )
+                    })
+                    .unwrap();
+                let input =
+                    StageInput::generated(root, GenerationOrigin::OwnerPickup, ID, &dir).unwrap();
+                let mut admitted = stage_batch(
+                    &store,
+                    &input,
+                    StageOwner {
+                        request_id: "1684",
+                        incarnation: "1",
+                    },
+                    &written.descriptor,
+                    &written.descriptor_sha256,
+                    &BatchLimits::PRODUCTION,
+                    &mut BatchCounters::default(),
+                    &cancel,
+                )
+                .unwrap();
+                let joined = testing::continue_staged_join(
+                    &mut admitted,
+                    &store,
+                    &BatchLimits::PRODUCTION,
+                    &cancel,
+                )
+                .unwrap();
+                let writer = store.publication_for_tests().unwrap();
+                store
+                    .publish_semantic_batch(&joined, admitted.stage_mut(), native, &writer, &cancel)
+                    .unwrap()
+            }
+            None => {
+                let ordinal = batch.artifact("rust", docs);
+                batch.override_artifact_raw(ordinal, capture.write_to_bytes().unwrap());
+                let (descriptor, digest) = batch.write(&dir);
+                let (mut admitted, joined, _) = testing::stage_and_join_admitted(
+                    &store,
+                    root,
+                    &descriptor,
+                    &digest,
+                    &BatchLimits::PRODUCTION,
+                    Default::default(),
+                    &cancel,
+                )
+                .unwrap();
+                let writer = store.publication_for_tests().unwrap();
+                store
+                    .publish_semantic_batch(&joined, admitted.stage_mut(), native, &writer, &cancel)
+                    .unwrap()
+            }
+        };
+        let (snapshot, _) = store.retained_native_snapshot_at(pin).unwrap();
+        let id = |file, name| {
+            snapshot
+                .declarations
+                .iter()
+                .find(|row| row.document.path == file && row.name.as_deref() == Some(name))
+                .unwrap()
+                .syntax_id
+                .clone()
+        };
+        let caller = id(SOURCE, "caller");
+        let target = id(ENDPOINT, "target");
+        let entry = id(SOURCE, "entry");
+        if dir.exists() {
+            fs::remove_dir_all(dir).unwrap();
+        }
+        Self {
+            temp,
+            identity,
+            topology,
+            caller,
+            target,
+            entry,
+        }
+    }
+}
+
+pub(super) struct ReferenceFanout {
+    pub temp: tempfile::TempDir,
+    pub identity: trellis::store::topology::WorkspaceIdentity,
+    pub topology: trellis::store::topology::TopologyRoots,
+    pub entry: String,
+    pub target: String,
+    pub branches: std::collections::BTreeMap<String, String>,
+}
+
+impl ReferenceFanout {
+    pub(super) fn publish() -> Self {
+        fn symbol(name: &str) -> String {
+            format!("rust-analyzer cargo reference-gap 0.1.0 {name}().")
+        }
+        const ENTRY: &str = "src/lib.rs";
+        let mut entry = "pub fn entry() {\n".to_owned();
+        let mut entry_doc = DocSpec::new(ENTRY)
+            .occurrence(&[0, 7, 12], &[], &symbol("entry"), 1)
+            .symbol(&symbol("entry"), 26, &[]);
+        let mut files = vec![
+            (
+                "Cargo.toml".to_owned(),
+                "[package]\nname = \"reference-gap\"\nversion = \"0.1.0\"\n".to_owned(),
+            ),
+            (
+                ".trellis/rules.toml".to_owned(),
+                "version = 1\n[apps.main]\nroots = [\"src\"]\n".to_owned(),
+            ),
+        ];
+        let mut docs = Vec::new();
+        let mut names = std::collections::BTreeMap::new();
+        for i in 0..96 {
+            let (path, is_test) = match i {
+                0 => ("outside/branch.rs".into(), false),
+                1 => ("src/a_test_branch.rs".into(), true),
+                _ => (format!("src/b{i:02}.rs"), false),
+            };
+            // Keep a wide byte-cut boundary after the first production branch: the
+            // omitted native node must leave room for some of the retained references.
+            let width = if i == 3 { 33_000 } else { 310 };
+            let name = format!("b{i:02}_{}", "x".repeat(width));
+            let length = i32::try_from(name.len()).unwrap();
+            let branch = symbol(&name);
+            entry.push_str(&format!("    {name}();\n"));
+            entry_doc = entry_doc.occurrence(&[1 + i, 4, 4 + length], &[], &branch, 0);
+            let mut source = format!(
+                "{}pub fn {name}() {{\n    target();\n    passthrough!(marker());\n    passthrough!(missing());\n}}\n\
+                pub fn witness() {{\n    passthrough!({name}());\n    passthrough!({name}());\n}}\n",
+                if is_test { "#[test]\n" } else { "" },
+            );
+            let line = i32::from(is_test);
+            let missing = symbol("missing");
+            let mut doc = DocSpec::new(&path)
+                .symbol(&branch, 26, &[])
+                .occurrence(&[line, 7, 7 + length], &[], &branch, 1)
+                .occurrence(&[line + 1, 4, 10], &[], &symbol("target"), 0)
+                .occurrence(&[line + 2, 17, 23], &[], &symbol("marker"), 0)
+                .occurrence(&[line + 3, 17, 24], &[], &missing, 0);
+            let witness_line = if i == 2 {
+                // These sites involve the retained production branch, but not
+                // a call edge; the sidecar itself must apply test and app scope.
+                let at = source.find("\n}\n").unwrap();
+                source.insert_str(
+                    at,
+                    "\n    passthrough!(outside());\n    passthrough!(test_only());",
+                );
+                doc = doc
+                    .occurrence(&[4, 17, 24], &[], &symbol("outside"), 0)
+                    .occurrence(&[5, 17, 26], &[], &symbol("test_only"), 0);
+                for (control_path, function, attribute) in [
+                    ("outside/control.rs", "outside", ""),
+                    ("src/scope_test.rs", "test_only", "#[test]\n"),
+                ] {
+                    let text = format!(
+                        "{attribute}pub fn {function}() {{\n    passthrough!({name}());\n}}\n"
+                    );
+                    let row = i32::from(!attribute.is_empty());
+                    let width = i32::try_from(function.len()).unwrap();
+                    docs.push(
+                        DocSpec::new(control_path)
+                            .occurrence(&[row, 7, 7 + width], &[], &symbol(function), 1)
+                            .symbol(&symbol(function), 26, &[])
+                            .occurrence(&[row + 1, 17, 17 + length], &[], &branch, 0),
+                    );
+                    files.push((control_path.into(), text));
+                }
+                line + 8
+            } else {
+                line + 6
+            };
+            docs.push(
+                doc.occurrence(&[witness_line, 17, 17 + length], &[], &branch, 0)
+                    .occurrence(&[witness_line + 1, 17, 17 + length], &[], &missing, 0),
+            );
+            names.insert(path.clone(), name);
+            files.push((path, source));
+        }
+        entry.push_str("}\npub fn target() {}\npub fn marker() {}\n");
+        docs.push(
+            entry_doc
+                .occurrence(&[98, 7, 13], &[], &symbol("target"), 1)
+                .symbol(&symbol("target"), 26, &[])
+                .occurrence(&[99, 7, 13], &[], &symbol("marker"), 1)
+                .symbol(&symbol("marker"), 26, &[]),
+        );
+        files.push((ENTRY.into(), entry));
+        let files: Vec<_> = files
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let (temp, identity, topology, snapshot) = publish_reference_docs(&files, docs);
+        let entry = syntax_id(&snapshot, "entry");
+        let target = syntax_id(&snapshot, "target");
+        let branches = names
+            .into_iter()
+            .map(|(path, name)| (path, syntax_id(&snapshot, &name)))
+            .collect();
+        Self {
+            temp,
+            identity,
+            topology,
+            entry,
+            target,
+            branches,
+        }
+    }
+}
+
+pub(super) fn publish_reference_docs(
+    files: &[(&str, &str)],
+    docs: Vec<DocSpec>,
+) -> (
+    tempfile::TempDir,
+    trellis::store::topology::WorkspaceIdentity,
+    trellis::store::topology::TopologyRoots,
+    trellis::native_records::Artifact,
+) {
+    use trellis::semantic_batch::{BatchLimits, testing};
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(temp.path(), files);
+    let root = &identity.root;
+    let store = trellis::testing::retry_admission(|| {
+        Store::open(
+            topology.clone(),
+            trellis::store::topology::WorkspaceIdentity::discover(Some(root), root)?,
+        )
+    });
+    let native = store.index_baseline().unwrap();
+    let mut batch = BatchFixture::from_published(&topology.index_db(&identity), root)
+        .reference("rust-analyzer");
+    batch.artifact("rust", docs);
+    let dir = root.join(".trellis-semantic-batch");
+    let (descriptor, digest) = batch.write(&dir);
+    let cancel = Default::default();
+    let (mut admitted, joined, _) = testing::stage_and_join_admitted(
+        &store,
+        root,
+        &descriptor,
+        &digest,
+        &BatchLimits::PRODUCTION,
+        Default::default(),
+        &cancel,
+    )
+    .unwrap();
+    let writer = store.publication_for_tests().unwrap();
+    let pin = store
+        .publish_semantic_batch(&joined, admitted.stage_mut(), native, &writer, &cancel)
+        .unwrap();
+    let (snapshot, _) = store.retained_native_snapshot_at(pin).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    (temp, identity, topology, snapshot)
 }
 
 #[test]

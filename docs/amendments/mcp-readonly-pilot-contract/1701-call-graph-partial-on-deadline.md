@@ -34,6 +34,8 @@ out, the expansion stops where it is and the call succeeds with what it built:
 - **`data.completeness`** is `partial` with `truncated:true`. Its note says that the deadline
   cut the expansion and how many nodes' relations were not searched. `unexpanded` names them.
 
+*Amended by [#1687: a graph answer's `partial` and `coverageIncomplete` follow its own sites](../contract-v1/1687-graph-partial-scope.md).*
+
 Cancellation and the call's own deadline still abort the call as before: a cancelled call
 sends nothing, and a call whose deadline passes before it can answer, including during the
 reserve, fails `deadline_exceeded` (retryable). All of the existing bounds still apply.

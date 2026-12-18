@@ -14,6 +14,331 @@ use std::{
 const REVIEWED_MODEL_NAME: &str = "voyageai/voyage-4-nano";
 const REVIEWED_MODEL_REVISION: &str = "5fb34e870f49f19e79c94d5e118f5ee730133279";
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn producer_reference_sidecars_keep_native_call_counts_and_graph_depth() {
+    use crate::explore_catalog::Checkout;
+    use crate::graph_query_store::ReferenceCheckout;
+    use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
+
+    let schemas = advertised(OutputSchemas::Full, ToolSet::Default);
+    let mut pairs = Vec::new();
+    for with_native_call in [false, true] {
+        let ReferenceCheckout {
+            temp,
+            identity,
+            topology,
+            caller,
+            target,
+            entry,
+        } = ReferenceCheckout::publish(with_native_call);
+        let checkout = Checkout::published(temp, identity, topology).await;
+        let mut session = checkout.session(ToolSet::Default);
+        for compact in [false, true] {
+            for (name, direction, native, root) in [
+                ("trellis_outgoing_calls", "callees", "calls", &caller),
+                ("trellis_incoming_calls", "callers", "callers", &target),
+                ("trellis_call_graph", "callees", "edges", &caller),
+                ("trellis_call_graph", "callers", "edges", &target),
+            ] {
+                let mut args = json!({"schemaVersion":1,"symbolId":root,"compact":compact});
+                if name == "trellis_call_graph" {
+                    args["direction"] = json!(direction);
+                    args["depth"] = json!(1);
+                }
+                let reply = session.request("tools/call", json!({"name":name,"arguments":args}));
+                tool(&reply, None, true);
+                let envelope = &reply["result"]["structuredContent"];
+                let mut wrong_proof = envelope.clone();
+                wrong_proof["data"]["references"]["provenance"][0]["derivedFrom"]["recordKind"] =
+                    json!("relationship");
+                let schema =
+                    &schemas.iter().find(|entry| entry["name"] == name).unwrap()["outputSchema"];
+                pairs.push(json!({"name":name,"structuredContent":envelope,
+                    "fullSchema":schema,"invalidVariants":{"non-occurrence reference proof":wrong_proof}}));
+                let data = &reply["result"]["structuredContent"]["data"];
+                let native_rows = if native == "edges" {
+                    &data["result"][native]
+                } else {
+                    &data[native]
+                };
+                assert_eq!(
+                    native_rows.as_array().unwrap().len(),
+                    usize::from(with_native_call),
+                    "{reply}"
+                );
+                let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+                assert!(
+                    text.starts_with(&format!("{name}: {} ", usize::from(with_native_call))),
+                    "{text}"
+                );
+                let references = &data["references"];
+                assert_eq!(references["total"], 1, "{reply}");
+                assert_eq!(references["omitted"], 0, "{reply}");
+                assert_eq!(references["items"][0]["ownerSyntaxId"], caller);
+                assert_eq!(references["items"][0]["targetSyntaxId"], target);
+                assert!(
+                    references["items"][0].get("origin").is_none(),
+                    "{references}"
+                );
+                assert_eq!(
+                    references["items"][0]["provenanceId"],
+                    references["provenance"][0]["id"]
+                );
+                assert_eq!(
+                    references["provenance"][0]["derivedFrom"]["recordKind"],
+                    "occurrence"
+                );
+                assert_eq!(data["referenceCoverage"]["gapDocuments"], 0);
+                if native == "edges" {
+                    assert_eq!(references["items"][0]["subjectSyntaxId"], *root);
+                    args["depth"] = json!(0);
+                    let depth_cut = session.ask(name, args);
+                    assert_eq!(depth_cut["data"]["references"]["total"], 0, "{depth_cut}");
+                    assert_eq!(depth_cut["data"]["references"]["provenance"], json!([]));
+                }
+            }
+            let graph = |session: &mut crate::explore_catalog::Session, depth| {
+                session.ask(
+                    "trellis_call_graph",
+                    json!({"schemaVersion":1,"symbolId":entry,
+                    "compact":compact,"direction":"callees","depth":depth}),
+                )
+            };
+            let leaf = graph(&mut session, 1);
+            assert_eq!(
+                leaf["data"]["result"]["nodes"][1]["declaration"]["syntaxId"],
+                caller
+            );
+            assert_eq!(leaf["data"]["references"]["total"], 0, "{leaf}");
+            let expanded = graph(&mut session, 2);
+            assert_eq!(expanded["data"]["references"]["total"], 1, "{expanded}");
+            assert_eq!(
+                expanded["data"]["references"]["items"][0]["subjectSyntaxId"],
+                caller
+            );
+        }
+        let display = session.ask("trellis_references", json!({"schemaVersion":1}));
+        pairs.push(json!({"name":"trellis_references","structuredContent":display}));
+        let recovered = display["data"]["production"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|edge| edge["sites"].as_array().unwrap())
+            .find(|site| site["spelling"] == "target" && site["lines"]["start"] == 4)
+            .expect("admitted macro reference missing from architecture display");
+        assert_eq!(recovered["relationKind"], "reference");
+        assert_eq!(recovered["callId"], Value::Null);
+        assert_eq!(recovered["mapping"], "semantic");
+        assert_eq!(recovered["target"]["syntaxId"], target);
+        assert!(recovered.get("origin").is_none());
+        assert!(recovered.get("_recoveredDisplaySite").is_none());
+    }
+    validate_structured_content(&pairs);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graph_sidecars_count_only_retained_expanded_subjects() {
+    use crate::{explore_catalog::Checkout, graph_query_store::ReferenceFanout};
+    use std::collections::BTreeSet;
+    use trellis::mcp::catalog::ToolSet;
+
+    let ReferenceFanout {
+        temp,
+        identity,
+        topology,
+        entry,
+        target,
+        branches,
+    } = ReferenceFanout::publish();
+    let checkout = Checkout::published(temp, identity, topology).await;
+    let mut session = checkout.session(ToolSet::Default);
+    for compact in [false, true] {
+        for (direction, root) in [("callees", &entry), ("callers", &target)] {
+            for scoped in [false, true] {
+                let mut args = json!({"schemaVersion":1,"symbolId":root,
+                    "direction":direction,"compact":compact,"depth":2,
+                    "maxNodes":150,"maxCalls":500,"includeTests":!scoped});
+                if scoped {
+                    args["app"] = json!("main");
+                }
+                let answer = session.ask("trellis_call_graph", args);
+                let data = &answer["data"];
+                assert_eq!(answer["truncationReason"], "response_bytes", "{answer}");
+                let nodes: BTreeSet<_> = data["result"]["nodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|node| node["declaration"]["syntaxId"].as_str().unwrap())
+                    .collect();
+                let retained: BTreeSet<_> = branches
+                    .values()
+                    .map(String::as_str)
+                    .filter(|id| nodes.contains(id))
+                    .collect();
+                assert!(!retained.is_empty() && retained.len() < branches.len());
+                for path in ["outside/branch.rs", "src/a_test_branch.rs"] {
+                    assert_eq!(
+                        retained.contains(branches[path].as_str()),
+                        !scoped,
+                        "{direction}, compact={compact}, {path}"
+                    );
+                }
+                let sample = &data["references"];
+                assert!(retained.contains(branches["src/b02.rs"].as_str()));
+                let reference_count = retained.len() + if scoped { 0 } else { 2 };
+                assert_eq!(sample["total"], reference_count);
+                assert_eq!(data["referenceCoverage"]["gapDocuments"], retained.len());
+                let items = sample["items"].as_array().unwrap();
+                assert!(
+                    !items.is_empty(),
+                    "no sample under native cut: {direction}, compact={compact}, scoped={scoped}"
+                );
+                assert_eq!(sample["omitted"], reference_count - items.len());
+                let used: BTreeSet<_> = items
+                    .iter()
+                    .map(|item| {
+                        assert!(retained.contains(item["subjectSyntaxId"].as_str().unwrap()));
+                        item["provenanceId"].as_str().unwrap()
+                    })
+                    .collect();
+                assert_eq!(
+                    used,
+                    sample["provenance"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|proof| proof["id"].as_str().unwrap())
+                        .collect()
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn producer_coverage_and_scope_use_the_selected_capture_settlement() {
+    use crate::{explore_catalog::Checkout, graph_query_store::ReferenceCheckout};
+    use trellis::mcp::catalog::ToolSet;
+
+    let mut native_summaries = None;
+    let mut published_partitions = None;
+    let mut found_symbol = None;
+    for (publish, mixed) in [(false, false), (true, false), (true, true)] {
+        let ReferenceCheckout {
+            temp,
+            identity,
+            topology,
+            caller,
+            target,
+            ..
+        } = ReferenceCheckout::coverage_case(publish, mixed);
+        let checkout = Checkout::published(temp, identity, topology).await;
+        let mut session = checkout.session(ToolSet::Default);
+        let mut summaries = Vec::new();
+        let mut call_completeness = Vec::new();
+        for (name, root, native_key, uncovered, reference_count) in [
+            (
+                "trellis_incoming_calls",
+                &target,
+                "callers",
+                if publish { usize::from(mixed) } else { 3 },
+                2,
+            ),
+            (
+                "trellis_outgoing_calls",
+                &caller,
+                "calls",
+                usize::from(!publish),
+                1,
+            ),
+        ] {
+            let reply = session.request(
+                "tools/call",
+                json!({"name":name,
+                "arguments":{"schemaVersion":1,"symbolId":root,"compact":false}}),
+            );
+            tool(&reply, None, true);
+            let answer = &reply["result"]["structuredContent"];
+            let data = &answer["data"];
+            assert_eq!(data[native_key].as_array().unwrap().len(), 1, "{answer}");
+            assert_eq!(
+                data["referenceCoverage"]["gapDocuments"], uncovered,
+                "{answer}"
+            );
+            assert_eq!(
+                data["references"]["total"],
+                if publish { reference_count } else { 0 },
+                "{answer}"
+            );
+            assert_eq!(data["references"]["omitted"], 0, "{answer}");
+            assert!(
+                data["references"]["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|item| item["origin"] == "ownerPickup")
+            );
+            summaries.push(reply["result"]["content"][0]["text"].clone());
+            call_completeness.push(data["completeness"].clone());
+            if name == "trellis_incoming_calls" {
+                let describe =
+                    session.ask("trellis_workspace_describe", json!({"schemaVersion":1}));
+                let sites = &describe["data"]["languages"][1]["semantic"]["sites"];
+                assert_eq!(sites, &data["scopeCoverage"][1]["semantic"]["sites"]);
+                assert_eq!(
+                    sites["opaqueSkips"],
+                    json!({"macroInvocation":usize::from(mixed),
+                    "attributeItem":0,"macroDefinition":0,"other":0}),
+                    "{sites}"
+                );
+                assert_eq!(sites["bound"], if publish { 2 } else { 0 });
+                assert_eq!(sites["unresolved"], 0);
+                assert_eq!(sites["noEvidence"], if publish { 0 } else { 2 });
+            }
+        }
+        if let Some(prior) = &native_summaries {
+            assert_eq!(&summaries, prior);
+        } else {
+            native_summaries = Some(summaries);
+        }
+        if publish {
+            if let Some(prior) = &published_partitions {
+                assert_eq!(&call_completeness, prior);
+            } else {
+                published_partitions = Some(call_completeness);
+            }
+        }
+        let find = session.ask(
+            "trellis_find_symbols",
+            json!({"schemaVersion":1,"query":"target"}),
+        );
+        assert_eq!(
+            find["data"]["symbols"].as_array().unwrap().len(),
+            1,
+            "{find}"
+        );
+        // Stable lookup, result labels and the match itself are independent of reference credit.
+        let row = &find["data"]["symbols"][0];
+        let symbol = json!([
+            row["stableLookupKey"],
+            row["name"],
+            find["partial"],
+            find["truncated"],
+            find["truncationReason"],
+            find["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|warning| warning["code"] == "coverageIncomplete")
+        ]);
+        if let Some(prior) = &found_symbol {
+            assert_eq!(&symbol, prior);
+        } else {
+            found_symbol = Some(symbol);
+        }
+    }
+}
+
 fn emitted_document<'a>(data: &'a Value, item: &Value) -> &'a Value {
     let doc = item["doc"].as_u64().expect("emitted doc index") as usize;
     let documents = data["documents"].as_array().expect("document table");
@@ -779,17 +1104,28 @@ const Ajv2020 = requireFromTests('ajv/dist/2020.js').default;
 const ajv = new Ajv2020({strict: false, allErrors: true});
 const catalog = JSON.parse(readFileSync('tests/fixtures/mcp/catalog.json', 'utf8'));
 const envelopes = JSON.parse(readFileSync('tests/fixtures/mcp/catalog-envelope.json', 'utf8'));
-const inputs = JSON.parse(readFileSync(0, 'utf8'));
-for (const {name, structuredContent, advertisedSchema, fullSchema} of inputs) {
+const {pairs: inputs, unadvertised: UNADVERTISED} = JSON.parse(readFileSync(0, 'utf8'));
+for (const {name, structuredContent, advertisedSchema, fullSchema, invalidVariants = {}} of inputs) {
     const schema = fullSchema ?? catalog.find(tool => tool.name === name)?.outputSchema;
     if (!schema) throw Error(`unknown schema: ${name}`);
     const validate = ajv.compile(schema);
     if (!validate(structuredContent)) throw Error(`${name}: ${JSON.stringify(validate.errors)}`);
+    for (const [description, invalid] of Object.entries(invalidVariants)) {
+        if (validate(invalid)) throw Error(`${name} accepted ${description}`);
+    }
     const envelopeSchema = advertisedSchema ?? envelopes.find(tool => tool.name === name)?.outputSchema;
     if (envelopeSchema) {
         const envelope = ajv.compile(envelopeSchema);
         if (!envelope(structuredContent))
             throw Error(`${name} envelope: ${JSON.stringify(envelope.errors)}`);
+        // #1698: the advertised type names every top-level key a real answer's data has,
+        // except the bookkeeping keys on the exclusion list.
+        const named = envelopeSchema.properties?.data?.properties;
+        const data = structuredContent.data;
+        if (named && data !== null && typeof data === 'object')
+            for (const key of Object.keys(data))
+                if (!(key in named) && !UNADVERTISED.includes(key))
+                    throw Error(`${name} envelope does not name data.${key}`);
     }
     if (structuredContent.error?.code === 'invalid_request' && !('workspace' in structuredContent)) {
         if ('attemptedWorkspace' in structuredContent.error || 'catchingUp' in structuredContent)
@@ -822,7 +1158,11 @@ for (const {name, structuredContent, advertisedSchema, fullSchema} of inputs) {
         .stdin
         .take()
         .unwrap()
-        .write_all(&serde_json::to_vec(pairs).unwrap())
+        .write_all(
+            &serde_json::to_vec(&json!({"pairs":pairs,
+                "unadvertised":trellis::mcp::catalog::UNADVERTISED_DATA_KEYS}))
+            .unwrap(),
+        )
         .unwrap();
     let output = child.wait_with_output().unwrap();
     crate::child::assert_cli_success(&output, "structuredContent schema validation");
@@ -7503,7 +7843,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 69,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 71,
             "{reply}"
         );
     }
@@ -8522,6 +8862,22 @@ fn mcp_find_cold_prior_head_uses_registry_roots_without_creating_index() {
 pub(crate) fn published_inactive_checkout(
     temp: &std::path::Path,
     files: &[(&str, &str)],
+) -> (
+    trellis::store::topology::WorkspaceIdentity,
+    trellis::store::topology::TopologyRoots,
+) {
+    let files: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(path, text)| (*path, text.as_bytes()))
+        .collect();
+    published_inactive_checkout_bytes(temp, &files)
+}
+
+/// [`published_inactive_checkout`] of files given as bytes, such as a source that is not
+/// UTF-8 (#1688).
+pub(crate) fn published_inactive_checkout_bytes(
+    temp: &std::path::Path,
+    files: &[(&str, &[u8])],
 ) -> (
     trellis::store::topology::WorkspaceIdentity,
     trellis::store::topology::TopologyRoots,
@@ -10078,14 +10434,18 @@ fn mcp_outgoing_wire_fixture(
 
 #[derive(Default)]
 struct OutgoingFixtureTiming {
+    /// Virtual time between preparing the call and accepting it; needs
+    /// `paused_call_clock`.
     accept_delay: Duration,
     call_deadline: Option<Duration>,
+    /// One paused clock times both the call deadline and the hint budget, as
+    /// in production, so real elapsed time cannot move either (#1770).
     paused_call_clock: bool,
 }
 
-/// As `mcp_outgoing_wire_fixture`, sending the call `accept_delay` after the
-/// hint clock is frozen, so a test can show the hint budget does not depend on
-/// acceptance timing (#131).
+/// As `mcp_outgoing_wire_fixture`, accepting the call `accept_delay` of
+/// virtual time later, so a test can show the hint budget and the call
+/// deadline do not depend on acceptance timing (#131).
 fn mcp_outgoing_wire_fixture_delayed(
     files: &[(&str, &str)],
     owner: &str,
@@ -10236,7 +10596,17 @@ fn mcp_outgoing_wire_fixture_delayed(
             "fixture starts with pending recovery"
         );
     }
-    runtime.freeze_mcp_hint_clock_for_tests();
+    if timing.paused_call_clock {
+        // The hint clock reads the paused call clock; the acceptance delay
+        // passes on that clock before the call's frame is read.
+        runtime.advance_mcp_clock_for_tests(timing.accept_delay);
+    } else {
+        assert!(
+            timing.accept_delay.is_zero(),
+            "an acceptance delay needs the paused call clock"
+        );
+        runtime.freeze_mcp_hint_clock_for_tests();
+    }
     let runtime_after_hints = runtime.clone();
     let budget_gate = if let Some((stages, listener, barrier)) = hint_barrier {
         Some(std::thread::spawn(move || {
@@ -10257,9 +10627,6 @@ fn mcp_outgoing_wire_fixture_delayed(
     } else {
         None
     };
-    if !timing.accept_delay.is_zero() {
-        std::thread::sleep(timing.accept_delay);
-    }
     writeln!(
         client,
         "{}",
@@ -10870,7 +11237,7 @@ async fn mcp_outgoing_response_bytes_call_prefix_before_global_hints() {
         .iter()
         .map(|(p, s)| (p.as_str(), s.as_str()))
         .collect();
-    // Byte ordering is independent of elapsed time; deadline tests use real clocks.
+    // Byte ordering is independent of elapsed time.
     let reply = mcp_outgoing_wire_fixture_delayed(
         &borrowed,
         "Owner",
@@ -10967,9 +11334,11 @@ async fn mcp_outgoing_response_bytes_call_prefix_before_global_hints() {
     assert!(serde_json::to_vec(&reply).unwrap().len() < 65_536);
 }
 
-/// #131: the same near-deadline budget, with the call accepted 300 ms after
-/// the hint clock was frozen. The hint budget is anchored to acceptance, so
-/// the delay cannot move the cap and leak an optional hint.
+/// #131: the same near-deadline budget, with the call accepted 300 ms of
+/// virtual time after the fixture prepared it. The hint budget and the call
+/// deadline are both anchored to acceptance, so the delay can neither leak an
+/// optional hint nor expire the required call. The 300 ms exceeds the 60 ms
+/// the required call has left, so a deadline anchored before acceptance fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_outgoing_near_call_deadline_is_independent_of_acceptance_delay() {
     mcp_outgoing_near_call_deadline_body(Duration::from_millis(300)).await;
@@ -10985,6 +11354,8 @@ async fn mcp_outgoing_near_call_deadline_body(accept_delay: Duration) {
     // the virtual clock into the reserved send-decision window, without crossing
     // the overall deadline. Only optional hints may be abandoned.
     // mcp_outgoing_fixture_with_budget, with the call accepted after `accept_delay`.
+    // The call clock is paused: the 60 ms left before the deadline is virtual,
+    // so host load cannot expire the required call (#1770).
     let (reply, _) = mcp_outgoing_wire_fixture_delayed(
         &[(
             "a.js",
@@ -11000,6 +11371,7 @@ async fn mcp_outgoing_near_call_deadline_body(accept_delay: Duration) {
         false,
         OutgoingFixtureTiming {
             accept_delay,
+            paused_call_clock: true,
             ..Default::default()
         },
     );
@@ -15247,8 +15619,9 @@ fn object_valued_input_refs_declare_type_object() {
                 continue;
             };
             let definition = &schema["$defs"][reference.strip_prefix("#/$defs/").unwrap()];
+            // #1682: the advertised input spells a `oneOf` as `anyOf`.
             let object = definition["type"] == "object"
-                || definition["oneOf"].as_array().is_some_and(|branches| {
+                || definition["anyOf"].as_array().is_some_and(|branches| {
                     branches.iter().all(|branch| {
                         let name = branch["$ref"].as_str().unwrap_or_default();
                         schema["$defs"][name.strip_prefix("#/$defs/").unwrap_or_default()]["type"]
@@ -15277,7 +15650,7 @@ fn object_valued_input_refs_declare_type_object() {
         .unwrap();
     let destination = &explain["inputSchema"]["$defs"]["Destination"];
     assert_eq!(destination["type"], "object");
-    for branch in destination["oneOf"].as_array().unwrap() {
+    for branch in destination["anyOf"].as_array().unwrap() {
         assert_eq!(branch["type"], "object", "{branch}");
     }
     peer.assert_success("trellis mcp");
@@ -19703,10 +20076,8 @@ impl GraphMcp {
         assert_eq!(result["truncated"], truncated, "{root} truncated");
         assert_eq!(result["partial"], partial, "{root} partial");
         assert_eq!(envelope["truncated"], truncated);
-        // #1674: the MCP envelope's labels follow the answer's completeness; `data.result`
-        // keeps the contract-v1 labels. Without unmeasured source to check, the envelope is
-        // partial only where the result is, and its warnings are the result's less the
-        // document-level `coverageIncomplete`.
+        // #1687: `data.result` is scoped like the answer's completeness (#1674), and the
+        // envelope repeats its `partial` and `warnings`.
         let completeness = &envelope["data"]["completeness"];
         assert_eq!(completeness["gapDocuments"], 0, "{root} gaps");
         assert_eq!(
@@ -19714,18 +20085,8 @@ impl GraphMcp {
             completeness["status"] == "partial",
             "{root} envelope partial"
         );
-        assert!(
-            envelope["partial"] == false || partial,
-            "{root} envelope partial without a result cause"
-        );
-        let warnings: Vec<_> = result["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|warning| warning["code"] != "coverageIncomplete")
-            .cloned()
-            .collect();
-        assert_eq!(envelope["warnings"], json!(warnings));
+        assert_eq!(envelope["partial"], partial, "{root} envelope partial");
+        assert_eq!(envelope["warnings"], result["warnings"], "{root} warnings");
         assert_eq!(
             envelope["truncationReason"],
             if truncated {
@@ -19776,6 +20137,62 @@ fn with_bindings(
     let mut spec = graph_fixtures::Spec::new(files);
     spec.bindings = bindings;
     spec
+}
+
+/// #1687 (superseding #1598's "evidence cuts set partial" for zero-site rows): a caller graph
+/// of a node whose own document's semantic tuple failed is partial only through a site that
+/// could call it. A native name match in another document is unproven, so the result and the
+/// envelope are partial. With no name match the answer is complete; the zero-site evidence
+/// row stays in `frontier`, naming the node and its reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_target_tuple_is_partial_only_through_a_callers_site() {
+    for (session, caller, partial) in [
+        (16871, "fn a() { c(); }\n", true),
+        (16872, "fn a() {}\n", false),
+    ] {
+        let mut spec = with_bindings(&[("a.rs", caller), ("c.rs", "fn c() {}\n")], vec![]);
+        spec.states.insert(
+            "c.rs".into(),
+            trellis::semantic_evidence::CoverageState::Failed,
+        );
+        let mut mcp = GraphMcp::start(session, &[spec], Default::default()).await;
+        let arguments = mcp.args("c", json!({"direction":"callers"}));
+        let envelope = mcp.graph(arguments);
+        let result = &envelope["data"]["result"];
+        let completeness = &envelope["data"]["completeness"];
+        assert_eq!(result["partial"], partial, "{envelope}");
+        assert_eq!(envelope["partial"], partial, "{envelope}");
+        assert_eq!(result["warnings"], envelope["warnings"], "{envelope}");
+        assert_eq!(
+            completeness["status"],
+            if partial { "partial" } else { "complete" },
+            "{envelope}"
+        );
+        assert_eq!(
+            completeness["unprovenSites"],
+            u64::from(partial),
+            "{envelope}"
+        );
+        let evidence: Vec<_> = result["frontier"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["reason"] == "evidence")
+            .collect();
+        assert!(!evidence.is_empty(), "{envelope}");
+        assert!(
+            evidence
+                .iter()
+                .all(|row| row["boundaryReason"] == "missingEvidence"),
+            "{envelope}"
+        );
+        assert_eq!(
+            result["omitted"]["evidence"],
+            u64::from(partial),
+            "{envelope}"
+        );
+        mcp.finish();
+    }
 }
 
 /// #528 review, amended by #944: compact changes presentation, never the completeness of
@@ -20842,20 +21259,23 @@ async fn call_graph_five_warning_checks_through_mcp() {
         GraphMcp::warning_keys(&envelope),
         keys(&[("bindingAmbiguous", Some("pA"))])
     );
-    // 5. A selected partial row warns in the contract-v1 result; an unselected unsupported
-    // row alone does not. #1674: the MCP envelope drops that warning, since a partial
-    // semantic tuple hides no site of the answer.
+    // 5, as #1687 amends it: a selected partial semantic row hides no site of the answer, so
+    // neither the result nor the envelope warns or is partial for it; nor does an unselected
+    // unsupported row.
     let envelope = mcp.case(
         "k5_a",
         with(json!({})),
         &["k5_a:0", "k5_b:1"],
         &["k5_b:k5_a>k5_b:new:none"],
         &[],
-        (false, true),
+        (false, false),
     );
-    assert_eq!(
-        GraphMcp::warning_keys(&json!({"warnings":envelope["data"]["result"]["warnings"]})),
-        keys(&[("coverageIncomplete", None)])
+    assert!(
+        envelope["data"]["result"]["coverage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["selected"] == true && row["state"] == "partial")
     );
     assert!(GraphMcp::warning_keys(&envelope).is_empty());
     assert_eq!(envelope["partial"], false);
@@ -21053,6 +21473,7 @@ async fn call_graph_oversized_answer_is_byte_reduced_and_valid() {
         json!({"nodes":0,"edges":500 - k})
     );
     assert_eq!(*result, mcp.store_answer(&arguments, Some(k)));
+    assert_eq!(envelope["data"]["completeness"]["gapDocuments"], 0);
     assert!(
         result["frontier"]
             .as_array()
@@ -21060,15 +21481,67 @@ async fn call_graph_oversized_answer_is_byte_reduced_and_valid() {
             .iter()
             .all(|f| f["nextOrdinal"].is_null())
     );
-    // The next prefix is the first one the forward pass refuses.
-    let next = mcp.store_answer(&arguments, Some(k + 1));
-    let mut longer = envelope.clone();
-    longer["data"]["result"] = next;
-    let frame = json!({"jsonrpc":"2.0","id":id,
-        "result":{"isError":false,"structuredContent":longer,
-            "content":[{"type":"text","text":reply["result"]["content"][0]["text"]}],
-            "resultType":"complete"}});
-    assert!(serde_json::to_vec(&frame).unwrap().len() + 1 > trellis::mcp::wire::RESPONSE_BYTES);
+    // Measure the native candidates, not the final envelope with its smaller counters.
+    let reserved_bytes = |count| {
+        let mut candidate = envelope.clone();
+        let result = mcp.store_answer(&arguments, Some(count));
+        let edges = result["edges"].as_array().unwrap();
+        let omitted_evidence = result["omitted"]["evidence"].as_u64().unwrap_or(0);
+        let (bound, unproven) =
+            edges
+                .iter()
+                .fold((0, omitted_evidence), |(bound, unproven), edge| {
+                    let sites = edge["callSiteCount"].as_u64().unwrap();
+                    match edge["boundaryReason"].as_str().unwrap() {
+                        "none" | "external" => (bound + sites, unproven),
+                        "nodeLimit" => (bound, unproven),
+                        _ => (bound, unproven + sites),
+                    }
+                });
+        candidate["data"]["completeness"]["boundSites"] = json!(bound);
+        candidate["data"]["completeness"]["unprovenSites"] = json!(unproven);
+        let bound_note = if count < 500 {
+            "more sites than fit in one response: ask with `compact:true` or a smaller `limit`"
+        } else {
+            "the graph's depth, node, call or filter bounds cut it (see frontier)"
+        };
+        let note = if unproven == 0 {
+            format!(
+                "{}{}",
+                bound_note[..1].to_ascii_uppercase(),
+                &bound_note[1..]
+            )
+        } else {
+            let sites = if unproven == 1 { "site" } else { "sites" };
+            format!("{unproven} unproven {sites}; {bound_note}")
+        };
+        candidate["data"]["completeness"]["note"] = json!(format!(
+            "{note}. Not seen: dynamic dispatch targets, implicit calls, procedural macro output."
+        ));
+        if count == k {
+            assert_eq!(
+                candidate["data"]["completeness"],
+                envelope["data"]["completeness"]
+            );
+        }
+        candidate["data"]["responseOmitted"]["edges"] = result["omitted"]["responseBytes"].clone();
+        candidate["truncated"] = result["truncated"].clone();
+        candidate["truncationReason"] = if count < 500 {
+            json!("response_bytes")
+        } else {
+            json!("limit")
+        };
+        candidate["data"]["result"] = result;
+        let counter = 9_007_199_254_740_991_u64;
+        candidate["data"]["references"] =
+            json!({"total":counter,"omitted":counter,"items":[],"provenance":[]});
+        candidate["data"]["referenceCoverage"] = json!({"gapDocuments":counter});
+        let result = trellis::mcp::tools::result("trellis_call_graph", candidate, true);
+        let frame = json!({"jsonrpc":"2.0","id":id,"result":result});
+        serde_json::to_vec(&frame).unwrap().len() + 1
+    };
+    assert!(reserved_bytes(k) <= trellis::mcp::wire::RESPONSE_BYTES);
+    assert!(reserved_bytes(k + 1) > trellis::mcp::wire::RESPONSE_BYTES);
     // A caller's own smaller cap is honoured and not reported as a byte reduction.
     let envelope = mcp.graph(mcp.args("root", json!({"maxCalls":3})));
     assert_eq!(
@@ -21338,6 +21811,172 @@ fn call_graph_budget_child() {
             );
             mcp.record(&reply);
             mcp.finish();
+        });
+}
+
+/// #1684 after #1701: a deadline cut leaves admitted nodes unsearched, and only the nodes the
+/// expansion recorded as searched are reference subjects. The admitted, unexpanded branch
+/// gets no reference rows and adds no reference gap document.
+#[test]
+fn call_graph_budget_cut_gives_no_references_to_unexpanded_nodes() {
+    run_hook_child("call_graph_budget_references_child");
+}
+
+#[test]
+#[ignore = "runs only as the child of call_graph_budget_cut_gives_no_references_to_unexpanded_nodes"]
+fn call_graph_budget_references_child() {
+    use crate::{explore_catalog::Checkout, graph_query_store::ReferenceFanout};
+    use trellis::mcp::catalog::ToolSet;
+
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let listener = bind_phase_socket();
+            let ReferenceFanout {
+                temp,
+                identity,
+                topology,
+                entry,
+                branches,
+                ..
+            } = ReferenceFanout::publish();
+            let checkout = Checkout::published(temp, identity, topology).await;
+            let runtime = checkout
+                .registry
+                .lock()
+                .await
+                .runtime(&checkout.identity.root_key)
+                .unwrap();
+            let mut session = checkout.session(ToolSet::Default);
+            let id = session.send(
+                "tools/call",
+                json!({"name":"trellis_call_graph","arguments":{"schemaVersion":1,
+                    "symbolId":entry,"direction":"callees","depth":2,"includeTests":true}}),
+            );
+            // The root is inspected within the budget; the deadline cuts at the branch the
+            // expansion admitted next, before its relation is searched.
+            let mut gate = hold_at_node_hook(&listener);
+            gate.write_all(b"!").unwrap();
+            let mut gate = hold_at_node_hook(&listener);
+            runtime.advance_mcp_clock_for_tests(Duration::from_millis(4000));
+            gate.write_all(b"!").unwrap();
+            let reply = session.reply();
+            assert_eq!(reply["id"], id);
+            tool(&reply, None, true);
+            let envelope = &reply["result"]["structuredContent"];
+            assert_eq!(envelope["truncationReason"], "deadline", "{envelope}");
+            let data = &envelope["data"];
+            let nodes = data["result"]["nodes"].as_array().unwrap();
+            assert_eq!(nodes.len(), 2, "{envelope}");
+            let branch = nodes[1]["declaration"]["syntaxId"].as_str().unwrap();
+            assert!(branches.values().any(|id| id == branch), "{envelope}");
+            assert_eq!(data["completeness"]["unexpandedNodes"], 1, "{envelope}");
+            assert_eq!(
+                data["completeness"]["unexpanded"][0]["syntaxId"], branch,
+                "{envelope}"
+            );
+            assert_eq!(data["references"]["total"], 0, "{envelope}");
+            assert_eq!(data["references"]["items"], json!([]), "{envelope}");
+            assert_eq!(data["references"]["provenance"], json!([]), "{envelope}");
+            assert_eq!(data["referenceCoverage"]["gapDocuments"], 0, "{envelope}");
+            drop(session);
+        });
+}
+
+/// #1690 (D4): in both directions, two graph attempts at one basis that the deadline stops at
+/// different nodes hand off their subjects' producer rows without skipping any: each attempt's
+/// sample and handoff pages, read through the standalone tool at the pinned basis, cover every
+/// retained subject's rows, a prefix where an entry's offset is past 0.
+#[test]
+fn call_graph_attempts_cut_at_different_nodes_hand_off_every_row() {
+    run_hook_child("call_graph_handoff_attempts_child");
+}
+
+#[test]
+#[ignore = "runs only as the child of call_graph_attempts_cut_at_different_nodes_hand_off_every_row"]
+fn call_graph_handoff_attempts_child() {
+    use crate::{explore_catalog::Checkout, graph_query_store::ReferenceFanout};
+    use trellis::mcp::catalog::ToolSet;
+
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let listener = bind_phase_socket();
+            let ReferenceFanout {
+                temp,
+                identity,
+                topology,
+                entry,
+                target,
+                ..
+            } = ReferenceFanout::publish();
+            let checkout = Checkout::published(temp, identity, topology).await;
+            let runtime = checkout
+                .registry
+                .lock()
+                .await
+                .runtime(&checkout.identity.root_key)
+                .unwrap();
+            let mut session = checkout.session(ToolSet::Default);
+            // A call's deadline is stamped on the connection's real clock, but its expansion
+            // budget and deadline checks read the checkout's call clock, which each cut skews.
+            // Every attempt therefore first cancels the skew so far: the call clock reads real
+            // time again, held still until its own cut advances it past the budget.
+            let mut skew = Duration::ZERO;
+            for (direction, root) in [("callees", &entry), ("callers", &target)] {
+                let mut attempts = Vec::new();
+                // The first attempt searches only the root; the second also searches the
+                // first nodes it admitted.
+                for inspected in [1, 4] {
+                    runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now() - skew);
+                    let id = session.send(
+                        "tools/call",
+                        json!({"name":"trellis_call_graph","arguments":{"schemaVersion":1,
+                            "symbolId":root,"direction":direction,"depth":2,
+                            "includeTests":true,"maxNodes":150,"maxCalls":500}}),
+                    );
+                    for _ in 0..inspected {
+                        let mut gate = hold_at_node_hook(&listener);
+                        gate.write_all(b"!").unwrap();
+                    }
+                    let mut gate = hold_at_node_hook(&listener);
+                    runtime.advance_mcp_clock_for_tests(Duration::from_millis(4000));
+                    skew += Duration::from_millis(4000);
+                    gate.write_all(b"!").unwrap();
+                    let reply = session.reply();
+                    assert_eq!(reply["id"], id);
+                    tool(&reply, None, true);
+                    let envelope = reply["result"]["structuredContent"].clone();
+                    assert_eq!(envelope["truncationReason"], "deadline", "{envelope}");
+                    attempts.push(envelope);
+                }
+                assert_eq!(attempts[0]["evidenceBasis"], attempts[1]["evidenceBasis"]);
+                let nodes =
+                    |attempt: &Value| attempt["data"]["result"]["nodes"].as_array().unwrap().len();
+                assert!(
+                    nodes(&attempts[1]) >= nodes(&attempts[0]),
+                    "{direction}: the later cut keeps at least as many nodes"
+                );
+                let mut followed = Vec::new();
+                for attempt in &attempts {
+                    assert_eq!(attempt["data"]["producerHandoff"]["broadened"], json!([]));
+                    followed.push(crate::reference_paging::follow_handoff(
+                        &mut session,
+                        attempt,
+                    ));
+                }
+                assert!(
+                    followed[1].len() > followed[0].len(),
+                    "{direction}: the later cut searched more subjects: {followed:?}"
+                );
+            }
+            drop(session);
         });
 }
 

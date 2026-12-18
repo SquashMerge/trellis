@@ -192,6 +192,7 @@ pub fn outgoing_rows(
             external_unproven: facts.external_unproven,
             unmeasured: facts.unmeasured.clone(),
             before: None,
+            end: None,
         };
         let next = (selection.range.end < facts.calls.len()).then_some(selection.range.end);
         let whole = outgoing_sites(whole_semantic, 0..facts.calls.len());
@@ -270,6 +271,7 @@ pub fn incoming_rows(
             points_elsewhere_unproven: omitted.points_elsewhere_unproven,
             unmeasured: facts.unmeasured.clone(),
             before: None,
+            end: None,
         };
         let next = (selection.range.end < facts.calls.len()).then_some(selection.range.end);
         let whole = incoming_sites(facts, whole_semantic, 0..facts.calls.len());

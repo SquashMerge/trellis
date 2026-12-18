@@ -1740,6 +1740,9 @@ Caller = {stableLookupKey:string,syntaxId:string,name:string,document:DocumentKe
 CallerReason = "syntax_only"|"enclosing_callable_unknown"|"stable_lookup_unavailable"|"semantic_boundary"
 ```
 
+*Amended by [#1684: include proved producer references and their provenance in reference displays](amendments/mcp-readonly-pilot-contract/1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
+*Amended by [#1688: file-level references report their own completeness](amendments/mcp-readonly-pilot-contract/1688-reference-completeness.md#the-summary).*
+
 #### Semantic bindings (#523)
 
 Where a document's language has a selected producer (the per-language default of
@@ -1771,12 +1774,16 @@ carry no separate current-target flag); its module is the declaration's file.
   structural result.
 
   *Amended by [#1493: the `self` leaf of a Rust use list is a reference candidate](amendments/contract-v1/1493-use-list-self-leaf.md): a `path as _` import site is bound by the binding where its path ends.*
+
+  *Amended by [#1741: Rust glob imports are bound where their path ends](amendments/rules/1741-glob-imports-bound-where-path-ends.md): a `path::*` glob site, at the top of a `use` or in a group, is bound by the binding where its path ends.*
 - A measured call with a resolved internal binding that no structural site covers
   (a method call, say) becomes a `call` site, and a resolved internal `type`
   reference likewise a `type` site; one site per range, a call first. A target in
   the site's own module adds no site. Calls whose binding is external, ambiguous,
   unresolved, stale or missing add no site: they are not counted, as without an
   import.
+
+  *Amended by [#1684: merge producer reference sites after structural matching, only for display](amendments/mcp-readonly-pilot-contract/1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
 - A site an external binding resolved is neither mapped nor unresolved, so `sites`
   can exceed `mappedSites + unresolvedSites`.
 - A site mapped or resolved by a binding has `mapping:"semantic"` and its binding's

@@ -49,6 +49,7 @@ answer is the unknown-field message below.
   stay the contract of what each tool returns, every real answer is still validated against
   them, and `--full-output-schemas` still advertises them. The envelope still accepts every
   instance the full schema accepts.
+  *Amended by [#1698: `data`'s top-level keys and a full-detail Explore frame](1698-data-keys-and-full-detail-bound.md): the envelope names `data`'s top-level keys again, except seventeen bookkeeping keys, with coarse types and nothing deeper (owner, 2026-12-14 and 2026-12-15).*
 - **Unknown fields are named.** An `invalid_request` for an argument the tool does not accept
   now says which one and lists the accepted fields: `Invalid tool arguments: field
   "includeTests" is not in this tool's inputSchema; accepted: schemaVersion, workspace, …`.
@@ -70,3 +71,4 @@ answer is the unknown-field message below.
 - **Not changed.** An advertised input form without pattern and length bounds is a separate
   question (it would change what the input schemas say, not just how they render) and is
   not part of this amendment.
+  *Amended by [#1682: advertised input schemas without bounds](1682-input-envelope.md): the advertised input schemas now leave out patterns and length and range bounds.*
