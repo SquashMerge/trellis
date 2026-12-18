@@ -13,6 +13,7 @@ use vfs::{AbsPathBuf, FileId};
 
 const LIB: &str = "app/src/lib.rs";
 const ERRORS: &str = "app/src/errors.rs";
+const BOUNDED: &str = "app/src/bounded.rs";
 
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
@@ -628,4 +629,54 @@ fn call_position_is_the_callee_path_or_method_name() {
         .map(str::to_owned)
         .collect();
     assert_eq!(calls, expected);
+}
+
+/// The pass's work on `path` under `bounds`: its entry and the expansions it requested.
+fn bounded(driver: &Driver, path: &str, bounds: extend::Bounds) -> (Value, usize) {
+    let (_, emitted) = emission(driver, None, None);
+    let analysis = driver.host.analysis();
+    let file_id = driver.file_id(path).unwrap();
+    extend::document_counted(
+        driver.host.raw_database(),
+        file_id,
+        &analysis.file_text(file_id).unwrap(),
+        &analysis.file_line_index(file_id).unwrap(),
+        document(&emitted, path),
+        bounds,
+    )
+}
+
+#[test]
+fn nested_expansions_are_admitted_before_they_are_requested() {
+    let driver = loaded();
+    let source = text_of(&driver, BOUNDED);
+    let base = extend::BOUNDS;
+    // Three expansions per trigger: `wide!()` requests itself and two of its six calls, and
+    // `deeper!()` itself and two levels; neither requests one it then discards.
+    let (entry, requests) = bounded(
+        &driver,
+        BOUNDED,
+        extend::Bounds {
+            expansions: 3,
+            ..base
+        },
+    );
+    assert_eq!(trigger(&entry, &source, "wide!()").1["expansion"], "capped");
+    assert_eq!(
+        trigger(&entry, &source, "deeper!()").1["expansion"],
+        "capped"
+    );
+    assert_eq!(requests, 6, "{entry:#}");
+    // Depth 2: `wide!()`'s six calls are at depth 1 and complete; `deeper!()` requests its
+    // first level only.
+    let (entry, requests) = bounded(&driver, BOUNDED, extend::Bounds { depth: 2, ..base });
+    assert_eq!(
+        trigger(&entry, &source, "wide!()").1["expansion"],
+        "complete"
+    );
+    assert_eq!(
+        trigger(&entry, &source, "deeper!()").1["expansion"],
+        "depthLimit"
+    );
+    assert_eq!(requests, 7 + 2, "{entry:#}");
 }

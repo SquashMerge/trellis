@@ -207,6 +207,8 @@ struct Pass<'a, 'db> {
     /// (trigger, re-emitted trigger it left to expand on its own).
     delegated: Vec<(usize, usize)>,
     tokens: usize,
+    /// Expansions requested so far: each nested one is admitted against the bounds first.
+    requests: usize,
     generated: BTreeMap<(usize, String, Origin), bool>,
     members: BTreeMap<(usize, String), Member>,
 }
@@ -220,6 +222,18 @@ pub fn document(
     scip: &scip_types::Document,
     bounds: Bounds,
 ) -> Value {
+    document_counted(db, file_id, text, line_index, scip, bounds).0
+}
+
+/// [`document`], with the number of expansions the pass requested (tests bound its work).
+pub(crate) fn document_counted(
+    db: &RootDatabase,
+    file_id: FileId,
+    text: &str,
+    line_index: &LineIndex,
+    scip: &scip_types::Document,
+    bounds: Bounds,
+) -> (Value, usize) {
     use sha2::Digest;
     let sha256 = crate::hex(&sha2::Sha256::digest(text.as_bytes()));
     let mut entry = json!({
@@ -231,9 +245,10 @@ pub fn document(
         "generated": [],
         "members": [],
     });
+    let mut requests = 0;
     let records = hir::attach_db(db, || {
         let sema = Semantics::new(db);
-        records(&sema, file_id, line_index, scip, bounds)
+        records(&sema, file_id, line_index, scip, bounds, &mut requests)
     });
     match records {
         Ok(Some((triggers, uses, generated, members))) => {
@@ -245,7 +260,7 @@ pub fn document(
         Ok(None) => {}
         Err(Capped(bound)) => entry["status"] = json!(format!("capped:{bound}")),
     }
-    entry
+    (entry, requests)
 }
 
 type Records = (Value, Value, Value, Value);
@@ -256,6 +271,7 @@ fn records<'db>(
     line_index: &LineIndex,
     scip: &scip_types::Document,
     bounds: Bounds,
+    requests: &mut usize,
 ) -> Result<Option<Records>, Capped> {
     let db = sema.db;
     // `emit` writes a document only for a file in a crate.
@@ -290,6 +306,7 @@ fn records<'db>(
         markers: FxHashMap::default(),
         delegated: Vec::new(),
         tokens: 0,
+        requests: 0,
         generated: BTreeMap::new(),
         members: BTreeMap::new(),
     };
@@ -304,7 +321,9 @@ fn records<'db>(
         pass.resolve(trigger);
     }
     for at in 0..triggers.len() {
-        pass.expand(at, &mut triggers)?;
+        let result = pass.expand(at, &mut triggers);
+        *requests = pass.requests;
+        result?;
     }
     // Fail closed: a trigger whose expansion re-emits another source-level trigger is complete
     // only when that one is (C5's nested completion; the ranges are disjoint, so a reader
@@ -760,7 +779,9 @@ impl<'a, 'db> Pass<'a, 'db> {
             .collect()
     }
 
-    /// Walk trigger `at`'s expansions: generated uses and members, and its status.
+    /// Walk trigger `at`'s expansions: generated uses and members, and its status. Each nested
+    /// expansion is admitted against the depth and expansion bounds before it is requested;
+    /// one over a bound is not requested, and the trigger records why (`depthLimit`, `capped`).
     fn expand(&mut self, at: usize, triggers: &mut [Trigger]) -> Result<(), Capped> {
         let expanded = match triggers[at].site.take() {
             Some(site) => self.expand_site(site),
@@ -774,26 +795,43 @@ impl<'a, 'db> Pass<'a, 'db> {
             }
             Expanded::Syntax(roots) => {
                 let mut status = Status::Complete;
+                let mut requested = roots.len();
+                self.requests += roots.len();
                 let mut stack: Vec<(Root, usize)> =
                     roots.into_iter().map(|root| (root, 0)).collect();
-                let mut walked = 0;
                 while let Some((root, depth)) = stack.pop() {
-                    walked += 1;
-                    if walked > self.bounds.expansions {
-                        status = status.max(Status::Capped);
-                        break;
-                    }
                     if root.error {
                         status = status.max(Status::ExpandError);
                     }
-                    for nested in self.walk(at, &root.node, &mut triggers[at])? {
-                        match nested {
-                            Nested::Root(_) if depth + 1 >= self.bounds.depth => {
-                                status = status.max(Status::DepthLimit);
+                    for pending in self.walk(at, &root.node, &mut triggers[at])? {
+                        let cost = match &pending {
+                            Pending::Error => {
+                                status = status.max(Status::ExpandError);
+                                continue;
                             }
-                            Nested::Root(root) => stack.push((root, depth + 1)),
-                            Nested::Error => status = status.max(Status::ExpandError),
-                            Nested::Unobservable => status = status.max(Status::Unobservable),
+                            Pending::Unobservable => {
+                                status = status.max(Status::Unobservable);
+                                continue;
+                            }
+                            Pending::Derive { count, .. } => *count,
+                            Pending::Call(_) | Pending::Attr(_) => 1,
+                        };
+                        if depth + 1 >= self.bounds.depth {
+                            status = status.max(Status::DepthLimit);
+                            continue;
+                        }
+                        if requested + cost > self.bounds.expansions {
+                            status = status.max(Status::Capped);
+                            continue;
+                        }
+                        requested += cost;
+                        self.requests += cost;
+                        for nested in self.request(at, pending)? {
+                            match nested {
+                                Nested::Root(root) => stack.push((root, depth + 1)),
+                                Nested::Error => status = status.max(Status::ExpandError),
+                                Nested::Unobservable => status = status.max(Status::Unobservable),
+                            }
                         }
                     }
                 }
@@ -804,14 +842,59 @@ impl<'a, 'db> Pass<'a, 'db> {
         Ok(())
     }
 
-    /// Walk one expansion's tree: its tokens, its members, and the nested expansions it holds
-    /// (other than re-emitted source-level triggers, which expand on their own).
+    /// Request an admitted nested expansion.
+    fn request(&mut self, at: usize, pending: Pending) -> Result<Vec<Nested>, Capped> {
+        let sema = self.sema;
+        let mut nested = Vec::new();
+        match pending {
+            Pending::Call(call) => nested.push(match sema.to_def(&call) {
+                Some(id) => Nested::Root(self.expand_id(id)),
+                None => Nested::Error,
+            }),
+            Pending::Attr(item) => nested.push(match sema.expand_attr_macro(&item) {
+                Some(result) => Nested::Root(Root {
+                    node: result.value.value,
+                    error: result.err.is_some(),
+                }),
+                None => Nested::Error,
+            }),
+            Pending::Derive {
+                adt,
+                meta,
+                indexes,
+                count,
+            } => {
+                let all = self.expand_derives(&adt, &meta, count);
+                for (index, expanded) in all.into_iter().enumerate() {
+                    if !indexes.contains(&index) {
+                        continue;
+                    }
+                    match expanded {
+                        Expanded::Syntax(roots) => {
+                            nested.extend(roots.into_iter().map(Nested::Root))
+                        }
+                        Expanded::BuiltinDerive(adt, found) => {
+                            self.builtin_derive(at, adt, found)?;
+                            nested.push(Nested::Unobservable);
+                        }
+                        Expanded::Error => nested.push(Nested::Error),
+                    }
+                }
+            }
+            Pending::Error => nested.push(Nested::Error),
+            Pending::Unobservable => nested.push(Nested::Unobservable),
+        }
+        Ok(nested)
+    }
+
+    /// Walk one expansion's tree: its tokens and members, and the nested expansions it holds,
+    /// unrequested (other than re-emitted source-level triggers, which expand on their own).
     fn walk(
         &mut self,
         at: usize,
         node: &SyntaxNode,
         trigger: &mut Trigger,
-    ) -> Result<Vec<Nested>, Capped> {
+    ) -> Result<Vec<Pending>, Capped> {
         let sema = self.sema;
         let mut nested = Vec::new();
         for element in node.descendants_with_tokens() {
@@ -828,28 +911,22 @@ impl<'a, 'db> Pass<'a, 'db> {
                         continue;
                     }
                     if let Some(call) = ast::MacroCall::cast(child.clone()) {
-                        if self.reemitted(at, call.excl_token()) {
-                            continue;
+                        if !self.reemitted(at, call.excl_token()) {
+                            nested.push(Pending::Call(call));
                         }
-                        nested.push(match sema.to_def(&call) {
-                            Some(id) => Nested::Root(self.expand_id(id)),
-                            None => Nested::Error,
-                        });
                         continue;
                     }
                     if let Some(item) = ast::Item::cast(child.clone()) {
                         self.member(at, &item)?;
-                        if let Some(result) = sema.expand_attr_macro(&item) {
+                        let file = sema.hir_file_for(item.syntax());
+                        if sema.is_attr_macro_call(hir::InFile::new(file, &item)) {
                             let attr =
                                 self.invoked_attr(&item, sema.resolve_attr_macro_call(&item));
                             let marker = attr
                                 .and_then(|attr| attr.path())
                                 .and_then(|path| path.syntax().last_token());
                             if !self.reemitted(at, marker) {
-                                nested.push(Nested::Root(Root {
-                                    node: result.value.value,
-                                    error: result.err.is_some(),
-                                }));
+                                nested.push(Pending::Attr(item));
                             }
                         }
                     }
@@ -858,29 +935,29 @@ impl<'a, 'db> Pass<'a, 'db> {
                             // A `cfg_attr` derive is out of scope: its expansion is not walked,
                             // so what this trigger expands to is not fully observed.
                             if is_cfg_attr_derive(&attr) {
-                                nested.push(Nested::Unobservable);
+                                nested.push(Pending::Unobservable);
                                 continue;
                             }
                             let Some((meta, paths)) = derive_paths(&attr) else {
                                 continue;
                             };
-                            let marker = paths.first().and_then(|(_, last)| {
-                                adt.syntax().covering_element(*last).into_token()
-                            });
-                            if self.reemitted(at, marker) {
-                                continue;
-                            }
-                            for expanded in self.expand_derives(&adt, &meta, paths.len()) {
-                                match expanded {
-                                    Expanded::Syntax(roots) => {
-                                        nested.extend(roots.into_iter().map(Nested::Root))
-                                    }
-                                    Expanded::BuiltinDerive(adt, found) => {
-                                        self.builtin_derive(at, adt, found)?;
-                                        nested.push(Nested::Unobservable);
-                                    }
-                                    Expanded::Error => nested.push(Nested::Error),
+                            // Each path on its own: one a source-level trigger re-emits is that
+                            // trigger's.
+                            let count = paths.len();
+                            let mut indexes = Vec::new();
+                            for (index, (_, last)) in paths.into_iter().enumerate() {
+                                let marker = adt.syntax().covering_element(last).into_token();
+                                if !self.reemitted(at, marker) {
+                                    indexes.push(index);
                                 }
+                            }
+                            if !indexes.is_empty() {
+                                nested.push(Pending::Derive {
+                                    adt: adt.clone(),
+                                    meta,
+                                    indexes,
+                                    count,
+                                });
                             }
                         }
                     }
@@ -1193,6 +1270,22 @@ impl<'a, 'db> Pass<'a, 'db> {
 
 enum Nested {
     Root(Root),
+    Error,
+    Unobservable,
+}
+
+/// A nested expansion found by a walk, not yet requested.
+enum Pending {
+    Call(ast::MacroCall),
+    Attr(ast::Item),
+    /// The derive paths `indexes` of `meta`. Expanding a derive attribute expands all `count`
+    /// of its paths, so admission charges them all.
+    Derive {
+        adt: ast::Adt,
+        meta: ast::Meta,
+        indexes: Vec<usize>,
+        count: usize,
+    },
     Error,
     Unobservable,
 }
