@@ -906,11 +906,12 @@ impl<'a, 'db> Pass<'a, 'db> {
                     self.token(at, &token, trigger)?;
                 }
                 NodeOrToken::Node(child) => {
-                    if &child == node {
-                        continue;
-                    }
+                    // The root too: an expression expansion can be one invocation.
                     if !self.represented(&child) {
                         trigger.unrepresented_calls += 1;
+                    }
+                    if &child == node {
+                        continue;
                     }
                     if let Some(call) = ast::MacroCall::cast(child.clone()) {
                         if !self.reemitted(at, call.excl_token()) {
