@@ -16,6 +16,7 @@ mod canonical;
 mod cargo_workspace;
 mod catalog_digest;
 mod charge_plan;
+pub(crate) mod completeness;
 pub(crate) mod declaration_owners;
 use declaration_owners::{Attribution, OwnerCounts};
 pub mod external;
@@ -86,6 +87,9 @@ pub struct Projection {
     pub(crate) paths: BTreeMap<(bool, usize, usize), EdgePaths>,
     /// The path selections `paths` answers, sorted and distinct.
     pub(crate) path_selections: Vec<PathSelection>,
+    /// #1688: the answer's sites, partitioned once before sampling, and the documents whose
+    /// uncovered source could hold another site of it. Never serialized here.
+    pub(crate) scope: completeness::Scope,
 }
 
 /// Each Rust document's proved crate and what that crate's own manifest binds (#1274): how
@@ -364,6 +368,8 @@ struct SourceReferences {
     /// below this file, from each glob site's structural resolution: never the names a
     /// glob passes on, which a lookup reads from the source module on demand.
     globs: BTreeMap<String, ModuleGlobs>,
+    /// #1688: what proves each recorded site, in ordinal order, before sampling.
+    proofs: Vec<completeness::SiteProof>,
 }
 #[cfg(all(test, feature = "test-support"))]
 impl ReferenceBase {
@@ -390,6 +396,7 @@ impl SourceReferences {
     /// most edges sample one site in a list that grew to four.
     fn shrink_to_fit(&mut self) {
         self.unresolved.shrink_to_fit();
+        self.proofs.shrink_to_fit();
         for edge in self.edges.values_mut() {
             edge.calls.shrink_to_fit();
             edge.others.shrink_to_fit();
@@ -848,6 +855,9 @@ pub(crate) struct DisplaySelection<'a> {
     pub test_features: &'a [String],
     pub sample_limit: usize,
     pub checkout_partial_files: bool,
+    /// #1688: whether the read adds `completeness`, which probes the index. MCP answers do;
+    /// the CLI keeps its own contract.
+    pub completeness: bool,
 }
 
 impl<'a> DisplaySelection<'a> {
@@ -857,6 +867,16 @@ impl<'a> DisplaySelection<'a> {
             prefix: self.prefix,
             files: self.files,
             test_features: self.test_features,
+        }
+    }
+
+    /// The exact source and destination paths this selection admits, for the store to
+    /// filter on before it decodes a row (#1743). Globs and the prefix stay in
+    /// [`Self::source_filter`].
+    pub(crate) fn reference_paths(&self) -> crate::store::mcp_read::ReferencePaths<'a> {
+        crate::store::mcp_read::ReferencePaths {
+            sources: self.files,
+            destinations: self.destinations,
         }
     }
 
@@ -2080,6 +2100,7 @@ fn file_references<'a>(
         semantic: 0,
         reexports: BTreeMap::new(),
         globs: BTreeMap::new(),
+        proofs: Vec::new(),
     };
     let mut source_packages = SourcePackageDescriptors::new();
     // Whether a site carries semantic metadata, which a later core rebases (#1310).
@@ -2136,6 +2157,10 @@ fn file_references<'a>(
         {
             record_glob(&mut found, glob, docs, check)?;
         }
+        // #1688: whether the structural resolution alone proves the same link, a fallback
+        // when the semantic proof is not fresh.
+        let structural_proof =
+            completeness::structural_proves(charged.semantic.as_ref(), charged.structural.as_ref());
         let Some((resolution, semantic)) = charged.effective(source) else {
             continue;
         };
@@ -2188,6 +2213,7 @@ fn file_references<'a>(
             &mut found,
             site,
             resolution,
+            structural_proof,
             sample_limit,
             &mut catalogs.rust_execution.work,
             check,
@@ -2405,10 +2431,12 @@ fn apply_semantic(site: &mut Site, anchor: &SemanticAnchor) {
 /// One resolved site into its source's tallies: coverage by role and gates, the proof, and
 /// per target the edge counts and a sample while the edge has room; an unresolved site is
 /// kept with its reason.
+#[allow(clippy::too_many_arguments)]
 fn record_site(
     found: &mut SourceReferences,
     site: Site,
     resolution: SiteResolution,
+    structural_proof: bool,
     sample_limit: usize,
     work: &mut Work,
     check: &mut impl FnMut() -> Result<()>,
@@ -2418,6 +2446,12 @@ fn record_site(
     let bound = site.mapping == "semantic";
     let semantic = bound && resolution.residual.is_none();
     let mapped = !resolution.targets.is_empty();
+    found.proofs.push(completeness::SiteProof::of(
+        &site,
+        mapped,
+        resolution.residual.is_some(),
+        structural_proof,
+    )?);
     let covered = found
         .coverage
         .entry((test, site.gates.clone()))
@@ -2541,12 +2575,12 @@ fn drop_trees(trees: Vec<Tree>, workers: usize) {
 impl ReferenceBase {
     /// Append admitted occurrences to the already resolved sites. They never enter the
     /// structural anchor matcher or call classifier. Copy only the sources with new sites.
-    pub(crate) fn select_display<D: std::borrow::Borrow<DocumentInput>>(
+    pub(crate) fn select_display<D: std::borrow::Borrow<DocumentInput> + Sync>(
         &self,
         selection: &DisplaySelection<'_>,
         rows: Vec<McpProducerReference>,
         mut document: impl FnMut(&DocumentKey) -> Result<D>,
-        check: &mut impl FnMut() -> Result<()>,
+        check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<Projection> {
         let mut display = BTreeMap::new();
         if !rows.is_empty() {
@@ -2598,6 +2632,31 @@ impl ReferenceBase {
                 .map(|(&key, doc)| (key, TargetDocument::new(doc.borrow())))
                 .collect();
             let mut work = Work::new(work::reference_limit(native.len(), bytes));
+            // Each source document's syntax and lookup keys are pure per-document work, so
+            // prepare them on the reference workers before the sequential merge (#1743).
+            let mut order = Vec::new();
+            let mut seen = BTreeSet::new();
+            for row in &rows {
+                check()?;
+                if seen.insert(&row.fact.document) {
+                    order.push(&row.fact.document);
+                }
+            }
+            let mut prepared: BTreeMap<_, _> = {
+                let request = parallel_check::RequestCheck::new(check);
+                let workers = crate::parallel::default_workers();
+                let result = map_all(&order, workers, &request, |&key| {
+                    let check = &mut request.worker();
+                    let doc = native[key].borrow();
+                    let tree = if doc.key.language == "rust" {
+                        Some(syntax(doc, false, check)?.0)
+                    } else {
+                        None
+                    };
+                    Ok((tree, callers::lookup_keys(doc, check)?))
+                });
+                order.iter().copied().zip(request.result(result)?).collect()
+            };
             let mut sources = BTreeMap::new();
             for row in rows.iter() {
                 owner_step(&mut work, check)?;
@@ -2610,23 +2669,15 @@ impl ReferenceBase {
                         let base = self.sources[source]
                             .as_deref()
                             .context("store_unavailable: reference display source absent")?;
-                        let ordinal = base
-                            .edges
-                            .values()
-                            .filter_map(|edge| {
-                                edge.membership
-                                    .last()
-                                    .map(|&(ordinal, _)| ordinal as usize + 1)
-                            })
-                            .max()
-                            .unwrap_or_default();
+                        // #1688: after every recorded site, not only those with a native
+                        // target, so no display site shares an external or unresolved
+                        // site's ordinal.
+                        let ordinal = completeness::next_ordinal(base);
                         display.insert(source, base.clone());
-                        let tree = if doc.key.language == "rust" {
-                            Some(syntax(doc, false, check)?.0)
-                        } else {
-                            None
-                        };
-                        entry.insert((tree, callers::lookup_keys(doc, check)?, ordinal))
+                        let (tree, keys) = prepared
+                            .remove(&row.fact.document)
+                            .context("store_unavailable: reference display source unprepared")?;
+                        entry.insert((tree, keys, ordinal))
                     }
                 };
                 let site = producer_site(
@@ -2649,6 +2700,7 @@ impl ReferenceBase {
                         targets: BTreeSet::from([Target::Native(target)]),
                         ..Default::default()
                     },
+                    false,
                     self.sample_limit,
                     &mut work,
                     check,
@@ -2852,15 +2904,23 @@ impl ReferenceBase {
         let mut owners = BTreeMap::new();
         let mut unresolved_owners = [OwnerCounts::default(), OwnerCounts::default()];
         let (mut scanned, mut mapped, mut semantic_sites) = (0usize, 0usize, 0usize);
+        // #1688: an inbound relation into no destination is empty.
+        let applicable = destinations.is_none_or(|members| !members.is_empty());
+        let mut scope = completeness::Scope::default();
         for (source, native) in self.sources.iter().enumerate() {
             check()?;
-            let Some(found) = display.get(&source).or(native.as_deref()) else {
-                continue;
-            };
             let path = &identities[source].path;
             if !sources.selects(&globs, path) {
                 continue;
             }
+            // #1688: every selected document is searched, read or not: a source capture
+            // admitted without its text (#576) has no site rows, and is still a gap.
+            if applicable {
+                scope.document(&identities[source]);
+            }
+            let Some(found) = display.get(&source).or(native.as_deref()) else {
+                continue;
+            };
             let grouped = rules.group_path == Some(path.as_str());
             let selected_sites: BTreeMap<u32, (bool, bool)> = if destinations.is_some() {
                 let mut sites = BTreeMap::new();
@@ -2877,6 +2937,13 @@ impl ReferenceBase {
             } else {
                 BTreeMap::new()
             };
+            if applicable {
+                scope.add(
+                    found,
+                    |ordinal| destinations.is_none() || selected_sites.contains_key(&ordinal),
+                    check,
+                )?;
+            }
             if destinations.is_some() && selected_sites.is_empty() {
                 continue;
             }
@@ -3120,6 +3187,7 @@ impl ReferenceBase {
             rust_crates: self.rust_crates.clone(),
             paths: path_matches,
             path_selections: rules.paths.to_vec(),
+            scope,
         })
     }
 }
@@ -4212,9 +4280,12 @@ fn producer_display_keeps_overlapping_structural_residuals_and_test_membership()
         test_features: &[],
         sample_limit: 5,
         checkout_partial_files: false,
+        completeness: false,
     };
     let rows = response
-        .architecture_producer_references(fixture.pin, |_, _| true, &mut || Ok(()))
+        .architecture_producer_references(fixture.pin, Default::default(), |_, _| true, &mut || {
+            Ok(())
+        })
         .unwrap();
     let [row] = rows.as_slice() else {
         panic!("expected the fixture's selected reference")
@@ -4329,6 +4400,7 @@ fn explore_context_source_direction_deduplicates_unsampled_membership() {
                 residual: (ordinal == 60).then_some("retained residual"),
                 ..SiteResolution::default()
             },
+            false,
             1,
             &mut work,
             &mut || Ok(()),

@@ -929,7 +929,12 @@ pub(super) fn attempt(
                     "in":project::header(&incoming,&removed),"users":null});
                 let semantic = architecture::uses_semantic_evidence(&out)
                     || architecture::uses_semantic_evidence(&incoming);
-                meta["labels"] = architecture_labels(&out, semantic);
+                // #1688: each direction is partial and warns only from its own
+                // completeness; the section combines them under the section rules.
+                meta["labels"] = project::label_union(
+                    &architecture_labels(&out, semantic),
+                    &architecture_labels(&incoming, semantic),
+                )?;
                 Rows::References(
                     reference_rows(&out, "out", &members)?
                         .into_iter()
@@ -1019,16 +1024,15 @@ pub(super) fn attempt(
                         };
                         dependencies =
                             context.dependencies(layer, app, super::DEPENDENCY_ROWS, check)?;
-                        let (_, mut users) =
-                            crate::references::mark_recovered_display_sites(|| {
-                                context.display_references(
-                                    response,
-                                    &source_paths,
-                                    &member_paths,
-                                    limit.unwrap_or(5),
-                                    check,
-                                )
-                            })?;
+                        let mut users = crate::references::mark_recovered_display_sites(|| {
+                            context.display_users(
+                                response,
+                                &source_paths,
+                                &member_paths,
+                                limit.unwrap_or(5),
+                                check,
+                            )
+                        })?;
                         architecture::public_data(&mut users);
                         meta["references"] = json!({"out":null,"in":null,"users":project::header(&users,
                             &["modules","externalPackages","production","tests","unresolved","groups","page"])});

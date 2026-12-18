@@ -7843,7 +7843,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 69,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 70,
             "{reply}"
         );
     }
@@ -8862,6 +8862,22 @@ fn mcp_find_cold_prior_head_uses_registry_roots_without_creating_index() {
 pub(crate) fn published_inactive_checkout(
     temp: &std::path::Path,
     files: &[(&str, &str)],
+) -> (
+    trellis::store::topology::WorkspaceIdentity,
+    trellis::store::topology::TopologyRoots,
+) {
+    let files: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(path, text)| (*path, text.as_bytes()))
+        .collect();
+    published_inactive_checkout_bytes(temp, &files)
+}
+
+/// [`published_inactive_checkout`] of files given as bytes, such as a source that is not
+/// UTF-8 (#1688).
+pub(crate) fn published_inactive_checkout_bytes(
+    temp: &std::path::Path,
+    files: &[(&str, &[u8])],
 ) -> (
     trellis::store::topology::WorkspaceIdentity,
     trellis::store::topology::TopologyRoots,

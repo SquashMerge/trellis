@@ -43,6 +43,29 @@ impl Default for McpReferenceScope<'_> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test hook (#1743): the rows this thread's producer reference reads visited and the
+    /// SQLite VM steps they took, since the last [`take_producer_reference_work`].
+    static PRODUCER_REFERENCE_WORK: std::cell::Cell<(usize, i64)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The producer reference rows visited and VM steps taken on this thread since the last call.
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) fn take_producer_reference_work() -> (usize, i64) {
+    PRODUCER_REFERENCE_WORK.with(|work| work.replace((0, 0)))
+}
+
+/// The source and destination documents, by path, a whole-checkout display read selects
+/// (#1743). The read filters on them in SQL, so it decodes only rows it may keep; `None`
+/// admits every path.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReferencePaths<'a> {
+    pub sources: Option<&'a BTreeSet<String>>,
+    pub destinations: Option<&'a BTreeSet<String>>,
+}
+
 pub struct McpReferenceRelation {
     /// One group per supplied subject, in the same order, after direction and scope filtering.
     pub groups: Vec<Vec<McpProducerReference>>,
@@ -83,6 +106,7 @@ impl EvidenceResponse {
             &selected,
             &producers,
             Some((direction, subjects)),
+            ReferencePaths::default(),
             check,
             |index, row, target_test| {
                 let subject = subjects[index];
@@ -133,16 +157,19 @@ impl EvidenceResponse {
         Ok(McpReferenceRelation { groups, unmeasured })
     }
 
+    /// The selected producer references whose source and destination paths `paths` admits
+    /// and `keep` accepts. Rows outside `paths` are never decoded (#1743).
     pub(crate) fn architecture_producer_references(
         &self,
         pin: IndexPin,
+        paths: ReferencePaths<'_>,
         keep: impl Fn(&DocumentKey, &DocumentKey) -> bool,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Vec<McpProducerReference>> {
         let selected = self.selected(Some(pin))?;
         let producers = reference_producers(&self.db, &selected, None)?;
         let mut references = Vec::new();
-        self.read_producer_references(&selected, &producers, None, check, |_, row, _| {
+        self.read_producer_references(&selected, &producers, None, paths, check, |_, row, _| {
             if keep(&row.fact.document, &row.fact.target_document) {
                 ensure!(
                     references.len() < crate::references::site_limit(),
@@ -161,13 +188,22 @@ impl EvidenceResponse {
         selected: &ReadRevision,
         producers: &str,
         subjects: Option<(GraphDirection, &[&Declaration])>,
+        paths: ReferencePaths<'_>,
         check: &mut dyn FnMut() -> Result<()>,
         mut visit: impl FnMut(usize, McpProducerReference, bool) -> Result<()>,
     ) -> Result<()> {
         check()?;
-        if subjects.is_some_and(|(_, subjects)| subjects.is_empty()) || producers == "{}" {
+        if subjects.is_some_and(|(_, subjects)| subjects.is_empty())
+            || producers == "{}"
+            || paths.sources.is_some_and(BTreeSet::is_empty)
+            || paths.destinations.is_some_and(BTreeSet::is_empty)
+        {
             return Ok(());
         }
+        let path_set =
+            |paths: Option<&BTreeSet<String>>| paths.map(serde_json::to_string).transpose();
+        let (source_paths, destination_paths) =
+            (path_set(paths.sources)?, path_set(paths.destinations)?);
         let (filter, subject_rows) = match subjects {
             Some((direction, subjects)) => {
                 let mut keys = Vec::with_capacity(subjects.len());
@@ -197,7 +233,8 @@ impl EvidenceResponse {
             }
             None => (
                 "SELECT 0 AS subject, r.rowid AS fact_row, p.* FROM payloads p
-                JOIN semantic_producer_references r ON r.payload_id=p.payload_id WHERE ?3 IS NULL",
+                JOIN semantic_producer_references r ON r.payload_id=p.payload_id WHERE ?3 IS NULL
+                AND (?5 IS NULL OR r.target_path IN (SELECT value FROM json_each(?5)))",
                 String::new(),
             ),
         };
@@ -224,6 +261,7 @@ impl EvidenceResponse {
                 JOIN native_revisions b ON b.id=c.revision_id AND b.source_set_id=n.source_set_id
                 JOIN semantic_payloads p ON p.payload_id=c.payload_id
                 WHERE d.revision_id=?1 AND c.selected=1
+                  AND (?4 IS NULL OR d.path IN (SELECT value FROM json_each(?4)))
                   AND c.state IN ('complete','partial') AND pd.pending IS NOT 1
                   AND ((d.coverage_selected=1 AND p.version_id=v.id)
                     OR (o.basis_pin IS NOT NULL AND pd.pending IS NULL))
@@ -262,12 +300,14 @@ impl EvidenceResponse {
                 AND cap.artifact_hash=b.artifact_hash AND cap.captured_revision=b.captured_native_revision_id
                 AND cap.producer_id=m.producer_id AND cap.source_set_id=m.source_set
             LEFT JOIN semantic_raw_batches batch ON batch.batch_id=cap.batch_id
-            WHERE (m.basis_pin IS NOT NULL AND m.source_pending IS NULL)
+            WHERE (?5 IS NULL OR r.target_path IN (SELECT value FROM json_each(?5))) AND (
+              (m.basis_pin IS NOT NULL AND m.source_pending IS NULL)
               OR (target_language.language IS NOT NULL AND endpoint.pending IS NULL)
               OR ((m.basis_pin IS NULL OR (old.vid IS NOT NULL AND endpoint.pending=0))
                 AND (target.syntax_id IS NULL OR (f.freshness IS NOT 'stale' AND NOT EXISTS (
                     SELECT 1 FROM semantic_references nr
-                    JOIN native_version_references nv ON nv.vid=m.vid AND nv.id=nr.reference_id
+                    JOIN native_version_references nv INDEXED BY native_version_references_span
+                      ON nv.vid=m.vid AND nv.id=nr.reference_id
                     JOIN semantic_provenance np ON np.payload_id=nr.payload_id AND np.ordinal=nr.provenance_ordinal
                     JOIN semantic_coverage_freshness nf ON nf.revision_id=m.reading AND nf.tuple_id=m.tuple_id AND nf.basis_id=np.basis_id
                     WHERE nr.payload_id=m.payload_id AND nr.site='use' AND nr.resolution='resolved'
@@ -276,18 +316,28 @@ impl EvidenceResponse {
                       AND nr.start_byte=r.start_byte AND nr.end_byte=r.end_byte
                       AND nr.declared_internal_language=r.target_language AND nr.declared_internal_path=r.target_path
                       AND nr.declared_internal_syntax_id=r.target_id
-                ))))
+                )))))
             ORDER BY m.subject,m.path,m.language,r.start_byte,r.end_byte,r.target_language,r.target_path,r.target_id"
         );
         let mut statement = self.db.prepare_cached(&sql)?;
+        #[cfg(test)]
+        statement.reset_status(rusqlite::StatementStatus::VmStep);
         let mut rows = statement.query(params![
             selected.key,
             producers,
-            subjects.map(|_| subject_rows.as_str())
+            subjects.map(|_| subject_rows.as_str()),
+            source_paths,
+            destination_paths,
         ])?;
         let mut bases = BTreeMap::<i64, sem::SemanticBasis>::new();
+        #[cfg(test)]
+        let mut visited = 0;
         while let Some(row) = rows.next()? {
             check()?;
+            #[cfg(test)]
+            {
+                visited += 1;
+            }
             ensure!(
                 !row.get::<_, bool>(40)?,
                 self.corrupt_evidence(
@@ -426,7 +476,32 @@ impl EvidenceResponse {
                 target_role == "test",
             )?;
         }
+        #[cfg(test)]
+        {
+            drop(rows);
+            let steps = statement.get_status(rusqlite::StatementStatus::VmStep);
+            PRODUCER_REFERENCE_WORK.with(|work| {
+                let (rows, total) = work.get();
+                work.set((rows + visited, total + i64::from(steps)));
+            });
+        }
         Ok(())
+    }
+
+    /// #1688: the documents of a file-level references answer whose uncovered source could
+    /// hold another of its sites, at the answer's own pin.
+    pub(crate) fn architecture_reference_gaps(
+        &self,
+        pin: IndexPin,
+        documents: &[DocumentKey],
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<super::unmeasured::ReferenceGaps> {
+        if documents.is_empty() {
+            return Ok(Default::default());
+        }
+        let selected = self.selected(Some(pin))?;
+        let producers = reference_producers(&self.db, &selected, None)?;
+        self.mcp_reference_scope_gaps(&selected, &producers, documents, check)
     }
 
     /// Captured display context, loaded once per referenced document by the merge, not once
@@ -4190,16 +4265,22 @@ pub(crate) mod producer_reference_tests {
 
     impl ReferenceFixture {
         pub(crate) fn new() -> Self {
-            Self::publish(false)
+            Self::publish(false, "")
         }
 
         /// A synthetic two-document variant of the fixture. Move only the target's SCIP
         /// definition; leave the source's measured call without a cross-document binding.
         pub(crate) fn split() -> Self {
-            Self::publish(true)
+            Self::publish(true, "")
         }
 
-        fn publish(split: bool) -> Self {
+        /// The fixture with `filler` appended to the source document after the captured
+        /// text, which the capture's ranges never reach (#1743).
+        pub(crate) fn with_source_suffix(filler: &str) -> Self {
+            Self::publish(false, filler)
+        }
+
+        fn publish(split: bool, filler: &str) -> Self {
             let state = tempfile::tempdir().unwrap();
             let root = tempfile::tempdir().unwrap();
             let physical = root.path().canonicalize().unwrap();
@@ -4217,7 +4298,7 @@ pub(crate) mod producer_reference_tests {
                 .unwrap();
                 fs::write(physical.join("extra.js"), "function unrelated() {}\n").unwrap();
             } else {
-                fs::write(physical.join(PATH), TEXT).unwrap();
+                fs::write(physical.join(PATH), format!("{TEXT}{filler}")).unwrap();
             }
             fs::write(
                 physical.join("Cargo.toml"),
@@ -4620,7 +4701,12 @@ pub(crate) mod producer_reference_tests {
             (
                 directional(GraphDirection::Callers, target),
                 directional(GraphDirection::Callees, &fixture.caller),
-                read.architecture_producer_references(pin, |_, _| true, &mut || Ok(())),
+                read.architecture_producer_references(
+                    pin,
+                    Default::default(),
+                    |_, _| true,
+                    &mut || Ok(()),
+                ),
             )
         };
         let rows = |pin| {
@@ -4869,7 +4955,12 @@ pub(crate) mod producer_reference_tests {
                 .err()
                 .unwrap();
             let architecture = read
-                .architecture_producer_references(fixture.pin, |_, _| true, &mut || Ok(()))
+                .architecture_producer_references(
+                    fixture.pin,
+                    Default::default(),
+                    |_, _| true,
+                    &mut || Ok(()),
+                )
                 .err()
                 .unwrap();
             for error in [directional, architecture] {

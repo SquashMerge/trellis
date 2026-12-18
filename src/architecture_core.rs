@@ -174,7 +174,14 @@ pub(crate) struct ArchitectureArguments {
     pub(crate) method: Option<String>,
     pub(crate) path_template: Option<String>,
     pub(crate) sample_limit: usize,
+    /// References only (#1688): add the answer's `completeness`. Only an MCP read asks for
+    /// it, through [`COMPLETENESS_ARGUMENT`]; the CLI keeps its own contract.
+    pub(crate) completeness: bool,
 }
+
+/// #1688: the internal argument an MCP `trellis_references` read passes to ask for the
+/// answer's `completeness`. MCP input validation rejects it from a client.
+pub(crate) const COMPLETENESS_ARGUMENT: &str = "_answerCompleteness";
 
 impl ArchitectureArguments {
     pub(crate) fn pin(&self) -> Option<IndexPin> {
@@ -483,13 +490,30 @@ impl ArchitectureCore {
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<Projection> {
         let keep = selection.source_filter(check)?;
-        let rows = response.architecture_producer_references(self.pin, keep, check)?;
-        self.references.select_display(
+        let rows = response.architecture_producer_references(
+            self.pin,
+            selection.reference_paths(),
+            keep,
+            check,
+        )?;
+        let mut projection = self.references.select_display(
             selection,
             rows,
             |key| response.architecture_reference_document(self.pin, key),
             check,
-        )
+        )?;
+        // #1688: the answer's own completeness, from its partitioned sites and the uncovered
+        // source of the documents it searched, at this core's pin.
+        if selection.completeness {
+            let mut check = || check();
+            let gaps = response.architecture_reference_gaps(
+                self.pin,
+                &projection.scope.documents,
+                &mut check,
+            )?;
+            projection.data["completeness"] = projection.scope.value(&gaps);
+        }
+        Ok(projection)
     }
 
     /// The rules part for exactly this file.
