@@ -10434,14 +10434,18 @@ fn mcp_outgoing_wire_fixture(
 
 #[derive(Default)]
 struct OutgoingFixtureTiming {
+    /// Virtual time between preparing the call and accepting it; needs
+    /// `paused_call_clock`.
     accept_delay: Duration,
     call_deadline: Option<Duration>,
+    /// One paused clock times both the call deadline and the hint budget, as
+    /// in production, so real elapsed time cannot move either (#1770).
     paused_call_clock: bool,
 }
 
-/// As `mcp_outgoing_wire_fixture`, sending the call `accept_delay` after the
-/// hint clock is frozen, so a test can show the hint budget does not depend on
-/// acceptance timing (#131).
+/// As `mcp_outgoing_wire_fixture`, accepting the call `accept_delay` of
+/// virtual time later, so a test can show the hint budget and the call
+/// deadline do not depend on acceptance timing (#131).
 fn mcp_outgoing_wire_fixture_delayed(
     files: &[(&str, &str)],
     owner: &str,
@@ -10592,7 +10596,17 @@ fn mcp_outgoing_wire_fixture_delayed(
             "fixture starts with pending recovery"
         );
     }
-    runtime.freeze_mcp_hint_clock_for_tests();
+    if timing.paused_call_clock {
+        // The hint clock reads the paused call clock; the acceptance delay
+        // passes on that clock before the call's frame is read.
+        runtime.advance_mcp_clock_for_tests(timing.accept_delay);
+    } else {
+        assert!(
+            timing.accept_delay.is_zero(),
+            "an acceptance delay needs the paused call clock"
+        );
+        runtime.freeze_mcp_hint_clock_for_tests();
+    }
     let runtime_after_hints = runtime.clone();
     let budget_gate = if let Some((stages, listener, barrier)) = hint_barrier {
         Some(std::thread::spawn(move || {
@@ -10613,9 +10627,6 @@ fn mcp_outgoing_wire_fixture_delayed(
     } else {
         None
     };
-    if !timing.accept_delay.is_zero() {
-        std::thread::sleep(timing.accept_delay);
-    }
     writeln!(
         client,
         "{}",
@@ -11226,7 +11237,7 @@ async fn mcp_outgoing_response_bytes_call_prefix_before_global_hints() {
         .iter()
         .map(|(p, s)| (p.as_str(), s.as_str()))
         .collect();
-    // Byte ordering is independent of elapsed time; deadline tests use real clocks.
+    // Byte ordering is independent of elapsed time.
     let reply = mcp_outgoing_wire_fixture_delayed(
         &borrowed,
         "Owner",
@@ -11323,9 +11334,11 @@ async fn mcp_outgoing_response_bytes_call_prefix_before_global_hints() {
     assert!(serde_json::to_vec(&reply).unwrap().len() < 65_536);
 }
 
-/// #131: the same near-deadline budget, with the call accepted 300 ms after
-/// the hint clock was frozen. The hint budget is anchored to acceptance, so
-/// the delay cannot move the cap and leak an optional hint.
+/// #131: the same near-deadline budget, with the call accepted 300 ms of
+/// virtual time after the fixture prepared it. The hint budget and the call
+/// deadline are both anchored to acceptance, so the delay can neither leak an
+/// optional hint nor expire the required call. The 300 ms exceeds the 60 ms
+/// the required call has left, so a deadline anchored before acceptance fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_outgoing_near_call_deadline_is_independent_of_acceptance_delay() {
     mcp_outgoing_near_call_deadline_body(Duration::from_millis(300)).await;
@@ -11341,6 +11354,8 @@ async fn mcp_outgoing_near_call_deadline_body(accept_delay: Duration) {
     // the virtual clock into the reserved send-decision window, without crossing
     // the overall deadline. Only optional hints may be abandoned.
     // mcp_outgoing_fixture_with_budget, with the call accepted after `accept_delay`.
+    // The call clock is paused: the 60 ms left before the deadline is virtual,
+    // so host load cannot expire the required call (#1770).
     let (reply, _) = mcp_outgoing_wire_fixture_delayed(
         &[(
             "a.js",
@@ -11356,6 +11371,7 @@ async fn mcp_outgoing_near_call_deadline_body(accept_delay: Duration) {
         false,
         OutgoingFixtureTiming {
             accept_delay,
+            paused_call_clock: true,
             ..Default::default()
         },
     );
