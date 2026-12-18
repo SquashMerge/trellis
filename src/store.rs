@@ -645,6 +645,9 @@ pub struct Store {
     maintenance_busy_attempts: Arc<AtomicU64>,
     #[cfg(feature = "test-support")]
     mcp_read_busy_attempts: Arc<std::sync::atomic::AtomicUsize>,
+    /// #1690 tests: native call relations this store's evidence reads have read.
+    #[cfg(feature = "test-support")]
+    native_call_reads: Arc<std::sync::atomic::AtomicUsize>,
     workspace_root: String,
     recovery_required: Arc<AtomicBool>,
     recovery_disposition: Arc<AtomicU8>,
@@ -12904,6 +12907,8 @@ impl Store {
             maintenance_busy_attempts: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "test-support")]
             mcp_read_busy_attempts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(feature = "test-support")]
+            native_call_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             recovery_required: Arc::new(AtomicBool::new(false)),
             recovery_disposition: Arc::new(AtomicU8::new(RecoveryDisposition::Ready as u8)),
             obsolete_format_marker: Arc::new(Mutex::new(None)),
@@ -14993,6 +14998,15 @@ impl Store {
         if let Some(hook) = hook {
             hook(path, stage);
         }
+    }
+
+    /// Native call relations (ranked incoming scans and outgoing call reads) this store's
+    /// evidence reads have read (#1690 tests: a `segment:"producer"` page reads none).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn native_call_reads_for_tests(&self) -> usize {
+        self.native_call_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     #[cfg(feature = "test-support")]

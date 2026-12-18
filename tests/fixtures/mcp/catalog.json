@@ -736,7 +736,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 70
+                  "const": 71
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -4878,7 +4878,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Calls made inside one declaration (exactly one of `symbolId` or `lookupKey`), with semantic targets where a fresh producer covers the language, else name hints. Producer references are sampled separately.",
+    "description": "Calls made inside one declaration (exactly one of `symbolId` or `lookupKey`), with semantic targets where a fresh producer covers the language, else name hints. Pages calls, then producer references.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -4967,6 +4967,12 @@
         },
         "schemaVersion": {
           "const": 1
+        },
+        "segment": {
+          "enum": [
+            "all",
+            "producer"
+          ]
         },
         "semanticProducerId": {
           "maxLength": 512,
@@ -6143,6 +6149,12 @@
                             "schemaVersion": {
                               "const": 1
                             },
+                            "segment": {
+                              "enum": [
+                                "all",
+                                "producer"
+                              ]
+                            },
                             "semanticProducerId": {
                               "maxLength": 512,
                               "minLength": 1,
@@ -7179,7 +7191,8 @@
                     "outcome_unknown",
                     "input_bounds_exceeded",
                     "response_too_large",
-                    "workspace_selection_failed"
+                    "workspace_selection_failed",
+                    "bounded_work"
                   ]
                 },
                 "currentBasis": {
@@ -7267,7 +7280,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Call sites whose callee name matches one declaration (exactly one of `symbolId` or `lookupKey`). Only `bindingMatch:\"boundHere\"` is proof; `includeElsewhere:true` adds callers bound elsewhere. Producer references are sampled separately.",
+    "description": "Call sites whose callee name matches one declaration (exactly one of `symbolId` or `lookupKey`). Only `bindingMatch:\"boundHere\"` is proof; `includeElsewhere:true` adds callers bound elsewhere. Pages calls, then producer references.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -7356,6 +7369,12 @@
         },
         "schemaVersion": {
           "const": 1
+        },
+        "segment": {
+          "enum": [
+            "all",
+            "producer"
+          ]
         },
         "semanticProducerId": {
           "maxLength": 512,
@@ -8726,6 +8745,12 @@
                             "schemaVersion": {
                               "const": 1
                             },
+                            "segment": {
+                              "enum": [
+                                "all",
+                                "producer"
+                              ]
+                            },
                             "semanticProducerId": {
                               "maxLength": 512,
                               "minLength": 1,
@@ -9641,7 +9666,8 @@
                     "outcome_unknown",
                     "input_bounds_exceeded",
                     "response_too_large",
-                    "workspace_selection_failed"
+                    "workspace_selection_failed",
+                    "bounded_work"
                   ]
                 },
                 "currentBasis": {
@@ -10170,7 +10196,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Bounded call graph from one declaration (exactly one of `symbolId` or `lookupKey`) over exact semantic bindings. `direction:\"callers\"` with `depth` N answers which functions reach X within N calls. Producer references are sampled separately.",
+    "description": "Bounded call graph from one declaration (exactly one of `symbolId` or `lookupKey`) over exact semantic bindings. `direction:\"callers\"` with `depth` N answers which functions reach X within N calls. `producerHandoff` pages producer references.",
     "inputSchema": {
       "$defs": {
         "Basis": {
@@ -11113,6 +11139,93 @@
                 "completeness": {
                   "$ref": "#/$defs/Completeness",
                   "description": "The answer's sites, unproven sites and the unmeasured source of the expanded nodes; the envelope `partial` follows it."
+                },
+                "producerHandoff": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "arguments": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "expectedBasis": {
+                          "$ref": "#/$defs/Basis"
+                        },
+                        "schemaVersion": {
+                          "const": 1
+                        },
+                        "segment": {
+                          "const": "producer"
+                        },
+                        "semanticProducerId": {
+                          "$ref": "#/$defs/Text"
+                        },
+                        "workspace": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "schemaVersion",
+                        "segment",
+                        "expectedBasis"
+                      ],
+                      "type": "object"
+                    },
+                    "broadened": {
+                      "items": {
+                        "enum": [
+                          "app",
+                          "includeTests"
+                        ]
+                      },
+                      "type": "array"
+                    },
+                    "restartFromNode": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/UInt"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "subjects": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "offset": {
+                            "$ref": "#/$defs/UInt"
+                          },
+                          "symbolId": {
+                            "$ref": "#/$defs/SyntaxId"
+                          },
+                          "total": {
+                            "$ref": "#/$defs/UInt"
+                          }
+                        },
+                        "required": [
+                          "symbolId",
+                          "offset",
+                          "total"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "tool": {
+                      "enum": [
+                        "trellis_incoming_calls",
+                        "trellis_outgoing_calls"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "tool",
+                    "arguments",
+                    "broadened",
+                    "subjects",
+                    "restartFromNode"
+                  ],
+                  "type": "object"
                 },
                 "referenceCoverage": {
                   "additionalProperties": false,
@@ -12199,7 +12312,8 @@
                 "responseOmitted",
                 "completeness",
                 "references",
-                "referenceCoverage"
+                "referenceCoverage",
+                "producerHandoff"
               ],
               "type": "object"
             },

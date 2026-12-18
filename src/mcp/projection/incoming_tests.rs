@@ -71,6 +71,7 @@ fn fixture(calls: usize, has_more: bool, diagnostic: usize) -> McpIncomingWithLi
         points_elsewhere_unproven: 0,
         unmeasured: Default::default(),
         before: None,
+        end: None,
     }
 }
 fn project(result: McpIncomingWithLines, modern: bool) -> Option<Value> {

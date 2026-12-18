@@ -70,6 +70,9 @@ pub struct Sites<'a> {
     pub offset: usize,
     /// #1701: a call graph's named unproven sites and unexpanded nodes; `None` elsewhere.
     pub graph: Option<GraphDetail>,
+    /// #1690: a `segment:"producer"` page, which lists no native call: its counts never
+    /// prove the native relation.
+    pub producer_only: bool,
 }
 
 /// How many unproven groups and unexpanded nodes a call graph's completeness names.
@@ -119,6 +122,7 @@ const CALLEE_LIMITS: [&str; 3] = ["dynamicDispatch", "implicitCalls", "procMacro
 impl Sites<'_> {
     pub fn complete(&self) -> bool {
         self.more == More::None
+            && !self.producer_only
             && self.offset == 0
             && self.unproven == 0
             && self.unmeasured.documents == 0
@@ -152,6 +156,9 @@ impl Sites<'_> {
                 ),
             });
         } else {
+            if self.producer_only {
+                clauses.push("native calls are not listed with segment \"producer\"".into());
+            }
             if self.unproven > 0 {
                 clauses.push(format!(
                     "{} unproven {}",

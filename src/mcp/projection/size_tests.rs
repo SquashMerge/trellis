@@ -207,6 +207,7 @@ fn incoming(callers: usize) -> (McpIncomingWithLines, crate::store::McpSemantic)
             points_elsewhere_unproven: 0,
             unmeasured: Default::default(),
             before: None,
+            end: None,
         },
         crate::store::McpSemantic {
             documents: vec![],
@@ -1874,6 +1875,7 @@ fn outgoing_answer(calls: usize) -> crate::store::mcp_read::McpOutgoingWithLines
         external_unproven: 0,
         unmeasured: Default::default(),
         before: None,
+        end: None,
     }
 }
 
