@@ -1333,7 +1333,7 @@ fn a_parenthesis_in_a_format_string_is_not_an_outgoing_gap() {
     let fixture = PublishedFixture::new(
         &[(
             "src/o.rs",
-            "fn Target() {}\nfn O() {\n    Target();\n    eprintln!(\"calls f() for {x}\", x = 1);\n    wrap!(\"g()\" /* h() */);\n}\nfn P() {\n    Target();\n    wrap!(\"g()\", hidden());\n}\n",
+            "fn Target() {}\nfn O() {\n    Target();\n    eprintln!(\"calls f() for {x}\", x = 1);\n    wrap![\"g()\" /* h() */];\n}\nfn P() {\n    Target();\n    wrap!(\"g()\", hidden());\n}\n",
         )],
         &[("src/o.rs", "src/o.rs")],
     );

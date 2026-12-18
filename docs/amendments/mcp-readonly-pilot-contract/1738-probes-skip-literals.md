@@ -40,9 +40,9 @@ So:
   placeholder: an implicit capture (`{NAME}`) or a width or precision (`{:WIDTH$}`) may
   name a `const` or `static` in scope. Escaped braces (`{{`, `}}`) are text. This applies
   to every string literal, not only recorded format strings, since a declarative macro may
-  pass a literal on to a format macro. A non-raw literal with a `\x` or `\u` escape could
-  decode to a brace (Decision 0019 item 4 judges it by its decoded value), so it is kept
-  whole. A format argument's name is kept too; it costs little to keep.
+  pass a literal on to a format macro. As in Decision 0019 item 4, a non-raw literal is
+  judged by its decoded value, so `"\x7bNAME}"` holds the capture `NAME`; one whose escapes
+  do not decode is kept whole. A format argument's name is kept too; it costs little to keep.
 
 A capture never makes a call, so the call probes skip format strings whole. Decision
 0019 still records format strings with captures, and argument names, as gaps. Their
@@ -53,5 +53,10 @@ reference coverage is unchanged, and the producer may still prove them (#1684).
 On the hard2 benchmark corpus, skipping format strings, and string literals and comments
 inside opaque regions, took the call probes' gap documents from 561 to 52 across the 18
 answers agents saw with `gapDocuments > 0`. The caller graph of `map_ordered` went from 134
-to 12–14. `toolVersion` is unchanged: no input, output shape or catalog text changes, only
-which documents an answer counts and names.
+to 12–14. On this repository at `ac89885a` (native index only), nine incoming-calls answers
+went from 901 gap documents to 302: `mcp/events.rs::error` 224 → 25, `scip_vocab.rs::path`
+295 → 155, `producer_profiles.rs::Target::name` 271 → 92, `Store::status` 82 → 24, and
+`EvidenceResponse::source_at` 2 → 1, which drops the `tests/daemon/cli.rs` format capture.
+The documents that remain hold the name in real code inside `json!`, `matches!` or user
+macros (#1739). `toolVersion` is unchanged: no input, output shape or catalog text changes,
+only which documents an answer counts and names.

@@ -190,8 +190,7 @@ fn min(a: Option<usize>, b: Option<usize>) -> Option<usize> {
 /// arguments (`labels`, relative to `text`). `references` blanks comments and character
 /// literals, and every string literal except the inside of its `{…}` placeholders, where a
 /// format macro reads implicit captures and `name$` widths, which may name a `const` or
-/// `static`. A non-raw literal with a `\x` or `\u` escape could decode to a brace, so it is
-/// kept whole. The region starts at a token, since every gap is a whole syntax node or token
+/// `static`. A non-raw literal is judged by its decoded value. The region starts at a token, since every gap is a whole syntax node or token
 /// run; a literal or comment the scan cannot close leaves the rest of the region unblanked.
 fn rust_masks(text: &[u8], labels: &[(usize, usize)]) -> (Vec<u8>, Vec<u8>) {
     let mut calls = text.to_vec();
@@ -328,33 +327,89 @@ fn char_end(text: &[u8], at: usize) -> Option<usize> {
     (text.get(at + 1 + width) == Some(&b'\'')).then_some(at + 2 + width)
 }
 
-/// Restore into a string literal's blanked text the inside of each `{…}` placeholder of
-/// `body`, its text (`{{` is an escaped brace). A non-raw literal with a `\x` or `\u` escape is
-/// restored whole: its decoded value could hold a brace that its bytes do not.
+/// Restore into a string literal's blanked text the inside of each `{…}` placeholder of its
+/// value (`{{` is an escaped brace). A non-raw literal is judged by its decoded value, as
+/// Decision 0019 item 4 judges a format string, so `"\x7bNAME}"` keeps `NAME`. The value is
+/// never longer than `body`, the literal's text, so it is written from the text's start and
+/// the rest stays blank. A literal whose escapes do not decode is restored whole.
 fn keep_placeholders(body: &[u8], references: &mut [u8], raw: bool) {
-    if !raw
-        && body
-            .windows(2)
-            .any(|pair| pair[0] == b'\\' && matches!(pair[1], b'x' | b'u'))
-    {
+    let value = if raw {
+        body.to_vec()
+    } else if let Some(value) = unescape(body) {
+        value
+    } else {
         references.copy_from_slice(body);
         return;
-    }
+    };
     let mut i = 0;
-    while i < body.len() {
-        if body[i] != b'{' {
+    while i < value.len() {
+        if value[i] != b'{' {
             i += 1;
-        } else if body.get(i + 1) == Some(&b'{') {
+        } else if value.get(i + 1) == Some(&b'{') {
             i += 2;
         } else {
-            let to = body[i..]
+            let to = value[i..]
                 .iter()
                 .position(|&byte| byte == b'}')
-                .map_or(body.len(), |n| i + n);
-            references[i..to].copy_from_slice(&body[i..to]);
+                .map_or(value.len(), |n| i + n);
+            references[i..to].copy_from_slice(&value[i..to]);
             i = to;
         }
     }
+}
+
+/// The decoded value of a non-raw string literal's text, or `None` for an escape Rust does not
+/// accept. Every escape is at least as long as what it decodes to.
+fn unescape(body: &[u8]) -> Option<Vec<u8>> {
+    let hex = |bytes: &[u8]| {
+        std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+    };
+    let mut value = Vec::with_capacity(body.len());
+    let mut i = 0;
+    while i < body.len() {
+        if body[i] != b'\\' {
+            value.push(body[i]);
+            i += 1;
+            continue;
+        }
+        let escape = *body.get(i + 1)?;
+        i += 2;
+        match escape {
+            b'n' => value.push(b'\n'),
+            b'r' => value.push(b'\r'),
+            b't' => value.push(b'\t'),
+            b'0' => value.push(0),
+            b'\\' | b'\'' | b'"' => value.push(escape),
+            b'x' => {
+                value.push(u8::try_from(hex(body.get(i..i + 2)?)?).ok()?);
+                i += 2;
+            }
+            b'u' => {
+                if body.get(i) != Some(&b'{') {
+                    return None;
+                }
+                let close = i + body[i..].iter().position(|&byte| byte == b'}')?;
+                let digits: Vec<u8> = body[i + 1..close]
+                    .iter()
+                    .copied()
+                    .filter(|&byte| byte != b'_')
+                    .collect();
+                let decoded = char::from_u32(hex(&digits)?)?;
+                value.extend_from_slice(decoded.encode_utf8(&mut [0; 4]).as_bytes());
+                i = close + 1;
+            }
+            // A line continuation skips the newline and the whitespace after it.
+            b'\n' | b'\r' => {
+                while body.get(i).is_some_and(u8::is_ascii_whitespace) {
+                    i += 1;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(value)
 }
 
 /// One partial or failed document's unmeasured source, read once and probed for any number
@@ -483,7 +538,9 @@ fn read_regions<'b>(
         .filter(|gap| gap.2)
         .map(|&(start, end, _)| Ok((usize::try_from(start)?, usize::try_from(end)?)))
         .collect::<Result<Vec<_>>>()?;
-    read_region_bytes(db, blob, vid, length, path, language, recorded, ranges, &labels)
+    read_region_bytes(
+        db, blob, vid, length, path, language, recorded, ranges, &labels,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1156,7 +1213,10 @@ mod tests {
         assert_eq!(call(format, "name"), None);
         assert_eq!(call(format, "prior"), None);
         // A whole opaque invocation whose argument is a string.
-        assert_eq!(call(r#"include!("build/extractor_inputs.rs")"#, "build"), None);
+        assert_eq!(
+            call(r#"include!("build/extractor_inputs.rs")"#, "build"),
+            None
+        );
         assert_eq!(call(r#""driver: build scripts: {error}""#, "error"), None);
         assert_eq!(call(r#""driver: build scripts: {error}""#, "build"), None);
         let json = r#"json!({"displayName":"open_for_tests","kind":"function"})"#;
@@ -1200,14 +1260,14 @@ mod tests {
         assert_eq!(call("m!(r#foo())", "foo"), Some(5));
         // Unterminated: the rest stays code.
         assert_eq!(call(r#"m!("open foo()"#, "foo"), Some(9));
-        assert_eq!(call("m!(/* foo()", "foo"), Some(7));
+        assert_eq!(call("m!(/* foo()", "foo"), Some(6));
         assert_eq!(call(r##"m!(r#"foo()"##, "foo"), Some(6));
         // Outgoing calls: a `(` counts only outside literals and comments.
         let within = |text: &str| opaque(text, &[]).first(Probe::CallWithin(0, text.len()));
         assert_eq!(within(r#"#[doc = "see f()"]"#), None);
         assert_eq!(within(r#""calls f() {x}""#), None);
-        assert_eq!(within("m!(/* f() */ 1)"), None);
-        assert_eq!(within(r#"m!("(", f(1))"#), Some(9));
+        assert_eq!(within("m![/* f() */ 1]"), None);
+        assert_eq!(within(r#"m!["(", f(1)]"#), Some(9));
         // Find and whole-record probes still read the region's own bytes.
         let text = r#"m!("open_for_tests")"#;
         assert_eq!(
@@ -1219,9 +1279,8 @@ mod tests {
 
     /// #1738: a reference probe skips comments and literal text, but a format placeholder may
     /// capture a `const` or `static` by name (`{NAME}`, `{:NAME$}`), so it still matches there,
-    /// in any string literal (a declarative macro may pass one to a format macro). A
-    /// non-raw literal with a `\x` or `\u` escape could decode to a brace and is kept whole;
-    /// a named argument's name is kept too.
+    /// in any string literal (a declarative macro may pass one to a format macro). A non-raw
+    /// literal is judged by its decoded value; a named argument's name is kept too.
     #[test]
     fn a_reference_probe_keeps_format_placeholders() {
         let reference = |text: &str, name| opaque(text, &[]).first(Probe::Reference(name));
@@ -1235,9 +1294,17 @@ mod tests {
         assert_eq!(reference(r#"m!("{LIMIT", 1)"#, "LIMIT"), Some(5));
         // Escaped braces are text.
         assert_eq!(reference(r#""{{LIMIT}} {}""#, "LIMIT"), None);
-        // An escape that could decode to a brace keeps the literal.
-        assert_eq!(reference(r#""\u{7b}LIMIT}""#, "LIMIT"), Some(8));
-        assert_eq!(reference(r#""\x7bLIMIT}""#, "LIMIT"), Some(5));
+        // A non-raw literal is judged by its decoded value, written from its text's start.
+        assert_eq!(reference(r#""\u{7b}LIMIT}""#, "LIMIT"), Some(2));
+        assert_eq!(reference(r#""\x7bLIMIT}""#, "LIMIT"), Some(2));
+        assert_eq!(
+            reference(r#""{\x4cIMIT} \u{7B}\u{7b}x}""#, "LIMIT"),
+            Some(2)
+        );
+        assert_eq!(reference(r#""\x7b\x7bLIMIT}}""#, "LIMIT"), None);
+        assert_eq!(reference(r#"r"\x7bLIMIT}""#, "LIMIT"), None);
+        // An escape that does not decode keeps the literal's text.
+        assert_eq!(reference(r#""\q LIMIT""#, "LIMIT"), Some(4));
         // Text, comments and character literals hold no reference.
         assert_eq!(
             reference(r#"include!("build/extractor_inputs.rs")"#, "build"),
