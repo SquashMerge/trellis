@@ -896,7 +896,7 @@ fn maven_on_bash_3_warns_with_the_workaround() {
         "(bash 3)",
         "LAUNCHER_ARGS[@]: unbound variable",
         "scip-code/scip-java#987",
-        "-Dmaven.compiler.maxmem=<value>",
+        "-Dmaven.compiler.maxmem=1024m",
         ".mvn/maven.config",
     ] {
         assert!(message.contains(part), "{part}: {message}");
@@ -909,8 +909,8 @@ fn maven_on_bash_3_warns_with_the_workaround() {
     );
 }
 
-/// #1755: no warning once `.mvn/maven.config` sets the compiler's `maxmem` or `meminitial`,
-/// or when the run's bash is 4 or newer.
+/// #1755: no warning once `.mvn/maven.config` sets the compiler's `maxmem` or `meminitial` to a
+/// value in megabytes, or when the run's bash is 4 or newer.
 #[test]
 fn maven_warning_is_suppressed_by_the_workaround_or_a_newer_bash() {
     let host = Host::new(&["pom.xml", "src/main/java/A.java"]);
@@ -927,14 +927,17 @@ fn maven_warning_is_suppressed_by_the_workaround_or_a_newer_bash() {
         fs::write(&config, option).unwrap();
         assert_eq!(build_warning(&host), Value::Null, "{option}");
     }
-    // A commented-out key, or an unrelated property that mentions one, configures nothing.
+    // A commented-out key, an unrelated property that mentions one, or a value the compiler
+    // plugin ignores (a bare key's `true`, `1g`) configures nothing.
     for option in [
         "-T 1C\n",
         "# -Dmaven.compiler.maxmem=1024m\n",
         "-Dfoo=meminitial -Dbar=maven.compiler.maxmem\n",
         "-Dmaven.compiler.maxmem=\n",
-        "-Dexample=some text -Dmaven.compiler.maxmem=1g\n",
-        "-Dmaven.compiler.maxmem=1g\n-Dmaven.compiler.maxmem=\n",
+        "-Dexample=some text -Dmaven.compiler.maxmem=1024m\n",
+        "-Dmaven.compiler.maxmem=1024m\n-Dmaven.compiler.maxmem=\n",
+        "-Dmaven.compiler.maxmem\n",
+        "-Dmaven.compiler.maxmem=1g\n",
     ] {
         fs::write(&config, option).unwrap();
         assert_eq!(
@@ -943,7 +946,7 @@ fn maven_warning_is_suppressed_by_the_workaround_or_a_newer_bash() {
             "{option}"
         );
     }
-    fs::write(&config, "-T 1C\n-D maven.compiler.maxmem=1g\n").unwrap();
+    fs::write(&config, "-T 1C\n-D maven.compiler.maxmem=1024m\n").unwrap();
     assert_eq!(build_warning(&host), Value::Null);
     fs::write(&config, "-T 1C\n").unwrap();
     fake_bash(&host.bin(), "5.2.37");
@@ -962,24 +965,28 @@ fn gradle_gets_no_bash_warning() {
 }
 
 /// #1755: Maven 3.9 reads `.mvn/maven.config` one argument per line, skipping blank and `#`
-/// lines; the last definition of a key wins, and only a non-empty effective `maxmem` or
-/// `meminitial` counts. Prime2's Maven 3.9.12 cases: a property value holding the text
-/// `-Dmaven.compiler.maxmem=1g` defines only its own key, and a later empty definition leaves
-/// the effective value empty.
+/// lines, and the last definition of a key wins. Only an effective `maxmem` or `meminitial`
+/// that maven-compiler-plugin 3.13.0 accepts counts: digits, optionally followed by `m` or `M`.
+/// Prime2's Maven 3.9.12 cases: a property value holding the text `-Dmaven.compiler.maxmem=...`
+/// defines only its own key; a later empty definition leaves the effective value empty; and
+/// the plugin ignores `1g` and a bare key's `true`, so javac still gets no `-J` option.
 #[test]
 fn maven_config_workaround_needs_a_defined_compiler_memory_key() {
     for (config, set) in [
         ("-Dmaven.compiler.maxmem=1024m", true),
+        ("-Dmaven.compiler.maxmem=2048M", true),
+        ("-Dmaven.compiler.maxmem=1024", true),
         ("-T\n1C\n  -Dmaven.compiler.meminitial=64m  ", true),
-        ("-D maven.compiler.maxmem=1g", true),
-        ("-D\nmaven.compiler.maxmem=1g", true),
+        ("-D maven.compiler.maxmem=1024m", true),
+        ("-D\nmaven.compiler.maxmem=1024m", true),
         ("--define\nmaven.compiler.meminitial=64m", true),
-        ("--define=maven.compiler.maxmem=2g", true),
-        // Maven defines a key given without `=` as `true`.
-        ("-Dmaven.compiler.maxmem", true),
-        ("-Dmaven.compiler.maxmem=\n-Dmaven.compiler.maxmem=1g", true),
+        ("--define=maven.compiler.maxmem=2048m", true),
         (
-            "-Dmaven.compiler.maxmem=\n-Dmaven.compiler.meminitial=64m",
+            "-Dmaven.compiler.maxmem=\n-Dmaven.compiler.maxmem=1024m",
+            true,
+        ),
+        (
+            "-Dmaven.compiler.maxmem=1g\n-Dmaven.compiler.meminitial=64m",
             true,
         ),
         ("", false),
@@ -987,14 +994,24 @@ fn maven_config_workaround_needs_a_defined_compiler_memory_key() {
         ("  # -Dmaven.compiler.meminitial=64m", false),
         ("-Dfoo=meminitial", false),
         ("-Dfoo=maven.compiler.maxmem", false),
-        ("-Dexample=some text -Dmaven.compiler.maxmem=1g", false),
+        ("-Dexample=some text -Dmaven.compiler.maxmem=1024m", false),
         (
-            "-Dmaven.compiler.maxmem=1g\n-Dmaven.compiler.maxmem=",
+            "-Dmaven.compiler.maxmem=1024m\n-Dmaven.compiler.maxmem=",
             false,
         ),
         ("-Dmaven.compiler.maxmem=", false),
-        ("maven.compiler.maxmem=1g", false),
-        ("-Dmaven.compiler.maxmemory=1g", false),
+        // Maven defines a bare key as `true`, which the plugin ignores, as it does `1g`.
+        ("-Dmaven.compiler.maxmem", false),
+        ("-Dmaven.compiler.maxmem=true", false),
+        ("-Dmaven.compiler.maxmem=1g", false),
+        ("-Dmaven.compiler.meminitial=2G", false),
+        ("-Dmaven.compiler.maxmem=1024k", false),
+        (
+            "-Dmaven.compiler.maxmem=1024m\n-Dmaven.compiler.maxmem=1g",
+            false,
+        ),
+        ("maven.compiler.maxmem=1024m", false),
+        ("-Dmaven.compiler.maxmemory=1024m", false),
         ("-D", false),
     ] {
         assert_eq!(

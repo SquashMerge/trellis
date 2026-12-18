@@ -591,9 +591,10 @@ pub fn bash_major(version: &str) -> Option<u32> {
 }
 
 /// Whether `.mvn/maven.config` text `config` leaves the compiler's `maxmem` or `meminitial`
-/// with a non-empty value, so Maven passes javac a `-J` option and the wrapper's launcher
-/// arguments are never empty. Maven 3.9 reads the file one argument per line: each line is
-/// trimmed, and blank lines and lines starting with `#` are skipped. A property is
+/// with a value maven-compiler-plugin accepts ([`compiler_memory_value`]), so Maven passes javac
+/// a `-J` option and the wrapper's launcher arguments are never empty. Maven 3.9 reads the file
+/// one argument per line: each line is trimmed, and blank lines and lines starting with `#` are
+/// skipped. A property is
 /// `-Dkey=value` or `-D key=value` on one line, or `-D` (or `--define`) on a line followed by
 /// `key=value` on the next, or `--define=key=value`; the value is the rest of the argument, and
 /// a key without `=` is `true`. The last definition of a key wins. The older
@@ -627,7 +628,18 @@ pub fn maven_config_sets_compiler_memory(config: &str) -> bool {
     [maxmem, meminitial]
         .into_iter()
         .flatten()
-        .any(|value| !value.is_empty())
+        .any(compiler_memory_value)
+}
+
+/// Whether maven-compiler-plugin passes javac `value` as `maxmem` or `meminitial`. Maven 3.9.12's
+/// default plugin, 3.13.0, ignores any other value, so javac then gets no `-J` option.
+/// `AbstractCompilerMojo.getMemoryValue` (maven-compiler-plugin-3.13.0,
+/// `AbstractCompilerMojo.java#L859-L879`) accepts a non-empty value that is all digits
+/// (megabytes) or digits followed by `m` or `M`. Its digits are `Character.isDigit`; here they are
+/// ASCII, so another script's digits warn. `1g` and `true` are ignored.
+fn compiler_memory_value(value: &str) -> bool {
+    let digits = value.strip_suffix(['m', 'M']).unwrap_or(value);
+    !value.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
 }
 
 /// [`maven_config_sets_compiler_memory`] for the checkout's `.mvn/maven.config`, a regular file
@@ -681,7 +693,8 @@ fn maven_bash_warning(
             "a trusted scip-java run of this Maven checkout runs scip-java 0.14.2's javac wrapper \
              with {} (bash {major}), where it stops with `LAUNCHER_ARGS[@]: unbound variable` \
              when Maven passes javac no -J option (scip-code/scip-java#987); add \
-             -Dmaven.compiler.maxmem=<value> to the checkout's {MAVEN_CONFIG}",
+             -Dmaven.compiler.maxmem=<megabytes>m, such as -Dmaven.compiler.maxmem=1024m, on a \
+             line of its own in the checkout's {MAVEN_CONFIG}",
             bash.display()
         ),
     })
