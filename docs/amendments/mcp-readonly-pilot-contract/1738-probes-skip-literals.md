@@ -46,9 +46,18 @@ or a run of whole tokens, so it starts at a token.
 - **Two constructs make code from a literal wherever they appear:**
   - **`include!`**, by any path (`include!`, `std::include!`, `::core::include!`), compiles
     another file's text in place. Its literal is a path, so no name test can see the calls it
-    brings in. A region that invokes it could hold any call or reference, as a whole-record
-    probe does, wherever the name test would look. `include_str!` and `include_bytes!` bring
-    in data, not code.
+    brings in. An `include!` whose whole argument is one plain string literal (ordinary
+    without escapes, or raw) is resolved against the including document's directory, as
+    rustc does. It is looked up only when the path stays inside the checkout and names a
+    selected document of the same revision, source set and language that the answer also
+    searches. Then the included text is that document's text, whose measured sites the
+    answer already counts, so the `include!` could hold a site only where that document's
+    own unmeasured source could. That document is probed with the same probe, following its
+    own `include!`s up to four deep. Any other `include!` could hold any call or reference,
+    as a whole-record probe does, wherever the name test would look. That covers a computed
+    path such as `concat!(env!("OUT_DIR"), …)`, a path outside the checkout, a file the index
+    does not capture or the answer does not search, and nesting beyond four.
+    `include_str!` and `include_bytes!` bring in data, not code.
   - **`${concat(…)}` and `concat_idents!`** (both unstable) build identifiers from literals
     and other tokens. A document whose opaque regions use either keeps every literal in all
     its regions as code.
@@ -94,15 +103,21 @@ the 18 answers agents saw with `gapDocuments > 0`. The caller graph of `map_orde
 134 to 12–14. Those figures predate the exceptions above.
 
 With these rules, on this repository at `ac89885a` (native index only), nine incoming-calls
-answers went from 901 gap documents to 341: `mcp/events.rs::error` 224 → 31,
-`scip_vocab.rs::path` 295 → 159, `producer_profiles.rs::Target::name` 271 → 97,
-`Store::status` 82 → 28, `SourceRow::check` 23 → 9, `SourceDir::open` 4 → 4 and
-`EvidenceResponse::source_at` 2 → 5. The `tests/daemon/cli.rs` format capture is gone. Four
-documents invoke `include!` (`build.rs`, `src/extractor_inputs_tests.rs`,
-`src/semantic_join_inputs_tests.rs` and one fixture), and each now counts for every name
-answer whatever the name. So the issue's `include!("build/extractor_inputs.rs")` sample
-stays a gap, correctly: the included file is compiled in place. The other documents that
-remain hold the name in real code inside `json!`, `matches!` or user macros (#1739), or a
-literal in a user macro.
+answers went from 901 gap documents to 314: `mcp/events.rs::error` 224 → 28,
+`scip_vocab.rs::path` 295 → 156, `producer_profiles.rs::Target::name` 271 → 94,
+`Store::status` 82 → 25, `SourceRow::check` 23 → 6, `SourceDir::open` 4 → 1,
+`EvidenceResponse::source_at` 2 → 2, and `read_frame` and `map_ordered` 0 → 1. The
+`tests/daemon/cli.rs` format capture is gone.
+
+- **Resolved includes.** The `include!`s of `build.rs`, `src/extractor_inputs_tests.rs` and
+  `src/semantic_join_inputs_tests.rs` name measured documents whose own unmeasured source
+  does not hold these names, so they no longer count.
+- **The one remaining include.** It is
+  `include!(concat!(env!("OUT_DIR"), "/generated.rs"))` in a test fixture, a computed path,
+  and it counts for every name: the 1 in `read_frame`, `map_ordered` and the three caller
+  graphs (0 before).
+- **Everything else** holds the name in real code inside `json!`, `matches!` or user macros
+  (#1739), or in a literal in a user macro.
+
 `toolVersion` is unchanged: no input, output shape or catalog text changes,
 only which documents an answer counts and names.

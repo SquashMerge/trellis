@@ -1440,3 +1440,51 @@ fn literals_in_user_or_shadowed_macros_could_hold_a_call() {
         );
     }
 }
+
+/// #1738: an `include!` of a document the index measures and the answer searches brings in
+/// that document's own text, whose measured sites the answer already counts: it could hide
+/// only what that document's unmeasured source could. Any other `include!` is a gap.
+#[test]
+fn an_include_of_a_measured_document_could_hold_only_what_it_could() {
+    let lib =
+        "pub fn target() -> i32 { 1 }\npub fn caller() { include!(\"../build/inputs.rs\"); }\n";
+    for (inputs, gaps) in [
+        ("pub fn helper() -> i32 { 2 }\n", json!([])),
+        ("pub fn helper() { wrap!(other()); }\n", json!([])),
+        (
+            "pub fn helper() { wrap!(target()); }\n",
+            json!([{"path":"build/inputs.rs","line":1},{"path":"src/lib.rs","line":2}]),
+        ),
+    ] {
+        let fixture =
+            PublishedFixture::new(&[("src/lib.rs", lib), ("build/inputs.rs", inputs)], &[]);
+        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["gaps"], gaps, "{inputs} {page}");
+        let documents = gaps.as_array().unwrap().len();
+        assert_eq!(completeness["gapDocuments"], documents, "{inputs} {page}");
+        assert_eq!(
+            completeness["status"],
+            if documents == 0 {
+                "complete"
+            } else {
+                "partial"
+            },
+            "{inputs} {page}"
+        );
+    }
+    // A computed path is not looked up.
+    let fixture = PublishedFixture::new(
+        &[(
+            "src/lib.rs",
+            "pub fn target() -> i32 { 1 }\npub fn caller() { include!(concat!(env!(\"OUT_DIR\"), \"/inputs.rs\")); }\n",
+        )],
+        &[],
+    );
+    let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+    assert_eq!(
+        page["data"]["completeness"]["gaps"],
+        json!([{"path":"src/lib.rs","line":2}]),
+        "{page}"
+    );
+}

@@ -426,7 +426,7 @@ fn rust_masks(text: &[u8], shadowed: &BTreeSet<Vec<u8>>) -> (Vec<u8>, Vec<u8>) {
 ///
 /// A user macro defined in another document stays untrusted, so its literals stay code; a
 /// `macro_rules!` that shadows a [`LITERAL_MACROS`] name from another document is not seen.
-fn rust_regions(regions: Vec<(usize, Vec<u8>)>) -> Vec<Region> {
+fn rust_regions(regions: Vec<(usize, Vec<u8>)>, path: &str) -> Vec<Region> {
     let shadowed: BTreeSet<Vec<u8>> = regions
         .iter()
         .flat_map(|(_, bytes)| macro_definitions(bytes))
@@ -435,13 +435,20 @@ fn rust_regions(regions: Vec<(usize, Vec<u8>)>) -> Vec<Region> {
         .into_iter()
         .map(|(start, bytes)| {
             let (calls, references) = rust_masks(&bytes, &shadowed);
-            let include = macro_call(&calls, b"include");
+            let includes = macro_calls(&calls, b"include")
+                .map(|at| {
+                    let include = include_literal(&calls, at)
+                        .and_then(|literal| include_path(path, literal))
+                        .map_or(Include::Gap, Include::Path);
+                    (at, include)
+                })
+                .collect();
             Region {
                 start,
                 masks: Some(Masks {
                     calls,
                     references,
-                    include,
+                    includes,
                 }),
                 bytes,
             }
@@ -493,13 +500,86 @@ fn macro_definitions(text: &[u8]) -> Vec<Vec<u8>> {
 /// The offset of the first whole identifier `name` in `code` followed by `!`, with only
 /// whitespace between (comments are already blank).
 fn macro_call(code: &[u8], name: &[u8]) -> Option<usize> {
-    occurrences(code, name).find(|&at| {
+    macro_calls(code, name).next()
+}
+
+/// Every offset of a whole identifier `name` in `code` followed by `!`, as [`macro_call`].
+fn macro_calls<'c>(code: &'c [u8], name: &'c [u8]) -> impl Iterator<Item = usize> + 'c {
+    occurrences(code, name).filter(move |&at| {
         (at == 0 || !identifier_byte(code[at - 1]))
             && code[at + name.len()..]
                 .iter()
                 .find(|byte| !byte.is_ascii_whitespace())
                 == Some(&b'!')
     })
+}
+
+/// The text of the one plain string literal that is the whole argument of the `include!` at
+/// `at` in `code` (comments blank): `include!("path")`, with any delimiter, an optional
+/// trailing comma, and a raw literal allowed. `None` for any other argument, or a literal
+/// with an escape.
+fn include_literal(code: &[u8], at: usize) -> Option<&[u8]> {
+    let skip = |mut at: usize| {
+        while code.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        at
+    };
+    let bang = skip(at + b"include".len());
+    (code.get(bang) == Some(&b'!')).then_some(())?;
+    let open = skip(bang + 1);
+    let close = match code.get(open)? {
+        b'(' => b')',
+        b'[' => b']',
+        b'{' => b'}',
+        _ => return None,
+    };
+    let mut from = skip(open + 1);
+    let raw = code.get(from) == Some(&b'r');
+    let mut hashes = 0;
+    if raw {
+        hashes = code[from + 1..]
+            .iter()
+            .take_while(|&&byte| byte == b'#')
+            .count();
+        from += 1 + hashes;
+    }
+    (code.get(from) == Some(&b'"')).then_some(())?;
+    let text = from + 1;
+    let mut closing = vec![b'"'];
+    closing.resize(hashes + 1, b'#');
+    let end = text + occurrences(&code[text..], &closing).next()?;
+    let literal = &code[text..end];
+    if !raw && literal.contains(&b'\\') {
+        return None;
+    }
+    let mut after = skip(end + closing.len());
+    if code.get(after) == Some(&b',') {
+        after = skip(after + 1);
+    }
+    (code.get(after) == Some(&close)).then_some(literal)
+}
+
+/// The checkout path `include!(literal)` in the document at `path` names, resolved against
+/// the document's directory as rustc does, or `None` when it is absolute, not UTF-8, leaves
+/// the checkout, or names nothing.
+fn include_path(path: &str, literal: &[u8]) -> Option<String> {
+    let literal = std::str::from_utf8(literal).ok()?;
+    if literal.is_empty() || literal.starts_with('/') || literal.contains(['\\', '\0', ':']) {
+        return None;
+    }
+    let mut parts: Vec<&str> = path.split('/').collect();
+    parts.pop();
+    for part in literal.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 /// Whether `code` holds a `${concat` metavariable expression.
@@ -709,12 +789,51 @@ struct Region {
 }
 
 /// What an opaque Rust region could hold: [`rust_masks`] for calls and for references, and
-/// the offset of its first `include!`, which could hold any call or reference.
+/// each `include!` in it, by offset.
 struct Masks {
     calls: Vec<u8>,
     references: Vec<u8>,
-    include: Option<usize>,
+    includes: Vec<(usize, Include)>,
 }
+
+/// One `include!` in an opaque Rust region: what its included text could hold.
+enum Include {
+    /// Unknown: the argument is not one plain literal, or the path does not resolve to a
+    /// measured document in the answer's scope. It could hold any site.
+    Gap,
+    /// A checkout path, not yet looked up (outside a store read, it stays a gap).
+    Path(String),
+    /// The selected document at that path, in the same revision and scope: its own
+    /// unmeasured source, or `None` when it measured everything. The included text is that
+    /// document's text, whose measured sites the answer already counts.
+    Measured(Option<Box<DocumentRegions>>),
+}
+
+impl Include {
+    /// Whether the included text could hold a site of `probe`.
+    fn could_hold(&self, probe: Probe<'_>) -> bool {
+        match self {
+            Include::Gap | Include::Path(_) => true,
+            Include::Measured(None) => false,
+            Include::Measured(Some(target)) => match probe {
+                Probe::CallWithin(..) => target.first(Probe::CallWithin(0, usize::MAX)).is_some(),
+                probe => target.first(probe).is_some(),
+            },
+        }
+    }
+}
+
+/// Where `include!` targets are looked up: the selected revision, the documents the answer
+/// searches (a target outside them is not counted there, so it stays a gap), and how many
+/// more nested `include!`s may be followed.
+pub(crate) struct IncludeScope<'a> {
+    revision: &'a str,
+    keep: &'a dyn Fn(&crate::native_records::DocumentKey) -> bool,
+    depth: usize,
+}
+
+/// How many nested `include!`s a probe follows before it counts one as a gap.
+const INCLUDE_DEPTH: usize = 4;
 
 impl DocumentRegions {
     /// The first byte offset where `probe` could match, conservatively.
@@ -741,17 +860,18 @@ impl DocumentRegions {
                 .then(|| &bytes[from - start..to - start])
                 .and_then(|text| first_match(text, &self.language, self.rust_opaque, probe))
                 .map(|offset| from + offset);
-            // Code brought in by `include!` could hold any site.
-            let include = region
-                .masks
-                .as_ref()
-                .and_then(|masks| masks.include)
-                .map(|at| start + at)
-                .filter(|&at| match probe {
-                    Probe::Name(_) | Probe::Reference(_) => true,
-                    Probe::CallWithin(..) => from <= at && at < to,
-                    Probe::Contains(_) | Probe::Within(..) => false,
-                });
+            // Text brought in by `include!` could hold what its source could.
+            let include = region.masks.as_ref().and_then(|masks| {
+                masks.includes.iter().find_map(|(at, include)| {
+                    let at = start + at;
+                    let here = match probe {
+                        Probe::Name(_) | Probe::Reference(_) => true,
+                        Probe::CallWithin(..) => from <= at && at < to,
+                        Probe::Contains(_) | Probe::Within(..) => false,
+                    };
+                    (here && include.could_hold(probe)).then_some(at)
+                })
+            });
             min(found, include)
         })
     }
@@ -761,18 +881,22 @@ impl EvidenceResponse {
     /// [`unmeasured_regions`] over this response's snapshot.
     pub(crate) fn mcp_unmeasured_regions(
         &self,
+        selected: &ReadRevision,
         version_id: &str,
         coverage: &crate::native_records::Coverage,
     ) -> Result<Option<DocumentRegions>> {
-        unmeasured_regions(&self.db, version_id, coverage)
+        unmeasured_regions(&self.db, selected, version_id, coverage)
     }
 }
 
 /// The unmeasured source of the selected document version `version_id`, whose selected
 /// native tuple is `coverage` (already read and checked by the caller), or `None` when it
-/// measured everything. Only the regions' own bytes are read.
+/// measured everything. Only the regions' own bytes are read. Its `include!` targets are
+/// looked up in `selected`, in any document: these probes look for calls inside one
+/// declaration, which no other document's answer counts.
 pub(crate) fn unmeasured_regions(
     db: &Connection,
+    selected: &ReadRevision,
     version_id: &str,
     coverage: &crate::native_records::Coverage,
 ) -> Result<Option<DocumentRegions>> {
@@ -795,19 +919,101 @@ pub(crate) fn unmeasured_regions(
     } else {
         Vec::new()
     };
+    let key = crate::native_records::DocumentKey {
+        source_set_id: coverage.source_set_id.clone(),
+        language: coverage.language.clone(),
+        path: coverage.document_path.clone(),
+    };
+    let scope = IncludeScope {
+        revision: &selected.key,
+        keep: &|_| true,
+        depth: INCLUDE_DEPTH,
+    };
     let mut blob = None;
     let mut regions = read_regions(
         db,
         &mut blob,
         vid,
         usize::try_from(length)?,
-        &coverage.document_path,
-        &coverage.language,
+        &key,
         recorded,
         &gaps,
+        &scope,
     )?;
     regions.unread = unread(coverage.diagnostic.as_deref());
     Ok(Some(regions))
+}
+
+/// What the text an `include!` brings in from `path` could hold, for a document `key` of
+/// `scope`: its document's own unmeasured source, in the same revision, source set and
+/// language, when the answer searches it. Anything else is a gap.
+fn measured_include(
+    db: &Connection,
+    key: &crate::native_records::DocumentKey,
+    path: String,
+    scope: &IncludeScope<'_>,
+) -> Result<Include> {
+    let target = crate::native_records::DocumentKey {
+        source_set_id: key.source_set_id.clone(),
+        language: key.language.clone(),
+        path,
+    };
+    if scope.depth == 0 || !(scope.keep)(&target) {
+        return Ok(Include::Gap);
+    }
+    let row: Option<(i64, i64, String, Option<String>)> = db
+        .prepare_cached(
+            "SELECT m.vid,d.byte_length,m.coverage_state,m.coverage_diagnostic
+             FROM revision_documents m
+             JOIN native_revisions r ON r.id=m.revision_id
+             JOIN document_versions d ON d.vid=m.vid AND d.language=m.language AND d.path=m.path
+             WHERE m.revision_id=?1 AND r.source_set_id=?2 AND m.language=?3 AND m.path=?4
+               AND m.coverage_selected=1",
+        )?
+        .query_row(
+            params![
+                scope.revision,
+                target.source_set_id,
+                target.language,
+                target.path
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((vid, length, state, diagnostic)) = row else {
+        return Ok(Include::Gap);
+    };
+    if state == "complete" {
+        return Ok(Include::Measured(None));
+    }
+    let recorded = recorded_only(&state, diagnostic.as_deref());
+    let gaps = if recorded {
+        db.prepare_cached(
+            "SELECT start_byte,end_byte FROM native_version_capability_gaps WHERE vid=?1 AND kind='callee' ORDER BY start_byte,end_byte",
+        )?
+        .query_map([vid], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let nested = IncludeScope {
+        revision: scope.revision,
+        keep: scope.keep,
+        depth: scope.depth - 1,
+    };
+    let mut blob = None;
+    let mut regions = read_regions(
+        db,
+        &mut blob,
+        vid,
+        usize::try_from(length)?,
+        &target,
+        recorded,
+        &gaps,
+        &nested,
+    )?;
+    regions.unread = unread(diagnostic.as_deref());
+    Ok(Include::Measured(Some(Box::new(regions))))
 }
 
 /// Read one document's regions through `blob`, reopened on its row: the regions' own bytes.
@@ -817,13 +1023,13 @@ fn read_regions<'b>(
     blob: &mut Option<rusqlite::blob::Blob<'b>>,
     vid: i64,
     length: usize,
-    path: &str,
-    language: &str,
+    key: &crate::native_records::DocumentKey,
     recorded: bool,
     gaps: &[(i64, i64)],
+    scope: &IncludeScope<'_>,
 ) -> Result<DocumentRegions> {
     let ranges = ranges(recorded, length, gaps)?;
-    read_region_bytes(db, blob, vid, length, path, language, recorded, ranges)
+    read_region_bytes(db, blob, vid, length, key, recorded, ranges, scope)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -832,10 +1038,10 @@ fn read_region_bytes<'b>(
     blob: &mut Option<rusqlite::blob::Blob<'b>>,
     vid: i64,
     length: usize,
-    path: &str,
-    language: &str,
+    key: &crate::native_records::DocumentKey,
     recorded: bool,
     ranges: Vec<(usize, usize)>,
+    scope: &IncludeScope<'_>,
 ) -> Result<DocumentRegions> {
     let handle = match blob {
         Some(handle) => {
@@ -854,7 +1060,7 @@ fn read_region_bytes<'b>(
         handle.len() == length,
         SelectedIntegrity("store_unavailable: unmeasured source length".into())
     );
-    let rust_opaque = language == "rust" && recorded;
+    let rust_opaque = key.language == "rust" && recorded;
     let regions = ranges
         .into_iter()
         .map(|(start, end)| {
@@ -864,7 +1070,18 @@ fn read_region_bytes<'b>(
         })
         .collect::<Result<Vec<_>>>()?;
     let regions = if rust_opaque {
-        rust_regions(regions)
+        let mut regions = rust_regions(regions, &key.path);
+        for masks in regions
+            .iter_mut()
+            .filter_map(|region| region.masks.as_mut())
+        {
+            for (_, include) in &mut masks.includes {
+                if let Include::Path(path) = include {
+                    *include = measured_include(db, key, std::mem::take(path), scope)?;
+                }
+            }
+        }
+        regions
     } else {
         regions
             .into_iter()
@@ -878,8 +1095,8 @@ fn read_region_bytes<'b>(
     Ok(DocumentRegions {
         vid,
         unread: false,
-        path: path.to_owned(),
-        language: language.to_owned(),
+        path: key.path.clone(),
+        language: key.language.clone(),
         rust_opaque,
         regions,
     })
@@ -910,12 +1127,13 @@ impl EvidenceResponse {
     /// Probe one document version's unmeasured source, read for this probe alone.
     pub(crate) fn mcp_probe_version(
         &self,
+        selected: &ReadRevision,
         version_id: &str,
         coverage: &crate::native_records::Coverage,
         probe: Probe<'_>,
         unmeasured: &mut Unmeasured,
     ) -> Result<()> {
-        if let Some(document) = self.mcp_unmeasured_regions(version_id, coverage)? {
+        if let Some(document) = self.mcp_unmeasured_regions(selected, version_id, coverage)? {
             self.mcp_probe_unmeasured(&document, probe, unmeasured)?;
         }
         Ok(())
@@ -998,6 +1216,12 @@ impl EvidenceResponse {
                 }
             }
         }
+        // An `include!` target counts here only if this answer searches it too.
+        let scope = IncludeScope {
+            revision: &selected.key,
+            keep,
+            depth: INCLUDE_DEPTH,
+        };
         let mut blob = None;
         for (key, vid, length, recorded, unread) in documents {
             check()?;
@@ -1008,10 +1232,10 @@ impl EvidenceResponse {
                 &mut blob,
                 vid,
                 length,
-                &key.path,
-                &key.language,
+                &key,
                 recorded,
                 &document_gaps,
+                &scope,
             )?;
             regions.unread = unread;
             visit(&key, &regions)?;
@@ -1085,6 +1309,15 @@ impl EvidenceResponse {
         let candidates = candidates
             .map(|keys| serde_json::to_string(&keys))
             .transpose()?;
+        // An `include!` target counts only if this answer searches it too.
+        let keep = |key: &crate::native_records::DocumentKey| {
+            scope.documents.is_none_or(|keys| keys.contains(key))
+        };
+        let include_scope = IncludeScope {
+            revision: &selected.key,
+            keep: &keep,
+            depth: INCLUDE_DEPTH,
+        };
         let mut statement = self.db.prepare_cached(
             "SELECT n.source_set_id,m.language,m.path,m.vid,v.byte_length,m.coverage_state,
                     m.coverage_diagnostic,f.available,
@@ -1172,10 +1405,10 @@ impl EvidenceResponse {
                 &mut blob,
                 vid,
                 length,
-                &key.path,
-                &key.language,
+                &key,
                 recorded,
                 regions,
+                &include_scope,
             )?;
             document.unread = unread;
             self.mcp_probe_any(&document, probes, &mut unmeasured)?;
@@ -1213,7 +1446,7 @@ impl EvidenceResponse {
         } else {
             Probe::Within(range.start, range.end)
         };
-        self.mcp_probe_version(&scope.version_id, tuple, probe, &mut unmeasured)?;
+        self.mcp_probe_version(selected, &scope.version_id, tuple, probe, &mut unmeasured)?;
         Ok(unmeasured)
     }
 }
@@ -1307,7 +1540,7 @@ pub(crate) fn callee_gaps<'d>(
             SelectedIntegrity("store_unavailable: graph node scope absent".into())
         })?;
         let coverage = read_native_coverage_v8(db, &scope)?;
-        if let Some(document) = unmeasured_regions(db, &scope.version_id, &coverage)? {
+        if let Some(document) = unmeasured_regions(db, selected, &scope.version_id, &coverage)? {
             probe_any(db, &document, &probes, &mut unmeasured)?;
         }
     }
@@ -1480,6 +1713,7 @@ mod tests {
                     .iter()
                     .map(|(start, text)| (*start, text.as_bytes().to_vec()))
                     .collect(),
+                "src/a.rs",
             ),
         }
     }
@@ -1698,6 +1932,49 @@ mod tests {
             r#"json!(included, "target.inc", include)"#,
         ] {
             assert_eq!(opaque(text).first(Probe::Name("target")), None, "{text}");
+        }
+    }
+
+    /// #1738: an `include!` is looked up only when its whole argument is one plain literal,
+    /// resolved against the including document's directory as rustc does.
+    #[test]
+    fn an_include_resolves_only_a_plain_literal_inside_the_checkout() {
+        let literal = |text: &str| {
+            let code = text.as_bytes();
+            include_literal(code, text.find("include").unwrap()).map(<[u8]>::to_vec)
+        };
+        assert_eq!(literal(r#"include!("a.rs")"#), Some(b"a.rs".to_vec()));
+        assert_eq!(
+            literal(r##"include! { r#"a.rs"# , }"##),
+            Some(b"a.rs".to_vec())
+        );
+        assert_eq!(literal(r#"include ! [ "a.rs" ]"#), Some(b"a.rs".to_vec()));
+        for text in [
+            r#"include!(concat!(env!("OUT_DIR"), "/x.rs"))"#,
+            r#"include!("a\x2frs")"#,
+            r#"include!("a.rs" "b")"#,
+            r#"include!("a.rs"]"#,
+            r#"include!(PATH)"#,
+            r#"include!("a.rs"#,
+        ] {
+            assert_eq!(literal(text), None, "{text}");
+        }
+        let path = |document, literal: &str| include_path(document, literal.as_bytes());
+        assert_eq!(
+            path("build.rs", "build/extractor_inputs.rs").as_deref(),
+            Some("build/extractor_inputs.rs")
+        );
+        assert_eq!(
+            path(
+                "src/extractor_inputs_tests.rs",
+                "../build/extractor_inputs.rs"
+            )
+            .as_deref(),
+            Some("build/extractor_inputs.rs")
+        );
+        assert_eq!(path("src/a.rs", "./b/../c.rs").as_deref(), Some("src/c.rs"));
+        for literal in ["../../x.rs", "/etc/x.rs", "", "..", "C:\\x.rs", "a\\b.rs"] {
+            assert_eq!(path("src/a.rs", literal), None, "{literal}");
         }
     }
 
