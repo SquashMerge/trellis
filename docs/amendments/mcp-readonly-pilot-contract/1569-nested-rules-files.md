@@ -44,5 +44,7 @@ at `58f1b612`:
 - the default catalog grows from 25,150 to 25,294 bytes (+144, the description sentences),
   under its 65,536-byte frame budget ([#1590](1590-small-output-schemas.md));
 - default discovery grows from 15,566 to 15,710 bytes at the base (pin 15,872), and from
-  18,845 to 18,989 composed on `58f1b612` (pin 19,101), and is 19,013 on this branch merged
-  with main `7c37c7dd`; Explore discovery is unchanged (1,189 at the base, 1,302 composed).
+  18,845 to 18,989 composed on `58f1b612` (pin 19,101). With the shorter sentence it is
+  18,973 on this branch merged with main `7c37c7dd` (main alone 18,869), and 19,069 composed
+  with #1737 at `4f642306` (pin 19,101); Explore discovery is unchanged (1,189 at the base,
+  1,302 composed).
