@@ -179,7 +179,8 @@ fn min(a: Option<usize>, b: Option<usize>) -> Option<usize> {
 /// bytes with the rest blanked to spaces, so offsets are kept. A comment, a character literal
 /// and a string literal can never hold a call: measured as Rust, a literal is a literal, and a
 /// declarative macro cannot turn one into an identifier (a procedural macro can; that is the
-/// stated `procMacros` limit). So `calls` blanks them. `references` blanks comments and
+/// stated `procMacros` limit). So `calls` blanks them, except where [`rust_regions`] finds a
+/// construct that makes code from a literal. `references` blanks comments and
 /// character literals, and every string literal except the inside of its `{…}` placeholders,
 /// where a format macro reads implicit captures and `name$` widths, which may name a `const`
 /// or `static`. A non-raw literal is judged by its decoded value.
@@ -279,6 +280,75 @@ fn rust_masks(text: &[u8]) -> (Vec<u8>, Vec<u8>) {
         at = end;
     }
     (calls, references)
+}
+
+/// #1738: the masks of one document's opaque Rust regions. Two constructs turn a literal into
+/// code, so they are exceptions to skipping literals:
+/// - `include!` (by any path) compiles another file's text in place. Its literal is a path,
+///   so no name test can see the calls it brings in: a region that invokes it could hold any
+///   call or reference, as [`Probe::Within`] does. `include_str!` and `include_bytes!` bring
+///   in data, not code.
+/// - `${concat(…)}` and `concat_idents!` build identifiers from literals and other tokens. A
+///   document whose regions use either keeps every literal as code. Such a macro defined in
+///   another document is not seen; both are unstable (feature-gated).
+fn rust_regions(regions: Vec<(usize, Vec<u8>)>) -> Vec<Region> {
+    let mut regions: Vec<_> = regions
+        .into_iter()
+        .map(|(start, bytes)| {
+            let (calls, references) = rust_masks(&bytes);
+            let include = macro_call(&calls, b"include");
+            Region {
+                start,
+                masks: Some(Masks {
+                    calls,
+                    references,
+                    include,
+                }),
+                bytes,
+            }
+        })
+        .collect();
+    let concat = regions.iter().any(|region| {
+        region.masks.as_ref().is_some_and(|masks| {
+            macro_call(&masks.calls, b"concat_idents").is_some() || concat_expr(&masks.calls)
+        })
+    });
+    if concat {
+        for region in &mut regions {
+            if let Some(masks) = &mut region.masks {
+                masks.calls.clone_from(&region.bytes);
+                masks.references.clone_from(&region.bytes);
+            }
+        }
+    }
+    regions
+}
+
+/// The offset of the first whole identifier `name` in `code` followed by `!`, with only
+/// whitespace between (comments are already blank).
+fn macro_call(code: &[u8], name: &[u8]) -> Option<usize> {
+    occurrences(code, name).find(|&at| {
+        (at == 0 || !identifier_byte(code[at - 1]))
+            && code[at + name.len()..]
+                .iter()
+                .find(|byte| !byte.is_ascii_whitespace())
+                == Some(&b'!')
+    })
+}
+
+/// Whether `code` holds a `${concat` metavariable expression.
+fn concat_expr(code: &[u8]) -> bool {
+    let before = |at: usize| {
+        code[..at]
+            .iter()
+            .rposition(|byte| !byte.is_ascii_whitespace())
+    };
+    occurrences(code, b"concat").any(|at| {
+        code.get(at + 6).is_none_or(|&byte| !identifier_byte(byte))
+            && before(at).is_some_and(|brace| {
+                code[brace] == b'{' && before(brace).is_some_and(|dollar| code[dollar] == b'$')
+            })
+    })
 }
 
 fn word_byte(byte: u8) -> bool {
@@ -465,11 +535,19 @@ pub(crate) struct DocumentRegions {
 }
 
 /// One merged region: its absolute start, its bytes and, in an opaque Rust document, its
-/// [`rust_masks`] for calls and for references.
+/// [`rust_regions`] masks.
 struct Region {
     start: usize,
     bytes: Vec<u8>,
-    masks: Option<(Vec<u8>, Vec<u8>)>,
+    masks: Option<Masks>,
+}
+
+/// What an opaque Rust region could hold: [`rust_masks`] for calls and for references, and
+/// the offset of its first `include!`, which could hold any call or reference.
+struct Masks {
+    calls: Vec<u8>,
+    references: Vec<u8>,
+    include: Option<usize>,
 }
 
 impl DocumentRegions {
@@ -481,8 +559,8 @@ impl DocumentRegions {
         self.regions.iter().find_map(|region| {
             let start = region.start;
             let bytes = match (probe, &region.masks) {
-                (Probe::Name(_) | Probe::CallWithin(..), Some((calls, _))) => calls,
-                (Probe::Reference(_), Some((_, references))) => references,
+                (Probe::Name(_) | Probe::CallWithin(..), Some(masks)) => &masks.calls,
+                (Probe::Reference(_), Some(masks)) => &masks.references,
                 _ => &region.bytes,
             };
             let (from, to) = match probe {
@@ -493,10 +571,22 @@ impl DocumentRegions {
                     (start, start + bytes.len())
                 }
             };
-            (from < to)
+            let found = (from < to)
                 .then(|| &bytes[from - start..to - start])
                 .and_then(|text| first_match(text, &self.language, self.rust_opaque, probe))
-                .map(|offset| from + offset)
+                .map(|offset| from + offset);
+            // Code brought in by `include!` could hold any site.
+            let include = region
+                .masks
+                .as_ref()
+                .and_then(|masks| masks.include)
+                .map(|at| start + at)
+                .filter(|&at| match probe {
+                    Probe::Name(_) | Probe::Reference(_) => true,
+                    Probe::CallWithin(..) => from <= at && at < to,
+                    Probe::Contains(_) | Probe::Within(..) => false,
+                });
+            min(found, include)
         })
     }
 }
@@ -604,14 +694,21 @@ fn read_region_bytes<'b>(
         .map(|(start, end)| {
             let mut bytes = vec![0; end - start];
             handle.read_at_exact(&mut bytes, start)?;
-            let masks = rust_opaque.then(|| rust_masks(&bytes));
-            Ok(Region {
-                start,
-                bytes,
-                masks,
-            })
+            Ok((start, bytes))
         })
         .collect::<Result<Vec<_>>>()?;
+    let regions = if rust_opaque {
+        rust_regions(regions)
+    } else {
+        regions
+            .into_iter()
+            .map(|(start, bytes)| Region {
+                start,
+                bytes,
+                masks: None,
+            })
+            .collect()
+    };
     Ok(DocumentRegions {
         vid,
         unread: false,
@@ -1201,18 +1298,23 @@ mod tests {
 
     /// One opaque Rust region spanning `text`.
     fn opaque(text: &str) -> DocumentRegions {
-        let bytes = text.as_bytes().to_vec();
+        regions(&[(0, text)])
+    }
+
+    /// A Rust document's opaque regions, each at its start.
+    fn regions(regions: &[(usize, &str)]) -> DocumentRegions {
         DocumentRegions {
             vid: 0,
             unread: false,
             path: "src/a.rs".into(),
             language: "rust".into(),
             rust_opaque: true,
-            regions: vec![Region {
-                start: 0,
-                masks: Some(rust_masks(&bytes)),
-                bytes,
-            }],
+            regions: rust_regions(
+                regions
+                    .iter()
+                    .map(|(start, text)| (*start, text.as_bytes().to_vec()))
+                    .collect(),
+            ),
         }
     }
 
@@ -1226,11 +1328,13 @@ mod tests {
         assert_eq!(call(format, "source_at"), None);
         assert_eq!(call(format, "name"), None);
         assert_eq!(call(format, "prior"), None);
-        // A whole opaque invocation whose argument is a string.
+        // A whole opaque invocation whose argument is a string. (`include!` itself is the
+        // exception: it compiles the file, so it could hold any call; see below.)
         assert_eq!(
-            call(r#"include!("build/extractor_inputs.rs")"#, "build"),
+            call(r#"include_str!("build/extractor_inputs.rs")"#, "build"),
             None
         );
+        assert_eq!(call(r#"env!("build")"#, "build"), None);
         assert_eq!(call(r#""driver: build scripts: {error}""#, "error"), None);
         assert_eq!(call(r#""driver: build scripts: {error}""#, "build"), None);
         let json = r#"json!({"displayName":"open_for_tests","kind":"function"})"#;
@@ -1314,7 +1418,7 @@ mod tests {
         assert_eq!(reference(r#""\q LIMIT""#, "LIMIT"), Some(4));
         // Text, comments and character literals hold no reference.
         assert_eq!(
-            reference(r#"include!("build/extractor_inputs.rs")"#, "build"),
+            reference(r#"include_str!("build/extractor_inputs.rs")"#, "build"),
             None
         );
         assert_eq!(
@@ -1324,6 +1428,70 @@ mod tests {
         assert_eq!(reference("m!(/* {LIMIT} */ 1)", "LIMIT"), None);
         assert_eq!(reference("m!(// {LIMIT}\n1)", "LIMIT"), None);
         assert_eq!(reference("m!(LIMIT)", "LIMIT"), Some(3));
+    }
+
+    /// #1738: `include!` compiles another file in place, so a region that invokes it could
+    /// hold any call or reference, whatever its literal says. `include_str!` and
+    /// `include_bytes!` bring in data.
+    #[test]
+    fn an_include_could_hold_any_site() {
+        for (text, at) in [
+            (r#"include!("generated.inc")"#, 0),
+            (r#"m![1, ::core::include!("generated.inc")]"#, 14),
+            (r#"m![std :: include ! ("generated.inc")]"#, 10),
+            (r#"m![r#include!("generated.inc")]"#, 5),
+            ("m![/* c */ include /* c */ ! (\"generated.inc\")]", 11),
+        ] {
+            let document = opaque(text);
+            assert_eq!(document.first(Probe::Name("target")), Some(at), "{text}");
+            assert_eq!(
+                document.first(Probe::Reference("target")),
+                Some(at),
+                "{text}"
+            );
+            assert_eq!(
+                document.first(Probe::CallWithin(0, text.len())),
+                Some(at),
+                "{text}"
+            );
+            // Outside the declaration's range, it holds none of its calls.
+            assert_eq!(document.first(Probe::CallWithin(0, at)), None, "{text}");
+        }
+        for text in [
+            r#"m!(include_str!("target.rs"), include_bytes!("target.rs"))"#,
+            r#"m!("include!(\"target.rs\")") // include!("x")"#,
+            r#"m!(included!("target.inc"), include)"#,
+        ] {
+            assert_eq!(opaque(text).first(Probe::Name("target")), None, "{text}");
+        }
+    }
+
+    /// #1738: `${concat(…)}` and `concat_idents!` build identifiers from literals, so a
+    /// document whose regions use either keeps every literal as code, in all its regions.
+    #[test]
+    fn a_document_that_concatenates_identifiers_keeps_its_literals() {
+        let invocation = r#"invoke!("target")"#;
+        assert_eq!(opaque(invocation).first(Probe::Name("target")), None);
+        for definition in [
+            r#"macro_rules! invoke { ($name:literal) => { ${concat("", $name)}() }; }"#,
+            "macro_rules! invoke { ($name:ident) => { $ { concat ($name, _x) }() }; }",
+            "m!(concat_idents!(a, b))",
+        ] {
+            let document = regions(&[(0, definition), (200, invocation)]);
+            assert_eq!(
+                document.first(Probe::Name("target")),
+                Some(209),
+                "{definition}"
+            );
+            assert_eq!(
+                document.first(Probe::Reference("target")),
+                Some(209),
+                "{definition}"
+            );
+        }
+        // Text that only mentions it does not count.
+        let document = regions(&[(0, r#"m!("${concat(x)}", concat(1))"#), (200, invocation)]);
+        assert_eq!(document.first(Probe::Name("target")), None);
     }
 
     /// #1738: wherever the scan cannot be sure of a token boundary it stops, and the rest of

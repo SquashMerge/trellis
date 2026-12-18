@@ -1371,3 +1371,32 @@ fn a_hidden_call_beside_tricky_tokens_or_a_user_format_stays_a_gap() {
         );
     }
 }
+
+/// #1738: `include!` compiles another file in place, so its invocation could hold any call
+/// whatever its path says. A call brought in from a fragment the index does not measure
+/// leaves the answer partial.
+#[test]
+fn an_included_fragment_could_hold_a_call() {
+    for path in ["target.inc", "generated.inc"] {
+        let lib = format!(
+            "pub fn target() -> i32 {{ 1 }}\npub fn caller() -> i32 {{ include!(\"{path}\") }}\n"
+        );
+        let fragment = format!("src/{path}");
+        let fixture = PublishedFixture::new(
+            &[
+                ("src/lib.rs", lib.as_str()),
+                (fragment.as_str(), "target()\n"),
+            ],
+            &[],
+        );
+        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["status"], "partial", "{path} {page}");
+        assert_eq!(completeness["gapDocuments"], 1, "{path} {page}");
+        assert_eq!(
+            completeness["gaps"],
+            json!([{"path":"src/lib.rs","line":2}]),
+            "{path} {page}"
+        );
+    }
+}

@@ -25,6 +25,20 @@ or a run of whole tokens, so it starts at a token.
   never hold a call. Measured as Rust, a literal is a literal, and a declarative macro
   cannot turn one into an identifier. A procedural macro can, for example serde's
   `default = "path"`; that is the answer's stated `procMacros` limit.
+- **Two constructs make code from a literal**, so they are exceptions:
+  - **`include!`**, by any path (`include!`, `std::include!`, `::core::include!`), compiles
+    another file's text in place. Its literal is a path, so no name test can see the calls it
+    brings in. A region that invokes it could hold any call or reference, as a whole-record
+    probe does, wherever the name test would look. `include_str!` and `include_bytes!` bring
+    in data, not code, and stay literals.
+  - **`${concat(…)}` and `concat_idents!`** (both unstable) build identifiers from literals
+    and other tokens. A document whose opaque regions use either keeps every literal in all
+    its regions as code.
+
+  **Known limit:** a user macro defined in *another* document that forwards a literal to
+  `include!`, or concatenates it into an identifier, is not seen. The invoking region's
+  literals are skipped as usual. Closing this needs macro resolution across documents, which
+  the reader does not have.
 - **Everything else is code.** That includes the name of a `name = value` format argument:
   the extractor recognizes `format!` and its kin by path, so a bare `format!` may be a user
   `macro_rules!` that calls the name.
@@ -66,5 +80,9 @@ went from 901 gap documents to 302: `mcp/events.rs::error` 224 → 25, `scip_voc
 295 → 155, `producer_profiles.rs::Target::name` 271 → 92, `Store::status` 82 → 24, and
 `EvidenceResponse::source_at` 2 → 1, which drops the `tests/daemon/cli.rs` format capture.
 The documents that remain hold the name in real code inside `json!`, `matches!` or user
-macros (#1739). `toolVersion` is unchanged: no input, output shape or catalog text changes,
+macros (#1739). These figures were taken before the `include!` exception. That exception
+adds back, to every name answer in scope, each document that invokes `include!`: on this
+repository, `build.rs`, `src/extractor_inputs_tests.rs`, `src/semantic_join_inputs_tests.rs`
+and one fixture. So the issue's `include!("build/extractor_inputs.rs")` sample stays a gap,
+correctly: the included file is compiled in place. `toolVersion` is unchanged: no input, output shape or catalog text changes,
 only which documents an answer counts and names.
