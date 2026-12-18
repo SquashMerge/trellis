@@ -7,9 +7,11 @@
   [below](#owner-rulings-on-this-design-2026-12-1617).
 - trellisbot's review of `30710d78`, which found two gaps: invocations with no callee name
   (A1, C5), and the size of completed handoff requests (D4).
+- Prime's review of `fea9b24c`, which found that D4 treated identity selectors as droppable
+  scope.
 
 **Slices in flight (2026-12-18).**
-- Slice 1, reference paging, is #1737, which is qualifying.
+- Slice 1, reference paging, landed in #1737.
 - Slice 2, the driver pass, is #1731. Its harness v4 landed on main separately in #1732.
 - #1731's source review refined A1's ownership and statuses, as recorded below.
 
@@ -771,14 +773,17 @@ and references for its retained subjects. It then adds
 `data.producerHandoff: {tool, arguments, broadened, subjects, restartFromNode}`.
 
 - **`tool`** is the standalone tool for the graph's direction.
-- **`arguments`** are the arguments every subject shares: `segment: "producer"`, the
-  answer's `expectedBasis`, and the scope arguments. Only arguments that the standalone tool
-  admits are copied. The shared object is not a request on its own: standalone lists need
-  exactly one of `symbolId` and `lookupKey`, and the client adds `symbolId`. So validation
-  and sizing apply to completed requests, under **Completed requests** below.
-- **`broadened`** names each graph filter the standalone tool cannot express. Today those
-  are `app` and `includeTests`. Rows outside the graph's scope can then appear in the
-  handoff's pages.
+- **`arguments`** are the arguments every subject shares: `schemaVersion`,
+  `segment: "producer"`, the answer's `expectedBasis`, and the graph's `workspace` and
+  `semanticProducerId` when it named them. Only arguments that the standalone tool admits are
+  copied. The shared object is not a request on its own: standalone lists need exactly one of
+  `symbolId` and `lookupKey`, and the client adds `symbolId`. So validation and sizing apply
+  to completed requests, under **Completed requests** below.
+- **`broadened`** names each graph filter the standalone tool cannot express, and only a
+  filter whose omission yields a superset of the same relation: the same checkout, the same
+  producer selection and the same subject. Today those are `app` and `includeTests`. Rows
+  outside the graph's scope can then appear in the handoff's pages. An identity selector is
+  never broadened (see **Protected arguments**).
 - **`subjects`** has one `{symbolId, offset, total}` entry for each retained subject that
   still has unemitted producer rows.
 - **`restartFromNode`** is the fallback for subjects that did not fit. It is described under
@@ -810,21 +815,40 @@ superset of what the graph read. Rows may then repeat, but are never skipped.
 Every retained subject is therefore reachable from any answer, even when every detailed
 entry was dropped.
 
+**Protected arguments.** Some copied arguments are identity, not scope, so the handoff
+never drops or changes them:
+- `workspace`. Omitting it selects the session's checkout, which is not a superset of an
+  explicit non-default checkout.
+- `semanticProducerId`. Omitting it switches to the per-language default producers, which
+  may select none, or a different producer (`select_producers`, `reference_producers`).
+- `expectedBasis`, `segment` and `schemaVersion`, and the completed `symbolId` and `offset`.
+
+Restarting at offset 0 cannot recover rows from another checkout or an unselected producer.
+So every handoff request keeps all of these exactly as the graph answered with them.
+
 **Completed requests.** D2's wire-size rule applies to every request the handoff asks the
 client to send.
-- *What is checked:* the full `tools/call` frame that the shared arguments complete. That is
-  the arguments plus `symbolId`, plus `offset` at worst-case digits.
+- *What is checked:* the full JSON-RPC frame of each completed request:
+  `{"jsonrpc":"2.0","id":…,"method":"tools/call","params":{"name":…,"arguments":…}}`.
+  Its arguments are the shared ones plus `symbolId`, plus `offset` at worst-case digits. Its
+  `id` is at the request-ID bound, a 256-byte compact string token (`src/mcp/wire.rs`).
 - *Which requests:* one for each `subjects` entry, and one for each returned node at or after
-  `restartFromNode` at offset 0. The node with the longest ID bounds the restart requests.
+  `restartFromNode` at offset 0. Symbol IDs have one fixed length, so a single worst-case
+  frame bounds them all.
 - *How:* each completed frame is checked with `tools::validate` and must fit `REQUEST_BYTES`.
-  Fitting the graph request is not enough, because the handoff adds a node ID and a basis pin
-  even when the original request used a short lookup key and no pin.
-- *If a completed request does not fit:* the graph drops copied scope arguments, in a fixed
-  order, until every completed request fits, and names each dropped one in `broadened`. The
-  stream for that subject then starts at offset 0, as for any broadened scope.
-- *Why that always works:* the minimal request (`segment`, `expectedBasis`, `symbolId` and
-  `offset`, with the longest symbol ID and basis) is a constant far below `REQUEST_BYTES`, and
-  a unit test pins that bound. So a required continuation is never omitted for its size.
+  Fitting the graph request is not enough. The handoff adds a node ID and a basis pin even
+  when the original request used a short lookup key and no pin. A non-default `workspace`
+  can be up to 4,096 bytes before JSON escaping.
+- *Cannot fit with the same identity:* if the worst-case frame exceeds `REQUEST_BYTES`, the
+  answer carries `data.producerHandoff: {tool, unavailable: "requestTooLarge"}` with no
+  `arguments`, `subjects` or `restartFromNode`. Nothing is dropped and nothing is broadened
+  to make it fit.
+  - This is a typed, fail-closed outcome. The producer sample still reports its totals and
+    `omitted` counts, so the rows the answer did not emit are known to be missing.
+  - They cannot be continued from this answer. The client can ask the standalone tool for a
+    subject itself, with a shorter request ID.
+  - The outcome is reserved with the header (it is no larger than the header), so it always
+    fits.
 
 **Stability.** Each continuation is a standalone read of one named subject at a pinned
 basis. It does not depend on what any graph attempt expanded, retained or cut.
@@ -839,10 +863,18 @@ graphs.
 - A byte-full graph, where every detailed handoff entry would otherwise be dropped, still
   drains every retained subject through `restartFromNode`.
 - A scope mismatch is reported in `broadened` and starts at offset 0.
-- A near-cap request: a graph request near `REQUEST_BYTES`, with a short lookup key, no
-  basis pin and long scope arguments. Every completed subject request and restart request is
-  validated and fits, with dropped scope arguments named in `broadened`. This sits beside the
-  byte-full response fixture.
+- A near-cap request: a graph request near `REQUEST_BYTES`, with a short lookup key and no
+  basis pin. Every completed subject request and restart request is validated and fits as a
+  full wire frame, with the request ID at its bound. This sits beside the byte-full response
+  fixture.
+- A non-default workspace near the cap, with the frames measured as Prime measured them:
+  - The case: a 2,705-byte absolute path, with components of at most 250 bytes and JSON
+    escapes. The graph frame is 16,381 bytes; its completed offset-0 request is 16,550
+    bytes, and 16,513 without the producer.
+  - Required result: the handoff is `unavailable: "requestTooLarge"`. `workspace` and
+    `semanticProducerId` are never dropped, and `broadened` does not change.
+- A `broadened` schema test: the closed list admits exactly the superset filters (`app`,
+  `includeTests`) and never an identity selector.
 
 ### D5. Catalog, versions and activation
 
@@ -853,7 +885,8 @@ graphs.
   and compact form. Both tools add `data.producerCalls`.
 - **`ReferenceItem`** adds `use`, and optional `expansion` and `targetMember`.
 - **`ReferenceProof`** adds the C3 variants.
-- **The graph** adds `producerHandoff`.
+- **The graph** adds `producerHandoff`. It is either the handoff, or `{tool, unavailable}`
+  with `unavailable: "requestTooLarge"` (D4).
 - **Explore** takes the same DTOs.
 
 The ordinary frame limits stay. Every landing that affects a schema runs two checks: the
