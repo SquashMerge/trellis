@@ -18,16 +18,21 @@ scip-java column is therefore:
 in UTF-16 code units otherwise. That equals the UTF-16 column only while every tab before
 an endpoint is a leading tab of a line indented like the start line. An endpoint on a
 more deeply indented continuation line lands 7 columns per extra tab past its true place,
-usually past the end of its line, and a tab after a line's indentation shifts every later
-column.
+usually past the end of its line. One on a shallower line lands short of it, and its encoded
+column can be negative: a method indented two tabs and closed at the start of an unindented
+line ends at encoded column −13. A tab after a line's indentation shifts every later column.
 
 The decoder reads every primary and enclosing range of a `scip-java` artifact (declared
 UTF-16) in these columns, and converts each endpoint to its UTF-16 column on that line
-before any other check. The conversion is exact and is the identity on a line without
-tabs. A column that falls inside a tab's expansion names no source position and rejects
-the artifact (`range column inside a tab`). Every converted position is then checked
-exactly as before. A negative coordinate or a line past the source is left unconverted,
-and is rejected as before. Other producers' columns are not affected.
+before any other check. The conversion is exact. It reads the encoded column as signed: it
+adds the start line's compensation first, then maps the javac column on the endpoint's own
+line. It is the identity only when the start line has no leading tab and the endpoint's line
+has no tab before the endpoint; a tabless end line still receives the start line's
+compensation. A column that falls inside a tab's expansion names no source position and
+rejects the artifact (`range column inside a tab`). Every recovered position is then
+checked exactly as before, so a column still negative once decoded, or out of its line,
+rejects the artifact. A line past the source is left unconverted and rejected as before.
+Other producers' columns are not affected, and a negative column of theirs still rejects.
 
 The conversion is monotonic along a line, so the reversed and empty checks of #652 give the
 same answer on raw and converted coordinates.
@@ -79,8 +84,13 @@ precedence of `.diagnostic` becomes: `unsupported_native_gap`, then `occurrence_
 `unmeasurable_internal_target`.
 
 Which occurrences are skipped is a function of the authenticated artifact bytes and source
-alone, so staging, the in-memory join and stored-original rejoin agree. The opt-in
-`TRELLIS_INDEX_DIAGNOSTICS=1` stderr names each such document, its number of skipped
-occurrences and the first one's ordinal. The request row and its closed-set reason (#445)
+alone, so staging, the in-memory join and stored-original rejoin agree. In a document over
+a per-document cap, the decoder finds the Lombok candidates in one more walk of the wire
+document. That walk keeps only the type definitions and the marked symbols, and charges
+them, with the unit's bytes, to the batch live budget (`unit_expansion_bytes`). Over it, the
+batch fails typed (`limit_exceeded: unit expansion`), like the other unit-expansion bounds.
+The opt-in `TRELLIS_INDEX_DIAGNOSTICS=1` stderr names each such document, its number of
+skipped occurrences and the first one's ordinal among the document's occurrences in the
+artifact. For a capped document it reports them as the decoder walks the uncut document. The request row and its closed-set reason (#445)
 are unchanged. The index schema goes to version 56, because `semantic_raw_documents.capped`
 now admits 4. As derived state, an older index is recreated.

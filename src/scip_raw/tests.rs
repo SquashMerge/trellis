@@ -2627,3 +2627,110 @@ fn lombok_synthesized_overrun_skips_under_the_other_caps() {
     assert!(claims_of(&excluded, LOMBOK_PATH).is_empty());
     assert_eq!(claims_of(&excluded, "src/main/java/Q.java").len(), 2);
 }
+
+/// A packed range of signed `int32` values, as protobuf encodes them.
+fn signed_range(values: &[i32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| var(i64::from(*value) as u64 as usize))
+        .collect()
+}
+const SHALLOWER_JAVA: &[u8] = b"class A {\n\t\tvoid f() {\n}\n}\n";
+/// `f` indented two tabs and closed on an unindented line. javac's range for the method is
+/// `[1,16,2,1]` in tab-expanded columns; scip-java subtracts the start line's 14 from both
+/// ends, so the valid encoded end column is negative.
+fn shallower_java(enclosing_end: i32) -> Vec<u8> {
+    java_doc(
+        "src/main/java/A.java",
+        &[
+            java_occ(&[0, 6, 7], None, "scip-java maven . . A#", 1),
+            java_occ(&[0, 6, 7], None, "scip-java maven . . A#", 0),
+            java_occ(
+                &[1, 7, 8],
+                Some(message(7, &signed_range(&[1, 2, 2, enclosing_end]))),
+                "scip-java maven . . A#f().",
+                1,
+            ),
+        ],
+    )
+}
+
+/// A range ending on a shallower line has a negative encoded column. It decodes to its source
+/// column on the normal and the capped path; a column still negative once decoded, or the same
+/// range from another producer, rejects as a negative range component.
+#[test]
+fn scip_java_negative_encoded_column_decodes_on_a_shallower_line() {
+    let source = [("src/main/java/A.java", SHALLOWER_JAVA)];
+    let capped = BatchLimits {
+        document_occurrences: 2,
+        ..BatchLimits::PRODUCTION
+    };
+    for limits in [&BatchLimits::PRODUCTION, &capped] {
+        let inventory = decode_java("scip-java", &shallower_java(-13), &source, limits).unwrap();
+        let raw = occurrence_claim(&inventory, "scip-java maven . . A#f().").unwrap();
+        assert_eq!(captured_range(&raw["range"]), [1, 7, 1, 8]);
+        assert_eq!(captured_range(&raw["enclosingRange"]), [1, 2, 2, 1]);
+    }
+    assert_eq!(
+        decode_java("scip-java", &shallower_java(-13), &source, &capped)
+            .unwrap()
+            .capped_documents
+            .values()
+            .collect::<Vec<_>>(),
+        [&DocumentCap::Occurrences]
+    );
+    for (producer, end) in [("scip-java", -15), ("scip-test", -13)] {
+        assert_eq!(
+            decode_java(
+                producer,
+                &shallower_java(end),
+                &source,
+                &BatchLimits::PRODUCTION
+            )
+            .unwrap_err(),
+            ScipCaptureError::InvalidArtifact("range components".into()),
+            "{producer} {end}"
+        );
+    }
+}
+
+/// The capped scan for Lombok candidates keeps only type definitions and marked symbols, and
+/// charges them to the batch live budget: an over-cap document of many type definitions fails
+/// typed once it holds a marker, where the same document without one imports.
+#[test]
+fn capped_lombok_scan_is_charged_to_the_live_budget() {
+    let types = 3000;
+    let document = |signature: &str| {
+        let mut fields: Vec<Vec<u8>> = (0..types)
+            .map(|at| java_occ(&[0, 6, 7], None, &format!("scip-java maven . . T{at}#"), 1))
+            .collect();
+        fields.push(java_info("scip-java maven . . T0#get().", signature));
+        java_doc("src/main/java/T.java", &fields)
+    };
+    let source = [("src/main/java/T.java", b"class T {}\n" as &[u8])];
+    let limits = BatchLimits {
+        document_symbols: 0,
+        unit_expansion_bytes: 256 * 1024,
+        ..BatchLimits::PRODUCTION
+    };
+    let unmarked = decode_java("scip-java", &document("public int get()"), &source, &limits)
+        .expect("the same document without a marker fits the budget");
+    assert_eq!(
+        unmarked.capped_documents.values().collect::<Vec<_>>(),
+        [&DocumentCap::Document]
+    );
+    assert_eq!(
+        decode_java("scip-java", &document(GETTER_SIGNATURE), &source, &limits).unwrap_err(),
+        ScipCaptureError::LimitExceeded("unit expansion".into())
+    );
+    decode_java(
+        "scip-java",
+        &document(GETTER_SIGNATURE),
+        &source,
+        &BatchLimits {
+            document_symbols: 0,
+            ..BatchLimits::PRODUCTION
+        },
+    )
+    .expect("the production budget holds it");
+}

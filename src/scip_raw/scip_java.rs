@@ -26,6 +26,8 @@ pub(super) const ENCODING: u8 = 2;
 /// The annotation Lombok puts on every member it generates, as scip-java prints it in the
 /// member's signature.
 const LOMBOK_MARKER: &str = "@SuppressWarnings(\"all\")";
+/// A signature that is only Lombok's marker, for a symbol already found marked.
+pub(super) const MARKED: &str = LOMBOK_MARKER;
 /// javac's tab stop (`Position.LineTabMapImpl`), and what scip-java subtracts per leading tab.
 const TAB: i64 = 8;
 
@@ -106,8 +108,11 @@ impl<'t> JavaColumns<'t> {
     }
 
     /// Rewrites every column of the occurrence's primary and enclosing ranges from scip-java's
-    /// columns to UTF-16 columns. A negative coordinate, or a line beyond the source, is left
-    /// for the position checks to reject; a column inside a tab's expansion rejects here.
+    /// columns to UTF-16 columns. A column is signed: the start line's tab compensation can
+    /// make a valid encoded column negative (a range ending on a shallower line), so it is
+    /// decoded first and the recovered column checked after, by the position checks. A line
+    /// beyond the source is left for those checks to reject; a column inside a tab's
+    /// expansion rejects here.
     pub(super) fn decode(&mut self, o: &mut types::Occurrence) -> Result<(), ScipCaptureError> {
         match o.range.as_mut_slice() {
             [line, start, end] => {
@@ -197,9 +202,6 @@ impl<'t> JavaColumns<'t> {
             return Ok(());
         };
         for (line, column) in endpoints {
-            if *column < 0 {
-                continue;
-            }
             let Some(line) = self.line(line) else {
                 continue;
             };
@@ -244,7 +246,8 @@ impl<'t> JavaColumns<'t> {
 }
 
 /// The UTF-16 column at javac column `target` of a line with these tabs, or `None` inside a
-/// tab's expansion. Past the line's end the columns run on one to one, so an overrun stays one.
+/// tab's expansion. Past the line's end the columns run on one to one, so an overrun stays one;
+/// a negative `target` stays negative, for the position checks to reject.
 fn utf16_column(tabs: &[(i64, i64)], target: i64) -> Option<i64> {
     let after = |javac: i64| (javac / TAB + 1) * TAB;
     let passed = tabs.partition_point(|(_, javac)| after(*javac) <= target);
@@ -264,7 +267,7 @@ pub(super) fn candidates<'a>(
     described: impl Iterator<Item = (&'a str, &'a str)>,
 ) -> BTreeSet<String> {
     let mut marked = described
-        .filter(|(_, signature)| signature.lines().any(|line| line == LOMBOK_MARKER))
+        .filter(|(_, signature)| marked(signature))
         .map(|(symbol, _)| symbol)
         .peekable();
     if marked.peek().is_none() {
@@ -311,17 +314,27 @@ pub(super) fn document_candidates(d: &types::Document) -> BTreeSet<String> {
 }
 
 /// Opt-in (`TRELLIS_INDEX_DIAGNOSTICS=1`), best-effort: names the document whose synthesized
-/// definitions were skipped, how many, and the first one's ordinal. The request row never
-/// carries it (#445).
-pub(super) fn report_skipped(language: &str, path: &str, skipped: &[usize]) {
-    if let Some(first) = skipped.first()
+/// definitions were skipped, how many, and the first one's ordinal among the document's
+/// occurrences as the artifact holds them. The request row never carries it (#445).
+pub(super) fn report_skipped(language: &str, path: &str, skipped: usize, first: Option<usize>) {
+    if let Some(first) = first
         && std::env::var("TRELLIS_INDEX_DIAGNOSTICS").as_deref() == Ok("1")
     {
         use std::io::Write as _;
         let _ = writeln!(
             std::io::stderr(),
-            "index-phase semantic_synthesized_range language={language} path={path:?} skipped={} first_occurrence={first}",
-            skipped.len()
+            "index-phase semantic_synthesized_range language={language} path={path:?} skipped={skipped} first_occurrence={first}"
         );
     }
+}
+
+/// Whether a type definition's symbol can own a Lombok-generated member: a global symbol whose
+/// last descriptor is a type. A cheap textual filter, before [`candidates`] parses it.
+pub(super) fn may_own(symbol: &str) -> bool {
+    !symbol.starts_with("local ") && symbol.ends_with('#')
+}
+
+/// Whether a signature carries Lombok's marker line.
+pub(super) fn marked(signature: &str) -> bool {
+    signature.lines().any(|line| line == LOMBOK_MARKER)
 }

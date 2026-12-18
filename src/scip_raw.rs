@@ -1546,8 +1546,15 @@ fn entry_within_budget(
     Ok(())
 }
 
+/// Live bytes charged for one string the capped scan retains: its bytes, its allocation
+/// header, and its copies in [`scip_java::candidates`]'s sets.
+const RETAINED_STRING_OVERHEAD: usize = 64;
+
 /// The possibly Lombok-generated symbols of a capped document's wire bytes (#1753), read
-/// within the same per-entry bounds as the document's other walks.
+/// within the same per-entry bounds as the document's other walks. It retains only the type
+/// definitions and the marked symbols, and charges each against the batch live budget
+/// (`unit_expansion_bytes`, with the unit's own bytes), so an over-cap document can't make
+/// it hold more than the budget allows.
 fn capped_candidates(
     bytes: &[u8],
     limits: &BatchLimits,
@@ -1558,6 +1565,14 @@ fn capped_candidates(
         return Ok(BTreeSet::new());
     }
     let (mut definitions, mut described) = (Vec::new(), Vec::new());
+    let mut live = bytes.len() as u64;
+    let mut retain = |len: usize| -> Result<(), ScipCaptureError> {
+        live = live.saturating_add(2 * (len.saturating_add(RETAINED_STRING_OVERHEAD)) as u64);
+        if live > limits.unit_expansion_bytes {
+            return Err(limit("unit expansion"));
+        }
+        Ok(())
+    };
     let mut at = 0;
     let mut walked = 0usize;
     while at < bytes.len() {
@@ -1571,25 +1586,28 @@ fn capped_candidates(
             entry_within_budget(&bytes[payload.clone()], Node::Occurrence, limits, cancel)?;
             let o = types::Occurrence::parse_from_bytes(&bytes[payload])
                 .map_err(|_| invalid("protobuf parse"))?;
-            if o.symbol_roles & 1 != 0 {
+            if o.symbol_roles & 1 != 0 && scip_java::may_own(&o.symbol) {
+                retain(o.symbol.len())?;
                 definitions.push(o.symbol);
             }
         } else if number == 3 {
             entry_within_budget(&bytes[payload.clone()], Node::Symbol, limits, cancel)?;
             let s = types::SymbolInformation::parse_from_bytes(&bytes[payload])
                 .map_err(|_| invalid("protobuf parse"))?;
-            let signature = s
-                .signature_documentation
+            if s.signature_documentation
                 .as_ref()
-                .map_or(String::new(), |signature| signature.text.clone());
-            described.push((s.symbol, signature));
+                .is_some_and(|signature| scip_java::marked(&signature.text))
+            {
+                retain(s.symbol.len())?;
+                described.push(s.symbol);
+            }
         }
     }
     Ok(scip_java::candidates(
         definitions.iter().map(String::as_str),
         described
             .iter()
-            .map(|(symbol, signature)| (symbol.as_str(), signature.as_str())),
+            .map(|symbol| (symbol.as_str(), scip_java::MARKED)),
     ))
 }
 
@@ -1686,6 +1704,9 @@ fn cap_document(
         }
         _ => None,
     };
+    // Skipped synthesized definitions, as (count, first ordinal in the artifact's document).
+    let mut skipped = (0usize, None);
+    let mut walked_occurrences = 0usize;
     let mut positions = Vec::new();
     let mut unresolved_markers = Vec::new();
     let mut write = 0;
@@ -1709,7 +1730,10 @@ fn cap_document(
             occurrence(&o, &mut positions, lenient)?;
             if skip {
                 positions.remove(first + 1);
+                skipped.0 += 1;
+                skipped.1.get_or_insert(walked_occurrences);
             }
+            walked_occurrences += 1;
             if unresolved_module_marker(artifact, language, path, &o) {
                 unresolved_markers.push((positions[first], positions[first + 1]));
             }
@@ -1750,6 +1774,7 @@ fn cap_document(
         )?;
     }
     bytes.truncate(write);
+    scip_java::report_skipped(language, path, skipped.0, skipped.1);
     Ok(cap)
 }
 
@@ -2014,7 +2039,15 @@ impl<R: Read> ScipDecodeContinuation<R> {
         } else {
             Vec::new()
         };
-        scip_java::report_skipped(&source.language, &d.relative_path, &skipped);
+        // A capped document reported its skips, by the artifact's ordinals, as it was cut.
+        if cap.is_none() {
+            scip_java::report_skipped(
+                &source.language,
+                &d.relative_path,
+                skipped.len(),
+                skipped.first().copied(),
+            );
+        }
         let cap = cap.or((!skipped.is_empty()).then_some(DocumentCap::SynthesizedRange));
         sink.begin_document(&UnitDocument {
             path: &d.relative_path,
