@@ -422,7 +422,17 @@ fn architecture_incremental_seeded_mixed_edits() {
             format!("{target}pub fn added_{seed}() {{}}\n"),
         )
         .unwrap();
+        // #1681: the added declaration changes the Rust catalog; the projected documents are
+        // Dirty, and no clean source resolves differently, so the build stays incremental.
         let pin = fixture.native();
-        fixture.expect(pin, Expected::Full(FullReason::RustCatalogChanged));
+        fixture.expect(
+            pin,
+            Expected::Incremental {
+                dirty: &PROJECTED,
+                patched: &[],
+                native: &["src/target.rs"],
+                all_b: false,
+            },
+        );
     }
 }

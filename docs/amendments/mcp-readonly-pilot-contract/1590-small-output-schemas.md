@@ -31,6 +31,7 @@ unchanged.
     Where the full schema doesn't say (no `type`, `const`, `enum`, local `$ref`, `oneOf` or
     `anyOf` to read, or `prefixItems`), the field accepts any value.
     *Amended by [#1673: short descriptions, visible selectors and a flat `data` envelope](1673-short-descriptions.md): `data` is typed like the other named fields; its keys are no longer described (owner, 2026-12-13).*
+    *Amended by [#1698: `data`'s top-level keys and a full-detail Explore frame](1698-data-keys-and-full-detail-bound.md): `data`'s top-level keys are named again, except seventeen bookkeeping keys, each with a coarse type (an integer is a number) and nothing deeper (owner, 2026-12-14 and 2026-12-15).*
   - No `$defs`, `$ref`, `oneOf`, `anyOf`, `allOf`, `if`, `const`, `required` or
     `additionalProperties:false`. Every object is open.
 

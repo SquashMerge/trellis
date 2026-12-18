@@ -164,6 +164,7 @@ fn answer(calls: u64, padding: usize) -> GraphAnswer {
         requested,
         outcome,
         facts,
+        gaps: Default::default(),
     }
 }
 

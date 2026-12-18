@@ -282,110 +282,121 @@ impl DocumentRegions {
 }
 
 impl EvidenceResponse {
-    /// The unmeasured source of the selected document version `version_id`, whose selected
-    /// native tuple is `coverage` (already read and checked by the caller), or `None` when it
-    /// measured everything. Only the regions' own bytes are read.
+    /// [`unmeasured_regions`] over this response's snapshot.
     pub(crate) fn mcp_unmeasured_regions(
         &self,
         version_id: &str,
         coverage: &crate::native_records::Coverage,
     ) -> Result<Option<DocumentRegions>> {
-        if !coverage.selected || coverage.state == "complete" {
-            return Ok(None);
-        }
-        let (vid, length): (i64, i64) = self
-            .db
-            .prepare_cached("SELECT vid,byte_length FROM document_versions WHERE id=?1")?
-            .query_row([version_id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?
-            .ok_or_else(|| self.corrupt_evidence("store_unavailable: unmeasured version absent"))?;
-        let recorded = recorded_only(&coverage.state, coverage.diagnostic.as_deref());
-        let gaps = if recorded {
-            self.db
+        unmeasured_regions(&self.db, version_id, coverage)
+    }
+}
+
+/// The unmeasured source of the selected document version `version_id`, whose selected
+/// native tuple is `coverage` (already read and checked by the caller), or `None` when it
+/// measured everything. Only the regions' own bytes are read.
+pub(crate) fn unmeasured_regions(
+    db: &Connection,
+    version_id: &str,
+    coverage: &crate::native_records::Coverage,
+) -> Result<Option<DocumentRegions>> {
+    if !coverage.selected || coverage.state == "complete" {
+        return Ok(None);
+    }
+    let (vid, length): (i64, i64) = db
+        .prepare_cached("SELECT vid,byte_length FROM document_versions WHERE id=?1")?
+        .query_row([version_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .ok_or_else(|| SelectedIntegrity("store_unavailable: unmeasured version absent".into()))?;
+    let recorded = recorded_only(&coverage.state, coverage.diagnostic.as_deref());
+    let gaps = if recorded {
+        db
                 .prepare_cached(
                     "SELECT start_byte,end_byte FROM native_version_capability_gaps WHERE vid=?1 AND kind='callee' ORDER BY start_byte,end_byte",
                 )?
                 .query_map([vid], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
-        } else {
-            Vec::new()
-        };
-        let mut blob = None;
-        let mut regions = self.read_regions(
-            &mut blob,
-            vid,
-            usize::try_from(length)?,
-            &coverage.document_path,
-            &coverage.language,
-            recorded,
-            &gaps,
-        )?;
-        regions.unread = unread(coverage.diagnostic.as_deref());
-        Ok(Some(regions))
-    }
+    } else {
+        Vec::new()
+    };
+    let mut blob = None;
+    let mut regions = read_regions(
+        db,
+        &mut blob,
+        vid,
+        usize::try_from(length)?,
+        &coverage.document_path,
+        &coverage.language,
+        recorded,
+        &gaps,
+    )?;
+    regions.unread = unread(coverage.diagnostic.as_deref());
+    Ok(Some(regions))
+}
 
-    /// Read one document's regions through `blob`, reopened on its row: the regions' own bytes.
-    #[allow(clippy::too_many_arguments)]
-    fn read_regions<'b>(
-        &'b self,
-        blob: &mut Option<rusqlite::blob::Blob<'b>>,
-        vid: i64,
-        length: usize,
-        path: &str,
-        language: &str,
-        recorded: bool,
-        gaps: &[(i64, i64)],
-    ) -> Result<DocumentRegions> {
-        let ranges = ranges(recorded, length, gaps)?;
-        self.read_region_bytes(blob, vid, length, path, language, recorded, ranges)
-    }
+/// Read one document's regions through `blob`, reopened on its row: the regions' own bytes.
+#[allow(clippy::too_many_arguments)]
+fn read_regions<'b>(
+    db: &'b Connection,
+    blob: &mut Option<rusqlite::blob::Blob<'b>>,
+    vid: i64,
+    length: usize,
+    path: &str,
+    language: &str,
+    recorded: bool,
+    gaps: &[(i64, i64)],
+) -> Result<DocumentRegions> {
+    let ranges = ranges(recorded, length, gaps)?;
+    read_region_bytes(db, blob, vid, length, path, language, recorded, ranges)
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn read_region_bytes<'b>(
-        &'b self,
-        blob: &mut Option<rusqlite::blob::Blob<'b>>,
-        vid: i64,
-        length: usize,
-        path: &str,
-        language: &str,
-        recorded: bool,
-        ranges: Vec<(usize, usize)>,
-    ) -> Result<DocumentRegions> {
-        let handle = match blob {
-            Some(handle) => {
-                handle.reopen(vid)?;
-                handle
-            }
-            None => blob.insert(self.db.blob_open(
-                rusqlite::MAIN_DB,
-                "document_versions",
-                "source_bytes",
-                vid,
-                true,
-            )?),
-        };
-        ensure!(
-            handle.len() == length,
-            SelectedIntegrity("store_unavailable: unmeasured source length".into())
-        );
-        let regions = ranges
-            .into_iter()
-            .map(|(start, end)| {
-                let mut bytes = vec![0; end - start];
-                handle.read_at_exact(&mut bytes, start)?;
-                Ok((start, bytes))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(DocumentRegions {
+#[allow(clippy::too_many_arguments)]
+fn read_region_bytes<'b>(
+    db: &'b Connection,
+    blob: &mut Option<rusqlite::blob::Blob<'b>>,
+    vid: i64,
+    length: usize,
+    path: &str,
+    language: &str,
+    recorded: bool,
+    ranges: Vec<(usize, usize)>,
+) -> Result<DocumentRegions> {
+    let handle = match blob {
+        Some(handle) => {
+            handle.reopen(vid)?;
+            handle
+        }
+        None => blob.insert(db.blob_open(
+            rusqlite::MAIN_DB,
+            "document_versions",
+            "source_bytes",
             vid,
-            unread: false,
-            path: path.to_owned(),
-            language: language.to_owned(),
-            rust_opaque: language == "rust" && recorded,
-            regions,
+            true,
+        )?),
+    };
+    ensure!(
+        handle.len() == length,
+        SelectedIntegrity("store_unavailable: unmeasured source length".into())
+    );
+    let regions = ranges
+        .into_iter()
+        .map(|(start, end)| {
+            let mut bytes = vec![0; end - start];
+            handle.read_at_exact(&mut bytes, start)?;
+            Ok((start, bytes))
         })
-    }
+        .collect::<Result<Vec<_>>>()?;
+    Ok(DocumentRegions {
+        vid,
+        unread: false,
+        path: path.to_owned(),
+        language: language.to_owned(),
+        rust_opaque: language == "rust" && recorded,
+        regions,
+    })
+}
 
+impl EvidenceResponse {
     /// Add `document` to `unmeasured` when `probe` could match its unmeasured source. Only a
     /// sampled document's line is counted, from its leading bytes.
     pub(crate) fn mcp_probe_unmeasured(
@@ -397,38 +408,14 @@ impl EvidenceResponse {
         self.mcp_probe_any(document, &[probe], unmeasured)
     }
 
-    /// Add `document` once when any of `probes` could match, at the earliest such place.
+    /// [`probe_any`] over this response's snapshot.
     pub(crate) fn mcp_probe_any(
         &self,
         document: &DocumentRegions,
         probes: &[Probe<'_>],
         unmeasured: &mut Unmeasured,
     ) -> Result<()> {
-        let Some(at) = probes
-            .iter()
-            .filter_map(|probe| document.first(*probe))
-            .min()
-        else {
-            return Ok(());
-        };
-        unmeasured.documents += 1;
-        if unmeasured.samples.len() < SAMPLES {
-            let blob = self.db.blob_open(
-                rusqlite::MAIN_DB,
-                "document_versions",
-                "source_bytes",
-                document.vid,
-                true,
-            )?;
-            let mut prefix = vec![0; at];
-            blob.read_at_exact(&mut prefix, 0)?;
-            let lines = prefix.iter().filter(|&&byte| byte == b'\n').count();
-            unmeasured.samples.push(UnmeasuredPlace {
-                path: document.path.clone(),
-                line: u64::try_from(lines)? + 1,
-            });
-        }
-        Ok(())
+        probe_any(&self.db, document, probes, unmeasured)
     }
 
     /// Probe one document version's unmeasured source, read for this probe alone.
@@ -527,7 +514,8 @@ impl EvidenceResponse {
             check()?;
             let mut document_gaps = gaps.remove(&vid).unwrap_or_default();
             document_gaps.sort_unstable();
-            let mut regions = self.read_regions(
+            let mut regions = read_regions(
+                &self.db,
                 &mut blob,
                 vid,
                 length,
@@ -690,7 +678,8 @@ impl EvidenceResponse {
             } else {
                 ranges(recorded, length, &gaps)?
             };
-            let mut document = self.read_region_bytes(
+            let mut document = read_region_bytes(
+                &self.db,
                 &mut blob,
                 vid,
                 length,
@@ -906,6 +895,73 @@ impl EvidenceResponse {
     }
 }
 
+/// Add `document` once when any of `probes` could match, at the earliest such place.
+pub(crate) fn probe_any(
+    db: &Connection,
+    document: &DocumentRegions,
+    probes: &[Probe<'_>],
+    unmeasured: &mut Unmeasured,
+) -> Result<()> {
+    let Some(at) = probes
+        .iter()
+        .filter_map(|probe| document.first(*probe))
+        .min()
+    else {
+        return Ok(());
+    };
+    unmeasured.documents += 1;
+    if unmeasured.samples.len() < SAMPLES {
+        let blob = db.blob_open(
+            rusqlite::MAIN_DB,
+            "document_versions",
+            "source_bytes",
+            document.vid,
+            true,
+        )?;
+        let mut prefix = vec![0; at];
+        blob.read_at_exact(&mut prefix, 0)?;
+        let lines = prefix.iter().filter(|&&byte| byte == b'\n').count();
+        unmeasured.samples.push(UnmeasuredPlace {
+            path: document.path.clone(),
+            line: u64::try_from(lines)? + 1,
+        });
+    }
+    Ok(())
+}
+
+/// #1687: the documents whose unmeasured source could hold a call inside one of
+/// `declarations`, probed in their own ranges. A call graph's callee mode probes its expanded
+/// nodes; a Sequence view probes the bodies it searched.
+pub(crate) fn callee_gaps<'d>(
+    db: &Connection,
+    selected: &ReadRevision,
+    declarations: impl IntoIterator<Item = &'d crate::native_records::Declaration>,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Unmeasured> {
+    let mut by_document: BTreeMap<_, Vec<Probe<'_>>> = BTreeMap::new();
+    for declaration in declarations {
+        by_document
+            .entry((*declaration.document).clone())
+            .or_default()
+            .push(Probe::CallWithin(
+                declaration.range.start,
+                declaration.range.end,
+            ));
+    }
+    let mut unmeasured = Unmeasured::default();
+    for (key, probes) in by_document {
+        check()?;
+        let scope = v8_native_scope_for(db, &key, selected)?.ok_or_else(|| {
+            SelectedIntegrity("store_unavailable: graph node scope absent".into())
+        })?;
+        let coverage = read_native_coverage_v8(db, &scope)?;
+        if let Some(document) = unmeasured_regions(db, &scope.version_id, &coverage)? {
+            probe_any(db, &document, &probes, &mut unmeasured)?;
+        }
+    }
+    Ok(unmeasured)
+}
+
 impl EvidenceResponse {
     /// #1674: the documents whose unmeasured source could hold a site of a node the graph
     /// expanded: the nodes whose relation it searched below the requested depth (#1701), never
@@ -930,29 +986,7 @@ impl EvidenceResponse {
         let mut unmeasured = Unmeasured::default();
         match result.request.direction {
             GraphDirection::Callees => {
-                let mut by_document: BTreeMap<_, Vec<Probe<'_>>> = BTreeMap::new();
-                for declaration in expanded {
-                    by_document
-                        .entry((*declaration.document).clone())
-                        .or_default()
-                        .push(Probe::CallWithin(
-                            declaration.range.start,
-                            declaration.range.end,
-                        ));
-                }
-                for (key, probes) in by_document {
-                    check()?;
-                    let scope =
-                        v8_native_scope_for(&self.db, &key, &selected)?.ok_or_else(|| {
-                            self.corrupt_evidence("store_unavailable: graph node scope absent")
-                        })?;
-                    let coverage = read_native_coverage_v8(&self.db, &scope)?;
-                    if let Some(document) =
-                        self.mcp_unmeasured_regions(&scope.version_id, &coverage)?
-                    {
-                        self.mcp_probe_any(&document, &probes, &mut unmeasured)?;
-                    }
-                }
+                unmeasured = callee_gaps(&self.db, &selected, expanded, check)?;
             }
             GraphDirection::Callers => {
                 let mut by_scope: BTreeMap<(String, String), Vec<Probe<'_>>> = BTreeMap::new();

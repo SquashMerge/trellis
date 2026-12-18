@@ -13,12 +13,9 @@ function warningKeys(result) {
   const add = (code, id) =>
     keys.set(JSON.stringify([code, id]), { code, provenanceId: id });
   if (result.request.semanticProducerId === null) add("syntaxOnly", null);
-  if (
-    result.coverage.some(
-      (row) => row.selected && ["failed", "partial"].includes(row.state),
-    )
-  )
-    add("coverageIncomplete", null);
+  // #1687: coverageIncomplete is scoped to unmeasured native source that could hold a site
+  // of an expanded node. That needs a source probe outside the result, which this checker
+  // does not model: the graph checker rejects such answers, so none is expected here.
   for (const proof of result.provenance) {
     if (proof.freshness === "stale") add("staleEvidence", proof.id);
     if (proof.freshness === "possiblyStale") add("staleEvidence", null);

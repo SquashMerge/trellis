@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 pub use crate::architecture_inputs::ManifestInput;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExternalIdentity {
     pub kind: ExternalKind,
@@ -15,7 +15,7 @@ pub struct ExternalIdentity {
     pub package: String,
     pub standard_library: bool,
 }
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ExternalKind {
     #[serde(rename = "externalPackage")]
     ExternalPackage,

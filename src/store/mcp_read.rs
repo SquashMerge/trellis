@@ -1170,6 +1170,13 @@ impl EvidenceResponse {
     }
 }
 
+/// A document's stable keys refused for its own bounds or encoding: the same on every run,
+/// so a suggestion only goes without a label.
+fn lookup_keys_refused(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    message.starts_with("input_bounds_exceeded:") || message.starts_with("unsupported_encoding:")
+}
+
 impl EvidenceResponse {
     fn mcp_document_lookup_keys(
         &self,
@@ -1465,14 +1472,15 @@ impl EvidenceResponse {
         Ok(documents)
     }
 
-    /// The standalone find index's bounded hits, with only names and exact symbol IDs.
-    /// Suggestions do not need hydrated declarations, provenance or source lines.
+    /// The standalone find index's bounded hits, with only names, exact symbol IDs and their
+    /// document version IDs. Suggestions do not need hydrated declarations, provenance or
+    /// source lines.
     pub(crate) fn mcp_indexed_symbol_names(
         &self,
         probes: &[&str],
         max_name_bytes: usize,
         check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Vec<(String, String, String)>> {
         const PROBE_HITS: i64 = 32;
         let max_name_bytes = i64::try_from(max_name_bytes)?;
         let selected = self.selected(None)?;
@@ -1497,10 +1505,95 @@ impl EvidenceResponse {
                 |row| row.get(0),
             )?;
             if let Some(name) = name {
-                names.push((name, id));
+                names.push((name, id, version));
             }
         }
         Ok(names)
+    }
+
+    /// The stable lookup keys of suggested symbols (#1702), by syntax ID, each from its own
+    /// document version's key map; `hits` are `(version, syntax ID)` pairs from
+    /// [`Self::mcp_indexed_symbol_names`]. A document whose keys are refused gives its
+    /// suggestions no key, so a label never turns a lookup miss into another failure.
+    pub(crate) fn mcp_suggestion_lookup_keys(
+        &self,
+        hits: &[(&str, &str)],
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut keys = BTreeMap::new();
+        if hits.is_empty() {
+            return Ok(keys);
+        }
+        let selected = self.selected(None)?;
+        let scope = self.mcp_find_scope(&selected, check)?;
+        for (version, id) in hits {
+            check()?;
+            let Some(document) = scope.scopes.get(*version) else {
+                continue;
+            };
+            match self.mcp_document_lookup_keys(&selected, document, None) {
+                Ok(document_keys) => {
+                    if let Some(key) = document_keys.get(*id) {
+                        keys.insert((*id).to_owned(), key.clone());
+                    }
+                }
+                Err(error) if lookup_keys_refused(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(keys)
+    }
+
+    /// The one callable named `name` directly in a type or impl of an indexed document
+    /// `path`, for a literal `path::name` that names no declaration (#1702): a file-qualified
+    /// key missing only its type. Every document whose path the literal starts with, followed
+    /// by `::` and one further segment, is considered; `None` unless exactly one such member
+    /// exists among them, and only when it has a stable key. Never a resolution.
+    pub(crate) fn mcp_type_member_candidate(
+        &self,
+        literal: &str,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<(String, String)>> {
+        let selected = self.selected(None)?;
+        let scope = self.mcp_find_scope(&selected, check)?;
+        let mut found = Vec::new();
+        for document in scope.scopes.values() {
+            check()?;
+            let Some(name) = literal
+                .strip_prefix(document.key.path.as_str())
+                .and_then(|suffix| suffix.strip_prefix("::"))
+                .filter(|name| !name.is_empty() && !name.contains("::"))
+            else {
+                continue;
+            };
+            for declaration in read_native_declarations_v8(&self.db, document, None, true)? {
+                check()?;
+                if declaration.name.as_deref() == Some(name)
+                    && matches!(
+                        declaration.kind.as_str(),
+                        "function" | "method" | "constructor"
+                    )
+                    && declaration.ancestors.last().is_some_and(|parent| {
+                        matches!(parent.kind.as_str(), "type" | "implementation")
+                    })
+                {
+                    found.push((document, declaration.syntax_id));
+                    if found.len() > 1 {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let Some((document, id)) = found.pop() else {
+            return Ok(None);
+        };
+        Ok(
+            match self.mcp_document_lookup_keys(&selected, document, None) {
+                Ok(keys) => keys.get(&id).map(|key| (id, key.clone())),
+                Err(error) if lookup_keys_refused(&error) => None,
+                Err(error) => Err(error)?,
+            },
+        )
     }
 
     /// Exhaustive literal matching, never a ranked search or a first-page uniqueness test.
@@ -5587,6 +5680,7 @@ mod enriched_read_tests {
                 .unwrap();
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].0, "Target");
+            assert!(!hits[0].2.is_empty());
         });
     }
 

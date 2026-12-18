@@ -250,9 +250,8 @@ impl Sites<'_> {
 /// `coverageIncomplete`, scoped to the documents whose unmeasured source could hold `what`.
 pub fn unmeasured_warning(unmeasured: &Unmeasured, what: &str) -> Option<Value> {
     let first = unmeasured.samples.first()?;
-    Some(json!({"code":"coverageIncomplete","message":format!(
-        "Unmeasured source in {} searched {} could hold {what}; first at {}:{}",
-        unmeasured.documents,
-        if unmeasured.documents == 1 { "document" } else { "documents" },
-        first.path, first.line),"provenanceId":null}))
+    Some(
+        json!({"code":"coverageIncomplete","message":crate::graph_query::unmeasured_message(
+        unmeasured.documents, &first.path, first.line, what),"provenanceId":null}),
+    )
 }
