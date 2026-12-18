@@ -1520,6 +1520,18 @@ fn entry_within_budget(
     limits: &BatchLimits,
     cancel: &CancelFlag,
 ) -> Result<(), ScipCaptureError> {
+    entry_within_remaining(bytes, node, limits, 0, cancel)
+}
+
+/// [`entry_within_budget`] while `live` other bytes of the batch live budget are held: the
+/// entry's generated parse must fit what is left of `unit_expansion_bytes`.
+fn entry_within_remaining(
+    bytes: &[u8],
+    node: Node,
+    limits: &BatchLimits,
+    live: u64,
+    cancel: &CancelFlag,
+) -> Result<(), ScipCaptureError> {
     use std::mem::size_of;
     let mut budget = WireBudget::new(limits);
     budget.in_document = true;
@@ -1539,7 +1551,8 @@ fn entry_within_budget(
         .fields
         .saturating_mul(per_field)
         .saturating_mul(ENTRY_CAPACITY_FACTOR)
-        .saturating_add((bytes.len() as u64).saturating_mul(2));
+        .saturating_add((bytes.len() as u64).saturating_mul(2))
+        .saturating_add(live);
     if bound > limits.unit_expansion_bytes {
         return Err(limit("unit expansion"));
     }
@@ -1550,25 +1563,26 @@ fn entry_within_budget(
 /// header, and its copies in [`scip_java::candidates`]'s sets.
 const RETAINED_STRING_OVERHEAD: usize = 64;
 
-/// The possibly Lombok-generated symbols of a capped document's wire bytes (#1753), read
-/// within the same per-entry bounds as the document's other walks. It retains only the type
-/// definitions and the marked symbols, and charges each against the batch live budget
-/// (`unit_expansion_bytes`, with the unit's own bytes), so an over-cap document can't make
-/// it hold more than the budget allows.
+/// The possibly Lombok-generated symbols of a capped document's wire bytes (#1753), with the
+/// live bytes they hold. Everything live at once is charged to the batch live budget
+/// (`unit_expansion_bytes`): the unit's own bytes, the strings retained so far (only the type
+/// definitions and the marked symbols), and each entry's generated parse, checked against
+/// what remains before it is parsed. Over it, the batch fails typed.
 fn capped_candidates(
     bytes: &[u8],
     limits: &BatchLimits,
     cancel: &CancelFlag,
-) -> Result<BTreeSet<String>, ScipCaptureError> {
+) -> Result<(BTreeSet<String>, u64), ScipCaptureError> {
     let marker = b"@SuppressWarnings(\"all\")";
     if !bytes.windows(marker.len()).any(|window| window == marker) {
-        return Ok(BTreeSet::new());
+        return Ok((BTreeSet::new(), 0));
     }
     let (mut definitions, mut described) = (Vec::new(), Vec::new());
+    let charge = |len: usize| 2 * (len.saturating_add(RETAINED_STRING_OVERHEAD)) as u64;
     let mut live = bytes.len() as u64;
-    let mut retain = |len: usize| -> Result<(), ScipCaptureError> {
-        live = live.saturating_add(2 * (len.saturating_add(RETAINED_STRING_OVERHEAD)) as u64);
-        if live > limits.unit_expansion_bytes {
+    let retain = |len: usize, live: &mut u64| -> Result<(), ScipCaptureError> {
+        *live = live.saturating_add(charge(len));
+        if *live > limits.unit_expansion_bytes {
             return Err(limit("unit expansion"));
         }
         Ok(())
@@ -1583,32 +1597,36 @@ fn capped_candidates(
             cancelled(cancel)?;
         }
         if number == 2 {
-            entry_within_budget(&bytes[payload.clone()], Node::Occurrence, limits, cancel)?;
-            let o = types::Occurrence::parse_from_bytes(&bytes[payload])
+            let entry = &bytes[payload.clone()];
+            entry_within_remaining(entry, Node::Occurrence, limits, live, cancel)?;
+            let o = types::Occurrence::parse_from_bytes(entry)
                 .map_err(|_| invalid("protobuf parse"))?;
             if o.symbol_roles & 1 != 0 && scip_java::may_own(&o.symbol) {
-                retain(o.symbol.len())?;
+                retain(o.symbol.len(), &mut live)?;
                 definitions.push(o.symbol);
             }
         } else if number == 3 {
-            entry_within_budget(&bytes[payload.clone()], Node::Symbol, limits, cancel)?;
-            let s = types::SymbolInformation::parse_from_bytes(&bytes[payload])
+            let entry = &bytes[payload.clone()];
+            entry_within_remaining(entry, Node::Symbol, limits, live, cancel)?;
+            let s = types::SymbolInformation::parse_from_bytes(entry)
                 .map_err(|_| invalid("protobuf parse"))?;
             if s.signature_documentation
                 .as_ref()
                 .is_some_and(|signature| scip_java::marked(&signature.text))
             {
-                retain(s.symbol.len())?;
+                retain(s.symbol.len(), &mut live)?;
                 described.push(s.symbol);
             }
         }
     }
-    Ok(scip_java::candidates(
+    let candidates = scip_java::candidates(
         definitions.iter().map(String::as_str),
         described
             .iter()
             .map(|symbol| (symbol.as_str(), scip_java::MARKED)),
-    ))
+    );
+    let held = candidates.iter().map(|symbol| charge(symbol.len())).sum();
+    Ok((candidates, held))
 }
 
 /// Decodes a scip-java document's columns in place (#1754) and returns, in order, the
@@ -1694,12 +1712,15 @@ fn cap_document(
         }
     }
     let keep_definitions = !excluded && definitions <= occurrence_cap;
+    // The Lombok candidates stay live through the walk below, so its parses are charged them.
+    let mut candidates_held = 0;
     let mut java = match text {
         Some(text)
             if artifact.producer_id == scip_java::PRODUCER
                 && artifact.position_encoding == scip_java::ENCODING =>
         {
-            let candidates = capped_candidates(bytes, limits, cancel)?;
+            let (candidates, held) = capped_candidates(bytes, limits, cancel)?;
+            candidates_held = held;
             Some(scip_java::JavaColumns::new(text, candidates, cancel)?)
         }
         _ => None,
@@ -1718,7 +1739,13 @@ fn cap_document(
             if traversed.is_multiple_of(1024) {
                 cancelled(cancel)?;
             }
-            entry_within_budget(&bytes[payload.clone()], Node::Occurrence, limits, cancel)?;
+            entry_within_remaining(
+                &bytes[payload.clone()],
+                Node::Occurrence,
+                limits,
+                candidates_held,
+                cancel,
+            )?;
             let mut o = types::Occurrence::parse_from_bytes(&bytes[payload])
                 .map_err(|_| invalid("protobuf parse"))?;
             let mut skip = false;
@@ -1749,7 +1776,13 @@ fn cap_document(
             if traversed.is_multiple_of(1024) {
                 cancelled(cancel)?;
             }
-            entry_within_budget(&bytes[payload.clone()], Node::Symbol, limits, cancel)?;
+            entry_within_remaining(
+                &bytes[payload.clone()],
+                Node::Symbol,
+                limits,
+                candidates_held,
+                cancel,
+            )?;
             let s = types::SymbolInformation::parse_from_bytes(&bytes[payload])
                 .map_err(|_| invalid("protobuf parse"))?;
             symbol(&s, artifact.position_encoding, cancel, traversed, false)?;

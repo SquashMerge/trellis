@@ -2734,3 +2734,43 @@ fn capped_lombok_scan_is_charged_to_the_live_budget() {
     )
     .expect("the production budget holds it");
 }
+
+/// The capped scan's generated parse of one entry is charged together with the unit's own
+/// bytes and what it already holds: a ~192 KiB over-cap unit whose marked symbol has a
+/// ~96 KiB signature fails typed under a 256 KiB budget, though the entry alone and the
+/// retained strings alone each fit. Without the marker no scan runs, and it imports.
+#[test]
+fn capped_lombok_scan_charges_each_parse_against_the_remaining_budget() {
+    let filler = "x".repeat(96 * 1024);
+    let document = |marker: &str| {
+        java_doc(
+            "src/main/java/T.java",
+            &[
+                java_occ(&[0, 6, 7], None, "scip-java maven . . T#", 1),
+                java_info(
+                    "scip-java maven . . T#get().",
+                    &format!("{marker}\npublic int get() /* {filler} */"),
+                ),
+                java_info("scip-java maven . . T#pad().", &filler),
+            ],
+        )
+    };
+    let source = [("src/main/java/T.java", b"class T {}\n" as &[u8])];
+    let limits = BatchLimits {
+        document_symbols: 0,
+        unit_expansion_bytes: 256 * 1024,
+        ..BatchLimits::PRODUCTION
+    };
+    let marked = document("@SuppressWarnings(\"all\")");
+    assert!(marked.len() > 190 * 1024 && marked.len() < 200 * 1024);
+    assert_eq!(
+        decode_java("scip-java", &marked, &source, &limits).unwrap_err(),
+        ScipCaptureError::LimitExceeded("unit expansion".into())
+    );
+    let unmarked = decode_java("scip-java", &document("@Deprecated"), &source, &limits)
+        .expect("without a marker the unit fits the budget");
+    assert_eq!(
+        unmarked.capped_documents.values().collect::<Vec<_>>(),
+        [&DocumentCap::Document]
+    );
+}
