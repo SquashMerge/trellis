@@ -22,8 +22,14 @@
 //! Every `done` reply echoes the SHA-256 of the text of every document it emitted, and of every
 //! other document it analysed, so Trellis can check it against the captured revision. End of input exits 0; a malformed request or an internal
 //! failure answers `error` and exits 2.
+//!
+//! Protocol 2 (#1690): every `full` and `delta` request also names `expansions`,
+//! `out/<name>.rax.json`, where the driver writes the expansion sidecar (`extend.rs`) for exactly
+//! the documents it emitted. `ready` announces the sidecar format (`expansions: 1`), and `done`
+//! gives the sidecar's byte length and SHA-256 (`expansions: {bytes, sha256}`).
 
 mod emit;
+mod extend;
 mod shape;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -74,7 +80,7 @@ fn toolchain_rust_analyzer() -> Result<String> {
         .ok_or_else(|| anyhow!("unexpected rust-analyzer --version: {}", text.trim()))?;
     Ok(version.to_owned())
 }
-const PROTOCOL: u64 = 1;
+const PROTOCOL: u64 = 2;
 const MAX_LINE: usize = 1024 * 1024;
 /// Revisions whose step sets the driver keeps, as #1417's driver does.
 const MAX_HISTORY: usize = 64;
@@ -137,6 +143,7 @@ fn main() {
         "type": "ready",
         "driverSha256": driver_sha256,
         "rustAnalyzer": rust_analyzer_version(),
+        "expansions": extend::FORMAT,
     }));
     let (sender, receiver) = mpsc::channel();
     let reader = sender.clone();
@@ -157,7 +164,43 @@ enum Message {
     Cancel(String),
     Bad(String),
     End,
-    Done(Box<std::thread::Result<emit::Emitted>>),
+    Done(Box<std::thread::Result<Output>>),
+}
+
+/// One emission: the SCIP documents, and the sidecar entry of each written one.
+struct Output {
+    emitted: emit::Emitted,
+    expansions: FxHashMap<FileId, Value>,
+}
+
+/// The sidecar entries of `emitted`'s written documents, from the emission's own snapshot.
+/// Panics with [`emit::Cancelled`] when the cancel flag is raised between documents.
+fn extend_all(
+    job: &emit::Job,
+    db: &ide_db::RootDatabase,
+    emitted: &emit::Emitted,
+) -> FxHashMap<FileId, Value> {
+    let mut out = FxHashMap::default();
+    for (file_id, document) in &emitted.documents {
+        let Some(document) = document else {
+            continue;
+        };
+        if job.cancel.load(Ordering::SeqCst) {
+            std::panic::resume_unwind(Box::new(emit::Cancelled));
+        }
+        let unwind = |cancelled| -> ! { std::panic::resume_unwind(Box::new(cancelled)) };
+        let text = job
+            .analysis
+            .file_text(*file_id)
+            .unwrap_or_else(|c| unwind(c));
+        let line_index = job
+            .analysis
+            .file_line_index(*file_id)
+            .unwrap_or_else(|c| unwind(c));
+        let entry = extend::document(db, *file_id, &text, &line_index, document, extend::BOUNDS);
+        out.insert(*file_id, entry);
+    }
+    out
 }
 
 /// Read protocol lines from stdin. A cancel is passed on at once, so it reaches the main thread
@@ -208,6 +251,7 @@ struct Request {
     revision: String,
     project_root: String,
     output: String,
+    expansions: String,
     changed: Vec<String>,
     added: Vec<String>,
     deleted: Vec<String>,
@@ -254,6 +298,13 @@ fn output_name(value: &Value) -> Option<String> {
     valid.then(|| output.to_owned())
 }
 
+/// The sidecar's path: `out/<name>.rax.json`, with the same name rule as the output.
+fn expansions_name(value: &Value) -> Option<String> {
+    let path = value.as_str()?;
+    let name = path.strip_prefix("out/")?.strip_suffix(".rax.json")?;
+    output_name(&json!(format!("out/{name}.scip"))).map(|_| path.to_owned())
+}
+
 fn parse(line: &str) -> Option<Request> {
     let value: Value = serde_json::from_str(line).ok()?;
     if value["v"] != PROTOCOL {
@@ -270,6 +321,7 @@ fn parse(line: &str) -> Option<Request> {
         revision: text(&value["revision"])?,
         project_root: text(&value["projectRoot"])?,
         output: output_name(&value["output"])?,
+        expansions: expansions_name(&value["expansions"])?,
         changed: relative_paths(&value["changed"])?,
         added: relative_paths(&value["added"])?,
         deleted: relative_paths(&value["deleted"])?,
@@ -297,6 +349,8 @@ struct Emission {
     /// Document -> its output at `revision`, for every document emitted since the last full
     /// emission and not changed since (`None`: no occurrence).
     outputs: FxHashMap<FileId, Option<scip_types::Document>>,
+    /// Document -> its sidecar entry at `revision`, for every written document in `outputs`.
+    expansions: FxHashMap<FileId, Value>,
 }
 
 /// Why a delta step became a full emission.
@@ -504,6 +558,16 @@ impl Driver {
     /// Load the workspace in the current directory exactly as `rust-analyzer scip .` does.
     fn load(config_path: Option<String>) -> Result<Self> {
         let root = AbsPathBuf::assert_utf8(std::env::current_dir()?.join(".")).normalize();
+        Self::load_at(root, config_path, &FxHashMap::default())
+    }
+
+    /// Load the workspace at `root`; `extra_env` is added to the environment of the cargo runs
+    /// (tests give it a private target directory).
+    fn load_at(
+        root: AbsPathBuf,
+        config_path: Option<String>,
+        extra_env: &FxHashMap<String, Option<String>>,
+    ) -> Result<Self> {
         let mut config = Config::new(
             root.clone(),
             lsp_types::ClientCapabilities::default(),
@@ -524,7 +588,10 @@ impl Driver {
             num_worker_threads: num_cpus::get_physical(),
             proc_macro_processes: config.proc_macro_num_processes(),
         };
-        let cargo_config = config.cargo(None);
+        let mut cargo_config = config.cargo(None);
+        cargo_config
+            .extra_env
+            .extend(extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
         let progress = &|message| eprintln!("driver: Loading {message}");
         // load_cargo::load_workspace_at, keeping the workspace for its targets and folders.
         let manifest = ProjectManifest::discover_single(&root)?;
@@ -678,16 +745,25 @@ impl Driver {
         request: &Request,
         receiver: &mpsc::Receiver<Message>,
         sender: &mpsc::Sender<Message>,
-    ) -> Result<Option<emit::Emitted>> {
+    ) -> Result<Option<Output>> {
         let cancel = job.cancel.clone();
         let worker = sender.clone();
+        // The sidecar pass reads the emission's snapshot through hir, which needs the database.
+        let db = self.host.raw_database().clone();
         let handle = std::thread::Builder::new()
             .name("emit".to_owned())
             .stack_size(64 * 1024 * 1024)
             .spawn(move || {
-                let result =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| emit::emit(&job)));
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let emitted = emit::emit(&job);
+                    let expansions = extend_all(&job, &db, &emitted);
+                    Output {
+                        emitted,
+                        expansions,
+                    }
+                }));
                 drop(job);
+                drop(db);
                 let _ = worker.send(Message::Done(Box::new(result)));
             })?;
         let mut end = false;
@@ -733,23 +809,39 @@ impl Driver {
         }
     }
 
-    fn write_output(&self, request: &Request, index: scip_types::Index) -> Result<()> {
+    /// Write the index and its sidecar (one entry per written document, in the index's order).
+    /// Returns the sidecar's `{bytes, sha256}` for the reply.
+    fn write_output(
+        &self,
+        request: &Request,
+        index: scip_types::Index,
+        entries: Vec<Value>,
+    ) -> Result<Value> {
         use protobuf::Message as _;
         let bytes = index.write_to_bytes().context("encode the index")?;
+        self.write_file(&request.output, &bytes)?;
+        let sidecar = serde_json::to_vec(&json!({"v": extend::FORMAT, "documents": entries}))
+            .context("encode the expansions")?;
+        self.write_file(&request.expansions, &sidecar)?;
+        Ok(json!({"bytes": sidecar.len(), "sha256": hex(&Sha256::digest(&sidecar))}))
+    }
+
+    fn write_file(&self, relative: &str, bytes: &[u8]) -> Result<()> {
         let path = self
             .root
             .as_path()
             .parent()
             .ok_or_else(|| anyhow!("the worktree has no parent"))?
-            .join(&request.output);
+            .join(relative);
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
             .open(&path)
-            .with_context(|| format!("create {}", request.output))?;
-        file.write_all(&bytes).context("write the index")
+            .with_context(|| format!("create {relative}"))?;
+        file.write_all(bytes)
+            .with_context(|| format!("write {relative}"))
     }
 
     /// A full emission at `request.revision`, asked for or escalated for `reason`.
@@ -772,7 +864,11 @@ impl Driver {
             seed: None,
             cancel: Arc::new(AtomicBool::new(false)),
         };
-        let Some(emitted) = self.run(job, request, receiver, sender)? else {
+        let Some(Output {
+            emitted,
+            expansions,
+        }) = self.run(job, request, receiver, sender)?
+        else {
             send(json!({"v": PROTOCOL, "id": request.id, "type": "cancelled", "revision": null}));
             return Ok(());
         };
@@ -784,18 +880,20 @@ impl Driver {
         let documents = self.hashes(&analysed, &paths)?;
         let mut emitted_paths = Vec::new();
         let mut written = Vec::new();
+        let mut entries = Vec::new();
         let mut outputs = FxHashMap::default();
         for (file_id, document) in &emitted.documents {
             if let Some(document) = document {
                 emitted_paths.push(document.relative_path.clone());
                 written.push(document.clone());
+                entries.push(entry(&expansions, *file_id)?);
             }
             outputs.insert(*file_id, document.clone());
         }
         if written.is_empty() {
             bail!("no files got indexed");
         }
-        self.write_output(
+        let sidecar = self.write_output(
             request,
             scip_types::Index {
                 metadata: Some(emit::metadata(&request.project_root)).into(),
@@ -803,12 +901,14 @@ impl Driver {
                 external_symbols: emitted.external_symbols,
                 special_fields: Default::default(),
             },
+            entries,
         )?;
         self.state = Some(Emission {
             revision: request.revision.clone(),
             history: VecDeque::from([(request.revision.clone(), FxHashSet::default())]),
             order: Arc::new(emitted.added),
             outputs,
+            expansions,
         });
         let mut reply = json!({
             "v": PROTOCOL,
@@ -818,6 +918,7 @@ impl Driver {
             "rustAnalyzer": rust_analyzer_version(),
             "emitted": emitted_paths,
             "documents": documents,
+            "expansions": sidecar,
         });
         if let Some(reason) = reason {
             reply["reason"] = json!(reason);
@@ -867,6 +968,7 @@ impl Driver {
         state.revision = request.revision.clone();
         for file_id in &changed {
             state.outputs.remove(file_id);
+            state.expansions.remove(file_id);
         }
         let base = request.base.as_deref().unwrap_or_default();
         let Some(affected) = state
@@ -901,7 +1003,11 @@ impl Driver {
                 seed: Some(order.clone()),
                 cancel: Arc::new(AtomicBool::new(false)),
             };
-            let Some(emitted) = self.run(job, request, receiver, sender)? else {
+            let Some(Output {
+                emitted,
+                expansions,
+            }) = self.run(job, request, receiver, sender)?
+            else {
                 send(
                     json!({"v": PROTOCOL, "id": request.id, "type": "cancelled", "revision": request.revision}),
                 );
@@ -911,6 +1017,7 @@ impl Driver {
             for (file_id, document) in emitted.documents {
                 state.outputs.insert(file_id, document);
             }
+            state.expansions.extend(expansions);
             if missing
                 .iter()
                 .any(|file_id| !state.outputs.contains_key(file_id))
@@ -922,6 +1029,7 @@ impl Driver {
         let mut reemitted = BTreeSet::new();
         let mut emitted = Vec::new();
         let mut written = Vec::new();
+        let mut entries = Vec::new();
         for (file_id, _) in order.iter() {
             if !affected.contains(file_id) {
                 continue;
@@ -933,6 +1041,7 @@ impl Driver {
             if let Some(Some(document)) = state.outputs.get(file_id) {
                 emitted.push(path.clone());
                 written.push(document.clone());
+                entries.push(entry(&state.expansions, *file_id)?);
             }
         }
         if written.is_empty() {
@@ -943,7 +1052,7 @@ impl Driver {
         analysed.extend(missing);
         analysed.extend(affected.iter().copied());
         let documents = self.hashes(&analysed, &paths)?;
-        self.write_output(
+        let sidecar = self.write_output(
             request,
             scip_types::Index {
                 metadata: Some(emit::metadata(&request.project_root)).into(),
@@ -951,6 +1060,7 @@ impl Driver {
                 external_symbols: Vec::new(),
                 special_fields: Default::default(),
             },
+            entries,
         )?;
         send(json!({
             "v": PROTOCOL,
@@ -961,6 +1071,7 @@ impl Driver {
             "reemitted": reemitted,
             "emitted": emitted,
             "documents": documents,
+            "expansions": sidecar,
         }));
         Ok(())
     }
@@ -1190,9 +1301,20 @@ impl Driver {
     }
 }
 
+/// A written document's sidecar entry; the pass makes one for every written document.
+fn entry(expansions: &FxHashMap<FileId, Value>, file_id: FileId) -> Result<Value> {
+    expansions
+        .get(&file_id)
+        .cloned()
+        .ok_or_else(|| anyhow!("a written document without its expansions entry"))
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
+
+#[cfg(test)]
+mod extend_tests;
 
 #[cfg(test)]
 mod tests {
