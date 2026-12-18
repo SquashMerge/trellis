@@ -3,7 +3,7 @@
 - **Issue:** [#1741](https://github.com/SquashMerge/trellis/issues/1741)
 - **Owner ruling:** [#1741](https://github.com/SquashMerge/trellis/issues/1741) asks that a Rust glob `use path::*`, also as a leaf of a `use` group such as `use trellis::{model::*}`, target the module its path names, for rules and references, in the shape of #1493's `path as _` rule.
 - **Date:** 2026-12-17
-- **Ratification:** proposed, for ratification under the supervisor's delegation; a mechanical extension of the ratified #1493 rule for `path as _` imports to glob imports.
+- **Ratification:** Ratified by the supervisor on 2026-12-18 under the owner's amendment-ratification delegation (2026-11-08). It extends #1493's `path as _` rule (bind an unnamed import at the end of its own path) to `use_wildcard` sites, with the same shape and no new semantics beyond binding glob imports that rust-analyzer already names at their path. Prime's source review cleared it at 18fa3fce (issuecomment-7836570850).
 - **Amends:** [Semantic bindings (#523)](../../rules.md#semantic-bindings-523)
 
 This extends [#1493's `path as _` rule](../contract-v1/1493-use-list-self-leaf.md#path-as-_-imports-bound-where-the-path-ends).
