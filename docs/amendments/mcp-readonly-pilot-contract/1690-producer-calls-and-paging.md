@@ -127,6 +127,6 @@ deadline stops at different points hand off pages that skip nothing. The native 
 - **Discovery.** `segment` is advertised bare, an enum without a description or default,
   and the call tools' sentences are short, so code-mode discovery of the default catalog
   grows by 96 bytes, to 18,941, inside its unchanged pin; Explore's is unchanged.
-- `toolVersion` is **70** (previously 69), a placeholder for the batch value the supervisor
-  assigns at merge. The catalog fixtures are re-blessed. The envelope, `RESPONSE_BYTES`,
+- `toolVersion` is **71** (previously 70, #1688 by #1730), the batch value the supervisor
+  assigned at merge. The catalog fixtures are re-blessed. The envelope, `RESPONSE_BYTES`,
   `REQUEST_BYTES` and `CATALOG_BYTES` are unchanged.
