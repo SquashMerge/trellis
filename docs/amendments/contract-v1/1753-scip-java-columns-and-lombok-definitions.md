@@ -92,5 +92,5 @@ batch fails typed (`limit_exceeded: unit expansion`), like the other unit-expans
 The opt-in `TRELLIS_INDEX_DIAGNOSTICS=1` stderr names each such document, its number of
 skipped occurrences and the first one's ordinal among the document's occurrences in the
 artifact. For a capped document it reports them as the decoder walks the uncut document. The request row and its closed-set reason (#445)
-are unchanged. The index schema goes to version 56, because `semantic_raw_documents.capped`
+are unchanged. The index schema goes to version 57, because `semantic_raw_documents.capped`
 now admits 4. As derived state, an older index is recreated.
