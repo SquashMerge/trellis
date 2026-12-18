@@ -6,7 +6,7 @@
 - **Ratification:** Ratified by the supervisor on 2026-12-17 under the owner's amendment-ratification delegation (2026-11-08). It implements the owner's #1569 rulings of 2026-12-06 (four rulings and six answers) and the 2026-12-17 ruling that a nested app's own file applies with no root file, following the merged design note (#1580). Prime's source review cleared slice 4 (issuecomment-7828628431). Later slices (5–7) amend this text in their own PRs.
 - **Amends:** [Architecture references and reviewed rules (#129)](../../mcp-readonly-pilot-contract.md#architecture-references-and-reviewed-rules-129), [#1376: `trellis_rules_for`](1376-rules-for.md#the-tool)
 
-`toolVersion` is **70** (previously 69). Two output shapes change; every input and every
+`toolVersion` is **71** (previously 70). Two output shapes change; every input and every
 other schema is unchanged.
 
 ## The shapes
@@ -28,7 +28,7 @@ other schema is unchanged.
   argument). `rulesFile.contentHash` covers the root file and every nested file read, so an
   edit of a nested file alone changes it and every `rulesHash` that carries it.
 - **Descriptions.** The descriptions of check, explain, `rules for` and diff each add one
-  sentence: nested apps' own rules files apply.
+  sentence: nested apps' rules apply.
 
 A `patch` of `trellis_rules_diff` that touches a nested app's rules file, alone or with
 source hunks, is `invalid_request: proposal_unsupported`; its shape is unchanged.
@@ -44,5 +44,5 @@ at `58f1b612`:
 - the default catalog grows from 25,150 to 25,294 bytes (+144, the description sentences),
   under its 65,536-byte frame budget ([#1590](1590-small-output-schemas.md));
 - default discovery grows from 15,566 to 15,710 bytes at the base (pin 15,872), and from
-  18,845 to 18,989 composed on `58f1b612` (pin 19,101); Explore discovery is unchanged
-  (1,189 at the base, 1,302 composed).
+  18,845 to 18,989 composed on `58f1b612` (pin 19,101), and is 19,013 on this branch merged
+  with main `7c37c7dd`; Explore discovery is unchanged (1,189 at the base, 1,302 composed).

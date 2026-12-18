@@ -1175,7 +1175,7 @@ meaning, clipping rules and errors unchanged. The three new flat closed inputs a
 *Amended by [#1373: `trellis_rules_diff`](amendments/mcp-readonly-pilot-contract/1373-rules-diff.md): a fourth read-only rules tool compares two retained revisions; `toolVersion` 38.*
 *Amended by [#1376: `trellis_rules_for`, and a 253,952-byte catalog budget](amendments/mcp-readonly-pilot-contract/1376-rules-for.md): a fifth read-only rules tool says what governs each of 1 to 20 file paths before an edit; `toolVersion` 41.*
 *Amended by [#1376: `trellis_rules_diff` checks a proposed change](amendments/mcp-readonly-pilot-contract/1376-proposed-diff.md): `trellis_rules_diff` takes a `patch` in place of `base`, with the new `patch_conflict`; `toolVersion` 45.*
-*Amended by [#1569: rules results from a nested app's own rules file](amendments/mcp-readonly-pilot-contract/1569-nested-rules-files.md) (proposed): a `RuleDiagnostic` names the rules file it is in, and each `trellis_rules_for` path gains `scope`; `toolVersion` 70.*
+*Amended by [#1569: rules results from a nested app's own rules file](amendments/mcp-readonly-pilot-contract/1569-nested-rules-files.md) (proposed): a `RuleDiagnostic` names the rules file it is in, and each `trellis_rules_for` path gains `scope`; `toolVersion` 71.*
 
 `Target` is exactly `{sourceSetId,language,path,sid}` with native canonical SID,
 full document identity and indexed checkout-relative path. `rule` is nonempty,
