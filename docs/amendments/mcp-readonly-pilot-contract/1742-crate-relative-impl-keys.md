@@ -3,7 +3,7 @@
 - **Issue:** [#1742](https://github.com/SquashMerge/trellis/issues/1742)
 - **Owner ruling:** [#1742](https://github.com/SquashMerge/trellis/issues/1742) asks that a method in `impl super::Type` get the canonical `path::Type::method` key, so that spelling resolves and lookup candidates carry it as their label; keys are not a compatibility surface before release.
 - **Date:** 2026-12-17
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the owner on 2026-12-18 ("yes to both, go with your recommendations"): lookup keys spell an impl's self type canonically, as its file spells keys, with no alias for the written `super::`/`self::`/`crate::` form. This amends #593's key-spelling rule. Prime's source review cleared it at 74bb3f93 (issuecomment-7836608654).
 - **Amends:** [Amendment (#593): stable declaration lookup keys](../../mcp-readonly-pilot-contract.md#amendment-593-stable-declaration-lookup-keys)
 
 `toolVersion` is unchanged: no field, schema, description or catalog entry changes, only
