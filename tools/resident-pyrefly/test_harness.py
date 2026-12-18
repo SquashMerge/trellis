@@ -223,6 +223,37 @@ class EditTests(unittest.TestCase):
         for path, users in edits.dependents(root, sorted(root.rglob("*.py"))).items():
             self.assertEqual(users, {path})
 
+    def test_relative_imports_start_from_the_planned_package(self):
+        # Prime2's second #1778 corpus: `src` is a search root, so these are top-level modules
+        # with no package, and their relative imports resolve to nothing.
+        root = Path(tempfile.mkdtemp())
+        (root / "src").mkdir()
+        (root / "src/prime2_a.py").write_text(
+            'from . import prime2_b\n\nA = "alpha"\n\ndef a(name):\n    return "left " + name\n')
+        (root / "src/prime2_b.py").write_text(
+            'from . import prime2_a\n\nB = "beta"\n\ndef b(name):\n    return "right " + name\n')
+        steps = edits.generate(root, 1, 1508)
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0]["expect"], "delta")
+        self.assertNotIn("allowFull", steps[0])
+        self.assertIs(harness.delta_probe_step(steps), steps[0])
+        for path, users in edits.dependents(root, sorted(root.rglob("*.py"))).items():
+            self.assertEqual(users, {path})
+        # Within a package: `..` from pkg.sub reaches pkg; `...` climbs above the top package.
+        root = Path(tempfile.mkdtemp())
+        (root / "pkg/sub").mkdir(parents=True)
+        (root / "pkg/__init__.py").write_text("")
+        (root / "pkg/sub/__init__.py").write_text("from . import m\n")
+        (root / "pkg/sub/m.py").write_text("from .. import other\n")
+        (root / "pkg/other.py").write_text("from ... import top\n")
+        (root / "top.py").write_text("")
+        users = edits.dependents(root, sorted(root.rglob("*.py")))
+        self.assertEqual(users[root / "pkg/other.py"], {root / "pkg/other.py", root / "pkg/sub/m.py",
+                                                        root / "pkg/sub/__init__.py"})
+        self.assertEqual(users[root / "pkg/sub/m.py"], {root / "pkg/sub/m.py",
+                                                        root / "pkg/sub/__init__.py"})
+        self.assertEqual(users[root / "top.py"], {root / "top.py"})
+
     def test_absolute_imports_resolve_against_the_harness_search_roots(self):
         # `src` is a search root here, so `pkg.a` resolves there; `src.pkg.a` resolves from `.`.
         root = Path(tempfile.mkdtemp())

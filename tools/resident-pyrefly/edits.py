@@ -104,8 +104,9 @@ def dependents(root, paths):
     """Each file's transitive dependents: the files that import it or a submodule of it, or
     whose module lies in its package, directly or through other files. Absolute imports resolve
     against the search roots and module names the harness passes Pyrefly (`python_plan`), and
-    relative ones from the importing file's own package; an import that resolves to no corpus
-    file adds no dependency."""
+    relative ones from the package of the importing file's planned module; an import that
+    resolves to no corpus file, or a relative one with no package to start from, adds no
+    dependency."""
     relative = {path: str(path.relative_to(root)) for path in paths}
     files = set(relative.values())
     pyproject = root / "pyproject.toml"
@@ -127,12 +128,20 @@ def dependents(root, paths):
         pieces = dotted.split(".")
         return next((hit for hit in (found(base, pieces) for base in bases) if hit), [])
 
+    roots = [entry for entry in search if entry != "."]
     by_name = {name: path for path, name in relative.items()}
     used_by = {path: set() for path in paths}
     for path, name in relative.items():
+        # The planned module: its path under the root it resolves against, unless the plan
+        # names it otherwise (then it has no package to import relatively from).
+        root_dir = python_plan.python_root(roots, name)
+        planned = python_plan.module_parts(roots, name) or []
         own = names.get(name)
-        pieces = own.split(".") if own else python_plan.module_parts(
-            [entry for entry in search if entry != "."], name) or []
+        pieces = own.split(".") if own else planned
+        if own and own != ".".join(planned):
+            package = []
+        else:
+            package = planned if Path(name).name == "__init__.py" else planned[:-1]
         # A module loads its parent packages.
         uses = [hit for k in range(1, len(pieces)) for hit in absolute(".".join(pieces[:k]))]
         try:
@@ -148,16 +157,16 @@ def dependents(root, paths):
                 for alias in node.names:
                     uses += absolute(node.module + "." + alias.name)
             elif isinstance(node, ast.ImportFrom):
-                package = name.split("/")[:-1]
-                if node.level - 1 > len(package):
+                # Level N climbs N-1 packages; a top-level module, or a climb above the top
+                # package, has nothing to import from.
+                climb = node.level - 1
+                if climb >= len(package):
                     continue
-                base = "/".join(package[:len(package) - node.level + 1])
-                module = node.module.split(".") if node.module else []
-                uses += found(base, module)
-                if not module and (base + "/__init__.py" if base else "__init__.py") in files:
-                    uses.append(base + "/__init__.py" if base else "__init__.py")
+                target = package[:len(package) - climb] + (
+                    node.module.split(".") if node.module else [])
+                uses += found(root_dir, target)
                 for alias in node.names:
-                    uses += found(base, module + [alias.name])
+                    uses += found(root_dir, target + [alias.name])
         for used in uses:
             if by_name[used] != path:
                 used_by[by_name[used]].add(path)
