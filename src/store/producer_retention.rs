@@ -35,7 +35,7 @@ fn catalog_query<T>(result: rusqlite::Result<T>) -> Result<T> {
         }
         rusqlite::Error::SqliteFailure(code, _)
         | rusqlite::Error::SqlInputError { error: code, .. }
-            if code.extended_code & 0xff == rusqlite::ffi::SQLITE_ERROR =>
+            if code.extended_code.get() & 0xff == rusqlite::ffi::SQLITE_ERROR =>
         {
             anyhow::anyhow!("{}: retention catalog: {error}", PRODUCER_STATE_CORRUPT)
         }
@@ -813,7 +813,7 @@ mod tests {
             .unwrap_err();
             assert!(!unavailable_catalog(&error), "{code}: {error:#}");
             assert!(
-                matches!(error.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::SqliteFailure(actual, _)) if actual.extended_code == code)
+                matches!(error.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::SqliteFailure(actual, _)) if actual.extended_code.get() == code)
             );
         }
     }

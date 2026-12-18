@@ -7021,7 +7021,7 @@ mod enriched_read_tests {
             let error = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
             let returned = read.optional_hint_failure(error.into()).unwrap_err();
             assert!(matches!(returned.downcast_ref::<rusqlite::Error>(),
-                Some(rusqlite::Error::SqliteFailure(info, _)) if info.extended_code == code));
+                Some(rusqlite::Error::SqliteFailure(info, _)) if info.extended_code.get() == code));
             read.finish(()).unwrap();
             assert_eq!(store.disposition(), RecoveryDisposition::Ready);
         }
