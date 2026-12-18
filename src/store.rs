@@ -2691,7 +2691,17 @@ impl EvidenceResponse {
         &self,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Vec<crate::architecture_inputs::ManifestInput>> {
-        let selected = self.selected(None)?;
+        self.cargo_manifests_at(None, check)
+    }
+
+    /// The retained `Cargo.toml` files of the selected revision `pin` (the head for `None`),
+    /// bounded as [`Self::head_manifests`] bounds the head's (#1569).
+    pub(crate) fn cargo_manifests_at(
+        &self,
+        pin: Option<IndexPin>,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Vec<crate::architecture_inputs::ManifestInput>> {
+        let selected = self.selected(pin)?;
         check()?;
         let (dependencies, config): (i64, i64) = self.db.query_row(
             "SELECT length(CAST(retained_dependencies AS BLOB)),length(CAST(retained_config AS BLOB)) FROM native_revisions WHERE id=?1",
@@ -2709,6 +2719,40 @@ impl EvidenceResponse {
         let cargo = |path: &str| path == "Cargo.toml" || path.ends_with("/Cargo.toml");
         let (manifests, _) = self.retained_manifests(&selected.key, &cargo, check)?;
         Ok(manifests.into_values().collect())
+    }
+
+    /// The rules bundle a read of revision `pin` (the head for `None`) evaluates under
+    /// (#1569): its nested apps are decided against that revision's retained `Cargo.toml`
+    /// files, so a read of an older revision sees the nested apps it had.
+    pub(crate) fn rules_bundle_at(
+        &self,
+        pin: Option<IndexPin>,
+    ) -> Result<Option<crate::rules::Config>> {
+        crate::rules::load_bundle(Path::new(self.store.workspace_root()), || {
+            self.cargo_manifests_at(pin, &mut || Ok(()))
+        })
+    }
+
+    /// The rules the Architecture owner builds revision `pin` (the head for `None`) under
+    /// (#1569), and whether they did not load: the bundle; else, lenient per file, the root
+    /// file alone when only a nested file fails, so a core keeps the root file's mappings;
+    /// else none.
+    pub(crate) fn owner_rules_at(
+        &self,
+        pin: Option<IndexPin>,
+    ) -> (Option<crate::rules::Config>, bool) {
+        crate::rules::load_owner(Path::new(self.store.workspace_root()), || {
+            self.cargo_manifests_at(pin, &mut || Ok(()))
+        })
+    }
+
+    /// The bundle at `pin` for a reference read, lenient per file (#1569): the bundle when
+    /// every file loads; when only a nested file fails, the root file alone, from the same
+    /// capture; `None` when the root file is missing or does not load.
+    pub(crate) fn rules_lenient_at(&self, pin: Option<IndexPin>) -> Option<crate::rules::Config> {
+        crate::rules::load_lenient(Path::new(self.store.workspace_root()), || {
+            self.cargo_manifests_at(pin, &mut || Ok(()))
+        })
     }
 
     pub(crate) fn report_index_failure(&self, error: anyhow::Error) -> anyhow::Error {
@@ -14977,6 +15021,25 @@ impl Store {
 
     pub fn evidence_response(&self) -> Result<EvidenceResponse> {
         self.evidence_response_daemon_local()
+    }
+
+    /// The checkout's rules bundle (#1569, slice 4), its nested apps decided against the
+    /// published head, read in a response of its own. `None` without a root rules file.
+    pub(crate) fn rules_bundle(&self) -> Result<Option<crate::rules::Config>> {
+        self.rules_bundle_at(None)
+    }
+
+    /// The rules bundle of revision `pin` (the head for `None`), read in a response of its
+    /// own (#1569).
+    pub(crate) fn rules_bundle_at(
+        &self,
+        pin: Option<IndexPin>,
+    ) -> Result<Option<crate::rules::Config>> {
+        crate::rules::load_bundle(Path::new(self.workspace_root()), || {
+            let response = self.evidence_response_daemon_local()?;
+            let manifests = response.cargo_manifests_at(pin, &mut || Ok(()))?;
+            response.finish(manifests)
+        })
     }
 
     /// Where this checkout's index database is, for tests that edit it directly.

@@ -443,3 +443,136 @@ async fn rules_diff_checks_a_proposed_patch_before_it_is_written() {
     drop(client);
     thread.join().unwrap().unwrap();
 }
+
+/// #1569, slice 4: a read decides its nested apps from the revision it reads. At an older
+/// retained pin, a nested workspace the head has since dropped is still that pin's app, under
+/// its own rules file; at the head its files are the root file's. A diff evaluates each side
+/// under its own revision's bundle, so the nested deviation is fixed, not lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_pin_keeps_the_nested_apps_it_had() {
+    let temp = tempfile::tempdir().unwrap();
+    let package = |name: &str, tables: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{tables}")
+    };
+    let outer = package("outer", "");
+    let inner = package("inner", "[workspace]\n");
+    let (identity, topology) = published_inactive_checkout(
+        temp.path(),
+        &[
+            ("Cargo.toml", &outer),
+            ("src/main.rs", "fn main() {}\n"),
+            ("inner/Cargo.toml", &inner),
+            (
+                "inner/src/lib.rs",
+                "pub mod a;\npub fn run() {\n    a::go();\n}\n",
+            ),
+            ("inner/src/a.rs", "pub fn go() {}\n"),
+            (
+                ".trellis/rules.toml",
+                "version = 1\n[layers.all]\norder = 1\npaths = [\"**\"]\n",
+            ),
+            (
+                "inner/.trellis/rules.toml",
+                "version = 1\n[layers.visible]\norder = 2\npaths = [\"src/lib.rs\"]\n\
+                 [layers.tooling]\norder = 1\npaths = [\"src/a.rs\"]\n",
+            ),
+        ],
+    );
+    let base = {
+        let store = trellis::testing::retry_admission(|| {
+            trellis::store::Store::open_for_tests(temp.path(), &identity.root)
+        });
+        store.index_baseline().unwrap()
+    };
+    // The head makes `inner` a member of the root workspace: no nested app any more.
+    fs::write(
+        identity.root.join("Cargo.toml"),
+        package("outer", "[workspace]\nmembers = [\"inner\"]\n"),
+    )
+    .unwrap();
+    fs::write(identity.root.join("inner/Cargo.toml"), package("inner", "")).unwrap();
+    let head = republish(temp.path(), &identity.root);
+    assert!(head.index_revision > base.index_revision);
+    let mut registry = CheckoutRegistry::with_roots(topology);
+    registry.attach_launch(15694, &identity).unwrap();
+    let registry = std::sync::Arc::new(tokio::sync::Mutex::new(registry));
+    architecture_built(&registry, &identity).await;
+    let (mut client, mut reader, thread) = socket_session(&identity, &registry, 15694, None);
+    let mut structured = Vec::new();
+    let mut next = 0;
+    let mut ask = |name: &str, arguments: Value| -> Value {
+        // An older revision is computed on request: retry `building`.
+        loop {
+            next += 1;
+            writeln!(
+                client,
+                "{}",
+                modern(
+                    json!(next),
+                    "tools/call",
+                    json!({"name":name,"arguments":arguments})
+                )
+            )
+            .unwrap();
+            let reply = next_reply(&mut reader);
+            let envelope = reply["result"]["structuredContent"].clone();
+            structured.push(json!({"name":name,"structuredContent":envelope}));
+            if envelope["error"]["code"] == "building" {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                continue;
+            }
+            tool(&reply, None, true);
+            return envelope;
+        }
+    };
+    let pair = |check: &Value| -> Value {
+        check["data"]["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| {
+                row["rule"] == "$layers"
+                    && row["target"]["path"] == "inner/src/lib.rs"
+                    && row["destination"]["path"] == "inner/src/a.rs"
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("{check}"))
+    };
+    let base_json = serde_json::to_value(base).unwrap();
+    let old = ask(
+        "trellis_rules_check",
+        json!({"schemaVersion":1,"expectedBasis":base_json}),
+    );
+    let row = pair(&old);
+    assert_eq!(
+        (
+            &row["sourceLayer"],
+            &row["destinationLayer"],
+            &row["status"]
+        ),
+        (
+            &json!("inner:visible"),
+            &json!("inner:tooling"),
+            &json!("deviates")
+        )
+    );
+    let now = ask("trellis_rules_check", json!({"schemaVersion":1}));
+    let row = pair(&now);
+    assert_eq!(
+        (&row["sourceLayer"], &row["status"]),
+        (&json!("all"), &json!("conforms"))
+    );
+    assert_ne!(
+        old["data"]["rulesFile"]["contentHash"],
+        now["data"]["rulesFile"]["contentHash"]
+    );
+    let diff = ask(
+        "trellis_rules_diff",
+        json!({"schemaVersion":1,"base":base_json}),
+    );
+    assert_eq!(diff["data"]["counts"]["fixed"], 1, "{diff}");
+    validate_structured_content(&structured);
+    drop(reader);
+    drop(client);
+    thread.join().unwrap().unwrap();
+}
