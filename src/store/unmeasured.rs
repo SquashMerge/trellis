@@ -175,47 +175,149 @@ fn min(a: Option<usize>, b: Option<usize>) -> Option<usize> {
     }
 }
 
+/// #1738: the macros whose literal arguments stay literals, by their last path segment: the
+/// std and core format, assertion and data macros, Decision 0019's measured macros, and the
+/// conventional ecosystem data and event macros (`json!`, `anyhow!`, `log` and `tracing`).
+/// Any other macro, a user `macro_rules!` included, may turn a literal into code: forward it
+/// to `include!`, or concatenate it into an identifier.
+const LITERAL_MACROS: &[&[u8]] = &[
+    b"format",
+    b"print",
+    b"println",
+    b"eprint",
+    b"eprintln",
+    b"write",
+    b"writeln",
+    b"format_args",
+    b"panic",
+    b"unreachable",
+    b"todo",
+    b"unimplemented",
+    b"assert",
+    b"assert_eq",
+    b"assert_ne",
+    b"debug_assert",
+    b"debug_assert_eq",
+    b"debug_assert_ne",
+    b"matches",
+    b"vec",
+    b"dbg",
+    b"concat",
+    b"stringify",
+    b"env",
+    b"option_env",
+    b"include_str",
+    b"include_bytes",
+    b"line",
+    b"file",
+    b"column",
+    b"module_path",
+    b"cfg",
+    b"compile_error",
+    b"json",
+    b"anyhow",
+    b"bail",
+    b"ensure",
+    b"trace",
+    b"debug",
+    b"info",
+    b"warn",
+    b"error",
+    b"event",
+];
+
+/// The names of [`LITERAL_MACROS`] that have a format string. A region that is one string
+/// literal is the format string of one of them (Decision 0019 item 4).
+const FORMAT_MACROS: &[&[u8]] = &[
+    b"format",
+    b"print",
+    b"println",
+    b"eprint",
+    b"eprintln",
+    b"write",
+    b"writeln",
+    b"format_args",
+    b"panic",
+    b"unreachable",
+    b"todo",
+    b"unimplemented",
+    b"assert",
+    b"assert_eq",
+    b"assert_ne",
+    b"debug_assert",
+    b"debug_assert_eq",
+    b"debug_assert_ne",
+    b"anyhow",
+    b"bail",
+    b"ensure",
+    b"trace",
+    b"debug",
+    b"info",
+    b"warn",
+    b"error",
+];
+
+/// What the token at a scan position is.
+enum Token {
+    Comment,
+    Char,
+    /// A string literal, with its text's range and whether it is raw.
+    Str(usize, usize, bool),
+}
+
 /// #1738: what measuring an opaque Rust region as Rust could find there, as two copies of its
-/// bytes with the rest blanked to spaces, so offsets are kept. A comment, a character literal
-/// and a string literal can never hold a call: measured as Rust, a literal is a literal, and a
-/// declarative macro cannot turn one into an identifier (a procedural macro can; that is the
-/// stated `procMacros` limit). So `calls` blanks them, except where [`rust_regions`] finds a
-/// construct that makes code from a literal. `references` blanks comments and
-/// character literals, and every string literal except the inside of its `{…}` placeholders,
-/// where a format macro reads implicit captures and `name$` widths, which may name a `const`
-/// or `static`. A non-raw literal is judged by its decoded value.
+/// bytes with the rest blanked to spaces, so offsets are kept.
 ///
-/// Everything else is code, including the name of a `name = value` format argument: a bare
-/// `format!` may be a user macro that calls it. The region starts at a token, since every gap
-/// is a whole syntax node or token run. Wherever the scan is unsure of a token boundary (a
-/// literal or comment it cannot close, a quote it cannot classify, an identifier directly
-/// before a quote that is not a literal prefix), it stops and the rest of the region stays
-/// code: a false `partial` is safe, a false `complete` is not.
-fn rust_masks(text: &[u8]) -> (Vec<u8>, Vec<u8>) {
+/// - **Comments** never hold a site, so both copies blank them.
+/// - **Literals** are blanked only where every macro invocation around them in the region is
+///   one of [`LITERAL_MACROS`] and not shadowed by a `macro_rules!` of the same name in the
+///   document (`shadowed`). There a literal is a literal: it cannot hold a call, so `calls`
+///   blanks it. `references` keeps the inside of each `{…}` placeholder of a string
+///   literal, where a format macro reads implicit captures and `name$` widths, which may name
+///   a `const` or `static`; a non-raw literal is judged by its decoded value. A region that is
+///   one string literal is a format string (Decision 0019 item 4), blanked unless a format
+///   macro's name is shadowed. Inside any other macro, literals stay code.
+/// - **Everything else is code**, including the name of a `name = value` format argument: a
+///   bare `format!` may be a user macro that calls it.
+///
+/// The region starts at a token, since every gap is a whole syntax node or token run. Wherever
+/// the scan is unsure of a token boundary (a literal or comment it cannot close, a quote it
+/// cannot classify, a word directly before a quote that is not a literal prefix), it stops and
+/// the rest of the region stays code: a false `partial` is safe, a false `complete` is not.
+fn rust_masks(text: &[u8], shadowed: &BTreeSet<Vec<u8>>) -> (Vec<u8>, Vec<u8>) {
+    let trusted = |name: &[u8]| {
+        let name = name.strip_prefix(b"r#").unwrap_or(name);
+        LITERAL_MACROS.contains(&name) && !shadowed.contains(name)
+    };
+    let format_shadowed = FORMAT_MACROS.iter().any(|name| shadowed.contains(*name));
     let mut calls = text.to_vec();
     let mut references = text.to_vec();
+    // Each open delimiter: whether its group may hold skipped literals (false inside an
+    // untrusted macro invocation). The last word, and whether a `!` followed it.
+    let mut groups: Vec<bool> = Vec::new();
+    let mut invocation: Option<(usize, usize, bool)> = None;
     let mut at = 0;
     while at < text.len() {
-        // The token's range, and for a string literal its text's range and whether it is raw.
-        let (end, string) = match text[at] {
+        let (end, token) = match text[at] {
             b'/' if text.get(at + 1) == Some(&b'/') => {
                 let end = text[at..]
                     .iter()
                     .position(|&byte| byte == b'\n')
                     .map_or(text.len(), |n| at + n);
-                (end, None)
+                (end, Token::Comment)
             }
             b'/' if text.get(at + 1) == Some(&b'*') => match block_comment_end(text, at) {
-                Some(end) => (end, None),
+                Some(end) => (end, Token::Comment),
                 None => break,
             },
             b'"' => match string_end(text, at + 1) {
-                Some(end) => (end, Some((at + 1, end - 1, false))),
+                Some(end) => (end, Token::Str(at + 1, end - 1, false)),
                 None => break,
             },
             b'\'' => match char_end(text, at) {
-                Some(Quote::Char(end)) => (end, None),
+                Some(Quote::Char(end)) => (end, Token::Char),
                 Some(Quote::Lifetime) => {
+                    invocation = None;
                     at += 1;
                     continue;
                 }
@@ -237,12 +339,12 @@ fn rust_masks(text: &[u8]) -> (Vec<u8>, Vec<u8>) {
                     let mut closing = vec![b'"'];
                     closing.resize(hashes + 1, b'#');
                     match occurrences(&text[open..], &closing).next() {
-                        Some(n) => (open + n + closing.len(), Some((open, open + n, true))),
+                        Some(n) => (open + n + closing.len(), Token::Str(open, open + n, true)),
                         None => break,
                     }
                 } else if matches!(prefix, b"b" | b"c") && hashes == 0 && next == Some(&b'"') {
                     match string_end(text, word + 1) {
-                        Some(end) => (end, Some((word + 1, end - 1, false))),
+                        Some(end) => (end, Token::Str(word + 1, end - 1, false)),
                         None => break,
                     }
                 } else {
@@ -256,46 +358,83 @@ fn rust_masks(text: &[u8]) -> (Vec<u8>, Vec<u8>) {
                             .position(|&byte| !word_byte(byte))
                             .map_or(text.len(), |n| word + 1 + n);
                     }
-                    // A byte literal `b'x'` is scanned from its quote. Any other identifier
+                    // A byte literal `b'x'` is scanned from its quote. Any other word
                     // directly before a quote is not a token boundary this scan knows.
                     match text.get(word) {
                         Some(b'\'') if &text[at..word] == b"b" => {}
                         Some(b'"' | b'\'') => break,
-                        _ => {}
+                        _ => invocation = Some((at, word, false)),
                     }
                     at = word;
                     continue;
                 }
             }
-            _ => {
+            byte => {
+                match byte {
+                    b'!' => {
+                        invocation = invocation
+                            .filter(|&(_, _, bang)| !bang)
+                            .map(|(from, to, _)| (from, to, true));
+                    }
+                    b'(' | b'[' | b'{' => {
+                        let group = match invocation {
+                            Some((from, to, true)) => trusted(&text[from..to]),
+                            _ => true,
+                        };
+                        groups.push(group);
+                        invocation = None;
+                    }
+                    b')' | b']' | b'}' => {
+                        groups.pop();
+                        invocation = None;
+                    }
+                    byte if byte.is_ascii_whitespace() => {}
+                    _ => invocation = None,
+                }
                 at += 1;
                 continue;
             }
         };
-        calls[at..end].fill(b' ');
-        references[at..end].fill(b' ');
-        if let Some((open, close, raw)) = string {
-            keep_placeholders(&text[open..close], &mut references[open..close], raw);
+        let skip = match token {
+            Token::Comment => true,
+            Token::Char | Token::Str(..) => {
+                let bare = at == 0 && end == text.len() && matches!(token, Token::Str(..));
+                invocation = None;
+                groups.iter().all(|&group| group) && !(bare && format_shadowed)
+            }
+        };
+        if skip {
+            calls[at..end].fill(b' ');
+            references[at..end].fill(b' ');
+            if let Token::Str(open, close, raw) = token {
+                keep_placeholders(&text[open..close], &mut references[open..close], raw);
+            }
         }
         at = end;
     }
     (calls, references)
 }
 
-/// #1738: the masks of one document's opaque Rust regions. Two constructs turn a literal into
-/// code, so they are exceptions to skipping literals:
+/// #1738: the masks of one document's opaque Rust regions. A `macro_rules!` in them shadows a
+/// [`LITERAL_MACROS`] name in the whole document. Two constructs turn a literal into code:
 /// - `include!` (by any path) compiles another file's text in place. Its literal is a path,
 ///   so no name test can see the calls it brings in: a region that invokes it could hold any
 ///   call or reference, as [`Probe::Within`] does. `include_str!` and `include_bytes!` bring
 ///   in data, not code.
 /// - `${concat(…)}` and `concat_idents!` build identifiers from literals and other tokens. A
-///   document whose regions use either keeps every literal as code. Such a macro defined in
-///   another document is not seen; both are unstable (feature-gated).
+///   document whose regions use either keeps every literal as code.
+///
+/// A user macro defined in another document stays untrusted, so its literals stay code; a
+/// `macro_rules!` that shadows a [`LITERAL_MACROS`] name from another document is not seen.
 fn rust_regions(regions: Vec<(usize, Vec<u8>)>) -> Vec<Region> {
+    let shadowed: BTreeSet<Vec<u8>> = regions
+        .iter()
+        .flat_map(|(_, bytes)| macro_definitions(bytes))
+        .collect();
     let mut regions: Vec<_> = regions
         .into_iter()
         .map(|(start, bytes)| {
-            let (calls, references) = rust_masks(&bytes);
+            let (calls, references) = rust_masks(&bytes, &shadowed);
             let include = macro_call(&calls, b"include");
             Region {
                 start,
@@ -322,6 +461,33 @@ fn rust_regions(regions: Vec<(usize, Vec<u8>)>) -> Vec<Region> {
         }
     }
     regions
+}
+
+/// The names `macro_rules!` defines in `text`, read from its bytes (a mention in a literal or
+/// comment only adds a name, which is conservative).
+fn macro_definitions(text: &[u8]) -> Vec<Vec<u8>> {
+    let skip = |mut at: usize| {
+        while text.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        at
+    };
+    occurrences(text, b"macro_rules")
+        .filter(|&at| at == 0 || !identifier_byte(text[at - 1]))
+        .filter_map(|at| {
+            let bang = skip(at + b"macro_rules".len());
+            (text.get(bang) == Some(&b'!')).then_some(())?;
+            let mut from = skip(bang + 1);
+            if text[from..].starts_with(b"r#") {
+                from += 2;
+            }
+            let to = text[from..]
+                .iter()
+                .position(|&byte| !identifier_byte(byte))
+                .map_or(text.len(), |n| from + n);
+            (from < to).then(|| text[from..to].to_vec())
+        })
+        .collect()
 }
 
 /// The offset of the first whole identifier `name` in `code` followed by `!`, with only
@@ -1318,91 +1484,150 @@ mod tests {
         }
     }
 
-    /// #1738: string literals, so format strings, and comments in opaque regions cannot hold
-    /// a call. These are the issue's spurious gap samples.
+    /// `Some(offset of needle in text)`, so expectations need no counting.
+    fn at(text: &str, needle: &str) -> Option<usize> {
+        Some(text.find(needle).unwrap())
+    }
+
+    /// #1738: in a known macro, string literals (so format strings) and comments cannot hold a
+    /// call. These are the issue's spurious gap samples.
     #[test]
-    fn a_call_probe_skips_literals_and_comments() {
+    fn a_call_probe_skips_literals_and_comments_in_known_macros() {
         let call = |text: &str, name| opaque(text).first(Probe::Name(name));
-        // A format string gap (tests/daemon/cli.rs:2855) and its captures.
+        // A format string gap (tests/daemon/cli.rs:2855) is one literal region.
         let format = r#""{name}: prior selected source: {source_at}""#;
         assert_eq!(call(format, "source_at"), None);
         assert_eq!(call(format, "name"), None);
-        assert_eq!(call(format, "prior"), None);
-        // A whole opaque invocation whose argument is a string. (`include!` itself is the
-        // exception: it compiles the file, so it could hold any call; see below.)
-        assert_eq!(
-            call(r#"include_str!("build/extractor_inputs.rs")"#, "build"),
-            None
-        );
-        assert_eq!(call(r#"env!("build")"#, "build"), None);
         assert_eq!(call(r#""driver: build scripts: {error}""#, "error"), None);
-        assert_eq!(call(r#""driver: build scripts: {error}""#, "build"), None);
         let json = r#"json!({"displayName":"open_for_tests","kind":"function"})"#;
         assert_eq!(call(json, "open_for_tests"), None);
         assert_eq!(call(json, "displayName"), None);
-        // Every literal form, and comments.
         for text in [
-            r##"m!(r#"open_for_tests()"#)"##,
-            r#"m!(br"open_for_tests", b"open_for_tests", c"open_for_tests")"#,
-            r#"m!("escaped \" open_for_tests")"#,
-            "m!(// open_for_tests()\n1)",
-            "m!(/* outer /* open_for_tests() */ still open_for_tests() */ 1)",
+            r#"include_str!("build/extractor_inputs.rs")"#,
+            r#"env!("open_for_tests")"#,
+            r##"println!(r#"open_for_tests()"#)"##,
+            r#"std::println!(br"open_for_tests", b"open_for_tests", c"open_for_tests")"#,
+            r#"assert_eq!(x, "escaped \" open_for_tests", 'o')"#,
+            r#"tracing::info!(target: "open_for_tests", "{}", vec!["open_for_tests"])"#,
+            "other!(// open_for_tests()\n1)",
+            "other!(/* outer /* open_for_tests() */ still open_for_tests() */ 1)",
             "/// open_for_tests()\nconst A: u8 = 1;",
+            r#"#[serde(default = "open_for_tests")]"#,
         ] {
             assert_eq!(call(text, "open_for_tests"), None, "{text}");
         }
         // A Kelvin sign in a literal spells nothing.
-        assert_eq!(call("m!(\"\u{212A}\")", "K"), None);
-        assert_eq!(call("m!(\"\u{212A}\", \u{212A}())", "K"), Some(10));
+        assert_eq!(call("format!(\"\u{212A}\")", "K"), None);
+        let text = "format!(\"\u{212A}\", \u{212A}())";
+        assert_eq!(call(text, "K"), at(text, "\u{212A}()"));
+    }
+
+    /// #1738: any other macro, a user `macro_rules!` included, may turn a literal into code (a
+    /// forwarded `include!`, a concatenated identifier), so its literals stay code. So do the
+    /// literals of a known macro nested in one, and of a known name the document shadows.
+    #[test]
+    fn literals_in_other_or_shadowed_macros_stay_code() {
+        let call = |text: &str| opaque(text).first(Probe::Name("target"));
+        for text in [
+            r#"invoke!("target")"#,
+            r#"crate::invoke![r"target"]"#,
+            r#"invoke!(format!("target"))"#,
+            r#"format!("{}", invoke!("target"))"#,
+            r#"json!({"a": invoke!{"target"}})"#,
+        ] {
+            assert_eq!(call(text), at(text, "target"), "{text}");
+        }
+        // A `macro_rules!` with a known name anywhere in the document shadows it there.
+        let shadowed = |definition| {
+            regions(&[(0, definition), (100, r#"json!("target")"#)]).first(Probe::Name("target"))
+        };
+        assert_eq!(
+            shadowed("macro_rules! json { ($s:literal) => { $s }; }"),
+            Some(107)
+        );
+        assert_eq!(
+            shadowed("macro_rules! other { ($s:literal) => { $s }; }"),
+            None
+        );
+        // A shadowed format macro makes a lone format string code too.
+        let format = regions(&[
+            (0, "macro_rules! r#format { ($s:literal) => { $s }; }"),
+            (100, r#""{target}""#),
+        ]);
+        assert_eq!(format.first(Probe::Name("target")), Some(102));
+        assert_eq!(
+            regions(&[
+                (0, "macro_rules! dbg2 { () => {}; }"),
+                (100, r#""{target}""#)
+            ])
+            .first(Probe::Name("target")),
+            None
+        );
     }
 
     /// #1738: a real call in an opaque token tree still matches, including after literals the
     /// scan must close correctly, and anything the scan cannot close stays code.
     #[test]
     fn a_call_probe_still_matches_calls_in_token_trees() {
-        let call = |text: &str, name| opaque(text).first(Probe::Name(name));
-        assert_eq!(call("vec![foo()]", "foo"), Some(5));
-        assert_eq!(call("assert_eq!(bar(), 1)", "bar"), Some(11));
-        assert_eq!(call(r#"m!("{x}", foo())"#, "foo"), Some(10));
-        // A character literal holding a quote opens no string; a lifetime opens no literal.
-        assert_eq!(call(r#"m!('"', foo())"#, "foo"), Some(8));
-        assert_eq!(call(r#"m!(b'"', '\'', '\u{22}', foo())"#, "foo"), Some(25));
-        assert_eq!(call("m!(&'a x, foo(), \"y\")", "foo"), Some(10));
-        assert_eq!(call("m!('label: loop { foo() })", "foo"), Some(18));
-        // A raw string closes only at its own hashes; a raw identifier is code.
-        assert_eq!(call(r###"m!(r#"a"b"#, foo())"###, "foo"), Some(13));
-        assert_eq!(call("m!(r#foo())", "foo"), Some(5));
+        let call = |text: &str| opaque(text).first(Probe::Name("foo"));
+        for text in [
+            "vec![foo()]",
+            "assert_eq!(foo(), 1)",
+            r#"format!("{x}", foo())"#,
+            // A character literal holding a quote opens no string; a lifetime opens none.
+            r#"format!('"', foo())"#,
+            r#"format!(b'"', '\'', '\u{22}', foo())"#,
+            "format!(&'a x, foo(), \"y\")",
+            "format!('label: loop { foo() })",
+            // A raw string closes only at its own hashes; a raw identifier is code.
+            r###"format!(r#"a"b"#, foo())"###,
+            "format!(r#foo())",
+        ] {
+            assert_eq!(call(text), at(text, "foo"), "{text}");
+        }
         // Unterminated: the rest stays code.
-        assert_eq!(call(r#"m!("open foo()"#, "foo"), Some(9));
-        assert_eq!(call("m!(/* foo()", "foo"), Some(6));
-        assert_eq!(call(r##"m!(r#"foo()"##, "foo"), Some(6));
-        // Outgoing calls: a `(` counts only outside literals and comments.
+        for text in [
+            r#"format!("open foo()"#,
+            "format!(/* foo()",
+            r##"format!(r#"foo()"##,
+        ] {
+            assert_eq!(call(text), at(text, "foo"), "{text}");
+        }
+        // Outgoing calls: a `(` counts only outside skipped literals and comments.
         let within = |text: &str| opaque(text).first(Probe::CallWithin(0, text.len()));
         assert_eq!(within(r#"#[doc = "see f()"]"#), None);
         assert_eq!(within(r#""calls f() {x}""#), None);
-        assert_eq!(within("m![/* f() */ 1]"), None);
-        assert_eq!(within(r#"m!["(", f(1)]"#), Some(9));
+        assert_eq!(within("json![/* f() */ 1]"), None);
+        let text = r#"json!["(", f(1)]"#;
+        assert_eq!(within(text), at(text, "(1)"));
+        let text = r#"other!["(", 1]"#;
+        assert_eq!(within(text), at(text, "(\""));
         // Find and whole-record probes still read the region's own bytes.
-        let text = r#"m!("open_for_tests")"#;
-        assert_eq!(opaque(text).first(Probe::Contains("FOR_TESTS")), Some(9));
+        let text = r#"json!("open_for_tests")"#;
+        assert_eq!(
+            opaque(text).first(Probe::Contains("FOR_TESTS")),
+            at(text, "for_tests")
+        );
         assert_eq!(opaque(text).first(Probe::Within(0, 3)), Some(0));
     }
 
-    /// #1738: a reference probe skips comments and literal text, but a format placeholder may
-    /// capture a `const` or `static` by name (`{NAME}`, `{:NAME$}`), so it still matches there,
-    /// in any string literal (a declarative macro may pass one to a format macro). A non-raw
-    /// literal is judged by its decoded value.
+    /// #1738: a reference probe skips comments and literal text in known macros, but a format
+    /// placeholder may capture a `const` or `static` by name (`{NAME}`, `{:NAME$}`), so it
+    /// still matches there. A non-raw literal is judged by its decoded value.
     #[test]
     fn a_reference_probe_keeps_format_placeholders() {
         let reference = |text: &str, name| opaque(text).first(Probe::Reference(name));
         let format = r#""{name}: prior selected source: {source_at}""#;
-        assert_eq!(reference(format, "source_at"), Some(33));
-        assert_eq!(reference(format, "name"), Some(2));
+        assert_eq!(reference(format, "source_at"), at(format, "source_at"));
+        assert_eq!(reference(format, "name"), at(format, "name"));
         assert_eq!(reference(format, "prior"), None);
-        assert_eq!(reference(r#""{x:>WIDTH$.PREC$}""#, "WIDTH"), Some(5));
-        assert_eq!(reference(r#""{x:>WIDTH$.PREC$}""#, "PREC"), Some(12));
-        assert_eq!(reference(r##"r#"{LIMIT}"#"##, "LIMIT"), Some(4));
-        assert_eq!(reference(r#"m!("{LIMIT", 1)"#, "LIMIT"), Some(5));
+        let text = r#""{x:>WIDTH$.PREC$}""#;
+        assert_eq!(reference(text, "WIDTH"), at(text, "WIDTH"));
+        assert_eq!(reference(text, "PREC"), at(text, "PREC"));
+        let text = r##"r#"{LIMIT}"#"##;
+        assert_eq!(reference(text, "LIMIT"), at(text, "LIMIT"));
+        let text = r#"format!("{LIMIT", 1)"#;
+        assert_eq!(reference(text, "LIMIT"), at(text, "LIMIT"));
         // Escaped braces are text.
         assert_eq!(reference(r#""{{LIMIT}} {}""#, "LIMIT"), None);
         // A non-raw literal is judged by its decoded value, written from its text's start.
@@ -1415,19 +1640,20 @@ mod tests {
         assert_eq!(reference(r#""\x7b\x7bLIMIT}}""#, "LIMIT"), None);
         assert_eq!(reference(r#"r"\x7bLIMIT}""#, "LIMIT"), None);
         // An escape that does not decode keeps the literal's text.
-        assert_eq!(reference(r#""\q LIMIT""#, "LIMIT"), Some(4));
+        let text = r#""\q LIMIT""#;
+        assert_eq!(reference(text, "LIMIT"), at(text, "LIMIT"));
         // Text, comments and character literals hold no reference.
-        assert_eq!(
-            reference(r#"include_str!("build/extractor_inputs.rs")"#, "build"),
-            None
-        );
-        assert_eq!(
-            reference(r#"json!({"displayName":"LIMIT"})"#, "LIMIT"),
-            None
-        );
-        assert_eq!(reference("m!(/* {LIMIT} */ 1)", "LIMIT"), None);
-        assert_eq!(reference("m!(// {LIMIT}\n1)", "LIMIT"), None);
-        assert_eq!(reference("m!(LIMIT)", "LIMIT"), Some(3));
+        for text in [
+            r#"include_str!("LIMIT.rs")"#,
+            r#"json!({"displayName":"LIMIT"})"#,
+            "other!(/* {LIMIT} */ 1)",
+            "other!(// {LIMIT}\n1)",
+        ] {
+            assert_eq!(reference(text, "LIMIT"), None, "{text}");
+        }
+        for text in ["other!(LIMIT)", r#"other!("LIMIT")"#] {
+            assert_eq!(reference(text, "LIMIT"), at(text, "LIMIT"), "{text}");
+        }
     }
 
     /// #1738: `include!` compiles another file in place, so a region that invokes it could
@@ -1435,32 +1661,41 @@ mod tests {
     /// `include_bytes!` bring in data.
     #[test]
     fn an_include_could_hold_any_site() {
-        for (text, at) in [
-            (r#"include!("generated.inc")"#, 0),
-            (r#"m![1, ::core::include!("generated.inc")]"#, 14),
-            (r#"m![std :: include ! ("generated.inc")]"#, 10),
-            (r#"m![r#include!("generated.inc")]"#, 5),
-            ("m![/* c */ include /* c */ ! (\"generated.inc\")]", 11),
+        for text in [
+            r#"include!("generated.inc")"#,
+            r#"json![1, ::core::include!("generated.inc")]"#,
+            r#"json![std :: include ! ("generated.inc")]"#,
+            r#"json![r#include!("generated.inc")]"#,
+            "json![/* c */ include /* c */ ! (\"generated.inc\")]",
         ] {
+            let include = text.rfind("include").unwrap();
             let document = opaque(text);
-            assert_eq!(document.first(Probe::Name("target")), Some(at), "{text}");
+            assert_eq!(
+                document.first(Probe::Name("target")),
+                Some(include),
+                "{text}"
+            );
             assert_eq!(
                 document.first(Probe::Reference("target")),
-                Some(at),
+                Some(include),
                 "{text}"
             );
             assert_eq!(
                 document.first(Probe::CallWithin(0, text.len())),
-                Some(at),
+                Some(include),
                 "{text}"
             );
             // Outside the declaration's range, it holds none of its calls.
-            assert_eq!(document.first(Probe::CallWithin(0, at)), None, "{text}");
+            assert_eq!(
+                document.first(Probe::CallWithin(0, include)),
+                None,
+                "{text}"
+            );
         }
         for text in [
-            r#"m!(include_str!("target.rs"), include_bytes!("target.rs"))"#,
-            r#"m!("include!(\"target.rs\")") // include!("x")"#,
-            r#"m!(included!("target.inc"), include)"#,
+            r#"json!(include_str!("target.rs"), include_bytes!("target.rs"))"#,
+            r#"json!("include!(\"target.rs\")") // include!("x")"#,
+            r#"json!(included, "target.inc", include)"#,
         ] {
             assert_eq!(opaque(text).first(Probe::Name("target")), None, "{text}");
         }
@@ -1470,27 +1705,30 @@ mod tests {
     /// document whose regions use either keeps every literal as code, in all its regions.
     #[test]
     fn a_document_that_concatenates_identifiers_keeps_its_literals() {
-        let invocation = r#"invoke!("target")"#;
+        let invocation = r#"json!("target")"#;
         assert_eq!(opaque(invocation).first(Probe::Name("target")), None);
         for definition in [
             r#"macro_rules! invoke { ($name:literal) => { ${concat("", $name)}() }; }"#,
             "macro_rules! invoke { ($name:ident) => { $ { concat ($name, _x) }() }; }",
-            "m!(concat_idents!(a, b))",
+            "json!(concat_idents!(a, b))",
         ] {
             let document = regions(&[(0, definition), (200, invocation)]);
             assert_eq!(
                 document.first(Probe::Name("target")),
-                Some(209),
+                Some(207),
                 "{definition}"
             );
             assert_eq!(
                 document.first(Probe::Reference("target")),
-                Some(209),
+                Some(207),
                 "{definition}"
             );
         }
         // Text that only mentions it does not count.
-        let document = regions(&[(0, r#"m!("${concat(x)}", concat(1))"#), (200, invocation)]);
+        let document = regions(&[
+            (0, r#"json!("${concat(x)}", concat(1))"#),
+            (200, invocation),
+        ]);
         assert_eq!(document.first(Probe::Name("target")), None);
     }
 
@@ -1508,27 +1746,30 @@ mod tests {
         };
         for text in [
             // A raw identifier directly before an escaped literal (valid Rust 2024).
-            r#"pass!(r#r"first\"inside" first_target(), "tail")"#,
+            r#"json!(r#r"first\"inside" first_target(), "tail")"#,
             // Any other word directly before a quote, ASCII or not.
-            r#"m!(x"first\"inside" first_target(), "tail")"#,
-            "m!(\u{e9}\"first\\\"inside\" first_target(), \"tail\")",
+            r#"json!(x"first\"inside" first_target(), "tail")"#,
+            "json!(\u{e9}\"first\\\"inside\" first_target(), \"tail\")",
             // A quote that is neither a character literal nor an ASCII lifetime.
-            r#"m!(' "', first_target(), "tail")"#,
-            "m!('\u{e9}x \"a\\\" first_target(), \"tail\")",
-            r#"m!('\q', "a\" first_target(), "tail")"#,
+            r#"json!(' "', first_target(), "tail")"#,
+            "json!('\u{e9}x \"a\\\" first_target(), \"tail\")",
+            r#"json!('\q', "a\" first_target(), "tail")"#,
         ] {
             assert_eq!(both(text, "first_target"), (true, true), "{text}");
         }
         // A long `\u{…}` escape with underscores is one character literal; the scan goes on.
-        let text = r#"m!('\u{0_0_0_0_0_0_2_2}', "first_target", first_target())"#;
-        assert_eq!(opaque(text).first(Probe::Name("first_target")), Some(42));
+        let text = r#"json!('\u{0_0_0_0_0_0_2_2}', "first_target", first_target())"#;
         assert_eq!(
-            opaque(r#"m!('\u{0_0_2_2}', "first_target")"#).first(Probe::Name("first_target")),
+            opaque(text).first(Probe::Name("first_target")),
+            at(text, "first_target()")
+        );
+        assert_eq!(
+            opaque(r#"json!('\u{0_0_2_2}', "first_target")"#).first(Probe::Name("first_target")),
             None
         );
         // A raw identifier and a raw lifetime are code, and the scan goes on after them.
         assert_eq!(
-            opaque(r#"m!(r#match, 'r#a, "first_target")"#).first(Probe::Name("first_target")),
+            opaque(r#"json!(r#match, 'r#a, "first_target")"#).first(Probe::Name("first_target")),
             None
         );
         assert_eq!(

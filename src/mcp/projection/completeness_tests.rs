@@ -1322,13 +1322,13 @@ fn names_in_literals_comments_and_format_strings_are_not_call_gaps() {
     }
 }
 
-/// #1738: outgoing calls need a `(` outside literals and comments in an opaque region.
+/// #1738: outgoing calls need a `(` outside skipped literals and comments in an opaque region.
 #[test]
 fn a_parenthesis_in_a_format_string_is_not_an_outgoing_gap() {
     let fixture = PublishedFixture::new(
         &[(
             "src/o.rs",
-            "fn Target() {}\nfn O() {\n    Target();\n    eprintln!(\"calls f() for {x}\", x = 1);\n    wrap![\"g()\" /* h() */];\n}\nfn P() {\n    Target();\n    wrap!(\"g()\", hidden());\n}\n",
+            "fn Target() {}\nfn O() {\n    Target();\n    eprintln!(\"calls f() for {x}\", x = 1);\n    json![\"g()\" /* h() */];\n}\nfn P() {\n    Target();\n    wrap!(\"g()\", hidden());\n}\n",
         )],
         &[("src/o.rs", "src/o.rs")],
     );
@@ -1397,6 +1397,46 @@ fn an_included_fragment_could_hold_a_call() {
             completeness["gaps"],
             json!([{"path":"src/lib.rs","line":2}]),
             "{path} {page}"
+        );
+    }
+}
+
+/// #1738: a user macro may turn a literal into code (here, from another file, by concatenating
+/// it into an identifier), so literals in any macro outside the known list stay code. A known
+/// name that the document shadows with its own `macro_rules!` loses its place on the list.
+#[test]
+fn literals_in_user_or_shadowed_macros_could_hold_a_call() {
+    for (files, line) in [
+        (
+            vec![
+                (
+                    "src/macros.rs",
+                    "macro_rules! invoke { ($name:literal) => { ${concat(\"\", $name)}() }; }\npub fn helper() {}\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub fn target() {}\npub fn caller() { invoke!(\"target\") }\n",
+                ),
+            ],
+            2,
+        ),
+        (
+            vec![(
+                "src/lib.rs",
+                "macro_rules! format { ($s:literal) => { $s }; }\npub fn target() {}\npub fn caller() { let _ = format!(\"{target}\"); }\n",
+            )],
+            3,
+        ),
+    ] {
+        let fixture = PublishedFixture::new(&files, &[]);
+        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["status"], "partial", "{page}");
+        assert_eq!(completeness["gapDocuments"], 1, "{page}");
+        assert_eq!(
+            completeness["gaps"],
+            json!([{"path":"src/lib.rs","line":line}]),
+            "{page}"
         );
     }
 }
