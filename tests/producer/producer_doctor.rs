@@ -1006,6 +1006,10 @@ fn maven_config_workaround_needs_a_defined_compiler_memory_key() {
         ("-Dmaven.compiler.maxmem=1g", false),
         ("-Dmaven.compiler.meminitial=2G", false),
         ("-Dmaven.compiler.maxmem=1024k", false),
+        // A suffix without digits: javac rejects `-J-Xmxm`.
+        ("-Dmaven.compiler.maxmem=m", false),
+        ("-Dmaven.compiler.meminitial=M", false),
+        ("-Dmaven.compiler.maxmem=mm", false),
         (
             "-Dmaven.compiler.maxmem=1024m\n-Dmaven.compiler.maxmem=1g",
             false,
@@ -1094,4 +1098,45 @@ fn a_failing_version_probe_gives_no_warning() {
         b"#!/bin/sh\necho 'GNU bash, version 3.2.57(1)-release (fake)'\nexit 2\n",
     );
     assert_eq!(build_warning(&host), Value::Null);
+}
+
+/// #1755: doctor reads at most 64 KiB of `.mvn/maven.config` and suppresses the warning only
+/// when the whole file fits. A file exactly at the bound with a valid value suppresses it; one
+/// past the bound warns, whether or not an override follows the bound (Prime2's 67,555-byte case:
+/// `1024m` at the top, an empty override after 64 KiB).
+#[test]
+fn an_oversized_maven_config_never_suppresses_the_warning() {
+    const BOUND: usize = 64 * 1024;
+    let host = Host::new(&["pom.xml", "src/main/java/A.java"]);
+    host.jdk();
+    write_exe(&host.bin().join("mvn"), b"#!/bin/sh\n");
+    fake_bash(&host.bin(), "3.2.57");
+    let config = host.checkout().join(".mvn/maven.config");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    // `-Dmaven.compiler.maxmem=1024m`, then comment lines to `len` bytes, then `tail`.
+    let padded = |len: usize, tail: &str| {
+        let mut text = String::from("-Dmaven.compiler.maxmem=1024m\n");
+        while text.len() + tail.len() < len {
+            let line = (len - tail.len() - text.len()).min(80);
+            text.push_str(&"#".repeat(line - 1));
+            text.push('\n');
+        }
+        text.push_str(tail);
+        assert_eq!(text.len(), len);
+        text
+    };
+    fs::write(&config, padded(BOUND, "")).unwrap();
+    assert_eq!(build_warning(&host), Value::Null);
+    let override_line = "-Dmaven.compiler.maxmem=\n";
+    fs::write(&config, padded(BOUND, override_line)).unwrap();
+    assert_eq!(build_warning(&host)["code"], "scip_java_bash_unsupported");
+    for config_text in [padded(67_555, override_line), padded(BOUND + 1, "")] {
+        fs::write(&config, &config_text).unwrap();
+        assert_eq!(
+            build_warning(&host)["code"],
+            "scip_java_bash_unsupported",
+            "{} bytes",
+            config_text.len()
+        );
+    }
 }

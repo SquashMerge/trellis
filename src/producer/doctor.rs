@@ -635,15 +635,18 @@ pub fn maven_config_sets_compiler_memory(config: &str) -> bool {
 /// default plugin, 3.13.0, ignores any other value, so javac then gets no `-J` option.
 /// `AbstractCompilerMojo.getMemoryValue` (maven-compiler-plugin-3.13.0,
 /// `AbstractCompilerMojo.java#L859-L879`) accepts a non-empty value that is all digits
-/// (megabytes) or digits followed by `m` or `M`. Its digits are `Character.isDigit`; here they are
-/// ASCII, so another script's digits warn. `1g` and `true` are ignored.
+/// (megabytes) or digits followed by `m` or `M`; `1g` and `true` are ignored. Two differences
+/// keep the warning where javac would still fail: at least one digit is required, because the
+/// plugin also passes a bare `m` or `M`, which javac rejects as `-J-Xmxm`; and its digits are
+/// `Character.isDigit`, where here they are ASCII, so another script's digits warn.
 fn compiler_memory_value(value: &str) -> bool {
     let digits = value.strip_suffix(['m', 'M']).unwrap_or(value);
-    !value.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
 }
 
 /// [`maven_config_sets_compiler_memory`] for the checkout's `.mvn/maven.config`, a regular file
-/// read up to [`MAX_MAVEN_CONFIG_BYTES`]; `false` when there is none or it cannot be read.
+/// of at most [`MAX_MAVEN_CONFIG_BYTES`]; `false` when there is none, it cannot be read, or it is
+/// larger, because a later definition past the bound could override the value.
 fn maven_compiler_memory_set(workspace: &Path) -> bool {
     use std::io::Read;
     let path = workspace.join(MAVEN_CONFIG);
@@ -653,8 +656,12 @@ fn maven_compiler_memory_set(workspace: &Path) -> bool {
     }
     let mut bytes = Vec::new();
     std::fs::File::open(&path)
-        .and_then(|file| file.take(MAX_MAVEN_CONFIG_BYTES).read_to_end(&mut bytes))
+        .and_then(|file| {
+            file.take(MAX_MAVEN_CONFIG_BYTES + 1)
+                .read_to_end(&mut bytes)
+        })
         .is_ok()
+        && bytes.len() as u64 <= MAX_MAVEN_CONFIG_BYTES
         && maven_config_sets_compiler_memory(&String::from_utf8_lossy(&bytes))
 }
 
