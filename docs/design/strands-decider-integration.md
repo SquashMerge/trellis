@@ -85,8 +85,9 @@ packaged separately, for the Rust port only. A fresh rerun of all 1,379 decision
 So the reference Trellis matches is **the 8-bit model's probabilities**, which is what the
 packet records, and 8-bit quantization of this backbone is already shown to keep the
 model's accuracy. Q8_0 is another 8-bit quantization of the same backbone, so it is expected
-to hold; the [parity gate](#parity-gate) confirms it against the 8-bit packet with stated
-tolerances, never against BF16.
+to hold. That is an expectation, not a result: Candle Q8_0 is untested, and the
+[parity gate](#parity-gate)'s shipping gate judges it against the 8-bit MLX reference with
+stated bounds, never against BF16.
 
 ### Later owner rulings: format, install and hosting (2026-12-16 and 2026-12-17)
 
@@ -390,8 +391,9 @@ Yes. Nothing in it needs Python at inference time.
     the PyTorch reference does gives byte-identical weights to that reference. Slice 2
     builds this form first, locally, to separate port errors from quantization error. It
     is never shipped.
-  - **If Q8_0 fails the gate,** the fallbacks are an owner decision. For example, keep the
-    most sensitive matrices at bf16, or ship bf16 (about 9 GB to download).
+  - **If Q8_0 fails the gate,** the slice does not ship and the gate's typed report goes to
+    the owner, whose decision the fallbacks are. For example, keep the most sensitive
+    matrices at bf16, or ship bf16 (about 9 GB to download).
   - There is no GGML type for MLX's affine 8-bit with group 64, so the MLX quantization
     itself can't be run in Candle without a custom kernel. That is not proposed.
 - **The tokenizer** is a standard `tokenizer.json` (Gemma 4, 262,144 tokens). Trellis already
@@ -452,9 +454,19 @@ progress state, and not the model digest over MCP.
 
 This follows the owner-ratified voyage rule in shape: per-item bounds plus no regression in
 aggregate. It is a proposal for ratification. It is run on CPU and on Metal, recorded
-separately. The development bf16 form runs it first, to prove the port. The product form,
-at the chosen [quantization level](#the-quantization-level-a-measured-parameter), must pass
-it against that level's reference packet to ship.
+separately. The development bf16 form runs it first, to prove the port.
+
+It has two parts, with different references, so that losses never add up:
+- **The conversion check (numerics):** stages 1–7 below, against the reference packet that
+  matches the artifact's [quantization level](#the-quantization-level-a-measured-parameter):
+  the 8-bit packet for `q8_0`, or the bundle's author's 4-bit packet for a 4-bit level. It
+  proves the Rust port and the conversion reproduce that level's model, per decision.
+- **The shipping gate (quality):** the final Candle artifact, at either level, must meet the
+  quality bounds below **independently, against the 8-bit MLX reference**. A 4-bit artifact
+  is never judged against the 4-bit model's quality, so 4-bit loss and conversion loss can't
+  accumulate past the bounds.
+
+The product artifact ships only if it passes both.
 
 The slice 0 packet makes the gate **staged**. Each stage feeds the Rust code the
 reference's own inputs for that stage, so a failure names the stage that drifted. The
@@ -469,10 +481,10 @@ Python side.
 | 4. Readout logits | The saved hidden rows | The saved two-code logits (after bf16 rounding, before softcap) | Identical, or one bf16 step where a sum falls on a rounding boundary, as the reference documents |
 | 5. Head features | The saved hidden rows and rounded probabilities | The saved 137 features per block | Within 1e-9 |
 | 6. Level logits | The saved features | The saved three ordered logits per block | Within 1e-9. The probabilities then pass `compare.py --gate 0`: the head port alone is exact. |
-| 7. End to end | The reference requests | The recorded MLX outputs | See below |
+| 7. End to end | The reference requests | The matching-level packet's recorded MLX outputs | See below |
 
-Stage 7 is the full model with the reference's own packets, judged against the 8-bit MLX
-outputs (not BF16), with these tolerances:
+Stage 7 is the full model with the reference's own packets, judged against the
+matching-level packet's recorded MLX outputs (never BF16), with these tolerances:
 - `compare.py --gate 0.05` passes: every probability is within 0.05 of MLX at all three
   levels, the bundle's own portable tolerance.
   - That command also fails on any changed minimum level. Five standard probabilities lie
@@ -480,8 +492,21 @@ outputs (not BF16), with these tolerances:
   - A changed minimum level is therefore accepted only where the MLX probability lies
     within the run's measured maximum error of the cutoff. `--all` lists each one.
 - The decision agrees with MLX on at least 99% of the 1,379 decisions at each level.
-- Accuracy on the gold labels is no more than 0.5 point below MLX's 88.03% (default) and
-  87.74% (concise).
+
+**The shipping gate.** The Candle artifact's outputs on the same 1,379 decisions, compared
+with the 8-bit MLX reference, whatever the artifact's level. **These bounds are proposed,
+for the owner to confirm:**
+- accuracy on the gold labels no more than 0.5 point below 8-bit MLX's 88.03% (default)
+  and 87.74% (concise);
+- Brier within about 0.005 of 0.09014;
+- goal ranking no more than 0.5 point below 96.37%;
+- the maximum per-decision probability difference from the 8-bit probabilities, at all three
+  levels, no more than 0.05, with every changed minimum level listed.
+
+**When the shipping gate fails.** A 4-bit artifact that fails either part falls back to
+`q8_0`, which then runs both parts itself. If `q8_0` fails too, the slice does not ship, and
+the gate writes a typed report: the level, the part and stage, and the bound that failed,
+with its measured value. What happens next is an owner decision.
 
 Two more checks:
 - **Stability.** Two runs of the same binary, bundle and backend give identical
@@ -563,27 +588,37 @@ fixed choice. Exactly one level ships per decider release; Trellis pins that one
 
 | Level | Status | Disk (artifact) | Resident | Fresh-install disk check |
 |---|---|---|---|---|
-| `q8_0` | **Default**, proven by the 8-bit runs | about 4.6 GiB | about 4.6 GiB plus runtime | about 5.6 GiB free |
-| `q4_k` or `q4_0` | Option, chosen by measurement | about 2.4 GiB | about 2.4 GiB plus runtime | about 3.4 GiB free |
+| `q8_0` | **Untested default** for Candle. The MLX 8-bit runs establish the reference, not Candle Q8_0 parity | about 4.6 GiB | about 4.6 GiB plus runtime | about 5.6 GiB free |
+| `q4_k` or `q4_0` | Option: tried only if the selection gate passes, shipped only if the shipping gate passes | about 2.4 GiB | about 2.4 GiB plus runtime | about 3.4 GiB free |
 
 - **The 4-bit format** is one Candle's `QMatMul` supports on Metal and CPU: Q4_K, or Q4_0 if
   Q4_K's results or kernels fall short. Whichever is chosen is converted from BF16 by the
   same tool. The heads stay at their stored precision at every level.
-- **The choice.** The bundle's author is measuring a 4-bit backbone on the same 1,379
-  decisions. A 4-bit level is chosen only if those results stay within these bounds of the
-  8-bit baseline. **The bounds are proposed, for the owner to confirm:**
+- **There are two separate gates.** Both use the same bounds, and both judge against the
+  8-bit MLX baseline.
+  1. **Selection: is 4-bit even tried?** The bundle's author is measuring an MLX 4-bit
+     backbone on the same 1,379 decisions. A 4-bit level is tried only if those MLX 4-bit
+     results stay within the bounds of the 8-bit MLX baseline. If any bound fails, or the
+     owner does not confirm them, the level stays `q8_0`.
+  2. **Shipping: does the Candle artifact hold?** The final Candle artifact, at either
+     level, must independently meet the same bounds against the 8-bit MLX reference
+     ([the shipping gate](#parity-gate)). Passing selection does not count toward it, so
+     no cumulative loss is allowed. A selected 4-bit artifact that fails falls back to
+     `q8_0`, which runs the same gate. If `q8_0` also fails, the slice does not ship and
+     gets a typed report.
+- **The bounds are proposed, for the owner to confirm:**
   - accuracy within 0.5 point of 88.03%;
   - Brier within about 0.005 of 0.09014;
   - goal ranking within 0.5 point of 96.37%;
   - the maximum per-decision probability difference from the 8-bit probabilities, at all
-    three levels, reported, and proposed at no more than 0.05, the bundle's portable
-    tolerance. Changed minimum levels are listed, as in the gate.
-  If any bound fails, or the owner does not confirm them, the level stays `q8_0`.
-- **The parity reference follows the level.** The [parity gate](#parity-gate) runs against
-  the reference packet that matches the chosen level: the 8-bit packet for `q8_0`, and the
-  author's 4-bit packet (the same requests with the 4-bit model's saved hidden rows and
-  probabilities) for a 4-bit level. Trellis never judges a level against another level's
-  outputs, or against BF16.
+    three levels, no more than 0.05, the bundle's portable tolerance, with changed minimum
+    levels listed.
+- **Per-decision parity follows the level; quality never does.** The
+  [conversion check](#parity-gate) runs against the reference packet that matches the
+  level: the 8-bit packet for `q8_0`, or the author's 4-bit packet (the same requests with
+  the 4-bit model's saved hidden rows and probabilities) for a 4-bit level. That checks
+  numerics only. The quality bounds are always against 8-bit MLX, never against another
+  level's outputs or against BF16.
 - **What follows from the level:** the artifact version suffix (`1.0.0-q8_0` or, for
   example, `1.0.0-q4_k`), its pinned sizes and digests, the disk check, the installer's
   memory figure, and slice 2's latency and memory measurement.
@@ -1006,7 +1041,9 @@ Estimates are agent working time, before review.
    - **The conversion tool:** BF16 to the text-only GGUF artifact at a given quantization
      level (Q8_0 by default, or the 4-bit format if the measurement chooses it),
      reproducible, and run once locally.
-   - **The quantized loader:** gate stages 3 and 7 on Metal and CPU, then arms A, B and D.
+   - **The quantized loader:** the conversion check's stages 3 and 7 against the
+     matching-level packet, and the shipping gate against 8-bit MLX, on Metal and CPU;
+     then arms A, B and D. A 4-bit artifact that fails falls back to `q8_0`.
    - **Measurement:** p50 and p95 latency and memory. If Metal's p95 is around 1 s or more,
      that triggers the MLX question (ruling 2).
    - **Owner checkpoint:** gate, accuracy and latency results before any product surface.
