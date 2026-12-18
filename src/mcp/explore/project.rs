@@ -522,8 +522,15 @@ impl Section {
         if self.compact {
             super::compact::page(&mut rows, &mut meta)?;
         }
-        Ok(json!({"aspect":self.aspect,"rows":rows,"meta":meta,
-            "page":{"offset":range.start,"nextOffset":next,"total":self.total()}}))
+        let mut page = json!({"offset":range.start,"nextOffset":next,"total":self.total()});
+        // #1740: a page of a native call relation repeats its completeness, for projections
+        // that keep `page` and drop `meta`. Structural endpoint callers have none to repeat.
+        if let Some(summary) = ["incoming", "outgoing"].iter().find_map(|direction| {
+            projection::completeness::page_summary(&meta["native"][*direction]["completeness"])
+        }) {
+            page["completeness"] = summary;
+        }
+        Ok(json!({"aspect":self.aspect,"rows":rows,"meta":meta,"page":page}))
     }
 
     fn allows(&self, count: usize) -> bool {

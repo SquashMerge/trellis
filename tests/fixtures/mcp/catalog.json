@@ -736,7 +736,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 71
+                  "const": 72
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -6114,8 +6114,39 @@
                 },
                 "page": {
                   "additionalProperties": false,
-                  "description": "nextCall asks for the next page at this basis, when it fits a request; else repeat the request with symbolId, offset:nextOffset and that expectedBasis. nextOffset is null on the last page.",
+                  "description": "nextCall asks for the next page at this basis, when it fits a request; else repeat the request with symbolId, offset:nextOffset and that expectedBasis. nextOffset is null on the last page. completeness repeats those fields of data.completeness.",
                   "properties": {
+                    "completeness": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "boundSites": {
+                          "$ref": "#/$defs/UInt"
+                        },
+                        "gapDocuments": {
+                          "$ref": "#/$defs/UInt"
+                        },
+                        "status": {
+                          "enum": [
+                            "complete",
+                            "partial"
+                          ]
+                        },
+                        "truncated": {
+                          "type": "boolean"
+                        },
+                        "unprovenSites": {
+                          "$ref": "#/$defs/UInt"
+                        }
+                      },
+                      "required": [
+                        "status",
+                        "truncated",
+                        "boundSites",
+                        "unprovenSites",
+                        "gapDocuments"
+                      ],
+                      "type": "object"
+                    },
                     "nextCall": {
                       "additionalProperties": false,
                       "properties": {
@@ -6201,7 +6232,8 @@
                   },
                   "required": [
                     "offset",
-                    "nextOffset"
+                    "nextOffset",
+                    "completeness"
                   ],
                   "type": "object"
                 },
@@ -8710,8 +8742,39 @@
                 },
                 "page": {
                   "additionalProperties": false,
-                  "description": "nextCall asks for the next page at this basis, when it fits a request; else repeat the request with symbolId, offset:nextOffset and that expectedBasis. nextOffset is null on the last page.",
+                  "description": "nextCall asks for the next page at this basis, when it fits a request; else repeat the request with symbolId, offset:nextOffset and that expectedBasis. nextOffset is null on the last page. completeness repeats those fields of data.completeness.",
                   "properties": {
+                    "completeness": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "boundSites": {
+                          "$ref": "#/$defs/UInt"
+                        },
+                        "gapDocuments": {
+                          "$ref": "#/$defs/UInt"
+                        },
+                        "status": {
+                          "enum": [
+                            "complete",
+                            "partial"
+                          ]
+                        },
+                        "truncated": {
+                          "type": "boolean"
+                        },
+                        "unprovenSites": {
+                          "$ref": "#/$defs/UInt"
+                        }
+                      },
+                      "required": [
+                        "status",
+                        "truncated",
+                        "boundSites",
+                        "unprovenSites",
+                        "gapDocuments"
+                      ],
+                      "type": "object"
+                    },
                     "nextCall": {
                       "additionalProperties": false,
                       "properties": {
@@ -8797,7 +8860,8 @@
                   },
                   "required": [
                     "offset",
-                    "nextOffset"
+                    "nextOffset",
+                    "completeness"
                   ],
                   "type": "object"
                 },
@@ -14887,6 +14951,38 @@
                 "page": {
                   "additionalProperties": false,
                   "properties": {
+                    "completeness": {
+                      "additionalProperties": false,
+                      "description": "Repeats those fields of data.completeness.",
+                      "properties": {
+                        "boundSites": {
+                          "$ref": "#/$defs/UInt"
+                        },
+                        "gapDocuments": {
+                          "$ref": "#/$defs/UInt"
+                        },
+                        "status": {
+                          "enum": [
+                            "complete",
+                            "partial"
+                          ]
+                        },
+                        "truncated": {
+                          "const": false
+                        },
+                        "unprovenSites": {
+                          "$ref": "#/$defs/UInt"
+                        }
+                      },
+                      "required": [
+                        "status",
+                        "truncated",
+                        "boundSites",
+                        "unprovenSites",
+                        "gapDocuments"
+                      ],
+                      "type": "object"
+                    },
                     "nextOffset": {
                       "anyOf": [
                         {
@@ -14907,7 +15003,8 @@
                   "required": [
                     "offset",
                     "nextOffset",
-                    "total"
+                    "total",
+                    "completeness"
                   ],
                   "type": "object"
                 },

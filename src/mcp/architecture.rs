@@ -272,6 +272,17 @@ fn reference_completeness_schema(output: &mut Value) {
         "required":["status","truncated","boundSites","unprovenSites","gapDocuments","gaps",
             "gapCauses","limits","note"]});
     let data = &mut output["oneOf"][0]["properties"]["data"];
+    // #1740: the page repeats the status, the cut and the counts.
+    let page = &mut data["properties"]["page"];
+    page["properties"]["completeness"] = json!({"type":"object","additionalProperties":false,
+        "properties":{"status":{"enum":["complete","partial"]},"truncated":{"const":false},
+            "boundSites":uint,"unprovenSites":uint,"gapDocuments":uint},
+        "required":super::projection::completeness::PAGE_FIELDS,
+        "description":"Repeats those fields of data.completeness."});
+    page["required"]
+        .as_array_mut()
+        .expect("references page required fields")
+        .push(json!("completeness"));
     data["properties"]["completeness"] = json!({"$ref":"#/$defs/ReferenceCompleteness",
         "description":"The whole relation's completeness before paging (#1688): complete when every site is proved and no uncovered source in the searched documents could hold another; gaps name causes."});
     data["required"]
@@ -1088,6 +1099,14 @@ fn paged(id: &Value, name: &str, mut envelope: Value, paging: Paging, modern: bo
     envelope["data"]["page"] = json!({"offset":offset,"nextOffset":null,"total":total});
     if name == "trellis_rules_check" {
         envelope["data"]["page"]["status"] = json!(status);
+    }
+    // #1740: a references page repeats the answer's completeness, for projections that keep
+    // `page` and drop the rest.
+    if name == "trellis_references"
+        && let Some(summary) =
+            super::projection::completeness::page_summary(&envelope["data"]["completeness"])
+    {
+        envelope["data"]["page"]["completeness"] = summary;
     }
     let bases = if rules {
         envelope["data"]["semanticBases"] = json!([]);

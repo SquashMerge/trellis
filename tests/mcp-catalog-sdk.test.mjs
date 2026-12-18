@@ -178,7 +178,7 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 71);
+  assert.equal(describe.toolVersion.const, 72);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -412,15 +412,25 @@ test("call lists accept offset and validate slim compact rows and the page", () 
     assert.equal(item({ ...slim, callId: `occ:v2:${"b".repeat(32)}` }), false);
     assert.equal(item({ ...slim, target: { kind: "internal", syntaxId: `sid:v1:${"c".repeat(32)}` } }), false);
     const page = ajv.compile({ $defs: tool.outputSchema.$defs, ...data.properties.page });
-    assert.ok(page({ offset: 50, nextOffset: null }), JSON.stringify(page.errors));
+    // #1740: every page repeats its answer's completeness: status, cut and counts.
+    const completeness = { status: "complete", truncated: false, boundSites: 3, unprovenSites: 0, gapDocuments: 0 };
+    const cut = { ...completeness, status: "partial", truncated: true };
+    assert.ok(page({ offset: 50, nextOffset: null, completeness }), JSON.stringify(page.errors));
+    assert.equal(page({ offset: 50, nextOffset: null }), false);
+    assert.equal(page({ offset: 50, nextOffset: null, completeness: { ...completeness, note: "x" } }), false);
+    const { gapDocuments, ...withoutGaps } = completeness;
+    assert.equal(page({ offset: 50, nextOffset: null, completeness: withoutGaps }), false);
+    assert.equal(page({ offset: 50, nextOffset: null, completeness: { ...completeness, status: "done" } }), false);
     const expectedBasis = { indexGeneration: "123e4567-e89b-42d3-a456-426614174000", indexRevision: 7 };
-    assert.ok(page({ offset: 0, nextOffset: 50, nextCall: { tool: name, arguments: { ...valid, offset: 50, expectedBasis } } }),
-      JSON.stringify(page.errors));
-    assert.equal(page({ offset: 0, nextOffset: 50, nextCall: { tool: name, arguments: { ...valid, offset: 50 } } }), false);
-    assert.equal(page({ offset: 0, nextOffset: 50,
+    assert.ok(page({ offset: 0, nextOffset: 50, completeness: cut,
+      nextCall: { tool: name, arguments: { ...valid, offset: 50, expectedBasis } } }), JSON.stringify(page.errors));
+    assert.equal(page({ offset: 0, nextOffset: 50, completeness: cut,
+      nextCall: { tool: name, arguments: { ...valid, offset: 50 } } }), false);
+    assert.equal(page({ offset: 0, nextOffset: 50, completeness: cut,
       nextCall: { tool: name, arguments: { ...valid, offset: 50, expectedBasis, view: "x" } } }), false);
-    assert.equal(page({ offset: 0 }), false);
-    assert.equal(page({ offset: 0, nextOffset: 50, nextCall: { tool: "trellis_call_graph", arguments: {} } }), false);
+    assert.equal(page({ offset: 0, completeness: cut }), false);
+    assert.equal(page({ offset: 0, nextOffset: 50, completeness: cut,
+      nextCall: { tool: "trellis_call_graph", arguments: {} } }), false);
     assert.ok(data.required.includes("page") && !data.required.includes("documents"), name);
     const defaults = ajv.compile({ $defs: tool.outputSchema.$defs, ...data.properties.defaults });
     assert.ok(defaults({ freshness: "fresh", evidenceTier: "semantic", language: "rust" }), JSON.stringify(defaults.errors));
@@ -674,6 +684,17 @@ test("references groupBy input and group rows are closed", () => {
     (({ test, ...rest }) => rest)(row)]) {
     assert.equal(rows([invalid]), false, JSON.stringify(invalid));
   }
+  // #1740: every page repeats the answer's completeness, which is never truncated by paging.
+  assert.ok(data.properties.page.required.includes("completeness"));
+  const page = ajv.compile({ $schema: references.outputSchema.$schema, $defs: references.outputSchema.$defs,
+    ...data.properties.page });
+  const completeness = { status: "partial", truncated: false, boundSites: 4, unprovenSites: 1, gapDocuments: 0 };
+  assert.ok(page({ offset: 0, nextOffset: 5, total: 9, completeness }), JSON.stringify(page.errors));
+  for (const invalid of [{ ...completeness, truncated: true }, { ...completeness, note: "x" },
+    (({ gapDocuments, ...rest }) => rest)(completeness)]) {
+    assert.equal(page({ offset: 0, nextOffset: 5, total: 9, completeness: invalid }), false, JSON.stringify(invalid));
+  }
+  assert.equal(page({ offset: 0, nextOffset: 5, total: 9 }), false);
 });
 
 // #864: each tool advertises one closed `Failure` envelope. It accepts every failure the
@@ -988,7 +1009,9 @@ test("call lists accept segment and the graph declares a closed producer handoff
     for (const segment of ["native", "", null, 1]) assert.equal(input({ ...valid, segment }), false, `${name} ${segment}`);
     const data = tool.outputSchema.oneOf[0].properties.data;
     const page = ajv.compile({ $defs: tool.outputSchema.$defs, ...data.properties.page });
-    assert.ok(page({ offset: 0, nextOffset: 5,
+    // #1740: the page repeats the answer's completeness.
+    const completeness = { status: "partial", truncated: true, boundSites: 5, unprovenSites: 0, gapDocuments: 0 };
+    assert.ok(page({ offset: 0, nextOffset: 5, completeness,
       nextCall: { tool: name, arguments: { ...valid, offset: 5, expectedBasis, segment: "producer" } } }),
       JSON.stringify(page.errors));
     assert.equal(data.properties.producerHandoff, undefined, name);
