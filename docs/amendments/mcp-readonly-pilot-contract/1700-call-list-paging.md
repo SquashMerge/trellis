@@ -52,6 +52,7 @@ The 2026-12-14 benchmark found three gaps in `trellis_incoming_calls`:
     declaration by the answer's `symbolId` in place of the long `lookupKey`.
   - There is no total, because the incoming scan stops at the first kept caller past the
     page.
+  - *Amended by [#1740: a call list's `page` repeats its completeness](1740-page-completeness.md).*
 - **Agreement.** `completeness.truncated` is true exactly when `page.nextOffset` is not
   null. The envelope's `truncated` and `truncationReason` keep their meanings, including
   the outgoing callee-text clip.

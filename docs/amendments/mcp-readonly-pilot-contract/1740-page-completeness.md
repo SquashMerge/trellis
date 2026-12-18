@@ -1,0 +1,71 @@
+# Amendment (#1740): a call list's `page` repeats its completeness
+
+- **Issue:** [#1740](https://github.com/SquashMerge/trellis/issues/1740)
+- **Owner ruling:** the owner moved [#1740](https://github.com/SquashMerge/trellis/issues/1740) into milestone 0.3 ahead of the next benchmark (2026-12-17), with the direction to leave agents less unsure of Trellis's evidence; the supervisor scoped it as a compact mirror of the answer's completeness in `page`, within the discovery pins
+- **Date:** 2026-12-17
+- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Amends:** [#1674 the summary](1674-answer-completeness.md#the-summary), [#1700 paging](1700-call-list-paging.md#paging), [#1584 closed output and rows](1584-explore.md#closed-output-and-rows)
+
+`toolVersion` is **70** (previously 69), the merge batch's value. Only the full output
+schemas of `trellis_incoming_calls` and `trellis_outgoing_calls` change. The tool
+descriptions and the default advertised envelopes, which type `page` as a bare object
+(#1698), are unchanged, so code-mode discovery stays the same size.
+
+## Why
+
+Code-mode agents project an answer before returning it, typically to `{page, sample}` or to
+a list of rows. They keep `data.page` because they need it to continue, and they drop
+`data.completeness`. In the 2026-12-17 benchmark, agents re-grepped a name they had just
+queried 81 times, about 1.5M tokens. 31 of those greps, about 360k tokens, followed callers
+answers whose completeness the agent's own projection had dropped. Only 7 followed an
+answer whose `complete` the agent saw.
+
+## The mirror
+
+Every `page` of a call list carries `completeness`, a copy of the answer's own
+`completeness` reduced to its status, its cut and its counts:
+
+```
+page.completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
+  unprovenSites:UInt, gapDocuments:UInt}
+```
+
+- **Where.**
+  - `trellis_incoming_calls` and `trellis_outgoing_calls`: `data.page.completeness`,
+    required in `data.page`, which is present on every standalone page (#1700).
+  - Explore's `callers` and `callees` sections, in both detail modes:
+    `sections[].page.completeness`, beside the section's `offset`, `nextOffset` and `total`.
+    This extends #1584's closed `Page` for those sections only; other sections' pages, and
+    `data.page`, are unchanged.
+- **Equal by construction.** Each field is the value of the same field of the answer's
+  `completeness` (`data.completeness`, or the section's
+  `meta.native.incoming|outgoing.completeness`), on every page, whatever the paging, the
+  detail mode or `compact`. The mirror adds no evidence and never disagrees with its source.
+- **What it leaves out.** `gaps`, `limits` and `note` stay only in the full `completeness`.
+  `gapDocuments > 0` is exactly when the answer carries `coverageIncomplete` (#1674), so
+  the mirror keeps that signal without the warning's text.
+- **Cost.** About 105 bytes of JSON per page (106 for a complete page of 60 sites, 107 for
+  a partial one with four-digit counts), for one answer or one callers or callees section.
+  It does not grow with the rows; each count is a bounded integer.
+
+## Call graphs
+
+`trellis_call_graph` has no `page`. The projections agents write keep `data.result` or its
+`nodes`, `edges`, `frontier` and `omitted`. `data.result.partial`, which #1687 scoped to the
+answer's own sites, already follows the answer's completeness (it is also true for a
+historical semantic overlay), and `data.result.truncated`, `frontier` and the result's
+scoped `coverageIncomplete` warning carry the cut and the gaps. So the graph is unchanged.
+No top-level `complete` is added: `data.completeness.status` already sits at that level,
+and a new advertised key would cost discovery bytes.
+
+## References
+
+`trellis_references` and Explore's references section have no per-answer completeness to
+mirror until #1688 lands. When it does, the same mirror applies to `trellis_references`'
+`data.page`.
+
+## Catalog
+
+The full output schemas of the two call lists add the required, closed `completeness`
+object to `data.page`, and the page's description says it repeats those fields of
+`data.completeness`. Explore's sections are open objects, so its schema is unchanged.

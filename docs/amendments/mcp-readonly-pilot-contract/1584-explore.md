@@ -113,6 +113,8 @@ Over-budget offset equals section nextOffset and count equals total minus offset
 Resolved data.page is `{offset:0,nextOffset:null,total:sections.length}`; ambiguous
 data.page pages candidates. It is never an aggregate row cursor.
 
+*Amended by [#1740: a callers or callees section's `page` repeats its completeness](1740-page-completeness.md).*
+
 All new objects below are closed; all fields are required unless explicitly optional.
 Inherited DTOs retain their exact existing noncompact fields and optionality:
 DeclarationValue, IncomingItem, OutgoingItem, file-mode ReferenceModule/ExternalPackage/

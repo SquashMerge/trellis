@@ -480,8 +480,15 @@ impl Section {
         if self.compact {
             super::compact::page(&mut rows, &mut meta)?;
         }
-        Ok(json!({"aspect":self.aspect,"rows":rows,"meta":meta,
-            "page":{"offset":range.start,"nextOffset":next,"total":self.total()}}))
+        let mut page = json!({"offset":range.start,"nextOffset":next,"total":self.total()});
+        // #1740: a callers or callees page repeats its relation's completeness, for
+        // projections that keep `page` and drop `meta`.
+        if let Some(summary) = ["incoming", "outgoing"].iter().find_map(|direction| {
+            projection::completeness::page_summary(&meta["native"][*direction]["completeness"])
+        }) {
+            page["completeness"] = summary;
+        }
+        Ok(json!({"aspect":self.aspect,"rows":rows,"meta":meta,"page":page}))
     }
 
     fn allows(&self, count: usize) -> bool {

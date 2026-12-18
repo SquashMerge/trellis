@@ -1599,7 +1599,11 @@ fn project_outgoing(
         data["externalOmitted"] = json!(omitted);
     }
     // #1700: a standalone page and the offset that continues it, null on the last page.
-    if let Some(page) = paging.page("trellis_outgoing_calls", next, result.owner.selected.pin) {
+    if let Some(mut page) = paging.page("trellis_outgoing_calls", next, result.owner.selected.pin) {
+        // #1740: the page repeats the answer's completeness, for projections that keep it.
+        if let Some(summary) = completeness::page_summary(&data["completeness"]) {
+            page["completeness"] = summary;
+        }
         data["page"] = page;
         if compacted {
             slim_calls(&mut data, "calls", None)?;
@@ -2388,7 +2392,11 @@ fn project_incoming(
         data["pointsElsewhereOmitted"] = json!(result.points_elsewhere_omitted);
     }
     // #1700: a standalone page and the offset that continues it, null on the last page.
-    if let Some(page) = paging.page("trellis_incoming_calls", next, owner.pin) {
+    if let Some(mut page) = paging.page("trellis_incoming_calls", next, owner.pin) {
+        // #1740: the page repeats the answer's completeness, for projections that keep it.
+        if let Some(summary) = completeness::page_summary(&data["completeness"]) {
+            page["completeness"] = summary;
+        }
         data["page"] = page;
         if compact && let Paging::Standalone { caller_keys, .. } = paging {
             slim_calls(&mut data, "callers", caller_keys)?;

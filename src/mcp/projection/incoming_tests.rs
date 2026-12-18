@@ -98,7 +98,12 @@ fn incoming_empty_and_required_item_closed_shape() {
             json!({"total":0,"omitted":0,"items":[],"provenance":[]})
         );
         assert_eq!(data["referenceCoverage"], json!({"gapDocuments":0}));
-        assert_eq!(data["page"], json!({"offset":0,"nextOffset":null}));
+        // #1740: the page repeats the answer's completeness.
+        assert_eq!(
+            data["page"],
+            json!({"offset":0,"nextOffset":null,"completeness":{"status":"complete",
+                "truncated":false,"boundSites":0,"unprovenSites":0,"gapDocuments":0}})
+        );
         assert!(data.get("stableLookupKey").is_some_and(Value::is_null));
         assert_eq!(data["semanticBases"], json!([]));
         assert_eq!(data["documents"], json!([]));

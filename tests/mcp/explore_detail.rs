@@ -175,7 +175,7 @@ async fn explore_reference_only_sections_keep_page_local_proof_in_both_modes() {
             let references = rows(page, "references");
             assert_eq!(references.len(), 1, "{page}");
             assert_eq!(
-                page["page"],
+                crate::page_completeness::section_cursor(page),
                 json!({"offset":0,"total":1,"nextOffset":null})
             );
             assert_eq!(page["meta"]["referenceCoverage"]["gapDocuments"], 0);
