@@ -12,8 +12,8 @@ time.
 The driver escalates a delta to a full emission, with the reason `everything affected`, when the
 documents it re-solves cover every document (#1767). A step may then come back full: it carries
 `"allowFull": "everything affected"` when every corpus file depends on the edited one, through
-its imports or its parent packages. That over-approximates what Pyrefly re-solves, so a step
-without it must stay a delta.
+imports that resolve to corpus files, as the harness's search roots and module names resolve
+them, or through parent packages.
 
 usage: edits.py WORKTREE OUT.json COUNT [SEED]
 """
@@ -22,6 +22,9 @@ from pathlib import Path
 import json
 import random
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import python_plan  # noqa: E402
 
 KINDS = ("body", "inferred-return", "signature-param", "signature-return", "docstring",
          "module-constant-type")
@@ -98,46 +101,66 @@ def candidates(root, path):
 
 
 def dependents(root, paths):
-    """Each file's transitive dependents: the files that import it, or a submodule of it, or
-    lie in its package, directly or through other files."""
-    dotted = {}
-    for path in paths:
-        parts = list(path.relative_to(root).with_suffix("").parts)
-        if parts[-1] == "__init__":
-            parts.pop()
-        dotted[path] = parts
-    # A module is reachable by every suffix of its path: the corpus's search roots are unknown.
-    modules = {}
-    for path, parts in dotted.items():
-        for start in range(len(parts)):
-            modules.setdefault(".".join(parts[start:]), set()).add(path)
+    """Each file's transitive dependents: the files that import it or a submodule of it, or
+    whose module lies in its package, directly or through other files. Absolute imports resolve
+    against the search roots and module names the harness passes Pyrefly (`python_plan`), and
+    relative ones from the importing file's own package; an import that resolves to no corpus
+    file adds no dependency."""
+    relative = {path: str(path.relative_to(root)) for path in paths}
+    files = set(relative.values())
+    pyproject = root / "pyproject.toml"
+    search, names = python_plan.plan(sorted(files),
+                                     pyproject.read_bytes() if pyproject.is_file() else None)
+    bases = ["" if entry == "." else entry for entry in search]
+
+    def found(base, pieces):
+        """The module's file under `base`, then its packages' `__init__.py` there; or none."""
+        stem = "/".join([base] + pieces if base else pieces)
+        module = next((f for f in (stem + ".py", stem + "/__init__.py") if f in files), None)
+        if not pieces or module is None:
+            return []
+        packages = ("/".join(([base] if base else []) + pieces[:k] + ["__init__.py"])
+                    for k in range(1, len(pieces)))
+        return [module] + [package for package in packages if package in files]
+
+    def absolute(dotted):
+        pieces = dotted.split(".")
+        return next((hit for hit in (found(base, pieces) for base in bases) if hit), [])
+
+    by_name = {name: path for path, name in relative.items()}
     used_by = {path: set() for path in paths}
-    for path, parts in dotted.items():
+    for path, name in relative.items():
+        own = names.get(name)
+        pieces = own.split(".") if own else python_plan.module_parts(
+            [entry for entry in search if entry != "."], name) or []
         # A module loads its parent packages.
-        names = {".".join(parts[start:-1]) for start in range(len(parts) - 1)}
+        uses = [hit for k in range(1, len(pieces)) for hit in absolute(".".join(pieces[:k]))]
         try:
             tree = ast.parse(path.read_text())
         except (SyntaxError, UnicodeDecodeError, ValueError):
             tree = ast.Module(body=[], type_ignores=[])
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
-                names.update(alias.name for alias in node.names)
+                for alias in node.names:
+                    uses += absolute(alias.name)
+            elif isinstance(node, ast.ImportFrom) and not node.level:
+                uses += absolute(node.module)
+                for alias in node.names:
+                    uses += absolute(node.module + "." + alias.name)
             elif isinstance(node, ast.ImportFrom):
-                base = node.module or ""
-                if node.level:
-                    package = parts if path.name == "__init__.py" else parts[:-1]
-                    package = package[:max(0, len(package) - node.level + 1)]
-                    base = ".".join(package + ([base] if base else []))
-                if base:
-                    names.add(base)
-                names.update(".".join(filter(None, [base, alias.name])) for alias in node.names)
-        for name in names:
-            pieces = name.split(".")
-            # Importing a module loads its parent packages too.
-            for end in range(1, len(pieces) + 1):
-                for used in modules.get(".".join(pieces[:end]), ()):
-                    if used != path:
-                        used_by[used].add(path)
+                package = name.split("/")[:-1]
+                if node.level - 1 > len(package):
+                    continue
+                base = "/".join(package[:len(package) - node.level + 1])
+                module = node.module.split(".") if node.module else []
+                uses += found(base, module)
+                if not module and (base + "/__init__.py" if base else "__init__.py") in files:
+                    uses.append(base + "/__init__.py" if base else "__init__.py")
+                for alias in node.names:
+                    uses += found(base, module + [alias.name])
+        for used in uses:
+            if by_name[used] != path:
+                used_by[by_name[used]].add(path)
     closure = {}
     for path in paths:
         seen, todo = {path}, [path]

@@ -231,6 +231,14 @@ def expected_mode(step, mode, reason):
                                       and reason == step.get("allowFull"))
 
 
+def delta_probe_step(steps):
+    """The step the cancelled-delta probe applies: the first that must stay a delta and edits
+    only Python files."""
+    return next((s for s in steps if s.get("expect") == "delta" and "allowFull" not in s
+                 and list(s.get("replace", {})) and all(p.endswith(".py") for p in s["replace"])),
+                None)
+
+
 def first_difference(left, right):
     """A short description of the first difference between two SCIP indexes, or None."""
     a, b = Path(left).read_bytes(), Path(right).read_bytes()
@@ -558,9 +566,7 @@ class Corpus:
     def cancel_delta(self, steps, cli_docs, base_cli):
         """A delta cancelled in band leaves its step pending: the driver answers `cancelled` at
         the request's revision, and the next delta from there applies it."""
-        step = next((s for s in steps if s.get("expect") == "delta" and "allowFull" not in s
-                     and list(s.get("replace", {}))
-                     and all(p.endswith(".py") for p in s["replace"])), None)
+        step = delta_probe_step(steps)
         if step is None:
             return
         saved = self.apply(step)
