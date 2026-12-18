@@ -368,8 +368,9 @@ Yes. Nothing in it needs Python at inference time.
   reference applies Gemma's 512-token sliding window, and the port follows the references,
   not upstream Gemma.
 - **The weights.** By the later owner rulings, the product format is **Q8_0 converted once
-  from the original BF16 weights** by default, with a 4-bit level as a measured option
-  ([The quantization level](#the-quantization-level-a-measured-parameter)) (about 9.5 GB, multimodal; text tensors only are kept).
+  from the original BF16 weights** (about 9.5 GB, multimodal; text tensors only are kept) by
+  default, with a 4-bit level as a measured option
+  ([The quantization level](#the-quantization-level-a-measured-parameter)).
   - **Q8_0.** GGML Q8_0 (32-value blocks, symmetric) for Candle's `QMatMul` on CPU and
     Metal, read from a GGUF file, which Candle loads directly. Q8_0 of this backbone is
     about the size of the MLX 8-bit one, 4.58 GiB: the decoder-layer matrices are about
@@ -631,12 +632,12 @@ choosing Hugging Face. The owner's reason: Trellis uses the model only to score 
 goal, and the owner does not consider reverse engineering or extraction from the trained
 model a concern.
 
-**The residual risk, accepted.** Block scoring is how Trellis uses the checkpoint, not a limit
-on what a recipient of the public checkpoint can do with it. The artifact keeps Gemma's full
-text-decoder backbone, and its token embedding table also serves as Gemma's output layer
-(tied embeddings). So someone could in principle run the published weights as a text
-generator, or probe them, beyond Trellis's block scoring, and whatever they retained of the
-private training methods could in principle surface that way. The owner's approval is
+**The residual risk, accepted.** Block scoring is how Trellis uses the checkpoint, not a
+limit on what a recipient of the public checkpoint can do with it. The artifact keeps
+Gemma's full text-decoder backbone, and its token embedding table also serves as Gemma's
+output layer (tied embeddings). So someone could in principle run the published weights as a
+text generator, or probe them, beyond Trellis's block scoring, and whatever they retained of
+the private training methods could in principle surface that way. The owner's approval is
 acceptance of that residual disclosure risk, not a finding that it is absent. Neither
 retraining nor an authenticated download is planned.
 
@@ -704,10 +705,10 @@ atomically, and nothing executed from the download.
   failure.
 - **The installer.** `trellis install` (agent setup) gains an optional decider step. It
   shows the download size, the free disk space and the memory the decider needs (about
-  4.6 GiB plus runtime at Q8_0, about 2.4 GiB at 4-bit) and asks; `--decider` and `--no-decider`
-  answer it without a prompt. Today the installer writes only agent client files, so this
-  is an amendment to its contract. It never runs without consent, and declining leaves the
-  decider off.
+  4.6 GiB plus runtime at Q8_0, about 2.4 GiB at 4-bit) and asks; `--decider` and
+  `--no-decider` answer it without a prompt. Today the installer writes only agent client
+  files, so this is an amendment to its contract. It never runs without consent, and
+  declining leaves the decider off.
 
 **Threat model.** The download is untrusted network content. It is bounded by the pinned
 sizes, verified by hashes compiled into the binary, and only ever loaded as tensors and
@@ -755,8 +756,8 @@ service. That makes it one model per host, because there is one daemon per user.
 - **Load.** Lazy, on the first goal request; never at daemon start.
 - **Unload.** 600 s (10 minutes) after the last request, as for search, or on
   `daemon stop` (owner answer 7). Both models may be resident at once. The decider needs
-  about 4.6 GiB plus runtime while loaded at Q8_0, or about 2.4 GiB at 4-bit. On a memory-constrained host the user keeps the
-  decider off by not configuring it.
+  about 4.6 GiB plus runtime while loaded at Q8_0, or about 2.4 GiB at 4-bit. On a
+  memory-constrained host the user keeps the decider off by not configuring it.
 - **One job at a time.** The service owns the model and runs requests FIFO from a bounded
   queue of 8. A full queue answers `busy`. A request names one method and one goal, and
   inference for different goals is never batched across requests.
