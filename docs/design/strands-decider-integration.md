@@ -98,6 +98,11 @@ the first draft, and refine answer 7.
 2. **One version first:** Q8_0 on Candle, for both Metal and CPU. An Apple-Silicon MLX path
    is considered only if Candle Metal's p95 is too slow, around 1 s or more, as measured in
    slice 2.
+
+The owner later (2026-12-18) made **the quantization level a parameter decided by
+measurement**: Q8_0 is the default, and a 4-bit format is an option, chosen only if the
+bundle's author's 4-bit results stay within agreed bounds of the 8-bit baseline. See
+[The quantization level](#the-quantization-level-a-measured-parameter).
 3. **Install.** The decider is optional. The installer offers it, and the CLI can add or
    change it later (`trellis decider install`, `enable`, `disable`, `check`). Trellis
    **downloads** the weights from a SquashMerge-hosted public location, pinned by SHA-256
@@ -363,7 +368,8 @@ Yes. Nothing in it needs Python at inference time.
   reference applies Gemma's 512-token sliding window, and the port follows the references,
   not upstream Gemma.
 - **The weights.** By the later owner rulings, the product format is **Q8_0 converted once
-  from the original BF16 weights** (about 9.5 GB, multimodal; text tensors only are kept).
+  from the original BF16 weights** by default, with a 4-bit level as a measured option
+  ([The quantization level](#the-quantization-level-a-measured-parameter)) (about 9.5 GB, multimodal; text tensors only are kept).
   - **Q8_0.** GGML Q8_0 (32-value blocks, symmetric) for Candle's `QMatMul` on CPU and
     Metal, read from a GGUF file, which Candle loads directly. Q8_0 of this backbone is
     about the size of the MLX 8-bit one, 4.58 GiB: the decoder-layer matrices are about
@@ -425,7 +431,8 @@ shared layers add about 40 GFLOP.
 | M2 Max, Candle Metal | Q8_0 | about 0.5–1.5 s | Candle Metal at 1–3× MLX; to be measured |
 | Linux or macOS CPU, Candle | Q8_0 | about 2–8 s | 0.3–1 TFLOP/s effective; to be measured |
 
-**Memory: plan for about 4.6 GiB resident, plus runtime.** That is the Q8_0 backbone, about
+**Memory: plan for about 4.6 GiB resident, plus runtime,** at the default level, or about
+2.4 GiB plus runtime at a 4-bit level. That is the Q8_0 backbone, about
 the size of the 4.58 GiB 8-bit one, plus the small heads, activations and caches. The
 decoder layers (about 2.0 GB) are touched on every request. The memory-mapped embedding
 tables (about 2.9 GB) are paged in as their rows are used, so the working set can be lower,
@@ -444,8 +451,9 @@ progress state, and not the model digest over MCP.
 
 This follows the owner-ratified voyage rule in shape: per-item bounds plus no regression in
 aggregate. It is a proposal for ratification. It is run on CPU and on Metal, recorded
-separately. The development bf16 form runs it first, to prove the port. The product Q8_0
-form must pass it to ship.
+separately. The development bf16 form runs it first, to prove the port. The product form,
+at the chosen [quantization level](#the-quantization-level-a-measured-parameter), must pass
+it against that level's reference packet to ship.
 
 The slice 0 packet makes the gate **staged**. Each stage feeds the Rust code the
 reference's own inputs for that stage, so a failure names the stage that drifted. The
@@ -544,8 +552,40 @@ SquashMerge builds one versioned artifact, once, with a committed conversion too
 - **Version:** `1.0.0-q8_0`, tied to the decider release and the conversion tool version.
 
 The conversion is reproducible: the tool records its inputs' hashes, and running it again
-gives byte-identical output. Smaller forms of the embedding tables (for example, 4-bit)
-could cut the download, but they are a later, measured option.
+gives byte-identical output. This section describes the default Q8_0 level; a 4-bit level
+changes only the GGUF tensor type, the version suffix and the sizes.
+
+### The quantization level: a measured parameter
+
+The quantization level is a parameter of the conversion tool and of the artifact, not a
+fixed choice. Exactly one level ships per decider release; Trellis pins that one artifact.
+
+| Level | Status | Disk (artifact) | Resident | Fresh-install disk check |
+|---|---|---|---|---|
+| `q8_0` | **Default**, proven by the 8-bit runs | about 4.6 GiB | about 4.6 GiB plus runtime | about 5.6 GiB free |
+| `q4_k` or `q4_0` | Option, chosen by measurement | about 2.4 GiB | about 2.4 GiB plus runtime | about 3.4 GiB free |
+
+- **The 4-bit format** is one Candle's `QMatMul` supports on Metal and CPU: Q4_K, or Q4_0 if
+  Q4_K's results or kernels fall short. Whichever is chosen is converted from BF16 by the
+  same tool. The heads stay at their stored precision at every level.
+- **The choice.** The bundle's author is measuring a 4-bit backbone on the same 1,379
+  decisions. A 4-bit level is chosen only if those results stay within these bounds of the
+  8-bit baseline. **The bounds are proposed, for the owner to confirm:**
+  - accuracy within 0.5 point of 88.03%;
+  - Brier within about 0.005 of 0.09014;
+  - goal ranking within 0.5 point of 96.37%;
+  - the maximum per-decision probability difference from the 8-bit probabilities, at all
+    three levels, reported, and proposed at no more than 0.05, the bundle's portable
+    tolerance. Changed minimum levels are listed, as in the gate.
+  If any bound fails, or the owner does not confirm them, the level stays `q8_0`.
+- **The parity reference follows the level.** The [parity gate](#parity-gate) runs against
+  the reference packet that matches the chosen level: the 8-bit packet for `q8_0`, and the
+  author's 4-bit packet (the same requests with the 4-bit model's saved hidden rows and
+  probabilities) for a 4-bit level. Trellis never judges a level against another level's
+  outputs, or against BF16.
+- **What follows from the level:** the artifact version suffix (`1.0.0-q8_0` or, for
+  example, `1.0.0-q4_k`), its pinned sizes and digests, the disk check, the installer's
+  memory figure, and slice 2's latency and memory measurement.
 
 ### Hosting
 
@@ -612,7 +652,8 @@ atomically, and nothing executed from the download.
   - **Disk check.** Before writing anything, it checks free space on the data volume
     against the bytes it still has to write, plus a margin of 10% of the artifact's size
     and at least 1 GiB. If there isn't enough it fails `insufficient_disk` and writes
-    nothing. For the about 4.6 GiB artifact, a fresh install needs about 5.6 GiB free.
+    nothing. A fresh install needs about 5.6 GiB free for the default Q8_0 artifact
+    (about 4.6 GiB), or about 3.4 GiB for a 4-bit one (about 2.4 GiB).
     - **Reusable staging counts.** The bytes still to write are, per file, its pinned size
       minus what is reusable in staging. A `.partial` no longer than its pinned size is
       reusable up to its current length. A file already at its pinned size is reusable
@@ -663,7 +704,7 @@ atomically, and nothing executed from the download.
   failure.
 - **The installer.** `trellis install` (agent setup) gains an optional decider step. It
   shows the download size, the free disk space and the memory the decider needs (about
-  4.6 GiB plus runtime) and asks; `--decider` and `--no-decider`
+  4.6 GiB plus runtime at Q8_0, about 2.4 GiB at 4-bit) and asks; `--decider` and `--no-decider`
   answer it without a prompt. Today the installer writes only agent client files, so this
   is an amendment to its contract. It never runs without consent, and declining leaves the
   decider off.
@@ -714,7 +755,7 @@ service. That makes it one model per host, because there is one daemon per user.
 - **Load.** Lazy, on the first goal request; never at daemon start.
 - **Unload.** 600 s (10 minutes) after the last request, as for search, or on
   `daemon stop` (owner answer 7). Both models may be resident at once. The decider needs
-  about 4.6 GiB plus runtime while loaded. On a memory-constrained host the user keeps the
+  about 4.6 GiB plus runtime while loaded at Q8_0, or about 2.4 GiB at 4-bit. On a memory-constrained host the user keeps the
   decider off by not configuring it.
 - **One job at a time.** The service owns the model and runs requests FIFO from a bounded
   queue of 8. A full queue answers `busy`. A request names one method and one goal, and
@@ -961,9 +1002,10 @@ Estimates are agent working time, before review.
 2. **The Candle Gemma 4 E2B forward and the Q8_0 conversion.** About 7–9 days.
    - **The development bf16 form:** the MLX unpack, the memory-mapped embedding gathers and
      the packed forward, proved by the tiny-checkpoint test and gate stages 3 and 7.
-   - **The conversion tool:** BF16 to the text-only Q8_0 GGUF artifact, reproducible, and
-     run once locally.
-   - **The Q8_0 loader:** gate stages 3 and 7 on Metal and CPU, then arms A, B and D.
+   - **The conversion tool:** BF16 to the text-only GGUF artifact at a given quantization
+     level (Q8_0 by default, or the 4-bit format if the measurement chooses it),
+     reproducible, and run once locally.
+   - **The quantized loader:** gate stages 3 and 7 on Metal and CPU, then arms A, B and D.
    - **Measurement:** p50 and p95 latency and memory. If Metal's p95 is around 1 s or more,
      that triggers the MLX question (ruling 2).
    - **Owner checkpoint:** gate, accuracy and latency results before any product surface.
@@ -1004,7 +1046,8 @@ Estimates are agent working time, before review.
 
 ## Out of scope
 
-- Shipping the MLX bundle, or downloading anything other than the pinned Q8_0 artifact.
+- Shipping the MLX bundle, or downloading anything other than the one pinned artifact at
+  the chosen quantization level.
 - Go: the model supports it, but Trellis does not index Go.
 - Images, and the bundle's other variants (`score.py`'s 16 variants). Only the ordinal
   release path that `ordinal.py` runs is ported.
