@@ -1513,7 +1513,9 @@ const ENTRY_CAPACITY_FACTOR: u64 = 4;
 /// scalar) or one boxed message, sized at most `per_field`. A growing `Vec` holds at most four
 /// times its length in capacity (at least four slots, then doubling), so each field is charged
 /// [`ENTRY_CAPACITY_FACTOR`] elements. String and byte contents are charged twice the entry's
-/// bytes. The bound is of allocated capacity, not of element counts (#635 review).
+/// bytes. The bound is of allocated capacity, not of element counts (#635 review). The decoder
+/// walks call [`entry_within_remaining`], which adds what else they hold.
+#[cfg(test)]
 fn entry_within_budget(
     bytes: &[u8],
     node: Node,
@@ -1523,8 +1525,9 @@ fn entry_within_budget(
     entry_within_remaining(bytes, node, limits, 0, cancel)
 }
 
-/// [`entry_within_budget`] while `live` other bytes of the batch live budget are held: the
-/// entry's generated parse must fit what is left of `unit_expansion_bytes`.
+/// The per-entry bound of `entry_within_budget`, while `live` other bytes of the batch live
+/// budget are held: the entry's generated parse must fit what is left of
+/// `unit_expansion_bytes`. A walk holding nothing else passes 0.
 fn entry_within_remaining(
     bytes: &[u8],
     node: Node,
@@ -1563,6 +1566,13 @@ fn entry_within_remaining(
 /// header, and its copies in [`scip_java::candidates`]'s sets.
 const RETAINED_STRING_OVERHEAD: usize = 64;
 
+/// Whether a wire unit holds Lombok's marker anywhere, so its capped walks hold more than the
+/// unit while they parse (#1753).
+fn lombok_marked(bytes: &[u8]) -> bool {
+    let marker = b"@SuppressWarnings(\"all\")";
+    bytes.windows(marker.len()).any(|window| window == marker)
+}
+
 /// The possibly Lombok-generated symbols of a capped document's wire bytes (#1753), with the
 /// live bytes they hold. Everything live at once is charged to the batch live budget
 /// (`unit_expansion_bytes`): the unit's own bytes, the strings retained so far (only the type
@@ -1573,8 +1583,7 @@ fn capped_candidates(
     limits: &BatchLimits,
     cancel: &CancelFlag,
 ) -> Result<(BTreeSet<String>, u64), ScipCaptureError> {
-    let marker = b"@SuppressWarnings(\"all\")";
-    if !bytes.windows(marker.len()).any(|window| window == marker) {
+    if !lombok_marked(bytes) {
         return Ok((BTreeSet::new(), 0));
     }
     let (mut definitions, mut described) = (Vec::new(), Vec::new());
@@ -1682,6 +1691,18 @@ fn cap_document(
     cancel: &CancelFlag,
 ) -> Result<DocumentCap, ScipCaptureError> {
     let mut cap = cap;
+    let java_text = text.filter(|_| {
+        artifact.producer_id == scip_java::PRODUCER
+            && artifact.position_encoding == scip_java::ENCODING
+    });
+    // A scip-java unit with Lombok's marker is walked for its candidates, which are held with
+    // the unit through the validation walk (#1753): from its first parse on, each parse is
+    // charged the unit's bytes too. Any other unit keeps the per-entry bound alone.
+    let raw = if java_text.is_some() && lombok_marked(bytes) {
+        bytes.len() as u64
+    } else {
+        0
+    };
     let mut at = 0;
     let mut ordinal = 0;
     while cap != DocumentCap::InvalidRange && at < bytes.len() {
@@ -1690,7 +1711,13 @@ fn cap_document(
         if number != 2 {
             continue;
         }
-        entry_within_budget(&bytes[payload.clone()], Node::Occurrence, limits, cancel)?;
+        entry_within_remaining(
+            &bytes[payload.clone()],
+            Node::Occurrence,
+            limits,
+            raw,
+            cancel,
+        )?;
         let o = types::Occurrence::parse_from_bytes(&bytes[payload])
             .map_err(|_| invalid("protobuf parse"))?;
         if let Some(values) = range_problem(artifact.module_roots, &o, language, path) {
@@ -1712,18 +1739,16 @@ fn cap_document(
         }
     }
     let keep_definitions = !excluded && definitions <= occurrence_cap;
-    // The Lombok candidates stay live through the walk below, so its parses are charged them.
-    let mut candidates_held = 0;
-    let mut java = match text {
-        Some(text)
-            if artifact.producer_id == scip_java::PRODUCER
-                && artifact.position_encoding == scip_java::ENCODING =>
-        {
-            let (candidates, held) = capped_candidates(bytes, limits, cancel)?;
-            candidates_held = held;
+    // The Lombok candidates stay live with the unit through the walk below, so its parses are
+    // charged both.
+    let mut held = raw;
+    let mut java = match java_text {
+        Some(text) => {
+            let (candidates, candidates_held) = capped_candidates(bytes, limits, cancel)?;
+            held = held.saturating_add(candidates_held);
             Some(scip_java::JavaColumns::new(text, candidates, cancel)?)
         }
-        _ => None,
+        None => None,
     };
     // Skipped synthesized definitions, as (count, first ordinal in the artifact's document).
     let mut skipped = (0usize, None);
@@ -1743,7 +1768,7 @@ fn cap_document(
                 &bytes[payload.clone()],
                 Node::Occurrence,
                 limits,
-                candidates_held,
+                held,
                 cancel,
             )?;
             let mut o = types::Occurrence::parse_from_bytes(&bytes[payload])
@@ -1776,13 +1801,7 @@ fn cap_document(
             if traversed.is_multiple_of(1024) {
                 cancelled(cancel)?;
             }
-            entry_within_remaining(
-                &bytes[payload.clone()],
-                Node::Symbol,
-                limits,
-                candidates_held,
-                cancel,
-            )?;
+            entry_within_remaining(&bytes[payload.clone()], Node::Symbol, limits, held, cancel)?;
             let s = types::SymbolInformation::parse_from_bytes(&bytes[payload])
                 .map_err(|_| invalid("protobuf parse"))?;
             symbol(&s, artifact.position_encoding, cancel, traversed, false)?;

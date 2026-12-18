@@ -86,11 +86,13 @@ precedence of `.diagnostic` becomes: `unsupported_native_gap`, then `occurrence_
 Which occurrences are skipped is a function of the authenticated artifact bytes and source
 alone, so staging, the in-memory join and stored-original rejoin agree. In a document over
 a per-document cap, the decoder finds the Lombok candidates in one more walk of the wire
-document. That walk keeps only the type definitions and the marked symbols. Everything it
-holds at once is charged to the batch live budget (`unit_expansion_bytes`): the unit's
-bytes, the strings it has kept, and each entry's generated parse, which must fit what
-remains before it is parsed. The candidates it returns stay charged through the document's
-validation walk. Over the budget, the batch fails typed (`limit_exceeded: unit expansion`),
+document. That walk keeps only the type definitions and the marked symbols. For a unit that
+holds Lombok's marker, everything held at once is charged to the batch live budget
+(`unit_expansion_bytes`) from the capped walks' first parse on, the invalid-range prepass
+included: the unit's bytes, the strings kept so far, and each entry's generated parse, which
+must fit what remains before it is parsed. The candidates stay charged, with the unit,
+through the document's validation walk. A unit without the marker keeps the per-entry bound
+alone. Over the budget, the batch fails typed (`limit_exceeded: unit expansion`),
 like the other unit-expansion bounds.
 The opt-in `TRELLIS_INDEX_DIAGNOSTICS=1` stderr names each such document, its number of
 skipped occurrences and the first one's ordinal among the document's occurrences in the

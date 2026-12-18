@@ -2774,3 +2774,70 @@ fn capped_lombok_scan_charges_each_parse_against_the_remaining_budget() {
         [&DocumentCap::Document]
     );
 }
+
+/// On the marked scip-java path the unit's bytes are charged from the capped walk's first
+/// parse on, the invalid-range prepass included: a ~192 KiB over-cap unit with a ~96 KiB
+/// occurrence fails typed under a 256 KiB budget before that occurrence is parsed. The same
+/// unit without the marker keeps the per-entry bound alone, so it parses the occurrence and
+/// imports; its peak is that parse above the marked decode's.
+#[test]
+fn marked_capped_unit_is_charged_from_its_first_parse() {
+    let filler = "x".repeat(96 * 1024);
+    let document = |marker: &str| {
+        let bulky = message(
+            2,
+            &[
+                message(1, &[0, 6, 7]),
+                message(2, b"scip-java maven . . T#"),
+                vec![0x18, 0],
+                message(4, filler.as_bytes()),
+            ]
+            .concat(),
+        );
+        java_doc(
+            "src/main/java/T.java",
+            &[
+                java_occ(&[0, 6, 7], None, "scip-java maven . . T#", 1),
+                bulky,
+                java_info(
+                    "scip-java maven . . T#get().",
+                    &format!("{marker}\npublic int get()"),
+                ),
+                java_info("scip-java maven . . T#pad().", &filler),
+            ],
+        )
+    };
+    let source = [("src/main/java/T.java", b"class T {}\n" as &[u8])];
+    let limits = BatchLimits {
+        document_symbols: 0,
+        unit_expansion_bytes: 256 * 1024,
+        ..BatchLimits::PRODUCTION
+    };
+    let marked = document("@SuppressWarnings(\"all\")");
+    let unmarked = document("@Deprecated");
+    assert!(marked.len() > 190 * 1024 && marked.len() < 200 * 1024);
+    let (result, _, marked_peak) = crate::test_alloc::measure_peak(|| {
+        decode_java("scip-java", &marked, &source, &limits).map(|_| ())
+    });
+    assert_eq!(
+        result.unwrap_err(),
+        ScipCaptureError::LimitExceeded("unit expansion".into())
+    );
+    let (result, _, unmarked_peak) = crate::test_alloc::measure_peak(|| {
+        decode_java("scip-java", &unmarked, &source, &limits)
+            .map(|inventory| inventory.capped_documents)
+    });
+    assert_eq!(
+        result
+            .expect("without a marker the per-entry bound alone applies")
+            .values()
+            .collect::<Vec<_>>(),
+        [&DocumentCap::Document]
+    );
+    // The decoder's artifact reader and unit buffer are live in both; only the unmarked
+    // decode also holds the parsed ~96 KiB occurrence.
+    assert!(
+        marked_peak + 64 * 1024 < unmarked_peak,
+        "marked peak {marked_peak}, unmarked peak {unmarked_peak}"
+    );
+}
