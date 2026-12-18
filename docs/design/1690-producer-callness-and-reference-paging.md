@@ -5,6 +5,13 @@
   ([comment](https://github.com/SquashMerge/trellis/pull/1728#issuecomment-7793704141)).
 - The owner's rulings of 2026-12-16 and 2026-12-17, recorded
   [below](#owner-rulings-on-this-design-2026-12-1617).
+- trellisbot's review of `30710d78`, which found two gaps: invocations with no callee name
+  (A1, C5), and the size of completed handoff requests (D4).
+
+**Slices in flight (2026-12-18).**
+- Slice 1, reference paging, is #1737, which is qualifying.
+- Slice 2, the driver pass, is #1731. Its harness v4 landed on main separately in #1732.
+- #1731's source review refined A1's ownership and statuses, as recorded below.
 
 No product code is in this change. It builds on #1684 phase 1
 ([design](1684-producer-evidence-in-native-gaps.md), merged in #1721). It lists the contract
@@ -176,8 +183,14 @@ the document.
 **Expanded tokens.**
 - *Found by:* `expand_macro_call`, `expand_attr_macro` and `expand_derive_macro`.
 - *Nested calls* are followed up to the existing `MAX_EXPANSION_DEPTH` (16).
-- *Ownership:* a token belongs to the outermost source-level trigger of its `MacroCallLoc`
-  chain.
+- *Ownership:* a macro call that an expansion introduces belongs to the trigger that
+  expanded it. A source-level trigger that another trigger's expansion re-emits exactly owns
+  its own expansion, reached through that copy. Examples are a call inside an attribute
+  macro's item, and a later stacked attribute macro. Each source region is therefore
+  accounted once, by its own trigger. (The first draft said "the outermost source-level
+  trigger of its `MacroCallLoc` chain"; #1731's review refined it.)
+- *Admission:* each nested expansion is admitted against the depth and expansion bounds
+  before it is requested. One over a bound is never requested, and the trigger records why.
 
 **Origin of an expanded token:**
 - `source`: the token maps exactly to a source token inside the trigger in this document,
@@ -191,6 +204,18 @@ the document.
 `CallExpr`'s callee path, or a `MethodCallExpr`'s name. This is the syntactic rule native Rust
 measurement uses for `call_expression`, so constructors count, as they do natively. A macro
 invocation is never a call.
+
+**Unrepresented invocations.** Some invocations have no callee name that call-ness can mark.
+- *What they are:* a `CallExpr` or `MethodCallExpr` in a trigger's walked expansions whose
+  callee is not a named path or method, such as a closure literal `(|| {})()`, a parenthesized
+  or field callee `(self.f)()`, or an indexed callee. A callee name that classifies to no
+  definition counts too.
+- *How they are counted:* each one is counted in the trigger's `unrepresentedCalls`, whatever
+  its origin.
+- *Why:* such an invocation adds no descended occurrence, generated use or `unresolvedLocal`,
+  so without this count a region that calls one would look call-free. Native Rust
+  measurement recognizes the `call_expression` even when `callee()` gives no token anchor
+  (`src/native_evidence/extract.rs`). The sidecar has to account for it as well.
 
 **Target.**
 - *Found by:* `IdentClass::classify_token(...).definitions()`, as in `StaticIndex`.
@@ -206,10 +231,16 @@ exact source projection.
   recorded as generated.
 
 **Trigger accounting.** Each trigger records:
-- its expansion status: `complete`, `expandError`, `depthLimit` or `capped`;
-- `descended`: how many of this document's SCIP occurrences inside the trigger descend into
-  its expansion;
-- the counts of its `uses`, `generated`, `members` and `unresolvedLocal` records.
+- its expansion status: `complete`, `unobservable`, `expandError`, `depthLimit` or `capped`:
+  - `unobservable` marks a trigger whose output cannot be fully observed: a built-in derive,
+    whose impl rust-analyzer models with no syntax, and any trigger whose expansion holds one
+    or holds a `cfg_attr` derive;
+  - a trigger whose expansion re-emits another source-level trigger takes that trigger's
+    status when it is worse;
+- `descended`: how many of this document's non-definition SCIP occurrences inside the trigger
+  descend into its expansion;
+- the counts of its `uses`, `generated`, `members`, `unresolvedLocal` and
+  `unrepresentedCalls` records.
 
 C5 needs these counts to give positive coverage credit.
 
@@ -237,7 +268,8 @@ The sidecar is one canonical JSON document, closed on the Trellis side:
   "status":"complete",
   "triggers":[{"kind":"derive","range":[l,c,l,c],"macro":"<scip symbol|null>",
                "annotated":[l,c,l,c],"expansion":"complete",
-               "descended":3,"uses":3,"generated":2,"members":1,"unresolvedLocal":0}],
+               "descended":3,"uses":3,"generated":2,"members":1,"unresolvedLocal":0,
+               "unrepresentedCalls":0}],
   "uses":[{"occurrence":17,"range":[l,c,l,c],"call":true,"origin":"source","trigger":0}],
   "generated":[{"symbol":"<scip symbol>","call":false,"origin":"generated","trigger":0}],
   "members":[{"symbol":"<scip symbol>","kind":"Method","displayName":"fmt","parent":"<scip symbol>","trigger":0}]
@@ -612,9 +644,13 @@ these must hold:
    the proof positive.
 5. **Nothing is left unresolved.** T's `unresolvedLocal` is 0, and every `generated` record
    of T was admitted or deduplicated without a skip.
-6. **Nothing blocks the region.** No located skip intersects G, and no unlocated skip blocks
+6. **Every invocation is represented.** T's `unrepresentedCalls` is 0. A closure literal
+   called in the expansion (`(|| {})()`), an unnamed or unresolved callee, or any other
+   invocation with no callee name for call-ness to mark therefore blocks credit. Matching
+   counts alone cannot tell such a region from a call-free one.
+7. **Nothing blocks the region.** No located skip intersects G, and no unlocated skip blocks
    the document.
-7. **The references are covered too.** Phase 1's reference credit holds for the same region.
+8. **The references are covered too.** Phase 1's reference credit holds for the same region.
 
 **What credit does.**
 - **Zero calls can earn it.** A positively proved region with zero calls earns credit.
@@ -737,7 +773,9 @@ and references for its retained subjects. It then adds
 - **`tool`** is the standalone tool for the graph's direction.
 - **`arguments`** are the arguments every subject shares: `segment: "producer"`, the
   answer's `expectedBasis`, and the scope arguments. Only arguments that the standalone tool
-  admits are copied, and the handoff is checked with `tools::validate` before it is emitted.
+  admits are copied. The shared object is not a request on its own: standalone lists need
+  exactly one of `symbolId` and `lookupKey`, and the client adds `symbolId`. So validation
+  and sizing apply to completed requests, under **Completed requests** below.
 - **`broadened`** names each graph filter the standalone tool cannot express. Today those
   are `app` and `includeTests`. Rows outside the graph's scope can then appear in the
   handoff's pages.
@@ -772,6 +810,22 @@ superset of what the graph read. Rows may then repeat, but are never skipped.
 Every retained subject is therefore reachable from any answer, even when every detailed
 entry was dropped.
 
+**Completed requests.** D2's wire-size rule applies to every request the handoff asks the
+client to send.
+- *What is checked:* the full `tools/call` frame that the shared arguments complete. That is
+  the arguments plus `symbolId`, plus `offset` at worst-case digits.
+- *Which requests:* one for each `subjects` entry, and one for each returned node at or after
+  `restartFromNode` at offset 0. The node with the longest ID bounds the restart requests.
+- *How:* each completed frame is checked with `tools::validate` and must fit `REQUEST_BYTES`.
+  Fitting the graph request is not enough, because the handoff adds a node ID and a basis pin
+  even when the original request used a short lookup key and no pin.
+- *If a completed request does not fit:* the graph drops copied scope arguments, in a fixed
+  order, until every completed request fits, and names each dropped one in `broadened`. The
+  stream for that subject then starts at offset 0, as for any broadened scope.
+- *Why that always works:* the minimal request (`segment`, `expectedBasis`, `symbolId` and
+  `offset`, with the longest symbol ID and basis) is a constant far below `REQUEST_BYTES`, and
+  a unit test pins that bound. So a required continuation is never omitted for its size.
+
 **Stability.** Each continuation is a standalone read of one named subject at a pinned
 basis. It does not depend on what any graph attempt expanded, retained or cut.
 
@@ -785,6 +839,10 @@ graphs.
 - A byte-full graph, where every detailed handoff entry would otherwise be dropped, still
   drains every retained subject through `restartFromNode`.
 - A scope mismatch is reported in `broadened` and starts at offset 0.
+- A near-cap request: a graph request near `REQUEST_BYTES`, with a short lookup key, no
+  basis pin and long scope arguments. Every completed subject request and restart request is
+  validated and fits, with dropped scope arguments named in `broadened`. This sits beside the
+  byte-full response fixture.
 
 ### D5. Catalog, versions and activation
 
@@ -880,7 +938,13 @@ These run in the driver's CI, on fixture crates.
   - An argument used both as a call and as a value.
 - **Generated members.**
 - **Trigger accounting:** `descended` and the record counts.
-- **Expansion status:** `expandError` and `depthLimit`.
+- **Unrepresented invocations:** a truly call-free expansion against a completed expansion
+  that calls a closure literal (`(|| {})()`). Only the former has `unrepresentedCalls` 0, and
+  only it can earn zero-call credit.
+- **Expansion status:** `expandError`, `depthLimit`, `capped` and `unobservable`, including a
+  parent over an unfinished re-emitted child.
+- **Bounded work:** a wide and a deep nested expansion under small bounds. The test counts
+  the expansions requested, not only the final statuses.
 - **Caps:** every cap gives a record-free capped document.
 - **Determinism.**
 - **Harness v4.**
@@ -930,7 +994,9 @@ These run in the semantic import and batch store tests.
 - **Each C5 clause,** including:
   - a gap with no trigger;
   - a trigger that only intersects the gap;
-  - a proved region with zero calls.
+  - a proved region with zero calls;
+  - a completed region whose only invocation is an unnamed one (`(|| {})()`), which earns no
+    credit (clause 6).
 - **Slice 5** blocks on would-be member targets.
 - **Other batches.** CLI, pickup and other-producer batches are unchanged.
 - **Descriptors.** A format-1 descriptor without `extensions` (retained, queued or
