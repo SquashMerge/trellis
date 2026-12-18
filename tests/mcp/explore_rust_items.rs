@@ -213,6 +213,51 @@ async fn explore_rust_items_require_current_semantic_evidence() {
     success(&lookup(&mut session, "src/lib.rs::S::inherent"));
 }
 
+/// #1742: a method in `impl super::T`, `impl self::T` or `impl crate::a::T` has the key its
+/// own file spells, `path::T::method`. That key resolves, the written path does not, and the
+/// miss's candidate teaches the canonical key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crate_relative_impls_resolve_by_their_canonical_keys() {
+    let checkout = Checkout::with_files(&[
+        ("Cargo.toml", MANIFEST),
+        (
+            "src/lib.rs",
+            "pub struct Store;\npub mod a { pub struct T; }\nmod store;\n",
+        ),
+        (
+            "src/store.rs",
+            "struct Local;\n\
+             impl super::Store { pub fn upward() {} }\n\
+             impl self::Local { fn nearby() {} }\n\
+             impl crate::a::T { pub fn faraway() {} }\n",
+        ),
+    ])
+    .await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for key in [
+        "src/store.rs::Store::upward",
+        "src/store.rs::Local::nearby",
+        "src/store.rs::T::faraway",
+    ] {
+        let answer = lookup(&mut session, key);
+        success(&answer);
+        assert_eq!(answer["data"]["resolved"]["lookupKey"], key, "{answer}");
+    }
+    let written = lookup(&mut session, "src/store.rs::super::Store::upward");
+    assert_eq!(written["error"]["code"], "not_found", "{written}");
+    let labels: Vec<_> = written["error"]["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|candidate| candidate["label"].as_str())
+        .collect();
+    assert!(labels.contains(&"src/store.rs::Store::upward"), "{written}");
+    assert!(
+        !labels.iter().any(|label| label.contains("super::")),
+        "{written}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_rust_items_follow_only_proved_types_and_direct_members() {
     let (checkout, _startup) = semantic_checkout(
@@ -276,16 +321,10 @@ async fn explore_rust_items_follow_only_proved_types_and_direct_members() {
         ("crate::a::Trait::VALUE", "src/a.rs::Trait::VALUE"),
         ("Trait::Assoc", "src/a.rs::Trait::Assoc"),
         ("Used::via_trait", "src/a.rs::Used::via_trait"),
-        (
-            "Generic::general",
-            "src/backing.rs::crate::a::Generic::general",
-        ),
-        ("E::ZERO", "src/backing.rs::crate::a::E::ZERO"),
-        ("U::new", "src/backing.rs::crate::a::U::new"),
-        (
-            "Alias::alias_item",
-            "src/backing.rs::crate::a::Alias::alias_item",
-        ),
+        ("Generic::general", "src/backing.rs::Generic::general"),
+        ("E::ZERO", "src/backing.rs::E::ZERO"),
+        ("U::new", "src/backing.rs::U::new"),
+        ("Alias::alias_item", "src/backing.rs::Alias::alias_item"),
     ] {
         let answer = lookup(&mut session, target);
         success(&answer);
