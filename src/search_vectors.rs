@@ -50,7 +50,7 @@ fn storage<T>(result: rusqlite::Result<T>) -> Result<T> {
             if matches!(
                 info.code,
                 rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-            ) || info.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK =>
+            ) || info.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_ROLLBACK =>
         {
             StorageBusy.into()
         }
@@ -64,7 +64,7 @@ fn unavailable<T>(result: Result<T>) -> Result<T> {
         } else if error.chain().any(|cause| matches!(cause.downcast_ref::<rusqlite::Error>(),
             Some(rusqlite::Error::SqliteFailure(info, _))
                 if matches!(info.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-                    || info.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK)) {
+                    || info.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_ROLLBACK)) {
             StorageBusy.into()
         } else {
             error.context(StoreUnavailable)
