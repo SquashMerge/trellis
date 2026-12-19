@@ -40,6 +40,96 @@ pub(super) fn files() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_workspace_1775_startup_failure_schemas() {
+    use trellis::mcp::catalog::{OutputSchemas, advertised};
+    use trellis::store::topology::WorkspaceIdentity;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("checkout");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(root.join("a.js"), "export function a() {}\n").unwrap();
+    let identity = WorkspaceIdentity::discover(Some(&root), &root)
+        .unwrap()
+        .attach_marker()
+        .unwrap();
+    let topology =
+        TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
+    let (checkout, _release) = Checkout::held(temp, identity, topology).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let failed = session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace"}));
+    assert_eq!(failed["error"]["code"], "index_not_ready", "{failed}");
+    assert_eq!(failed["error"]["retryable"], true);
+    assert_eq!(failed["error"]["indexState"], "indexing");
+    assert_eq!(
+        failed["error"]["progress"],
+        json!({"completed":0,"total":null})
+    );
+    assert_eq!(failed["error"]["currentBasis"], Value::Null);
+    assert_eq!(failed["error"]["currentContentHash"], Value::Null);
+    assert_eq!(failed["workspace"], json!(checkout.identity.root));
+    assert!(failed.get("data").is_none());
+    let described = checkout
+        .session(ToolSet::Default)
+        .ask("trellis_workspace_describe", json!({"schemaVersion":1}));
+    for field in ["indexState", "progress"] {
+        assert_eq!(failed["error"][field], described["data"][field]);
+    }
+    let native = session.explore(json!({"schemaVersion":1,"target":".","kind":"directory",
+        "aspects":["source"]}));
+    assert_eq!(native["error"]["code"], "index_not_ready");
+    assert!(native["error"].get("indexState").is_none());
+    assert!(native["error"].get("progress").is_none());
+    let invalid =
+        session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace","limit":0}));
+    assert!(invalid["error"].get("indexState").is_none());
+    assert!(invalid["error"].get("progress").is_none());
+    let full = advertised(OutputSchemas::Full, ToolSet::Explore)[0]["outputSchema"].clone();
+    let envelope = advertised(OutputSchemas::Envelope, ToolSet::Explore)[0]["outputSchema"].clone();
+    let mut pairs = [failed, native, invalid]
+        .into_iter()
+        .map(|answer| {
+            json!({
+        "name":"trellis_explore","structuredContent":answer,"fullSchema":full,
+        "advertisedSchema":envelope})
+        })
+        .collect::<Vec<_>>();
+    drop(session);
+    // A published head without a core is the distinct architecture building case.
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, topology) = published_inactive_checkout(temp.path(), &files());
+    let (checkout, _release) = Checkout::held(temp, identity, topology).await;
+    let runtime = checkout
+        .registry
+        .lock()
+        .await
+        .runtime(&checkout.identity.root_key)
+        .unwrap();
+    let clock = runtime.clone();
+    runtime.set_mcp_building_gate_for_tests(Arc::new(move || {
+        clock.advance_mcp_clock_for_tests(std::time::Duration::from_secs(60));
+    }));
+    let building = checkout
+        .session(ToolSet::Explore)
+        .explore(json!({"schemaVersion":1,
+        "target":".","kind":"workspace","aspects":["declaration","rules"]}));
+    assert_eq!(building["error"]["code"], "building", "{building}");
+    assert!(building["error"].get("progress").is_some());
+    assert!(building["error"].get("retryAfterMs").is_some());
+    assert!(building["error"].get("indexState").is_none());
+    assert!(building.get("data").is_none());
+    let mut progressed = building.clone();
+    progressed["error"]["progress"] = json!({"phase":"reading","completed":1,"total":2});
+    pairs.push(
+        json!({"name":"trellis_explore","structuredContent":progressed,
+        "fullSchema":full,"advertisedSchema":envelope}),
+    );
+    pairs.push(
+        json!({"name":"trellis_explore","structuredContent":building,
+        "fullSchema":full,"advertisedSchema":envelope}),
+    );
+    crate::mcp_protocol::validate_structured_content(&pairs);
+}
+
 pub(super) struct Checkout {
     _temp: tempfile::TempDir,
     pub identity: trellis::store::topology::WorkspaceIdentity,
@@ -83,6 +173,30 @@ impl Checkout {
         topology: TopologyRoots,
         pin: trellis::model::IndexPin,
     ) -> (Self, std::sync::mpsc::Sender<()>) {
+        let (checkout, release) = Self::held(temp, identity, topology).await;
+        let runtime = checkout
+            .registry
+            .lock()
+            .await
+            .runtime(&checkout.identity.root_key)
+            .unwrap();
+        let scheduler = runtime.browser_scheduler().unwrap();
+        scheduler.architecture_hint();
+        tokio::task::spawn_blocking(move || {
+            scheduler.await_architecture_idle_for_tests();
+            assert!(scheduler.architecture_core_for_tests(pin).is_some());
+        })
+        .await
+        .unwrap();
+        (checkout, release)
+    }
+
+    /// A deterministic admission window before startup reconciliation and watcher work.
+    pub(super) async fn held(
+        temp: tempfile::TempDir,
+        identity: trellis::store::topology::WorkspaceIdentity,
+        topology: TopologyRoots,
+    ) -> (Self, std::sync::mpsc::Sender<()>) {
         use std::sync::{Mutex, mpsc};
         let mut registry = CheckoutRegistry::with_roots(topology);
         registry.attach_launch(1584, &identity).unwrap();
@@ -93,18 +207,10 @@ impl Checkout {
             entered.send(()).unwrap();
             let _ = held.lock().unwrap().recv();
         }));
-        let runtime = registry.activate(&identity.root_key).unwrap();
+        registry.activate(&identity.root_key).unwrap();
         startup
             .recv_timeout(trellis::testing::HANG_BACKSTOP)
             .unwrap();
-        let scheduler = runtime.browser_scheduler().unwrap();
-        scheduler.architecture_hint();
-        tokio::task::spawn_blocking(move || {
-            scheduler.await_architecture_idle_for_tests();
-            assert!(scheduler.architecture_core_for_tests(pin).is_some());
-        })
-        .await
-        .unwrap();
         (
             Self {
                 _temp: temp,

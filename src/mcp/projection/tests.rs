@@ -218,7 +218,7 @@ fn describe_closed_ready_and_missing_head() {
     );
     assert_eq!(ready["evidenceBasis"], basis);
     assert_eq!(ready["data"]["watcherDegraded"], true);
-    assert_eq!(ready["data"]["toolVersion"], 71);
+    assert_eq!(ready["data"]["toolVersion"], 73);
     assert_eq!(
         ready["data"]["languages"][1]["coverage"],
         json!({
@@ -795,4 +795,52 @@ fn a_page_whose_first_reference_cannot_fit_is_refused() {
         .unwrap()
         .lookup_dependencies = vec!["x".repeat(super::super::wire::RESPONSE_BYTES)];
     assert!(page(&relation).is_none(), "a zero-progress page is refused");
+}
+#[test]
+fn workspace_inventory_1775_fixed_rows_and_four_app_states() {
+    let described = super::describe(
+        &serde_json::json!(1),
+        "checkout",
+        "ready",
+        None,
+        Some(([[0; 5]; 5], Default::default())),
+        None,
+        false,
+    );
+    let data = &described["data"];
+    let configuration = Some(serde_json::json!({"path":".trellis/rules.toml",
+        "source":"checkout-config","contentHash":"a".repeat(64)}));
+    let apps = serde_json::json!({"state":"ready","items":[
+        {"name":"authored","manifest":null},{"name":"detected","manifest":"app/package.json"}],
+        "noApp":{"fileCount":3}});
+    let (fixed, items, meta) = super::workspace_inventory(data, &apps, &configuration);
+    assert_eq!(fixed.len(), 6);
+    assert_eq!(fixed[0]["type"], "workspace_status");
+    assert_eq!(fixed[0]["row"]["indexState"], "ready");
+    assert_eq!(
+        fixed[1..]
+            .iter()
+            .map(|row| row["row"].clone())
+            .collect::<Vec<_>>(),
+        *data["languages"].as_array().unwrap()
+    );
+    assert_eq!(items.len(), 3);
+    assert_eq!(
+        items[0]["row"]["identity"],
+        serde_json::json!({"ordinal":0,"configuration":configuration})
+    );
+    assert_eq!(
+        items[2],
+        serde_json::json!({"type":"no_app","row":{"fileCount":3}})
+    );
+    assert_eq!(meta["limits"], data["limits"]);
+    for state in ["building", "invalidRules", "unavailable"] {
+        let mut passive = apps.clone();
+        passive["state"] = serde_json::json!(state);
+        // Even a stale nonempty payload cannot leak inventory in a nonready state.
+        let (prefix, rows, meta) = super::workspace_inventory(data, &passive, &configuration);
+        assert_eq!(prefix, fixed);
+        assert!(rows.is_empty());
+        assert_eq!(meta["apps"], serde_json::json!({"state":state}));
+    }
 }

@@ -17,6 +17,8 @@ admission, index availability and basis failures retain their usual behavior.
   kind order, `error.attemptedKind` only when `kind` was supplied, and
   `error.candidates` (possibly empty). These are failure fields, with no success `data`.
   `not_found` from a later evidence read does not carry lookup guidance.
+
+  *Proposed amendment [#1744: explicit workspace misses suggest the workspace selector](1744-explore-workspace-target.md#resolution-and-admission).*
 - Candidates are at most five distinct `{kind,target}` pairs. Use the pair verbatim
   as Explore input with `schemaVersion:1` at the same index and configuration. A symbol
   target is its syntax ID, a file target is its indexed relative path, and a layer

@@ -4,6 +4,122 @@ use crate::explore_catalog::{Checkout, Session, section, success};
 use serde_json::{Value, json};
 use trellis::mcp::catalog::ToolSet;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_workspace_1775_declaration_cursor_and_fit() {
+    use crate::explore_catalog::rows;
+    let checkout = Checkout::new().await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for detail in ["compact", "full"] {
+        let whole = bounded_explore(
+            &mut session,
+            json!({"schemaVersion":1,
+            "target":".","kind":"workspace","detail":detail,"limit":50}),
+        );
+        success(&whole);
+        let declaration = section(&whole, "declaration");
+        let fixed = declaration["rows"].as_array().unwrap()[..6].to_vec();
+        let expected = declaration["rows"].as_array().unwrap()[6..].to_vec();
+        assert_eq!(declaration["page"]["total"], expected.len());
+        assert!(expected.len() > 1);
+        let mut actual = Vec::new();
+        let mut offset = json!(0);
+        while !offset.is_null() {
+            let page = bounded_explore(
+                &mut session,
+                json!({"schemaVersion":1,
+                "target":".","kind":"workspace","detail":detail,"aspects":["declaration"],
+                "expectedBasis":whole["basis"],"offset":offset,"limit":1}),
+            );
+            success(&page);
+            let declaration = section(&page, "declaration");
+            let values = declaration["rows"].as_array().unwrap();
+            assert_eq!(&values[..6], fixed.as_slice());
+            assert_eq!(values.len(), 7);
+            assert_eq!(rows(declaration, "language").len(), 5);
+            actual.extend_from_slice(&values[6..]);
+            offset = declaration["page"]["nextOffset"].clone();
+        }
+        assert_eq!(actual, expected);
+        let end = session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
+            "detail":detail,"aspects":["declaration"],"offset":expected.len()}));
+        success(&end);
+        assert_eq!(section(&end, "declaration")["rows"], json!(fixed));
+        assert_eq!(
+            section(&end, "declaration")["page"]["nextOffset"],
+            Value::Null
+        );
+        let past = session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
+            "aspects":["declaration"],"offset":expected.len()+1}));
+        assert_eq!(past["error"]["code"], "range_too_large");
+    }
+    // Long app names force section-byte paging below limit, with the fixed
+    // status/languages repeated and charged on every continuation.
+    let manifests: Vec<_> = (0..30)
+        .map(|index| {
+            (
+                format!("apps/a{index:02}/package.json"),
+                format!("{{\"name\":\"app{index:02}{}\"}}\n", "x".repeat(1_200)),
+            )
+        })
+        .collect();
+    let sources: Vec<_> = (0..30)
+        .map(|index| {
+            (
+                format!("apps/a{index:02}/index.js"),
+                "export function a() {}\n".to_owned(),
+            )
+        })
+        .collect();
+    let files: Vec<_> = manifests
+        .iter()
+        .chain(&sources)
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let checkout = Checkout::with_files(&files).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let first = bounded_explore(
+        &mut session,
+        json!({"schemaVersion":1,
+        "target":".","kind":"workspace","detail":"full","limit":50}),
+    );
+    success(&first);
+    let declaration = section(&first, "declaration");
+    let mut next = declaration["page"]["nextOffset"]
+        .as_u64()
+        .expect("byte cut before 30 apps");
+    assert!(next < 30);
+    let mut count = declaration["rows"].as_array().unwrap().len() - 6;
+    loop {
+        let page = bounded_explore(
+            &mut session,
+            json!({"schemaVersion":1,"target":".",
+            "kind":"workspace","aspects":["declaration"],"detail":"full","limit":50,
+            "expectedBasis":first["basis"],"offset":next}),
+        );
+        success(&page);
+        let declaration = section(&page, "declaration");
+        count += declaration["rows"].as_array().unwrap().len() - 6;
+        let Some(offset) = declaration["page"]["nextOffset"].as_u64() else {
+            break;
+        };
+        assert!(offset > next);
+        next = offset;
+    }
+    assert_eq!(count as u64, declaration["page"]["total"].as_u64().unwrap());
+    let manifest = format!("{{\"name\":\"{}\"}}\n", "x".repeat(70_000));
+    let checkout = Checkout::with_files(&[
+        ("package.json", &manifest),
+        ("index.js", "export function a() {}\n"),
+    ])
+    .await;
+    let failed = checkout
+        .session(ToolSet::Explore)
+        .explore(json!({"schemaVersion":1,
+        "target":".","kind":"workspace","detail":"full","limit":1}));
+    assert_eq!(failed["error"]["code"], "range_too_large", "{failed}");
+    assert!(failed.get("data").is_none());
+}
+
 /// A page's rows with each section-local document reference replaced by its document, and
 /// the page's compact defaults written back (#1672), so rows from different pages compare.
 fn page_rows(answer: &Value, aspect: &str) -> Vec<Value> {

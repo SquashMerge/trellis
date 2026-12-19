@@ -5508,7 +5508,8 @@
               "endpoint",
               "layer",
               "app",
-              "rule"
+              "rule",
+              "workspace"
             ]
           },
           "limit": {
@@ -5609,7 +5610,8 @@
               "endpoint",
               "layer",
               "app",
-              "rule"
+              "rule",
+              "workspace"
             ]
           },
           "limit": {

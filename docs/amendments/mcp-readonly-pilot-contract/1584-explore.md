@@ -32,6 +32,8 @@ globs; absent/empty means all native source documents. Limit is 1–50. Presence
 including zero, requires exactly one explicit aspect. Nulls and unknown fields fail.
 UInt, workspace, basis and typed failures retain the parent contract.
 
+*Proposed amendment [#1744: explicit workspace input and resolution](1744-explore-workspace-target.md#resolution-and-admission).*
+
 *Proposed amendment [#1640: compact Explore sections](1640-explore-compact-sections.md) adds optional `detail`.*
 
 *Proposed amendment [#1705: Explore answers rules and rule instances](1705-explore-rule-targets.md#rule-targets) adds kind `rule` and optional `instance`.*
@@ -88,6 +90,8 @@ Defaults: function/method symbols declaration/callers/callees; other symbols dec
 files/directories declaration/references/rules; layers/apps rules; endpoints endpoints.
 Expand once after resolution. Explicit calls on nonfunctions retain native reader semantics.
 
+*Proposed amendment [#1744: workspace declaration default](1744-explore-workspace-target.md#declaration).*
+
 *Proposed amendment [#1705: rule targets](1705-explore-rule-targets.md#rule-targets): a rule answers only `rules`, its default.*
 
 ## Closed output and rows
@@ -98,6 +102,8 @@ partial,truncated,truncationReason}`. Failure retains existing typed attribution
 sanitization and retryability, and has no success data. Its schema is the shared
 `Failure` of the architecture tools (as `trellis_rules_check` advertises it), with
 nullable `currentBasis` and `currentContentHash`.
+
+*Proposed amendment [#1744: workspace rows and startup failure](1744-explore-workspace-target.md).*
 
 *Proposed amendment: [#1639 Explore lookup failure fields](1639-explore-lookup-failures.md#lookup-failures).*
 
@@ -173,6 +179,8 @@ Users are observed incoming edges, never permitted consumers inferred as users.
 `SectionMeta={labels:Labels,native:DeclarationNativeMeta|CallNativeMeta|null,
 references:ReferenceMeta|null,rules:RulesMeta|null,endpoints:EndpointMeta|null,source:SourceMeta|null}`.
 
+*Proposed amendment [#1744: workspace metadata](1744-explore-workspace-target.md#declaration).*
+
 *Amended by [#1684: keep separate reference coverage and proof metadata in both detail modes](1684-producer-references-in-native-gaps.md#explore-and-architecture-display).*
 
 `Labels={warnings:Warning[],semanticStatus:SemanticStatusItem[],partial:boolean,
@@ -231,6 +239,8 @@ ORs, with reason priority response_bytes, limit, callee_text.
 
 ## Source scope
 
+*Proposed amendment [#1744: workspace declaration ignores paths; rules and endpoints select sources](1744-explore-workspace-target.md).*
+
 S is native documents matching paths. M is the unfiltered resolved member set.
 Resolution, identity, full assignment/configuration, stored roles and destination mappings
 are never scoped. An excluded applicable aspect is an empty total-zero section, not absence.
@@ -251,6 +261,8 @@ target, then require handler OR ANY actual client witness in S, retaining the co
 opposite side and original totals/samples. Endpoint callers separately scope actual sites.
 
 ## Admission, hints and fit
+
+*Proposed amendment [#1744: workspace passive inventory, prepared check and fixed-prefix fit](1744-explore-workspace-target.md).*
 
 One evidence admission/head/finish and one configuration capture govern each attempt.
 Check expectedBasis before resolution; no historical fallback. Match only an already

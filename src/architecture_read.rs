@@ -60,6 +60,10 @@ pub struct ArchitectureConfiguration {
 }
 
 impl ArchitectureConfiguration {
+    pub(crate) fn config(&self) -> Option<&crate::rules::Config> {
+        self.config.as_ref()
+    }
+
     pub fn pin(&self) -> IndexPin {
         self.pin
     }
@@ -591,6 +595,31 @@ impl ArchitectureContext {
                 check,
             )?
             .data)
+    }
+
+    /// The classic prepared checkout check, using this attempt's admitted response,
+    /// captured configuration and published core. Unlike target checks, path globs go
+    /// directly to the checker and no per-file governance is computed.
+    pub fn workspace_rules(
+        &self,
+        response: &EvidenceResponse,
+        arguments: &serde_json::Value,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<serde_json::Value> {
+        let config = self
+            .configuration
+            .config
+            .as_ref()
+            .context("rules_not_found")?;
+        let parsed = EvidenceResponse::architecture_arguments("check", arguments)?;
+        response.architecture_response_at(
+            "check",
+            arguments,
+            &parsed,
+            Some(config),
+            &self.core,
+            check,
+        )
     }
 
     /// A complete target-selected check relation, for example an endpoint's actual

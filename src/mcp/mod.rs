@@ -653,6 +653,7 @@ fn evidence_read(
     query: Option<&str>,
     architecture: bool,
     published_only: bool,
+    explicit_workspace: bool,
     read: &EvidenceToolReadFn<'_>,
 ) -> anyhow::Result<(serde_json::Value, bool)> {
     let _profile = query.map(|_| crate::search_model::SearchPhaseTimer::start("search_total"));
@@ -664,7 +665,11 @@ fn evidence_read(
         // A cold evidence call must not activate a checkout merely to discover
         // that it has no derived index yet. Check outside the registry lock.
         let probe = registry.blocking_lock().prior_head_probe(key)?;
-        match probe.check() {
+        match if explicit_workspace {
+            Ok(())
+        } else {
+            probe.check()
+        } {
             Ok(()) => {}
             Err(error) if crate::store::cli_read_retryable_contention(&error) => {
                 if cancelled() || clock_now() >= deadline {
@@ -736,9 +741,21 @@ fn evidence_read(
             anyhow::bail!("deadline_exceeded: MCP selected read deadline");
         }
         let attempt = (|| {
-            let (response, sampled) = match selected {
-                Some(witness) => runtime.evidence_for_selected(witness)?,
-                None => runtime.evidence_response()?,
+            let (response, sampled) = if explicit_workspace {
+                let (response, sampled, state, progress) = runtime.mcp_describe(selected)?;
+                let Some(response) = response else {
+                    publish(sampled);
+                    let mut failure = tools::failure(id, "index_not_ready");
+                    failure["error"]["indexState"] = serde_json::json!(state);
+                    failure["error"]["progress"] = serde_json::json!(progress);
+                    return Ok((failure, sampled));
+                };
+                (response, sampled)
+            } else {
+                match selected {
+                    Some(witness) => runtime.evidence_for_selected(witness)?,
+                    None => runtime.evidence_response()?,
+                }
             };
             publish(sampled);
             last_sampled = sampled;
@@ -1562,6 +1579,11 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                     }),
                     architecture_read,
                     name == explore::NAME,
+                    name == explore::NAME
+                        && args.is_some_and(|args| {
+                            args.get("kind").and_then(serde_json::Value::as_str)
+                                == Some("workspace")
+                        }),
                     &*tool_read,
                 ) {
                     Ok((found, sampled)) => {
