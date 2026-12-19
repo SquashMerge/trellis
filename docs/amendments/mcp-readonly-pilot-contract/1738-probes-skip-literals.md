@@ -155,10 +155,10 @@ answers went from 901 gap documents to 549: `mcp/events.rs::error` 224 → 52,
 graphs of `map_ordered`, `callee_gaps` and `read_frame` went 0 → 30. The
 `tests/daemon/cli.rs` format capture is gone.
 
-- **Every name answer counts about 29 documents.** Each holds a string literal in a user or
-  unlisted ecosystem macro, or proves no macro because of an import this scan reads as a
-  rebinding (`tokio::select!`, the repository's own `selected_ensure!` and
-  test macros), any of which could forward it to `include!`.
+- **Every name answer counts about 29 documents.** Most hold a string literal in a user or
+  unlisted ecosystem macro (`tokio::select!`, the repository's own `selected_ensure!` and
+  test macros), any of which could forward it to `include!`. A few prove no macro because of
+  an import this scan reads as unproved.
 - **One fixture** counts for its `include!(concat!(env!("OUT_DIR"), "/generated.rs"))`.
 - **`build.rs`** counts only for the names its included `build/*.rs` files spell.
 - **Everything else** holds the name in real code inside `json!`, `matches!` or user macros
