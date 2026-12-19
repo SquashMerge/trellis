@@ -315,6 +315,8 @@ struct Scan {
     code_string: Option<usize>,
     untrusted_macro: Option<usize>,
     includes: Vec<usize>,
+    /// The range of each placeholder written into `references`, which starts at its `{`.
+    placeholders: Vec<(usize, usize)>,
 }
 
 /// #1738: what measuring an opaque Rust region as Rust could find there, as two copies of its
@@ -377,6 +379,7 @@ fn rust_masks(text: &[u8], identity: &Identity, trust: bool) -> Scan {
         code_string: None,
         untrusted_macro: None,
         includes: Vec::new(),
+        placeholders: Vec::new(),
     };
     // Each open delimiter; the macro path being read: its words, the colons since the last
     // one, and whether a `!` followed it.
@@ -524,7 +527,11 @@ fn rust_masks(text: &[u8], identity: &Identity, trust: bool) -> Scan {
             scan.calls[at..end].fill(b' ');
             scan.references[at..end].fill(b' ');
             if let Token::Str(open, close, raw) = token {
-                keep_placeholders(&text[open..close], &mut scan.references[open..close], raw);
+                for (from, to) in
+                    keep_placeholders(&text[open..close], &mut scan.references[open..close], raw)
+                {
+                    scan.placeholders.push((open + from, open + to));
+                }
             }
         }
         at = end;
@@ -572,6 +579,7 @@ fn rust_regions(regions: Vec<(usize, Vec<u8>)>, path: &str, identity: &Identity)
                     code_literal: scan.code_literal,
                     code_string: scan.code_string,
                     untrusted_macro: scan.untrusted_macro,
+                    placeholders: scan.placeholders,
                 }),
                 bytes,
             }
@@ -1084,18 +1092,20 @@ fn char_end(text: &[u8], at: usize) -> Option<Quote> {
 /// Restore into a string literal's blanked text the inside of each `{…}` placeholder of its
 /// value (`{{` is an escaped brace). A non-raw literal is judged by its decoded value, as
 /// Decision 0019 item 4 judges a format string, so `"\x7bNAME}"` keeps `NAME`. Each
-/// placeholder's value is written where its `{` is in the text, so a match is reported on
-/// that line, after any line continuation before it. A value is never longer than the text
-/// it decodes from, so a placeholder stays within its own text. A literal whose escapes do not
-/// decode is restored whole.
-fn keep_placeholders(body: &[u8], references: &mut [u8], raw: bool) {
+/// placeholder's value is written from where its `{` is in the text; a value is never longer
+/// than the text it decodes from, so a placeholder stays within its own text. Its range is
+/// returned, so a match inside it is reported at its `{`, on that line, whatever line
+/// continuations come before or inside it. A literal whose escapes do not decode is restored
+/// whole.
+fn keep_placeholders(body: &[u8], references: &mut [u8], raw: bool) -> Vec<(usize, usize)> {
+    let mut placeholders = Vec::new();
     let (value, sources) = if raw {
         (body.to_vec(), (0..body.len()).collect())
     } else if let Some(decoded) = unescape(body) {
         decoded
     } else {
         references.copy_from_slice(body);
-        return;
+        return placeholders;
     };
     let mut i = 0;
     while i < value.len() {
@@ -1111,9 +1121,11 @@ fn keep_placeholders(body: &[u8], references: &mut [u8], raw: bool) {
             let at = sources[i];
             let end = references.len().min(at + (to - i));
             references[at..end].copy_from_slice(&value[i..i + (end - at)]);
+            placeholders.push((at, end));
             i = to;
         }
     }
+    placeholders
 }
 
 /// The decoded value of a non-raw string literal's text, with the offset in the text that
@@ -1210,6 +1222,7 @@ struct Masks {
     code_literal: Option<usize>,
     code_string: Option<usize>,
     untrusted_macro: Option<usize>,
+    placeholders: Vec<(usize, usize)>,
 }
 
 /// One built-in `include!` in an opaque Rust region: what its included text could hold.
@@ -1417,6 +1430,17 @@ impl DocumentRegions {
                 .map(|offset| from + offset);
             let Some(masks) = &region.masks else {
                 return found;
+            };
+            // A reference inside a format placeholder is reported at its `{`.
+            let found = match probe {
+                Probe::Reference(_) => found.map(|at| {
+                    masks
+                        .placeholders
+                        .iter()
+                        .find(|&&(from, to)| from <= at - start && at - start < to)
+                        .map_or(at, |&(from, _)| start + from)
+                }),
+                _ => found,
             };
             let inside = |at: &usize| from <= *at && *at < to;
             let code = match probe {
@@ -2465,30 +2489,33 @@ mod tests {
     fn a_reference_probe_keeps_format_placeholders() {
         let reference = |text: &str, name| opaque(text).first(Probe::Reference(name));
         let format = r#""{name}: prior selected source: {source_at}""#;
-        assert_eq!(reference(format, "source_at"), at(format, "source_at"));
-        assert_eq!(reference(format, "name"), at(format, "name"));
+        assert_eq!(reference(format, "source_at"), at(format, "{source_at"));
+        assert_eq!(reference(format, "name"), at(format, "{name"));
         assert_eq!(reference(format, "prior"), None);
         let text = r#""{x:>WIDTH$.PREC$}""#;
-        assert_eq!(reference(text, "WIDTH"), at(text, "WIDTH"));
-        assert_eq!(reference(text, "PREC"), at(text, "PREC"));
+        assert_eq!(reference(text, "WIDTH"), at(text, "{x"));
+        assert_eq!(reference(text, "PREC"), at(text, "{x"));
         let text = r##"r#"{LIMIT}"#"##;
-        assert_eq!(reference(text, "LIMIT"), at(text, "LIMIT"));
+        assert_eq!(reference(text, "LIMIT"), at(text, "{LIMIT"));
         let text = r#"format!("{LIMIT", 1)"#;
-        assert_eq!(reference(text, "LIMIT"), at(text, "LIMIT"));
+        assert_eq!(reference(text, "LIMIT"), at(text, "{LIMIT"));
         // Escaped braces are text.
         assert_eq!(reference(r#""{{LIMIT}} {}""#, "LIMIT"), None);
         // A non-raw literal is judged by its decoded value, written from its text's start.
-        assert_eq!(reference(r#""\u{7b}LIMIT}""#, "LIMIT"), Some(2));
-        assert_eq!(reference(r#""\x7bLIMIT}""#, "LIMIT"), Some(2));
+        assert_eq!(reference(r#""\u{7b}LIMIT}""#, "LIMIT"), Some(1));
+        assert_eq!(reference(r#""\x7bLIMIT}""#, "LIMIT"), Some(1));
         assert_eq!(
             reference(r#""{\x4cIMIT} \u{7B}\u{7b}x}""#, "LIMIT"),
-            Some(2)
+            Some(1)
         );
         assert_eq!(reference(r#""\x7b\x7bLIMIT}}""#, "LIMIT"), None);
-        // A placeholder after a line continuation is reported where its text is.
+        // A match inside a placeholder is reported at its `{`, whatever line continuations
+        // come before or inside it.
         let text = "\"abc\\\n        {LIMIT} and \\\n {OTHER}\"";
-        assert_eq!(reference(text, "LIMIT"), at(text, "LIMIT"));
-        assert_eq!(reference(text, "OTHER"), at(text, "OTHER"));
+        assert_eq!(reference(text, "LIMIT"), at(text, "{LIMIT"));
+        assert_eq!(reference(text, "OTHER"), at(text, "{OTHER"));
+        let text = "\"{:\\\n    \\\n    LIMIT$}\"";
+        assert_eq!(reference(text, "LIMIT"), at(text, "{"));
         assert_eq!(reference(r#"r"\x7bLIMIT}""#, "LIMIT"), None);
         // An escape that does not decode keeps the literal's text.
         let text = r#""\q LIMIT""#;

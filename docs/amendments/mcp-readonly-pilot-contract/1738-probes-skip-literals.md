@@ -133,7 +133,8 @@ So:
   to every skipped string literal, not only recorded format strings, since a known macro may
   pass a literal on to a format macro. As in Decision 0019 item 4, a non-raw literal is
   judged by its decoded value, so `"\x7bNAME}"` holds the capture `NAME`; one whose escapes
-  do not decode is kept whole.
+  do not decode is kept whole. A match inside a placeholder is reported at the placeholder's
+  `{`, on that line, whatever line continuations come before or inside it.
 
 A capture never makes a call, so the call probes skip format strings whole unless the format
 macro's name is off the list. Decision 0019 still records format strings with captures, and

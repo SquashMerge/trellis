@@ -1854,19 +1854,33 @@ fn grouped_and_overlong_uses_prove_nothing_they_do_not_show() {
     );
 }
 
-/// #1738: a reference probe's gap sample is the line its placeholder is on, also after a line
-/// continuation earlier in the format string. (A comment on line 1 would be the sample if the
-/// document were probed whole.)
+/// #1738: a reference probe's gap sample is the line its placeholder's `{` is on, whatever
+/// line continuations come before or inside the placeholder. (A comment on line 1 would be
+/// the sample if the document were probed whole.)
 #[test]
 fn a_placeholder_after_a_line_continuation_is_reported_on_its_line() {
+    // Continuations before the `{` (sample on its line 4), and inside the placeholder,
+    // between its `{` on line 3 and its name on line 5 (sample at the `{`).
+    for (text, line) in [
+        (
+            "// LIMIT\npub fn f() -> String {\n    format!(\"abc\\\n        {LIMIT}\")\n}\n",
+            4,
+        ),
+        (
+            "// LIMIT\npub fn f() -> String {\n    format!(\"{:\\\n        \\\n        LIMIT$}\", 1)\n}\n",
+            3,
+        ),
+    ] {
+        placeholder_sample(text, line);
+    }
+}
+
+fn placeholder_sample(text: &str, line: u64) {
     use crate::graph_query::GraphDirection::Callers;
     let fixture = PublishedFixture::new(
         &[
-            ("defs/limit.rs", "pub const LIMIT: u8 = 1;\n"),
-            (
-                "src/a.rs",
-                "// LIMIT\npub fn f() -> String {\n    format!(\"abc\\\n        {LIMIT}\")\n}\n",
-            ),
+            ("defs/limit.rs", "pub const LIMIT: usize = 1;\n"),
+            ("src/a.rs", text),
         ],
         &[],
     );
@@ -1888,8 +1902,9 @@ fn a_placeholder_after_a_line_continuation_is_reported_on_its_line() {
         relation.unmeasured.samples,
         [crate::store::unmeasured::UnmeasuredPlace {
             path: "src/a.rs".into(),
-            line: 4
-        }]
+            line
+        }],
+        "{text}"
     );
 }
 
