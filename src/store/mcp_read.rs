@@ -3953,7 +3953,7 @@ impl EvidenceResponse {
                     && key.language == selected_key.language
                     && sources.is_none_or(|sources| sources.contains(key))
             };
-            self.mcp_scope_each(&selected, &keep, check, &mut |_, document| {
+            self.mcp_scope_each(&selected, &keep, true, check, &mut |_, document| {
                 self.mcp_probe_unmeasured(
                     document,
                     super::unmeasured::Probe::Name(lookup),
