@@ -178,7 +178,147 @@ class EditTests(unittest.TestCase):
             ast.parse(source.replace(old, new))
             self.assertEqual(step["expect"], "delta")
         self.assertTrue({"body", "signature-param", "module-constant-type"} <= {s["kind"] for s in first})
+        # One file is every document, so any edit to it may escalate (#1767).
+        self.assertTrue(all(s["allowFull"] == "everything affected" for s in first))
         json.dumps(first)
+
+    def test_a_step_may_come_back_full_only_when_every_file_depends_on_its_edit(self):
+        # producers-python: every module loads `pkg`, and b imports a (#1767).
+        root = Path(tempfile.mkdtemp())
+        (root / "pkg").mkdir()
+        (root / "pkg/__init__.py").write_text('VERSION = "1"\n')
+        (root / "pkg/a.py").write_text('def greet(name):\n    return "hello " + name\n')
+        (root / "pkg/b.py").write_text(
+            'from pkg.a import greet\n\n\ndef welcome(user):\n    return greet(user) + "!"\n')
+        steps = edits.generate(root, 99, 1508)
+        allowed = {path for step in steps if "allowFull" in step for path in step["replace"]}
+        self.assertEqual(allowed, {"pkg/__init__.py"})
+        self.assertNotIn("allowFull", harness.delta_probe_step(steps))
+        self.assertTrue(all(step["expect"] == "delta" for step in steps))
+        self.assertTrue({"pkg/a.py", "pkg/b.py"} <= {p for step in steps for p in step["replace"]})
+        # A relative import and a parent package count; an unrelated sibling does not.
+        (root / "pkg/a.py").write_text("from . import b\n")
+        (root / "other.py").write_text("X = 1\n")
+        users = edits.dependents(root, sorted(root.rglob("*.py")))
+        self.assertEqual(users[root / "pkg/b.py"], {root / "pkg/b.py", root / "pkg/a.py"})
+        self.assertEqual(users[root / "pkg/__init__.py"],
+                         {root / "pkg/__init__.py", root / "pkg/a.py", root / "pkg/b.py"})
+        self.assertEqual(users[root / "other.py"], {root / "other.py"})
+
+    def test_an_import_that_resolves_to_no_corpus_file_adds_no_dependency(self):
+        # Prime2's #1778 corpus: each file imports the other's bare name, which no search root
+        # (only `.`) resolves, so neither depends on the other and the step must stay a delta.
+        root = Path(tempfile.mkdtemp())
+        (root / "left").mkdir()
+        (root / "right").mkdir()
+        (root / "left/prime2_a.py").write_text(
+            'import prime2_b\n\nA = "alpha"\n\ndef a(name):\n    return "left " + name\n')
+        (root / "right/prime2_b.py").write_text(
+            'import prime2_a\n\nB = "beta"\n\ndef b(name):\n    return "right " + name\n')
+        steps = edits.generate(root, 1, 1508)
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0]["expect"], "delta")
+        self.assertNotIn("allowFull", steps[0])
+        self.assertIs(harness.delta_probe_step(steps), steps[0])
+        for path, users in edits.dependents(root, sorted(root.rglob("*.py"))).items():
+            self.assertEqual(users, {path})
+
+    def test_relative_imports_start_from_the_planned_package(self):
+        # Prime2's second #1778 corpus: `src` is a search root, so these are top-level modules
+        # with no package, and their relative imports resolve to nothing.
+        root = Path(tempfile.mkdtemp())
+        (root / "src").mkdir()
+        (root / "src/prime2_a.py").write_text(
+            'from . import prime2_b\n\nA = "alpha"\n\ndef a(name):\n    return "left " + name\n')
+        (root / "src/prime2_b.py").write_text(
+            'from . import prime2_a\n\nB = "beta"\n\ndef b(name):\n    return "right " + name\n')
+        steps = edits.generate(root, 1, 1508)
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0]["expect"], "delta")
+        self.assertNotIn("allowFull", steps[0])
+        self.assertIs(harness.delta_probe_step(steps), steps[0])
+        for path, users in edits.dependents(root, sorted(root.rglob("*.py"))).items():
+            self.assertEqual(users, {path})
+        # Within a package: `..` from pkg.sub reaches pkg; `...` climbs above the top package.
+        root = Path(tempfile.mkdtemp())
+        (root / "pkg/sub").mkdir(parents=True)
+        (root / "pkg/__init__.py").write_text("")
+        (root / "pkg/sub/__init__.py").write_text("from . import m\n")
+        (root / "pkg/sub/m.py").write_text("from .. import other\n")
+        (root / "pkg/other.py").write_text("from ... import top\n")
+        (root / "top.py").write_text("")
+        users = edits.dependents(root, sorted(root.rglob("*.py")))
+        self.assertEqual(users[root / "pkg/other.py"], {root / "pkg/other.py", root / "pkg/sub/m.py",
+                                                        root / "pkg/sub/__init__.py"})
+        self.assertEqual(users[root / "pkg/sub/m.py"], {root / "pkg/sub/m.py",
+                                                        root / "pkg/sub/__init__.py"})
+        self.assertEqual(users[root / "top.py"], {root / "top.py"})
+
+    def test_absolute_imports_resolve_against_the_harness_search_roots(self):
+        # `src` is a search root here, so the planned module is `pkg.a`; `src.pkg.a` names no
+        # planned module.
+        root = Path(tempfile.mkdtemp())
+        (root / "src/pkg").mkdir(parents=True)
+        (root / "tools").mkdir()
+        (root / "src/pkg/__init__.py").write_text("")
+        (root / "src/pkg/a.py").write_text("X = 1\n")
+        (root / "tools/x.py").write_text("from pkg.a import X\n")
+        (root / "tools/y.py").write_text("import src.pkg.a\n")
+        (root / "tools/z.py").write_text("import a\nfrom tools import missing\n")
+        users = edits.dependents(root, sorted(root.rglob("*.py")))
+        self.assertEqual(users[root / "src/pkg/a.py"], {root / "src/pkg/a.py", root / "tools/x.py"})
+        self.assertEqual(users[root / "src/pkg/__init__.py"],
+                         {root / p for p in ("src/pkg/__init__.py", "src/pkg/a.py", "tools/x.py")})
+        self.assertEqual(users[root / "tools/z.py"], {root / "tools/z.py"})
+
+    def test_a_plain_module_is_no_parent_package(self):
+        # Prime2's #1778 corpus: `prime2_pkg.py` beside `prime2_pkg/leaf.py`, with no imports
+        # and no `__init__.py`. The module does not contain the leaf, so the body step must stay
+        # a delta and the probe runs on it.
+        root = Path(tempfile.mkdtemp())
+        (root / "prime2_pkg").mkdir()
+        (root / "prime2_pkg.py").write_text('def f(name):\n    return "a " + name\n')
+        (root / "prime2_pkg/leaf.py").write_text("pass\n")
+        steps = edits.generate(root, 1, 1508)
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0]["expect"], "delta")
+        self.assertNotIn("allowFull", steps[0])
+        self.assertIs(harness.delta_probe_step(steps), steps[0])
+        for path, users in edits.dependents(root, sorted(root.rglob("*.py"))).items():
+            self.assertEqual(users, {path})
+        # A direct import of the plain module still resolves to it.
+        (root / "prime2_pkg/leaf.py").write_text("import prime2_pkg\n")
+        users = edits.dependents(root, sorted(root.rglob("*.py")))
+        self.assertEqual(users[root / "prime2_pkg.py"],
+                         {root / "prime2_pkg.py", root / "prime2_pkg/leaf.py"})
+
+    def test_a_module_the_plan_names_by_path_is_never_an_import_target(self):
+        # trellisbot's #1778 corpus: `a.py` and `src/a.py` both plan as `a`, so python_plan
+        # gives both path-bound `trellis-ambiguous/...` names, and `import a` reaches neither.
+        root = Path(tempfile.mkdtemp())
+        (root / "src").mkdir()
+        (root / "a.py").write_text('import b\n\nA = "alpha"\n\ndef f(name):\n    return "a " + name\n')
+        (root / "src/a.py").write_text('S = "src"\n\ndef g(name):\n    return "s " + name\n')
+        (root / "src/b.py").write_text('import a\n\nB = "beta"\n\ndef h(name):\n    return "b " + name\n')
+        _, names = python_plan.plan(["a.py", "src/a.py", "src/b.py"], None)
+        self.assertEqual(set(names), {"a.py", "src/a.py"})
+        users = edits.dependents(root, sorted(root.rglob("*.py")))
+        self.assertEqual(users[root / "a.py"], {root / "a.py"})
+        self.assertEqual(users[root / "src/a.py"], {root / "src/a.py"})
+        self.assertEqual(users[root / "src/b.py"], {root / "src/b.py", root / "a.py"})
+        steps = edits.generate(root, 6, 1508)
+        self.assertTrue(steps)
+        self.assertFalse([step for step in steps if "allowFull" in step])
+        self.assertIsNotNone(harness.delta_probe_step(steps))
+
+    def test_the_harness_accepts_full_only_for_the_reason_the_step_allows(self):
+        step = {"expect": "delta", "allowFull": "everything affected"}
+        self.assertTrue(harness.expected_mode(step, "delta", None))
+        self.assertTrue(harness.expected_mode(step, "full", "everything affected"))
+        self.assertFalse(harness.expected_mode(step, "full", "empty delta"))
+        self.assertFalse(harness.expected_mode(step, "reload", "everything affected"))
+        self.assertFalse(harness.expected_mode({"expect": "delta"}, "full", "everything affected"))
+        self.assertFalse(harness.expected_mode({"expect": "delta"}, "full", None))
 
 
 if __name__ == "__main__":
