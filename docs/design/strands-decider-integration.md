@@ -89,6 +89,8 @@ to hold. That is an expectation, not a result: Candle Q8_0 is untested, and the
 [parity gate](#parity-gate)'s shipping gate judges it against the 8-bit MLX reference with
 stated bounds, never against BF16.
 
+*Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
+
 ### Later owner rulings: format, install and hosting (2026-12-16 and 2026-12-17)
 
 These supersede the "user-supplied bundle" and "Trellis never downloads weights" parts of
@@ -104,6 +106,9 @@ The owner later (2026-12-18) made **the quantization level a parameter decided b
 measurement**: Q8_0 is the default, and a 4-bit format is an option, chosen only if the
 bundle's author's 4-bit results stay within agreed bounds of the 8-bit baseline. See
 [The quantization level](#the-quantization-level-a-measured-parameter).
+
+*Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
+
 3. **Install.** The decider is optional. The installer offers it, and the CLI can add or
    change it later (`trellis decider install`, `enable`, `disable`, `check`). Trellis
    **downloads** the weights from a SquashMerge-hosted public location, pinned by SHA-256
@@ -113,6 +118,9 @@ bundle's author's 4-bit results stay within agreed bounds of the 8-bit baseline.
    pins the repository's **commit revision**, never `main`, plus each file's SHA-256,
    compiled into the binary. The repository carries a model card. Offline install with
    `--from` stays. See [Hosting](#hosting).
+
+*Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
+
 5. **Publishing the weights publicly, as is, is fine.** Trellis uses the model only to score
    blocks, and the owner does not consider reverse engineering or extraction from the
    trained model a concern. The retained text-decoder backbone could still be run by a
@@ -150,6 +158,8 @@ It is offline and has no network code.
 The MLX bundle is the **reference**, used for parity work only. Users never need it: they
 install SquashMerge's [Q8_0 artifact](#the-q8_0-artifact).
 
+*Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
+
 ### Its contract
 
 One request is one method, one goal and every candidate block of that method:
@@ -170,6 +180,8 @@ The reply has, for each block, `p_keep` at the three levels (nested:
 overview ≤ standard ≤ detailed), `minimum_level` (or `never`) and the keep lists per level.
 Changing the threshold (default 0.5, concise 0.5222…) re-reads the same probabilities and
 needs no new inference. A different goal needs a new forward pass.
+
+*Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
 
 The prompt carries the goal, so **the goal is inside the model's input, not a filter over
 its output**: one forward pass scores all blocks for one goal. The evidence packet is
@@ -193,6 +205,8 @@ extra split adds 16 JavaScript and 16 Go goals. Per-language accuracy (86–92%)
 few as four goals for Python and TypeScript, so it is not evidence of per-language quality.
 Near the cutoffs, one standard probability is within 0.001 of 0.5 and four are within
 0.001 of the concise cutoff, so a tiny numeric drift can flip a discrete answer there.
+
+*Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
 
 ## How Sequence works today
 
@@ -396,6 +410,9 @@ Yes. Nothing in it needs Python at inference time.
     matrices at bf16, or ship bf16 (about 9 GB to download).
   - There is no GGML type for MLX's affine 8-bit with group 64, so the MLX quantization
     itself can't be run in Candle without a custom kernel. That is not proposed.
+
+  *Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
+
 - **The tokenizer** is a standard `tokenizer.json` (Gemma 4, 262,144 tokens). Trellis already
   uses `tokenizers` 0.23.2; the bundle used 0.23.3. Prompt rendering (`core/prompt.py`) is
   plain string assembly with four control tokens, and the bundle checks their IDs at load;
@@ -442,6 +459,8 @@ tables (about 2.9 GB) are paged in as their rows are used, so the working set ca
 but the guidance, the installer and `check` use the full size. With the input bounds below,
 attention needs about 0.5 GB at worst, using query-chunked attention.
 
+*Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
+
 **The MLX question (ruling 2).** If Candle Metal's p95 per goal is around 1 s or more, an
 optional Apple-Silicon MLX path is considered. It would need its own design, since Trellis
 runs no Python in the product. Slice 2 measures and reports p50 and p95.
@@ -483,6 +502,8 @@ Python side.
 | 6. Level logits | The saved features | The saved three ordered logits per block | Within 1e-9. The probabilities then pass `compare.py --gate 0`: the head port alone is exact. |
 | 7. End to end | The reference requests | The matching-level packet's recorded MLX outputs | See below |
 
+*Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
+
 Stage 7 is the full model with the reference's own packets, judged against the
 matching-level packet's recorded MLX outputs (never BF16), with these tolerances:
 - `compare.py --gate 0.05` passes: every probability is within 0.05 of MLX at all three
@@ -493,8 +514,12 @@ matching-level packet's recorded MLX outputs (never BF16), with these tolerances
     within the run's measured maximum error of the cutoff. `--all` lists each one.
 - The decision agrees with MLX on at least 99% of the 1,379 decisions at each level.
 
+*Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
+
 **The shipping gate.** The Candle artifact's outputs on the same 1,379 decisions, compared
 with the 8-bit MLX reference, whatever the artifact's level.
+
+*Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
 
 <a id="quality-bounds"></a>**The quality bounds.** This is the single list of quality bounds;
 the 4-bit [selection gate](#the-quantization-level-a-measured-parameter) uses it unchanged.
@@ -508,10 +533,14 @@ per-decision difference is an absolute bound.
 - the maximum per-decision probability difference from the 8-bit probabilities, at all three
   levels, no more than 0.05, with every changed minimum level listed.
 
+*Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
+
 **When the shipping gate fails.** A 4-bit artifact that fails either part falls back to
 `q8_0`, which then runs both parts itself. If `q8_0` fails too, the slice does not ship, and
 the gate writes a typed report: the level, the part and stage, and the bound that failed,
 with its measured value. What happens next is an owner decision.
+
+*Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
 
 Two more checks:
 - **Stability.** Two runs of the same binary, bundle and backend give identical
@@ -531,6 +560,9 @@ thing at a time, as the packet's guide advises: first the facts, with the method
 block IDs frozen, then Trellis's own segmentation.
 
 - **A.** The reference packets: 88.03%, the gate's run.
+
+*Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
+
 - **B.** Trellis's syntax-only facts (slice 1) substituted into the reference requests:
   syntactic `depends_on`, `controls`, `exits` and native `unresolved` counts. The ship bar
   applies to this arm.
@@ -591,6 +623,8 @@ changes only the GGUF tensor type, the version suffix and the sizes.
 The quantization level is a parameter of the conversion tool and of the artifact, not a
 fixed choice. Exactly one level ships per decider release; Trellis pins that one artifact.
 
+*Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
+
 | Level | Status | Disk (artifact) | Resident | Fresh-install disk check |
 |---|---|---|---|---|
 | `q8_0` | **Untested default** for Candle. The MLX 8-bit runs establish the reference, not Candle Q8_0 parity | about 4.6 GiB | about 4.6 GiB plus runtime | about 5.6 GiB free |
@@ -612,6 +646,9 @@ fixed choice. Exactly one level ships per decider release; Trellis pins that one
      no cumulative loss is allowed. A selected 4-bit artifact that fails falls back to
      `q8_0`, which runs the same gate. If `q8_0` also fails, the slice does not ship and
      gets a typed report.
+
+     *Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
+
 - **Per-decision parity follows the level; quality never does.** The
   [conversion check](#parity-gate) runs against the reference packet that matches the
   level: the 8-bit packet for `q8_0`, or the author's 4-bit packet (the same requests with
@@ -626,6 +663,8 @@ fixed choice. Exactly one level ships per decider release; Trellis pins that one
 
 **Hugging Face, by owner ruling.** The artifact is a public model repository under a
 SquashMerge organization, for example `SquashMerge/strands-diagram-decider`.
+
+*Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
 
 - **Large files.** The Hub stores large files through its LFS and Xet backends, far above
   the artifact's 4.6 GiB, so `backbone.gguf` is one file and needs no splitting. GitHub Pages
@@ -1031,6 +1070,9 @@ Estimates are agent working time, before review.
    - Request rendering and tokenization.
    - The readout, context, relevance and ordinal heads.
    - Golden tests, the `FakeDecider`, and gate stages 1, 2, 4, 5 and 6 against the packet.
+
+   *Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
+
    - Arm B's facts substituted into the reference requests and scored with the reference
      MLX run (the oracle). This gives an early read on the 85% bar before any Rust model
      exists.
@@ -1046,6 +1088,9 @@ Estimates are agent working time, before review.
    - **Measurement:** p50 and p95 latency and memory. If Metal's p95 is around 1 s or more,
      that triggers the MLX question (ruling 2).
    - **Owner checkpoint:** gate, accuracy and latency results before any product surface.
+
+   *Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
+
 3. **Install and download.** About 3–4 days.
    - `trellis decider install` (resumable, verified, with the disk check), `--from` for
      offline installs, `enable`, `disable`, `remove`, `check` and `status`.
