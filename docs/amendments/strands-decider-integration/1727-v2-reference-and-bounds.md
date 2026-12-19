@@ -129,10 +129,48 @@ the v1 description in [What the bundle is](../../design/strands-decider-integrat
   one for Rust, Java and JavaScript, one for Go, one for Python and one for TypeScript. The
   port switches between them and never stacks them. They cover the K/V projections of
   layers 13–14 and the Q/O projections of layers 16–19.
-- **One ordered head**, shared by both variants: a three-member ensemble over the 137 block
-  features plus a probe on the pooled hidden row, rounded to BF16 first, with a goal-wide
-  mean inside each goal and three ordered logits per block. It replaces the v1 readout,
-  context and ordinal head chain as the release's decision path.
+- **One ordered head**, shared by both variants, replaces the v1 ordinal head
+  (`ordinal.npz`). It is a three-member ensemble over the 137 block features, plus a probe
+  on the pooled hidden row rounded to BF16, with a goal-wide mean inside each goal and three
+  ordered logits per block. The steps before it are as in v1: the two-code readout over the
+  BF16-rounded pooled row, and the 137 context, relevance and evidence features built from
+  the readout probabilities. Only the final head changes, and it also reads the pooled
+  row.
+
+## The staged checks for v2
+
+The staged gate keeps its seven stages, adjusted to what the private v2 parity packet holds
+and to the v2 head. It holds the requests, each block's 137 features, its BF16-rounded
+pooled row, its base score and the recorded outputs. It holds no token IDs and no readout
+logits.
+
+| Stage | v2 check |
+|---|---|
+| 1. Packet | Unchanged: the v2 requests, byte-identical. |
+| 2. Token IDs | The packet saves none. The reference IDs come from the package's own prompt code, run offline as the development oracle. Identical. |
+| 3. Hidden states | The Rust pooled rows, rounded to BF16, against the packet's 1,564 × 1,536 pooled rows: per-row cosine ≥ 0.999, with the maximum absolute error recorded. Then they go through the reference head, and the drift is reported. |
+| 4. Readout | Still the two-code readout over the BF16-rounded pooled row. With no saved logits, it is checked through the readout probability that each block's first feature carries (its clipped log-odds), from the packet's own pooled rows: within 1e-9. |
+| 5. Head features | The 137 features and the base score per block, from the packet's pooled rows and the readout probabilities: within 1e-9. |
+| 6. Level probabilities | The ordered head on the packet's features, pooled rows and base scores, against the recorded probabilities: within 1e-9 at all three levels, with no changed minimum level. |
+| 7. End to end | Each variant's Candle port against that variant's own recorded outputs, under the per-decision bound above. |
+
+The v1 stages that named the readout logits and the `ordinal.npz` level logits no longer
+apply. **Slice 1 (#1729) landed without the readout and head code**, so its plan text for
+"the readout, context, relevance and ordinal heads" and "gate stages 1, 2, 4, 5 and 6" is
+superseded for v2 by this table. That work belongs to the slice that ports the head, and it
+uses the v2 ordered head and `teacher.npz`, not `ordinal.npz`.
+
+## When a variant fails the gate
+
+There is no `q8_0` fallback in v2. The baseline and compact variants are each qualified
+**independently**, in the Candle format the owner selects from the benchmark:
+
+- A variant that fails the shipping gate is not shipped. The other can ship alone.
+- If both fail, nothing ships. The gate writes a typed report for each: the variant, the
+  part and stage, and the bound that failed, with its measured value. The decision goes to
+  the owner.
+
+This replaces the v1 rule that a failed 4-bit artifact fell back to `q8_0`.
 
 ## The Candle format is open, decided by the slice 2 spike
 

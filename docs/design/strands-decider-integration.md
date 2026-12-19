@@ -502,6 +502,8 @@ Python side.
 | 6. Level logits | The saved features | The saved three ordered logits per block | Within 1e-9. The probabilities then pass `compare.py --gate 0`: the head port alone is exact. |
 | 7. End to end | The reference requests | The matching-level packet's recorded MLX outputs | See below |
 
+*Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
+
 Stage 7 is the full model with the reference's own packets, judged against the
 matching-level packet's recorded MLX outputs (never BF16), with these tolerances:
 - `compare.py --gate 0.05` passes: every probability is within 0.05 of MLX at all three
@@ -535,6 +537,8 @@ per-decision difference is an absolute bound.
 `q8_0`, which then runs both parts itself. If `q8_0` fails too, the slice does not ship, and
 the gate writes a typed report: the level, the part and stage, and the bound that failed,
 with its measured value. What happens next is an owner decision.
+
+*Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
 
 Two more checks:
 - **Stability.** Two runs of the same binary, bundle and backend give identical
@@ -640,6 +644,9 @@ fixed choice. Exactly one level ships per decider release; Trellis pins that one
      no cumulative loss is allowed. A selected 4-bit artifact that fails falls back to
      `q8_0`, which runs the same gate. If `q8_0` also fails, the slice does not ship and
      gets a typed report.
+
+     *Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
+
 - **Per-decision parity follows the level; quality never does.** The
   [conversion check](#parity-gate) runs against the reference packet that matches the
   level: the 8-bit packet for `q8_0`, or the author's 4-bit packet (the same requests with
@@ -1061,6 +1068,9 @@ Estimates are agent working time, before review.
    - Request rendering and tokenization.
    - The readout, context, relevance and ordinal heads.
    - Golden tests, the `FakeDecider`, and gate stages 1, 2, 4, 5 and 6 against the packet.
+
+   *Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
+
    - Arm B's facts substituted into the reference requests and scored with the reference
      MLX run (the oracle). This gives an early read on the 85% bar before any Rust model
      exists.
