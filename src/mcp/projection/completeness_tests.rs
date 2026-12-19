@@ -1853,3 +1853,69 @@ fn grouped_and_overlong_uses_prove_nothing_they_do_not_show() {
         "{page}"
     );
 }
+
+/// #1738: a reference probe's gap sample is the line its placeholder is on, also after a line
+/// continuation earlier in the format string. (A comment on line 1 would be the sample if the
+/// document were probed whole.)
+#[test]
+fn a_placeholder_after_a_line_continuation_is_reported_on_its_line() {
+    use crate::graph_query::GraphDirection::Callers;
+    let fixture = PublishedFixture::new(
+        &[
+            ("defs/limit.rs", "pub const LIMIT: u8 = 1;\n"),
+            (
+                "src/a.rs",
+                "// LIMIT\npub fn f() -> String {\n    format!(\"abc\\\n        {LIMIT}\")\n}\n",
+            ),
+        ],
+        &[],
+    );
+    let limit = fixture.declaration("defs/limit.rs", "LIMIT");
+    let relation = fixture
+        .store
+        .evidence_response()
+        .unwrap()
+        .mcp_producer_references(
+            fixture.pin,
+            None,
+            Callers,
+            &[limit],
+            &Default::default(),
+            &mut || Ok(()),
+        )
+        .unwrap();
+    assert_eq!(
+        relation.unmeasured.samples,
+        [crate::store::unmeasured::UnmeasuredPlace {
+            path: "src/a.rs".into(),
+            line: 4
+        }]
+    );
+}
+
+/// #1738: every `include!` lookup counts against the answer's bound, found or not: after 64
+/// distinct missing targets, a target that could be read is a gap too.
+#[test]
+fn include_lookups_are_bounded_found_or_not() {
+    let missing: String = (0..64)
+        .map(|n| format!("include!(\"missing{n}.rs\");\n"))
+        .collect();
+    let a = format!("{missing}pub fn a() {{}}\n");
+    let fixture = PublishedFixture::new(
+        &[
+            ("src/a.rs", a.as_str()),
+            ("src/inputs.rs", "pub fn helper() -> i32 { 2 }\n"),
+            (
+                "src/lib.rs",
+                "pub fn target() -> i32 { 1 }\npub fn caller() { include!(\"inputs.rs\"); }\n",
+            ),
+        ],
+        &[],
+    );
+    let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+    assert_eq!(
+        page["data"]["completeness"]["gaps"],
+        json!([{"path":"src/a.rs","line":1},{"path":"src/lib.rs","line":2}]),
+        "{page}"
+    );
+}

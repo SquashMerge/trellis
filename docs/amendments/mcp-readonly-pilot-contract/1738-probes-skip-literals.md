@@ -96,9 +96,9 @@ or a run of whole tokens, so it starts at a token.
     blanked.
   - **Bounds.** What each target could spell is computed once per answer, remaining depth
     and inherited scope, so a probe never walks the include tree. Each distinct child is
-    merged into its parent once. The walk goes at most 4 edges deep, reads at most 64
-    documents and 8 MiB, and merges at most 16,384 words in all, and checks the answer's
-    deadline at each read and merge.
+    merged into its parent once. The walk goes at most 4 edges deep, looks up at most 64
+    targets (found or not), reads at most 8 MiB, and merges at most 16,384 words in all, and
+    checks the answer's deadline at each lookup and merge.
     Past any bound, and for a computed path (`concat!(env!("OUT_DIR"), …)`), a path with
     `..`, outside the checkout or not captured, the `include!` is a gap.
 - **`${concat(…)}` and `concat_idents!`** (both unstable) build identifiers from literals and

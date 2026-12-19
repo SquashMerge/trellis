@@ -456,7 +456,7 @@ fn sequence_coverage_warning_is_scoped_to_the_bodies_it_searched() {
             Some(2),
         ),
         (
-            "fn a() { b(); quiet![1]; }\nfn b() {}\nfn z() { wrap!(c()); }\nfn c() {}\n",
+            "fn a() { b(); json![1]; }\nfn b() {}\nfn z() { wrap!(c()); }\nfn c() {}\n",
             None,
         ),
     ] {

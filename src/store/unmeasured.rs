@@ -1083,14 +1083,16 @@ fn char_end(text: &[u8], at: usize) -> Option<Quote> {
 
 /// Restore into a string literal's blanked text the inside of each `{…}` placeholder of its
 /// value (`{{` is an escaped brace). A non-raw literal is judged by its decoded value, as
-/// Decision 0019 item 4 judges a format string, so `"\x7bNAME}"` keeps `NAME`. The value is
-/// never longer than `body`, the literal's text, so it is written from the text's start and
-/// the rest stays blank. A literal whose escapes do not decode is restored whole.
+/// Decision 0019 item 4 judges a format string, so `"\x7bNAME}"` keeps `NAME`. Each
+/// placeholder's value is written where its `{` is in the text, so a match is reported on
+/// that line, after any line continuation before it. A value is never longer than the text
+/// it decodes from, so a placeholder stays within its own text. A literal whose escapes do not
+/// decode is restored whole.
 fn keep_placeholders(body: &[u8], references: &mut [u8], raw: bool) {
-    let value = if raw {
-        body.to_vec()
-    } else if let Some(value) = unescape(body) {
-        value
+    let (value, sources) = if raw {
+        (body.to_vec(), (0..body.len()).collect())
+    } else if let Some(decoded) = unescape(body) {
+        decoded
     } else {
         references.copy_from_slice(body);
         return;
@@ -1106,39 +1108,47 @@ fn keep_placeholders(body: &[u8], references: &mut [u8], raw: bool) {
                 .iter()
                 .position(|&byte| byte == b'}')
                 .map_or(value.len(), |n| i + n);
-            references[i..to].copy_from_slice(&value[i..to]);
+            let at = sources[i];
+            let end = references.len().min(at + (to - i));
+            references[at..end].copy_from_slice(&value[i..i + (end - at)]);
             i = to;
         }
     }
 }
 
-/// The decoded value of a non-raw string literal's text, or `None` for an escape Rust does not
-/// accept. Every escape is at least as long as what it decodes to.
-fn unescape(body: &[u8]) -> Option<Vec<u8>> {
+/// The decoded value of a non-raw string literal's text, with the offset in the text that
+/// each of its bytes decodes from (a multi-byte character's bytes from its escape's
+/// successive bytes), or `None` for an escape Rust does not accept. Every escape is at least
+/// as long as what it decodes to.
+fn unescape(body: &[u8]) -> Option<(Vec<u8>, Vec<usize>)> {
     let hex = |bytes: &[u8]| {
         std::str::from_utf8(bytes)
             .ok()
             .and_then(|digits| u32::from_str_radix(digits, 16).ok())
     };
     let mut value = Vec::with_capacity(body.len());
+    let mut sources = Vec::with_capacity(body.len());
     let mut i = 0;
     while i < body.len() {
         if body[i] != b'\\' {
             value.push(body[i]);
+            sources.push(i);
             i += 1;
             continue;
         }
+        let start = i;
         let escape = *body.get(i + 1)?;
         i += 2;
-        match escape {
-            b'n' => value.push(b'\n'),
-            b'r' => value.push(b'\r'),
-            b't' => value.push(b'\t'),
-            b'0' => value.push(0),
-            b'\\' | b'\'' | b'"' => value.push(escape),
+        let decoded: Vec<u8> = match escape {
+            b'n' => vec![b'\n'],
+            b'r' => vec![b'\r'],
+            b't' => vec![b'\t'],
+            b'0' => vec![0],
+            b'\\' | b'\'' | b'"' => vec![escape],
             b'x' => {
-                value.push(u8::try_from(hex(body.get(i..i + 2)?)?).ok()?);
+                let byte = u8::try_from(hex(body.get(i..i + 2)?)?).ok()?;
                 i += 2;
+                vec![byte]
             }
             b'u' => {
                 if body.get(i) != Some(&b'{') {
@@ -1151,19 +1161,22 @@ fn unescape(body: &[u8]) -> Option<Vec<u8>> {
                     .filter(|&byte| byte != b'_')
                     .collect();
                 let decoded = char::from_u32(hex(&digits)?)?;
-                value.extend_from_slice(decoded.encode_utf8(&mut [0; 4]).as_bytes());
                 i = close + 1;
+                decoded.encode_utf8(&mut [0; 4]).as_bytes().to_vec()
             }
             // A line continuation skips the newline and the whitespace after it.
             b'\n' | b'\r' => {
                 while body.get(i).is_some_and(u8::is_ascii_whitespace) {
                     i += 1;
                 }
+                Vec::new()
             }
             _ => return None,
-        }
+        };
+        sources.extend((start..).take(decoded.len()));
+        value.extend(decoded);
     }
-    Some(value)
+    Some((value, sources))
 }
 
 /// One partial or failed document's unmeasured source, read once and probed for any number
@@ -1370,7 +1383,7 @@ impl<'a> IncludeScope<'a> {
 
 /// How many nested `include!`s a probe follows before it counts one as a gap.
 const INCLUDE_DEPTH: usize = 4;
-/// How many `include!` targets one answer reads.
+/// How many `include!` targets one answer looks up, found or not.
 const INCLUDE_DOCUMENTS: usize = 64;
 /// How many bytes of `include!` targets one answer reads.
 const INCLUDE_BYTES: usize = 8 << 20;
@@ -1514,8 +1527,17 @@ fn included(
         return Ok(Include::Gap);
     }
     let seen = (key.source_set_id.clone(), path, depth, inherited);
-    if let Some(include) = scope.walk.borrow().seen.get(&seen) {
-        return Ok(include.clone());
+    {
+        let mut walk = scope.walk.borrow_mut();
+        if let Some(include) = walk.seen.get(&seen) {
+            return Ok(include.clone());
+        }
+        // Every lookup counts, found or not, before it is made; past the bound no lookup is
+        // made or kept, and the include is a gap.
+        if walk.documents >= INCLUDE_DOCUMENTS {
+            return Ok(Include::Gap);
+        }
+        walk.documents += 1;
     }
     (scope.check)()?;
     let target = crate::native_records::DocumentKey {
@@ -1545,9 +1567,7 @@ fn included(
     let mut walk = scope.walk.borrow_mut();
     let readable = row.and_then(|(vid, length, diagnostic)| {
         let length = usize::try_from(length).ok()?;
-        (!unread(diagnostic.as_deref())
-            && walk.documents < INCLUDE_DOCUMENTS
-            && walk.bytes.saturating_add(length) <= INCLUDE_BYTES)
+        (!unread(diagnostic.as_deref()) && walk.bytes.saturating_add(length) <= INCLUDE_BYTES)
             .then_some((vid, length))
     });
     // A gap until it is read, so a cycle is a gap.
@@ -1555,7 +1575,6 @@ fn included(
     let Some((vid, length)) = readable else {
         return Ok(Include::Gap);
     };
-    walk.documents += 1;
     walk.bytes += length;
     drop(walk);
     scope.depth.set(depth - 1);
@@ -2466,6 +2485,10 @@ mod tests {
             Some(2)
         );
         assert_eq!(reference(r#""\x7b\x7bLIMIT}}""#, "LIMIT"), None);
+        // A placeholder after a line continuation is reported where its text is.
+        let text = "\"abc\\\n        {LIMIT} and \\\n {OTHER}\"";
+        assert_eq!(reference(text, "LIMIT"), at(text, "LIMIT"));
+        assert_eq!(reference(text, "OTHER"), at(text, "OTHER"));
         assert_eq!(reference(r#"r"\x7bLIMIT}""#, "LIMIT"), None);
         // An escape that does not decode keeps the literal's text.
         let text = r#""\q LIMIT""#;
