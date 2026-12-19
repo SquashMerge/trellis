@@ -365,11 +365,12 @@ fn rust_masks(text: &[u8], identity: &Identity, trust: bool) -> Scan {
                 None => return Group::Untrusted,
             }
         };
-        let proved = match qualifiers {
-            [] => !identity.untrusted.contains(name),
-            [crate_name] => home.contains(&crate_name.as_slice()),
-            _ => false,
-        };
+        let proved = !identity.poisoned
+            && match qualifiers {
+                [] => !identity.untrusted.contains(name),
+                [crate_name] => home.contains(&crate_name.as_slice()),
+                _ => false,
+            };
         match (proved, include) {
             (false, _) => Group::Untrusted,
             (true, true) => Group::Include,
@@ -538,23 +539,22 @@ fn rust_masks(text: &[u8], identity: &Identity, trust: bool) -> Scan {
     scan
 }
 
-/// #1738: the masks of one document's opaque Rust regions, given the whole `document`, which
-/// says which [`LITERAL_MACROS`] names it does not prove ([`Identity`]). Two constructs turn a
+/// #1738: the masks of one document's opaque Rust regions, given which [`LITERAL_MACROS`]
+/// names its scope does not prove ([`Identity`]). Two constructs turn a
 /// literal into code:
 /// - the built-in `include!` compiles another file's text in place. Its literal is a path;
 ///   [`Include`] says what the included text could hold.
 /// - `${concat(…)}` and `concat_idents!` build identifiers from literals and other tokens. A
 ///   document whose regions use either keeps every literal as code.
-fn rust_regions(regions: Vec<(usize, Vec<u8>)>, path: &str, document: &[u8]) -> Vec<Region> {
-    let identity = Identity::of(document);
+fn rust_regions(regions: Vec<(usize, Vec<u8>)>, path: &str, identity: &Identity) -> Vec<Region> {
     let concat = regions.iter().any(|(_, bytes)| {
-        let calls = rust_masks(bytes, &identity, true).calls;
+        let calls = rust_masks(bytes, identity, true).calls;
         macro_call(&calls, b"concat_idents").is_some() || concat_expr(&calls)
     });
     regions
         .into_iter()
         .map(|(start, bytes)| {
-            let scan = rust_masks(&bytes, &identity, !concat);
+            let scan = rust_masks(&bytes, identity, !concat);
             let includes = scan
                 .includes
                 .iter()
@@ -594,6 +594,11 @@ fn rust_regions(regions: Vec<(usize, Vec<u8>)>, path: &str, document: &[u8]) -> 
 struct Identity {
     untrusted: BTreeSet<Vec<u8>>,
     format_untrusted: bool,
+    /// The document rebinds a crate or macro name in a way this scan cannot follow: it
+    /// declares a module named like a known crate, imports a known crate's name from
+    /// elsewhere, or renames anything to a known crate or listed name. Then no listed macro or
+    /// `include!` there is proved, qualified or not.
+    poisoned: bool,
 }
 
 impl Identity {
@@ -630,6 +635,34 @@ impl Identity {
                     .get(at + len)
                     .is_none_or(|&byte| !identifier_byte(byte))
         };
+        // The word after each `mod` and `as`: a known crate name there, or a listed name after
+        // `as`, rebinds what this scan reads by name.
+        let next_word = |at: usize| {
+            let from = at
+                + code[at..]
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_whitespace())
+                    .count();
+            let from = if code[from..].starts_with(b"r#") {
+                from + 2
+            } else {
+                from
+            };
+            let to = code[from..]
+                .iter()
+                .position(|&byte| !identifier_byte(byte))
+                .map_or(code.len(), |n| from + n);
+            &code[from..to]
+        };
+        let mut poisoned = occurrences(&code, b"mod")
+            .filter(|&at| boundary(at, 3))
+            .any(|at| KNOWN_CRATES.contains(&next_word(at + 3)))
+            || occurrences(&code, b"as")
+                .filter(|&at| boundary(at, 2))
+                .any(|at| {
+                    let word = next_word(at + 2);
+                    KNOWN_CRATES.contains(&word) || listed(word)
+                });
         for at in occurrences(&code, b"use").filter(|&at| boundary(at, 3)) {
             let tail = &code[at + 3..code.len().min(at + 3 + 4096)];
             let Some(end) = tail.iter().position(|&byte| byte == b';') else {
@@ -648,6 +681,7 @@ impl Identity {
                 if listed(word) && (renamed || (!known && !segment)) {
                     untrusted.insert(word.to_vec());
                 }
+                poisoned |= KNOWN_CRATES.contains(&word) && !known && !segment;
             }
         }
         for at in occurrences(&code, b"macro_use").filter(|&at| boundary(at, 9)) {
@@ -666,10 +700,35 @@ impl Identity {
         let format_untrusted = FORMAT_MACROS
             .iter()
             .any(|name| untrusted.contains(*name) && macro_call(&code, name).is_some());
+        if poisoned {
+            return Self::poisoned();
+        }
         Self {
             untrusted,
             format_untrusted,
+            poisoned,
         }
+    }
+
+    /// A scope where no listed macro or `include!` is proved, and every lone format string is
+    /// code.
+    fn poisoned() -> Self {
+        let mut untrusted: BTreeSet<Vec<u8>> = LITERAL_MACROS
+            .iter()
+            .map(|(name, _)| name.to_vec())
+            .collect();
+        untrusted.insert(b"include".to_vec());
+        Self {
+            untrusted,
+            format_untrusted: true,
+            poisoned: true,
+        }
+    }
+
+    /// Whether the document proves every listed name it could use: an included file is read
+    /// with its own identity only from such an includer.
+    fn clean(&self) -> bool {
+        !self.poisoned && !self.format_untrusted && self.untrusted.is_empty()
     }
 }
 
@@ -1072,12 +1131,15 @@ impl Words {
 }
 
 impl Spelled {
-    /// What `document`, an included target read whole, could spell.
-    fn of(document: &DocumentRegions) -> Self {
+    /// What `document`, an included target read whole, could spell. Each distinct child
+    /// summary is merged once, its words charged to `scope`'s [`INCLUDE_WORDS`] bound under
+    /// the deadline; past the bound the text could spell anything.
+    fn of(document: &DocumentRegions, scope: &IncludeScope<'_>) -> Result<Self> {
         let mut spelled = Spelled {
             any: document.unread,
             ..Default::default()
         };
+        let mut merged = BTreeSet::new();
         for region in &document.regions {
             let Some(masks) = &region.masks else {
                 spelled.any = true;
@@ -1090,14 +1152,26 @@ impl Spelled {
                 match include {
                     Include::Gap | Include::Path { .. } => spelled.any = true,
                     Include::Text(inner) => {
+                        if !merged.insert(Arc::as_ptr(inner) as usize) {
+                            continue;
+                        }
+                        (scope.check)()?;
                         spelled.any |= inner.any;
+                        let mut walk = scope.walk.borrow_mut();
+                        walk.words = walk
+                            .words
+                            .saturating_add(inner.calls.words.len() + inner.references.words.len());
+                        if walk.words > INCLUDE_WORDS {
+                            spelled.any = true;
+                            continue;
+                        }
                         spelled.calls.merge(&inner.calls);
                         spelled.references.merge(&inner.references);
                     }
                 }
             }
         }
-        spelled
+        Ok(spelled)
     }
 }
 
@@ -1126,6 +1200,9 @@ pub(crate) struct IncludeScope<'a> {
     revision: &'a str,
     check: &'a dyn Fn() -> Result<()>,
     depth: std::cell::Cell<usize>,
+    /// The document being read is included from one that does not prove every name it could
+    /// use: an included file is expanded in its includer's scope, so nothing in it is proved.
+    inherited: std::cell::Cell<bool>,
     walk: std::cell::RefCell<IncludeWalk>,
 }
 
@@ -1133,8 +1210,10 @@ pub(crate) struct IncludeScope<'a> {
 struct IncludeWalk {
     /// Each target (source set, path, remaining depth) looked up, and what it could hold; a
     /// gap while it is being read, so a cycle is a gap.
-    seen: BTreeMap<(String, String, usize), Include>,
+    seen: BTreeMap<(String, String, usize, bool), Include>,
     documents: usize,
+    /// Words merged into summaries.
+    words: usize,
     bytes: usize,
 }
 
@@ -1144,6 +1223,7 @@ impl<'a> IncludeScope<'a> {
             revision,
             check,
             depth: std::cell::Cell::new(INCLUDE_DEPTH),
+            inherited: std::cell::Cell::new(false),
             walk: Default::default(),
         }
     }
@@ -1155,6 +1235,8 @@ const INCLUDE_DEPTH: usize = 4;
 const INCLUDE_DOCUMENTS: usize = 64;
 /// How many bytes of `include!` targets one answer reads.
 const INCLUDE_BYTES: usize = 8 << 20;
+/// How many words one answer merges into `include!` target summaries.
+const INCLUDE_WORDS: usize = 1 << 14;
 
 impl DocumentRegions {
     /// The first byte offset where `probe` could match, conservatively.
@@ -1284,6 +1366,7 @@ fn included(
     key: &crate::native_records::DocumentKey,
     path: String,
     scope: &IncludeScope<'_>,
+    inherited: bool,
 ) -> Result<Include> {
     // The depth bound comes first, and a target is shared only at the same remaining depth,
     // so a cached target never carries a deeper walk than this edge may take.
@@ -1291,7 +1374,7 @@ fn included(
     if depth == 0 {
         return Ok(Include::Gap);
     }
-    let seen = (key.source_set_id.clone(), path, depth);
+    let seen = (key.source_set_id.clone(), path, depth, inherited);
     if let Some(include) = scope.walk.borrow().seen.get(&seen) {
         return Ok(include.clone());
     }
@@ -1337,6 +1420,7 @@ fn included(
     walk.bytes += length;
     drop(walk);
     scope.depth.set(depth - 1);
+    let outer = scope.inherited.replace(inherited);
     let mut blob = None;
     let text = read_region_bytes(
         db,
@@ -1349,7 +1433,8 @@ fn included(
         Some(scope),
     );
     scope.depth.set(depth);
-    let include = Include::Text(Arc::new(Spelled::of(&text?)));
+    scope.inherited.set(outer);
+    let include = Include::Text(Arc::new(Spelled::of(&text?, scope)?));
     scope.walk.borrow_mut().seen.insert(seen, include.clone());
     Ok(include)
 }
@@ -1407,7 +1492,12 @@ fn read_region_bytes<'b>(
             .into_iter()
             .map(|(start, end)| (start, document[start..end].to_vec()))
             .collect();
-        let mut regions = rust_regions(regions, &key.path, &document);
+        let identity = if scope.is_some_and(|scope| scope.inherited.get()) {
+            Identity::poisoned()
+        } else {
+            Identity::of(&document)
+        };
+        let mut regions = rust_regions(regions, &key.path, &identity);
         drop(document);
         for masks in regions
             .iter_mut()
@@ -1419,7 +1509,7 @@ fn read_region_bytes<'b>(
                 };
                 let (path, (from, to)) = (std::mem::take(path), *literal);
                 let include = match scope {
-                    Some(scope) => included(db, key, path, scope)?,
+                    Some(scope) => included(db, key, path, scope, !identity.clean())?,
                     None => Include::Gap,
                 };
                 if matches!(include, Include::Text(_)) {
@@ -2066,12 +2156,14 @@ mod tests {
                     .map(|(start, text)| (*start, text.as_bytes().to_vec()))
                     .collect(),
                 "src/a.rs",
-                regions
-                    .iter()
-                    .map(|(_, text)| *text)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    .as_bytes(),
+                &Identity::of(
+                    regions
+                        .iter()
+                        .map(|(_, text)| *text)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .as_bytes(),
+                ),
             ),
         }
     }
@@ -2421,12 +2513,7 @@ mod tests {
                 .map(|name| String::from_utf8(name).unwrap())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(
-            untrusted("#[macro_use] mod macros;\nuse pass as json;\n"),
-            ["json"]
-        );
         assert_eq!(untrusted("use crate::util::{json, Thing};"), ["json"]);
-        assert_eq!(untrusted("use std::format as info;"), ["info"]);
         assert_eq!(untrusted("macro_rules! vec { () => {}; }"), ["vec"]);
         assert_eq!(untrusted("macro_rules! include { () => {}; }"), ["include"]);
         assert_eq!(untrusted("use helpers::include;"), ["include"]);
@@ -2446,6 +2533,35 @@ mod tests {
             untrusted("#[macro_use]\nextern crate helpers;").len(),
             LITERAL_MACROS.len() + 1
         );
+        // Rebinding a known crate's name, or renaming anything to a listed or crate name,
+        // proves nothing in the document, qualified or not.
+        for text in [
+            "#[macro_use] mod macros;\nuse pass as json;\n",
+            "use std::format as info;",
+            "mod serde_json { pub(crate) use helper::relay as json; }",
+            "use helper as serde_json;",
+            "mod std { pub(crate) use helper::redirect as include; }",
+            "mod core;",
+            "use crate::shims::serde_json;",
+            "extern crate helper as log;",
+        ] {
+            let identity = Identity::of(text.as_bytes());
+            assert!(identity.poisoned && !identity.clean(), "{text}");
+        }
+        for text in ["use serde_json;", "mod model;", "let x = y as u8;", ""] {
+            assert!(Identity::of(text.as_bytes()).clean(), "{text}");
+        }
+        let poisoned = regions(&[
+            (0, "mod serde_json { }"),
+            (100, r#"serde_json::json! { "target.inc" }"#),
+            (200, r#"std::include!("target.rs")"#),
+        ]);
+        assert_eq!(
+            poisoned.first(Probe::Name("unrelated")),
+            Some(100 + r#"serde_json::json! { "#.len())
+        );
+        assert_eq!(poisoned.first(Probe::CallWithin(100, 150)), Some(100));
+        assert_eq!(poisoned.first(Probe::CallWithin(200, 300)), Some(200));
         // Comments are not imports, and a module segment is not an imported item.
         assert!(
             untrusted("//! fails the use (#1) of `error`\nuse serde_json::{Value, json};")
@@ -2471,7 +2587,7 @@ mod tests {
             regions: rust_regions(
                 vec![(start, gap.as_bytes().to_vec())],
                 "src/lib.rs",
-                document.as_bytes(),
+                &Identity::of(document.as_bytes()),
             ),
         };
         let literal = Some(start + gap.find('"').unwrap());

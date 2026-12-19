@@ -1703,3 +1703,94 @@ fn an_include_chain_past_the_depth_bound_is_a_gap() {
     // `a0.rs` to `a3.rs` reach `leaf.rs` within four edges; `lib.rs` needs five.
     assert_eq!(page["data"]["completeness"]["gapDocuments"], 5, "{page}");
 }
+
+/// #1738: a document that rebinds a known crate's name (`mod serde_json`, `use helper as
+/// serde_json;`, `mod std`) proves no listed macro or `include!`, qualified or not, so
+/// `serde_json::json!` and `std::include!` there are user macros.
+#[test]
+fn a_rebound_crate_name_proves_no_macro() {
+    for (lib, files) in [
+        (
+            "mod serde_json { pub(crate) use helper::relay as json; }\npub fn target() -> i32 { 1 }\npub fn caller() -> i32 { serde_json::json! { \"target.inc\" } }\n",
+            vec![],
+        ),
+        (
+            "use helper as serde_json;\npub fn target() -> i32 { 1 }\npub fn caller() -> i32 { serde_json::json! { \"target.inc\" } }\n",
+            vec![],
+        ),
+        (
+            "mod std { pub(crate) use helper::redirect as include; }\npub fn target() -> i32 { 1 }\npub fn caller() -> i32 { std::include! { \"target.rs\" } }\n",
+            vec![("src/target.rs", "pub fn other() -> i32 { 2 }\n")],
+        ),
+    ] {
+        let mut sources = vec![("src/lib.rs", lib)];
+        sources.extend(files);
+        let fixture = PublishedFixture::new(&sources, &[]);
+        let gaps = json!([{"path":"src/lib.rs","line":3}]);
+        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+        assert_eq!(page["data"]["completeness"]["gaps"], gaps, "{lib} {page}");
+        let page = outgoing_page(&fixture, "src/lib.rs", "caller", false);
+        assert_eq!(page["data"]["completeness"]["gaps"], gaps, "{lib} {page}");
+    }
+}
+
+/// #1738: an included file is expanded in its includer's scope, so where the includer does
+/// not prove every name (`use helper::json;`), nothing in the included text is proved.
+#[test]
+fn an_included_file_inherits_its_includers_bindings() {
+    let fixture = PublishedFixture::new(
+        &[
+            (
+                "src/lib.rs",
+                "use helper::json;\npub fn target() -> i32 { 1 }\npub fn caller() { include! { \"wrapper.rs\" } }\n",
+            ),
+            (
+                "src/wrapper.rs",
+                "pub fn wrapped() -> i32 { json! { \"target.inc\" } }\n",
+            ),
+        ],
+        &[],
+    );
+    let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+    assert_eq!(
+        page["data"]["completeness"]["gaps"],
+        json!([{"path":"src/lib.rs","line":3}]),
+        "{page}"
+    );
+}
+
+/// #1738: an `include!` target's summary merges each child once, however often the target
+/// includes it, and the words merged per answer are bounded: past the bound the include is a
+/// gap.
+#[test]
+fn include_summaries_merge_each_child_once_within_a_bound() {
+    let repeated: String = std::iter::repeat_n("include!(\"small.rs\");\n", 1000).collect();
+    let many: String = (0..17_000).map(|n| format!("w{n} ")).collect();
+    let big = format!("m! {{ {many} }}\npub fn big() {{}}\n");
+    for (mid, extra, gaps) in [
+        (
+            format!("{repeated}pub fn mid() {{}}\n"),
+            ("src/small.rs", "pub fn small() {}\n".to_owned()),
+            json!([]),
+        ),
+        (
+            "include!(\"big.rs\");\npub fn mid() {}\n".to_owned(),
+            ("src/big.rs", big.clone()),
+            json!([{"path":"src/lib.rs","line":2}]),
+        ),
+    ] {
+        let fixture = PublishedFixture::new(
+            &[
+                (
+                    "src/lib.rs",
+                    "pub fn target() -> i32 { 1 }\ninclude!(\"mid.rs\");\n",
+                ),
+                ("src/mid.rs", mid.as_str()),
+                (extra.0, extra.1.as_str()),
+            ],
+            &[],
+        );
+        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+        assert_eq!(page["data"]["completeness"]["gaps"], gaps, "{page}");
+    }
+}

@@ -55,6 +55,13 @@ or a run of whole tokens, so it starts at a token.
 
   The whole document text is read for this, with comments and literals blanked. A lone
   format string is code only when the document invokes an unproved format macro name.
+
+  A document **proves no listed macro or `include!` at all**, qualified or not, when it
+  rebinds a name this scan reads: it declares a module named like a known crate
+  (`mod serde_json`, `mod std`), imports a known crate's name from elsewhere
+  (`use crate::shims::serde_json;`), or renames anything to a known crate or listed name
+  (`use helper as serde_json;`, `extern crate helper as log;`, `use pass as json;`). Every
+  invocation there is a user macro, and every lone format string is code.
 - **Any other macro** is a user macro, a `macro_rules!` of the same document included. It
   may emit any call, forward a literal to `include!`, or concatenate it into an identifier.
   - **Calls inside a declaration:** the invocation itself, and every literal in it, could
@@ -73,12 +80,16 @@ or a run of whole tokens, so it starts at a token.
     must name a captured, read document of the same revision, source set and language. Then
     the include could hold the site only where that document's whole text could spell it,
     measured parts included. The text is scanned with these same rules, its own `include!`s
-    followed. Its measured occurrence may have another owner, role or count than the
+    followed. An included file is expanded in its includer's scope. So its own bindings
+    count only when the includer proves every name it could use (no unproved name and
+    nothing rebound); otherwise nothing in the included text is proved. Its measured occurrence may have another owner, role or count than the
     included one, so the text, not the measurement, decides. Only then is the path literal
     blanked.
-  - **Bounds.** What each target could spell is computed once per answer and remaining
-    depth, so a probe never walks the include tree. The walk goes at most 4 edges deep, reads
-    at most 64 documents and 8 MiB in all, and checks the answer's deadline at each read.
+  - **Bounds.** What each target could spell is computed once per answer, remaining depth
+    and inherited scope, so a probe never walks the include tree. Each distinct child is
+    merged into its parent once. The walk goes at most 4 edges deep, reads at most 64
+    documents and 8 MiB, and merges at most 16,384 words in all, and checks the answer's
+    deadline at each read and merge.
     Past any bound, and for a computed path (`concat!(env!("OUT_DIR"), …)`), a path with
     `..`, outside the checkout or not captured, the `include!` is a gap.
 - **`${concat(…)}` and `concat_idents!`** (both unstable) build identifiers from literals and
@@ -94,9 +105,9 @@ or a run of whole tokens, so it starts at a token.
   literal prefix (`b`, `c`, `r`, `br`, `cr`, or `b` before a byte literal). A false `partial`
   is safe; a false `complete` is not.
 
-**Known limit:** a listed name brought in from another document without a `use` in this one
-is not seen: a `#[macro_use] mod` whose module shadows it, or a glob or crate-level
-re-export.
+**Known limit:** a listed or crate name brought in from another document without a `use` or
+`mod` in this one is not seen: a `#[macro_use] mod` whose module shadows it, or a glob or
+crate-level re-export.
 
 So:
 
@@ -128,14 +139,14 @@ the 18 answers agents saw with `gapDocuments > 0`. The caller graph of `map_orde
 134 to 12–14. Those figures predate the exceptions above.
 
 With these rules, on this repository at `ac89885a` (native index only), nine incoming-calls
-answers went from 901 gap documents to 506: `mcp/events.rs::error` 224 → 47,
-`scip_vocab.rs::path` 295 → 168, `producer_profiles.rs::Target::name` 271 → 114,
-`Store::status` 82 → 47, `SourceRow::check` 23 → 30, `SourceDir::open` 4 → 25,
-`EvidenceResponse::source_at` 2 → 25, and `read_frame` and `map_ordered` 0 → 25. The caller
-graphs of `map_ordered`, `callee_gaps` and `read_frame` went 0 → 25. The
+answers went from 901 gap documents to 515: `mcp/events.rs::error` 224 → 48,
+`scip_vocab.rs::path` 295 → 169, `producer_profiles.rs::Target::name` 271 → 115,
+`Store::status` 82 → 48, `SourceRow::check` 23 → 31, `SourceDir::open` 4 → 26,
+`EvidenceResponse::source_at` 2 → 26, and `read_frame` and `map_ordered` 0 → 26. The caller
+graphs of `map_ordered`, `callee_gaps` and `read_frame` went 0 → 26. The
 `tests/daemon/cli.rs` format capture is gone.
 
-- **Every name answer counts about 24 documents.** Each holds a string literal in a user or
+- **Every name answer counts about 25 documents.** Each holds a string literal in a user or
   unlisted ecosystem macro (`tokio::select!`, the repository's own `selected_ensure!` and
   test macros), any of which could forward it to `include!`.
 - **One fixture** counts for its `include!(concat!(env!("OUT_DIR"), "/generated.rs"))`.
