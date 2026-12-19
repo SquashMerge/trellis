@@ -28,7 +28,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.ref == 'refs/heads/main' && github.run_attempt == 1) }}
 jobs:
   # verify's lanes run as separate jobs, so the slowest lane, not their sum on
-  # one runner, sets the wall time. Every lane runs on both platforms; locally,
+  # one runner, sets the wall time. Every lane runs on Ubuntu, and on macOS for
+  # qualify/** pushes only (see the matrix); locally,
   # ./tools/verify with no arguments still runs them all.
   verify:
     name: ${{ matrix.job }} (${{ matrix.os }})
@@ -41,7 +42,12 @@ jobs:
         # aren't paid for. The matrix value keeps the name `macos-latest`, so the
         # check names (and tools/ci-verify.sh) are unchanged. A pull request from a
         # fork never runs on the self-hosted runner (see runs-on).
-        os: [ubuntu-latest, macos-latest]
+        # The self-hosted macOS runner is this one Mac, shared with local builds
+        # under the heavy-run lease, so macOS jobs exist only for qualify/** pushes:
+        # the exact tree a reviewer will land. Pull-request and main runs are
+        # Ubuntu-only; a merge's macOS evidence is its qualifier's run plus the
+        # local full verify of that same tree (owner, 2026-12-19).
+        os: ${{ startsWith(github.ref, 'refs/heads/qualify/') && fromJSON('["ubuntu-latest","macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
         job: [browser, tests, checks]
         include:
           # The browser half of the rust lane: debug binaries, the query
