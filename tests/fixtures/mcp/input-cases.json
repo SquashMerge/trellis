@@ -5453,6 +5453,31 @@
     "trellis_explore": {
       "advertised": {
         "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "required": [
+                "metric"
+              ]
+            },
+            "then": {
+              "properties": {
+                "aspects": {
+                  "not": {
+                    "items": {
+                      "not": {
+                        "const": "metrics"
+                      }
+                    }
+                  }
+                }
+              },
+              "required": [
+                "aspects"
+              ]
+            }
+          }
+        ],
         "if": {
           "required": [
             "offset"
@@ -5468,7 +5493,8 @@
                 "references",
                 "rules",
                 "endpoints",
-                "source"
+                "source",
+                "metrics"
               ]
             },
             "type": "array"
@@ -5478,8 +5504,7 @@
             "enum": [
               "compact",
               "full"
-            ],
-            "type": "string"
+            ]
           },
           "expectedBasis": {
             "additionalProperties": false,
@@ -5516,6 +5541,15 @@
             "description": "At most 50.",
             "type": "integer"
           },
+          "metric": {
+            "default": "cognitive",
+            "enum": [
+              "cognitive",
+              "cyclomatic",
+              "loc",
+              "parameters"
+            ]
+          },
           "offset": {
             "type": "integer"
           },
@@ -5551,6 +5585,31 @@
       },
       "full": {
         "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "required": [
+                "metric"
+              ]
+            },
+            "then": {
+              "properties": {
+                "aspects": {
+                  "not": {
+                    "items": {
+                      "not": {
+                        "const": "metrics"
+                      }
+                    }
+                  }
+                }
+              },
+              "required": [
+                "aspects"
+              ]
+            }
+          }
+        ],
         "if": {
           "required": [
             "offset"
@@ -5566,7 +5625,8 @@
                 "references",
                 "rules",
                 "endpoints",
-                "source"
+                "source",
+                "metrics"
               ]
             },
             "minItems": 1,
@@ -5578,8 +5638,7 @@
             "enum": [
               "compact",
               "full"
-            ],
-            "type": "string"
+            ]
           },
           "expectedBasis": {
             "additionalProperties": false,
@@ -5619,6 +5678,15 @@
             "maximum": 50,
             "minimum": 1,
             "type": "integer"
+          },
+          "metric": {
+            "default": "cognitive",
+            "enum": [
+              "cognitive",
+              "cyclomatic",
+              "loc",
+              "parameters"
+            ]
           },
           "offset": {
             "maximum": 9007199254740991,
@@ -9169,6 +9237,24 @@
         ],
         "schemaVersion": 1,
         "target": "f",
+        "workspace": "/checkout"
+      },
+      "tool": "trellis_explore"
+    },
+    {
+      "arguments": {
+        "aspects": [
+          "metrics"
+        ],
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "kind": "workspace",
+        "metric": "parameters",
+        "offset": 3,
+        "schemaVersion": 1,
+        "target": ".",
         "workspace": "/checkout"
       },
       "tool": "trellis_explore"

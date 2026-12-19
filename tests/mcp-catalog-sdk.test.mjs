@@ -161,7 +161,7 @@ const search = tools.find(tool => tool.name === "trellis_search_symbols");
 
 test("Explore input defaults to compact and accepts only compact or full detail", () => {
   const schema = explore[0].inputSchema;
-  assert.deepEqual(schema.properties.detail, { type: "string", enum: ["compact", "full"], default: "compact" });
+  assert.deepEqual(schema.properties.detail, { enum: ["compact", "full"], default: "compact" });
   const validate = ajv.compile(schema);
   const args = { schemaVersion: 1, target: "src/lib.rs" };
   assert.ok(validate(args));
@@ -911,6 +911,27 @@ const unfold = value => Array.isArray(value) ? value.map(unfold)
   : Array.isArray(value.$repeat) && Object.keys(value).length === 1 ? value.$repeat[0].repeat(value.$repeat[1])
   : Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, unfold(inner)]));
 const inputCases = unfold(JSON.parse(readFileSync(new URL("./fixtures/mcp/input-cases.json", import.meta.url))));
+test("Explore metrics schemas independently enforce the metric enum and explicit aspect", () => {
+  const schemas = inputCases.schemas.trellis_explore;
+  for (const schema of [schemas.full, schemas.advertised]) {
+    assert.deepEqual(schema.properties.metric, {
+      enum: ["cognitive", "cyclomatic", "loc", "parameters"], default: "cognitive",
+    });
+    const validate = ajv.compile(schema);
+    const base = { schemaVersion: 1, target: ".", kind: "workspace" };
+    assert.ok(validate(base));
+    assert.ok(validate({ ...base, aspects: ["metrics"] }));
+    for (const metric of ["cognitive", "cyclomatic", "loc", "parameters"]) {
+      assert.ok(validate({ ...base, aspects: ["declaration", "metrics"], metric }));
+      assert.ok(!validate({ ...base, metric }));
+      assert.ok(!validate({ ...base, aspects: ["declaration"], metric }));
+    }
+    for (const metric of ["sloc", "", null, false, 0, {}]) {
+      assert.ok(!validate({ ...base, aspects: ["metrics"], metric }));
+    }
+  }
+});
+
 test("advertised inputs accept every call the full inputs judge, and the full inputs agree with the server", () => {
   // The fixture carries each tool's full and advertised input schema; where a catalog fixture
   // has the tool, they are that fixture's.

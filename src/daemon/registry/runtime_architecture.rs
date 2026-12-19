@@ -104,6 +104,39 @@ impl CheckoutRuntime {
             .architecture_published_still_building(building, wait, check)
     }
 
+    /// Explore has already resolved membership at this admission. Reuse measured rows
+    /// when published, without requesting a core or changing the selected population.
+    pub(crate) fn explore_ranked_metrics(
+        &self,
+        response: &CheckoutEvidence,
+        context: Option<&super::ArchitectureContext>,
+        metric: crate::metrics_ranked::RankedMetric,
+        documents: &std::collections::BTreeSet<crate::native_records::DocumentKey>,
+        check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
+    ) -> anyhow::Result<crate::metrics_ranked::ScopedRankedMetrics> {
+        let pin = response.selected_pin(None)?;
+        let core = if context.is_none() {
+            self.resources()?
+                .scheduler
+                .architecture_core_if_available(pin, Duration::ZERO, check)
+        } else {
+            None
+        };
+        let prepared = context
+            .and_then(super::ArchitectureContext::prepared_metrics)
+            .or_else(|| {
+                core.as_ref().and_then(|core| {
+                    core.metrics_if_computed().map(|documents| {
+                        crate::metrics_read::PreparedMetrics {
+                            pin: core.pin,
+                            documents,
+                        }
+                    })
+                })
+            });
+        response.ranked_metrics_in(metric, documents, prepared, check)
+    }
+
     /// Shared admitted projection for the daemon and MCP adapters. App membership is
     /// evaluated at the selected pin, using one capture of the live rules file.
     pub fn ranked_metrics_read(

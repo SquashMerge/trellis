@@ -444,8 +444,13 @@ async fn explore_resolution_each_kind_resolves_with_its_defaults() {
         ("GET /health", "endpoint", &["endpoints"][..]),
         ("server", "layer", &["rules"][..]),
         ("srv", "app", &["rules"][..]),
+        (".", "workspace", &["declaration"][..]),
     ] {
-        let answer = session.explore(json!({"schemaVersion":1,"target":target}));
+        let mut args = json!({"schemaVersion":1,"target":target});
+        if kind == "workspace" {
+            args["kind"] = json!(kind);
+        }
+        let answer = session.explore(args);
         success(&answer);
         assert_eq!(answer["data"]["resolved"]["kind"], kind, "{target}");
         let sections: Vec<_> = answer["data"]["sections"]
@@ -461,7 +466,22 @@ async fn explore_resolution_each_kind_resolves_with_its_defaults() {
             .iter()
             .map(|omission| omission["aspect"].as_str().unwrap())
             .collect();
-        assert_eq!(sections.len() + omitted.len(), 7, "{target}");
+        assert_eq!(sections.len() + omitted.len(), 8, "{target}");
+        let expected: Vec<_> = [
+            "declaration",
+            "callers",
+            "callees",
+            "references",
+            "rules",
+            "endpoints",
+            "source",
+            "metrics",
+        ]
+        .into_iter()
+        .filter(|aspect| !aspects.contains(aspect))
+        .map(|aspect| json!({"aspect":aspect,"reason":"not_requested"}))
+        .collect();
+        assert_eq!(answer["data"]["omitted"], json!(expected));
     }
     // An aspect that does not apply to the kind is omitted as such, never empty.
     let answer =
@@ -473,6 +493,29 @@ async fn explore_resolution_each_kind_resolves_with_its_defaults() {
             {"aspect":"callees","reason":"not_requested"},
             {"aspect":"references","reason":"not_requested"},
             {"aspect":"endpoints","reason":"not_requested"},
-            {"aspect":"source","reason":"not_requested"}])
+            {"aspect":"source","reason":"not_requested"},
+            {"aspect":"metrics","reason":"not_requested"}])
     );
+    for (target, kind) in [
+        ("src/lib.rs::caller", "symbol"),
+        ("GET /health", "endpoint"),
+    ] {
+        let answer = session.explore(json!({"schemaVersion":1,"target":target,"kind":kind,
+            "aspects":["metrics"]}));
+        success(&answer);
+        assert_eq!(answer["data"]["sections"], json!([]));
+        assert_eq!(
+            answer["data"]["omitted"],
+            json!([
+                {"aspect":"declaration","reason":"not_requested"},
+                {"aspect":"callers","reason":"not_requested"},
+                {"aspect":"callees","reason":"not_requested"},
+                {"aspect":"references","reason":"not_requested"},
+                {"aspect":"rules","reason":"not_requested"},
+                {"aspect":"endpoints","reason":"not_requested"},
+                {"aspect":"source","reason":"not_requested"},
+                {"aspect":"metrics","reason":"not_applicable"}
+            ])
+        );
+    }
 }

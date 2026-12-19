@@ -1586,6 +1586,53 @@ fn explore_entry_stays_within_its_budget() {
     );
 }
 
+#[test]
+fn explore_metrics_1775_schema_and_validation() {
+    let name = crate::mcp::explore::NAME;
+    let base = json!({"schemaVersion":1,"target":".","kind":"workspace","aspects":["metrics"]});
+    assert_eq!(validate(name, Some(&base)), Ok(()));
+    for metric in ["cognitive", "cyclomatic", "loc", "parameters"] {
+        let mut args = base.clone();
+        args["metric"] = json!(metric);
+        assert_eq!(validate(name, Some(&args)), Ok(()));
+    }
+    for bad in [
+        json!({"schemaVersion":1,"target":".","metric":"loc"}),
+        json!({"schemaVersion":1,"target":".","metric":"loc","aspects":["declaration"]}),
+        json!({"schemaVersion":1,"target":".","aspects":["metrics"],"metric":null}),
+        json!({"schemaVersion":1,"target":".","aspects":["metrics"],"metric":"sloc"}),
+        json!({"schemaVersion":1,"target":".","aspects":["metrics"],"offset":1}),
+        json!({"schemaVersion":1,"target":".","aspects":["metrics"],"min":0}),
+        json!({"schemaVersion":1,"target":".","aspects":["metrics"],"role":"all"}),
+        json!({"schemaVersion":1,"target":".","aspects":["metrics"],"sourceSetId":"app"}),
+    ] {
+        check(name, &bad, "invalid_request");
+    }
+    let authored = crate::mcp::explore::entry();
+    assert_eq!(
+        authored["inputSchema"]["properties"]["metric"],
+        json!({"enum":["cognitive","cyclomatic","loc","parameters"],"default":"cognitive"})
+    );
+    // The budget trim only reuses the already identical integer definition. Expansion
+    // preserves each bound, including the startup-progress exception and section pages.
+    let output = crate::mcp::schema_form::expanded(&authored["outputSchema"]);
+    let uint = json!({"type":"integer","minimum":0,"maximum":9007199254740991_u64});
+    for field in ["offset", "total"] {
+        assert_eq!(
+            output["oneOf"][0]["properties"]["data"]["properties"]["page"]["properties"][field],
+            uint
+        );
+    }
+    let startup = crate::mcp::schema_form::expanded(&json!({
+        "$defs":authored["outputSchema"]["$defs"],"$ref":"#/$defs/StartupProgress"}));
+    assert_eq!(startup["anyOf"][1]["properties"]["completed"], uint);
+    assert_eq!(startup["anyOf"][1]["properties"]["total"]["anyOf"][0], uint);
+    assert_eq!(
+        authored["inputSchema"]["properties"]["limit"],
+        json!({"type":"integer","minimum":1,"maximum":50,"description":"At most 50."})
+    );
+}
+
 /// #1684 (supervisor ruling 2026-12-15): the full schema's last `oneOf` branch is still the
 /// architecture tools' shared `Failure`, with its nested DTOs and every definition it uses
 /// unchanged. Only the failure codes and #1639's lookup fields are Explore's own.

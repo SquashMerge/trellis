@@ -179,7 +179,7 @@ fn project_row(
     let tag = tagged["type"].as_str().unwrap_or_default().to_owned();
     let row = &mut tagged["row"];
     match tag.as_str() {
-        "workspace_status" | "no_app" => {}
+        "workspace_status" | "no_app" | "metric" => {}
         "language" => {
             if let Some(fields) = row.as_object_mut() {
                 fields
