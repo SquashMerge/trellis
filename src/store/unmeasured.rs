@@ -354,17 +354,10 @@ fn rust_masks(text: &[u8], identity: &Identity, trust: bool) -> Scan {
             return Group::Untrusted;
         };
         let include = name.as_slice() == b"include";
-        let home: &[&[u8]] = if include {
-            &[b"std", b"core"]
-        } else {
-            match LITERAL_MACROS
-                .iter()
-                .find(|(listed, _)| *listed == name.as_slice())
-            {
-                Some((_, home)) => home,
-                None => return Group::Untrusted,
-            }
-        };
+        if !listed(name) {
+            return Group::Untrusted;
+        }
+        let home = home(name);
         let proved = !identity.poisoned
             && match qualifiers {
                 [] => !identity.untrusted.contains(name),
@@ -665,36 +658,46 @@ impl Identity {
                 });
         for at in occurrences(&code, b"use").filter(|&at| boundary(at, 3)) {
             let tail = &code[at + 3..code.len().min(at + 3 + 4096)];
+            // An item this scan cannot read whole proves nothing in the document.
             let Some(end) = tail.iter().position(|&byte| byte == b';') else {
+                poisoned = true;
                 continue;
             };
-            let item = &tail[..end];
-            let words = words(item);
-            let root = words.first().map(|&(from, to)| &item[from..to]);
-            let known = root.is_some_and(|root| KNOWN_CRATES.contains(&root));
-            for (index, &(from, to)) in words.iter().enumerate() {
-                let word = &item[from..to];
-                let renamed = index > 0 && &item[words[index - 1].0..words[index - 1].1] == b"as";
-                // A segment before `::` is a module, not an imported item.
-                let segment =
-                    item[to..].iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b':');
-                if listed(word) && (renamed || (!known && !segment)) {
-                    untrusted.insert(word.to_vec());
+            let Some(leaves) = use_leaves(&tail[..end]) else {
+                poisoned = true;
+                continue;
+            };
+            for leaf in leaves {
+                // A glob from another crate is the stated limit.
+                let Some(name) = leaf.name() else { continue };
+                let root = leaf.path.first().map(Vec::as_slice);
+                let from_home = root.is_some_and(|root| home(name).contains(&root));
+                if leaf.alias.is_some() {
+                    // A rename is judged by the name it introduces.
+                    poisoned |= KNOWN_CRATES.contains(&name) || listed(name);
+                } else if listed(name) && from_home {
+                    // A listed macro from its own crate (`use anyhow::anyhow;`).
+                } else if KNOWN_CRATES.contains(&name) {
+                    // `use serde_json;` keeps the crate's own name; anything else rebinds it.
+                    poisoned |= leaf.path.len() != 1;
+                } else if listed(name) {
+                    untrusted.insert(name.to_vec());
                 }
-                poisoned |= KNOWN_CRATES.contains(&word) && !known && !segment;
             }
         }
         for at in occurrences(&code, b"macro_use").filter(|&at| boundary(at, 9)) {
+            // The item the attribute applies to: a module's macros are the stated limit, a
+            // crate's are proved only for the known crates.
             let tail = &code[at..code.len().min(at + 512)];
             let words = words(tail);
-            let crate_name = words.windows(3).find_map(|window| {
-                (&tail[window[0].0..window[0].1] == b"extern"
-                    && &tail[window[1].0..window[1].1] == b"crate")
-                    .then(|| &tail[window[2].0..window[2].1])
-            });
-            if crate_name.is_some_and(|name| !KNOWN_CRATES.contains(&name)) {
-                untrusted.extend(LITERAL_MACROS.iter().map(|(name, _)| name.to_vec()));
-                untrusted.insert(b"include".to_vec());
+            let mut item = words
+                .iter()
+                .map(|&(from, to)| &tail[from..to])
+                .skip_while(|word| !matches!(*word, b"extern" | b"mod"));
+            match (item.next(), item.next(), item.next()) {
+                (Some(b"mod"), _, _) => {}
+                (Some(b"extern"), Some(b"crate"), Some(name)) if KNOWN_CRATES.contains(&name) => {}
+                _ => poisoned = true,
             }
         }
         let format_untrusted = FORMAT_MACROS
@@ -729,6 +732,142 @@ impl Identity {
     /// with its own identity only from such an includer.
     fn clean(&self) -> bool {
         !self.poisoned && !self.format_untrusted && self.untrusted.is_empty()
+    }
+}
+
+/// One path a `use` item brings into scope: its segments (`self` dropped, `*` kept) and the
+/// name it is renamed to.
+#[derive(Debug, PartialEq, Eq)]
+struct UseLeaf {
+    path: Vec<Vec<u8>>,
+    alias: Option<Vec<u8>>,
+}
+
+impl UseLeaf {
+    /// The name the leaf introduces, or `None` for a glob.
+    fn name(&self) -> Option<&[u8]> {
+        match &self.alias {
+            Some(alias) => Some(alias),
+            None => self
+                .path
+                .last()
+                .map(Vec::as_slice)
+                .filter(|name| *name != b"*"),
+        }
+    }
+}
+
+/// The crates a listed name may come from.
+fn home(name: &[u8]) -> &'static [&'static [u8]] {
+    if name == b"include" {
+        return &[b"std", b"core"];
+    }
+    LITERAL_MACROS
+        .iter()
+        .find(|(listed, _)| *listed == name)
+        .map_or(&[], |(_, home)| home)
+}
+
+/// The leaves of the `use` tree `item` (the text between `use` and `;`, comments blank), or
+/// `None` for any token or shape this reader does not know: nested braces, `self`, `as`, globs
+/// and a leading `::` are read; anything else makes the whole item unread.
+fn use_leaves(item: &[u8]) -> Option<Vec<UseLeaf>> {
+    let mut tokens: Vec<&[u8]> = Vec::new();
+    let mut at = 0;
+    while at < item.len() {
+        let byte = item[at];
+        if byte.is_ascii_whitespace() {
+            at += 1;
+        } else if item[at..].starts_with(b"::") {
+            tokens.push(b"::");
+            at += 2;
+        } else if matches!(byte, b'{' | b'}' | b',' | b'*') {
+            tokens.push(&item[at..=at]);
+            at += 1;
+        } else if identifier_byte(byte) {
+            let from = if item[at..].starts_with(b"r#") {
+                at + 2
+            } else {
+                at
+            };
+            let to = item[from..]
+                .iter()
+                .position(|&byte| !identifier_byte(byte))
+                .map_or(item.len(), |n| from + n);
+            if to == from {
+                return None;
+            }
+            tokens.push(&item[from..to]);
+            at = to;
+        } else {
+            return None;
+        }
+    }
+    let mut leaves = Vec::new();
+    let mut at = usize::from(tokens.first() == Some(&b"::".as_slice()));
+    use_tree(&tokens, &mut at, &[], &mut leaves)?;
+    (at == tokens.len()).then_some(leaves)
+}
+
+/// Read one use tree from `tokens` at `at` under `prefix`, adding its leaves.
+fn use_tree(
+    tokens: &[&[u8]],
+    at: &mut usize,
+    prefix: &[Vec<u8>],
+    leaves: &mut Vec<UseLeaf>,
+) -> Option<()> {
+    let mut path = prefix.to_vec();
+    loop {
+        match *tokens.get(*at)? {
+            b"{" => {
+                *at += 1;
+                loop {
+                    if tokens.get(*at) == Some(&b"}".as_slice()) {
+                        break;
+                    }
+                    use_tree(tokens, at, &path, leaves)?;
+                    match *tokens.get(*at)? {
+                        b"," => *at += 1,
+                        b"}" => break,
+                        _ => return None,
+                    }
+                }
+                *at += 1;
+                return Some(());
+            }
+            b"*" => {
+                *at += 1;
+                path.push(b"*".to_vec());
+                leaves.push(UseLeaf { path, alias: None });
+                return Some(());
+            }
+            b"::" | b"," | b"}" | b"as" => return None,
+            segment => {
+                *at += 1;
+                if segment != b"self" || path.is_empty() {
+                    path.push(segment.to_vec());
+                }
+                match tokens.get(*at).copied() {
+                    Some(b"::") => *at += 1,
+                    Some(b"as") => {
+                        let alias = tokens.get(*at + 1)?.to_vec();
+                        if matches!(alias.as_slice(), b"::" | b"{" | b"}" | b"," | b"*") {
+                            return None;
+                        }
+                        *at += 2;
+                        leaves.push(UseLeaf {
+                            path,
+                            alias: Some(alias),
+                        });
+                        return Some(());
+                    }
+                    _ => {
+                        leaves.push(UseLeaf { path, alias: None });
+                        return Some(());
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2548,8 +2687,45 @@ mod tests {
             let identity = Identity::of(text.as_bytes());
             assert!(identity.poisoned && !identity.clean(), "{text}");
         }
-        for text in ["use serde_json;", "mod model;", "let x = y as u8;", ""] {
+        for text in [
+            "use serde_json;",
+            "mod model;",
+            "let x = y as u8;",
+            "use core::{mem, fmt::{self, Write as W}};",
+            "use anyhow::{Context, Result, anyhow, bail};\nuse clap::Parser as _;",
+            "",
+        ] {
             assert!(Identity::of(text.as_bytes()).clean(), "{text}");
+        }
+        // Each leaf of a `use` tree is judged by its own root.
+        assert!(Identity::of(b"use {core::mem, helper::serde_json};").poisoned);
+        let grouped = Identity::of(b"use {core::mem, helper::json};");
+        assert!(!grouped.poisoned && !grouped.clean());
+        assert!(grouped.untrusted.contains(b"json".as_slice()));
+        // An item this reader cannot read whole proves nothing.
+        let long = format!("use helper::{{{}serde_json}};", "a, ".repeat(1500));
+        assert!(Identity::of(long.as_bytes()).poisoned);
+        assert!(Identity::of(b"use helper::{a b};").poisoned);
+        assert!(Identity::of(b"#[macro_use]\nfn f() {}").poisoned);
+        let leaf = |path: &[&str], alias: Option<&str>| UseLeaf {
+            path: path
+                .iter()
+                .map(|segment| segment.as_bytes().to_vec())
+                .collect(),
+            alias: alias.map(|alias| alias.as_bytes().to_vec()),
+        };
+        assert_eq!(
+            use_leaves(b" ::a::{b, c::{self, d as e}, r#f, *}"),
+            Some(vec![
+                leaf(&["a", "b"], None),
+                leaf(&["a", "c"], None),
+                leaf(&["a", "c", "d"], Some("e")),
+                leaf(&["a", "f"], None),
+                leaf(&["a", "*"], None),
+            ])
+        );
+        for item in [b"a::".as_slice(), b"a::{b", b"a as", b"{a}}", b"a b"] {
+            assert_eq!(use_leaves(item), None, "{item:?}");
         }
         let poisoned = regions(&[
             (0, "mod serde_json { }"),

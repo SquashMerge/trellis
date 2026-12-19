@@ -1770,7 +1770,11 @@ fn include_summaries_merge_each_child_once_within_a_bound() {
     for (mid, extra, gaps) in [
         (
             format!("{repeated}pub fn mid() {{}}\n"),
-            ("src/small.rs", "pub fn small() {}\n".to_owned()),
+            // At least 9 words in each mask: 1,000 unmerged copies would pass the bound.
+            (
+                "src/small.rs",
+                "pub fn small() { let _ = (a1, a2, a3, a4, a5, a6, a7, a8, a9); }\n".to_owned(),
+            ),
             json!([]),
         ),
         (
@@ -1793,4 +1797,59 @@ fn include_summaries_merge_each_child_once_within_a_bound() {
         let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
         assert_eq!(page["data"]["completeness"]["gaps"], gaps, "{page}");
     }
+}
+
+/// #1738: each leaf of a grouped `use` tree is judged by its own root, and a `use` this reader
+/// cannot read whole (here, past its window) proves nothing.
+#[test]
+fn grouped_and_overlong_uses_prove_nothing_they_do_not_show() {
+    let long = format!(
+        "use helper::{{{}serde_json}};\n",
+        (0..1500).map(|n| format!("a{n}, ")).collect::<String>()
+    );
+    for (header, call) in [
+        (
+            "use {core::mem, helper::serde_json};\n",
+            "serde_json::json!",
+        ),
+        ("use {core::mem, helper::json};\n", "json!"),
+        ("use helper::json;\n", "json!"),
+        (long.as_str(), "serde_json::json!"),
+    ] {
+        let lib = format!(
+            "{header}pub fn target() -> i32 {{ 1 }}\npub fn caller() -> i32 {{ {call} {{ \"target.inc\" }} }}\n"
+        );
+        let fixture = PublishedFixture::new(&[("src/lib.rs", lib.as_str())], &[]);
+        let gaps = json!([{"path":"src/lib.rs","line":3}]);
+        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+        assert_eq!(
+            page["data"]["completeness"]["gaps"], gaps,
+            "{header} {page}"
+        );
+        let page = outgoing_page(&fixture, "src/lib.rs", "caller", false);
+        assert_eq!(
+            page["data"]["completeness"]["gaps"], gaps,
+            "{header} {page}"
+        );
+    }
+    // A grouped import also leaves the includer unclean for what it includes.
+    let fixture = PublishedFixture::new(
+        &[
+            (
+                "src/lib.rs",
+                "use {core::mem, helper::json};\npub fn target() -> i32 { 1 }\npub fn caller() { include! { \"wrapper.rs\" } }\n",
+            ),
+            (
+                "src/wrapper.rs",
+                "pub fn wrapped() -> i32 { json! { \"target.inc\" } }\n",
+            ),
+        ],
+        &[],
+    );
+    let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+    assert_eq!(
+        page["data"]["completeness"]["gaps"],
+        json!([{"path":"src/lib.rs","line":3}]),
+        "{page}"
+    );
 }
