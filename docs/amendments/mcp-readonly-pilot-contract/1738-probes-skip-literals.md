@@ -3,7 +3,7 @@
 - **Issue:** [#1738](https://github.com/SquashMerge/trellis/issues/1738)
 - **Owner ruling:** the owner directed on 2026-12-17 to "start filling in 'partial' gaps and leaving agents less unsure of our evidence"; [#1738](https://github.com/SquashMerge/trellis/issues/1738) is the high-priority 0.3 item for the probe's spurious matches
 - **Date:** 2026-12-17
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-19 under the owner's amendment-ratification delegation (2026-11-08); it implements the owner's 2026-12-17 direction to fill partial gaps, and keeps every probe sound (five review rounds)
 - **Amends:** [#1674 probes](1674-answer-completeness.md#probes), [#1684 reference coverage](1684-producer-references-in-native-gaps.md#reference-coverage)
 
 #1674's probes matched a name anywhere in an opaque region. In an opaque Rust region,
