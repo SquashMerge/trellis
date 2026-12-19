@@ -471,7 +471,7 @@ async fn explore_catalog_lists_and_accepts_only_explore() {
     );
     assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 1);
     assert_eq!(listed["result"]["tools"][0]["name"], "trellis_explore");
-    let detail_schema = json!({"type":"string","enum":["compact","full"],"default":"compact"});
+    let detail_schema = json!({"enum":["compact","full"],"default":"compact"});
     for schemas in [OutputSchemas::Envelope, OutputSchemas::Full] {
         assert_eq!(
             advertised(schemas, ToolSet::Explore)[0]["inputSchema"]["properties"]["detail"],

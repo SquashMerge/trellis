@@ -1,5 +1,169 @@
 #![cfg(feature = "test-support")]
 //! Sections page independently; a page never drops a row silently (#1584).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_metrics_1775_byte_fit_and_failures() {
+    use crate::explore_catalog::{Checkout, rows, section, success};
+    use trellis::mcp::catalog::ToolSet;
+    let names: Vec<_> = (0..40)
+        .map(|at| format!("f{at:02}_{}", "x".repeat(1200)))
+        .collect();
+    let source = names
+        .iter()
+        .map(|name| format!("function {name}(x) {{ return x; }}\n"))
+        .collect::<String>();
+    let checkout = Checkout::with_files(&[("a.js", &source)]).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for detail in ["compact", "full"] {
+        let mut offset = 0;
+        let mut basis = Value::Null;
+        let mut actual = Vec::new();
+        loop {
+            let mut args = json!({"schemaVersion":1,"target":".","kind":"workspace",
+                "aspects":["metrics"],"metric":"parameters","detail":detail,"limit":50});
+            if !basis.is_null() {
+                args["expectedBasis"] = basis.clone();
+                args["offset"] = json!(offset);
+            }
+            let (answer, bytes) = session.explore_wire(args);
+            success(&answer);
+            assert!(
+                bytes <= if detail == "compact" { 65_536 } else { 49_152 },
+                "{detail}: {bytes} bytes"
+            );
+            basis = answer["basis"].clone();
+            let page = section(&answer, "metrics");
+            assert_eq!(page["page"]["total"], names.len());
+            assert_eq!(page["meta"]["metrics"]["eligibleCount"], names.len());
+            let values = rows(page, "metric");
+            assert!(!values.is_empty());
+            actual.extend(
+                values
+                    .iter()
+                    .map(|row| row["name"].as_str().unwrap().to_owned()),
+            );
+            match page["page"]["nextOffset"].as_u64() {
+                Some(next) => {
+                    assert!(next > offset);
+                    assert!(values.len() < 50, "must cut on bytes before the row limit");
+                    offset = next;
+                }
+                None => break,
+            }
+        }
+        assert_eq!(actual, names);
+    }
+    let huge = format!("function f{}() {{}}\n", "x".repeat(70_000));
+    let checkout = Checkout::with_files(&[("a.js", &huge)]).await;
+    for detail in ["compact", "full"] {
+        let failed = checkout
+            .session(ToolSet::Explore)
+            .explore(json!({"schemaVersion":1,
+            "target":".","kind":"workspace","aspects":["metrics"],"detail":detail}));
+        assert_eq!(failed["error"]["code"], "range_too_large", "{failed}");
+        assert!(failed.get("data").is_none());
+    }
+    // Whole-scope partialFiles are required full metadata, even with no callable rows.
+    let files: Vec<_> = (0..400)
+        .map(|at| (format!("bad{at:03}.js"), "const broken = ;\n"))
+        .collect();
+    let borrowed: Vec<_> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), *text))
+        .collect();
+    let checkout = Checkout::with_files(&borrowed).await;
+    let compact = checkout
+        .session(ToolSet::Explore)
+        .explore(json!({"schemaVersion":1,
+        "target":".","kind":"workspace","aspects":["metrics"]}));
+    success(&compact);
+    assert_eq!(
+        section(&compact, "metrics")["meta"]["metrics"]["partialFileCount"],
+        400
+    );
+    let full = checkout
+        .session(ToolSet::Explore)
+        .explore(json!({"schemaVersion":1,
+        "target":".","kind":"workspace","aspects":["metrics"],"detail":"full"}));
+    assert_eq!(full["error"]["code"], "range_too_large", "{full}");
+    assert!(full.get("data").is_none());
+
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(
+        temp.path(),
+        &[
+            ("package.json", r#"{"name":"app"}"#),
+            ("a.js", "function a() {}\n"),
+            (
+                ".trellis/rules.toml",
+                "version=1\n[layers.local]\norder=1\npaths=['a.js']\n",
+            ),
+        ],
+    );
+    let (checkout, _release) = Checkout::held(temp, identity, topology).await;
+    let runtime = checkout
+        .registry
+        .lock()
+        .await
+        .runtime(&checkout.identity.root_key)
+        .unwrap();
+    let scheduler = runtime.browser_scheduler().unwrap();
+    let builds = scheduler.architecture_builds_for_tests();
+    let native = checkout
+        .session(ToolSet::Explore)
+        .explore(json!({"schemaVersion":1,
+        "target":".","kind":"workspace","aspects":["metrics"]}));
+    success(&native);
+    assert_eq!(scheduler.architecture_builds_for_tests(), builds);
+    let clock = std::sync::Arc::downgrade(&runtime);
+    // Exhaust the publication wait while retaining the one-second answer reserve.
+    runtime.set_mcp_building_gate_for_tests(std::sync::Arc::new(move || {
+        clock
+            .upgrade()
+            .unwrap()
+            .advance_mcp_clock_for_tests(std::time::Duration::from_secs(4));
+    }));
+    for (target, kind) in [("local", "layer"), ("package.json", "app")] {
+        let clock = runtime.clone();
+        let failed = checkout
+            .hooked(
+                ToolSet::Explore,
+                trellis::mcp::TransportHooksForTests {
+                    paused_clock_for_tests: Some(std::sync::Arc::new(move || {
+                        clock.mcp_call_clock_now_for_tests()
+                    })),
+                    ..Default::default()
+                },
+            )
+            .explore(json!({"schemaVersion":1,
+            "target":target,"kind":kind,"aspects":["metrics"]}));
+        assert_eq!(failed["error"]["code"], "building", "{failed}");
+        assert_eq!(failed["error"]["retryable"], true);
+        assert!(failed["error"].get("progress").is_some());
+        assert!(failed["error"]["progress"].is_null() || failed["error"]["progress"].is_object());
+        assert!(failed.get("data").is_none());
+    }
+    let clock = runtime.clone();
+    let transport_clock = runtime.clone();
+    let mut deadline = checkout.hooked(
+        ToolSet::Explore,
+        trellis::mcp::TransportHooksForTests {
+            paused_clock_for_tests: Some(std::sync::Arc::new(move || {
+                transport_clock.mcp_call_clock_now_for_tests()
+            })),
+            explore: Some(std::sync::Arc::new(move |stage| {
+                if stage == trellis::mcp::explore::Stage::Materialized {
+                    clock.advance_mcp_clock_for_tests(std::time::Duration::from_secs(60));
+                }
+            })),
+            ..Default::default()
+        },
+    );
+    let failed = deadline.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
+        "aspects":["declaration","metrics"]}));
+    assert_eq!(failed["error"]["code"], "deadline_exceeded", "{failed}");
+    assert!(failed.get("data").is_none());
+}
+
 use crate::explore_catalog::{Checkout, Session, section, success};
 use serde_json::{Value, json};
 use trellis::mcp::catalog::ToolSet;

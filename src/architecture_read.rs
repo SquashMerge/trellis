@@ -449,6 +449,15 @@ impl ArchitectureContext {
         &self.memberships
     }
 
+    pub(crate) fn prepared_metrics(&self) -> Option<crate::metrics_read::PreparedMetrics<'_>> {
+        self.core
+            .metrics_if_computed()
+            .map(|documents| crate::metrics_read::PreparedMetrics {
+                pin: self.core.pin,
+                documents,
+            })
+    }
+
     /// The stable lookup keys a crate-relative Rust module path could spell through the
     /// published core's proved module tree (#1671).
     pub(crate) fn rust_module_path_keys(

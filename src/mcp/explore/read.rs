@@ -692,6 +692,18 @@ pub(super) fn attempt(
         };
         let mut meta = project::meta();
         let rows = match aspect {
+            "metrics" => metrics_section(
+                args,
+                runtime,
+                response,
+                context.as_ref(),
+                &included,
+                compact,
+                offset,
+                effective_limit,
+                &mut meta,
+                check,
+            )?,
             "declaration" => {
                 let mut rows = Vec::new();
                 let mut declarations = Vec::new();
@@ -1193,7 +1205,7 @@ pub(super) fn attempt(
             compact,
             offset,
             limit: effective_limit,
-            architecture: matches!(aspect, "references" | "rules" | "endpoints"),
+            architecture: matches!(aspect, "references" | "rules" | "endpoints" | "metrics"),
         });
     }
     check()?;
@@ -1308,6 +1320,22 @@ fn workspace_attempt(
         }
         let mut meta = project::meta();
         let rows = match aspect {
+            "metrics" => {
+                let documents = response.mcp_native_documents(None, check)?;
+                let sources = source_set(&documents, args)?;
+                metrics_section(
+                    args,
+                    runtime,
+                    response,
+                    context.as_ref(),
+                    &sources,
+                    compact,
+                    offset,
+                    limit,
+                    &mut meta,
+                    check,
+                )?
+            }
             "declaration" => {
                 let search_head = runtime.search_head_coverage(response, pin, check)?;
                 let described = crate::mcp::projection::describe(
@@ -1396,6 +1424,94 @@ fn workspace_attempt(
         hook(super::Stage::Materialized);
     }
     frame.sections(&resolved, &sections, &omitted, check)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn metrics_section(
+    args: &serde_json::Map<String, Value>,
+    runtime: &CheckoutRuntime,
+    response: &CheckoutEvidence,
+    context: Option<&ArchitectureContext>,
+    documents: &BTreeSet<DocumentKey>,
+    compact: bool,
+    offset: usize,
+    limit: usize,
+    meta: &mut Value,
+    check: &mut (impl FnMut() -> Result<()> + Send),
+) -> Result<Rows> {
+    let metric = args
+        .get("metric")
+        .and_then(Value::as_str)
+        .unwrap_or("cognitive")
+        .parse::<crate::metrics_ranked::RankedMetric>()?;
+    let ranked = runtime.explore_ranked_metrics(response, context, metric, documents, check)?;
+    let total = ranked.rows.len();
+    ensure!(offset <= total, "range_too_large: metrics offset");
+    meta["metrics"] = json!({"metricsVersion":crate::metrics::VERSION,"metric":metric,
+        "eligibleCount":ranked.eligible_count,"partialFileCount":ranked.partial_files.len()});
+    if !compact {
+        meta["metrics"]["partialFiles"] = json!(ranked.partial_files);
+    }
+    meta["labels"] = project::structural_labels(false);
+    // A blocked row's isolated continuation probes one additional row. Hydrate only
+    // this bounded window, in a batch by document, never one declaration per query.
+    let window = &ranked.rows[offset..total.min(offset + limit + 1)];
+    let mut sources = BTreeMap::new();
+    if compact && !window.is_empty() {
+        let documents = window
+            .iter()
+            .map(|row| DocumentKey {
+                source_set_id: row.source_set_id.clone(),
+                language: row.language.clone(),
+                path: row.path.clone(),
+            })
+            .collect();
+        let found = response.mcp_native_declarations_in(&documents, false, None, check)?;
+        for found in found.symbols {
+            check()?;
+            let declaration = found.symbol.declaration;
+            sources.insert(
+                (
+                    (*declaration.document).clone(),
+                    declaration.syntax_id.clone(),
+                ),
+                found.source,
+            );
+        }
+    }
+    let mut rows = Vec::with_capacity(window.len());
+    for row in window {
+        check()?;
+        let mut value = if compact {
+            let document = DocumentKey {
+                source_set_id: row.source_set_id.clone(),
+                language: row.language.clone(),
+                path: row.path.clone(),
+            };
+            let source = sources
+                .get(&(document, row.sid.clone()))
+                .context("store_unavailable: measured declaration absent")?;
+            json!({"name":row.name,"kind":row.kind,"role":row.role,
+                "lookupKey":source.stable_lookup_key.as_deref().unwrap_or(&row.sid),
+                "path":row.path,"lines":source.lines.map(|lines|json!({"start":lines.start,"end":lines.end}))})
+        } else {
+            serde_json::to_value(row)?
+        };
+        for (name, score) in ["cognitive", "cyclomatic", "loc", "parameters"]
+            .into_iter()
+            .zip(row.scores)
+        {
+            if compact || name != metric.as_str() {
+                value[name] = json!(score);
+            }
+        }
+        rows.push(tagged("metric", value));
+    }
+    Ok(Rows::Metrics {
+        rows,
+        offset,
+        total,
+    })
 }
 
 /// #1690: a callers or callees section's page reads only its own producer reference rows:

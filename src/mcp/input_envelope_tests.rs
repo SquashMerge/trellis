@@ -375,8 +375,14 @@ fn valid_calls(tool: &str) -> Vec<Value> {
             with(json!({"metric":"loc","scope":"directory","path":"src",
                 "sourceSetId":format!("source-set:v1:path-{}", "a".repeat(64))})),
         ],
-        "trellis_explore" => vec![with(json!({"target":"f","kind":"symbol",
-            "aspects":["callers"],"paths":["src"],"detail":"full","limit":5,"offset":3}))],
+        "trellis_explore" => vec![
+            with(json!({"target":"f","kind":"symbol",
+                "aspects":["callers"],"paths":["src"],"detail":"full","limit":5,"offset":3})),
+            with(
+                json!({"target":".","kind":"workspace","aspects":["metrics"],
+                "metric":"parameters","offset":3}),
+            ),
+        ],
         other => panic!("no valid calls for {other}"),
     }
 }

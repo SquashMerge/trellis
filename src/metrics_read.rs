@@ -588,11 +588,7 @@ impl EvidenceResponse {
         }
         let included: Vec<_> = included
             .into_iter()
-            .filter(|key| {
-                ranked
-                    .as_ref()
-                    .is_none_or(|ranked| ranked.includes(&key.path))
-            })
+            .filter(|key| ranked.as_ref().is_none_or(|ranked| ranked.includes(key)))
             .collect();
         let mut layer_exclusions_warning = None;
         let hidden_layers = if options.workbench && options.role == "production" {

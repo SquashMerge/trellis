@@ -36,6 +36,11 @@ pub(super) fn header(payload: &Value, omitted: &[&str]) -> Value {
 
 pub(super) enum Rows {
     Values(Vec<Value>),
+    Metrics {
+        rows: Vec<Value>,
+        offset: usize,
+        total: usize,
+    },
     Workspace {
         fixed: Vec<Value>,
         apps: Vec<Value>,
@@ -131,6 +136,7 @@ impl CheckRows {
 impl Rows {
     fn len(&self) -> usize {
         match self {
+            Self::Metrics { total, .. } => *total,
             Self::Workspace { apps, .. } => apps.len(),
             Self::Values(rows) | Self::References(rows) | Self::Declarations { rows, .. } => {
                 rows.len()
@@ -295,6 +301,9 @@ impl Section {
         );
         let mut meta = self.meta.clone();
         let mut rows = match &self.rows {
+            Rows::Metrics { rows, offset, .. } => {
+                rows[range.start - offset..range.end - offset].to_vec()
+            }
             Rows::Workspace { fixed, apps } => fixed
                 .iter()
                 .cloned()

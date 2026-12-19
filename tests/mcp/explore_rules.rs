@@ -475,7 +475,50 @@ async fn explore_rules_routing_is_deterministic() {
             .iter()
             .map(|omission| omission["aspect"].as_str().unwrap())
             .collect();
-        assert!(!omitted.contains(&"rules"));
+        assert_eq!(
+            omitted,
+            [
+                "declaration",
+                "callers",
+                "callees",
+                "references",
+                "endpoints",
+                "source",
+                "metrics"
+            ]
+        );
+        assert_eq!(
+            answer["data"]["omitted"],
+            json!([
+                {"aspect":"declaration","reason":"not_requested"},
+                {"aspect":"callers","reason":"not_requested"},
+                {"aspect":"callees","reason":"not_requested"},
+                {"aspect":"references","reason":"not_requested"},
+                {"aspect":"endpoints","reason":"not_requested"},
+                {"aspect":"source","reason":"not_requested"},
+                {"aspect":"metrics","reason":"not_requested"}
+            ])
+        );
+        let metrics = explore(
+            &mut session,
+            json!({"schemaVersion":1,"target":target,
+            "kind":"rule","aspects":["metrics"]}),
+        );
+        success(&metrics);
+        assert_eq!(metrics["data"]["sections"], json!([]));
+        assert_eq!(
+            metrics["data"]["omitted"],
+            json!([
+                {"aspect":"declaration","reason":"not_requested"},
+                {"aspect":"callers","reason":"not_requested"},
+                {"aspect":"callees","reason":"not_requested"},
+                {"aspect":"references","reason":"not_requested"},
+                {"aspect":"rules","reason":"not_requested"},
+                {"aspect":"endpoints","reason":"not_requested"},
+                {"aspect":"source","reason":"not_requested"},
+                {"aspect":"metrics","reason":"not_applicable"}
+            ])
+        );
     }
     for (arguments, candidates) in [
         (
