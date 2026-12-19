@@ -36,6 +36,10 @@ pub(super) fn header(payload: &Value, omitted: &[&str]) -> Value {
 
 pub(super) enum Rows {
     Values(Vec<Value>),
+    Workspace {
+        fixed: Vec<Value>,
+        apps: Vec<Value>,
+    },
     References(Vec<Value>),
     Source(Option<crate::store::mcp_read::McpSourceLines>),
     Declarations {
@@ -127,6 +131,7 @@ impl CheckRows {
 impl Rows {
     fn len(&self) -> usize {
         match self {
+            Self::Workspace { apps, .. } => apps.len(),
             Self::Values(rows) | Self::References(rows) | Self::Declarations { rows, .. } => {
                 rows.len()
             }
@@ -290,6 +295,11 @@ impl Section {
         );
         let mut meta = self.meta.clone();
         let mut rows = match &self.rows {
+            Rows::Workspace { fixed, apps } => fixed
+                .iter()
+                .cloned()
+                .chain(apps[range.clone()].iter().cloned())
+                .collect(),
             Rows::Values(rows) => rows[range.clone()].to_vec(),
             Rows::References(rows) => {
                 let rows = rows[range.clone()].to_vec();
@@ -507,6 +517,7 @@ impl Section {
         };
         let next = (range.end < self.total()).then_some(range.end);
         if next.is_some()
+            && !matches!(self.rows, Rows::Workspace { .. })
             && !self.architecture
             && self.native_calls().is_none_or(|calls| range.end < calls)
         {
@@ -756,6 +767,13 @@ impl Frame<'_> {
                 section.offset <= section.total(),
                 "range_too_large: section offset"
             );
+            if matches!(section.rows, Rows::Workspace { .. }) {
+                ensure!(
+                    serde_json::to_vec(&section.project(0, self.tiers, 0)?)?.len()
+                        <= architecture::PAGE_BYTES,
+                    "range_too_large: workspace fixed rows exceed section"
+                );
+            }
         }
         let mut counts = vec![0; sections.len()];
         let mut hints = vec![0; sections.len()];

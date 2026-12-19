@@ -18,6 +18,8 @@ An Explore connection lists only `trellis_explore`, so Explore no longer points 
   `kind` to be `rule` or absent, and it requires a rule `target` of 1 to 256 bytes. A
   malformed `instance` is `invalid_request`. A rules row's `nextCall` gives the whole
   call, so callers don't compose `instance` by hand.
+
+  *Proposed amendment [#1744: append workspace to kind order](1744-explore-workspace-target.md#resolution-and-admission).*
 - **Resolution.** Resolution of the other kinds is unchanged. A literal is a rule target
   in three cases:
   - `instance` is present;
@@ -79,6 +81,8 @@ This section supersedes the rule and rules-file guidance of
 - Suggestions also consider the built-in and authored rule names. A rule is compared
   whole, with the same edit window, and becomes the candidate `{kind:"rule",target}`.
   `Candidate` selector kinds are `symbol,file,layer,rule`.
+
+  *Proposed amendment [#1744: workspace lookup failures](1744-explore-workspace-target.md#resolution-and-admission).*
 
 `toolVersion` is **69**. The default and all tool sets and their entry order are
 unchanged.

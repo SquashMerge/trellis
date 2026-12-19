@@ -179,6 +179,34 @@ fn project_row(
     let tag = tagged["type"].as_str().unwrap_or_default().to_owned();
     let row = &mut tagged["row"];
     match tag.as_str() {
+        "workspace_status" | "no_app" => {}
+        "language" => {
+            if let Some(fields) = row.as_object_mut() {
+                fields
+                    .retain(|key, _| ["language", "coverage", "semantic"].contains(&key.as_str()));
+            }
+            if let Some(fields) = row["semantic"].as_object_mut() {
+                fields.retain(|key, _| {
+                    ["available", "freshness", "documentStatus"].contains(&key.as_str())
+                });
+            }
+        }
+        "app" => {
+            if let Some(fields) = row["app"].as_object_mut() {
+                fields.retain(|key, _| {
+                    [
+                        "name",
+                        "kind",
+                        "manifest",
+                        "roots",
+                        "entries",
+                        "languages",
+                        "fileCount",
+                    ]
+                    .contains(&key.as_str())
+                });
+            }
+        }
         "declaration" => {
             flatten_document(row, documents)?;
             let value = &mut row["value"];

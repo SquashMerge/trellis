@@ -738,7 +738,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         json!(-9007199254740991_i64),
     ];
     let describe_expected = json!({"schemaVersion":1,"requestId":7,"evidenceBasis":null,"data":{
-        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":71,"schemaVersion":1,
+        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":73,"schemaVersion":1,
         "searchIndex":{"backend":null,"unavailableReason":null},
         "apps":{"state":"unavailable","items":[],"noApp":null},
         "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":8}},
@@ -1608,6 +1608,39 @@ fn explore_failure_branch_is_the_shared_failure() {
             continue;
         }
         let (mut ours, mut theirs) = (ours.clone(), definition);
+        let original_error = &theirs["properties"]["error"];
+        let error = &mut ours["properties"]["error"];
+        assert_eq!(
+            error["then"]["properties"]["progress"],
+            json!({"$ref":"#/$defs/BuildingProgress"})
+        );
+        assert_eq!(
+            schema["$defs"]["BuildingProgress"],
+            original_error["properties"]["progress"]
+        );
+        assert_eq!(error["then"]["properties"]["indexState"], false);
+        assert_eq!(
+            error["properties"]["progress"]["anyOf"][0],
+            json!({"$ref":"#/$defs/BuildingProgress"})
+        );
+        assert_eq!(error["else"]["if"], json!({"required":["indexState"]}));
+        assert_eq!(
+            error["else"]["then"]["properties"]["code"],
+            json!({"const":"index_not_ready"})
+        );
+        assert_eq!(
+            error["else"]["then"]["properties"]["retryable"],
+            json!({"const":true})
+        );
+        assert_eq!(error["else"]["then"]["required"], json!(["progress"]));
+        assert_eq!(error["else"]["else"], original_error["else"]);
+        error["properties"]["progress"] = original_error["properties"]["progress"].clone();
+        error["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("indexState");
+        error["then"] = original_error["then"].clone();
+        error["else"] = original_error["else"].clone();
         let own = [
             "code",
             "acceptedKinds",

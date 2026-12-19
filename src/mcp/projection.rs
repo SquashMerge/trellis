@@ -512,6 +512,51 @@ pub fn describe(
       "warnings":[],"partial":partial,"truncated":false,"truncationReason":null})
 }
 
+/// Explore's workspace inventory, over describe's projection and one passive app
+/// sample. The mandatory prefix is separate from the pageable app/no-app population.
+pub fn workspace_inventory(
+    data: &Value,
+    apps: &Value,
+    configuration: &Option<Value>,
+) -> (Vec<Value>, Vec<Value>, Value) {
+    let tagged = |tag, row| json!({"type":tag,"row":row});
+    let mut fixed = vec![tagged(
+        "workspace_status",
+        json!({
+        "indexState":data["indexState"],"progress":data["progress"],
+        "watcherDegraded":data["watcherDegraded"],"toolVersion":data["toolVersion"],
+        "searchIndex":data["searchIndex"]}),
+    )];
+    fixed.extend(
+        data["languages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .cloned()
+            .map(|language| tagged("language", language)),
+    );
+    let mut items = Vec::new();
+    if apps["state"] == "ready" {
+        for (ordinal, app) in apps["items"].as_array().into_iter().flatten().enumerate() {
+            items.push(tagged(
+                "app",
+                json!({
+                    "identity":{"ordinal":ordinal,"configuration":configuration},"app":app
+                }),
+            ));
+        }
+        if !apps["noApp"].is_null() {
+            items.push(tagged(
+                "no_app",
+                json!({"fileCount":apps["noApp"]["fileCount"]}),
+            ));
+        }
+    }
+    let meta = json!({"workspaceLabel":data["workspaceLabel"],"limits":data["limits"],
+        "apps":{"state":apps["state"]}});
+    (fixed, items, meta)
+}
+
 /// Describe's page of failed and partial semantic documents (#780): from the sorted
 /// `documents`, the items at `offset`, at most the request's `limit` (default 20), such
 /// that the complete JSON-RPC response line (envelope, summary, `workspace`, `catchingUp`,

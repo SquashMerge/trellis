@@ -5,6 +5,191 @@ use crate::explore_catalog::{Checkout, labels, rows, section, success};
 use serde_json::{Value, json};
 use trellis::mcp::catalog::ToolSet;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_workspace_1775_declaration_states() {
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(
+        temp.path(),
+        &crate::explore_catalog::files(),
+    );
+    let (checkout, _release) = Checkout::held(temp, identity, topology).await;
+    let mut explore = checkout.session(ToolSet::Explore);
+    let mut classic = checkout.session(ToolSet::Default);
+    for expected in ["building", "ready", "invalidRules"] {
+        if expected == "ready" {
+            let runtime = checkout
+                .registry
+                .lock()
+                .await
+                .runtime(&checkout.identity.root_key)
+                .unwrap();
+            let scheduler = runtime.browser_scheduler().unwrap();
+            scheduler.architecture_hint();
+            tokio::task::spawn_blocking(move || scheduler.await_architecture_idle_for_tests())
+                .await
+                .unwrap();
+        } else if expected == "invalidRules" {
+            std::fs::write(
+                checkout.identity.root.join(".trellis/rules.toml"),
+                "version = [",
+            )
+            .unwrap();
+        }
+        let answer = explore.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
+            "detail":"full","paths":["absent/**"]}));
+        success(&answer);
+        let direct = classic.ask("trellis_workspace_describe", json!({"schemaVersion":1}));
+        assert!(direct.get("error").is_none(), "{direct}");
+        assert_eq!(answer["basis"], direct["evidenceBasis"]);
+        assert_eq!(answer["catchingUp"], true);
+        let declaration = section(&answer, "declaration");
+        assert_eq!(
+            rows(declaration, "language"),
+            *direct["data"]["languages"].as_array().unwrap()
+        );
+        assert_eq!(rows(declaration, "language").len(), 5);
+        let status = &rows(declaration, "workspace_status")[0];
+        for field in [
+            "indexState",
+            "progress",
+            "watcherDegraded",
+            "toolVersion",
+            "searchIndex",
+        ] {
+            assert_eq!(status[field], direct["data"][field], "{field}");
+        }
+        assert_eq!(status["indexState"], "ready");
+        assert_eq!(status["progress"], Value::Null);
+        assert_eq!(
+            declaration["meta"]["workspace"]["limits"],
+            direct["data"]["limits"]
+        );
+        assert_eq!(declaration["meta"]["workspace"]["apps"]["state"], expected);
+        assert_eq!(direct["data"]["apps"]["state"], expected);
+        assert_eq!(answer["partial"], direct["partial"]);
+        let apps = rows(declaration, "app");
+        if expected == "ready" {
+            assert_eq!(
+                apps.iter()
+                    .map(|row| row["app"].clone())
+                    .collect::<Vec<_>>(),
+                *direct["data"]["apps"]["items"].as_array().unwrap()
+            );
+            assert_eq!(
+                rows(declaration, "no_app"),
+                vec![direct["data"]["apps"]["noApp"].clone()]
+            );
+            let compact =
+                explore.explore(json!({"schemaVersion":1,"target":".","kind":"workspace"}));
+            for language in rows(section(&compact, "declaration"), "language") {
+                assert_eq!(
+                    language["semantic"]
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                    ["available", "documentStatus", "freshness"]
+                );
+                assert!(language["coverage"].is_object());
+            }
+        } else {
+            assert!(apps.is_empty());
+            assert!(rows(declaration, "no_app").is_empty());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_workspace_1775_endpoints_scope_and_witnesses() {
+    let mut files = crate::explore_catalog::files();
+    files
+        .iter_mut()
+        .find(|(path, _)| *path == "src/main.rs")
+        .unwrap()
+        .1 = "async fn health() {}\nasync fn duplicate() {}\nfn router() -> Router { Router::new().route(\"/health\", get(health)).route(\"/duplicate\", get(duplicate)) }\nfn main() {}\n";
+    // Rust deduplicates method/template registrations. A second supported
+    // extractor supplies a duplicate without changing that existing policy.
+    files.push(("web/server.js", "import express from 'express';\nconst app = express();\napp.get('/duplicate', (req, res) => res.send('ok'));\n"));
+    let clients: Vec<_> = (0..8)
+        .map(|index| {
+            (
+                format!("web/client{index}.js"),
+                format!(
+                    "export function call{index}() {{ fetch('/health'); fetch('/client-only'); }}\n"
+                ),
+            )
+        })
+        .collect();
+    files.extend(
+        clients
+            .iter()
+            .map(|(path, source)| (path.as_str(), source.as_str())),
+    );
+    let checkout = Checkout::with_files(&files).await;
+    let mut explore = checkout.session(ToolSet::Explore);
+    let direct = checkout
+        .session(ToolSet::Default)
+        .ask("trellis_endpoints", json!({"schemaVersion":1,"limit":50}));
+    assert!(direct.get("error").is_none(), "{direct}");
+    let expected = direct["data"]["endpoints"].as_array().unwrap();
+    assert!(
+        expected
+            .iter()
+            .filter(|row| row["pathTemplate"] == "/duplicate")
+            .count()
+            >= 2,
+        "{expected:?}"
+    );
+    assert!(
+        expected.iter().any(|row| row["list"] == "clientOnly"),
+        "{expected:?}"
+    );
+    let whole = explore.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
+        "aspects":["endpoints"],"detail":"full","limit":50}));
+    success(&whole);
+    assert_eq!(whole["basis"], direct["evidenceBasis"]);
+    assert_eq!(rows(section(&whole, "endpoints"), "endpoint"), *expected);
+    let scoped = explore.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
+        "aspects":["endpoints"],"detail":"full","paths":["web/client7.js"],"limit":50}));
+    success(&scoped);
+    let selected = rows(section(&scoped, "endpoints"), "endpoint");
+    assert!(!selected.is_empty());
+    // The matching client is deliberately beyond each five-site sample. Filtering
+    // the sample instead of the retained witness relation would lose these routes.
+    let health = selected
+        .iter()
+        .find(|row| row["pathTemplate"] == "/health")
+        .expect("unsampled witness retains health");
+    assert!(health["callSiteCount"].as_u64().unwrap() > 5, "{health}");
+    assert!(
+        health["callSites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|site| site["path"] != "web/client7.js")
+    );
+    for row in selected {
+        assert!(expected.contains(&row), "{row}");
+    }
+    assert!(scoped["partial"].as_bool().unwrap());
+    let empty = explore.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
+        "aspects":["endpoints"],"paths":["absent/**"]}));
+    success(&empty);
+    assert!(rows(section(&empty, "endpoints"), "endpoint").is_empty());
+    let checkout = Checkout::with_files(&[("only.js", "export function only() {}\n")]).await;
+    let not_extracted = checkout
+        .session(ToolSet::Explore)
+        .explore(json!({"schemaVersion":1,
+        "target":".","kind":"workspace","aspects":["endpoints"]}));
+    success(&not_extracted);
+    assert_eq!(
+        section(&not_extracted, "endpoints")["meta"]["endpoints"]["query"]["extracted"],
+        false
+    );
+    assert!(rows(section(&not_extracted, "endpoints"), "endpoint").is_empty());
+}
+
 /// One explore section and the single-purpose tool's answer, both on the same basis.
 async fn pair(mut explore: Value, aspect: &str, tool: &str, arguments: Value) -> (Value, Value) {
     let checkout = Checkout::new().await;

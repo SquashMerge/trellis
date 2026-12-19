@@ -40,6 +40,29 @@ struct CoreNeeds {
     compute_older_pin: bool,
 }
 
+fn passive_apps(answer: anyhow::Result<serde_json::Value>) -> anyhow::Result<serde_json::Value> {
+    let state = |state: &str| serde_json::json!({"state": state, "items": [], "noApp": null});
+    match answer {
+        Ok(apps) => Ok(apps),
+        // Building's message also starts with deadline_exceeded.
+        Err(error)
+            if error
+                .downcast_ref::<http::architecture::ArchitectureBuilding>()
+                .is_some() =>
+        {
+            Ok(state("building"))
+        }
+        Err(error)
+            if crate::store::cli_read_retryable_contention(&error)
+                || error.to_string().starts_with("deadline_exceeded") =>
+        {
+            Err(error)
+        }
+        Err(error) if crate::rules::diagnostic(&error).is_some() => Ok(state("invalidRules")),
+        Err(_) => Ok(state("unavailable")),
+    }
+}
+
 impl CheckoutRuntime {
     /// Bind one captured configuration to this admission's already published head core.
     /// Missing or mismatched publication is retryable; this path never submits core work.
@@ -581,7 +604,6 @@ impl CheckoutRuntime {
         response: &CheckoutEvidence,
         check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
     ) -> anyhow::Result<serde_json::Value> {
-        let state = |state: &str| serde_json::json!({"state": state, "items": [], "noApp": null});
         let answer = self
             .app_core(response, true, check)
             .and_then(|(config, core)| {
@@ -592,21 +614,55 @@ impl CheckoutRuntime {
                 )?;
                 crate::store::EvidenceResponse::app_inventory(&assignment, &part, check)
             });
-        match answer {
-            Ok(apps) => Ok(apps),
-            // Its message starts `deadline_exceeded`, so it is matched first.
-            Err(error)
-                if error
-                    .downcast_ref::<crate::http::architecture::ArchitectureBuilding>()
-                    .is_some() =>
-            {
-                Ok(state("building"))
+        passive_apps(answer)
+    }
+
+    /// Passive workspace inventory from an already captured rules file. No second
+    /// configuration load, owner request or wait is allowed on the composite read.
+    pub fn explore_workspace_apps(
+        &self,
+        response: &CheckoutEvidence,
+        configuration: &super::ArchitectureConfiguration,
+        check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
+    ) -> anyhow::Result<serde_json::Value> {
+        let answer = (|| {
+            check()?;
+            let pin = response.selected_pin(None)?;
+            anyhow::ensure!(
+                pin == configuration.pin(),
+                "store_unavailable: architecture admission mismatch"
+            );
+            let config = configuration.config();
+            let core = self.passive_app_core(pin, config, check)?;
+            let (assignment, part) =
+                crate::store::EvidenceResponse::app_assignment_at(config, &core, check)?;
+            crate::store::EvidenceResponse::app_inventory(&assignment, &part, check)
+        })();
+        passive_apps(answer)
+    }
+
+    fn passive_app_core(
+        &self,
+        pin: IndexPin,
+        config: Option<&crate::rules::Config>,
+        check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
+    ) -> anyhow::Result<Arc<crate::architecture_core::ArchitectureCore>> {
+        check()?;
+        let hash = config.map(|config| config.content_hash.as_str());
+        let core = self
+            .resources()?
+            .scheduler
+            .architecture_core_if_available(pin, Duration::ZERO, check)
+            .filter(|core| http::architecture::CoreRules::Exactly(hash).admits(core.rules_hash()));
+        core.ok_or_else(|| {
+            http::architecture::ArchitectureBuilding {
+                pin,
+                progress: None,
+                rules: http::architecture::CoreRules::Exactly(hash).into(),
+                proposal: None,
             }
-            Err(error) if crate::store::cli_read_retryable_contention(&error) => Err(error),
-            Err(error) if error.to_string().starts_with("deadline_exceeded") => Err(error),
-            Err(error) if crate::rules::diagnostic(&error).is_some() => Ok(state("invalidRules")),
-            Err(_) => Ok(state("unavailable")),
-        }
+            .into()
+        })
     }
 
     /// The head's core and the rules file it evaluated, for each file's app (#851). A
@@ -625,25 +681,8 @@ impl CheckoutRuntime {
         let config = response.architecture_config("apps", &parsed)?;
         let pin = response.selected_pin(None)?;
         if passive {
-            let hash = config.as_ref().map(|config| config.content_hash.as_str());
-            let scheduler = self.resources()?.scheduler.clone();
-            return match scheduler
-                .architecture_core_if_available(pin, Duration::ZERO, &mut || Ok(()))
-            {
-                Some(core)
-                    if crate::http::architecture::CoreRules::Exactly(hash)
-                        .admits(core.rules_hash()) =>
-                {
-                    Ok((config, core))
-                }
-                _ => Err(crate::http::architecture::ArchitectureBuilding {
-                    pin,
-                    progress: None,
-                    rules: crate::http::architecture::CoreRules::Exactly(hash).into(),
-                    proposal: None,
-                }
-                .into()),
-            };
+            let core = self.passive_app_core(pin, config.as_ref(), check)?;
+            return Ok((config, core));
         }
         let core = self.architecture_core_for_read(
             response,
@@ -1139,5 +1178,48 @@ impl CheckoutRuntime {
         (hooks.after_finish)();
         (writer.check)()?;
         Ok((bytes, catching_up))
+    }
+}
+
+#[cfg(test)]
+mod workspace_inventory_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_inventory_1775_unavailable_keeps_describe_state() {
+        // Both describe and workspace use this projection of a failed passive
+        // inventory. In particular a bounded assignment is not a building core.
+        for message in [
+            "store_unavailable: passive inventory",
+            "bounded_work: app assignment",
+        ] {
+            assert_eq!(
+                passive_apps(Err(anyhow::anyhow!(message))).unwrap(),
+                serde_json::json!({"state":"unavailable","items":[],"noApp":null})
+            );
+        }
+        let ready = serde_json::json!({"state":"ready","items":[],"noApp":{"fileCount":2}});
+        assert_eq!(passive_apps(Ok(ready.clone())).unwrap(), ready);
+        let config_error = crate::rules::parse("version = [")
+            .err()
+            .expect("invalid rules");
+        assert_eq!(
+            passive_apps(Err(config_error)).unwrap()["state"],
+            "invalidRules"
+        );
+        let building = http::architecture::ArchitectureBuilding {
+            pin: IndexPin {
+                index_generation: uuid::Uuid::nil(),
+                index_revision: 1,
+            },
+            progress: None,
+            rules: http::architecture::CoreRules::Exactly(None).into(),
+            proposal: None,
+        };
+        assert_eq!(
+            passive_apps(Err(building.into())).unwrap()["state"],
+            "building"
+        );
+        assert!(passive_apps(Err(anyhow::anyhow!("deadline_exceeded: inventory"))).is_err());
     }
 }

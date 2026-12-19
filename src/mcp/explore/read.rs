@@ -447,6 +447,19 @@ pub(super) fn attempt(
     check: &mut (impl FnMut() -> Result<()> + Send),
     #[cfg(feature = "test-support")] hook: Option<&super::TestHook>,
 ) -> Result<Value> {
+    if args.get("kind").and_then(Value::as_str) == Some("workspace") {
+        return workspace_attempt(
+            cx,
+            args,
+            runtime,
+            response,
+            sampled,
+            pin,
+            check,
+            #[cfg(feature = "test-support")]
+            hook,
+        );
+    }
     // #1705: an instance is always a rule's.
     let instance = args.get("instance");
     let kind = if instance.is_some() {
@@ -1189,6 +1202,200 @@ pub(super) fn attempt(
         hook(super::Stage::Materialized);
     }
     frame.sections(&target.candidate, &sections, &omitted, check)
+}
+
+/// Workspace inventory is passive, while the attempted checker and endpoint reads
+/// require the matching published core. All three share one capture and finish fence.
+#[allow(clippy::too_many_arguments)]
+fn workspace_attempt(
+    cx: ReadCx<'_>,
+    args: &serde_json::Map<String, Value>,
+    runtime: &CheckoutRuntime,
+    response: &CheckoutEvidence,
+    sampled: bool,
+    pin: crate::model::IndexPin,
+    check: &mut (impl FnMut() -> Result<()> + Send),
+    #[cfg(feature = "test-support")] hook: Option<&super::TestHook>,
+) -> Result<Value> {
+    if args["target"] != "." {
+        let mut failure = crate::mcp::tools::failure(cx.id, "not_found");
+        failure["error"]["acceptedKinds"] = json!(KINDS);
+        failure["error"]["attemptedKind"] = json!("workspace");
+        failure["error"]["candidates"] = json!([{"kind":"workspace","target":"."}]);
+        return Ok(failure);
+    }
+    let requested: Vec<&str> = args
+        .get("aspects")
+        .and_then(Value::as_array)
+        .map(|aspects| aspects.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_else(|| defaults("workspace", false).to_vec());
+    let configuration = response.capture_architecture_configuration(true);
+    let descriptor = configuration
+        .as_ref()
+        .ok()
+        .and_then(ArchitectureConfiguration::descriptor);
+    #[cfg(feature = "test-support")]
+    if let Some(hook) = hook {
+        hook(super::Stage::Captured);
+    }
+    let apps = if requested.contains(&"declaration") {
+        Some(match &configuration {
+            Ok(configuration) => runtime.explore_workspace_apps(response, configuration, check)?,
+            Err(error)
+                if crate::store::cli_read_retryable_contention(error)
+                    || error.to_string().starts_with("deadline_exceeded") =>
+            {
+                return Err(configuration.err().expect("failed capture"));
+            }
+            Err(error) => json!({"state":if crate::rules::diagnostic(error).is_some() {
+                "invalidRules"
+            } else {
+                "unavailable"
+            },"items":[],"noApp":null}),
+        })
+    } else {
+        None
+    };
+    let context = if requested
+        .iter()
+        .any(|aspect| matches!(*aspect, "rules" | "endpoints"))
+    {
+        Some(runtime.explore_architecture_context(response, configuration?, check)?)
+    } else {
+        None
+    };
+    let tiers = response.mcp_language_tiers()?;
+    let compact = args.get("detail").and_then(Value::as_str) != Some("full");
+    let frame = Frame {
+        id: cx.id,
+        root: cx.root,
+        sampled,
+        pin,
+        modern: cx.modern,
+        tiers: &tiers,
+        compact,
+    };
+    let label = cx
+        .root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|label| !label.is_empty())
+        .unwrap_or("workspace");
+    let resolved = candidate("workspace", ".", ".", json!({"workspace":{"label":label}}));
+    let offset = args
+        .get("offset")
+        .and_then(crate::mcp::wire::uint)
+        .unwrap_or(0) as usize;
+    let limit = args
+        .get("limit")
+        .and_then(crate::mcp::wire::uint)
+        .unwrap_or(20) as usize;
+    #[cfg(feature = "test-support")]
+    if let Some(hook) = hook {
+        hook(super::Stage::Resolved);
+    }
+    let mut sections = Vec::new();
+    let mut omitted = Vec::new();
+    for aspect in ASPECTS {
+        check()?;
+        if !requested.contains(&aspect) {
+            omitted.push(json!({"aspect":aspect,"reason":"not_requested"}));
+            continue;
+        }
+        if !applicable("workspace", aspect, false) {
+            omitted.push(json!({"aspect":aspect,"reason":"not_applicable"}));
+            continue;
+        }
+        let mut meta = project::meta();
+        let rows = match aspect {
+            "declaration" => {
+                let search_head = runtime.search_head_coverage(response, pin, check)?;
+                let described = crate::mcp::projection::describe(
+                    cx.id,
+                    label,
+                    "ready",
+                    None,
+                    Some((response.mcp_language_counts()?, tiers.clone())),
+                    None,
+                    runtime.mcp_watcher_degraded()?,
+                );
+                let mut data = described["data"].clone();
+                data["searchIndex"] =
+                    serde_json::to_value(runtime.search_availability().with_head(search_head))?;
+                meta["labels"] = project::header(
+                    &described,
+                    &["schemaVersion", "requestId", "evidenceBasis", "data"],
+                );
+                meta["labels"]["semanticStatus"] = json!([]);
+                let apps = apps.as_ref().expect("requested inventory");
+                let (fixed, items, workspace) =
+                    crate::mcp::projection::workspace_inventory(&data, apps, &descriptor);
+                meta["workspace"] = workspace;
+                Rows::Workspace { fixed, apps: items }
+            }
+            "rules" => {
+                let context = context.as_ref().expect("checker context");
+                let descriptor = context.configuration().descriptor();
+                let mut arguments = json!({"schemaVersion":1});
+                if let Some(paths) = args.get("paths") {
+                    arguments["paths"] = paths.clone();
+                }
+                let mut payload = context.workspace_rules(response, &arguments, check)?;
+                architecture::public_data(&mut payload);
+                meta["rules"] = configured_meta(descriptor.clone());
+                let mut hint_arguments = args.clone();
+                hint_arguments.insert(
+                    "expectedBasis".into(),
+                    json!({
+                        "indexGeneration":pin.index_generation.to_string(),
+                        "indexRevision":pin.index_revision
+                    }),
+                );
+                check_section(
+                    &mut meta,
+                    payload,
+                    (Vec::new(), 0, Vec::new(), Vec::new()),
+                    &descriptor,
+                    &hint_arguments,
+                    false,
+                )
+            }
+            "endpoints" => {
+                let context = context.as_ref().expect("endpoint context");
+                let inventory = context.endpoints(check)?;
+                let documents = response.mcp_native_documents(None, check)?;
+                let sources = source_set(&documents, args)?
+                    .into_iter()
+                    .map(|document| document.path)
+                    .collect();
+                meta["endpoints"] = json!({"query":inventory.header,"target":null});
+                meta["labels"] = architecture_labels(&inventory.header, false);
+                let mut rows = Vec::new();
+                for endpoint in inventory.items {
+                    check()?;
+                    if endpoint.witnessed_by(&sources) {
+                        rows.push(tagged("endpoint", endpoint.row(false)));
+                    }
+                }
+                Rows::Values(rows)
+            }
+            _ => unreachable!("workspace applicability"),
+        };
+        sections.push(Section {
+            aspect,
+            rows,
+            meta,
+            compact,
+            offset,
+            limit,
+            architecture: true,
+        });
+    }
+    #[cfg(feature = "test-support")]
+    if let Some(hook) = hook {
+        hook(super::Stage::Materialized);
+    }
+    frame.sections(&resolved, &sections, &omitted, check)
 }
 
 /// #1690: a callers or callees section's page reads only its own producer reference rows:
