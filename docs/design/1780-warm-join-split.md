@@ -1,8 +1,9 @@
 # Design note: one settlement pass for the warm delta join (#1780)
 
-**Status: proposed, for review before building.** By the owner's rule of 2026-12-19,
-performance work on a soundness-critical path gets a short design note, reviewed before any
-code. This note proposes no contract change (§7). It asks the owner two questions (§9).
+**Status: revised after Prime's review. The markers-only PR (§5) is clear; Phase 1 is on
+hold until this revision is cleared.** By the owner's rule of 2026-12-19, performance work on
+a soundness-critical path gets a short design note, reviewed before any code. This note
+proposes no contract change (§7). It asks the owner one question (§9).
 
 The code it describes is not on main yet. It is on #1669's integration branch at `736b0f50`.
 Paths and line numbers below refer to that commit.
@@ -105,37 +106,125 @@ the comparison or the copy walk costs more than expected. That is why the marker
 
 ## 4. Proposal
 
-### Phase 1: settle once, check after, discard on a miss
+### Phase 1: settle once, check after, and reclaim the stage on a miss
 
-Merge steps 6 and 12 into one pass that writes its rows. Run the checks that the dry pass
-put first after it, before the seal:
+**Review status.** Prime cleared the markers-only PR (§5) and put Phase 1 on hold
+([review](https://github.com/SquashMerge/trellis/pull/1784#issuecomment-7871439943)). There is
+no ratified rule against a private `out_*` write before classification: the ordinary fused
+walk already writes before it knows whether the whole walk is eligible. But the resource and
+failure properties the dry pass protects still bind. This section is revised to prove them.
 
-1. Steps 1–5 as today. Snapshot the main budget, the rows and the ledger after discovery,
-   as step 10 does today.
+**The gap in the first draft.** On a miss, `join_staged` calls `warm::fallback`, which
+resumes mandatory admission, *before* `join_staged_using` calls `reset_for_destination`. So
+replay's separate raw artifact files and staged rows would sit on top of the speculative
+output. Deleting rows doesn't help: the stage runs with `journal_mode=OFF` and no
+auto-vacuum, so its file never shrinks, and `StageBudget::check` measures physical file
+lengths. Reusing free pages later is not a bound on replay, which writes separate files.
+Without the dry pass, a late miss could fail an import that the ordinary path fits.
+
+#### 1a. Physical reclaim, so the miss leaves no residue
+
+The stage database is created with `PRAGMA auto_vacuum=INCREMENTAL`, set before its first
+table, as SQLite requires. On a miss, and **before** `warm::fallback`, the attempt:
+
+1. deletes every `JOIN_TABLES` table with an unqualified `DELETE FROM`. SQLite then frees
+   each table's pages, and its indexes' pages, apart from the root pages;
+2. runs `PRAGMA incremental_vacuum`, which moves live pages off the file's tail and truncates
+   it;
+3. checks `PRAGMA freelist_count` = 0, and that the stage file is no longer than at the
+   attempt's start. That length is recorded after step 1's `reset_for_destination`, when
+   every join table is already empty.
+
+The pass writes only to `JOIN_TABLES` (`w_docs` and the `out_*` tables), and creates no file
+under the stage directory. So after step 3, the stage's physical size is at most what it was
+before the attempt wrote anything. Replay then starts from the same headroom the ordinary
+path had.
+
+- **Checked on SQLite 3.53.1** with a journal-free database: 10.3 MB grew to 54.3 MB with
+  speculative rows. After deleting those rows and running `incremental_vacuum`, it was back
+  to exactly 10,301,440 bytes with an empty freelist. Without auto-vacuum it stayed at
+  54.2 MB.
+- **Cost on other paths.** Auto-vacuum maintains pointer-map pages on every page
+  allocation. The slice measures cold FULL import time and stage size with and without it,
+  at one large lease each. If either grows by more than 2%, it is enabled only for stages
+  that can attempt a warm join. Any other stage keeps the two-pass path (1b).
+- **The miss path's cost.** `incremental_vacuum` moves only the pages behind the freed
+  region. The attempt's own pages are the newest, so they are at the tail. It is bounded by
+  the stage's size, and runs only on a miss.
+
+#### 1b. The prewrite headroom check
+
+Before the first speculative write, the attempt takes the single-pass path only when all of
+these hold. Otherwise it runs today's dry and real passes, unchanged.
+
+- **Reclaim is available:** the stage was created with incremental auto-vacuum.
+- **The speculative growth fits under the hard limits.** The headroom *H* is the smaller of
+  the staging limit minus the stage tree's bytes, and the growth limit minus the operation's
+  current growth, both measured as `StageBudget::check` measures them. The pass meters its
+  own growth (page count times page size, since the pass began) and stops with an optional
+  miss at *G* = *H* − 2 × the stage's page size. A hard staging or growth error therefore
+  never fires inside the pass.
+- **The live peak fits** (1d).
+
+#### 1c. Failure order: typed errors are never hidden
+
+A writing pass changes how an optional miss can mask a fault. The rules:
+
+1. **Release first.** The pass runs in a unit whose `RELEASE` result is checked before the
+   pass's own error is classified. If the release fails, that storage error is returned,
+   whatever the pass returned. Today's `in_transaction` returns the pass error first, so the
+   pass gets a strict variant.
+2. **Only optional failures are misses.** A miss is a `WitnessFallback`, an `InvalidWitness`,
+   an optional-budget limit, or the 1b growth stop. Cancellation, storage errors, core
+   corruption and the required budget's limits keep their typed paths, as today.
+3. **Recovery errors win.** If the delete, `incremental_vacuum` or the size check in 1a
+   fails, the attempt returns that typed error (storage, or an internal `stage reclaim
+   incomplete`), never `Ok(None)`. Replay starts only on a stage proved reusable.
+4. **Optional corruption** found during the pass schedules the existing deferred re-index
+   (#261) after the required work is fenced, as today.
+
+#### 1d. Work, accounting and live memory
+
+| Quantity | On a miss | On a hit |
+|---|---|---|
+| Row attempts and the ledger for this attempt | restored to the snapshot taken after discovery | kept |
+| Main lookup budget | not touched | settlement work charged after a check on a copy that it fits, before the seal; if it doesn't fit, the typed `LimitExceeded` of the ordinary path |
+| Cumulative optional work (`optional_lookup_steps`, projection work, inherited reads) | settlement work added, never reset | as today |
+| Required admission work and receipts | unchanged; replay continues from them | unchanged |
+| Physical growth | reclaimed and verified (1a); the operation's growth baseline is unchanged | kept, under 1b's bound |
+| Live reservations | released with the attempt | as today |
+
+**The read plan is live during the comparison.** Recording stops before the discovery
+comparison, but the recorded plan stays in memory until the seal. So the comparison reserves,
+on the join's live budget and all at once:
+
+- the receipts;
+- the projection allowance;
+- the comparison allowance;
+- the read plan's current bytes, which are at most its own limit.
+
+If that reservation fails, it is an optional miss, followed by 1a. Settlement's own peak is
+unchanged: the receipts, the projection, one document's settlement, and the growing read
+plan, as in today's real pass.
+
+#### 1e. The sequence
+
+1. Steps 1–5 of §1, as today. Record the stage length and the snapshot of rows, ledger and
+   budget. Run the 1b check, or else take the two-pass path.
 2. Start the read-plan recording.
-3. **One settlement pass:** `eligibility_and_settlement` with `preflight` off, charged to
-   the **optional** budget. It no longer needs halving for a repeat, so it gets all of
-   `OPTIONAL_WORK` that planning left.
-4. A `None` result is a miss, as at step 7 today.
-5. **The discovery comparison** (step 8), unchanged. Pause the recording while it runs, so
-   the recorded read plan stays exactly what settlement read.
-6. **The total optional-work check** (step 9), without the repeat term.
-7. The injected test fallback moves here: it fires after settlement and before the seal.
-8. **On a hit:** charge the settlement work to the main budget (today's step 12 charges the
-   main budget directly), then closure, report and seal, as today.
-9. **On a miss** at 3–7: drop the recording, restore the budget, rows and ledger to the
-   snapshot from item 1, record the miss reason, and return `Ok(None)`. `warm::fallback`
-   then clears the copy mask and marks every inherited document affected (`clear_copies`),
-   and the ordinary join's `reset_for_destination` deletes every `JOIN_TABLES` table. Both
-   already happen on every miss today.
+3. **One settlement pass**, in a strict unit (1c), charged to the optional budget, with
+   growth stopped at *G*. A `None` result is a miss.
+4. Stop the recording. Reserve the comparison's live set (1d). Run the discovery comparison,
+   then the total optional-work check, without the repeat term. The injected test fallback
+   fires here.
+5. **On a hit:** check the main-budget charge on a copy, commit it, then closure, report and
+   seal.
+6. **On a miss:** drop the plan, restore the rows, ledger and budget, add the optional work,
+   reclaim (1a), and return `Ok(None)`. `warm::fallback` and the ordinary join run as today.
 
-Removed: the cache and memo swap (step 5), `reserve_repeat`, the repeat term, the
-`DELETE FROM w_docs`, and the "preflighted eligibility changed" hard error, which has nothing
-left to compare against. The `ctx.preflight` flag goes too, unless another caller keeps it.
-
-**Why it stays sound.** The dry pass guards *publication*, not the stage. Nothing that one
-settlement pass writes is visible outside the operation's private stage until `JoinedBatch::seal`,
-and the publication CAS comes later still. Every check still runs before the seal:
+**Why the publication guards hold.** Nothing from the pass is visible outside the
+operation's private stage until `JoinedBatch::seal`, and the publication CAS comes later
+still. Every check still runs before the seal:
 
 | Guard | Today | Phase 1 |
 |---|---|---|
@@ -148,36 +237,23 @@ and the publication CAS comes later still. Every check still runs before the sea
 | FULL equality is the oracle | harness, unchanged | unchanged |
 
 - **The copy mask** is consumed by the one pass, as by today's real pass. If the comparison
-  then finds that discovery escaped the partition, every row from the pass is discarded,
-  and the ordinary join settles every inherited document. That is today's outcome for the
-  same miss.
+  then finds that discovery escaped the partition, every row from the pass is reclaimed, and
+  the ordinary join settles every inherited document. That is today's outcome for the same
+  miss.
 - **Affected flags** are never written by the settlement walk, and the partition only adds
   to `delta_affected`. On a miss, `clear_copies` marks every inherited document affected, as
   today. No flag moves backwards.
-- **Rows written before a miss** are never read: the ordinary join deletes them first, and
-  takes a new attempt nonce, so no earlier `JoinedBatch` can match.
-- **"Optional work must not fail an import that fits the ordinary path"** (#1669). The
-  settlement work is charged to the optional budget until the seal, and a miss restores the
-  main budget and ledger to the snapshot. That is the same accounting the dry pass has today.
-  Live reservations are released for each document, and the peak is unchanged: the projection
-  and receipts, plus the larger of one document's settlement and the comparison allowance.
-- **Stage size after a miss.** The stage is journal-free, so deleted rows leave free pages,
-  and the file does not shrink. The operation's staging and growth limits measure file size.
-  The ordinary join then settles a superset of the same documents and writes into those
-  free pages first. So the peak is no larger than the ordinary join's own, apart from B-tree
-  fragmentation. A test checks this under a tight staging limit (§8).
+- **Rows written before a miss** are gone before replay, and the ordinary join takes a new
+  attempt nonce, so no earlier `JoinedBatch` can match.
 
 **Rejected alternatives:**
 
 - *A classification-only dry pass* (eligibility without `settle_document`). It saves less,
   and a keyed projection miss inside `settle_document` would still come after writes. So it
-  needs Phase 1's discard path anyway.
-- *Buffering the dry pass's outcomes and writing them later.* That needs a second bounded
-  write plan in memory, which #1669 rules out ("not a second whole decoded database or
-  optional disk spill").
-- *A stage savepoint around the pass.* The stage runs with `journal_mode=OFF`, so it can't
-  roll back. Discarding through `reset_for_destination` is the mechanism the code already
-  relies on.
+  needs the same reclaim anyway.
+- *Buffering outcomes, or writing to a separate speculative file.* That is a second decoded
+  store or an optional disk spill, which #1669 rules out.
+- *Logical deletes alone.* They don't shrink the journal-free file (see above).
 
 ### Phase 2: only if the markers show the cost
 
@@ -269,27 +345,46 @@ No contract change is needed.
   publication with CAS, FULL equality as the oracle) are unchanged.
 - The #1669 index amendment's optional-work rules are kept: optional work never fails an
   ordinary-fit import, limits are cumulative and fallback doesn't reset them, live buffers
-  stay charged, and no second decoded database or disk spill is added.
-- "Classification before the first `out_*` write" appears in code comments and the #1669
-  plan, not in a ratified rule. §9 asks the owner to confirm that.
+  stay charged, and no second decoded database or disk spill is added. 1a–1d are how Phase 1
+  keeps the first of these once the pass writes.
+- No ratified rule orders the first private `out_*` write. Prime's review confirmed that it
+  is a design choice of the warm path.
+- The stage's auto-vacuum setting is a change to disposable derived state. Under T06 that
+  needs no migration.
 
 ## 8. Tests and acceptance
 
 **Tests for Phase 1**, deterministic and at fixture size:
 
-- each miss path now comes after writes: broken fused eligibility, discovery outside the
-  partition, an exhausted projection allowance, an unavailable keyed materialization, the
-  injected fallback. For each:
+- **Each miss after writes:** broken fused eligibility, discovery outside the partition, an
+  exhausted projection allowance, an unavailable keyed materialization, the 1b growth stop,
+  a failed comparison reservation, and the injected fallback. For each:
   - the fallback's published evidence equals FULL;
-  - every `JOIN_TABLES` table is reset;
-  - the main budget, rows and ledger after the miss equal the snapshot plus discovery, as
-    today;
-- the tests that pin "injected pre-settlement fallback" are rewritten for the new point
-  (§4, item 7);
-- the hit path's published evidence equals FULL, and its recorded read plan equals today's
-  on the warm fixtures;
-- a miss after settlement under a tight staging limit, which the ordinary join alone fits:
-  the import succeeds.
+  - every `JOIN_TABLES` table is empty;
+  - the stage file is no longer than at the attempt's start, with an empty freelist;
+  - the rows, ledger and main budget equal the snapshot, and the optional work includes the
+    pass.
+- **A late miss under a tight limit,** with a fallback that must stage a separate base
+  artifact file. Its staging and growth limits are set so that an ordinary-only control at
+  the same limits just fits. Both succeed, with equal published evidence.
+- **The headroom check:** with *H* below the pass's needs, the import takes the two-pass
+  path. With a stage created without auto-vacuum, it does too.
+- **Failure order, with fault injection:**
+  - a failed `RELEASE` after an optional miss returns the storage error;
+  - a failed delete, `incremental_vacuum` or size check returns its typed error, and replay
+    never starts;
+  - cancellation during the pass returns `Cancelled`;
+  - core corruption during the pass keeps its typed error.
+- **The main budget:** a settlement charge that doesn't fit gives the ordinary path's
+  `LimitExceeded` before the seal, and a miss leaves the budget unchanged.
+- **The live set at the comparison:** with the read plan near its limit, the combined
+  reservation is charged, and a reservation that fails is a miss.
+- **The rewritten tests:** those that pin "injected pre-settlement fallback" move to the new
+  point (1e, item 4).
+- **The hit path:** its published evidence equals FULL, and its recorded read plan equals
+  today's on the warm fixtures.
+- **Cold-path cost:** cold FULL import time and stage size, with and without auto-vacuum
+  (1a).
 
 **Acceptance** is #1780's, unchanged:
 
@@ -302,12 +397,10 @@ Phases 1 and 2 report their timings against that bar, without claiming it.
 
 ## 9. Owner decisions
 
-1. **Settle once, then check.** Is "no `out_*` row before classification" a design choice of
-   the #1669 plan (this note assumes so), or a ruling? Phase 1 writes the stage's rows before
-   the discovery comparison and discards them on a miss. Nothing reaches publication before
-   every check.
-2. **Staging #1780's acceptance.** Phase 1, and Phase 2 if the markers support it, are
+1. **Staging #1780's acceptance.** Phase 1, and Phase 2 if the markers support it, are
    expected to reach about 10–11 s import and about 14 s edit-to-done, not 6 s and 12 s. The
    rest needs Phase 3: the affected-set precision, which is a soundness change to #1669 rule
    5's terms and gets its own note, and the source pass. Should #1780 stay open across all
    three, with each PR "Part of #1780"?
+
+The first draft's question, whether the ordering was a ruling, is answered: it isn't (§7).
