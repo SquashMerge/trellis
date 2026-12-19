@@ -495,6 +495,11 @@ async fn explore_rules_instance_reads_only_the_captured_rules_file() {
 
 /// Review of #1710: with no published core for the captured rules file, an instance answers
 /// `building` as Explore's other routes do, and never asks the owner for a core.
+///
+/// #1782: every worker step reads the live rules file and hints the owner when it changed
+/// (#798), so a step after the edit below would build a core no read asked for. The test
+/// holds the worker over the edit and the call: held, only a read can ask the owner for a
+/// core, so every counted owner turn is the call's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_rules_instance_never_requests_a_core() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -509,6 +514,10 @@ async fn explore_rules_instance_never_requests_a_core() {
         .activate(&checkout.identity.root_key)
         .unwrap();
     let scheduler = runtime.browser_scheduler().unwrap();
+    // Taking the hold waits out the iteration in flight, which read the old file; a turn
+    // that iteration hinted ends before the count starts. No await runs while it is held.
+    let worker = scheduler.hold_worker_for_tests();
+    scheduler.await_architecture_idle_for_tests();
     let requests = std::sync::Arc::new(AtomicUsize::new(0));
     let counted = requests.clone();
     scheduler.set_architecture_hook_for_tests(std::sync::Arc::new(move |point| {
@@ -521,7 +530,7 @@ async fn explore_rules_instance_never_requests_a_core() {
             counted.fetch_add(1, Ordering::AcqRel);
         }
     }));
-    // The file no published core was built for; nothing hints the owner.
+    // The file no published core was built for; with the worker held, nothing hints the owner.
     std::fs::write(
         checkout.identity.root.join(".trellis/rules.toml"),
         format!("{rules}\n[[rules]]\nid='extra'\nfor_each='any'\nforbid=[{{calls='any'}}]\n"),
@@ -538,9 +547,8 @@ async fn explore_rules_instance_never_requests_a_core() {
     );
     assert_eq!(answer["error"]["code"], "building", "{answer}");
     assert_eq!(answer["error"]["retryable"], true, "{answer}");
-    let idle = scheduler.clone();
-    tokio::task::spawn_blocking(move || idle.await_architecture_idle_for_tests())
-        .await
-        .unwrap();
+    // A turn the call asked for is due by now, and ends before the count is read.
+    scheduler.await_architecture_idle_for_tests();
     assert_eq!(requests.load(Ordering::Acquire), 0);
+    drop(worker);
 }
