@@ -598,7 +598,14 @@ fn run_read(
     let checkout = in_read_scope(policy.read_scope, activation_deadline, || {
         activate_checkout(ctx, &identity, activation_deadline)
     })?;
-    let args = request.payload.get("args").context("missing args")?;
+    let args = request
+        .payload
+        .get("args")
+        .context(if operation == Operation::Status {
+            "invalid_argument: missing status args"
+        } else {
+            "missing args"
+        })?;
     // #1459: a rules diff's base worktree is selected and activated beside the head's, so the
     // first index of each runs at once.
     let base = select_base_checkout(ctx, &identity, args, activation_deadline)?;
@@ -834,7 +841,7 @@ impl SelectedRead<'_> {
             request_deadline,
         } = *self;
         match ctx.operation {
-            Operation::Status => checkout.cli_status(),
+            Operation::Status => checkout.cli_status_with_args(args),
             #[cfg(feature = "test-support")]
             Operation::SettledForTests => {
                 let at: Option<trellis::model::IndexPin> =
@@ -1228,7 +1235,7 @@ fn reply_to_read(
         std::thread::sleep(delay);
     }
     let expired_success = bounded && result.is_ok() && Instant::now() >= request_deadline;
-    let reply = protocol::Reply {
+    let mut reply = protocol::Reply {
         id: request.id,
         payload: match result {
             Ok(_) if expired_success => serde_json::json!({"error": "deadline_exceeded"}),
@@ -1236,6 +1243,19 @@ fn reply_to_read(
             Err(error) => serde_json::json!({"error": format!("{error:#}")}),
         },
     };
+    // Coverage documents have no cursor: charge the actual envelope before writing any
+    // bytes, and refuse an oversized complete list rather than dropping its tail.
+    if ctx.operation == Operation::Status
+        && request.payload["args"]["coverageDocuments"] == true
+        && serde_json::to_vec(&reply)?.len() > protocol::MAX_FRAME
+    {
+        reply = result_reply::<serde_json::Value>(
+            request.id,
+            Err(anyhow::anyhow!(
+                "response_too_large: status exceeds daemon frame limit"
+            )),
+        );
+    }
     if bounded {
         let transfer_window = Duration::from_secs(30);
         #[cfg(feature = "test-support")]
