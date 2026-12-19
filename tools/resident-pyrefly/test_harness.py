@@ -255,7 +255,8 @@ class EditTests(unittest.TestCase):
         self.assertEqual(users[root / "top.py"], {root / "top.py"})
 
     def test_absolute_imports_resolve_against_the_harness_search_roots(self):
-        # `src` is a search root here, so `pkg.a` resolves there; `src.pkg.a` resolves from `.`.
+        # `src` is a search root here, so the planned module is `pkg.a`; `src.pkg.a` names no
+        # planned module.
         root = Path(tempfile.mkdtemp())
         (root / "src/pkg").mkdir(parents=True)
         (root / "tools").mkdir()
@@ -265,12 +266,29 @@ class EditTests(unittest.TestCase):
         (root / "tools/y.py").write_text("import src.pkg.a\n")
         (root / "tools/z.py").write_text("import a\nfrom tools import missing\n")
         users = edits.dependents(root, sorted(root.rglob("*.py")))
-        self.assertEqual(users[root / "src/pkg/a.py"],
-                         {root / "src/pkg/a.py", root / "tools/x.py", root / "tools/y.py"})
+        self.assertEqual(users[root / "src/pkg/a.py"], {root / "src/pkg/a.py", root / "tools/x.py"})
         self.assertEqual(users[root / "src/pkg/__init__.py"],
-                         {root / p for p in ("src/pkg/__init__.py", "src/pkg/a.py", "tools/x.py",
-                                             "tools/y.py")})
+                         {root / p for p in ("src/pkg/__init__.py", "src/pkg/a.py", "tools/x.py")})
         self.assertEqual(users[root / "tools/z.py"], {root / "tools/z.py"})
+
+    def test_a_module_the_plan_names_by_path_is_never_an_import_target(self):
+        # trellisbot's #1778 corpus: `a.py` and `src/a.py` both plan as `a`, so python_plan
+        # gives both path-bound `trellis-ambiguous/...` names, and `import a` reaches neither.
+        root = Path(tempfile.mkdtemp())
+        (root / "src").mkdir()
+        (root / "a.py").write_text('import b\n\nA = "alpha"\n\ndef f(name):\n    return "a " + name\n')
+        (root / "src/a.py").write_text('S = "src"\n\ndef g(name):\n    return "s " + name\n')
+        (root / "src/b.py").write_text('import a\n\nB = "beta"\n\ndef h(name):\n    return "b " + name\n')
+        _, names = python_plan.plan(["a.py", "src/a.py", "src/b.py"], None)
+        self.assertEqual(set(names), {"a.py", "src/a.py"})
+        users = edits.dependents(root, sorted(root.rglob("*.py")))
+        self.assertEqual(users[root / "a.py"], {root / "a.py"})
+        self.assertEqual(users[root / "src/a.py"], {root / "src/a.py"})
+        self.assertEqual(users[root / "src/b.py"], {root / "src/b.py", root / "a.py"})
+        steps = edits.generate(root, 6, 1508)
+        self.assertTrue(steps)
+        self.assertFalse([step for step in steps if "allowFull" in step])
+        self.assertIsNotNone(harness.delta_probe_step(steps))
 
     def test_the_harness_accepts_full_only_for_the_reason_the_step_allows(self):
         step = {"expect": "delta", "allowFull": "everything affected"}

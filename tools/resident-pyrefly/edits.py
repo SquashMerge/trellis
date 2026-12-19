@@ -12,8 +12,8 @@ time.
 The driver escalates a delta to a full emission, with the reason `everything affected`, when the
 documents it re-solves cover every document (#1767). A step may then come back full: it carries
 `"allowFull": "everything affected"` when every corpus file depends on the edited one, through
-imports that resolve to corpus files, as the harness's search roots and module names resolve
-them, or through parent packages.
+imports of its planned module name (as the harness's search roots and module names plan it) or
+through parent packages.
 
 usage: edits.py WORKTREE OUT.json COUNT [SEED]
 """
@@ -102,48 +102,38 @@ def candidates(root, path):
 
 def dependents(root, paths):
     """Each file's transitive dependents: the files that import it or a submodule of it, or
-    whose module lies in its package, directly or through other files. Absolute imports resolve
-    against the search roots and module names the harness passes Pyrefly (`python_plan`), and
-    relative ones from the package of the importing file's planned module; an import that
-    resolves to no corpus file, or a relative one with no package to start from, adds no
-    dependency."""
+    whose module lies in its package, directly or through other files. An import resolves only
+    to the file whose planned module (`python_plan`: its path under the root the harness's
+    search roots put it in) is the imported name, with its parent packages; a module the plan
+    names by path (`--module-names`, ambiguous or not importable) is never a target and has no
+    package. An import that resolves to no corpus file, or a relative one with no package to
+    start from, adds no dependency."""
     relative = {path: str(path.relative_to(root)) for path in paths}
-    files = set(relative.values())
     pyproject = root / "pyproject.toml"
-    search, names = python_plan.plan(sorted(files),
+    search, names = python_plan.plan(sorted(relative.values()),
                                      pyproject.read_bytes() if pyproject.is_file() else None)
-    bases = ["" if entry == "." else entry for entry in search]
-
-    def found(base, pieces):
-        """The module's file under `base`, then its packages' `__init__.py` there; or none."""
-        stem = "/".join([base] + pieces if base else pieces)
-        module = next((f for f in (stem + ".py", stem + "/__init__.py") if f in files), None)
-        if not pieces or module is None:
-            return []
-        packages = ("/".join(([base] if base else []) + pieces[:k] + ["__init__.py"])
-                    for k in range(1, len(pieces)))
-        return [module] + [package for package in packages if package in files]
-
-    def absolute(dotted):
-        pieces = dotted.split(".")
-        return next((hit for hit in (found(base, pieces) for base in bases) if hit), [])
-
     roots = [entry for entry in search if entry != "."]
-    by_name = {name: path for path, name in relative.items()}
+    planned = {path: python_plan.module_parts(roots, name) or []
+               for path, name in relative.items() if name not in names}
+    modules = {}
+    for path, pieces in planned.items():
+        if pieces:
+            modules.setdefault(".".join(pieces), []).append(path)
+
+    def resolve(pieces):
+        """The module's file, then its parent packages' files; or none."""
+        hit = modules.get(".".join(pieces), [])
+        if len(hit) != 1:
+            return []
+        return hit + [package for k in range(1, len(pieces))
+                      for package in modules.get(".".join(pieces[:k]), [])[:1]]
+
     used_by = {path: set() for path in paths}
     for path, name in relative.items():
-        # The planned module: its path under the root it resolves against, unless the plan
-        # names it otherwise (then it has no package to import relatively from).
-        root_dir = python_plan.python_root(roots, name)
-        planned = python_plan.module_parts(roots, name) or []
-        own = names.get(name)
-        pieces = own.split(".") if own else planned
-        if own and own != ".".join(planned):
-            package = []
-        else:
-            package = planned if Path(name).name == "__init__.py" else planned[:-1]
+        pieces = planned.get(path, [])
+        package = pieces if Path(name).name == "__init__.py" else pieces[:-1]
         # A module loads its parent packages.
-        uses = [hit for k in range(1, len(pieces)) for hit in absolute(".".join(pieces[:k]))]
+        uses = [hit for k in range(1, len(pieces)) for hit in resolve(pieces[:k])]
         try:
             tree = ast.parse(path.read_text())
         except (SyntaxError, UnicodeDecodeError, ValueError):
@@ -151,25 +141,24 @@ def dependents(root, paths):
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    uses += absolute(alias.name)
-            elif isinstance(node, ast.ImportFrom) and not node.level:
-                uses += absolute(node.module)
-                for alias in node.names:
-                    uses += absolute(node.module + "." + alias.name)
+                    uses += resolve(alias.name.split("."))
             elif isinstance(node, ast.ImportFrom):
-                # Level N climbs N-1 packages; a top-level module, or a climb above the top
-                # package, has nothing to import from.
-                climb = node.level - 1
-                if climb >= len(package):
-                    continue
-                target = package[:len(package) - climb] + (
-                    node.module.split(".") if node.module else [])
-                uses += found(root_dir, target)
+                if node.level:
+                    # Level N climbs N-1 packages; a top-level module, or a climb above the top
+                    # package, has nothing to import from.
+                    climb = node.level - 1
+                    if climb >= len(package):
+                        continue
+                    target = package[:len(package) - climb]
+                else:
+                    target = []
+                target = target + (node.module.split(".") if node.module else [])
+                uses += resolve(target)
                 for alias in node.names:
-                    uses += found(root_dir, target + [alias.name])
+                    uses += resolve(target + [alias.name])
         for used in uses:
-            if by_name[used] != path:
-                used_by[by_name[used]].add(path)
+            if used != path:
+                used_by[used].add(path)
     closure = {}
     for path in paths:
         seen, todo = {path}, [path]
