@@ -514,6 +514,8 @@ matching-level packet's recorded MLX outputs (never BF16), with these tolerances
     within the run's measured maximum error of the cutoff. `--all` lists each one.
 - The decision agrees with MLX on at least 99% of the 1,379 decisions at each level.
 
+*Amended by [#1727: the v2 reference, confirmed quality bounds and the open Candle format](../amendments/strands-decider-integration/1727-v2-reference-and-bounds.md).*
+
 **The shipping gate.** The Candle artifact's outputs on the same 1,379 decisions, compared
 with the 8-bit MLX reference, whatever the artifact's level.
 

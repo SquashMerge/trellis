@@ -149,10 +149,10 @@ logits.
 | 1. Packet | Unchanged: the v2 requests, byte-identical. |
 | 2. Token IDs | The packet saves none. The reference IDs come from the package's own prompt code, run offline as the development oracle. Identical. |
 | 3. Hidden states | The Rust pooled rows, rounded to BF16, against the packet's 1,564 × 1,536 pooled rows: per-row cosine ≥ 0.999, with the maximum absolute error recorded. Then they go through the reference head, and the drift is reported. |
-| 4. Readout | Still the two-code readout over the BF16-rounded pooled row. With no saved logits, it is checked through the readout probability that each block's first feature carries (its clipped log-odds), from the packet's own pooled rows: within 1e-9. |
+| 4. Readout | Still the two-code readout over the BF16-rounded pooled row. With no saved logits, it is checked through the readout probability that each block's first feature carries, from the packet's own pooled rows: within 1e-9, compared as the decoded probability, not as the stored clipped log-odds. |
 | 5. Head features | The 137 features and the base score per block, from the packet's pooled rows and the readout probabilities: within 1e-9. |
-| 6. Level probabilities | The ordered head on the packet's features, pooled rows and base scores, against the recorded probabilities: within 1e-9 at all three levels, with no changed minimum level. |
-| 7. End to end | Each variant's Candle port against that variant's own recorded outputs, under the per-decision bound above. |
+| 6. Level probabilities | The ordered head on the packet's features, pooled rows and base scores, against the recorded `p_keep` at each of the three levels, as `compare.py` checks it: within 1e-9, with no changed minimum level. |
+| 7. End to end | Each variant's Candle port against that variant's own recorded outputs, with both of the design's stage 7 criteria, scaled to v2: every `p_keep` within 0.05 at all three levels (the per-decision bound above), and, at each level, at least 99% of the 1,564 decisions agreeing, so at least 1,549 (at most 15 flips). The cutoff-flip rule is unchanged. |
 
 The v1 stages that named the readout logits and the `ordinal.npz` level logits no longer
 apply. **Slice 1 (#1729) landed without the readout and head code**, so its plan text for
