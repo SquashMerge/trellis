@@ -1276,7 +1276,6 @@ fn workspace_attempt(
     } else {
         None
     };
-    let tiers = response.mcp_language_tiers()?;
     let compact = args.get("detail").and_then(Value::as_str) != Some("full");
     let frame = Frame {
         id: cx.id,
@@ -1284,7 +1283,7 @@ fn workspace_attempt(
         sampled,
         pin,
         modern: cx.modern,
-        tiers: &tiers,
+        tiers: &Default::default(),
         compact,
     };
     let label = cx
@@ -1343,7 +1342,10 @@ fn workspace_attempt(
                     label,
                     "ready",
                     None,
-                    Some((response.mcp_language_counts()?, tiers.clone())),
+                    Some((
+                        response.mcp_language_counts()?,
+                        response.mcp_language_tiers()?,
+                    )),
                     None,
                     runtime.mcp_watcher_degraded()?,
                 );
@@ -1545,8 +1547,8 @@ fn explore_governance(mut row: Value) -> Value {
 /// rows after `rows` (governance, and a layer's or app's observed users).
 fn check_section(
     meta: &mut Value,
-    payload: Value,
-    (mut rows, at, dependencies, layers): (
+    mut payload: Value,
+    (rows, at, dependencies, layers): (
         Vec<Value>,
         usize,
         Vec<crate::architecture_read::ArchitectureDependency>,
@@ -1571,20 +1573,11 @@ fn check_section(
     if let Some(rules_file) = payload.get("rulesFile") {
         meta["rules"]["rulesFile"] = rules_file.clone();
     }
-    for (field, row) in architecture::check_rows(&payload) {
-        rows.push(tagged(
-            match field {
-                "instances" => "rule_instance",
-                "testOnly" => "rule_test_only",
-                "unassigned" => "rule_unassigned",
-                _ => "rule_external_package",
-            },
-            row,
-        ));
-    }
+    let checker = architecture::take_check_rows(&mut payload);
     Rows::Check {
         rows: project::CheckRows {
             rows,
+            checker,
             at,
             dependencies,
             layers,

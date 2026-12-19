@@ -77,10 +77,11 @@ pub(super) enum Rows {
 }
 
 /// A rules section's rows: governance, then configured dependencies, then observed users
-/// and checker rows. Dependency rows are kept as compact tuples and become JSON only when
-/// a page projects them, since a pair of shared layers yields one row per app pair.
+/// and checker rows. Dependencies stay compact tuples, and checker rows keep their field
+/// tags without an Explore wrapper. Only a page's rows become tagged JSON.
 pub(super) struct CheckRows {
     pub rows: Vec<Value>,
+    pub checker: Vec<(&'static str, Value)>,
     /// The index in `rows` the dependency rows come before.
     pub at: usize,
     pub dependencies: Vec<crate::architecture_read::ArchitectureDependency>,
@@ -91,15 +92,27 @@ pub(super) struct CheckRows {
 
 impl CheckRows {
     pub fn len(&self) -> usize {
-        self.rows.len() + self.dependencies.len()
+        self.rows.len() + self.dependencies.len() + self.checker.len()
     }
 
     pub fn tag(&self, index: usize) -> &str {
+        if let Some(offset) = index.checked_sub(self.rows.len() + self.dependencies.len()) {
+            return Self::check_tag(self.checker[offset].0);
+        }
         match index.checked_sub(self.at) {
             Some(offset) if offset < self.dependencies.len() => "configured_dependency",
             _ => self.rows[self.raw(index)]["type"]
                 .as_str()
                 .unwrap_or_default(),
+        }
+    }
+
+    fn check_tag(field: &str) -> &'static str {
+        match field {
+            "instances" => "rule_instance",
+            "testOnly" => "rule_test_only",
+            "unassigned" => "rule_unassigned",
+            _ => "rule_external_package",
         }
     }
 
@@ -112,6 +125,10 @@ impl CheckRows {
     }
 
     pub fn row(&self, index: usize) -> Value {
+        if let Some(offset) = index.checked_sub(self.rows.len() + self.dependencies.len()) {
+            let (field, row) = &self.checker[offset];
+            return tagged(Self::check_tag(field), row.clone());
+        }
         match index.checked_sub(self.at) {
             Some(offset) if offset < self.dependencies.len() => {
                 let dependency = &self.dependencies[offset];
@@ -914,6 +931,67 @@ mod tests {
     use crate::store::mcp_read::explore_semantic_tests::PublishedFixture;
 
     #[test]
+    fn check_rows_tags_only_the_projected_window_after_composite_rows() {
+        let governance = tagged("governance", json!({"rule":"layering"}));
+        let user = tagged("observed_user", json!({"value":{"semanticSites":0}}));
+        let source = json!({"identity":{"ordinal":0},"name":"source"});
+        let destination = json!({"identity":{"ordinal":1},"name":"destination"});
+        let mut payload = json!({
+            "instances":[{"status":"unknown","rule":"layering"}],
+            "testOnly":[{"status":"conforms","rule":"layering"}],
+            "unassigned":[{"path":"src/unassigned.rs"}],
+            "externalPackages":[{"name":"external"}]
+        });
+        let rows = CheckRows {
+            rows: vec![governance.clone(), user.clone()],
+            checker: architecture::take_check_rows(&mut payload),
+            at: 1,
+            dependencies: vec![crate::architecture_read::ArchitectureDependency {
+                source: 0,
+                destination: 1,
+                source_app: Some(2),
+                destination_app: None,
+            }],
+            layers: vec![source.clone(), destination.clone()],
+            configuration: None,
+        };
+        assert_eq!(rows.len(), 7);
+        assert_eq!(rows.row(0), governance);
+        let window: Vec<_> = (1..5).map(|index| rows.row(index)).collect();
+        assert_eq!(
+            window,
+            [
+                tagged(
+                    "configured_dependency",
+                    json!({"source":source,"destination":destination,
+                        "sourceApp":{"ordinal":2,"configuration":null},"destinationApp":null}),
+                ),
+                user,
+                tagged("rule_instance", rows.checker[0].1.clone()),
+                tagged("rule_test_only", rows.checker[1].1.clone()),
+            ]
+        );
+        let tags: Vec<_> = (0..rows.len()).map(|index| rows.tag(index)).collect();
+        assert_eq!(
+            tags,
+            [
+                "governance",
+                "configured_dependency",
+                "observed_user",
+                "rule_instance",
+                "rule_test_only",
+                "rule_unassigned",
+                "rule_external_package"
+            ]
+        );
+        assert!(
+            rows.checker
+                .iter()
+                .all(|(_, row)| row.get("type").is_none())
+        );
+    }
+
+    #[test]
     #[cfg(feature = "test-support")]
     fn explore_rejects_a_reference_page_when_the_first_proof_cannot_fit() {
         reference_frame_cases(false);
@@ -1383,6 +1461,7 @@ mod tests {
                     rows: CheckRows {
                         at: rows.len(),
                         rows,
+                        checker: Vec::new(),
                         dependencies: Vec::new(),
                         layers: Vec::new(),
                         configuration: None,
