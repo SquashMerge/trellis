@@ -115,25 +115,33 @@ def dependents(root, paths):
     roots = [entry for entry in search if entry != "."]
     planned = {path: python_plan.module_parts(roots, name) or []
                for path, name in relative.items() if name not in names}
-    modules = {}
+    modules, packages = {}, {}
     for path, pieces in planned.items():
         if pieces:
             modules.setdefault(".".join(pieces), []).append(path)
+            if path.name == "__init__.py":
+                packages.setdefault(".".join(pieces), []).append(path)
+
+    def unique(table, pieces):
+        hit = table.get(".".join(pieces), [])
+        return hit if len(hit) == 1 else []
+
+    def parents(pieces):
+        """The parent packages' `__init__.py` files; a plain module `x.py` is no package of
+        `x/...`."""
+        return [hit for k in range(1, len(pieces)) for hit in unique(packages, pieces[:k])]
 
     def resolve(pieces):
         """The module's file, then its parent packages' files; or none."""
-        hit = modules.get(".".join(pieces), [])
-        if len(hit) != 1:
-            return []
-        return hit + [package for k in range(1, len(pieces))
-                      for package in modules.get(".".join(pieces[:k]), [])[:1]]
+        hit = unique(modules, pieces)
+        return hit + parents(pieces) if hit else []
 
     used_by = {path: set() for path in paths}
     for path, name in relative.items():
         pieces = planned.get(path, [])
         package = pieces if Path(name).name == "__init__.py" else pieces[:-1]
         # A module loads its parent packages.
-        uses = [hit for k in range(1, len(pieces)) for hit in resolve(pieces[:k])]
+        uses = parents(pieces)
         try:
             tree = ast.parse(path.read_text())
         except (SyntaxError, UnicodeDecodeError, ValueError):

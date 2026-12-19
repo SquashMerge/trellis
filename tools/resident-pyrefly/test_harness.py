@@ -271,6 +271,27 @@ class EditTests(unittest.TestCase):
                          {root / p for p in ("src/pkg/__init__.py", "src/pkg/a.py", "tools/x.py")})
         self.assertEqual(users[root / "tools/z.py"], {root / "tools/z.py"})
 
+    def test_a_plain_module_is_no_parent_package(self):
+        # Prime2's #1778 corpus: `prime2_pkg.py` beside `prime2_pkg/leaf.py`, with no imports
+        # and no `__init__.py`. The module does not contain the leaf, so the body step must stay
+        # a delta and the probe runs on it.
+        root = Path(tempfile.mkdtemp())
+        (root / "prime2_pkg").mkdir()
+        (root / "prime2_pkg.py").write_text('def f(name):\n    return "a " + name\n')
+        (root / "prime2_pkg/leaf.py").write_text("pass\n")
+        steps = edits.generate(root, 1, 1508)
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0]["expect"], "delta")
+        self.assertNotIn("allowFull", steps[0])
+        self.assertIs(harness.delta_probe_step(steps), steps[0])
+        for path, users in edits.dependents(root, sorted(root.rglob("*.py"))).items():
+            self.assertEqual(users, {path})
+        # A direct import of the plain module still resolves to it.
+        (root / "prime2_pkg/leaf.py").write_text("import prime2_pkg\n")
+        users = edits.dependents(root, sorted(root.rglob("*.py")))
+        self.assertEqual(users[root / "prime2_pkg.py"],
+                         {root / "prime2_pkg.py", root / "prime2_pkg/leaf.py"})
+
     def test_a_module_the_plan_names_by_path_is_never_an_import_target(self):
         # trellisbot's #1778 corpus: `a.py` and `src/a.py` both plan as `a`, so python_plan
         # gives both path-bound `trellis-ambiguous/...` names, and `import a` reaches neither.
