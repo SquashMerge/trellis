@@ -9,6 +9,12 @@ changed, a function's docstring replaced, and a module constant's type changed. 
 line that occurs once in its file. The choice is seeded, so a corpus gives the same steps every
 time.
 
+The driver escalates a delta to a full emission, with the reason `everything affected`, when the
+documents it re-solves cover every document (#1767). A step may then come back full: it carries
+`"allowFull": "everything affected"` when every corpus file depends on the edited one, through
+imports of its planned module name (as the harness's search roots and module names plan it) or
+through parent packages.
+
 usage: edits.py WORKTREE OUT.json COUNT [SEED]
 """
 import ast
@@ -16,6 +22,9 @@ from pathlib import Path
 import json
 import random
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import python_plan  # noqa: E402
 
 KINDS = ("body", "inferred-return", "signature-param", "signature-return", "docstring",
          "module-constant-type")
@@ -91,12 +100,93 @@ def candidates(root, path):
     return found
 
 
+def dependents(root, paths):
+    """Each file's transitive dependents: the files that import it or a submodule of it, or
+    whose module lies in its package, directly or through other files. An import resolves only
+    to the file whose planned module (`python_plan`: its path under the root the harness's
+    search roots put it in) is the imported name, with its parent packages; a module the plan
+    names by path (`--module-names`, ambiguous or not importable) is never a target and has no
+    package. An import that resolves to no corpus file, or a relative one with no package to
+    start from, adds no dependency."""
+    relative = {path: str(path.relative_to(root)) for path in paths}
+    pyproject = root / "pyproject.toml"
+    search, names = python_plan.plan(sorted(relative.values()),
+                                     pyproject.read_bytes() if pyproject.is_file() else None)
+    roots = [entry for entry in search if entry != "."]
+    planned = {path: python_plan.module_parts(roots, name) or []
+               for path, name in relative.items() if name not in names}
+    modules, packages = {}, {}
+    for path, pieces in planned.items():
+        if pieces:
+            modules.setdefault(".".join(pieces), []).append(path)
+            if path.name == "__init__.py":
+                packages.setdefault(".".join(pieces), []).append(path)
+
+    def unique(table, pieces):
+        hit = table.get(".".join(pieces), [])
+        return hit if len(hit) == 1 else []
+
+    def parents(pieces):
+        """The parent packages' `__init__.py` files; a plain module `x.py` is no package of
+        `x/...`."""
+        return [hit for k in range(1, len(pieces)) for hit in unique(packages, pieces[:k])]
+
+    def resolve(pieces):
+        """The module's file, then its parent packages' files; or none."""
+        hit = unique(modules, pieces)
+        return hit + parents(pieces) if hit else []
+
+    used_by = {path: set() for path in paths}
+    for path, name in relative.items():
+        pieces = planned.get(path, [])
+        package = pieces if Path(name).name == "__init__.py" else pieces[:-1]
+        # A module loads its parent packages.
+        uses = parents(pieces)
+        try:
+            tree = ast.parse(path.read_text())
+        except (SyntaxError, UnicodeDecodeError, ValueError):
+            tree = ast.Module(body=[], type_ignores=[])
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    uses += resolve(alias.name.split("."))
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    # Level N climbs N-1 packages; a top-level module, or a climb above the top
+                    # package, has nothing to import from.
+                    climb = node.level - 1
+                    if climb >= len(package):
+                        continue
+                    target = package[:len(package) - climb]
+                else:
+                    target = []
+                target = target + (node.module.split(".") if node.module else [])
+                uses += resolve(target)
+                for alias in node.names:
+                    uses += resolve(target + [alias.name])
+        for used in uses:
+            if used != path:
+                used_by[used].add(path)
+    closure = {}
+    for path in paths:
+        seen, todo = {path}, [path]
+        while todo:
+            for user in used_by[todo.pop()] - seen:
+                seen.add(user)
+                todo.append(user)
+        closure[path] = seen
+    return closure
+
+
 def generate(root, count, seed):
     root = Path(root)
     pool = {kind: [] for kind in KINDS}
-    for path in sorted(root.rglob("*.py")):
+    paths = sorted(root.rglob("*.py"))
+    for path in paths:
         for kind, found in candidates(root, path).items():
             pool[kind].extend(found)
+    affects_all = {str(path.relative_to(root)) for path, users in dependents(root, paths).items()
+                   if len(users) == len(paths)}
     rng = random.Random(seed)
     steps, used = [], set()
     # Round-robin over the kinds, so every kind the corpus has is represented.
@@ -110,6 +200,8 @@ def generate(root, count, seed):
             used.add(chosen["where"])
             chosen["id"] = "{0}-{1}".format(len(steps) + 1, kind)
             chosen["expect"] = "delta"
+            if set(chosen["replace"]) <= affects_all:
+                chosen["allowFull"] = "everything affected"
             steps.append(chosen)
         pool = {kind: [s for s in found if s["where"] not in used] for kind, found in pool.items()}
     return steps
