@@ -1,9 +1,9 @@
 # Amendment (#1727): the v2 reference, confirmed quality bounds and the open Candle format
 
 - **Issue:** [#1727](https://github.com/SquashMerge/trellis/issues/1727)
-- **Owner ruling:** 2026-12-18, relayed by the supervisor: the decider was retrained and a v2 package replaces v1; the quality bounds are confirmed; both v2 variants go on Hugging Face once they run under Candle and pass the shipping gate.
+- **Owner ruling:** 2026-12-18, relayed by the supervisor: the decider was retrained and a v2 package replaces v1; the quality bounds are confirmed; the per-decision bound measures port fidelity, each Candle model against its own MLX outputs, while accuracy, Brier and ranking are judged against the v2 4/8 baseline; both v2 variants go on Hugging Face once they run under Candle and pass the shipping gate; the format and memory choice waits for a benchmark of (a) and (b).
 - **Date:** 2026-12-18
-- **Ratification:** Ratified by the owner on 2026-12-18 for three points only: the quality bounds, the v2 4/8 baseline as the reference, and publishing both v2 variants to Hugging Face. Everything else here is proposed: the Candle weight format is open until the slice 2 spike decides it, and the compact default is a candidate (see [Open questions](#open-questions))
+- **Ratification:** Ratified by the owner on 2026-12-18 for four points only: the quality bounds, how the per-decision bound applies (each model against its own MLX outputs), the v2 4/8 baseline as the reference, and publishing both v2 variants to Hugging Face. Everything else here is proposed: the Candle weight format and the memory target are open until the owner decides on a benchmark of (a) and (b), and the compact default is a candidate (see [Open questions](#open-questions))
 - **Amends:** [Slice 0 is delivered](../../design/strands-decider-integration.md#slice-0-is-delivered-2026-12-16), [Later owner rulings](../../design/strands-decider-integration.md#later-owner-rulings-format-install-and-hosting-2026-12-16-and-2026-12-17), [What the bundle is](../../design/strands-decider-integration.md#what-the-bundle-is), [Its contract](../../design/strands-decider-integration.md#its-contract), [Measured behaviour](../../design/strands-decider-integration.md#measured-behaviour), [Can the decider run the same way?](../../design/strands-decider-integration.md#can-the-decider-run-the-same-way), [Expected cost](../../design/strands-decider-integration.md#expected-cost), [Parity gate](../../design/strands-decider-integration.md#parity-gate), [Quality bounds](../../design/strands-decider-integration.md#quality-bounds), [Accuracy with Trellis's facts](../../design/strands-decider-integration.md#accuracy-with-trelliss-facts), [The quantization level](../../design/strands-decider-integration.md#the-quantization-level-a-measured-parameter), [Hosting](../../design/strands-decider-integration.md#hosting), [Staged implementation plan](../../design/strands-decider-integration.md#staged-implementation-plan)
 
 This amends the design note for the Strands decider. It supersedes the note's v1 numbers,
@@ -64,10 +64,10 @@ benchmark:
 | Whole-goal p95 | 444 ms | |
 | On disk / peak memory | about 2.5 GiB / 4.38 GiB | |
 
-It meets the accuracy, Brier and ranking bounds against the baseline. It does **not** meet
-the per-decision bound against the baseline's probabilities: its largest difference is
-0.237, 216 of the 1,564 decisions differ by more than 0.05 at some level, and 72 minimum
-levels differ. How that bound applies to compact is an open question below.
+It meets the accuracy, Brier and ranking bounds against the baseline. Its probabilities
+are not within 0.05 of the baseline's (the largest difference is 0.237, and 72 minimum
+levels differ), and they need not be: the per-decision bound measures port fidelity, so
+compact's Candle port is held to compact's own MLX outputs (see the bounds below).
 
 **Sizes.** As packaged, compact is about 2.5 GiB on disk and under 4.5 GiB resident at
 peak. The baseline is about 3.3 GiB on disk and 6.5 GiB at peak. These are the MLX
@@ -86,10 +86,15 @@ measured against the v2 4/8 baseline:
 - the maximum per-decision probability difference, at all three levels, no more than 0.05,
   with every changed minimum level listed.
 
-Accuracy, Brier and ranking stay one-sided, so doing better always passes. The shipping
-gate judges each published variant against the baseline with these bounds; the conversion
-check compares a variant's Candle port with that same variant's recorded MLX outputs in the
-private v2 parity packet. The 4-bit selection gate is replaced: the bundle's author has
+Accuracy, Brier and ranking stay one-sided, so doing better always passes. They judge each
+published variant's Candle outputs against the v2 4/8 baseline.
+
+**The per-decision bound measures port fidelity (owner ruling, 2026-12-18).** The 0.05
+bound compares each Candle model with **its own** recorded MLX outputs in the private v2
+parity packet: the baseline's port with the baseline, and compact's port with compact. It
+is never applied between the two variants. So the shipping gate for a variant is the
+per-decision bound against its own MLX model, plus accuracy, Brier and ranking against the
+baseline. The 4-bit selection gate is replaced: the bundle's author has
 already measured both v2 variants, so the question is no longer whether a 4-bit level is
 tried, but which variants pass.
 
@@ -147,9 +152,11 @@ three candidate paths:
   quantization from the reference, so it must pass the shipping gate independently, as the
   note already requires.
 
-The slice 2 spike measures each path (exact unpacking, memory from the tensor shapes,
-Candle's kernel inventory and how far GGUF types can mirror the layout) and recommends one.
-The owner decides. Until then, Q8_0 is no longer the fixed product format, and the note's
+The slice 2 spike found that no GGUF type holds 6- or 8-bit affine weights, so (c) can only
+be a requantization. The owner asked (2026-12-18) for an end-to-end benchmark of (a) and of
+a narrow form of (b), which keeps the weights packed and unpacks each layer into reused f16
+scratch just before it runs, on both variants: load time, peak resident memory, latency,
+port fidelity and quality. The owner decides the format and the memory target from it. Until then, Q8_0 is no longer the fixed product format, and the note's
 "a custom kernel is not proposed" no longer holds.
 
 ## Hosting: both variants
@@ -164,12 +171,6 @@ variant's model card states its own measured results.
 
 These need an owner decision; nothing here ratifies them.
 
-1. **The Candle format:** (a), (b) or (c), after the slice 2 spike.
-2. **The per-decision bound for compact.** As written, the shipping gate holds every
-   published variant to within 0.05 of the baseline's probabilities, which compact's own MLX
-   model already exceeds (0.237). The proposal: apply the per-decision bound to each
-   variant's Candle port against that variant's own MLX outputs, and the accuracy, Brier
-   and ranking bounds against the baseline. Without such a ruling, compact cannot pass the
-   shipping gate and cannot be the default.
-3. **The default variant.** Compact, as the candidate, once 2 is settled and its Candle form
-   passes.
+1. **The Candle format and the memory target:** the owner decides after a benchmark of
+   (a) and a narrow form of (b), a per-layer dequant kernel, on both variants.
+2. **The default variant.** Compact, as the candidate, once its Candle form passes.
