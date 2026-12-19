@@ -1632,6 +1632,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 &arguments,
                 id,
                 modern,
+                workspace.tool_set,
                 envelope,
                 sampled_catching_up,
                 pending_coverage,
@@ -1681,6 +1682,7 @@ fn finish_envelope(
     arguments: &Option<serde_json::Value>,
     id: &serde_json::Value,
     modern: bool,
+    tool_set: catalog::ToolSet,
     mut envelope: serde_json::Value,
     sampled_catching_up: bool,
     pending_coverage: PendingCoverage<'_>,
@@ -1716,7 +1718,11 @@ fn finish_envelope(
         // Tools page their arrays into the response cap; the prompt never pages.
         let paging = architecture::is_tool(name)
             .then(|| architecture::Paging::from_arguments(name, arguments.as_ref()));
-        architecture::capped(id, name, envelope, paging, modern)
+        if name == architecture::PROMPT_NAME {
+            architecture::capped_prompt(id, envelope, modern, tool_set)
+        } else {
+            architecture::capped(id, name, envelope, paging, modern)
+        }
     } else {
         tools::result(name, envelope, modern)
     }
@@ -2316,7 +2322,7 @@ impl<W: std::io::Write> Connection<W> {
             #[cfg(feature = "test-support")]
             waiting_hook: workspace.hooks.settle_waiting.clone(),
         };
-        let session = session::Session::new();
+        let session = session::Session::new().with_tool_set(workspace.tool_set);
         let admission = workspace.call_admission();
         let admission_wake =
             std::task::Waker::from(std::sync::Arc::new(AdmissionWake(sender.clone())));
@@ -3081,7 +3087,7 @@ impl<W: std::io::Write> Connection<W> {
                         session::Action::Discover => catalog::discover(),
                         session::Action::Initialize => catalog::initialize(),
                         session::Action::PromptList => architecture::list(modern),
-                        session::Action::EventsList => events::list(),
+                        session::Action::EventsList => events::list_for(self.workspace.tool_set),
                         session::Action::Skills(method) => skills::answer(method),
                         _ => catalog::list(
                             modern,

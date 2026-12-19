@@ -171,6 +171,9 @@ enum EventsCommand {
 }
 #[derive(Args)]
 struct EventsPendingArgs {
+    /// Select guidance for this poll only; omitted, keep classic guidance.
+    #[arg(long, value_enum)]
+    tools: Option<trellis::mcp::catalog::ToolSet>,
     /// The client's session ID, such as Claude Code's `session_id`: 1 to 128 bytes of
     /// printable ASCII.
     #[arg(

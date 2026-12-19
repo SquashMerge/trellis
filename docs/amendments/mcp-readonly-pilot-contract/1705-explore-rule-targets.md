@@ -62,6 +62,8 @@ An Explore connection lists only `trellis_explore`, so Explore no longer points 
   instance:{target,destination?},limit,workspace?,expectedBasis?}}`. Its fields are the
   ones the `trellis_rules_explain` hint would have carried, under the same conditions.
   An explained row has no `nextCall`.
+
+  *Proposed amendment [#1744: profile-safe hints and guidance](1744-explore-profile-text.md#rule-hints).*
 - **Governance limitations.** A `governance` row keeps the `trellis_rules_for`
   limitations, except where they defer to `trellis_rules_check`. There they defer to
   Explore targets: an unknown app is reported by a rule, layer or app target, and
