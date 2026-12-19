@@ -81,6 +81,10 @@ const NON_NATIVE_SOURCE_PARSERS: &[(&str, &str)] = &[
     ("src/behavior_python.rs", "read-time sequence views"),
     ("src/behavior_rust.rs", "read-time sequence views"),
     (
+        "src/decider/segment.rs",
+        "the decider's packet builder: read-time model input, never native facts",
+    ),
+    (
         "src/dependency_rust_symbols.rs",
         "dependency source browsing, outside the workspace index",
     ),
@@ -377,11 +381,12 @@ fn an_unlisted_grammar_dependency_fails_the_build() {
     let (manifest, lock) = (cargo_toml(), cargo_lock());
     let anchor = "tree-sitter-typescript = \"0.23\"\n";
     let with = |dependency: &str| manifest.replacen(anchor, &format!("{anchor}{dependency}\n"), 1);
-    // Named as a grammar, directly or through a renamed package.
+    // Named as a grammar, directly or through a renamed package. The names are made up,
+    // so no real manifest entry collides with them.
     for dependency in [
-        "tree-sitter-go = \"0.23\"",
-        "go = { version = \"0.23\", package = \"brokk-tree-sitter-go\" }",
-        "tree_sitter_go = \"0.23\"",
+        "tree-sitter-nonexistent-for-test = \"0.23\"",
+        "nonexistent = { version = \"0.23\", package = \"brokk-tree-sitter-nonexistent\" }",
+        "tree_sitter_nonexistent_for_test = \"0.23\"",
     ] {
         let name = dependency.split(' ').next().unwrap();
         assert_eq!(

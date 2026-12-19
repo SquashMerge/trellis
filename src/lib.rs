@@ -24,6 +24,7 @@ pub mod class_diagram;
 mod class_read;
 pub mod classes;
 pub mod daemon;
+pub mod decider;
 pub mod dependencies;
 pub mod dependency_links;
 mod dependency_rust;
