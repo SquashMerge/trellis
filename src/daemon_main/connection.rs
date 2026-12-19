@@ -367,7 +367,7 @@ fn cli_api_result(
 }
 
 /// `trellis events pending` (#1463): one poll of a client prompt hook's session. The payload
-/// is closed: `{session, workspace}`. The checkout is resolved read-only, as an MCP event
+/// is closed: `{session, workspace, toolSet?}`. The checkout is resolved read-only, as an MCP event
 /// stream resolves it: no marker, attachment, activation or Git. The reply lists the pending
 /// events as fixed sentences, now delivered, and `ready`: whether every one of the session's
 /// subscriptions has a baseline (adopted at registration when its kind was already observed,
@@ -383,9 +383,17 @@ fn events_pending_result(
         .filter(|payload| {
             payload
                 .keys()
-                .all(|key| key == "session" || key == "workspace")
+                .all(|key| matches!(key.as_str(), "session" | "workspace" | "toolSet"))
         })
-        .context("invalid_request: events_pending takes only session and workspace")?;
+        .context(
+            "invalid_request: events_pending takes only session, workspace and optional toolSet",
+        )?;
+    let tool_set = payload
+        .get("toolSet")
+        .map(|value| serde_json::from_value::<mcp::catalog::ToolSet>(value.clone()))
+        .transpose()
+        .map_err(|_| anyhow::anyhow!("invalid_request: toolSet must be default, all or explore"))?
+        .unwrap_or_default();
     let session = payload
         .get("session")
         .and_then(serde_json::Value::as_str)
@@ -404,7 +412,7 @@ fn events_pending_result(
             .hook_events_pending(session, &identity)
     });
     Ok(serde_json::json!({
-        "events": mcp::event_prompt::render(&poll.events),
+        "events": mcp::event_prompt::render_for(&poll.events, tool_set),
         "registered": poll.registered,
         "ready": poll.ready,
     }))

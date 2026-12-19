@@ -64,6 +64,8 @@ static SKILLS: [Skill; 4] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     List,
+    /// Explore has no skills, including direct URI access.
+    ListEmpty,
     /// A skill, by its index.
     Get(usize),
     /// A skill file, by skill and file index.
@@ -130,6 +132,7 @@ fn entry(skill: &Skill) -> Value {
 pub fn answer(method: Method) -> Value {
     let mut result = match method {
         Method::List => json!({"skills":SKILLS.iter().map(entry).collect::<Vec<_>>()}),
+        Method::ListEmpty => json!({"skills":[]}),
         Method::Get(index) => json!({"skill":entry(&SKILLS[index])}),
         Method::Read(index, file) => {
             let skill = &SKILLS[index];
