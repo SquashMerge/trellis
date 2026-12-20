@@ -42,6 +42,11 @@ Waiting jobs queue first in, first out, so later medium jobs can't starve a larg
 one. A large job at the head of the queue keeps the slot it gets while it waits
 for the other.
 
+A medium job can name an exclusivity class in `MIMIR_HEAVY_EXCLUSIVE_CLASS`
+(lowercase letters, digits and `-`, up to 32 characters). Medium jobs with the
+same class don't share the main slots: the later one waits, and other medium jobs
+may pass it in the queue meanwhile. Large and small jobs ignore the class.
+
 **Verify runs at the medium tier.** A caller that sets `MIMIR_HEAVY_TIER` keeps
 its choice, so `MIMIR_HEAVY_TIER=large ./tools/verify` runs verify alone, for
 example when the run's timing matters.
@@ -67,17 +72,19 @@ security boundary.
 
 `heavy_run.sh` and `heavy_run.py` are copies of `scripts/heavy_run.sh` and
 `scripts/heavy_run.py` from the public SquashMerge/mimir repository at commit
-`a6fd32a70` (tag `v1.0.0rc33`: main and small slot counts, the medium cargo-jobs
-cap, large fencing the small lane, the dead-owner ticket break and owner labels,
-mimir #475, #477, #478, #479 and #484). `heavy_run.sh` is unmodified.
+`1d083d2e2` (tag `v1.0.0rc37`). Since rc33 it adds exclusivity classes for medium
+jobs (`MIMIR_HEAVY_EXCLUSIVE_CLASS`, mimir #503) and an optional host-memory gate
+on small-tier admission (`MIMIR_HEAVY_SMALL_MIN_FREE_GIB`, off by default, mimir
+#496), and passes the class through the Worklink relay. `heavy_run.sh` is
+unmodified.
 `heavy_run.py` has one Trellis change: when `MIMIR_HEAVY_LOCK_HELD` is non-empty,
 `run()` runs the command directly, as `heavy_run.sh` does. Every participant must
 run the same protocol, so don't change it here: change it in mimir, copy the new
 files over and keep that one change. The SHA-256 hashes of the mimir files:
 
 ```
-ba239fc3774988c9b62169da3ba6ff70262ad5763021096ed56e7f228da8e582  heavy_run.sh
-b880e9fab8e4ba3db4f808007af8875a66b7811e637d710ea014dfff5dd8ee3a  heavy_run.py
+7102a30402ec9651d222f73ccdfea2a39140d6a37a53d0722230c2064b578e6e  heavy_run.sh
+aa59edac0db7f8ca7ee11e51e260b81bf70067620b50132c1041ee22bbb9af8a  heavy_run.py
 ```
 
 `heavy_run.sh` runs the `heavy_run.py` beside it, so the copies need no path
