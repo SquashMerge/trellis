@@ -3,7 +3,7 @@
 - **Issue:** [#1793](https://github.com/SquashMerge/trellis/issues/1793)
 - **Owner ruling:** no new ruling. It restores the guarantee in [#1684's ruling](1684-producer-references-in-native-gaps.md#reference-coverage) that `referenceCoverage.gapDocuments` counts every document still uncovered, under the owner's direction that completeness reports be sound. The defect was found in Prime's review of the [#1789](https://github.com/SquashMerge/trellis/issues/1789) design ([#1791](https://github.com/SquashMerge/trellis/pull/1791)).
 - **Date:** 2026-12-19
-- **Ratification:** Proposed — supervisor ratification
+- **Ratification:** Ratified by the supervisor on 2026-12-20 under the owner's amendment-ratification delegation (2026-11-08). It implements the owner's 2026-12-19 sound-only ruling for completeness, and Prime cleared the source at 9b8e6333.
 - **Amends:** [#1684 reference coverage](1684-producer-references-in-native-gaps.md#reference-coverage), [#1690 design C5](../../design/1690-producer-callness-and-reference-paging.md#c5-call-coverage-needs-a-positive-proof)
 
 ## Rust gaps earn no reference credit
