@@ -103,6 +103,8 @@ or a run of whole tokens, so it starts at a token.
     checks the answer's deadline at each lookup and merge.
     Past any bound, and for a computed path (`concat!(env!("OUT_DIR"), …)`), a path with
     `..`, outside the checkout or not captured, the `include!` is a gap.
+
+  *Amended by [#1802: include-capable gaps and a direct leading `..`](1802-include-signals.md): an `include!` inside another macro's tokens or a `macro_rules!` body, the word `include` handed to a macro, a macro named `include` that is not the built-in, `$m!`, and every rename of `include` anywhere in the revision hold any name; a direct literal's leading `..` is followed to a searched document.*
 - **`${concat(…)}` and `concat_idents!`** (both unstable) build identifiers from literals and
   other tokens. A document whose opaque regions use either keeps every literal in all its
   regions as code.

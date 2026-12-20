@@ -2737,3 +2737,272 @@ fn an_invisible_separator_does_not_hide_a_binding_word() {
         );
     }
 }
+
+/// The paths and lines of an answer's sampled gaps.
+fn gap_places(completeness: &Value) -> Vec<(String, u64)> {
+    completeness["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|gap| {
+            (
+                gap["path"].as_str().unwrap().to_owned(),
+                gap["line"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// #1802, Prime's compiled controls: each loads source this reader never captured or
+/// searched, through a construct that spells neither the target nor a literal, so each is a
+/// gap at the construct and the answer is never `complete`.
+#[test]
+fn include_capable_constructs_are_gaps() {
+    for (name, files, place) in [
+        (
+            "include handed to a macro, invoked through a metavariable",
+            vec![
+                (
+                    "src/macros.rs",
+                    "macro_rules! invoke { ($m:ident) => { $m!(stringify!(piece)) }; }\npub fn helper() {}\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "#[macro_use]\nmod macros;\npub fn target() {}\npub fn caller() { invoke!(include) }\n",
+                ),
+                ("src/piece", "target()\n"),
+            ],
+            vec![("src/lib.rs", 4), ("src/macros.rs", 1)],
+        ),
+        (
+            "a computed OUT_DIR path climbing back into the checkout",
+            vec![
+                (
+                    "src/lib.rs",
+                    "pub fn target() {}\npub fn caller() { let _ = include!(concat!(env!(\"OUT_DIR\"), \"/../../../../../src/piece.inc\")); }\n",
+                ),
+                ("src/piece.inc", "target()\n"),
+            ],
+            vec![("src/lib.rs", 2)],
+        ),
+        (
+            "a plain OUT_DIR path, whose output may be a symlink into the checkout",
+            vec![(
+                "src/lib.rs",
+                "pub fn target() {}\npub fn caller() { let _ = include!(concat!(env!(\"OUT_DIR\"), \"/piece.inc\")); }\n",
+            )],
+            vec![("src/lib.rs", 2)],
+        ),
+        (
+            "a nested macro-emitted module",
+            vec![
+                (
+                    "src/lib.rs",
+                    "macro_rules! nest { () => { mod outer { mod hidden; } }; }\nnest!();\npub fn target() {}\n",
+                ),
+                ("src/hidden.rs", "pub fn quiet() {}\n"),
+            ],
+            vec![("src/lib.rs", 1)],
+        ),
+        (
+            "a macro-relative include, read from the definition's directory",
+            vec![
+                (
+                    "src/defs/relay.rs",
+                    "macro_rules! relay { () => { include!(\"piece.rs\") }; }\npub fn helper() {}\n",
+                ),
+                ("src/defs/piece.rs", "pub fn quiet() -> i32 { 2 }\n"),
+                (
+                    "src/lib.rs",
+                    "#[macro_use]\nmod defs;\npub fn target() -> i32 { 1 }\npub fn caller() -> i32 { relay!() }\n",
+                ),
+            ],
+            vec![("src/defs/relay.rs", 1)],
+        ),
+        (
+            "a renamed include in another document",
+            vec![
+                (
+                    "src/facade.rs",
+                    "pub use std::include as inc;\npub fn f() {}\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "mod facade;\npub fn target() {}\npub fn caller() { let _ = facade::inc!(stringify!(piece)); }\n",
+                ),
+                ("src/piece", "target()\n"),
+            ],
+            vec![("src/facade.rs", 1)],
+        ),
+    ] {
+        let fixture = PublishedFixture::new(&files, &[]);
+        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["status"], "partial", "{name}: {page}");
+        let gaps = gap_places(completeness);
+        for (path, line) in place {
+            assert!(
+                gaps.contains(&(path.to_owned(), line)),
+                "{name}: {path}:{line} in {page}"
+            );
+        }
+        assert_eq!(page["partial"], true, "{name}: {page}");
+    }
+}
+
+/// #1802: a rename of `include` counts wherever it is written, even in a complete document
+/// the answer does not search: here a caller graph whose `app` leaves the facade out.
+#[test]
+fn an_include_rename_outside_the_searched_documents_still_counts() {
+    let fixture = PublishedFixture::new(
+        &[
+            ("defs/target.rs", "fn Target() {}\n"),
+            ("src/a.rs", "fn A() { Target(); }\n"),
+            (
+                "other/facade.rs",
+                "pub use std::include as inc;\npub fn f() {}\n",
+            ),
+        ],
+        &[("src/a.rs", "defs/target.rs")],
+    );
+    let app = ["defs/target.rs", "src/a.rs"];
+    let page = graph_page_in(&fixture, ("defs/target.rs", "Target"), true, Some(&app));
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(
+        completeness["gaps"],
+        json!([{"path":"other/facade.rs","line":1}]),
+        "{page}"
+    );
+    assert_eq!(completeness["status"], "partial", "{page}");
+    // Without the rename, the same graph is complete.
+    let fixture = PublishedFixture::new(
+        &[
+            ("defs/target.rs", "fn Target() {}\n"),
+            ("src/a.rs", "fn A() { Target(); }\n"),
+            ("other/facade.rs", "pub use std::include;\npub fn f() {}\n"),
+        ],
+        &[("src/a.rs", "defs/target.rs")],
+    );
+    let page = graph_page_in(&fixture, ("defs/target.rs", "Target"), true, Some(&app));
+    assert_eq!(page["data"]["completeness"]["status"], "complete", "{page}");
+}
+
+/// #1802: a Rust document admitted without its text could hold a rename of `include`, so a
+/// Rust name's scope read visits it and every other blocker of the revision, kept or not.
+#[test]
+fn every_blocker_of_the_revision_is_visited() {
+    let (_state, _workspace, store, pin) = native_store(
+        &[
+            ("defs/target.rs", b"fn Target() {}\n"),
+            ("src/a.rs", b"fn A() { Target(); }\n"),
+            ("src/big.rs", &[b'/'; 200]),
+            (
+                "src/facade.rs",
+                b"pub use std::include as inc;\npub fn f() {}\n",
+            ),
+            ("src/plain.rs", b"pub use std::include;\npub fn g() {}\n"),
+        ],
+        Some(100),
+        &[],
+    );
+    let read = store.evidence_response().unwrap();
+    let selected = read.selected(Some(pin)).unwrap();
+    for (blockers, expected) in [
+        (true, vec![("src/big.rs", 1), ("src/facade.rs", 1)]),
+        (false, vec![]),
+    ] {
+        let mut unmeasured = crate::store::unmeasured::Unmeasured::default();
+        read.mcp_scope_each(
+            &selected,
+            &|_: &crate::native_records::DocumentKey| false,
+            true,
+            blockers,
+            &mut || Ok(()),
+            &mut |_, document| {
+                read.mcp_probe_unmeasured(
+                    document,
+                    crate::store::unmeasured::Probe::Name("Target"),
+                    &mut unmeasured,
+                )
+            },
+        )
+        .unwrap();
+        let places: Vec<_> = unmeasured
+            .samples
+            .iter()
+            .map(|place| (place.path.as_str(), place.line))
+            .collect();
+        assert_eq!(places, expected, "{blockers}");
+    }
+}
+
+/// #1802: a direct `include!` whose leading `..` steps out of a captured document's real
+/// directory is followed to a document the answer searches, and is a gap otherwise.
+#[test]
+fn a_direct_leading_parent_include_is_followed_to_a_searched_document() {
+    let tests = "pub fn t() -> i32 { let _ = include!(\"../inputs.rs\"); 0 }\n";
+    for (tests, inputs, gaps) in [
+        (tests, "pub fn helper() -> i32 { 2 }\n", json!([])),
+        (
+            tests,
+            "pub fn helper() -> i32 { target() }\n",
+            json!([{"path":"src/sub/tests.rs","line":1}]),
+        ),
+        (
+            "pub fn t() -> i32 { let _ = include!(\"../../../inputs.rs\"); 0 }\n",
+            "pub fn helper() -> i32 { 2 }\n",
+            json!([{"path":"src/sub/tests.rs","line":1}]),
+        ),
+        (
+            "pub fn t() -> i32 { let _ = vec![include!(\"../inputs.rs\")]; 0 }\n",
+            "pub fn helper() -> i32 { 2 }\n",
+            json!([{"path":"src/sub/tests.rs","line":1}]),
+        ),
+    ] {
+        let fixture = PublishedFixture::new(
+            &[
+                ("src/lib.rs", "pub fn target() -> i32 { 1 }\n"),
+                ("src/sub/tests.rs", tests),
+                ("src/inputs.rs", inputs),
+            ],
+            &[],
+        );
+        let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["gaps"], gaps, "{tests} {inputs} {page}");
+    }
+    // A caller graph whose `app` leaves the target out does not search it, so the include is
+    // a gap there.
+    let fixture = PublishedFixture::new(
+        &[
+            ("defs/target.rs", "fn Target() {}\n"),
+            ("src/a.rs", "fn A() { Target(); }\n"),
+            ("src/sub/tests.rs", tests),
+            ("src/inputs.rs", "pub fn helper() -> i32 { 2 }\n"),
+        ],
+        &[("src/a.rs", "defs/target.rs")],
+    );
+    let page = graph_page_in(
+        &fixture,
+        ("defs/target.rs", "Target"),
+        true,
+        Some(&["defs/target.rs", "src/a.rs", "src/sub/tests.rs"]),
+    );
+    assert_eq!(
+        page["data"]["completeness"]["gaps"],
+        json!([{"path":"src/sub/tests.rs","line":1}]),
+        "{page}"
+    );
+    let page = graph_page_in(
+        &fixture,
+        ("defs/target.rs", "Target"),
+        true,
+        Some(&[
+            "defs/target.rs",
+            "src/a.rs",
+            "src/sub/tests.rs",
+            "src/inputs.rs",
+        ]),
+    );
+    assert_eq!(page["data"]["completeness"]["status"], "complete", "{page}");
+}

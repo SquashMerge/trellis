@@ -30,6 +30,7 @@ fn probe(document: &str, gap: &str, probe: Probe<'_>) -> Option<usize> {
             "src/lib.rs",
             &identity(document),
         ),
+        any_at: None,
     };
     regions.first(probe).map(|at| at - start)
 }
