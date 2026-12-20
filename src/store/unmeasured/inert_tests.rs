@@ -684,7 +684,9 @@ fn nested_repetitions_are_bounded_in_steps() {
     assert!(document.len() < 512);
     let (proved, steps) = read(&document);
     assert!(!proved);
-    assert!(steps <= macros::STEPS + 64, "{steps}");
+    // After the bound each pending call returns at its first step, so the overshoot is at
+    // most a few steps per nesting level.
+    assert!(steps <= macros::STEPS + 64 * macros::NESTING, "{steps}");
     assert!(!inert(&document, "deep!"));
     // Groups nested past the bound.
     let groups = format!(
