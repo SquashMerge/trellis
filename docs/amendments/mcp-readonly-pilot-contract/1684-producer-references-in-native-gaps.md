@@ -84,6 +84,7 @@ different region. A located skip blocks intersected regions. Unlocated applicabl
 skips, document-wide reference blockers, unsupported applicable or partial/missing
 producer input, caps, exclusions and stale or pending basis block document credit.
 Inherited input needs authenticated selected-base and destination proof.
+*Amended by [#1793: a Rust native gap earns no reference credit until a versioned driver and reader prove in-region use accounting](1793-no-rust-gap-reference-credit.md).*
 
 Grouped and single-version reads use the same actual `reference` inventory, not
 `callee`, and subtract only matching proof. For gaps that remain, apply #1674's

@@ -88,7 +88,8 @@ async fn producer_reference_sidecars_keep_native_call_counts_and_graph_depth() {
                     references["provenance"][0]["derivedFrom"]["recordKind"],
                     "occurrence"
                 );
-                assert_eq!(data["referenceCoverage"]["gapDocuments"], 0);
+                // The reference sits in a Rust gap, which earns no reference credit (#1793).
+                assert_eq!(data["referenceCoverage"]["gapDocuments"], 1);
                 if native == "edges" {
                     assert_eq!(references["items"][0]["subjectSyntaxId"], *root);
                     args["depth"] = json!(0);
@@ -187,7 +188,20 @@ async fn graph_sidecars_count_only_retained_expanded_subjects() {
                 assert!(retained.contains(branches["src/b02.rs"].as_str()));
                 let reference_count = retained.len() + if scoped { 0 } else { 2 };
                 assert_eq!(sample["total"], reference_count);
-                assert_eq!(data["referenceCoverage"]["gapDocuments"], retained.len());
+                // #1793: Rust gaps earn no reference credit, so the control documents whose
+                // gaps name the retained `b02` branch count for a caller graph too: both
+                // unscoped, and only `src/scope_test.rs` inside the `main` app, which
+                // `outside/control.rs` is not part of.
+                let controls = match (direction, scoped) {
+                    ("callers", false) => 2,
+                    ("callers", true) => 1,
+                    _ => 0,
+                };
+                assert_eq!(
+                    data["referenceCoverage"]["gapDocuments"],
+                    retained.len() + controls,
+                    "{direction}, compact={compact}, scoped={scoped}"
+                );
                 let items = sample["items"].as_array().unwrap();
                 assert!(
                     !items.is_empty(),
@@ -236,21 +250,12 @@ async fn producer_coverage_and_scope_use_the_selected_capture_settlement() {
         let mut session = checkout.session(ToolSet::Default);
         let mut summaries = Vec::new();
         let mut call_completeness = Vec::new();
+        // Every gap here is a Rust gap, which earns no reference credit (#1793): reference
+        // coverage is the native one however the capture settled, while the rows still
+        // follow the settlement.
         for (name, root, native_key, uncovered, reference_count) in [
-            (
-                "trellis_incoming_calls",
-                &target,
-                "callers",
-                if publish { usize::from(mixed) } else { 3 },
-                2,
-            ),
-            (
-                "trellis_outgoing_calls",
-                &caller,
-                "calls",
-                usize::from(!publish),
-                1,
-            ),
+            ("trellis_incoming_calls", &target, "callers", 3, 2),
+            ("trellis_outgoing_calls", &caller, "calls", 1, 1),
         ] {
             let reply = session.request(
                 "tools/call",
