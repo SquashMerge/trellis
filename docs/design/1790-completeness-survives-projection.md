@@ -35,10 +35,20 @@ This note:
 2. works out from the benchmark what agents actually project;
 3. proposes one compact status, carried where those projections keep it, with the
    duplicates removed;
-4. measures the byte cost against Explore's pre-#1740 payload and the catalog budgets;
+4. measures the byte cost against Explore's pre-#1740 payload, on the same retained rows,
+   and the catalog budgets;
 5. names the contract changes, tests and `toolVersion`.
 
 The benchmark analysis is private. This note uses aggregate counts only.
+
+**The payload acceptance, as clarified (2026-12-20).** #1790's acceptance says "Explore's
+per-call payload is no larger than before #1740". The supervisor wrote that line, and on
+2026-12-20 clarified what it means: completeness overhead must not grow. Pages are not
+required to hold fewer rows. The comparison is a **fixed retained payload**: for the same
+retained rows and hints, every response is no larger than its pre-#1740 shape. A page that
+fits more rows or hints under the unchanged caps (the 24,576-byte architecture page target
+and the 49,152-byte full-detail frame) is a benefit. Total bytes per call stay bounded by
+those caps, as they are today.
 
 ## 1. Inventory
 
@@ -339,7 +349,7 @@ completeness in raw output and still picked `.total`.
 
 ## 4. Budgets
 
-### 4.1 Explore per-call payload: a bound for every call
+### 4.1 Explore per-call payload: a bound for every retained payload
 
 **Marker sizes**, as exact compact JSON including the leading comma and key. `d(n)` is the
 number of decimal digits of `n`. The `UInt` maximum, 2⁵³ − 1, has 16.
@@ -350,14 +360,16 @@ number of decimal digits of `n`. The `UInt` maximum, 2⁵³ − 1, has 16.
 | Native calls, outgoing (#1674: `gapDocuments` is 0 or 1) | 68 | 67 | 68 |
 | Reference or observed user: `,"list":{"status":…,"gapDocuments":n}` | 46 | 44 + d(n) | 60 |
 
-**The bound.** Compare one Explore call with the same call in the pre-#1740 shape (today
-without `page.completeness`). Every byte that differs belongs to a completeness header
+**The bound.** It uses the fixed-retained-payload comparison from the 2026-12-20
+clarification. Take one Explore response. Compare it with the response that keeps exactly
+the same retained rows, hints and sections in the pre-#1740 shape (today, without
+`page.completeness`). Every byte that differs belongs to a completeness header
 (`meta.native.<dir>`, `meta.references.out`, `in` or `users`) or to that header's marker:
 
 - each header loses its note's fixed sentence (§3.3);
 - each header has at most one marker on the page;
-- nothing else in the call changes: the rows, other sections, `data.page`, labels and the
-  envelope.
+- nothing else in the response changes: the retained rows and hints, other sections,
+  `data.page`, labels and the envelope.
 
 | Header | Sentence saved | Largest marker | Worst change |
 |---|---:|---:|---:|
@@ -367,16 +379,22 @@ without `page.completeness`). Every byte that differs belongs to a completeness 
 | `meta.references.users` | 69 | 60 | −9 |
 | A header with no marked row on the page | full saving | 0 | −69 or less |
 
-So **every Explore call that carries completeness is at least 9 bytes smaller than its
-pre-#1740 shape, whatever its counts**. A call without completeness is unchanged. This
-holds in both detail modes.
+So **every Explore response that carries completeness is at least 9 bytes smaller than
+the pre-#1740 shape of the same retained payload, whatever its counts**. A response without
+completeness is unchanged. This holds in both detail modes.
+
+**What this does not claim.** The fitters are greedy (§4.2). Once a header's overhead
+shrinks, the same request can fit another row or callee hint under the same cap. Its
+response can then be larger than the pre-#1740 response to that request, because it carries
+more retained payload. That is the intended outcome. The page caps, which are unchanged,
+bound each call's total bytes.
 
 **Against today**, each callers or callees section also drops `page.completeness`, which is
-at least 101 bytes. A section with the same rows therefore never costs more than today, and
-no Explore page or call-list page holds fewer rows than it does today.
+at least 101 bytes. A section with the same rows therefore never costs more than today, so
+no Explore page or call-list page holds fewer rows than it does today. It may hold more.
 
-The same changes, applied to the run's real outputs, give these deltas against the pre-#1740
-shape (compact JSON):
+The same changes, applied to the run's real outputs with their retained rows held fixed,
+give these deltas against the pre-#1740 shape (compact JSON):
 
 | Results | n | Median | Least saving | Against today, median |
 |---|---:|---:|---:|---:|
@@ -486,9 +504,15 @@ Tests, one per required behavior, at normal size:
 8. **Byte bound:**
    - a constant test serializes the largest markers (`gapDocuments` at 2⁵³ − 1, or 1 for
      outgoing) and asserts each is below its header's sentence saving, as in §4.1;
-   - a pointwise fixture test, for callers, callees, a two-view references section,
-     observed users and a multi-section call, checks that the answer is smaller than the
-     same answer with the markers removed and the sentences restored;
+   - **a fixed-retained-payload test** compares two outputs with the same retained rows
+     and hints. For callers, callees, a two-view references section, observed users and a
+     multi-section call:
+     - the new response, and the pre-#1740 response, are rendered over one identical set of
+       retained rows and hints. The pre-#1740 response has the markers removed, the
+       sentences restored and no `page.completeness`;
+     - the test asserts the new response is no larger;
+     - it does not compare two independent fits of one request, which may retain different
+       rows;
    - the same rows never cost more than today in call lists and Explore.
 9. **Fit and progress**, in each fitter named in §4.2:
    - at a byte boundary where the marker decides whether a row fits, the page stops before
@@ -514,13 +538,14 @@ tests) are rewritten to the marker. They pin a dropped invariant.
 
 1. **A′, A or B** (§3.1). All three remove `page.completeness` and drop the sentence.
    - **A′, recommended:** a scoped status and gap count on the first row; the cursor only in
-     `page`. 23 of 74 projections show the status. Every Explore call is smaller than its
-     pre-#1740 shape (§4.1).
+     `page`. 23 of 74 projections show the status. For the same retained rows and hints,
+     every Explore response is smaller than its pre-#1740 shape (§4.1).
    - **A:** A′ plus a row cursor, defined as the enclosing stream's continuation. Same
      visibility, plus a "more pages" signal in peeks. It adds a second cursor copy and is
      not bounded per call.
    - **B:** A′ plus `page.status`. 30 of 74. It adds a second status copy, and a callees
-     section can exceed its pre-#1740 size by up to 11 bytes unless something else goes.
+     section's retained payload can exceed its pre-#1740 shape by up to 11 bytes unless
+     something else goes.
 2. **Remove #1740's public `page.completeness`** from the call lists, `trellis_references`
    and Explore sections.
 3. **Drop the note's fixed limits sentence** from every completeness note, including the
