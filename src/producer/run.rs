@@ -1745,7 +1745,11 @@ impl Run<'_> {
         // every document of its artifact (#1419, #1508). rust-analyzer's sidecar describes
         // exactly that artifact at those texts (#1690 B2): it is validated before the use is
         // accepted, so a sidecar the reader refuses sends the run to its batch command once.
+        // The sidecar is validated on a copy of the run's expansion budget, which is committed
+        // only when the use hands its output off (#1690 B2): a use that fails after
+        // validation, and falls back, charges nothing.
         let mut sidecar = None;
+        let mut trial = self.expansions;
         if let Reply::Full {
             documents,
             expansions,
@@ -1768,7 +1772,7 @@ impl Run<'_> {
                     expansions.as_ref(),
                     &bytes,
                     documents.as_deref(),
-                    &mut self.expansions,
+                    &mut trial,
                 )?);
             }
         }
@@ -1787,6 +1791,7 @@ impl Run<'_> {
         let note = resident_use::note(&reply, &mode);
         self.recorder
             .update(|record| record.resident = Some(note))?;
+        self.expansions = trial;
         Ok(Driven::Produced(Box::new(Produced {
             diagnostics: None,
             frozen: false,
@@ -1899,6 +1904,8 @@ impl Run<'_> {
             Refused::Import => "import_refused",
             _ => "batch_refused",
         };
+        // The dropped entries no longer hold any of the run's expansion budget (#1690 B2).
+        self.expansions.refund(nested.part.charge);
         produced.nested = Some(nested.without_documents(&format!("{label} ({class})")));
         // The refused request is terminal: it is retired before anything else, so a retry that
         // fails, or a second submission that is rejected, ends the run with its own terminal

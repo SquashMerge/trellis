@@ -317,6 +317,7 @@ fn a_roots_output_is_rewritten_to_its_own_checkout_paths() {
         &root,
     )
     .unwrap()
+    .entries
     .unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].path, "ws/src/lib.rs");
@@ -465,12 +466,14 @@ fn parts_that_fit_alone_share_the_runs_memory() {
         assert!(
             nested::keep_part(&mut fresh(one), &sidecar, &root)
                 .unwrap()
+                .entries
                 .is_some()
         );
     }
     let mut shared = fresh(one + one / 2);
     let kept = nested::keep_part(&mut shared, &nested::PartSidecar::Session(first), &root)
         .unwrap()
+        .entries
         .unwrap();
     assert_eq!(kept[0].path, "ws/src/lib.rs");
     assert_eq!(kept[0].source, Some(crate::expansions::Part::Resident));
@@ -491,10 +494,39 @@ fn parts_that_fit_alone_share_the_runs_memory() {
         &root,
     )
     .unwrap()
+    .entries
     .unwrap();
     assert_eq!(kept[0].source, Some(crate::expansions::Part::Cache));
     assert_eq!(
         roomy.bytes,
         limits.extension_bytes - second.bytes().len() as u64
     );
+}
+
+/// The accumulator's acceptance of a part (#1690 B2) commits the part's charge only when it
+/// keeps it: a valid session part refused for a document outside its root, or for the
+/// artifact bound, leaves the run's budget unchanged, and a kept one is charged its whole
+/// sidecar.
+#[test]
+fn a_refused_part_leaves_the_runs_budget_unchanged() {
+    let root = ws_root();
+    let part = validated(&["src/lib.rs"]);
+    let charge = crate::expansions::charge_of(part.bytes());
+    let sidecar = nested::PartSidecar::Session(part);
+    let mut budget = crate::expansions::Budget::of(&crate::semantic_batch::BatchLimits::PRODUCTION);
+    let before = budget;
+    let foreign = index(&["elsewhere/src/lib.rs"]);
+    let error =
+        nested::accept_part(&mut budget, 0, 1 << 20, &foreign, &sidecar, &root).unwrap_err();
+    assert!(error.to_string().contains("outside its root"), "{error:#}");
+    assert_eq!(budget, before);
+    let own = index(&["ws/src/lib.rs"]);
+    let error = nested::accept_part(&mut budget, 10, 10, &own, &sidecar, &root).unwrap_err();
+    assert_eq!(error.to_string(), "limit_exceeded: producer artifact bytes");
+    assert_eq!(budget, before);
+    let kept = nested::accept_part(&mut budget, 0, 1 << 20, &own, &sidecar, &root).unwrap();
+    assert_eq!(kept.charge, charge);
+    let mut expected = budget;
+    expected.refund(charge);
+    assert_eq!(expected, before);
 }

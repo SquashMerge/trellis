@@ -265,11 +265,20 @@ pub trait Documents {
 /// memory their decoded form holds (the batch live budget, `unit_expansion_bytes`), the
 /// delta base's re-decoded entries included. Every charge is made from the bytes before they
 /// are decoded, so decoding never holds more than was charged.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Budget {
     pub bytes: u64,
     pub rows: u64,
     pub memory: u64,
+}
+
+/// Charges add up: what a run's kept parts hold together.
+impl std::ops::AddAssign for Budget {
+    fn add_assign(&mut self, charge: Budget) {
+        self.bytes = self.bytes.saturating_add(charge.bytes);
+        self.rows = self.rows.saturating_add(charge.rows);
+        self.memory = self.memory.saturating_add(charge.memory);
+    }
 }
 
 /// What the decoded form of one JSON object or array holds besides its strings: the largest
@@ -369,6 +378,12 @@ impl Budget {
             .checked_sub(memory)
             .ok_or(Failure::Limit("extension memory"))?;
         Ok(())
+    }
+
+    /// Give back everything `charge` holds: bytes, records and live memory, of entries that
+    /// are no longer kept.
+    pub fn refund(&mut self, charge: Budget) {
+        *self += charge;
     }
 
     /// Return the live memory of a decoded sidecar that is no longer held; its bytes and

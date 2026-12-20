@@ -414,6 +414,48 @@ mod with_store {
         assert_eq!(sources, ["resident", "resident"]);
     }
 
+    /// The omission retry (#1636) drops the nested roots' entries; the run gives back what they
+    /// held of its expansion budget before writing again (#1690 B2), so a root-only sidecar
+    /// that fits by itself is written even when it did not fit beside them.
+    #[test]
+    fn the_omission_retry_writes_a_root_only_sidecar_with_the_dropped_entries_given_back() {
+        let world = world(&js(&["a", "b"]));
+        let artifact = artifact("", &["src/a.js", "src/b.js"]);
+        let entry = |path: &str| {
+            let text = fs::read(world.root.join(path)).unwrap();
+            serde_json::json!({"path": path, "sha256": crate::scip_raw::sha(&text),
+                "status": "complete", "triggers": [], "uses": [], "generated": [], "members": []})
+        };
+        let sidecar = serde_json::to_vec(
+            &serde_json::json!({"v": 1, "documents": [entry("src/a.js"), entry("src/b.js")]}),
+        )
+        .unwrap();
+        let root = crate::expansions::charge_of(&sidecar);
+        let validated = crate::expansions::ValidatedSidecar::assume_validated(sidecar);
+        // What the run had left once the nested roots' kept entries took their charge: enough
+        // for the root-only sidecar (its decode and its output) only with that charge back.
+        let nested_charge = crate::expansions::Budget {
+            bytes: 200,
+            rows: 4,
+            memory: 4_000,
+        };
+        let mut left = crate::expansions::Budget {
+            bytes: 1 << 20,
+            rows: 1000,
+            memory: root.memory + root.bytes + 2 * nested_charge.memory,
+        };
+        left.memory -= nested_charge.memory + nested_charge.memory;
+        let stale = write_with_handoff(&world, &artifact, &validated, left).unwrap_err();
+        assert!(
+            format!("{stale:#}").contains("limit_exceeded: extension memory"),
+            "{stale:#}"
+        );
+        left.refund(nested_charge);
+        left.refund(nested_charge);
+        let (_, descriptor) = write_with_handoff(&world, &artifact, &validated, left).unwrap();
+        assert!(descriptor.extensions.is_some());
+    }
+
     fn rows(
         dir: &Path,
         entry: &crate::semantic_batch::descriptor::PageEntry,

@@ -400,37 +400,60 @@ pub enum PartSidecar {
     OverBudget,
 }
 
-/// The one step of the nested accumulator that keeps a root's sidecar entries (B1a, B2): the
-/// live memory their decoded form holds is charged to the run's `budget` before they are
-/// decoded, and stays charged while they are kept. A session's bytes and records were charged
-/// when it was validated; a cache hit's are charged here. The entries are the root's in
-/// checkout paths, exactly those of the documents [`rewrite`] keeps, each naming its part.
-/// Over the budget, nothing is kept or charged and the root fails `limit_exceeded`.
+/// A root's part the nested accumulator accepted: its sidecar entries, when it has a sidecar,
+/// and what they hold of the run's expansion budget.
+#[derive(Debug, Default, PartialEq)]
+pub struct Kept {
+    pub entries: Option<Vec<crate::expansions::Entry>>,
+    pub charge: crate::expansions::Budget,
+}
+
+/// The nested accumulator's acceptance of one root's part (#1636, #1690 B2): its documents
+/// must be the root's, its bytes must fit the artifact bound after `total` bytes already kept,
+/// and its sidecar must fit what the run's expansion `budget` has left. The part's whole charge
+/// (its sidecar's bytes, records and the live memory of its decoded entries) is committed to
+/// `budget` only when the part is kept; a part refused on any path leaves `budget` unchanged.
+pub fn accept_part(
+    budget: &mut crate::expansions::Budget,
+    total: u64,
+    limit: u64,
+    bytes: &[u8],
+    sidecar: &PartSidecar,
+    root: &Root,
+) -> Result<Kept> {
+    check_owned(bytes, root)?;
+    ensure!(
+        fits(total, bytes.len() as u64, limit),
+        "limit_exceeded: producer artifact bytes"
+    );
+    keep_part(budget, sidecar, root)
+}
+
+/// The step of [`accept_part`] that keeps a root's sidecar entries (B1a, B2): the sidecar's
+/// bytes, records and the live memory of its decoded form are charged to `budget` before it is
+/// decoded, and stay charged while the entries are kept. A session's sidecar was validated
+/// against what the run had left, on a copy of the budget; it is charged here, as a cache
+/// hit's is. The entries are the root's in checkout paths, exactly those of the documents
+/// [`rewrite`] keeps, each naming its part. Over the budget, nothing is kept or charged and the
+/// root fails `limit_exceeded`.
 pub fn keep_part(
     budget: &mut crate::expansions::Budget,
     sidecar: &PartSidecar,
     root: &Root,
-) -> Result<Option<Vec<crate::expansions::Entry>>> {
-    use crate::expansions::{Failure, Part, charge_of};
+) -> Result<Kept> {
+    use crate::expansions::{Failure, Part};
     let over = |failure: Failure| match failure {
         Failure::Limit(limit) => anyhow::anyhow!("limit_exceeded: {limit}"),
         other => anyhow::anyhow!("producer_output_invalid: nested expansions ({other})"),
     };
     let mut trial = *budget;
     let (bytes, source) = match sidecar {
-        PartSidecar::None => return Ok(None),
+        PartSidecar::None => return Ok(Kept::default()),
         PartSidecar::OverBudget => anyhow::bail!("limit_exceeded: extension bytes"),
-        PartSidecar::Session(validated) => {
-            trial
-                .reserve(charge_of(validated.bytes()).memory)
-                .map_err(over)?;
-            (validated.bytes(), Part::Resident)
-        }
-        PartSidecar::Cached(bytes) => {
-            trial.charge(bytes).map_err(over)?;
-            (&bytes[..], Part::Cache)
-        }
+        PartSidecar::Session(validated) => (validated.bytes(), Part::Resident),
+        PartSidecar::Cached(bytes) => (&bytes[..], Part::Cache),
     };
+    let charge = trial.charge(bytes).map_err(over)?;
     let parsed = crate::expansions::parse(bytes)
         .map_err(|_| anyhow::anyhow!("producer_output_invalid: nested expansions"))?;
     let mut seen = BTreeSet::new();
@@ -445,7 +468,10 @@ pub fn keep_part(
         kept.push(entry);
     }
     *budget = trial;
-    Ok(Some(kept))
+    Ok(Kept {
+        entries: Some(kept),
+        charge,
+    })
 }
 
 /// The per-root output cache (#1636): the rewritten output of each nested session's last

@@ -417,6 +417,9 @@ pub struct NestedPart {
     /// session's (`resident`) or a cache hit's that stored one (`cache`), in checkout paths. A
     /// root's documents without an entry are `bare`.
     pub expansions: Vec<crate::expansions::Entry>,
+    /// What those entries hold of the run's expansion budget (#1690 B2): given back when they
+    /// are dropped.
+    pub charge: crate::expansions::Budget,
 }
 
 /// A delta batch's base and the documents the producer re-emitted (#1416). A re-emitted

@@ -51,8 +51,10 @@ impl NestedOutput {
                 bytes: self.head.clone(),
                 alone: self.part.alone,
                 owned: self.part.owned.clone(),
-                // Each dropped document's paired entry goes with it (#1690 B1a).
+                // Each dropped document's paired entry goes with it (#1690 B1a), and what the
+                // entries held of the run's expansion budget is given back by the run.
                 expansions: Vec::new(),
+                charge: crate::expansions::Budget::default(),
             },
             head: self.head.clone(),
             reemitted: self.reemitted.clone(),
@@ -350,6 +352,7 @@ impl Run<'_> {
                 alone: alone.is_some(),
                 owned: plan.nested_documents(),
                 expansions: Vec::new(),
+                charge: crate::expansions::Budget::default(),
             },
             head: head.clone(),
             reemitted: BTreeSet::new(),
@@ -451,15 +454,14 @@ impl Run<'_> {
             // entries are decoded only then, and stay charged while they are kept (B2).
             let kept = match emitted {
                 Emitted::Bytes(bytes, documents, sidecar, via) => {
-                    let checked = nested::check_owned(&bytes, root)
-                        .and_then(|()| {
-                            ensure!(
-                                nested::fits(total, bytes.len() as u64, limit),
-                                "limit_exceeded: producer artifact bytes"
-                            );
-                            Ok(())
-                        })
-                        .and_then(|()| nested::keep_part(&mut self.expansions, &sidecar, root));
+                    let checked = nested::accept_part(
+                        &mut self.expansions,
+                        total,
+                        limit,
+                        &bytes,
+                        &sidecar,
+                        root,
+                    );
                     checked
                         .map(|entries| (bytes, documents, entries, via))
                         .map_err(|error| typed_code(&error).1)
@@ -467,10 +469,14 @@ impl Run<'_> {
                 Emitted::Failed(code) => Err(code),
             };
             match kept {
-                Ok((bytes, documents, entries, via)) => {
+                Ok((bytes, documents, kept, via)) => {
                     total += bytes.len() as u64;
                     output.part.bytes.extend_from_slice(&bytes);
-                    output.part.expansions.extend(entries.unwrap_or_default());
+                    output
+                        .part
+                        .expansions
+                        .extend(kept.entries.unwrap_or_default());
+                    output.part.charge += kept.charge;
                     output.record.roots.push(NestedRoot {
                         path: root.dir.clone(),
                         key: root.key.clone(),
@@ -1065,15 +1071,18 @@ impl Run<'_> {
             resident_use::check_documents(documents.as_deref(), &emitted, &synced.manifest)?;
             // The part's sidecar is validated with its own artifact, against what the run's
             // expansion budget has left, before the part is accepted (#1690 B2): an invalid one
-            // sends the root to its one-shot run, and one over the budget fails the root.
+            // sends the root to its one-shot run, and one over the budget fails the root. It is
+            // validated on a copy of the budget: the accumulator charges the part only when it
+            // keeps it.
             if driver.writes_expansions() {
+                let mut trial = self.expansions;
                 sidecar = Some(resident_use::check_expansions(
                     &server,
                     &use_id,
                     expansions.as_ref(),
                     &bytes,
                     documents.as_deref(),
-                    &mut self.expansions,
+                    &mut trial,
                 )?);
             }
         }
