@@ -129,7 +129,13 @@ fn incoming_empty_and_required_item_closed_shape() {
         assert_eq!(empty["warnings"][0]["code"], "syntaxOnly");
         let full = project(fixture(1, false, 0), modern).unwrap();
         let caller = &full["data"]["callers"][0];
-        assert_eq!(caller.as_object().unwrap().len(), 21);
+        // #1790: the first caller also carries the answer's status.
+        assert_eq!(
+            caller["list"],
+            json!({"scope":"nativeCalls","status":full["data"]["completeness"]["status"],
+                "gapDocuments":full["data"]["completeness"]["gapDocuments"]})
+        );
+        assert_eq!(caller.as_object().unwrap().len(), 22);
         assert_eq!(caller["callerRole"], "production");
         assert_eq!(caller["callerDisplayKey"], "a.js#Owner");
         assert_eq!(caller["calleeText"], "Target");
@@ -377,16 +383,21 @@ fn compact_incoming_callers_are_slim_rows() {
     let full = project_compact(fixture(2, false, 0), false);
     let compact = project_compact(fixture(2, false, 0), true);
     let defaults = &compact["data"]["defaults"];
-    for (full, compact) in full["data"]["callers"]
+    for (index, (full, compact)) in full["data"]["callers"]
         .as_array()
         .unwrap()
         .iter()
         .zip(compact["data"]["callers"].as_array().unwrap())
+        .enumerate()
     {
+        // #1790: only the first row carries the answer's status, never hoisted to defaults.
+        let mut compact = compact.clone();
+        let list = compact.as_object_mut().unwrap().remove("list");
+        assert_eq!(list.is_some(), index == 0, "{compact}");
         // Without a stable key, the caller is named by its syntax ID.
         assert_eq!(
             compact,
-            &json!({"path":"a.js","line":full["lines"]["start"],
+            json!({"path":"a.js","line":full["lines"]["start"],
                 "callerLookupKey":full["ownerSyntaxId"],"bindingMatch":full["bindingMatch"]})
         );
         for field in ["callerRole", "calleeText", "disposition", "boundaryReason"] {

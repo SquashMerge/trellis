@@ -13157,6 +13157,30 @@ async fn references_filtered_closure_fits_large_snapshot_and_selected_overflow_i
 
 /// #775: `groupBy` directory and package rows sum the file answer's edges and unresolved
 /// sites at the same pin, through MCP, and every answer fits the catalog schema.
+/// #1790: a references page marks the first row of each non-empty paged array with the
+/// answer's status. These tests compare rows across pages and groupings, so they check the
+/// markers and then compare the rows without them. Other answers pass through unchanged.
+fn unmarked_references(envelope: &mut Value) {
+    if envelope["data"].get("groupBy").is_none() {
+        return;
+    }
+    crate::list_status::assert_references_marked(envelope);
+    for field in [
+        "modules",
+        "externalPackages",
+        "production",
+        "tests",
+        "unresolved",
+        "groups",
+    ] {
+        for row in envelope["data"][field].as_array_mut().into_iter().flatten() {
+            if let Some(row) = row.as_object_mut() {
+                row.remove("list");
+            }
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn references_group_by_directory_and_package_sum_the_file_answer() {
     use trellis::daemon::registry::CheckoutRegistry;
@@ -13188,7 +13212,9 @@ async fn references_group_by_directory_and_package_sum_the_file_answer() {
             )
         )
         .unwrap();
-        next_reply(&mut reader)
+        let mut reply = next_reply(&mut reader);
+        unmarked_references(&mut reply["result"]["structuredContent"]);
+        reply
     };
     let file = ask(1, json!({"schemaVersion":1}));
     tool(&file, None, true);
@@ -13336,7 +13362,8 @@ async fn references_group_by_app_and_select_sources_under_a_prefix() {
             )
         )
         .unwrap();
-        let reply = next_reply(&mut reader);
+        let mut reply = next_reply(&mut reader);
+        unmarked_references(&mut reply["result"]["structuredContent"]);
         tool(&reply, code, true);
         let envelope = reply["result"]["structuredContent"].clone();
         structured.push(json!({"name":"trellis_references","structuredContent":envelope}));
@@ -13617,7 +13644,8 @@ async fn package_groups_lead_the_page_when_many_external_crates_are_used() {
             )
         )
         .unwrap();
-        let reply = next_reply(&mut reader);
+        let mut reply = next_reply(&mut reader);
+        unmarked_references(&mut reply["result"]["structuredContent"]);
         tool(&reply, None, true);
         let envelope = reply["result"]["structuredContent"].clone();
         structured.push(json!({"name":"trellis_references","structuredContent":envelope}));
@@ -13760,7 +13788,8 @@ async fn package_groups_reject_rules_that_check_rejects_outside_the_selection() 
             )
         )
         .unwrap();
-        let reply = next_reply(&mut reader);
+        let mut reply = next_reply(&mut reader);
+        unmarked_references(&mut reply["result"]["structuredContent"]);
         tool(&reply, code, true);
         let envelope = reply["result"]["structuredContent"].clone();
         structured.push(json!({"name":name,"structuredContent":envelope}));
@@ -13847,7 +13876,8 @@ async fn package_groups_use_authored_apps() {
             )
         )
         .unwrap();
-        let reply = next_reply(&mut reader);
+        let mut reply = next_reply(&mut reader);
+        unmarked_references(&mut reply["result"]["structuredContent"]);
         tool(&reply, None, true);
         let envelope = reply["result"]["structuredContent"].clone();
         structured.push(json!({"name":name,"structuredContent":envelope}));
