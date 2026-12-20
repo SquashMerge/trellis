@@ -5,48 +5,75 @@ work gets a reviewed design note first). It adds a public status value, so it ne
 ratification**. The proposed amendment text is in [section 6](#6-contract); it is written into
 `docs/amendments/` with the build. [Section 9](#9-owner-questions) lists what needs a ruling.
 
+**This revision answers Prime's HOLD at `9481c2ee`.** Where there was a choice, it takes the
+simplest sound rule, which is to fall back to `partial`, over new machinery:
+
+- **What candidates name.** A candidate names a *matched document*, with one sample place.
+  The promise says so. Producer-only pages stay `partial`, and a pinned last page proves the
+  relation, not that earlier pages were fetched ([1.1](#11-the-promise),
+  [1.6](#16-the-status-rule)).
+- **The include rules close holes in `complete` too.** The include-capable signals Prime
+  compiled are now gap signals for both statuses, so an old `complete` can't skip them
+  ([1.5](#15-what-each-gap-document-holds)). They are:
+  - the word `include` passed to a user macro;
+  - `$m!`;
+  - any `mod` in a macro;
+  - any `include!` inside a macro;
+  - an `OUT_DIR` path with anything but a plain descending suffix.
+- **The leading-`..` fix is direct only.** It applies only to a direct `include!("../…")`
+  written in the document itself ([2.2](#22-companion-leading--in-a-direct-include)).
+  `included` accounts for text, not for row equivalence.
+- **References ratify nothing narrower.** They reuse #1789 unchanged, and this note asks for
+  no narrower alias or witness rule ([section 4](#4-references)).
+- **Bytes are charged.** Candidates are charged against a fixed byte budget. A `literal`
+  document that doesn't fit makes the answer `partial` (cause `bounds`). The note says which
+  part of #1790's payload rule this supersedes, and by how much ([3.3](#33-bytes)).
+
 **Composes with:**
 
 - **#1790** (PR #1796, being built): the A′ marker `list:{scope?, status, gapDocuments}` on a
-  list's first row. `textual` is one more `status` value, and the marker's byte proof is
-  unchanged ([section 3.4](#34-the-a-marker-and-the-fitters)).
-- **#1788** (design on PR #1792, build on PR #1799): literal-inert local macros. Its proofs
-  remove gap documents, which promotes `textual` to `complete`
+  list's first row. `textual` is one more `status` value for the callers marker only, and the
+  marker's 82-byte maximum is unchanged ([3.4](#34-the-a-marker-the-fitters-and-the-caps)).
+- **#1788** (design on PR #1792, build on PR #1799): literal-inert macros. This note reuses
+  #1788's masks as they are proved, and keeps its C4 all-name fallback for macro-loaded
+  modules. Its proofs remove gap documents, which promotes `textual` to `complete`
   ([section 2](#2-relation-to-complete)).
-- **#1789** (design on PR #1791): the target's name set N(M) and its alias inventory.
-  References need it before they can report `textual` ([section 4](#4-references)). R1 is
-  not needed.
+- **#1789** (design on PR #1791): the target's name set N(M) and its fallback probe.
+  References need that probe, unchanged, before any reference `textual` can be defined
+  ([section 4](#4-references)).
 - **#1793** (PR #1797): Rust reference-gap credit is withdrawn. Nothing here depends on it.
 
 ## Summary of decisions
 
-1. **`textual` means "complete as far as source text can show".** Every site Trellis can
-   bind is listed. Every place where unmeasured source spells the target's name is either
-   listed as an `unverified` candidate or makes the answer `partial`. What Trellis cannot see
-   at all, a text search cannot see either, and the answer names it.
-2. **Order: `complete` > `textual` > `partial`.** `complete` is unchanged and stays the proved
-   state. `textual` uses the same limits as `complete`, so a `complete` answer always meets
-   it ([section 2](#2-relation-to-complete)).
-3. **Only incoming calls in 0.3:** `trellis_incoming_calls` and Explore's `callers` sections.
-   Outgoing calls, call graphs and every references answer keep `complete` or `partial`.
+1. **`textual` means "complete as far as the selected captured text can show".**
+   - Every site Trellis can bind is listed.
+   - Every searched document whose unmeasured source spells the target's name is named, with
+     an `unverified` sample place, or else the answer is `partial`.
+   - The promise covers only the pinned, selected, captured documents the answer searched. It
+     is not a statement about a repository-wide or live grep.
+2. **Order: `complete` > `textual` > `partial`.** `textual` has the same limits as `complete`,
+   so a `complete` answer always meets its promise ([section 2](#2-relation-to-complete)).
+3. **Only incoming calls in 0.3:** `trellis_incoming_calls` and Explore's declaration `callers`
+   sections. Outgoing calls, call graphs and every references answer keep `complete` and
+   `partial`, and their schemas don't advertise `textual`.
 4. **The name set for calls is the declared name.** Resolved aliases stay the `aliases`
-   limit, as they are for `complete`. An `as` rename written inside a gap spells the name, so
-   it is caught as `alias` ([section 1.3](#13-the-name-set)).
-5. **Every gap document gets one cause** from a closed list. `name`, `alias`, `include` and
-   `unread` keep the answer `partial`. `literal`, `included`, `generated` and `macroText`
-   don't ([section 1.5](#15-what-each-gap-document-holds)).
-6. **A literal in a user macro that spells the name is a candidate, not a blocker.** A text
-   search would match it, so it is listed. A literal that doesn't spell the name is
-   `macroText`, which isn't promised.
-7. **A code spelling in a gap keeps `partial`,** and is still listed as a candidate. This is
-   the issue's rule. The alternative is [owner question 2](#9-owner-questions).
-8. **References stay `partial` until #1789's fallback probe is built.** That probe gives the
-   per-target name test (sections 1–3 of #1789), and `textual` for references then needs no R1
-   ([section 4](#4-references)).
-9. **A companion precision fix to #1738's `include!` lookup:** a path that starts with `..`
-   is followed when it leaves a captured directory. That is sound for `complete` too, and the
-   estimate on this repository depends on it ([section 2.2](#22-companion-leading--in-an-include-path)).
-10. **`toolVersion` is provisionally 75,** after #1790's 74. The supervisor assigns the batch
+   limit, as they are for `complete` ([1.3](#13-the-name-set)).
+5. **Every gap document gets one cause** from a closed list.
+   - `unread`, `include`, `alias`, `name` and `bounds` keep the answer `partial`.
+   - `literal`, `included`, `generated` and `macroText` don't.
+6. **A conservative correction to the existing gap test.** Include-capable signals that
+   today's probe misses become gap signals for `complete` and `textual` alike: the word
+   `include` passed to a user macro, `$m!`, any macro-emitted `mod`, any `include!` inside a
+   macro, and a non-plain `OUT_DIR` path ([1.5](#15-what-each-gap-document-holds)).
+7. **A literal in a user macro that spells the name is a candidate, not a blocker.** A
+   literal that doesn't spell it is `macroText`, which isn't promised.
+8. **A code spelling in a gap keeps `partial`.** It is still named as a candidate. This is
+   the issue's rule; the alternative is [owner question 2](#9-owner-questions).
+9. **References stay `partial` until #1789's fallback probe is built.** A reference
+   `textual` then needs its own, separately ratified promise ([section 4](#4-references)).
+10. **Candidates are charged against a 2,048-byte budget.** A `literal` document that doesn't
+    fit is `bounds`, so the answer is `partial` ([3.2](#32-bounds)).
+11. **`toolVersion` is provisionally 75,** after #1790's 74. The supervisor assigns the batch
     value.
 
 ## Problem
@@ -82,25 +109,50 @@ that has nothing to do with the question asked, and agents re-derive it by grep.
 
 A `textual` incoming-calls answer promises:
 
-> A token-level search for the target's name over the searched documents' captured text,
-> outside comments and plain string literals, finds no occurrence that is not either in
-> measured source or listed in `gapCandidates`.
+> Search the **searched documents' captured text at the answer's basis** for the declared name,
+> by token, outside comments and plain string literals. The search finds no occurrence in
+> unmeasured source except in the documents that `gapCandidates` names.
 
-Measured source is already handled by the relation's model. Each name-matched call there is
-a listed row, or it is left out and counted (`boundElsewhereOmitted`,
-`pointsElsewhereOmitted`, which `includeElsewhere:true` lists). A non-call mention is not a
-site, under the existing `limits`. So with no `partial` cause, an agent that greps the name
-over the same documents learns nothing beyond the rows and the candidates.
+Each named document has one sample place: its first in-gap occurrence. **Further occurrences
+in a named document are not listed, and the promise doesn't claim they are.** The agent is
+told which documents to look at, not every line.
+
+**Measured source** is handled by the relation's model:
+
+- each name-matched call there is a listed row;
+- or it is left out and counted (`boundElsewhereOmitted`, `pointsElsewhereOmitted`, which
+  `includeElsewhere:true` lists);
+- or it is a non-call mention, which is not a site under the existing `limits`.
+
+**What the promise does not cover.** It is about the selected captured documents at the
+basis. A checkout-wide or live text search can also see:
+
+- files Trellis didn't capture or didn't search;
+- files changed since the basis;
+- files that a macro defined outside the searched documents brings in.
+
+These are not covered ([1.7](#17-not-promised)).
+
+**A page and the relation.** The promise is about the whole relation. A page carries it only
+when its counts cover the whole relation:
+
+- **An offset-0 page** does, unless it was cut.
+- **A pinned last page** (#1700) does. Its recount proves the relation at the pinned basis. It
+  does not prove the agent fetched the earlier pages; their rows are still on those pages.
+- **Any other page** is `partial`.
+
+A `segment:"producer"` page is `partial` even at offset 0, because it doesn't read the native
+scan (#1690).
 
 **Terms.**
 
-- The **searched documents** are those #1674 already probes: the searched scope, with
-  Explore's source filter.
-- **Plain string literals** are the literals #1738 and #1788 blank. They are literals in
-  proved list macros and literal-inert local macros, in attributes, in `macro_rules!` bodies
-  and in `matches!` patterns, and lone format strings. A literal that #1738 keeps as code (one
-  in a user macro, or in a poisoned document) is not plain. It is searched, and a match inside
-  it is a `literal` candidate ([1.4](#14-what-spells-means)).
+- The **searched documents** are those #1674 already probes: the searched scope at the basis,
+  with Explore's source filter.
+- **Plain string literals** are the ones #1738 and #1788 blank, as each is proved and built:
+  literals in proved list macros and literal-inert local macros, in attributes, in
+  `macro_rules!` bodies and in `matches!` patterns, and lone format strings. A literal that
+  those rules keep as code (one in a user macro, or in a poisoned document) is not plain. It
+  is searched, and a match in it is a `literal` candidate ([1.4](#14-what-spells-means)).
 
 ### 1.2 Where it applies
 
@@ -109,9 +161,12 @@ over the same documents learns nothing beyond the rows and the candidates.
 | `trellis_incoming_calls` | `complete`, `textual`, `partial` |
 | Explore `callers` of a declaration (`meta.native.incoming.completeness`) | `complete`, `textual`, `partial` |
 | `trellis_outgoing_calls`, Explore `callees` | `complete`, `partial`. There is no name to test (`Probe::CallWithin`). |
-| `trellis_call_graph`, both directions | `complete`, `partial`. Each hop has its own name, and the benchmark's caller graph really did spell node names in 14 gap documents. A per-hop textual test is a later step. |
-| `trellis_references`, Explore `references` and observed users | `complete`, `partial` until [section 4](#4-references)'s follow-up |
+| `trellis_call_graph`, both directions | `complete`, `partial`. Each hop has its own name, and the benchmark's caller graph really did spell node names in 14 gap documents. |
+| `trellis_references`, Explore `references` and observed users | `complete`, `partial` ([section 4](#4-references)) |
 | Find, declarations, `referenceCoverage` (#1684) | unchanged |
+
+The [gap-signal correction](#15-what-each-gap-document-holds) applies to every probe that uses
+#1674's name or reference test, whatever its status values.
 
 ### 1.3 The name set
 
@@ -123,458 +178,491 @@ For incoming calls, N is the **declared name** that #1674's `Probe::Name` alread
 - a backslash, in Java, JavaScript and TypeScript;
 - any non-ASCII byte, in Python.
 
-A qualified call (`store::open_store()`, `Self::open_store()`, `x.open_store()`) spells its
-last segment, so **module path segments add nothing** for calls. They matter for references,
-where #1789's N(M) holds module, crate and macro names.
+A qualified call spells its last segment, so module path segments add nothing for calls.
 
-**Resolved aliases are not added in 0.3.** The issue proposes "the target's name or a resolved
-alias of it". Here is why that isn't proposed for calls:
+**Resolved aliases are not added in 0.3.**
 
-- **It would make `textual` demand more than `complete`.** Incoming calls don't list a call
-  through a rename (`use store::open_store as open; open()`) in measured code. That is the
-  `aliases` limit, and a `complete` answer carries it too. Probing gaps for `open` while
-  measured `open()` calls stay unlisted would make `textual` stricter than `complete` about
-  renames. The order in [section 2](#2-relation-to-complete) would then fail.
-- **A rename written in a gap is already caught.** `relay! { use crate::store::open_store as
-  open; }` spells `open_store` in gap code, so the document is `alias` (partial), with a
-  candidate at the rename.
+- **It would make `textual` stricter than `complete`.** Incoming calls don't list a call
+  through a rename in measured code: that is the `aliases` limit, which `complete` carries too.
+  Probing gaps for alias spellings while measured alias calls stay unlisted would make
+  `textual` stricter than `complete`.
+- **A rename written in a gap is already caught.** It spells the name, so it is `alias`.
 - **The benchmark had no rename of any target.**
-- **Where a checkout-wide alias inventory belongs.** It is #1789's Pass A. Calls can adopt it
-  when the `aliases` limit is lifted, and that is a relation change, not a status change
-  ([owner question 4](#9-owner-questions)).
+- **Where an alias inventory belongs.** #1789 builds one. Calls can adopt it when the `aliases`
+  limit is lifted, which is a relation change ([owner question 4](#9-owner-questions)).
 
 ### 1.4 What "spells" means
 
-The probe is #1674's and #1738's, unchanged: the identifier-boundary match of N in each opaque
-Rust region's calls mask, and in the whole text of a whole-document gap. `textual` adds only a
-**classification** of what the match is:
+The match is #1674's identifier-boundary test, run on each opaque Rust region's calls mask
+(#1738, with #1788's masks as they land), and on the whole text of a whole-document gap.
+`textual` classifies each match:
 
-- **Comments** never match (#1738 blanks them).
-- **Plain string literals** never match. They are blanked as before.
-- **Code.** A match outside every literal is a `name` or `alias` occurrence (1.5). Code
-  includes:
-  - an identifier passed to a user macro (`relay! { open_store }`);
+- **Comments** never match. They are blanked.
+- **Plain string literals** never match. They are blanked.
+- **Code.** A match outside every literal is `name`, or `alias` when it is followed by `as`.
+  Code includes:
+  - an identifier passed to a user macro;
   - a `name = value` format argument's name;
   - the text after an uncertain token boundary, which #1738 keeps as code.
-- **A literal kept as code.** A match inside one is a `literal` occurrence. Both the raw text
-  and, when the literal has escapes, its decoded value are matched. A decoded match is listed
-  even though grep would miss it. That errs toward listing.
-- **Whole-document gaps** (parser recovery, walk bounds, a kept file module, a failed tuple,
-  and every non-Rust document) have no masks. Any match there, comments included, is `name`,
-  as #1674 already counts it.
+- **A literal kept as code.** A match inside one is `literal`. Both the raw text and, when the
+  literal has escapes, its decoded value are matched.
+- **Whole-document gaps** have no masks: parser recovery, walk bounds, a kept file module, a
+  failed tuple, and every non-Rust document. Any match there, comments included, is `name`.
 
-**Literals in user-macro arguments: candidates, not exclusions.** #1738 says a string literal
-in a user macro "could hold any name". It means the macro could forward the literal to
-`include!` or build an identifier from it. For `textual` this splits:
+**Literals in user-macro arguments** are what #1738 means by "could hold any name": the macro
+could forward the literal to `include!` or build an identifier from it.
 
-- **The literal spells N** (`relay!("open_store")`). A text search matches it, so it is
-  listed as a `literal` candidate. It doesn't block `textual`: a literal becomes a call only
-  by being built into an identifier or by naming a file, and neither is a spelling a name
-  search can see. Leaving it out would let grep find something the answer never mentioned.
-- **The literal doesn't spell N** (`selected_ensure!(ok, "read failed")`). No text search for
-  N can match it. This is `macroText`, which is not promised. The answer counts it.
+- **A literal that spells N** is named as a `literal` candidate. A text search matches it, so
+  it is listed.
+- **A literal that doesn't spell N** is `macroText`. No search for N matches it. Forwarding it
+  to `include!` from inside the searched documents takes one of the include-capable signals of
+  [1.5](#15-what-each-gap-document-holds), which blocks. Forwarding it from a macro defined
+  outside them is the stated limit of [1.7](#17-not-promised).
 
 ### 1.5 What each gap document holds
 
 Each gap document gets exactly one cause. When several apply, the first in this order wins.
-The counts sum to `gapDocuments`, which keeps #1674's meaning unchanged.
+The counts sum to `gapDocuments`.
 
-| Cause | The document's unmeasured source holds | Status effect | Candidate row |
+| Cause | The document's unmeasured source holds | Status effect | Named in |
 |---|---|---|---|
-| `unread` | everything: it was admitted without its text (#576: oversized, not UTF-8, not a regular file). A text search can read it. | `partial` | no; sampled in `gaps` |
-| `include` | text Trellis did not read, brought in by something it sees (details below) | `partial` | no; sampled in `gaps` |
-| `alias` | N in code, as the source of an `as` rename | `partial` | yes |
-| `name` | N in code | `partial` | yes |
-| `literal` | N only inside literals a user macro keeps | none | yes |
-| `included` | an `include!`, or a macro-loaded `mod`, of a **searched** document whose own text spells N. The sites are listed, or probed, under that document. | none | no |
-| `generated` | an `include!` whose path is built on `env!("OUT_DIR")`: build output, outside the checkout | none; not promised | no |
-| `macroText` | none of the above. It could hold a site only through a literal a user macro keeps that doesn't spell N. That is #1738's "could hold any name", or a poisoned document's literals. | none; not promised | no |
+| `unread` | everything: it was admitted without its text (#576) | `partial` | `gaps` |
+| `include` | an include-capable signal (below) | `partial` | `gaps` |
+| `alias` | N in code, followed by `as` | `partial` | `gapCandidates` |
+| `name` | N in code | `partial` | `gapCandidates` |
+| `bounds` | N only in kept literals, but its candidate row didn't fit ([3.2](#32-bounds)) | `partial` | `gaps` |
+| `literal` | N only inside literals that a user macro keeps | none | `gapCandidates` |
+| `included` | a direct `include!` of a searched document whose own text spells N ([2.2](#22-companion-leading--in-a-direct-include)). The occurrence is searched in that document. | none | — |
+| `generated` | a direct `include!(concat!(env!("OUT_DIR"), "/a/b.rs"))`: build-script output whose suffix only descends | none; not promised | — |
+| `macroText` | none of the above. Only literals a user macro keeps, or a poisoned document's literals, none spelling N. | none; not promised | — |
 
-**`include` in detail.** A document is `include` when a gap holds any of these:
+**Include-capable signals.** A gap region holding any of these could bring in text Trellis
+did not read. It is a gap document for every name and reference probe, so `complete` sees it
+too, and its cause is `include`.
 
-- **An `include!` #1738's lookup doesn't follow.** That covers:
-  - a computed path other than an `OUT_DIR` one (`concat!(env!("CARGO_MANIFEST_DIR"), …)` is a
-    checkout path);
-  - a `..` that [2.2](#22-companion-leading--in-an-include-path) doesn't admit;
-  - a target outside the checkout or not captured;
-  - a spent include budget;
-  - a metavariable argument, as in a `macro_rules!` body `include!($s)`.
-- **A followed `include!` whose text spells N**, when the included document is not itself
-  searched.
-- **The word `include` in code,** other than as the name of a built-in `include!` invocation,
-  which the lookup above classifies. It catches assembled invocations such as `$a ! $c` with
-  `m!(include, ("piece.inc"))` (#1788 N4).
-- **A `mod` item in a macro's tokens or transcriber** (#1788 C4). The exception is a plain
-  `mod NAME;` (no `#[path]` and no metavariable) whose file, `NAME.rs` or `NAME/mod.rs` in the
-  invoking document's module directory, is a captured, searched document. That case is
-  `included`.
+1. **A built-in `include!` that isn't direct.** Direct means written in the document itself,
+   not inside a `macro_rules!` body or any macro's token tree. Rust resolves a macro-relative
+   include from the *invocation*: Prime compiled a definition in `src/defs/relay.rs` with
+   `include!("../piece.inc")` that, invoked from `src/main.rs`, reads `piece.inc` at the
+   checkout root.
+2. **A direct `include!` that the lookup doesn't follow:**
+   - a computed path, other than the exact `generated` shape;
+   - a path outside the checkout or not captured;
+   - a `..` that [2.2](#22-companion-leading--in-a-direct-include) doesn't admit;
+   - a spent include budget.
 
-**So every checkout macro that can include text is seen where it is defined.** A forwarding
-`macro_rules! fwd { ($s:literal) => { include!($s) } }` makes its own defining document
-`include`, so every answer that searches that document is `partial`. That holds whether the
-invocation is local or in another document, and however deep the chain is. What isn't seen is
-a forwarder defined outside the searched documents, in a dependency or behind an Explore source
-filter. That is the "macros defined outside the searched documents" item in
-[1.7](#17-not-promised).
+   Prime compiled `include!(concat!(env!("OUT_DIR"), "/../../../../../src/piece.inc"))`
+   reading checkout source. So an `OUT_DIR` path with any `..` or `.` segment, or any other
+   argument shape, is `include`.
+3. **A direct `include!` that is followed, but whose target text carries any signal on this
+   list** (an unread, unfollowed or unsought target), at any depth. The include summary
+   propagates them.
+4. **The word `include` in code inside a user macro's token tree or a `macro_rules!` body.**
+   Prime compiled `macro_rules! invoke { ($m:ident) => { $m!(stringify!(piece)) }; }` with
+   `invoke!(include)`. It loads an uncaptured file, though neither region holds the target or a
+   literal. The word inside a proved list macro's tokens is an expression, not a macro name,
+   and isn't a signal.
+5. **A metavariable in macro-name position (`$m!`) in a `macro_rules!` body.** It can invoke
+   `include!`, `stringify!` or any other macro with tokens it is given.
+6. **A `use` in the document that imports `include` under another name**
+   (`use std::include as inc;`). The document's kept literals and user-macro invocations are
+   then `include`, not `macroText`. #1738's identity scan already reads every `use` tree.
+7. **Any `mod` token in a macro's tokens or a `macro_rules!` body.** This is #1788's C4,
+   all-name fallback, kept as is.
+   - Prime compiled a macro emitting `mod outer { mod hidden; }`, which loads
+     `src/outer/hidden.rs` even when `src/hidden.rs` exists.
+   - So no module file is assumed from a plausible path. A later design could prove the
+     effective module directory.
 
-**The cost is one pass.** Today `DocumentRegions::first` returns the earliest place any probe
-could match. The classifier walks the same masks and the same include summaries, and keeps,
-per document:
+**Signals 1, 4, 5 and 6 correct today's gap test.** #1674's probe and #1738's include rule
+count name matches, kept strings and include records. They follow a plain-literal `include!`
+inside a macro body from the *defining* document, and they ignore a bare `include` token. So
+Prime's controls can be `complete` today. Under this note they are gap documents for
+`complete` and `textual` alike, and the amendment states the correction to #1738.
+
+**One pass, no fast path.** The classifier runs over every opaque region of every searched
+partial or failed document, the same set #1674 reads. Status is decided after it. A zero
+gap count from the old matching rule is never taken as proof that no signal is present.
+
+**The cost.** `DocumentRegions::first` already walks the masks and include summaries. The
+classifier walks them once and keeps, per document:
 
 - the earliest `name` or `alias` occurrence;
 - the earliest `literal` occurrence;
 - the strongest include class.
 
-Two scanner records grow:
+Three scanner records grow:
 
-- `Scan` records the range of each literal it keeps as code, not only the first.
-- `Spelled` splits its `any` into `unreadInclude` and `keptLiteral`, and splits its words into
-  code words and literal words.
+- `Scan` records each kept literal's range and the signals above.
+- `Spelled` splits its `any` into `include` and `keptLiteral`, and its words into code and
+  literal words.
+- The identity scan records signal 6.
 
 The include walk, its bounds and its deadline checks are unchanged.
 
 ### 1.6 The status rule
 
-`complete` is unchanged (#1674, #1700): `truncated` is false, the counts cover the whole
-relation, `unprovenSites` is 0 and `gapDocuments` is 0.
+`complete` keeps #1674's and #1700's rule: `truncated` is false, the counts cover the whole
+relation, `unprovenSites` is 0 and `gapDocuments` is 0. Under the corrected gap test,
+`gapDocuments` also counts documents that hold an include-capable signal.
 
 Otherwise, `textual` holds exactly when all of these hold:
 
 - `truncated` is false;
-- the counts cover the whole relation: the page starts at offset 0, or it is a pinned last page
-  (#1700);
-- no gap document is `unread`, `include`, `alias` or `name`;
-- every `literal` document is listed in `gapCandidates`, which means there are at most 8 of
-  them.
+- the counts cover the whole relation:
+  - the page starts at offset 0 and is not a `segment:"producer"` page;
+  - or it is a pinned last page (#1700);
+- no gap document is `unread`, `include`, `alias`, `name` or `bounds`.
 
 Everything else is `partial`.
 
 `unprovenSites` may be above 0 in a `textual` answer:
 
-- **Listed unproven callers** (`pointsHere`, `noTarget`) are rows, each with its label.
-  Without a selected producer every caller is unproven, so such an answer could never be
-  `complete`. It can now be `textual`, which is what a grep-only agent establishes.
-- **Unproven callers left out by #1638** are counted in `pointsElsewhereOmitted`, and the note
-  says that `includeElsewhere:true` lists them.
+- **Listed unproven callers** (`pointsHere`, `noTarget`) are rows. Without a selected producer
+  every caller is unproven, so such an answer can now be `textual`.
+- **Unproven callers left out by #1638** are counted in `pointsElsewhereOmitted`. The note says
+  that `includeElsewhere:true` lists them.
 
 ### 1.7 Not promised
 
-A `textual` answer doesn't promise sites that the searched text never spells as the name. A
-text search can't find these either:
+A `textual` answer doesn't promise sites that the searched captured text never spells as the
+name.
 
-- **identifiers a macro builds** from other tokens or from literals (`paste!`,
-  `concat_idents!`, `${concat(…)}`), and text a macro includes from a string it is given
-  (`macroText`);
-- **build output** that an `include!` brings in from `OUT_DIR` (`generated`);
-- **output of macros defined outside the searched documents**: a dependency's macros,
-  procedural macros (`procMacros`), and checkout macros that an Explore source filter leaves
-  out;
-- **calls through renames and re-exports** (`aliases`, `reExports`), **function values**,
-  **dynamic dispatch** and **implicit calls**, the existing `limits`.
+- **Names a macro builds** from tokens or literals (`paste!`, `concat_idents!`,
+  `${concat(…)}`). These are counted as `macroText`.
+- **Build-script output** under `OUT_DIR`, in the exact descending shape (`generated`).
+- **Output of macros defined outside the searched documents.** That covers a dependency's
+  macros, procedural macros (`procMacros`), and checkout macros that an Explore source filter
+  or another scope leaves out. Through such a macro, a literal can bring in a file Trellis
+  never captured. A repository-wide grep could match that file; the promise is about the
+  selected captured text. This is [owner question 6](#9-owner-questions).
+- **Renames and re-exports routed through another document**, such as a `pub use std::include
+  as inc` used elsewhere.
+- **Calls through renames, re-exports, function values, dynamic dispatch and implicit calls.**
+  These are the existing `limits`.
 
-The first three are what the gap causes count. The last item is the relation's fixed `limits`,
-the same for `complete`.
-
-**A residual risk.** The search is over the searched documents. A file Trellis doesn't capture
-can still be reached through a macro defined outside them, for example a dependency macro that
-forwards a literal to `include!`. A repository-wide grep could match that file, and this
-answer won't have said so. Inside the searched documents, every `include!` and macro-loaded
-`mod` is `include` ([1.5](#15-what-each-gap-document-holds)). This is
-[owner question 6](#9-owner-questions).
+An include or module that Trellis observes in the searched text, with a source it can't
+prove, is never on this list. It is `include`, and it blocks.
 
 ### 1.8 How the issue's partial causes map
 
 | The issue's cause | Here |
 |---|---|
-| A gap spells the target | `name`, `partial`, with a candidate row |
-| A gap spells an alias of the target | An `as` rename in a gap is `alias`. A resolved alias elsewhere is the `aliases` limit (1.3). |
-| An alias or glob of the target in a gap | A glob doesn't rename, so calls through it spell the name; for calls it changes nothing. For references, globs and keyword-only paths block ([section 4](#4-references)). |
-| An `include!` that couldn't be followed | `include`, `partial`. Build output (`OUT_DIR`) is `generated`, not promised. |
-| A proc-macro attribute in scope | **Not a cause.** It is the `procMacros` limit, as for `complete` (section 2). The attribute's own arguments are gap text and are probed. A checkout proc macro that hard-codes the name spells it in its own source, which is probed when it is searched (`quote! { open_store() }` is `name`). |
-| Paging, size and deadline bounds | `truncated`, or a page that doesn't cover the whole relation: `partial`, with today's note. A deadline fails with the retryable `deadline_exceeded`, never with an answer. More than 8 `literal` documents: `partial`. |
+| A gap spells the target | `name`, `partial`, named as a candidate |
+| A gap spells an alias | An `as` rename in a gap is `alias`. A resolved alias elsewhere is the `aliases` limit (1.3). |
+| An alias or glob of the target in a gap | A glob doesn't rename, so for calls it changes nothing. For references, see section 4. |
+| An `include!` that couldn't be followed | `include`, and also the wider set of include-capable signals in 1.5 |
+| A proc-macro attribute in scope | **Not a cause.** It is the `procMacros` limit, as for `complete`. Its arguments are gap text and are probed. A checkout proc macro's own source is probed when it is searched. |
+| Paging, size and deadline bounds | `truncated`, an unpinned later page or a producer page: `partial`, with today's note. Candidates that don't fit: `bounds`. A deadline fails with the retryable `deadline_exceeded`, never with an answer. |
 | Unread documents | `unread`, `partial` |
 
 ## 2. Relation to `complete`
 
-**`textual` is strictly weaker than `complete`.** Every `complete` answer meets the `textual`
-conditions: it has no gap document, so no cause, and no candidates. `textual` adds no
-requirement that `complete` lacks. Every limit of `complete` (`aliases`, `procMacros`, and the
-rest) is a limit of `textual`. That is why a proc-macro attribute and a resolved alias are not
-`textual` blockers. Making them blockers would let an answer be `complete` while failing
-`textual`'s promise.
+**`textual` is weaker than `complete`.** With the corrected gap test, a `complete` answer has
+no gap document, so it has no cause and no candidate, and it meets the `textual` promise.
+`textual` keeps every limit of `complete`. That is why a proc-macro attribute and a resolved
+alias are not blockers.
 
-**`textual` is strictly stronger than `partial`.** A `partial` answer either has a place a text
-search could find and Trellis didn't list or can't bound, or it isn't the whole relation.
+**The include-capable signals are not `textual`-only blockers.** They are gap signals for both
+statuses (1.5), so no answer can be `complete` while holding one.
 
-**The status is computed in order:** `complete` first, then `textual`, then `partial`.
+**`textual` is stronger than `partial`.** A `partial` answer either has a place it can't
+account for, or doesn't cover the whole relation.
+
+**The status is computed in order, after the single classifier pass:** `complete` first, then
+`textual`, then `partial`.
 
 ### 2.1 #1788 promotes `textual` to `complete`
 
-#1788 removes gap documents, and doesn't add `textual` blockers, except through its C4:
+This note reuses #1788's masks as they are proved and built. It doesn't depend on any rule
+#1788 hasn't ratified.
 
-- **A (literal-inert local macros) and B (qualified ecosystem macros)** blank literals that
-  #1738 keeps today. A `macroText` document whose only kept literals become plain stops being a
-  gap document. A `literal` document whose matching literal becomes plain stops being a
-  candidate.
-- **C3 (binding-open documents)** poisons a document's macro identity. Its literals stay kept,
-  so they are `macroText` or `literal`, and the answer is still `textual`.
-- **C4 (macro-loaded modules)** makes a region hold any name. Here such a region is `include`,
-  unless its module file is a captured, searched document (`included`).
+- **#1788's A and B** (literal-inert local macros, and qualified ecosystem macros) blank
+  literals that #1738 keeps today. A `macroText` document whose only kept literals become
+  plain stops being a gap document.
+- **#1788's C3** (binding-open documents) keeps literals as code. Those are still `macroText`
+  or `literal`.
+- **#1788's C4** (macro-loaded modules) is include-capable signal 7.
 
-When the last `macroText`, `literal`, `included` and `generated` documents are gone, and the
-answer has no unproven site, `gapDocuments` is 0 and the answer is `complete`. That needs
-#1788's D (cross-document macros) or R1-based call credit on this repository, because nine
-documents use `selected_ensure!` from another document. **Until then, those nine are
-`macroText`, and the answer is `textual`.**
+When the last non-blocking gap document is gone, and no site is unproven, the answer is
+`complete`. On this repository that needs #1788's D, or R1-based call credit, for the nine
+documents that use `selected_ensure!` from another document. Until then those nine are
+`macroText`.
 
-The order is independent: `textual` can be built before or after #1788's PR #1799. Tests that
-#1788 adds asserting `partial` from a user-macro literal alone become `textual` tests, as
-[section 7.3](#73-rewritten-tests) says.
+Tests that #1788 adds asserting `partial` from a non-spelling user-macro literal alone become
+`textual` tests ([7.3](#73-rewritten-tests)).
 
-### 2.2 Companion: leading `..` in an include path
+### 2.2 Companion: leading `..` in a direct include
 
 #1738 refuses any `include!` path with a `..` segment, because "a symbolic link may lead
-elsewhere than the lexical path". That refusal is broader than it needs to be:
+elsewhere than the lexical path". For a **direct** include that refusal is broader than it
+needs to be:
 
-- Capture never walks a symlink and never admits one as a source (`src/capture.rs`). So the
-  directory of a captured document is a real directory, reached through real directories.
-- A `..` at the **start** of the literal steps out of that directory to its real parent. If the
-  remaining segments only descend to a captured document, every step is a real directory or
-  file.
+- **The anchor is proved.** A direct `include!` resolves from the directory of the document
+  it is written in.
+- **That directory is real.** Capture never walks a symlink and never admits one as a source
+  (`src/capture.rs`), so the directory of a captured document is a real directory, reached
+  through real directories. A leading `..` steps out of it to its real parent.
 
-**The rule.** For an `include!` whose argument is one plain literal:
+**The rule.** It applies only to an `include!` written directly in the document (1.5, signal
+1), whose argument is one plain literal:
 
-- its leading `../` segments are followed, but no further up than the checkout root;
+- its leading `../` segments are followed, no higher than the checkout root;
 - the rest of the path only descends;
 - the joined path must name a captured, read document of the same revision, source set and
   language.
 
-Then it is looked up exactly as a descending path is.
+Then it is looked up as a descending path is.
 
-A `..` anywhere else (`link/../piece.rs`) stays a gap. #1762's symlink fixture is that shape,
-and keeps its result.
+**Anything else stays a gap.**
 
-**Why it matters here.** This repository has two test documents that
-`include!("../build/….rs")`. Both are in every incoming-calls scope, and both are gaps today.
-Without this rule they make every incoming-calls answer here `partial` (`include`), and the
-[estimate](#8-expected-effect) would not hold.
+- an include inside a macro, where the anchor is the invocation (Prime's control);
+- a `..` that isn't leading (`link/../piece.rs`, #1762's symlink fixture);
+- a computed path.
 
-**Scope.** The rule is sound for `complete` too, and for every probe that follows includes. It
-belongs with #1738's lookup, and the supervisor can ratify it in the sound-probe direction, the
-same route #1738 took. It can land on its own, before `textual`
-([owner question 7](#9-owner-questions)).
+**Checked against Prime's four controls.** None is admitted:
+
+| Control | Why it isn't admitted |
+|---|---|
+| `invoke!(include)` | Not an `include!` literal; it is signal 4 |
+| `OUT_DIR` with `/../…` | A computed path; signal 2 |
+| A nested macro-emitted `mod` | Not an include; signal 7 |
+| A macro-relative `include!("../piece.inc")` | Not direct; signal 1 |
+
+**What `included` means.** A followed direct include whose target is a searched document
+accounts for that target's **text**. The occurrence is searched there, and is a row, a
+candidate or a cause of that document. It doesn't claim that the target's own measurement
+equals the included occurrence's owner, role or count; #1738 says expressly that it may
+differ. So `included` is non-blocking for `textual` only. For `complete` it stays a gap
+document, as #1738 has it.
+
+**Why it matters.** This repository, and the benchmark's older revision of it, has two test
+documents that directly `include!("../build/….rs")`. Without this rule, both are `include` in
+every incoming-calls scope, and every calls answer there is `partial`.
+
+**Scope.** The rule is sound for `complete`, for every probe that follows includes. The
+supervisor can ratify it as a #1738 precision fix, the route #1738 took, and it can land on its
+own first ([owner question 7](#9-owner-questions)).
 
 ## 3. Candidate rows
 
 ### 3.1 Shape
 
-The incoming-calls completeness summary
-(`data.completeness`, and Explore's `meta.native.incoming.completeness`) becomes:
+The incoming-calls completeness summary (`data.completeness`, and Explore's
+`meta.native.incoming.completeness`):
 
 ```
 completeness:{status:"complete"|"textual"|"partial", truncated:boolean, boundSites:UInt,
   unprovenSites:UInt, gapDocuments:UInt,
-  gaps:[{path:Path,line:UInt,cause:"unread"|"include"}] (at most 3),
+  gaps:[{path:Path,line:UInt,cause:"unread"|"include"|"bounds"}] (at most 3),
   causes:[{cause:Cause,count:UInt}],
   gapCandidates:[{path:Path,line:UInt,cause:"name"|"alias"|"literal",
     region:"macro"|"attribute"|"macroRules"|"format"|"include"|"document",
-    unverified:true}] (at most 8),
+    unverified:true}] (at most 8, at most 2,048 encoded bytes),
   limits:[code], note:Text}
 ```
 
-**`causes`** counts the gap documents by cause, most documents first, then by code. It is empty
-when `gapDocuments` is 0.
+**`causes`** counts the gap documents by cause, most documents first, then by code. The counts
+sum to `gapDocuments`.
 
-**`gaps`** now samples only the blocking documents that have no candidate row: `unread` and
-`include`, the first 3 in path order. It is empty on a `textual` or `complete` answer.
+**`gaps`** samples the blocking documents that have no candidate row (`unread`, `include`,
+`bounds`): the first 3 in path order, each at its first place. It is empty on a `textual` or
+`complete` answer.
 
-- The benchmark's sampled gap was a `macroText` floor document, and no agent opened it. A
-  sample of one now always names a place that keeps the answer `partial`.
-- This drops #1674's rule that `gaps` samples the first gap documents of any kind. That rule
-  isn't a correctness or stability rule, so its tests are rewritten.
+- That drops #1674's rule that `gaps` samples the first gap documents of any kind. In the
+  benchmark, the sampled place was a `macroText` floor document, which no agent opened.
+- That rule isn't a correctness or stability rule, so its tests are rewritten.
 
-**`gapCandidates`** has one row per `name`, `alias` or `literal` document: its first such
-occurrence, in path order, at most 8.
+**`gapCandidates`** names each `name`, `alias` and `literal` document once, at its first such
+occurrence, in path order, within the bounds of [3.2](#32-bounds).
 
-- `line` is the occurrence's line, counted from the document's leading bytes as #1674's samples
-  are.
-- `region` comes from the gap's leading tokens:
+- `line` is counted from the document's leading bytes, as #1674's samples are.
+- `region` is read from the gap's leading tokens:
   - `#` is `attribute`;
   - `macro_rules` is `macroRules`;
   - a lone string literal, or a format argument name, is `format`;
   - anything else is `macro`;
   - a whole-document gap is `document`;
-  - a spelling reached through a followed `include!` is `include`, reported at the
-    `include!`.
-- **`unverified` is the constant `true`.** A candidate is not a site, and Trellis hasn't bound
-  it. The flag travels with the row, so an agent that merges candidates into its own list of
-  rows still sees it.
+  - an occurrence reached through a followed include is `include`, at the `include!`.
+- **`unverified` is the constant `true`.** The flag travels with the row, so an agent that
+  merges candidates into its own rows still sees it.
 
-**Candidates never go in a row array** (`callers`, Explore `rows`). The benchmark's agents
-projected rows to `path:line` pairs and counted them. A candidate there would become a caller
-in the agent's answer, which is an accuracy loss rather than a token saving.
+**Candidates never go in a row array.** Agents project rows to `path:line` pairs and count
+them. A candidate there would become a caller in the agent's answer.
 
 ### 3.2 Bounds
 
-- **Candidates: at most 8 rows.** `causes` gives their exact document counts.
-  - A `textual` answer needs every `literal` document listed, so 9 or more of them make it
-    `partial`.
-  - A `partial` answer lists the first 8 of any kind.
-  - The benchmark's answers would have had 0 candidates, or 1 for one target.
-- **No paging of candidates.** Like `gapDocuments` and `gaps`, the summary covers the whole
-  searched scope, and it is the same on every page of one basis (#1700). Paging the rows
-  doesn't page the candidates.
-- **Work.** Line numbers mean at most 11 prefix reads per answer, up from 3: 8 candidates and 3
-  samples, each the document's bytes up to the place. Everything else is the existing probe's
-  single pass, under the existing deadline checks ([1.5](#15-what-each-gap-document-holds)).
+The candidate list is filled in path order, one row per candidate document. A document's row
+is added only while both of these hold:
+
+- the list holds fewer than **8** rows;
+- the list's encoded compact-JSON bytes, the row included, stay within **2,048**
+  (`CANDIDATE_BYTES`). JSON escapes in a path count, so a path of control characters uses its
+  escaped length.
+
+A document whose row isn't added:
+
+- **a `literal` document becomes `bounds`.** It is sampled in `gaps`, and the answer is
+  `partial`;
+- **a `name` or `alias` document keeps its cause** and is counted. The answer is already
+  `partial`.
+
+So `textual` never depends on a candidate the answer didn't show. Prime's 72,691-byte case
+(eight legal 1,510-byte escaped paths) gives one row at most: none if the first row alone
+exceeds the budget, with every `literal` document `bounds`.
+
+The candidates are not paged. Like `gapDocuments` and `gaps`, the summary covers the whole
+searched scope and is the same on every page of one basis (#1700).
+
+**Work.** Line numbers take at most 11 prefix reads per answer, up from 3: 8 candidates and 3
+samples.
 
 ### 3.3 Bytes
 
-Measured as compact JSON on representative values (a 30-byte path, four-digit counts), after
-#1790 drops the note's fixed sentence:
+On representative values (30-byte paths, four-digit counts), as compact JSON, after #1790
+drops the note's fixed sentence:
 
 | Summary | Bytes |
 |---|---:|
 | Today's `partial` floor answer: 3 `gaps` samples, the #1790 note | about 433 |
-| The same answer as `textual`: `gaps:[]`, two `causes`, `gapCandidates:[]`, the [new note](#5-wording) | about 435 |
+| The same answer as `textual`: `gaps:[]`, two `causes`, `gapCandidates:[]`, the new note | about 435 |
 | `partial` with one `name` candidate | about 582 |
-| One candidate row | about 100, plus its path |
-| `causes` at its worst: 8 codes, 16-digit counts | about 370 |
 
-So a `textual` answer costs what today's `partial` answer costs. Candidates add about 100
-bytes plus the path for each, at most 8 rows.
+The fields this note adds are bounded at:
 
-### 3.4 The A′ marker and the fitters
+| Part | Worst bytes |
+|---|---:|
+| `gapCandidates`, its key included | 2,048 + 18 |
+| `causes`: 9 codes, 16-digit counts | about 430 |
+| `cause` on each of the 3 `gaps` samples | 3 × 21 |
+| The status clause of the note, against today's | at most +120 |
 
-- **The marker.** #1790's marker repeats `status` and `gapDocuments` from this summary:
-  `list:{scope:"nativeCalls", status:"textual", gapDocuments:n}`. `"textual"` is as long as
-  `"partial"`, so the marker's maximum (82 bytes for callers) and #1790's per-header bound
-  (at least 35 bytes saved for callers) are unchanged.
-- **Nothing else goes in the marker.** A candidate count would break that bound. A `textual`
-  answer's candidates are only `literal`s, and the likely sites (`name`, `alias`) already make
-  the marker say `partial`.
-- **The fitters.** They charge the summary as they do today:
-  - the call-list fit reserves `data.completeness` before choosing rows (65,536-byte frame);
-  - Explore's section fit charges the `meta.native.incoming` header under the 24,576-byte page
-    target and the 49,152-byte full-detail frame.
+**Against #1790's fixed-retained-payload rule.** #1790's acceptance compares a response with
+its pre-#1740 shape for the same retained rows and hints. Under it, every completeness header
+must be no larger. #1795 adds fields to the incoming header, so it **supersedes that rule for
+the incoming-calls header only**. The header may exceed the #1790 bound by at most the sum of
+the table above, about 2.7 KB.
 
-  The caps don't change. A page with candidates may fit fewer rows; one without them fits as
-  many as today. The lone-row rules are unchanged.
+- A `textual` answer without candidates is, on representative values, the same size as today's
+  `partial` answer.
+- The marker is unchanged.
+- Every other header keeps #1790's bound.
+
+This is [owner question 9](#9-owner-questions). The alternative is to put the candidates behind
+an option.
+
+### 3.4 The A′ marker, the fitters and the caps
+
+**The marker.** #1790's marker repeats `status` and `gapDocuments`:
+`list:{scope:"nativeCalls", status:"textual", gapDocuments:n}`. `"textual"` is as long as
+`"partial"`, so the 82-byte maximum is unchanged. Only the incoming-call row types advertise
+`textual` in their marker. Outgoing-call rows and reference rows keep `complete|partial`.
+
+**The fitters.** They charge the whole summary, candidates included, as they charge it today:
+
+- the call-list fit reserves `data.completeness` before choosing rows, under the 65,536-byte
+  response cap;
+- Explore's section fit charges the `meta.native.incoming` header under the 24,576-byte page
+  target and the 49,152-byte full-detail frame.
+
+The summary is mandatory and never trimmed to make a row fit. Its new parts are bounded (3.3),
+so the existing lone-row rules decide the edge cases:
+
+- **The summary and the first row fit:** the page proceeds as today.
+- **Only the summary fits:** the existing lone-row path applies. The first row is emitted alone
+  where that rule allows it, and otherwise the call is refused with the existing typed
+  `response_too_large`. A page never advances without a row.
+- **A zero-row page** (empty relation, or a terminal page) carries the summary, as today.
+
+Paging from `nextOffset` still reaches the end without repeating or skipping a row: candidates
+are the same on every page and never take a row's place.
 
 ## 4. References
 
-**Decision: references keep `complete` and `partial` in 0.3.** `textual` for references waits
-for #1789's fallback probe, its sections 1–3. It doesn't need R1.
+**Decision: references keep `complete` and `partial` in 0.3.** A reference `textual` waits for
+#1789's fallback probe (sections 1–3 of #1789), built as #1789 specifies. R1 isn't needed for a
+syntactic status.
 
-**Why a per-target name test is required, and #1674's one-name probe isn't enough.**
+- **#1674's one-name probe isn't enough.** #1688 deliberately uses no name test (owner ruling,
+  2026-12-17). Prime's condition for any shortcut was that its spellings provably cover the
+  resolver. A file target has many names and aliases, and globs, keyword-only paths, `Self` and
+  reach sites spell none of them.
+- **#1789's N(M), alias inventory, macro chain summaries and name-free shapes are that test.**
+  The fallback probe opens N(M) for unknown alias-producing inputs, and keeps unproven sites
+  without a witness on #1688's rule.
 
-- **#1688 deliberately uses no name test** (owner ruling, 2026-12-17). Prime's condition for any
-  name shortcut was that its spellings provably cover the resolver.
-- **A file target has many names,** not one: every nameable declaration, its module and crate
-  names, and every alias of each, from a checkout-wide inventory.
-- **Some sites spell no name:** globs, keyword-only paths, `Self` and reach sites.
-- #1789's N(M), its alias inventory, its macro chain summaries and its name-free shapes are
-  exactly that test. Nothing smaller is sound.
+**This note proposes no narrower rule for references.** The earlier draft suggested two
+relaxations for `textual` only:
 
-**Why R1 isn't needed.** R1 settles gaps, which only `complete` needs. `textual` runs the same
-fallback probe and classifies what it finds. A producer-settled gap simply isn't a gap.
+- letting proc-macro crates and untrusted macro chains stop opening N(M);
+- applying #1789's section 4 witness test to unproven sites.
 
-**What `textual` for references would be.** It ships in the build that lands #1789's fallback
-probe, or right after it, with its own amendment and version.
+Both are withdrawn. A proc macro or generated alias can leave a *spelled* use in captured text,
+under a name the inventory couldn't recover. Unresolved structural and reach witnesses are
+#1789's to decide.
 
-- **Classes.** These follow 1.5, read with #1789 section 3's table:
-  - a name in N(M) in gap code is `name` (`alias` for a hidden `as`);
-  - a glob, a keyword-only path, `Self` under #1789's rule, or a tuple field is a new
-    blocking `nameFree`;
-  - an unproved include is `include`;
-  - an `OUT_DIR` include is `generated`;
-  - kept literals are `literal` or `macroText`;
-  - an untrusted macro chain whose definitions are checkout text is probed where it is
-    written.
-- **When N(M) is open.** #1789 opens N(M), and falls back to #1688, for every incomplete
-  input. For `textual`, only inputs a text search could read open it:
-  - an unread document;
-  - an `include!` of a checkout path that wasn't followed.
+A reference `textual` needs its own promise, with its own disposition of those cases, ratified
+separately when #1789's probe exists. Until then:
 
-  Inputs that no text search could read anyway don't open it for `textual`, and are not
-  promised:
-  - `OUT_DIR` output;
-  - checkout proc-macro crates;
-  - untrusted macro chains.
+- `ReferenceCompleteness` and the reference markers are unchanged, and don't advertise
+  `textual`;
+- a test asserts that no references answer reports it.
 
-  On this repository, #1789 found N(M) open only because of the fixture packages' `OUT_DIR`
-  include and proc-macro crates. So `textual` for references is reachable here, where `complete`
-  isn't.
-- **Unproven sites.** #1688 counts every residual site in S and lists none, about 868 under
-  `src/` here. For `textual`:
-  - a residual site whose recorded witness doesn't spell N(M) can't reach M by any spelling a
-    text search sees, so it doesn't block;
-  - one whose witness does spell N(M) blocks (`unresolved`), with a candidate row.
+The include-capable signals of 1.5 still apply to #1684's reference probe, since they correct
+the gap test for every name and reference probe.
 
-  This is #1789 section 4's witness test, applied to `textual` only. #1789 asks the owner
-  whether to apply it to `complete` (its question 1). Applying it to the weaker status is part
-  of this note's ratification ([owner question 5](#9-owner-questions)).
-- **Cross-language irrelevance.** Worth checking alongside: the benchmark's JavaScript-file
-  target got 693 Rust gap documents. If no Rust `references:v2` site, reach sites included, can
-  resolve to a non-Rust document, a Rust gap can't hide a reference to a JavaScript file.
-  Those answers would then drop their Rust gaps without any name test. That is #1789's or
-  #1688's rule to make, not this note's.
-- **Outbound answers** (`trellis_references`, Explore `out`) have no target to name. They never
-  report `textual`.
-
-**Shapes in 0.3.**
-
-- `ReferenceCompleteness` is unchanged.
-- #1790's shared `ListStatus` gains `textual`, because the call markers need it. A reference
-  marker never carries it until the reference summary can. The catalog descriptions say so.
-- References acceptance ("References answers apply the same per-target test") is met by the
-  follow-up. Until then, a test asserts that no references answer reports `textual`.
+**Outbound answers** (`trellis_references`, Explore `out`) have no target to name. They never
+report `textual`.
 
 ## 5. Wording
 
-The analysis found that agents ignored the long note. The note said "could hold a site", which
-said nothing about whether the name was there, though Trellis already knew it wasn't. The
-decisive token is the status, and #1790 puts it where projections keep it. The note's job is
-to say plainly what a text search would and wouldn't add. It stays short.
+The analysis found that agents ignored the long note. Its "could hold a site" said nothing
+about whether the name was there, though Trellis already knew it wasn't. The decisive token is
+the status, which #1790 puts where projections keep it. The note's job is to say plainly what a
+search of the same documents would add, and to name the scope of that claim.
 
 **The note**, after #1790 drops the fixed limits sentence. The clauses come in this order;
 those that don't apply are left out.
 
 | Clause | When | Text (example) |
 |---|---|---|
-| Cut | `truncated`, or a page that doesn't cover the relation | today's #1700 text, unchanged |
-| Unproven | `unprovenSites` > 0 | today's text, plus "N more name matches left out as pointing elsewhere; `includeElsewhere:true` lists them" when #1638 omitted unproven callers |
-| Status | `textual`, no candidates | "No unmeasured code spells `open_store`: a text search finds no more sites." |
-| | `textual`, `literal` candidates | "`open_store` appears in unmeasured source only inside 2 macro strings (gapCandidates): a text search finds no more sites." |
-| | `partial`, candidates | "Unmeasured code spells `open_store` in 2 documents that Trellis could not measure (gapCandidates)." |
-| | `partial`, `include` or `unread` | "1 `include!` brings in text Trellis did not read (see gaps)." / "1 searched document was not read (see gaps)." |
+| Cut | `truncated`, an unpinned later page, or a producer page | today's #1700 and #1690 text |
+| Pinned | a pinned last page | "Counts cover the whole relation at the pinned basis; earlier pages hold the other rows." |
+| Unproven | `unprovenSites` > 0 | today's text. When #1638 left out unproven callers, add: "N more name matches pointing elsewhere are unproven; `includeElsewhere:true` lists them." |
+| Status | `textual`, no candidates | "In the 812 searched documents at this basis, no unmeasured code spells `open_store`." |
+| | `textual`, `literal` candidates | "In the 812 searched documents at this basis, `open_store` appears in unmeasured source only in 2 documents' macro strings (gapCandidates)." |
+| | `partial`, candidates | "Unmeasured code spells `open_store` in 2 documents (gapCandidates)." |
+| | `partial`, `include` | "1 document brings in text Trellis could not read (see gaps)." |
+| | `partial`, `unread` | "1 searched document was not read (see gaps)." |
+| | `partial`, `bounds` | "3 more documents with macro strings that spell `open_store` did not fit (see gaps)." |
 | | `complete` | today's text |
-| Unseen | `macroText` or `generated` > 0 | "Neither can see names that macros in 26 documents could build, or build output from 1 `include!`." |
+| Unseen | `macroText` or `generated` > 0 | "Not seen: names that macros in 26 documents could build, and build output from 1 `include!`." |
 
-Every number and name in a clause comes from the summary. A typical `textual` note is about 130
-bytes, for example:
+The searched-document count is the answer's own scope count. Every number and name in a
+clause comes from the summary. A typical `textual` note is about 150 bytes, for example:
 
-> No unmeasured code spells `open_store`: a text search finds no more sites. Neither can see
-> names that macros in 26 documents could build.
+> In the 812 searched documents at this basis, no unmeasured code spells `open_store`. Not
+> seen: names that macros in 26 documents could build.
 
 **`limits`** are unchanged and fixed per relation: `aliases`, `functionValues`, `reExports`,
-`dynamicDispatch`, `implicitCalls` and `procMacros`. The two things a `textual` answer adds to
-what isn't promised, `macroText` and `generated`, are `causes` codes with counts. So no new
-limit code is needed, and `limits` stays the same on every answer of the relation.
+`dynamicDispatch`, `implicitCalls` and `procMacros`. What a `textual` answer adds to what isn't
+promised (`macroText`, `generated`) is carried by `causes` codes with counts.
 
 **Labels.**
 
-- **`coverageIncomplete`** is still present exactly when `gapDocuments > 0` (#1674). Its
-  message follows the status:
-  - `textual`: "Unmeasured source in 26 searched documents; none spells `open_store` in code."
-  - `partial`: today's form, at the first blocking place: "… could hold a site of this answer;
-    first at `path:line` (`cause`)".
-- **The envelope's and the section's `partial` stays `true` on a `textual` answer.**
-  - The rule becomes `status != "complete"`, where #1674 had `status == "partial"`.
-  - `partial` is the shared proof label, and the catalog says "`partial:true` is no proof of
-    absence". A `textual` answer is no proof of absence either.
-  - The distinction lives in `status`, the marker and the note.
-  - [Owner question 3](#9-owner-questions) is the alternative.
+- **`coverageIncomplete`** is present exactly when `gapDocuments > 0` (#1674). Its message
+  follows the answer:
+
+  | Answer | Message |
+  |---|---|
+  | `textual` | "Unmeasured source in 26 searched documents; none spells `open_store` in code." |
+  | `partial`, with a blocking place | today's form, at the first sampled place or candidate: "… could hold a site of this answer; first at `path:line` (`cause`)" |
+  | `partial`, with no blocking place: only non-blocking gap documents, on a page that doesn't cover the relation | "Unmeasured source in 26 searched documents; none spells `open_store` in code; this page does not cover the whole relation (see note)." |
+
+  A `bounds` document is always sampled in `gaps`, so candidate overflow always has a place.
+- **The envelope's and the section's `partial` stays `true` on a `textual` answer.** The rule
+  becomes `status != "complete"`. The catalog says "`partial:true` is no proof of absence",
+  and a `textual` answer is no proof of absence either.
 
 ## 6. Contract
 
@@ -582,71 +670,93 @@ limit code is needed, and `limits` stays the same on every answer of the relatio
 
 File: `docs/amendments/mcp-readonly-pilot-contract/1795-textual-completeness.md`.
 
-> # Amendment (#1795): a `textual` status for incoming calls
+> # Amendment (#1795): a `textual` status for incoming calls, and include-capable gaps
 >
 > - **Issue:** [#1795](https://github.com/SquashMerge/trellis/issues/1795)
 > - **Owner ruling:** *(to record)* the owner ratifies `textual` as a public completeness status,
 >   with the answers to the design note's owner questions
 > - **Date:** *(the ruling's date)*
-> - **Ratification:** proposed, for owner ratification: it adds a status value and changes the
->   `partial` label rule
+> - **Ratification:** proposed, for owner ratification: it adds a status value, changes the
+>   `partial` label rule and supersedes #1790's payload bound for one header
 > - **Amends:** [#1674 the summary](1674-answer-completeness.md#the-summary),
 >   [#1674 labels](1674-answer-completeness.md#labels),
 >   [#1700 completeness of a page](1700-call-list-paging.md#completeness-of-a-page),
 >   [#1738 opaque Rust regions](1738-probes-skip-literals.md#what-a-probe-reads-in-an-opaque-rust-region),
->   #1790's marker *(its file, once merged)*
+>   #1790's marker and payload *(its file, once merged)*
 >
 > `toolVersion` is **75** (previously 74, #1790), the merge batch's value.
 >
+> **Include-capable gaps (every name and reference probe).** An opaque Rust region could hold
+> any name, for `complete` and every other status, when it holds any of:
+>
+> - a built-in `include!` inside a `macro_rules!` body or any macro's token tree;
+> - a direct `include!` the lookup doesn't follow, including any computed path other than
+>   `concat!(env!("OUT_DIR"), "/…")` with a plain descending suffix;
+> - a followed include whose target carries such a signal;
+> - the word `include` in code inside a user macro's tokens or a `macro_rules!` body;
+> - a metavariable in macro-name position in a `macro_rules!` body;
+> - any `mod` token in a macro's tokens or body.
+>
+> A document that imports `include` under another name holds any name wherever it keeps a
+> literal or invokes a user macro. This corrects #1738, which followed a plain-literal
+> `include!` in a macro body from the defining document and ignored the other signals.
+>
+> **Direct leading `..`.** A direct `include!` (not inside any macro) whose one plain literal
+> starts with `../` segments is followed, no higher than the checkout root, when the rest only
+> descends to a captured, read document of the same revision, source set and language. Any
+> other `..` is a gap.
+>
 > **The status.** The completeness of `trellis_incoming_calls`, and of Explore's declaration
-> `callers` sections, adds `textual` between `complete` and `partial`. It means: every
-> name-matched site in measured source is listed, or counted as left out with a way to list it,
-> and a token search for the declaration's name over the searched documents, outside comments
-> and the literals #1738 and #1788 skip, finds no occurrence in unmeasured source that isn't
-> listed in `gapCandidates`. Other answers keep `complete` and `partial`.
+> `callers` sections, adds `textual`. It means: every name-matched site in measured source is
+> listed, or counted as left out with a way to list it; and a token search for the declared
+> name over the searched documents' captured text at the basis, outside comments and the
+> literals #1738 and #1788 skip, finds no occurrence in unmeasured source outside the
+> documents that `gapCandidates` names. The promise is about that captured text, not about
+> other files. Other answers keep `complete` and `partial`.
 >
-> **Causes.** Each gap document has one cause, the first of these that applies:
+> **Causes.** Each gap document has one cause, the first that applies:
 >
-> 1. `unread`: admitted without its text;
-> 2. `include`: an `include!` the lookup doesn't follow, other than an `OUT_DIR` path; a
->    followed one whose text spells the name and isn't a searched document; the word `include`
->    in code, other than naming a built-in `include!` invocation; or a `mod` item in a macro
->    whose file isn't a captured, searched document;
-> 3. `alias`: the name in code, before `as`;
-> 4. `name`: the name in code;
-> 5. `literal`: the name only inside literals a user macro keeps;
-> 6. `included`: an `include!` or macro-loaded `mod` of a searched document whose own text
->    spells the name;
-> 7. `generated`: an `include!` built on `env!("OUT_DIR")`;
-> 8. `macroText`: anything else.
+> 1. `unread`;
+> 2. `include`;
+> 3. `alias`;
+> 4. `name`;
+> 5. `bounds`: a `literal` document whose candidate row did not fit;
+> 6. `literal`;
+> 7. `included`: a direct include of a searched document whose own text spells the name;
+>    the text, not the measurement, is accounted for there;
+> 8. `generated`: a direct `include!(concat!(env!("OUT_DIR"), "/…"))` with a plain
+>    descending suffix;
+> 9. `macroText`.
 >
-> `causes` counts them; the counts sum to `gapDocuments`.
+> **Status rule.** `complete` is unchanged, over the corrected gap test. Otherwise the answer
+> is `textual` when:
 >
-> **Status rule.** `complete` is unchanged. Otherwise the answer is `textual` when it is not
-> truncated, it covers the whole relation (#1700), no document is `unread`, `include`, `alias`
-> or `name`, and every `literal` document is listed. Otherwise it is `partial`. `textual` has
-> the same `limits` as `complete`.
+> - it is not truncated;
+> - it covers the whole relation: offset 0 and not a producer page, or a pinned last page
+>   (#1700);
+> - no document is `unread`, `include`, `alias`, `name` or `bounds`.
+>
+> Otherwise it is `partial`. `textual` has the same `limits` as `complete`.
 >
 > **Summary.**
-> - `gaps` samples at most 3 `unread` or `include` documents, each with its `cause`.
-> - `gapCandidates` lists at most 8 `name`, `alias` or `literal` documents, in path order, each
->   at its first such occurrence: `{path, line, cause, region, unverified:true}`.
-> - `causes` is `[{cause, count}]`, most documents first.
-> - The note says whether a text search would find more, and counts what neither can see.
+>
+> - `gaps` samples at most 3 `unread`, `include` or `bounds` documents, each with its
+>   `cause`.
+> - `gapCandidates` names each `name`, `alias` and `literal` document once, at its first
+>   occurrence, in path order, as `{path, line, cause, region, unverified:true}`. It holds at
+>   most 8 rows and 2,048 encoded bytes.
+> - `causes` counts every document, and the counts sum to `gapDocuments`.
+> - The note names the searched-document count and the basis.
 >
 > **Labels.** The envelope's and the section's `partial` is `status != "complete"`.
-> `coverageIncomplete` keeps its rule; on a `textual` answer its message says no gap spells the
-> name.
+> `coverageIncomplete` keeps its rule, with the messages of the design note's section 5.
 >
-> **Marker.** #1790's `list.status` may be `textual`, equal to the summary's.
+> **Marker and payload.** #1790's `list.status` may be `textual` on incoming-call rows only.
+> The incoming-calls header may exceed #1790's fixed-retained-payload bound by the new fields'
+> bounded size; every other header keeps that bound.
 >
-> **Include paths.** An `include!` literal's leading `../` segments are followed, no higher than
-> the checkout root, when the rest only descends to a captured, read document of the same
-> revision, source set and language. A captured document's directory is a real directory, so
-> its parent is too. Any other `..` is a gap, as before.
->
-> **Unchanged:** outgoing calls, call graphs, every references answer (`ReferenceCompleteness`),
-> `referenceCoverage`, the probes' matching rules, `limits`, bounds and caps.
+> **Unchanged:** outgoing calls, call graphs, every references answer, `referenceCoverage`,
+> `limits`, the response caps and the lone-row rules.
 
 ### 6.2 Pointers
 
@@ -659,12 +769,12 @@ Each pointer is one line, placed right after the rule it changes:
 - **#1700 [Completeness of a page](../amendments/mcp-readonly-pilot-contract/1700-call-list-paging.md#completeness-of-a-page):**
   after the `status` bullet.
 - **#1738 [What a probe reads](../amendments/mcp-readonly-pilot-contract/1738-probes-skip-literals.md#what-a-probe-reads-in-an-opaque-rust-region):**
-  after the `include!` bullet's "For names and references" sub-bullet. This is for the
-  include-path rule. If that rule lands first as its own change (owner question 7), it carries
-  its own amendment, and this one drops the part.
-- **#1790's marker:** in `1790-list-status-on-first-row.md` "The marker", after its "Values"
-  bullet, once #1790 has merged.
-- **#1688:** none in 0.3. The references follow-up adds its own.
+  after the `include!` bullet, for the include-capable gaps and the direct leading `..`. If
+  those land first on their own ([owner question 7](#9-owner-questions)), they carry their own
+  amendment, and this one drops them.
+- **#1790's file:** "The marker", after its "Values" bullet, and "Payload", once #1790 has
+  merged.
+- **#1688:** none.
 
 `python3 tools/amendments.py` checks the header, the back-links and the links when the file is
 added.
@@ -675,32 +785,32 @@ added.
 |---|---|
 | Tool descriptions and default advertised envelopes | unchanged, so code-mode discovery is unchanged: `DISCOVERY_BYTES`, `EXPLORE_DISCOVERY_BYTES` and #1744's pins |
 | Advertised Explore entry (≤ 3,072, ≤ 4,096 per #1744) | 0 |
-| **Full Explore entry (≤ 12,288)** | **0, staying at 11,335.** Explore's full schema leaves native call rows and section `meta` open, and A′ keeps it there (#1790 §4.3). `textual` adds nothing to it. |
-| `trellis_incoming_calls` full output schema | about +1,000 bytes: `textual` in `status`; closed `causes` and `gapCandidates`, with their enums and one-line descriptions; `cause` on `gaps` items. Outgoing calls and call graphs keep their own `Completeness` unchanged. |
-| #1790's `ListStatus`, in the call lists' and `trellis_references`' schemas | +10 bytes each: `"textual"` in its `status` enum |
-| Full `all` catalog | about +1,030, on top of #1790's +280, against 267,173 today: far under #1725's 507,904-byte headroom line |
+| **Full Explore entry (≤ 12,288)** | **0, staying at 11,335.** Explore's full schema leaves native call rows and section `meta` open, as A′ keeps them. |
+| `trellis_incoming_calls` full output schema | about +1,000 bytes: `textual` in its own `status` enum; closed `causes` and `gapCandidates`, with their enums and one-line descriptions; `cause` on `gaps`; `textual` in the marker on its row types. The closed enum change is scoped to this tool. |
+| Outgoing calls, call graphs, `trellis_references` | unchanged; they don't advertise a status they can't return |
+| Full `all` catalog | about +1,000, on top of #1790's +280, against 267,173 today: far under #1725's 507,904-byte headroom line |
 
 **`toolVersion`:** provisionally **75**, one past #1790's 74. The supervisor assigns the merge
-batch's value. The catalog fixtures are re-blessed.
+batch's value.
 
 ### 6.4 Ratification
 
-- **Owner:** `textual`, a new public status value and a change to the `partial` label rule,
-  together with the questions in section 9.
-- **Supervisor:** the include-path rule of [2.2](#22-companion-leading--in-an-include-path), if it
-  lands on its own. It is a #1738 precision fix in the sound-probe direction, and it is needed
-  for `complete` too.
+- **Owner:** the new status, the `partial` label rule and the #1790 payload exception, with the
+  questions in section 9.
+- **Supervisor:** the include-capable gaps and the direct leading `..` of 1.5 and 2.2, if they
+  land on their own first. They are #1738 corrections in the sound-probe direction, and they
+  are needed for `complete` too.
 
 ## 7. Tests
 
-Unit tests go in `src/store/unmeasured.rs` (`unmeasured::tests`): classification, masks and
-the include lookup. Published-fixture tests go in `src/mcp/projection/completeness_tests.rs`.
+Unit tests go in `src/store/unmeasured.rs`: classification, signals, the include lookup and
+the candidate budget. Published-fixture tests go in `src/mcp/projection/completeness_tests.rs`.
 
 Each fixture asserts:
 
 - `status`, `gapDocuments` and `causes`;
 - `gaps` and `gapCandidates`, with path, line, cause and region;
-- the note's status clause;
+- the note's status clause, and `coverageIncomplete`;
 - the marker.
 
 It does so for `trellis_incoming_calls`, and for an Explore `callers` section where the case
@@ -709,198 +819,207 @@ says so. Every Rust program in a negative case is one that stable rustc accepts.
 ### 7.1 Positive: `textual`
 
 - **P1. The floor.** A cross-document user macro is invoked with a literal that doesn't spell
-  the target (the `selected_ensure!` shape), and the target is called in measured code.
-  - Result: `textual`, `causes:[{cause:"macroText",count:1}]`, `gaps:[]`, `gapCandidates:[]`. The note has
-    the "no more sites" clause and the "macros in 1 document" clause.
+  the target (the `selected_ensure!` shape).
+  - Result: `textual`, `causes:[{cause:"macroText",count:1}]`, `gaps:[]`, `gapCandidates:[]`.
   - The marker is `{scope:"nativeCalls", status:"textual", gapDocuments:1}`.
   - The same in an Explore `callers` section, in both detail modes.
-- **P2. A literal candidate.** `relay!("open_store")` with `relay!` a user macro: `textual`,
-  with one `literal` candidate at the invocation's line, region `macro`. A decoded-escape
-  variant (`"\x6fpen_store"`) gives the same candidate.
-- **P3. Build output.** `include!(concat!(env!("OUT_DIR"), "/generated.rs"))`: `textual`,
-  `generated:1`.
+- **P2. Literal candidates.** `relay!("open_store")` twice, on different lines, in one
+  document: `textual`, with one `literal` row at the first line. The promise names documents.
+  A decoded-escape variant gives the same row.
+- **P3. Build output.** A direct `include!(concat!(env!("OUT_DIR"), "/generated.rs"))`:
+  `textual`, `generated:1`.
 - **P4. No producer.** Every caller is listed `noTarget`, with no gap: `textual`, with
-  `unprovenSites` equal to the row count. Not `complete`.
-- **P5. Left out, unproven.** A #1638-omitted caller whose binding is stale: `textual`. The note
-  names `pointsElsewhereOmitted` and `includeElsewhere`.
-- **P6. Followed includes.**
-  - `include!("../build/inputs.rs")` from `src/inputs_tests.rs`, where `build/inputs.rs` is
-    captured and searched (2.2):
-    - its text doesn't spell the target: the includer isn't a gap document for that include;
-    - its text spells it: `included`, `textual`, and the call is listed as a row from
-      `build/inputs.rs`.
-  - The same shape with `include! { "piece.rs" }` (brace form).
-- **P7. A macro-loaded module that is captured.** `items! { mod inner; }` with `inner.rs`
-  captured and searched (#1788 C4): `included`, `textual`.
-- **P8. A pinned last page.** A pinned last page of a `textual` relation is `textual`. Page 2
-  without `expectedBasis` is `partial`, with #1700's note.
-- **P9. Exactly 8 `literal` documents** give `textual`, with 8 candidates.
-- **P10. Not promised: built identifiers.** Each of these is `textual`, with `macroText` and the
-  note's "macros could build" clause:
-  - `concat_idents!(open_, store)()` (#1762's concat case);
+  `unprovenSites` equal to the row count.
+- **P5. Left out, unproven.** A #1638-omitted caller with a stale binding: `textual`. The note
+  names `includeElsewhere`.
+- **P6. A direct leading `..`.** A direct `include!("../build/inputs.rs")` from
+  `src/inputs_tests.rs`, where `build/inputs.rs` is captured and searched:
+  - its text doesn't spell the target: no gap document for it, and `complete` if nothing else
+    applies;
+  - its text spells it: `included`, `textual`, and the call is listed from `build/inputs.rs`.
+- **P7. A pinned last page** of a `textual` relation is `textual`, with the "Pinned" clause.
+- **P8. Exactly at the budget.** Eight `literal` documents whose rows encode to exactly 2,048
+  bytes give `textual`, with 8 rows.
+- **P9. Not promised: built identifiers.** Each of these is `textual`, with `macroText` and the
+  "Not seen" clause:
+  - `concat_idents!(open_, store)()`;
   - `${concat(open_, store)}` in a local macro;
   - `paste! { [<open _store>]() }`.
 
-  `gapDocuments` is 1, so the answer is never `complete`. Grep for the name finds none of
-  them.
-
 ### 7.2 Negative: `partial`
 
-Each case asserts `partial`, the cause, and the candidate or gap at the stated place.
+Each case asserts `partial`, the cause, and the candidate or gap place. The include-capable
+cases also assert the answer is not `complete` when nothing else is a gap.
 
-- **N1. Identifier in a user macro.** `relay! { open_store }`: `name`, with a candidate at the
-  invocation, region `macro`. This is #1762's `user_macros_could_hold_a_site_whatever_their_arguments`.
-- **N2. The name in a macro body.** `relay! { 1 }` with
-  `macro_rules! relay { ($x:literal) => { open_store() + $x } }` in a searched document:
-  `name`, with a candidate at the definition's line, region `macroRules`.
-- **N3. A real call inside macro arguments.** `expired!("source", store.open_store(…))`, the
-  benchmark's single in-gap spelling in a test macro: `name`, with one candidate.
-- **N4. Unfollowed includes.** Each gives `include`, sampled in `gaps`:
-  - `include!("target.inc")` with an uncaptured `.inc`;
-  - the symlinked `link/../piece.rs` (a `..` that isn't leading);
-  - a five-edge chain past the depth bound;
+- **N1. Prime's four controls,** each compiled with stable rustc. Each is `include`, and not
+  `complete`:
+  - `invoke!(include)` with `$m!(stringify!(piece))` (signal 4, plus signal 5 at the
+    definition);
+  - `OUT_DIR` with `/../../../../../src/piece.inc` (signal 2);
+  - a macro emitting `mod outer { mod hidden; }`, with both `src/outer/hidden.rs` and
+    `src/hidden.rs` captured (signal 7);
+  - a macro in `src/defs/relay.rs` with `include!("../piece.inc")`, invoked from `src/main.rs`
+    (signal 1).
+
+  Each is also run through #1684's reference probe, which must count it as a gap.
+- **N2. The other signals.** Each gives `include`:
+  - `use std::include as inc; inc!("piece.inc")` (signal 6);
+  - `$a ! $c` with `m!(include, ("piece.inc"))` (#1788 N4);
+  - a forwarder `macro_rules! fwd { ($s:literal) => { include!($s) } }` in a searched document,
+    with an invocation in another document (#1788 N1, N2, N3, N14, N15, N17–N19 and N21, each
+    with its forwarder searched);
+  - `load!(mod, hidden)` and `($n:ident) => { mod $n; }` (#1788 N20, N22);
+  - a direct `include!` of an uncaptured `.inc`;
+  - `link/../piece.rs`, a `..` that isn't leading;
+  - `concat!(env!("CARGO_MANIFEST_DIR"), "/x.rs")`;
+  - a five-edge chain;
   - more than 64 missing targets;
-  - `include!(concat!(env!("CARGO_MANIFEST_DIR"), "/x.rs"))`.
-- **N5. Forwarders, seen at their definition.** A forwarder's definition is in a searched
-  document, and the invocation's literal doesn't spell the target. Each case gives `include` at
-  the definition's `include!($s)`:
-  - #1788 N1: `outer!("piece.inc")` → `inner!` → `include!($s)`, local, and a three-deep
-    chain;
-  - #1788 N2: `$x:tt` forwarded into `include!`;
-  - N3's wild run, with `relay!` local, and with it cross-document;
-  - #1762's `use pass as json;` with a local forwarding `pass`;
-  - #1788 N14 (`#[macro_use] mod fwd`), N15 (qualifier stripping), N17 (`async!` in edition
-    2015), N18 and N19 (generated bindings), and N21 (`include!` in item position), each with
-    its forwarder searched.
-- **N6. Assembled invocations** (#1788 N4): `$a ! $c` with `m!(include, ("piece.inc"))`, and
-  the separator-change variant. The word `include` in code gives `include`.
-- **N7. Macro-loaded modules not captured.** Each gives `include` (#1788 C4):
-  - N20's symlinked `hidden.rs`;
-  - `#[path = "code.inc"] mod hidden;` through `items!`;
-  - `load!(mod, hidden)` (N22);
-  - `($n:ident) => { mod $n; }`.
-- **N8. A hidden rename.** `relay! { use crate::store::open_store as open; }`: `alias`, with a
-  candidate.
-- **N9. A shadowed `format!` that consumes a named argument.**
-  `macro_rules! format { … }` with `format!("{}", open_store = 1)`: `name`. The argument name
-  is code.
-- **N10. Uncertain boundaries.** #1762's `r#r` before an escaped literal, followed by the name:
-  `name`.
-- **N11. Other spellings.** A Kelvin-sign spelling for a name with `K`, and a non-ASCII byte
-  for a non-ASCII name: `name`.
-- **N12. Unread.** An oversized searched document: `unread`.
-- **N13. Whole-document gap.** A Rust document with parser recovery that spells the name only
-  in a comment: `name`, region `document`. This is conservative, since it has no masks.
-- **N14. Bounds.**
-  - A truncated page (`limit`, and the response bytes) is `partial` with today's note.
-  - Nine `literal` documents give `partial`, with 8 candidates and `causes` `literal:9`.
-- **N15. Not textual surfaces.** None of these ever reports `textual`, on the same fixtures:
-  outgoing calls, Explore `callees`, both call-graph directions, `trellis_references`, Explore
-  `references` and observed users.
+  - a followed direct include whose target has an unfollowed include (propagation).
+- **N3. Identifiers and bodies.** Each gives `name`, with a candidate:
+  - `relay! { open_store }`, at the invocation, region `macro` (#1762's
+    `user_macros_could_hold_a_site_whatever_their_arguments`);
+  - `relay! { 1 }` with `open_store() + $x` in a searched definition, at the definition,
+    region `macroRules`;
+  - `expired!("source", store.open_store(…))`, at the invocation.
+- **N4. Renames and spellings.**
+  - `relay! { use crate::store::open_store as open; }` gives `alias`.
+  - A shadowed `format!` that consumes `open_store = 1` gives `name`.
+  - `r#r` before an escaped literal, followed by the name, gives `name`.
+  - A Kelvin-sign spelling, and a non-ASCII spelling, give `name`.
+- **N5. Unread, and whole-document gaps.**
+  - An oversized searched document gives `unread`.
+  - A parser-recovery document that spells the name only in a comment gives `name`, region
+    `document`.
+- **N6. Pages.**
+  - A truncated page is `partial`.
+  - Page 2 without `expectedBasis` is `partial`, and its warning is the "this page does not
+    cover the whole relation" form.
+  - A `segment:"producer"` page at offset 0 is `partial`.
+- **N7. Byte and count bounds.** Each makes the answer `partial`, with `literal` documents
+  turned into `bounds` and sampled in `gaps`:
+  - nine `literal` documents: 8 rows, then `bounds:1`;
+  - eight `literal` documents whose rows encode one byte past 2,048: 7 rows, then `bounds:1`;
+  - Prime's eight 1,510-byte control-character paths: 0 or 1 rows, the rest `bounds`, and an
+    encoded `gapCandidates` of at most 2,066 bytes.
+- **N8. Response caps.** The summary always carries its bounded new fields.
+  - Standalone (65,536-byte cap), and Explore at the 24,576-byte page target and the
+    49,152-byte full-detail frame: a fixture where the summary, warning and note fit only
+    without the first row takes the existing lone-row path, or the typed `response_too_large`
+    refusal. A page never advances without a row.
+  - A zero-row terminal page carries the summary.
+  - Paging from `nextOffset` across a candidate-bearing relation neither repeats nor skips a
+    row.
+- **N9. Surfaces that never report `textual`,** on the same fixtures: outgoing calls, Explore
+  `callees`, both call-graph directions, `trellis_references`, Explore `references` and
+  observed users. Their schemas don't list it.
 
 ### 7.3 Rewritten tests
 
-- **The #1762 regressions stay non-`complete`.** Each existing fixture in
-  `completeness_tests.rs` keeps its `gapDocuments` and its first place. Those that relied only
-  on a kept literal that doesn't spell the target now assert `textual` with `macroText`, not
-  `partial`. Today that is the `selected_ensure!`-shaped fixture, `helper::json!` and
-  `helper::params!` without a searched forwarder, and the rebinding fixtures (`mod
-  serde_json`, `use helper as serde_json`, `mod std`, the mixed-root `use`, the unfinished
-  `use` past 4 KiB). Each also gets a twin with the target spelled in the literal (`literal`)
-  or in code (`name`).
-- **#1788's 7.4 no-credit control.** It asserts that the calls answer isn't `complete`, with
-  `gapDocuments` and the gap place unchanged, instead of `status:"partial"`. The cause is
-  `include` when its `relay!` forwards to `include!` in a searched definition, and `macroText`
-  otherwise.
-- **`gaps` samples.** Tests that pinned `gaps` to the first gap documents of any kind are
-  rewritten to the new rule (3.1). They pinned a dropped invariant.
+- **#1762 fixtures** in `completeness_tests.rs` keep `gapDocuments` and their first place.
+  - Those that relied only on a kept literal that doesn't spell the target now assert
+    `textual` with `macroText`. That covers `helper::json!` and `helper::params!` without a
+    searched forwarder, and the rebinding fixtures (`mod serde_json`, `use helper as
+    serde_json`, `mod std`, the mixed-root `use`, the unfinished `use` past 4 KiB).
+  - Those with a searched forwarder assert `include`.
+  - Each gets a twin with the target spelled in the literal (`literal`) or in code (`name`).
+- **#1788's 7.4 no-credit control** asserts that the calls answer isn't `complete`, with its
+  cause, instead of `status:"partial"`.
+- **`gaps` samples.** Tests that pinned `gaps` to the first gap documents of any kind follow
+  the new rule. They pinned a dropped invariant.
+- **#1790's fixed-retained-payload test** excludes the incoming-calls header's new fields, by
+  the bounded amount of 3.3, and keeps every other header's bound.
 
 ### 7.4 Monotonicity
 
-A property-style unit test over the classifier's inputs checks two things:
+A unit test over the classifier's inputs checks three things:
 
-- `complete` never coincides with a `textual` blocker;
-- removing a gap document never moves an answer from `textual` to `partial`.
+- `complete` never coincides with any blocking cause;
+- removing a gap document never moves an answer from `textual` to `partial`;
+- every include-capable signal is a gap document for both statuses, whatever the old matching
+  rule gives.
 
 ## 8. Expected effect
 
-The issue estimates about 0.3–0.7M tokens per benchmark run. This design ships calls first,
-which changes how that estimate splits.
+The issue estimates about 0.3–0.7M tokens per benchmark run. This design ships calls first.
 
 **What the estimate rests on:**
 
-1. **Agents see the status.** #1790's A′ marker carries it on the first row, where rows-only
-   projections keep it. The direct saving below is counted only after answers whose status the
-   agent saw.
-2. **The floor really is `macroText`.** On the benchmark's six single-target calls answers,
-   the analysis reconstructed 25 of the 27 floor documents. Those without an `include!` hold
-   user or unlisted macros whose literals don't spell the target, so they are `macroText`
-   here. Of the `include!`s in the corpus:
-   - one document's are followed, and it is a gap only for names its included files spell;
-   - one is build output (`generated`);
-   - two use a leading `..`, which needs the [include-path rule](#22-companion-leading--in-an-include-path).
+1. **Agents see the status.** #1790's marker carries it on the first row. The direct saving
+   below counts only answers whose status the agent saw.
+2. **The floor is `macroText`, and the corpus has no include-capable signal outside the
+   accepted shapes.** On the benchmark's six single-target calls answers, the analysis
+   reconstructed 25 of the 27 floor documents.
+   - Those without an `include!` hold user or unlisted macros whose literals don't spell the
+     target, so they are `macroText`.
+   - The corpus's `include!`s are all direct: one document's are followed, one is the exact
+     `OUT_DIR` shape, and two use a leading `..`. That last pair needs
+     [2.2](#22-companion-leading--in-a-direct-include).
+   - The corpus has no `$m!`, no macro-emitted `mod`, and no `include` word passed to a user
+     macro.
 
-   **Without that rule, every calls answer on that corpus stays `partial`,** and the calls
-   saving is 0.
+   **Without 2.2, every calls answer there stays `partial`.**
 3. **Five of the six targets have no in-gap spelling,** so they become `textual` with no
-   candidates. The sixth has one code spelling inside a test macro, so it stays `partial`,
-   with one candidate.
+   candidates. The sixth stays `partial` with one candidate.
 
 **Calls, in 0.3.**
 
 - **Direct:** about **0.2M per run**. That is the verification greps that found nothing new
   after the five flipped answers: 20 calls, about 198k tokens.
-- **Upper bound:** about **0.4–0.6M**. That assumes agents stop after `textual` as they
-  stopped after `complete`. In the 12-17 run, the follow-up after `complete` answers was 22
-  calls and about 0.21M. The follow-up in the windows of the five answers was about 0.58M, but
-  part of it found rows the agent hadn't fetched yet, which no status removes.
-- **The sixth answer** saves nothing directly. Its follow-up (about 0.55M) was mostly context
-  reads about the receiver's type, which no status removes. With
-  [owner question 2](#9-owner-questions) answered the other way, it would be `textual` with one
-  candidate, and might save part of that.
+- **Upper bound:** about **0.4–0.6M**, if agents stop after `textual` as they stopped after
+  `complete`. In the 12-17 run, the follow-up after `complete` answers was 22 calls and about
+  0.21M. The follow-up in the five answers' windows was about 0.58M, part of it greps that found
+  rows the agent hadn't fetched yet.
 
-**References, later** ([section 4](#4-references)). The two 693-document answers had about 81k
-tokens of verification greps that found nothing new. Most of their larger follow-up found
-unfetched rows, which a paging marker addresses, not a status.
+**This repository today differs from the benchmark corpus.** It holds a fixture document whose
+macro emits `mod inner;` (#1788 C4). Under the simplest sound rule that is `include`, so every
+incoming-calls answer whose scope searches that fixture is `partial` here. Recovering it needs a
+proof of the effective module directory, which is left for a later design.
 
-**What it does not move.** The largest remaining follow-up is context reads for attributes
-Trellis doesn't return, and greps that stand in for paging (about 0.84M found only unfetched
-rows). Each needs its own fix.
+**References.** No change until a reference `textual` is separately defined (section 4). The
+two 693-document answers had about 81k tokens of verification greps that found nothing new.
+
+**What it does not move.** Context reads for attributes Trellis doesn't return, and greps that
+stand in for paging (about 0.84M found only unfetched rows).
 
 **Re-measure.** The build reports, on this repository with the real binary:
 
 - the incoming-calls status distribution;
-- the `causes` histogram for a sample of targets, as #1762 did.
-
-The next benchmark measures the token effect.
+- the `causes` histogram for a sample of targets;
+- how many documents the corrected gap test adds for `complete`.
 
 ## 9. Owner questions
 
-1. **Ratify `textual`** as a public status of incoming-calls completeness, with the promise in
-   [1.1](#11-the-promise), the causes in [1.5](#15-what-each-gap-document-holds) and the
-   "not promised" list in [1.7](#17-not-promised). **Recommended: yes.**
-2. **A code spelling in a gap:** `partial` with a candidate (recommended, the issue's rule), or
-   `textual` with a candidate.
-   - **For `partial`:** `textual` then means "Trellis believes the rows are all the sites".
-     A likely missed site, such as a real call passed to a test macro, never hides behind it.
-   - **For `textual`:** the candidate is listed, so a text search still finds nothing more, and
-     the benchmark's sixth answer would flip.
-   - **Recommended: `partial`.**
-3. **The `partial` label on a `textual` answer:** keep `true` (recommended), since the label
-   means "no proof of absence", or set it to `false`.
-4. **Aliases in the name set for calls:** not in 0.3 (recommended). They would make `textual`
-   stricter than `complete` about renames ([1.3](#13-the-name-set)). Revisit them together with
-   lifting the `aliases` limit, using #1789's inventory.
-5. **References:** defer `textual` to #1789's fallback probe (recommended), and when it lands,
-   accept two things for `textual` only:
-   - #1789 section 4's witness test, for unproven sites;
-   - the narrower set of inputs that open N(M) ([section 4](#4-references)).
-6. **The residual risk** of [1.7](#17-not-promised): an uncaptured file reached only through a
-   macro defined outside the searched documents. **Recommended: accept it**, stated in the
-   "not promised" list. The alternative is to make every user-macro literal block `textual`,
-   which keeps today's floor.
-7. **The include-path rule** of [2.2](#22-companion-leading--in-an-include-path): land it first,
-   on its own, as a #1738 precision fix under supervisor ratification. **Recommended: yes.** It
-   is sound for `complete` too, and the calls estimate depends on it.
-8. **Call graphs:** `complete` and `partial` only in 0.3 (recommended). A per-hop `textual`
-   needs a multi-name test and a per-hop summary.
+1. **Ratify `textual`** for incoming-calls completeness, with:
+   - the promise in [1.1](#11-the-promise), scoped to the selected captured documents at the
+     basis, naming matched documents with one sample each;
+   - the causes in [1.5](#15-what-each-gap-document-holds);
+   - the list in [1.7](#17-not-promised).
+
+   **Recommended: yes.**
+2. **A code spelling in a gap.**
+   - **`partial`, with a candidate (recommended, the issue's rule).** `textual` then means
+     "Trellis believes the rows are all the sites".
+   - **`textual`, with a candidate.**
+3. **The `partial` label on a `textual` answer.** Keep it `true` (recommended), or set it to
+   `false`.
+4. **Aliases in the name set for calls.** Not in 0.3 (recommended). Revisit them together with
+   lifting the `aliases` limit.
+5. **References.** Defer a reference `textual` until #1789's fallback probe is built, then
+   define and ratify its own promise (recommended). This note asks for no narrower alias,
+   N(M)-opening or witness rule.
+6. **The residual risk** of [1.7](#17-not-promised): a file Trellis never captured, reached
+   only through a macro defined outside the searched documents. **Recommended: accept it**,
+   only as part of a promise that is explicitly about the pinned, selected, captured
+   documents, as the note and the amendment say. It is not a stop signal for a
+   repository-wide or live grep. An observed include or module of unknown source always
+   blocks.
+7. **The #1738 corrections** of [1.5](#15-what-each-gap-document-holds) (include-capable
+   gaps) and [2.2](#22-companion-leading--in-a-direct-include) (a direct leading `..`). Land
+   them first, on their own, as supervisor-ratified #1738 fixes (recommended). They tighten
+   `complete` where Prime's controls show it is unsound today. The leading `..` relaxes it only
+   for a proved direct anchor.
+8. **Call graphs.** `complete` and `partial` only, in 0.3 (recommended).
+9. **The #1790 payload exception.** The incoming-calls header may exceed #1790's
+   fixed-retained-payload bound by the bounded new fields, about 2.7 KB at worst
+   (recommended). The alternative is to keep #1790's bound by returning candidates only on
+   request.
