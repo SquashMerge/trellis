@@ -1983,7 +1983,10 @@ impl Run<'_> {
                     snapshot: frozen,
                     delta,
                     nested: produced.nested.as_ref().map(|nested| &nested.part),
-                    expansions: produced.expansions.as_ref(),
+                    expansions: Some(batch::Expansions {
+                        root: produced.expansions.as_ref(),
+                        budget: self.expansions,
+                    }),
                 },
             )
         });

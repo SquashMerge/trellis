@@ -361,6 +361,16 @@ impl Budget {
         Ok(charge)
     }
 
+    /// Reserve `memory` live bytes, for a decode, copy or encode the run is about to make;
+    /// nothing is reserved when it does not fit.
+    pub fn reserve(&mut self, memory: u64) -> Result<(), Failure> {
+        self.memory = self
+            .memory
+            .checked_sub(memory)
+            .ok_or(Failure::Limit("extension memory"))?;
+        Ok(())
+    }
+
     /// Return the live memory of a decoded sidecar that is no longer held; its bytes and
     /// records stay charged.
     pub fn release(&mut self, charge: Budget) {

@@ -3,7 +3,6 @@
 //! after the producer's own artifact; the batch then carries both.
 
 use super::*;
-use crate::expansions::Entry;
 use crate::producer::nested::{self, Root};
 use crate::producer_records::{NestedRoot, NestedRoots};
 use sha2::Digest;
@@ -62,10 +61,10 @@ impl NestedOutput {
     }
 }
 
-/// How one root's emission ended: its rewritten bytes, their document count, the sidecar
-/// entries of a part that has them (#1690 B1a), and how it was emitted.
+/// How one root's emission ended: its rewritten bytes, their document count, its sidecar
+/// (#1690 B1a), not yet decoded, and how it was emitted.
 enum Emitted {
-    Bytes(Vec<u8>, u64, Option<Vec<Entry>>, &'static str),
+    Bytes(Vec<u8>, u64, nested::PartSidecar, &'static str),
     Failed(String),
 }
 
@@ -381,26 +380,11 @@ impl Run<'_> {
                 continue;
             }
             output.reemitted.extend(root.documents.iter().cloned());
-            let emitted = match cache.get(&root.session, &root.key, limit) {
-                // A hit stored with a sidecar gives `cache` entries, charged to the run's
-                // expansion budget before they are decoded; one stored without gives none, so
-                // its documents are `bare` (#1690 B1a, B2). A hit whose entries no longer fit
-                // fails its root, as one over the artifact bound does.
-                Some(hit) => match hit.expansions {
-                    None => Emitted::Bytes(hit.bytes, hit.documents, None, "cache"),
-                    Some(stored) => match self.expansions.charge(&stored) {
-                        Ok(_) => match nested::cache_entries(&stored) {
-                            Ok(entries) => {
-                                Emitted::Bytes(hit.bytes, hit.documents, Some(entries), "cache")
-                            }
-                            Err(error) => Emitted::Failed(typed_code(&error).1),
-                        },
-                        Err(crate::expansions::Failure::Limit(limit)) => {
-                            Emitted::Failed(format!("limit_exceeded: {limit}"))
-                        }
-                        Err(failure) => Emitted::Failed(failure.to_string()),
-                    },
-                },
+            // A hit stored with a sidecar brings it undecoded, and only when it fits what the
+            // run's expansion budget has left; one stored without brings none, so its
+            // documents are `bare` (#1690 B1a, B2).
+            let emitted = match cache.get(&root.session, &root.key, limit, self.expansions.bytes) {
+                Some(hit) => Emitted::Bytes(hit.bytes, hit.documents, hit.expansions, "cache"),
                 None => {
                     let fresh = match resident {
                         Some((owner, driver)) => {
@@ -436,28 +420,25 @@ impl Run<'_> {
                         Err(error) if ends_run(&error) => return Err(error),
                         Err(error) => Emitted::Failed(typed_code(&error).1),
                         Ok((artifact, sidecar, via)) => {
-                            match nested::rewrite(&artifact, root, None).and_then(
-                                |(bytes, documents)| {
-                                    let entries = sidecar
-                                        .map(|sidecar| nested::rewrite_expansions(&sidecar, root))
-                                        .transpose()?;
-                                    Ok((bytes, documents, entries))
-                                },
-                            ) {
-                                Ok((bytes, documents, entries)) => {
+                            match nested::rewrite(&artifact, root, None) {
+                                Ok((bytes, documents)) => {
                                     if let Err(error) = cache.put(
                                         &root.session,
                                         &root.key,
                                         &bytes,
                                         documents,
-                                        entries.as_deref(),
+                                        sidecar.as_ref(),
                                     ) {
                                         let _ = writeln_stderr(&format!(
                                             "nested root {} output not cached: {error:#}",
                                             root.dir
                                         ));
                                     }
-                                    Emitted::Bytes(bytes, documents, entries, via)
+                                    let sidecar = match sidecar {
+                                        Some(validated) => nested::PartSidecar::Session(validated),
+                                        None => nested::PartSidecar::None,
+                                    };
+                                    Emitted::Bytes(bytes, documents, sidecar, via)
                                 }
                                 Err(error) => Emitted::Failed(typed_code(&error).1),
                             }
@@ -465,24 +446,28 @@ impl Run<'_> {
                     }
                 }
             };
-            let emitted = match emitted {
-                Emitted::Bytes(bytes, documents, entries, via) => {
-                    let checked = nested::check_owned(&bytes, root).and_then(|()| {
-                        ensure!(
-                            nested::fits(total, bytes.len() as u64, limit),
-                            "limit_exceeded: producer artifact bytes"
-                        );
-                        Ok(())
-                    });
-                    match checked {
-                        Ok(()) => Emitted::Bytes(bytes, documents, entries, via),
-                        Err(error) => Emitted::Failed(typed_code(&error).1),
-                    }
+            // A part is accepted only when its documents are its root's, it fits the artifact
+            // bound, and its sidecar entries fit what the run's expansion budget has left: the
+            // entries are decoded only then, and stay charged while they are kept (B2).
+            let kept = match emitted {
+                Emitted::Bytes(bytes, documents, sidecar, via) => {
+                    let checked = nested::check_owned(&bytes, root)
+                        .and_then(|()| {
+                            ensure!(
+                                nested::fits(total, bytes.len() as u64, limit),
+                                "limit_exceeded: producer artifact bytes"
+                            );
+                            Ok(())
+                        })
+                        .and_then(|()| nested::keep_part(&mut self.expansions, &sidecar, root));
+                    checked
+                        .map(|entries| (bytes, documents, entries, via))
+                        .map_err(|error| typed_code(&error).1)
                 }
-                failed => failed,
+                Emitted::Failed(code) => Err(code),
             };
-            match emitted {
-                Emitted::Bytes(bytes, documents, entries, via) => {
+            match kept {
+                Ok((bytes, documents, entries, via)) => {
                     total += bytes.len() as u64;
                     output.part.bytes.extend_from_slice(&bytes);
                     output.part.expansions.extend(entries.unwrap_or_default());
@@ -497,7 +482,7 @@ impl Run<'_> {
                         build_scripts_scan: None,
                     });
                 }
-                Emitted::Failed(code) => {
+                Err(code) => {
                     let _ = writeln_stderr(&format!("nested root {} failed: {code}", root.dir));
                     output.record.roots.push(NestedRoot {
                         path: root.dir.clone(),

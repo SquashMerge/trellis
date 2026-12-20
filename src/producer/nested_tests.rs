@@ -309,10 +309,14 @@ fn a_roots_output_is_rewritten_to_its_own_checkout_paths() {
         entry("../src/main.rs"),
         entry("src/other.rs"),
     ]);
-    let entries = nested::rewrite_expansions(
-        &crate::expansions::ValidatedSidecar::assume_validated(sidecar),
+    let entries = nested::keep_part(
+        &mut crate::expansions::Budget::of(&crate::semantic_batch::BatchLimits::PRODUCTION),
+        &nested::PartSidecar::Session(crate::expansions::ValidatedSidecar::assume_validated(
+            sidecar,
+        )),
         &root,
     )
+    .unwrap()
     .unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].path, "ws/src/lib.rs");
@@ -323,49 +327,71 @@ fn a_roots_output_is_rewritten_to_its_own_checkout_paths() {
 fn the_cache_returns_only_the_entry_of_the_same_key() {
     let dir = tempfile::tempdir().unwrap();
     let cache = nested::Cache::new(dir.path());
-    assert!(cache.get("s", "k", 1024).is_none());
+    assert!(cache.get("s", "k", 1024, 1024).is_none());
     cache.put("s", "k", b"bytes", 3, None).unwrap();
     assert_eq!(
-        cache.get("s", "k", 1024),
+        cache.get("s", "k", 1024, 1024),
         Some(nested::CacheHit {
             bytes: b"bytes".to_vec(),
             documents: 3,
-            expansions: None,
+            expansions: nested::PartSidecar::None,
         })
     );
-    assert!(cache.get("s", "other", 1024).is_none());
-    assert!(cache.get("s", "k", 2).is_none());
+    assert!(cache.get("s", "other", 1024, 1024).is_none());
+    assert!(cache.get("s", "k", 2, 1024).is_none());
     // A torn entry is a miss.
     std::fs::write(dir.path().join("nested/s.scip"), b"bytez").unwrap();
-    assert!(cache.get("s", "k", 1024).is_none());
+    assert!(cache.get("s", "k", 1024, 1024).is_none());
 }
 
-/// A root's output is cached with its sidecar entries under one write, and a hit gives them as
-/// `cache` entries; an output stored without them is a `bare` hit, never reported with entries
+fn validated(paths: &[&str]) -> crate::expansions::ValidatedSidecar {
+    let entries: Vec<crate::expansions::Entry> = paths
+        .iter()
+        .map(|path| {
+            let mut entry = crate::expansions::Entry::bare(path, &"a".repeat(64));
+            entry.status = "complete".into();
+            entry.source = None;
+            entry
+        })
+        .collect();
+    crate::expansions::ValidatedSidecar::assume_validated(crate::expansions::encode(entries))
+}
+
+fn ws_root() -> Root {
+    Root {
+        dir: "ws".into(),
+        key: String::new(),
+        documents: ["ws/src/lib.rs".to_owned(), "ws/src/b.rs".to_owned()]
+            .into_iter()
+            .collect(),
+        session: String::new(),
+    }
+}
+
+/// A session's validated sidecar is cached with its output under one write, and a hit brings
+/// it back undecoded; an output stored without one is a `bare` hit, never reported with one
 /// (#1690 B1a).
 #[test]
-fn the_cache_keeps_a_roots_sidecar_entries_apart_from_bare_ones() {
-    use crate::expansions::{Entry, Part};
+fn the_cache_keeps_a_roots_sidecar_apart_from_bare_ones() {
     use sha2::Digest;
     let dir = tempfile::tempdir().unwrap();
     let cache = nested::Cache::new(dir.path());
-    let mut entry = Entry::bare("ws/src/lib.rs", &"a".repeat(64));
-    entry.status = "complete".into();
-    entry.source = Some(Part::Resident);
-    cache
-        .put("s", "k", b"bytes", 1, Some(std::slice::from_ref(&entry)))
-        .unwrap();
-    let hit = cache.get("s", "k", 1024).unwrap();
-    let entries = nested::cache_entries(&hit.expansions.unwrap()).unwrap();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].source, Some(Part::Cache));
-    assert_eq!(entries[0].path, "ws/src/lib.rs");
+    let sidecar = validated(&["src/lib.rs"]);
+    cache.put("s", "k", b"bytes", 1, Some(&sidecar)).unwrap();
+    let hit = cache.get("s", "k", 1024, 1 << 20).unwrap();
+    assert_eq!(
+        hit.expansions,
+        nested::PartSidecar::Cached(sidecar.bytes().to_vec())
+    );
     // A torn sidecar is a miss, not a bare hit.
     std::fs::write(dir.path().join("nested/s.rax.json"), b"{}").unwrap();
-    assert!(cache.get("s", "k", 1024).is_none());
-    // Stored again without entries, the hit is bare.
+    assert!(cache.get("s", "k", 1024, 1 << 20).is_none());
+    // Stored again without one, the hit is bare.
     cache.put("s", "k", b"bytes", 1, None).unwrap();
-    assert_eq!(cache.get("s", "k", 1024).unwrap().expansions, None);
+    assert_eq!(
+        cache.get("s", "k", 1024, 1 << 20).unwrap().expansions,
+        nested::PartSidecar::None
+    );
     assert!(!dir.path().join("nested/s.rax.json").exists());
     // An entry written before the format was recorded is a miss.
     std::fs::write(
@@ -376,5 +402,99 @@ fn the_cache_keeps_a_roots_sidecar_entries_apart_from_bare_ones() {
         ),
     )
     .unwrap();
-    assert!(cache.get("s", "k", 1024).is_none());
+    assert!(cache.get("s", "k", 1024, 1 << 20).is_none());
+}
+
+/// A cached sidecar larger than what the run's expansion budget has left is refused before it
+/// is read; one that fits is read and brought back undecoded, and refused before it is decoded
+/// when its decoded form would not fit (#1690 B2).
+#[test]
+fn a_cached_sidecar_is_refused_before_it_is_read_or_decoded() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = nested::Cache::new(dir.path());
+    // Bytes the decoder would refuse: only a refusal before decoding gives a limit for them.
+    let stored = crate::expansions::ValidatedSidecar::assume_validated(b"[{{{{}}}}]".to_vec());
+    cache.put("s", "k", b"bytes", 1, Some(&stored)).unwrap();
+    let length = stored.bytes().len() as u64;
+    // Before the read: below the stored length, the file is not opened, so a torn one is not
+    // even noticed; at the length, it is read and its tear makes a miss.
+    std::fs::write(dir.path().join("nested/s.rax.json"), b"torn").unwrap();
+    assert_eq!(
+        cache.get("s", "k", 1024, length - 1).unwrap().expansions,
+        nested::PartSidecar::OverBudget
+    );
+    assert!(cache.get("s", "k", 1024, length).is_none());
+    let error = nested::keep_part(
+        &mut crate::expansions::Budget::of(&crate::semantic_batch::BatchLimits::PRODUCTION),
+        &nested::PartSidecar::OverBudget,
+        &ws_root(),
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "limit_exceeded: extension bytes");
+    // Before the decode: read whole, then charged before it is decoded.
+    cache.put("s", "k", b"bytes", 1, Some(&stored)).unwrap();
+    let hit = cache.get("s", "k", 1024, length).unwrap();
+    let mut budget = crate::expansions::Budget {
+        bytes: 1 << 20,
+        rows: 1000,
+        memory: 64,
+    };
+    let before = budget;
+    let error = nested::keep_part(&mut budget, &hit.expansions, &ws_root()).unwrap_err();
+    assert_eq!(error.to_string(), "limit_exceeded: extension memory");
+    assert_eq!(budget, before);
+}
+
+/// The nested accumulator's step (#1690 B2): each part's kept entries hold their live memory
+/// from one shared budget, so two parts that each fit alone do not both fit, whether the
+/// second is a fresh session or a cache hit, and a refused part keeps and charges nothing.
+#[test]
+fn parts_that_fit_alone_share_the_runs_memory() {
+    let root = ws_root();
+    let first = validated(&["src/lib.rs"]);
+    let second = validated(&["src/b.rs"]);
+    let one = crate::expansions::charge_of(first.bytes()).memory;
+    let limits = crate::semantic_batch::BatchLimits::PRODUCTION;
+    let fresh = |memory: u64| crate::expansions::Budget {
+        memory,
+        ..crate::expansions::Budget::of(&limits)
+    };
+    // Each fits alone.
+    for part in [&first, &second] {
+        let sidecar = nested::PartSidecar::Session(part.clone());
+        assert!(
+            nested::keep_part(&mut fresh(one), &sidecar, &root)
+                .unwrap()
+                .is_some()
+        );
+    }
+    let mut shared = fresh(one + one / 2);
+    let kept = nested::keep_part(&mut shared, &nested::PartSidecar::Session(first), &root)
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept[0].path, "ws/src/lib.rs");
+    assert_eq!(kept[0].source, Some(crate::expansions::Part::Resident));
+    let left = shared;
+    for part in [
+        nested::PartSidecar::Session(second.clone()),
+        nested::PartSidecar::Cached(second.bytes().to_vec()),
+    ] {
+        let error = nested::keep_part(&mut shared, &part, &root).unwrap_err();
+        assert_eq!(error.to_string(), "limit_exceeded: extension memory");
+        assert_eq!(shared, left);
+    }
+    // A cache hit that fits is charged in full, its entries named `cache`.
+    let mut roomy = crate::expansions::Budget::of(&limits);
+    let kept = nested::keep_part(
+        &mut roomy,
+        &nested::PartSidecar::Cached(second.bytes().to_vec()),
+        &root,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(kept[0].source, Some(crate::expansions::Part::Cache));
+    assert_eq!(
+        roomy.bytes,
+        limits.extension_bytes - second.bytes().len() as u64
+    );
 }

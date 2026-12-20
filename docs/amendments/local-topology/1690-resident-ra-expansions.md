@@ -86,9 +86,12 @@ routing and the activation (B1, B1a, B2 and D5) land with slice 3, as
   extension bound, 128 MiB), their records (the staged-row bound) and the live memory their
   decoded form holds (the batch live budget). Each part is charged from its bytes before it is
   decoded or kept: the root's and each nested session's sidecar when it is validated, and a
-  cache hit's stored entries before they are decoded. A refused part charges nothing. A root
-  sidecar over what is left fails the resident use, which falls back once; a nested part over
-  it fails its root, as a part over the artifact bound does. Staged admission keeps its own
+  cache hit's stored sidecar, which is not even read when it is larger than what is left. A
+  nested part's kept entries hold their live memory for as long as they are kept, and the
+  batch writer reserves its decode of the root's entries and its output, measured first and
+  written once, before it makes them. A refused part charges nothing. A root sidecar over what
+  is left fails the resident use, which falls back once; a nested part over it fails its root,
+  as a part over the artifact bound does. Staged admission keeps its own
   budget of the same bounds over the batch's sidecar and the delta base's re-decoded entries.
 - **Provenance (B1a).** Only a validated handoff makes the root's entries `resident`: the run
   carries the sidecar it validated to batch writing. Nothing on disk does, so a root that ran

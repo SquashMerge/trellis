@@ -382,10 +382,21 @@ pub struct BatchSpec<'a> {
     pub delta: Option<DeltaSpec>,
     /// The nested Cargo workspace roots' output appended to the artifact (#1636).
     pub nested: Option<&'a NestedPart>,
+    /// What a run hands batch writing for the expansion sidecar (#1690 B1a, B2). `None` outside
+    /// a run.
+    pub expansions: Option<Expansions<'a>>,
+}
+
+/// A run's expansion handoff to batch writing (#1690).
+#[derive(Clone, Copy, Debug)]
+pub struct Expansions<'a> {
     /// The producer's own artifact's sidecar, as a resident protocol-2 use validated and handed
-    /// it off (#1690 B1a): the only way its documents' entries are `resident`. `None` for a
-    /// root that ran its batch command, whose documents' entries are `bare`.
-    pub expansions: Option<&'a crate::expansions::ValidatedSidecar>,
+    /// it off (B1a): the only way its documents' entries are `resident`. `None` for a root
+    /// that ran its batch command, whose documents' entries are `bare`.
+    pub root: Option<&'a crate::expansions::ValidatedSidecar>,
+    /// What the run's expansion budget has left (B2): composing the batch's sidecar reserves
+    /// its decode of the root's entries and its output from it.
+    pub budget: crate::expansions::Budget,
 }
 
 /// What the nested Cargo workspace roots of a run add to its artifact (#1636): `Index` fields
@@ -1031,13 +1042,20 @@ fn compose_expansions(
     artifact: &[u8],
     captured_hashes: &std::collections::BTreeMap<String, String>,
 ) -> Result<Option<Vec<ExtensionEntry>>> {
-    use crate::expansions::{Entry, Part};
+    use crate::expansions::{Budget, Entry, Failure, Part, charge_of};
+    use std::borrow::Cow;
     // Only a validated resident handoff makes the root's entries `resident`; nothing on disk
     // does (B1a).
-    let root = spec
-        .expansions
-        .filter(|_| !spec.nested.is_some_and(|nested| nested.alone))
-        .map(|validated| validated.bytes());
+    let (root, mut budget) = match spec.expansions {
+        Some(expansions) => (
+            expansions
+                .root
+                .filter(|_| !spec.nested.is_some_and(|nested| nested.alone))
+                .map(|validated| validated.bytes()),
+            expansions.budget,
+        ),
+        None => (None, Budget::of(&BatchLimits::PRODUCTION)),
+    };
     let nested = spec
         .nested
         .map(|nested| &nested.expansions[..])
@@ -1049,43 +1067,80 @@ fn compose_expansions(
     if root.is_none() && nested.is_empty() && !delta_on_expansions {
         return Ok(None);
     }
+    let over = |failure: Failure| match failure {
+        Failure::Limit(limit) => anyhow::anyhow!("limit_exceeded: {limit}"),
+        other => invalid(&format!("expansions: {other}")),
+    };
     let owned = spec.nested.map(|nested| &nested.owned);
-    let mut entries = std::collections::BTreeMap::new();
-    if let Some(root) = &root {
+    // The root's entries are decoded once, under a reservation of their live memory (B2); the
+    // nested parts' are the kept entries, borrowed, never copied.
+    let mut root_entries = std::collections::BTreeMap::new();
+    if let Some(root) = root {
+        budget.reserve(charge_of(root).memory).map_err(over)?;
         for mut entry in crate::expansions::parse(root)?.documents {
             if owned.is_some_and(|owned| owned.contains(&entry.path)) {
                 continue;
             }
             entry.source = Some(Part::Resident);
-            entries.insert(entry.path.clone(), entry);
+            root_entries.insert(entry.path.clone(), entry);
         }
     }
-    for entry in nested {
-        entries.insert(entry.path.clone(), entry.clone());
+    let nested: std::collections::BTreeMap<&str, &Entry> = nested
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    let documents = crate::expansions::artifact_documents(artifact)?;
+    let entry_of = |path: &str| -> Result<Cow<'_, Entry>> {
+        if let Some(entry) = nested.get(path) {
+            return Ok(Cow::Borrowed(*entry));
+        }
+        if let Some(entry) = root_entries.get(path) {
+            return Ok(Cow::Borrowed(entry));
+        }
+        let in_nested = owned.is_some_and(|owned| owned.contains(path));
+        ensure!(
+            root.is_none() || in_nested,
+            invalid("expansions: a resident document without its entry")
+        );
+        let sha256 = captured_hashes
+            .get(path)
+            .ok_or_else(|| invalid("expansions: document outside the capture"))?;
+        Ok(Cow::Owned(Entry::bare(path, sha256)))
+    };
+    // The output is measured first, entry by entry, then reserved and written once at its exact
+    // size, as `expansions::encode` would write it.
+    const HEAD: &[u8] = b"{\"v\":1,\"documents\":[";
+    const TAIL: &[u8] = b"]}";
+    struct Count(u64);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len() as u64;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
-    let mut documents = Vec::new();
-    for (path, _) in crate::expansions::artifact_documents(artifact)? {
-        let entry = match entries.remove(&path) {
-            Some(entry) => entry,
-            None => {
-                let nested = owned.is_some_and(|owned| owned.contains(&path));
-                ensure!(
-                    root.is_none() || nested,
-                    invalid("expansions: a resident document without its entry")
-                );
-                let sha256 = captured_hashes
-                    .get(&path)
-                    .ok_or_else(|| invalid("expansions: document outside the capture"))?;
-                Entry::bare(&path, sha256)
-            }
-        };
-        documents.push(entry);
+    let mut count = Count((HEAD.len() + TAIL.len()) as u64);
+    for (at, (path, _)) in documents.iter().enumerate() {
+        count.0 += u64::from(at > 0);
+        serde_json::to_writer(&mut count, &*entry_of(path)?)?;
     }
-    let bytes = crate::expansions::encode(documents);
+    let length = count.0;
     ensure!(
-        bytes.len() as u64 <= BatchLimits::PRODUCTION.extension_bytes,
+        length <= BatchLimits::PRODUCTION.extension_bytes,
         "limit_exceeded: extension bytes"
     );
+    budget.reserve(length).map_err(over)?;
+    let mut bytes = Vec::with_capacity(usize::try_from(length)?);
+    bytes.extend_from_slice(HEAD);
+    for (at, (path, _)) in documents.iter().enumerate() {
+        if at > 0 {
+            bytes.push(b',');
+        }
+        serde_json::to_writer(&mut bytes, &*entry_of(path)?)?;
+    }
+    bytes.extend_from_slice(TAIL);
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

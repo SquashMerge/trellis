@@ -236,7 +236,10 @@ impl Inproc {
                     snapshot: false,
                     delta: None,
                     nested: None,
-                    expansions: handoff.as_ref(),
+                    expansions: Some(batch::Expansions {
+                        root: handoff.as_ref(),
+                        budget: trellis::expansions::Budget::of(&BatchLimits::PRODUCTION),
+                    }),
                 },
             )
         })?;

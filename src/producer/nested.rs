@@ -387,14 +387,51 @@ pub fn rewrite(
     Ok((bytes, kept))
 }
 
-/// `sidecar`, a root's validated expansion sidecar (its entries paired in order with the
-/// documents of the artifact [`rewrite`] read), as entries of a `resident` part in checkout
-/// paths: exactly the entries of the documents `rewrite` keeps (#1690 B1a).
-pub fn rewrite_expansions(
-    sidecar: &crate::expansions::ValidatedSidecar,
+/// A root part's sidecar, before its entries are kept (#1690 B1a, B2).
+#[derive(Debug, Eq, PartialEq)]
+pub enum PartSidecar {
+    /// The part has none: its documents' entries are `bare`.
+    None,
+    /// A session's sidecar, which the validator accepted against what the run had left.
+    Session(crate::expansions::ValidatedSidecar),
+    /// A cache hit's stored sidecar, not yet decoded.
+    Cached(Vec<u8>),
+    /// A cache hit whose stored sidecar is larger than what the run has left: it was not read.
+    OverBudget,
+}
+
+/// The one step of the nested accumulator that keeps a root's sidecar entries (B1a, B2): the
+/// live memory their decoded form holds is charged to the run's `budget` before they are
+/// decoded, and stays charged while they are kept. A session's bytes and records were charged
+/// when it was validated; a cache hit's are charged here. The entries are the root's in
+/// checkout paths, exactly those of the documents [`rewrite`] keeps, each naming its part.
+/// Over the budget, nothing is kept or charged and the root fails `limit_exceeded`.
+pub fn keep_part(
+    budget: &mut crate::expansions::Budget,
+    sidecar: &PartSidecar,
     root: &Root,
-) -> Result<Vec<crate::expansions::Entry>> {
-    let parsed = crate::expansions::parse(sidecar.bytes())
+) -> Result<Option<Vec<crate::expansions::Entry>>> {
+    use crate::expansions::{Failure, Part, charge_of};
+    let over = |failure: Failure| match failure {
+        Failure::Limit(limit) => anyhow::anyhow!("limit_exceeded: {limit}"),
+        other => anyhow::anyhow!("producer_output_invalid: nested expansions ({other})"),
+    };
+    let mut trial = *budget;
+    let (bytes, source) = match sidecar {
+        PartSidecar::None => return Ok(None),
+        PartSidecar::OverBudget => anyhow::bail!("limit_exceeded: extension bytes"),
+        PartSidecar::Session(validated) => {
+            trial
+                .reserve(charge_of(validated.bytes()).memory)
+                .map_err(over)?;
+            (validated.bytes(), Part::Resident)
+        }
+        PartSidecar::Cached(bytes) => {
+            trial.charge(bytes).map_err(over)?;
+            (&bytes[..], Part::Cache)
+        }
+    };
+    let parsed = crate::expansions::parse(bytes)
         .map_err(|_| anyhow::anyhow!("producer_output_invalid: nested expansions"))?;
     let mut seen = BTreeSet::new();
     let mut kept = Vec::new();
@@ -404,10 +441,11 @@ pub fn rewrite_expansions(
             continue;
         }
         entry.path = path;
-        entry.source = Some(crate::expansions::Part::Resident);
+        entry.source = Some(source);
         kept.push(entry);
     }
-    Ok(kept)
+    *budget = trial;
+    Ok(Some(kept))
 }
 
 /// The per-root output cache (#1636): the rewritten output of each nested session's last
@@ -436,23 +474,13 @@ const RAX_FORMAT: &str = "rax:1";
 /// The format of a cache entry stored without them.
 const BARE_FORMAT: &str = "bare";
 
-/// A cache hit: the rewritten output, its document count, and the encoded sidecar entries it
-/// was stored with, when it was stored with them. The run charges them to its expansion budget
-/// before [`cache_entries`] decodes them (#1690 B2).
+/// A cache hit: the rewritten output, its document count, and the session's validated sidecar
+/// it was stored with, still undecoded, when it was stored with one (#1690 B2).
 #[derive(Debug, Eq, PartialEq)]
 pub struct CacheHit {
     pub bytes: Vec<u8>,
     pub documents: u64,
-    pub expansions: Option<Vec<u8>>,
-}
-
-/// A `rax:1` hit's stored entries, as `cache` entries (B1a).
-pub fn cache_entries(bytes: &[u8]) -> Result<Vec<crate::expansions::Entry>> {
-    let mut entries = crate::expansions::parse(bytes)?.documents;
-    for entry in &mut entries {
-        entry.source = Some(crate::expansions::Part::Cache);
-    }
-    Ok(entries)
+    pub expansions: PartSidecar,
 }
 
 impl Cache {
@@ -470,10 +498,11 @@ impl Cache {
         )
     }
 
-    /// The cached output of `session` for `key`, with its document count and the sidecar
-    /// entries it was stored with, read within `limit` bytes. A `bare` entry is never reported
-    /// with entries.
-    pub fn get(&self, session: &str, key: &str, limit: u64) -> Option<CacheHit> {
+    /// The cached output of `session` for `key`, with its document count and the sidecar it was
+    /// stored with, read within `limit` bytes. A stored sidecar larger than `allowance`, what
+    /// the run's expansion budget has left, is not read: the hit is [`PartSidecar::OverBudget`].
+    /// A `bare` entry is never reported with a sidecar.
+    pub fn get(&self, session: &str, key: &str, limit: u64, allowance: u64) -> Option<CacheHit> {
         let (scip, json, rax) = self.paths(session);
         let entry: Entry = serde_json::from_slice(&read_bounded(&json, 4096)?).ok()?;
         if entry.key != key || entry.length > limit {
@@ -484,13 +513,14 @@ impl Cache {
             &entry.expansions_sha256,
             entry.expansions_length,
         ) {
-            (BARE_FORMAT, None, None) => None,
+            (BARE_FORMAT, None, None) => PartSidecar::None,
+            (RAX_FORMAT, Some(_), Some(length)) if length > allowance => PartSidecar::OverBudget,
             (RAX_FORMAT, Some(sha256), Some(length)) => {
                 let bytes = read_bounded(&rax, length)?;
                 if bytes.len() as u64 != length || hex::encode(Sha256::digest(&bytes)) != *sha256 {
                     return None;
                 }
-                Some(bytes)
+                PartSidecar::Cached(bytes)
             }
             _ => return None,
         };
@@ -503,16 +533,16 @@ impl Cache {
             })
     }
 
-    /// Replace `session`'s entry: the bytes and the sidecar entries first, then the entry that
-    /// names them, each written whole and renamed into place, so the output and its entries are
-    /// stored under one write (#1690 B1a).
+    /// Replace `session`'s entry: the bytes and the session's validated sidecar first, then the
+    /// entry that names them, each written whole and renamed into place, so the output and its
+    /// sidecar are stored under one write (#1690 B1a).
     pub fn put(
         &self,
         session: &str,
         key: &str,
         bytes: &[u8],
         documents: u64,
-        expansions: Option<&[crate::expansions::Entry]>,
+        expansions: Option<&crate::expansions::ValidatedSidecar>,
     ) -> Result<()> {
         fs::DirBuilder::new()
             .recursive(true)
@@ -523,12 +553,12 @@ impl Cache {
         let _ = fs::remove_file(&json);
         replace(&scip, bytes)?;
         let (format, expansions_sha256, expansions_length) = match expansions {
-            Some(entries) => {
-                let encoded = crate::expansions::encode(entries.to_vec());
-                replace(&rax, &encoded)?;
+            Some(validated) => {
+                let encoded = validated.bytes();
+                replace(&rax, encoded)?;
                 (
                     RAX_FORMAT,
-                    Some(hex::encode(Sha256::digest(&encoded))),
+                    Some(hex::encode(Sha256::digest(encoded))),
                     Some(encoded.len() as u64),
                 )
             }
