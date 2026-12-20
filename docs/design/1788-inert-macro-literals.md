@@ -23,6 +23,12 @@ It also makes the no-credit rule observable (2.2 and 7.4), keeps future call cre
 relation-specific (2.1), states the acceptance test (section 6), and records
 `candle_core::bail!` as excluded.
 
+**Prime2's review at `d0918f3e`:** a keyword passed through an `ident` capture, as in
+`load!(mod, hidden)`, bypassed C3, C4 and T9. Both rules now scan each invocation's tokens as
+well as transcribers, and C4 now covers any `mod` token in any macro region (N22).
+`std::thread_local!` is recorded as ratified by the supervisor (2026-12-20), with its nested
+checks kept.
+
 **A further revision answers Prime2's review at `af3fdf16`.** It closes two more holes, and
 both also exist in #1738's shipped rules:
 
@@ -437,7 +443,8 @@ transcriber, and T8 the matcher. In these rules,
   The transcriber side needs no new rule. A wild run is isolated by T3. An atom is
   substituted as an opaque nonterminal, which can't take a qualifier.
 - **T9. It emits no binding and loads no module** (Prime2, `af3fdf16`). The transcriber has
-  no `mod`, `use`, `extern`, `macro` or `macro_rules` token.
+  no `mod`, `use`, `extern`, `macro` or `macro_rules` token. C3(a) and C4 also scan each
+  invocation's tokens, which is where a keyword passed through a capture is written.
   - That rules out `mod $alias { pub(crate) use crate::stringify; }`, which could rebind a
     qualifier the scan trusts.
   - It also rules out an out-of-line `mod hidden;`, which loads a file by ordinary module
@@ -597,7 +604,7 @@ Each of these poisons the document. Their names are never `listed()`. A local
 | `tracing` | `enabled`, `span`, `trace_span`, `debug_span`, `info_span`, `warn_span`, `error_span` | Literals are span names, targets, field values and format strings, as for the listed `info!` and `event!`. |
 | `log` | `log`, `log_enabled` | A level, a target and format arguments, as for the listed `info!`. |
 | `anyhow` | `format_err` | A format string, as for the listed `anyhow!`. |
-| `std` (unqualified, as the other std entries) | `thread_local` | The tokens are `static` declarations whose initializers are expressions. It binds only the statics it names, in the value namespace, so it is also binding-safe for C3. It is needed so that C3 doesn't regress about 27 documents here (section 6). |
+| `std` (unqualified, as the other std entries) | `thread_local` | **Ratified by the supervisor, 2026-12-20.** In the pinned std implementation, its caller-visible bindings are value-namespace `const` keys, so it is binding-safe for C3. It forwards attributes, types and initializer expressions, so its tokens still get every nested check: nested macros by their own identity, `include!`, C4's `mod` rule and the `#[path]` rule. It is needed so that C3 doesn't regress about 27 documents here (section 6). |
 
 Two entries are not proposed:
 
@@ -649,9 +656,29 @@ not A and B land.
   a generated `use crate::fwd as json;` does the same to `json!`. So a document is
   **binding-open**, and is read as poisoned, with no listed, part-B or `include!` macro
   proved and no inert macro, when either of these holds:
-  - **(a) A transcriber could bind.** Any `macro_rules!` definition in the document has a
-    transcriber with a `mod`, `use`, `extern`, `macro` or `macro_rules` token, whatever
-    follows it. That covers `mod $name { … }`.
+  - **(a) A binding keyword is written where a macro could emit it.** A `mod`, `use`,
+    `extern`, `macro` or `macro_rules` token (not a raw identifier) appears in either of
+    these places, whatever follows it:
+    - any `macro_rules!` transcriber in the document;
+    - the token tree of any invocation of a macro other than a proved list macro or a
+      qualified part-B macro. **Inert local macros are included.**
+
+    That covers `mod $name { … }`. It also covers Prime2's `load!(mod, tokio)` with
+    `($keyword:ident, $name:ident) => { $keyword $name; }`, where the keyword reaches the
+    transcriber through an `ident` capture.
+
+    Why this is enough: on stable Rust a `macro_rules!` expansion can't synthesize a
+    keyword. Every keyword token in an expansion was written in some source text. For a
+    binding to reach this document's scope, the expansion must come from one of these:
+    - a macro whose tokens come only from this document's transcribers and invocations.
+      That is a local macro, and (a) scans both. Captures pass through nested forwarding
+      unchanged, so the keyword is in the outermost invocation's tokens.
+    - an unseen macro in item or statement position, which (b) catches;
+    - an `include!` in item position, which (b) also catches;
+    - a proc macro, which is the stated limit.
+
+    `${concat}` and `concat_idents!` are unstable, and they build identifiers. A document
+    that uses either is binding-open too, under the same rule as #1738's document guard.
   - **(b) An unseen expansion could bind.** The document invokes a macro in an unsafe
     position, and the macro isn't one of these:
     - a proved list macro, unless it is `include!`;
@@ -675,17 +702,29 @@ not A and B land.
   `procMacros` limit, as in #1738. The check reads the whole text with comments and literals
   blank. It is linear in the document, and it runs during the same read as the identity
   scan.
-- **C4. An out-of-line `mod` inside a macro region could load anything.** In a
-  `macro_rules!` body or a macro invocation's tokens, a `mod` followed by an identifier or
-  metavariable and then `;` loads a module file by ordinary lookup. That file can be a
-  symlink outside the checkout, which #1601 doesn't capture. So the region holds any name,
-  for name and reference probes, like a string kept as code, with its witness at the
-  `mod`.
-  - **The literal-free case is covered too.** `macro_rules! load { () => { mod hidden; } }`
-    with `load!();` is a hole in #1738 today: it has no literal, so nothing flags it. Now
-    the definition region counts in its own document.
-  - **Out-of-line modules can't be in a body.** Rustc rejects one inside a block, so
-    outgoing calls don't need the rule.
+- **C4. A `mod` token inside a macro region could load a file.** An out-of-line module loads
+  its file by ordinary lookup, or by `#[path]`. That file can be a symlink outside the
+  checkout, which #1601 doesn't capture. A macro can also assemble `mod hidden;` from
+  captures, as Prime2's `load!(mod, hidden)` does.
+  - **So any `mod` token, not a raw identifier, counts wherever a macro could emit it:**
+    - inside the token tree of **any** macro invocation, list and part-B macros included.
+      A `thread_local!` initializer block can hold `#[path = "hidden.inc"] mod hidden;`.
+    - inside a `macro_rules!` transcriber.
+  - **Each such region holds any name,** for name and reference probes, even with no
+    literal. It works like a string kept as code, with its witness at the `mod`. The
+    regions are:
+    - the invocation whose tokens hold the `mod`;
+    - for a transcriber, the definition, and **every invocation** of that macro name in the
+      document, so the gap is reported at the invocation.
+  - **Inline-looking text is no proof.** `mod x { … }` written in a macro's tokens doesn't
+    prove the module is inline: a matcher can capture `mod`, `x` and the block separately,
+    then emit `mod x;`.
+  - **The literal-free case is covered.** `macro_rules! load { () => { mod hidden; } }`
+    with `load!();` is a hole in #1738 today, because it has no literal and nothing flags
+    it. Now both the definition and each `load!();` count.
+  - **Outgoing calls don't need the rule.** Inside a block, rustc rejects an out-of-line
+    module **without `#[path]`**, and accepts one with it. Either way, the module's calls
+    belong to its own functions, not to the enclosing declaration.
   - **Accounting is a later refinement.** Settling the gap would mean proving that the
     loaded module file is a captured, read document. That needs rustc's module-path rules
     at the invocation site, and this note doesn't propose it.
@@ -711,8 +750,8 @@ not A and B land.
 | An invocation **before** the definition, **outside its block**, or **qualified** (`crate::m!`) | A2. It resolves through path-based scope. |
 | A listed name that the document redefines (`macro_rules! format`) | It is untrusted under the existing rule. This note doesn't open that case. |
 | A **poisoned** document, or an included one whose includer is unclean | A1.4. Its scope proves no listed macro, and so no transcriber. |
-| A **binding-open** document: a transcriber with `mod`, `use`, `extern`, `macro` or `macro_rules`, or an untrusted macro or `include!` in item or statement position | C3. A generated binding could change a trusted qualifier or name. |
-| An out-of-line `mod name;` in a macro body or invocation | C4. It loads a file the reader may never have captured. |
+| A **binding-open** document: `mod`, `use`, `extern`, `macro` or `macro_rules` in a transcriber or in the tokens of a non-list macro invocation (inert ones included), or an untrusted macro or `include!` in item or statement position | C3. A generated binding could change a trusted qualifier or name. |
+| Any `mod` token in a macro body or in any macro invocation's tokens, `load!(mod, hidden)` included | C4. It could load a file the reader never captured. |
 | An unqualified `select!`, `join!` or `span!` | B2. These are proved only when qualified. |
 | A document that rebinds a known crate's name, such as `use super::helpers::{core, …}` importing a helper function called `core` | #1738 poisons it. Proving that the import is a function, not a module, needs cross-document resolution. A per-root narrowing is possible later; it isn't proposed. |
 | Ecosystem macros not on the list (`cfg_if!`, `lazy_static!`, `paste!`, `quote!`) | They are unknown. `paste!` really does build identifiers. |
@@ -738,12 +777,37 @@ documents. #1738's own figure was about 29, measured at `ac89885a`.
 | A: same-document inert macros | 21 | 5 | `store.rs` (`selected_ensure!`, `control_ensure!`), `architecture_core_tests.rs` (`changed!`), `native_evidence/extract.rs` (`measured!`), `tests/index/native_store.rs` (`expired!`), `tests/mcp/output_envelopes.rs` (`per_tool!`) |
 | + B: qualified `tokio`/`tracing` entries | 15 | 6 | four `tokio::select!` documents, one `tokio::join!`, one `tracing::enabled!` |
 | + C2: `macro_use` precision | 12 | 3 | `references/rust.rs`, `references/rust/digest.rs`, `references/rust/kept.rs` |
-| + C3/C4 soundness fixes, with `std::thread_local!` listed (B3) | 14 | +2 added | `tests/semantic/proptest_native_first.rs`: its local `reduced_limit_bands!` calls `concat!`, so it isn't inert, and it is invoked at item level (C3). `tests/fixtures/scip-rust-analyzer-shared-keys/workspace/src/lib.rs`: `items! { mod inner; }` (C4). |
+| + C3/C4 soundness fixes, with `std::thread_local!` listed (B3) | 18 | +6 added | See the list below the table. |
 | ~~`candle_core::bail!`~~ | — | — | Excluded by supervisor ruling. `search_embed/qwen3.rs` stays. |
 
 **`thread_local!` is load-bearing.** Without it on the list, C3 makes every document with an
 item-level `thread_local!` binding-open. That is about 27 more documents here, `store.rs`
-among them, and the floor would rise to **41**, above today's 26. Hence the B3 entry.
+among them, and the floor would rise to about **45**, above today's 26. Hence the B3 entry.
+
+**The six documents C3 and C4 add:**
+
+- **`tests/semantic/proptest_native_first.rs`** (C3(b)). Its local `reduced_limit_bands!`
+  calls `concat!`, so it isn't inert, and it is invoked at item level.
+- **`tests/fixtures/scip-rust-analyzer-shared-keys/workspace/src/lib.rs`** (C4), for
+  `items! { mod inner; }`.
+- **Four documents with an item-level `include!`** (C3(b)):
+  - `build.rs`;
+  - `src/extractor_inputs_tests.rs`;
+  - `src/semantic_join_inputs_tests.rs`;
+  - `tests/fixtures/resident-ra/build-inputs/gen/src/lib.rs`, which #1738 already counts
+    for its computed include path, though the model leaves it out of today's 26.
+
+  The previous revision's figure of 14 left these four out. That was a mistake in the
+  model, not a change in the rules.
+
+Scanning each invocation's tokens for binding keywords, new in this revision, adds no
+document here.
+
+**A refinement, not proposed:** read an included target's written bindings into the
+includer's identity, under #1738's rules, instead of making every item-level `include!`
+binding-open. It would recover at most `build.rs` here, since the two tests include through
+`..`, and each target has a `use` line that would need judging. Its cost is a two-phase
+include walk, so it is left out.
 
 No floor document here needed C1. It is included because it is the same reading error,
 and it costs nothing.
@@ -759,7 +823,7 @@ The nine cross-document documents were already in the floor. C3 also makes them
 binding-open, because `selected_ensure!` is an unseen macro in statement position. That
 adds nothing to the count.
 
-**What remains (14):**
+**What remains (18):**
 
 - **9 documents that use `selected_ensure!` from another document**, through
   `use crate::store::selected_ensure;`: `files_read.rs`, `metrics_read.rs`,
@@ -767,11 +831,10 @@ adds nothing to the count.
 - **`sequence_callback_hops_tests.rs`**, poisoned by a test helper imported under the name
   `core`.
 - **`qwen3.rs`**, for its `candle_core::bail!`.
-- **`proptest_native_first.rs`** (C3) and **the shared-keys fixture** (C4), as above. Both
-  are correct gaps under the tightened rules.
+- **The six C3/C4 documents** above. Each is a correct gap under the tightened rules.
 
-So, **without a producer**, parts A to C cut the floor by **about 45%**, from 26 to 14. That
-is an **estimate**, and its 14 still include the nine cross-document documents. It isn't the
+So, **without a producer**, parts A to C cut the floor by **about 30%**, from 26 to 18. That
+is an **estimate**, and its 18 still include the nine cross-document documents. It isn't the
 issue's acceptance: "calls answers for targets that no macro literal
 names come back `complete`". On a producer-less checkout shaped like this one, the
 cross-document `selected_ensure!` is most of what's left.
@@ -954,6 +1017,22 @@ calls and, where relevant, outgoing calls:
   `serde_json::json!("piece.inc")`. This is a #1738 hole that C3 closes. The includer's
   identity has to account for the bindings its included text writes.
 
+- **N22. Keywords through captures** (Prime2 at `d0918f3e`). Both use
+  `macro_rules! load { ($keyword:ident, $name:ident) => { $keyword $name; }; }`, a macro
+  that passes A3.
+  - `load!(mod, hidden);` with `hidden.rs` a symlink outside the checkout that calls
+    `target()`. There is no literal, and it must still be an all-name gap at the
+    invocation (C4).
+  - `load!(mod, tokio);` with `tokio.rs` re-exporting a forwarding `select!`, and then
+    `tokio::select!("piece.inc")` (C3).
+
+  Variants:
+  - the keyword forwarded through a second local macro, `outer!(mod, tokio)` calling
+    `load!($k, $n)`;
+  - a `$k:tt` capture instead of `ident`;
+  - `thread_local! { static X: u8 = { #[path = "hidden.inc"] mod hidden; hidden::v() }; }`,
+    which is binding-safe but still a C4 gap.
+
 **Controls** (these stay `complete`):
 
 - an untrusted user macro in **expression** position, as in `let _ = other!(x);`, with a
@@ -1048,14 +1127,18 @@ text, for parts A–C:
 >   macro's tokens.
 > - **Generated bindings.** A document proves no listed, ecosystem, `include!` or local
 >   macro when either of these holds:
->   - a `macro_rules!` transcriber in it has a `mod`, `use`, `extern`, `macro` or
->     `macro_rules` token;
+>   - a `mod`, `use`, `extern`, `macro` or `macro_rules` token appears in a `macro_rules!`
+>     transcriber, or in the tokens of an invocation of any macro other than a proved list
+>     macro or a qualified ecosystem macro;
 >   - it invokes some other macro in item or statement position, or inside a literal-inert
 >     macro's tokens. Other here means any macro except a proved list macro (but not
 >     `include!`), a qualified ecosystem macro, a literal-inert local macro or
->     `macro_rules!`.
-> - **Out-of-line modules.** A `mod` name `;` inside a macro body or a macro invocation's
->   tokens makes that region hold any name.
+>     `macro_rules!`;
+>   - or it uses `${concat}` or `concat_idents!`.
+> - **Module loads.** Any `mod` token in a macro invocation's tokens, including a list
+>   macro's, makes that invocation's region hold any name. A `mod` token in a `macro_rules!`
+>   transcriber does the same for the definition and for every invocation of that macro in
+>   the document.
 >
 > Any other macro, a macro defined in another document included, stays a user macro.
 >
@@ -1111,8 +1194,8 @@ text, for parts A–C:
    - restate #1788's acceptance in two parts:
      - **now:** without producer call credit (every Rust checkout until R1-based credit),
        the floor falls to the cross-document, rebound-crate and unknown-macro cases. That is
-       an estimated 26 → 14 here, with the nine cross-document documents still in it. All
-       #1762 regressions and N14–N17 stay `partial`, a fixture covers transitive
+       an estimated 26 → 18 here, with the nine cross-document documents still in it. All
+       #1762 regressions and N14–N22 stay `partial`, a fixture covers transitive
        local-macro forwarding, and the 7.4 control holds.
      - **after R1-based credit:** standalone call lists for targets that no macro literal
        names come back `complete` on the documents that credit settles. The test asserts
@@ -1121,18 +1204,18 @@ text, for parts A–C:
 2. **`candle_core::bail!`: settled.** The supervisor ruled it excluded from the list.
 3. **Unqualified trust for the new names (B2).** Not proposed. It would need module-aware
    import tracking. Revisit only if a measurement shows unqualified `select!` matters.
-4. **`std::thread_local!` on the list (proposed in B3, for the supervisor to ratify).** C3
-   makes any document that invokes an unlisted macro at item level binding-open. On this
-   repository, without the entry, that is about 27 more documents, `store.rs` among them,
-   and the floor would be 41 rather than 14 (section 6).
-   - `thread_local!` is std's, and its tokens are `static` declarations whose initializers
-     are expressions. It binds only the statics it names, in the value namespace, so it
-     can't rebind a module or macro. Its literals stay literals.
-   - **Proposal:** add it to the std entries under the existing qualification rule
-     (unqualified and unshadowed, or `std::thread_local!`).
+4. **`std::thread_local!` on the list: ratified by the supervisor, 2026-12-20.** It is a
+   std entry under the existing qualification rule (unqualified and unshadowed, or
+   `std::thread_local!`), and binding-safe for C3. Its tokens keep the nested checks:
+   nested macros, `include!`, C4 and `#[path]` (B3).
 5. **A pre-existing scope question, outside this note.** C4, and #1738's rule for calls that
-   a macro body writes, count the **defining** document. When an answer's scope leaves that
-   document out, the invoking document's site isn't counted. A caller graph's `app` filter
-   can do that, for example, with a macro defined in another app. That is #1738's
-   behaviour today, and this note doesn't change it. I suggest a separate issue to decide
-   whether an invocation of a macro defined outside the scope should keep a gap.
+   a macro body writes, rely on the **defining** document's text. That text may not be in
+   the answer's scope:
+   - a caller graph's `app` filter can leave it out, for a macro defined in another app;
+   - a dependency's macro has no captured text at all. In expression position it can emit
+     a call to a name in the user's crate, or a block with a `#[path]` module, with no
+     literal at the invocation.
+
+   In those cases a literal-free invocation keeps no gap. That is #1738's behaviour today,
+   and this note doesn't change it. I suggest a separate issue to decide whether an
+   invocation of a macro whose definition is outside the scope should keep a gap.
