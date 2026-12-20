@@ -40,8 +40,12 @@ change. The draft amendment is in [section 11](#11-contract); it is written into
 1. **#1731.** Keep the `ra-driver-fbfc9b88f77b` tag, and qualify #1731 for its ratified
    slice-2 scope. It grants no new reference credit.
 2. **#1793** withdraws the legacy Rust reference-gap credit and keeps the rows.
-3. **#1690's slices 3–5** proceed as designed for calls. Slice 5's C3 generated uses become
-   rows that settled gaps route to.
+3. **#1690's slices 3–5** proceed for their transport and rows. Slice 5's C3 generated uses
+   become rows that settled gaps route to.
+   - **Rust C5 gap credit stays off.** #1690's C5 clause 8 requires phase-1 reference credit
+     for the same region, and #1793 withdraws that for Rust. So Rust C5 credit can't pass as
+     written, and stays off until a ratified, R1-based replacement for clause 8.
+   - **#1731's qualification and slices 3–5** can proceed regardless.
 4. **R1** ([section 0](#0-producer-first)) lands later as a versioned driver and reader, with
    its own release and qualification.
 5. **#1788 and this note's fallback probe** follow. They don't depend on R1.
@@ -202,8 +206,9 @@ disposition:
 
 **The per-trigger counts:** `eligibleUses`, `represented`, `excluded` and `blocked`. Credit
 needs `eligibleUses = represented + excluded` and `blocked = 0` over T and its nested and
-delegated triggers. Trellis then checks the routing itself: each represented use must
-correspond to an admitted row or a deduplication, at its own range.
+delegated triggers. At import, Trellis checks the routing itself: each represented use must
+correspond to an admitted row or a deduplication, at its own range. Only then does it publish
+the gap's credit seal, which answers read ([section 8](#8-bounds)).
 
 **How it ships:** as a new driver protocol version and reader, its own release and its own
 qualification. That qualification includes a release whose only change is the new reference
@@ -724,11 +729,16 @@ a partial answer.
   every 1,024 steps. It stops when the worklist is empty or the name cap is reached.
 - **Pass B: the probe.** It reads each searched document's uncovered bytes once more, one
   document at a time, with the same include bounds.
-- **Producer settlement (section 0):** for each candidate gap, it reads the stored #1684
-  region proof and, from slice 3's storage, D's extension status and the matching trigger's
-  counts, in one grouped read per answer. The deadline is checked every 1,024 grouped rows.
-  Nothing is re-validated on read (#261). Corruption found on read is typed corrupt, as for
-  any stored fact.
+- **Producer settlement (section 0):** decided at import, not on read.
+  - **At import:** staged admission validates the bounded R1 accounting with the sidecar,
+    under the run's existing `BatchLimits`, and routes each represented use to its admitted
+    row or deduplication. It then publishes an exact-gap reference credit for each gap that
+    passes, atomically with the facts. Failing, capped or absent accounting publishes no
+    credit.
+  - **On read:** the answer reads only that current seal for its pin, in one grouped read,
+    with the deadline checked every 1,024 grouped rows. It never reads the withdrawn #1684
+    Rust seal (#1793), and never recomputes from slice 3's C5 counts. Nothing is re-validated
+    on read (#261). Corruption found on read is typed corrupt, as for any stored fact.
 - **Unproven sites:** witnesses are retained when sites are recorded
   ([section 4](#4-measured-unproven-sites)), and tested with the deadline checked every 1,024
   sites.
@@ -767,10 +777,12 @@ name: every unsettled gap document counts for every target.
 | Stage | Gap documents for a typical inbound answer |
 | --- | ---: |
 | Today (#1688) | about 775 |
-| After #1793, before R1 | about 710: only the 65 inert-attribute documents drop |
+| After #1793 and the fallback's inert-attribute rule, before R1 | about 710: the 65 inert-attribute documents drop |
 | **R1 only** (no R2) | **about 664**: the 46 whole-trigger documents also settle |
 | R1 and R2, if R2 is later proved for every sub-trigger gap | about 188 |
 
+- **The 710 is not #1793 alone.** It assumes the fallback's name-independent inert-attribute
+  rule (section 2.4) has landed; #1793 alone leaves about 775.
 - **Without R2, most of the 775 → 188 improvement doesn't survive.** R1 alone reaches about
   664, a 14% cut, because 476 of the documents also hold format-capture or `matches!` gaps,
   and those stay on the fallback.
