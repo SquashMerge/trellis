@@ -1,7 +1,7 @@
 # Amendment (#1790): a list's status rides on its first row
 
 - **Issue:** [#1790](https://github.com/SquashMerge/trellis/issues/1790)
-- **Owner ruling:** the owner filed [#1790](https://github.com/SquashMerge/trellis/issues/1790) on 2026-12-19, after that day's benchmark. It asks for completeness where code-mode projections keep it, in one place in Explore, without making Explore's per-call payload larger than it was before #1740. On 2026-12-20 the supervisor, who wrote that acceptance line, clarified that it compares a fixed retained payload (see [Payload](#payload)). The removals below await the owner's ruling. See the [design note](../../design/1790-completeness-survives-projection.md#7-owner-questions)
+- **Owner ruling:** the owner filed [#1790](https://github.com/SquashMerge/trellis/issues/1790) on 2026-12-19, after that day's benchmark. It asks for completeness where code-mode projections keep it, in one place in Explore, without making Explore's per-call payload larger than it was before #1740. On 2026-12-20 the supervisor, who wrote that acceptance line, clarified that it compares a fixed retained payload (see [Payload](#payload)). See the [design note](../../design/1790-completeness-survives-projection.md#7-owner-questions)
 - **Date:** 2026-12-19
 - **Ratification:** Ratified by the owner on 2026-12-20. The owner chose A′ as specified in the design note at c0c44fe9, with both removals: #1740's public `page.completeness`, and the fixed limits sentence in every completeness note, the call graph's included. The design was approved on [PR #1796](https://github.com/SquashMerge/trellis/pull/1796)
 - **Amends:** [#1740 the mirror](1740-page-completeness.md#the-mirror), [#1740 references](1740-page-completeness.md#references), [#1674 the summary](1674-answer-completeness.md#the-summary), [#1688 the summary](1688-reference-completeness.md#the-summary), [#1584 closed output and rows](1584-explore.md#closed-output-and-rows)
@@ -112,10 +112,10 @@ detail modes.
 
 ## Payload
 
-The acceptance compares a **fixed retained payload**. The supervisor, who wrote #1790's
-acceptance line, clarified on 2026-12-20 that completeness overhead must not grow, and that
-pages need not hold fewer rows. For the same retained rows and hints, every response is no
-larger than its pre-#1740 shape.
+The acceptance covers Explore and compares a **fixed retained payload**. The supervisor, who
+wrote #1790's acceptance line, clarified on 2026-12-20 that completeness overhead must not
+grow, and that pages need not hold fewer rows. For the same retained rows and hints, every
+Explore response is no larger than its pre-#1740 shape.
 
 Against that shape, each completeness header saves its note's fixed sentence and carries at
 most one marker on the page:
@@ -129,9 +129,12 @@ most one marker on the page:
 So every Explore response that carries completeness is smaller than the pre-#1740 shape of
 the same retained payload, whatever its counts.
 
-A greedy fit may use the saving to keep another row or hint. Each call's total bytes stay
-bounded by the unchanged page caps: the 24,576-byte architecture page target and the
+A greedy fit may use the saving to keep another row or hint. Each Explore call's total bytes
+stay bounded by the unchanged page caps: the 24,576-byte architecture page target and the
 49,152-byte full-detail frame.
+
+The bound does not cover standalone `trellis_references`. Its page marks each non-empty paged
+array, so a page with several arrays can grow by up to 125 bytes, within its unchanged caps.
 
 ## Catalog
 
