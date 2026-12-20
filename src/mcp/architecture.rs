@@ -820,17 +820,32 @@ fn retained_rules(header: &Value, rows: &[(&str, Value)], check: bool) -> Value 
 }
 
 /// Full check sequence before the instance limit. Support rows do not consume that
-/// limit; callers retain their field tags when fitting a composite page.
-pub fn check_rows(payload: &Value) -> Vec<(&'static str, Value)> {
-    let mut items = Vec::new();
-    for field in ["instances", "testOnly", "unassigned", "externalPackages"] {
-        let mut rows = payload[field].as_array().cloned().unwrap_or_default();
+/// limit; callers retain their field tags when fitting a composite page. Moves the
+/// rows out, leaving empty arrays and the whole-check header in `payload`.
+pub fn take_check_rows(payload: &mut Value) -> Vec<(&'static str, Value)> {
+    let fields = ["instances", "testOnly", "unassigned", "externalPackages"];
+    let capacity = fields
+        .iter()
+        .map(|field| payload[*field].as_array().map_or(0, Vec::len))
+        .sum();
+    let mut items = Vec::with_capacity(capacity);
+    for field in fields {
+        let mut rows = payload
+            .get_mut(field)
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default();
         if is_instance_field(field) {
             rows.sort_by_key(status_rank);
         }
         items.extend(rows.into_iter().map(|row| (field, row)));
     }
     items
+}
+
+#[cfg(test)]
+pub fn check_rows(payload: &Value) -> Vec<(&'static str, Value)> {
+    take_check_rows(&mut payload.clone())
 }
 
 /// The retained rows' semantic claim, before nested evidence sampling. Whole-relation
@@ -1633,6 +1648,61 @@ fn capped_whole_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn take_check_rows_moves_arrays_in_stable_status_order() {
+        let mut payload = json!({
+            "instances":[
+                {"id":"conforming","status":"conforms"},
+                {"id":"unknown-first","status":"unknown"},
+                {"id":"deviating-first","status":"deviates"},
+                {"id":"deviating-excepted","status":"deviates","excepted":true},
+                {"id":"unknown-second","status":"unknown"}
+            ],
+            "testOnly":[
+                {"id":"test-conforming","status":"conforms"},
+                {"id":"test-deviating-first","status":"deviates"},
+                {"id":"test-deviating-second","status":"deviates"}
+            ],
+            "unassigned":[{"id":"z"},{"id":"a"}],
+            "externalPackages":[{"id":"package"}],
+            "counts":{"instances":5,"testOnly":3},
+            "rulesFile":{"path":".trellis/rules.toml"},
+            "semanticBases":[{"ref":0}]
+        });
+        let header = retained_header(
+            &payload,
+            &["instances", "testOnly", "unassigned", "externalPackages"],
+        );
+        let allocation = payload["instances"][0]["id"].as_str().unwrap().as_ptr();
+        let rows = take_check_rows(&mut payload);
+        let sequence: Vec<_> = rows
+            .iter()
+            .map(|(field, row)| (*field, row["id"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            sequence,
+            [
+                ("instances", "deviating-first"),
+                ("instances", "deviating-excepted"),
+                ("instances", "unknown-first"),
+                ("instances", "unknown-second"),
+                ("instances", "conforming"),
+                ("testOnly", "test-deviating-first"),
+                ("testOnly", "test-deviating-second"),
+                ("testOnly", "test-conforming"),
+                ("unassigned", "z"),
+                ("unassigned", "a"),
+                ("externalPackages", "package"),
+            ]
+        );
+        assert_eq!(rows[4].1["id"].as_str().unwrap().as_ptr(), allocation);
+        for field in ["instances", "testOnly", "unassigned", "externalPackages"] {
+            assert_eq!(payload[field], json!([]));
+            payload.as_object_mut().unwrap().remove(field);
+        }
+        assert_eq!(payload, header);
+    }
 
     /// #1688: a references answer is partial exactly when its own completeness is, whatever
     /// checkout-wide catch-up the legacy `data.partial` reports; other architecture answers
