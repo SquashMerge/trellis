@@ -138,7 +138,14 @@ pub(crate) struct Base {
     device: u64,
     inode: u64,
 }
-pub(crate) fn load_base(root: &Path, expected: &str) -> Result<Base> {
+/// The live rules file an edit starts from, as the bundle every read captures (#1569, slice
+/// 4): `expected` is that bundle's hash, and the nested apps are decided against the head's
+/// `manifests`.
+pub(crate) fn load_base(
+    root: &Path,
+    expected: &str,
+    manifests: impl FnOnce() -> Result<Vec<crate::architecture_inputs::ManifestInput>>,
+) -> Result<Base> {
     use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::symlink_metadata(root.join(rules::RULES_PATH))
         .context("rules_conflict: base missing")?;
@@ -146,7 +153,19 @@ pub(crate) fn load_base(root: &Path, expected: &str) -> Result<Base> {
     let text = crate::file_tree::SourceDir::open(root)?
         .read_file(rules::RULES_PATH)
         .map_err(|_| anyhow::anyhow!("rules_conflict: base file missing or replaced"))?;
-    ensure!(hash(&text) == expected, "rules_conflict: base file changed");
+    let config = match rules::parse(&text) {
+        Ok(config) => config,
+        Err(error) => {
+            ensure!(hash(&text) == expected, "rules_conflict: base file changed");
+            return Err(error);
+        }
+    };
+    let mut nested = crate::file_tree::SourceDir::open(root)?;
+    let config = rules::with_nested(config, &manifests()?, &mut nested, &mut || Ok(()))?;
+    ensure!(
+        config.content_hash == expected,
+        "rules_conflict: base file changed"
+    );
     let after = std::fs::symlink_metadata(root.join(rules::RULES_PATH))
         .context("rules_conflict: base missing")?;
     ensure!(
@@ -154,7 +173,7 @@ pub(crate) fn load_base(root: &Path, expected: &str) -> Result<Base> {
         "rules_conflict: base replaced"
     );
     Ok(Base {
-        config: rules::parse(&text)?,
+        config,
         device: metadata.dev(),
         inode: metadata.ino(),
     })
@@ -174,7 +193,7 @@ pub(crate) fn inventory(config: &rules::Config, pin: IndexPin) -> Result<Value> 
         })
         .collect::<Result<Vec<Value>>>()?;
     Ok(
-        json!({"indexGeneration":pin.index_generation.to_string(),"indexRevision":pin.index_revision,"rulesFile":rules::descriptor(config),"exceptions":exceptions,"layers":rules::view_layers(config)}),
+        json!({"indexGeneration":pin.index_generation.to_string(),"indexRevision":pin.index_revision,"rulesFile":rules::descriptor(config),"exceptions":exceptions,"layers":rules::edit_layers(config)}),
     )
 }
 pub(crate) struct Proposal {
@@ -190,6 +209,39 @@ pub(crate) fn propose(
     // Every inserted string survives in the resulting document. Count its
     // actual TOML representation before expanding a shared reason over pairs.
     // This is a necessary aggregate condition, not a new per-field limit.
+    // #1569, slice 4: edits write the root file only. A file in a nested app's scope is
+    // assigned by that app's own rules file, and a pair inside it is excepted there.
+    for operation in &request.operations {
+        match operation {
+            Operation::AssignFile { path, .. } => {
+                if let Some(root) = base.nested_scope_of(path) {
+                    anyhow::bail!(
+                        "invalid_request: rules_edit_nested_scope: {path} is in the nested app at {root}, whose own rules file assigns its files"
+                    );
+                }
+            }
+            Operation::AddExceptions { pairs, .. } => {
+                for pair in pairs {
+                    let root = base.nested_scope_of(&pair.source.path);
+                    if let Some(root) = root.filter(|root| {
+                        base.nested_file(root).is_some()
+                            && pair
+                                .destination
+                                .path
+                                .strip_prefix(*root)
+                                .is_some_and(|rest| rest.starts_with('/'))
+                    }) {
+                        anyhow::bail!(
+                            "invalid_request: rules_edit_nested_scope: the pair {} -> {} is inside the nested app at {root}; its exception belongs in that app's rules file",
+                            pair.source.path,
+                            pair.destination.path
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     let mut inserted_bytes = 0usize;
     for operation in &request.operations {
         check()?;
@@ -321,7 +373,7 @@ pub(crate) fn propose(
         }
     }
     let text = document.to_string();
-    let config = rules::parse(&text)?;
+    let config = rules::parse(&text)?.with_nested_of(base)?;
     let diff = diff(&base.text, &text, check)?;
     Ok(Proposal {
         config,
@@ -580,7 +632,7 @@ mod tests {
                     .text
                     .contains("display = 'hidden' # keep hint")
             );
-            assert_eq!(rules::view_layers(&proposal.config)[1]["display"], "hidden");
+            assert_eq!(rules::edit_layers(&proposal.config)[1]["display"], "hidden");
         }
     }
     /// #794: every edit keeps authored `[apps.<name>]` tables byte for byte.
@@ -636,7 +688,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir(temp.path().join(".trellis")).unwrap();
         std::fs::write(temp.path().join(rules::RULES_PATH), CONFIG).unwrap();
-        let base = load_base(temp.path(), &hash(CONFIG)).unwrap();
+        let base = load_base(temp.path(), &hash(CONFIG), || Ok(Vec::new())).unwrap();
         let proposed = propose(
             &base.config,
             &request(json!([{"type":"editException","index":0,"reason":"new"}])),
@@ -705,13 +757,13 @@ mod tests {
     #[test]
     fn symlink_missing_and_changed_hash_are_conflicts() {
         let (temp, _, _) = disk_fixture();
-        assert!(load_base(temp.path(), &"0".repeat(64)).is_err());
+        assert!(load_base(temp.path(), &"0".repeat(64), || Ok(Vec::new())).is_err());
         let path = temp.path().join(rules::RULES_PATH);
         std::fs::remove_file(&path).unwrap();
-        assert!(load_base(temp.path(), &hash(CONFIG)).is_err());
+        assert!(load_base(temp.path(), &hash(CONFIG), || Ok(Vec::new())).is_err());
         std::fs::write(temp.path().join("elsewhere"), CONFIG).unwrap();
         std::os::unix::fs::symlink("../elsewhere", path).unwrap();
-        assert!(load_base(temp.path(), &hash(CONFIG)).is_err());
+        assert!(load_base(temp.path(), &hash(CONFIG), || Ok(Vec::new())).is_err());
     }
     #[test]
     fn shared_reason_expansion_is_refused_before_cloning_the_group() {

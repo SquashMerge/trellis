@@ -348,9 +348,13 @@ pub(crate) fn edge_pairs<'a>(
             .context("store_unavailable: reference pairs")?
         {
             check()?;
-            let verdict = verdicts
-                .get(&(pair["source"].to_string(), pair["target"].to_string()))
-                .context("store_unavailable: architecture verdict join")?;
+            // #1569: a source governed by a rules file with no layers (the root file, beside
+            // a nested app's layered file) has no `$layers` verdict, and draws no edge.
+            let Some(verdict) =
+                verdicts.get(&(pair["source"].to_string(), pair["target"].to_string()))
+            else {
+                continue;
+            };
             let (Some(source), Some(destination)) = (
                 verdict["sourceLayer"].as_str(),
                 verdict["destinationLayer"].as_str(),

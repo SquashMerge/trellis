@@ -97,6 +97,9 @@ paths = [
   # are the query layer and the HTTP entry. It parses with the indexing layer's grammars and
   # macro expansions, which is a downward read from here.
   "src/files_view.rs",
+  # The Strands decider's packet builder (#1727 slice 1): method text, candidate blocks, syntax
+  # evidence and request rendering, parsed with the indexing grammars. Query code by its users.
+  "src/decider/**",
 ]
 
 [layers.indexing]

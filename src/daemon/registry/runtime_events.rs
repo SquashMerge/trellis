@@ -301,8 +301,7 @@ impl Readings {
             // No rules file: nothing deviates.
             None => BTreeMap::new(),
             Some(hash) => {
-                let root = std::path::Path::new(resources.store.workspace_root());
-                let Ok(Some(config)) = crate::rules::load(root) else {
+                let Ok(Some(config)) = resources.store.rules_bundle_at(Some(core.pin)) else {
                     return;
                 };
                 // The file changed since this core was built: wait for the current one's core.

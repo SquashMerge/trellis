@@ -506,6 +506,134 @@ async fn architecture_incremental_base_selection_older_requests() {
     assert_incremental(&next_build, &["src/main.rs"], &[]);
 }
 
+/// #1569 review: the owner samples an older request, reads that revision's rules bundle
+/// without its lock, and then decides only the request it sampled. A request queued during
+/// that read is its successor: it is never cleared, and the next turn serves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_request_queued_during_the_bundle_read_is_served() {
+    let mut sources = NATIVE_SOURCES.to_vec();
+    sources.push((".trellis/rules.toml", RULES));
+    let (base, runtime, _browser, _key) =
+        super::architecture_http::fixture_exact_sources(&sources).await;
+    let scheduler = runtime.browser_scheduler().unwrap();
+    scheduler.set_architecture_on_demand_for_tests();
+    let mut pins = Vec::new();
+    for value in 2..=4 {
+        let text = format!("fn main() {{ let _value = {value}; }}\n");
+        pins.push(index_edit(&base, &runtime, &[("src/main.rs", Some(text.as_str()))]).await);
+    }
+    let (first, second, head) = (pins[0], pins[1], pins[2]);
+    reference_answer(&runtime, head, &[], None).await;
+    runtime.settled_for_tests(Some(head)).await.unwrap();
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let once = std::sync::atomic::AtomicBool::new(false);
+    scheduler.set_architecture_hook_for_tests(Arc::new(move |point| {
+        if point == "architecture_older_sampled"
+            && !once.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            reached_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(trellis::testing::HANG_BACKSTOP)
+                .unwrap();
+        }
+    }));
+    // A request for `first`, queued as a page's read queues it: the owner samples it and
+    // pauses while it reads that revision's bundle.
+    let hash = trellis::rules::parse(RULES).unwrap().content_hash;
+    scheduler.architecture_request_older_for_tests(first, Some(&hash));
+    tokio::task::spawn_blocking(move || {
+        reached_rx
+            .recv_timeout(trellis::testing::HANG_BACKSTOP)
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    // Meanwhile a request for `second` replaces the one the owner sampled.
+    scheduler.architecture_request_older_for_tests(second, Some(&hash));
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + trellis::testing::HANG_BACKSTOP;
+    while scheduler.architecture_core_for_tests(second).is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the request queued during the read was never served"
+        );
+        runtime.settled_for_tests(Some(head)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// #1569 review: a submission, not a key, is what the owner sampled. A request whose rules
+/// do not match the bundle the owner reads for it is dropped; the same key submitted again
+/// during that read, once the rules are back, is a successor and is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_equal_older_request_resubmitted_during_the_bundle_read_is_served() {
+    let mut sources = NATIVE_SOURCES.to_vec();
+    sources.push((".trellis/rules.toml", RULES));
+    let (base, runtime, _browser, _key) =
+        super::architecture_http::fixture_exact_sources(&sources).await;
+    let scheduler = runtime.browser_scheduler().unwrap();
+    scheduler.set_architecture_on_demand_for_tests();
+    let older = index_edit(
+        &base,
+        &runtime,
+        &[("src/main.rs", Some("fn main() { let _value = 2; }\n"))],
+    )
+    .await;
+    let head = index_edit(
+        &base,
+        &runtime,
+        &[("src/main.rs", Some("fn main() { let _value = 3; }\n"))],
+    )
+    .await;
+    reference_answer(&runtime, head, &[], None).await;
+    runtime.settled_for_tests(Some(head)).await.unwrap();
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let once = std::sync::atomic::AtomicBool::new(false);
+    scheduler.set_architecture_hook_for_tests(Arc::new(move |point| {
+        if point == "architecture_older_sampled"
+            && !once.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            reached_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(trellis::testing::HANG_BACKSTOP)
+                .unwrap();
+        }
+    }));
+    // The owner reads the revision's bundle while the rules file is briefly another one, so
+    // the request it sampled (for the usual rules) does not match it.
+    let hash = trellis::rules::parse(RULES).unwrap().content_hash;
+    write_rules(&base, OTHER_RULES);
+    scheduler.architecture_request_older_for_tests(older, Some(&hash));
+    tokio::task::spawn_blocking(move || {
+        reached_rx
+            .recv_timeout(trellis::testing::HANG_BACKSTOP)
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    // The rules are back, and a page submits the same key again.
+    write_rules(&base, RULES);
+    scheduler.architecture_request_older_for_tests(older, Some(&hash));
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + trellis::testing::HANG_BACKSTOP;
+    while scheduler.architecture_core_for_tests(older).is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the equal request submitted during the read was cleared"
+        );
+        runtime.settled_for_tests(Some(head)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn architecture_incremental_rules_change_does_not_resurrect_a_base() {
     let (base, runtime, browser, key) =

@@ -45,6 +45,11 @@ fn references(session: &mut crate::explore_catalog::Session, arguments: Value) -
     arguments["schemaVersion"] = json!(1);
     let answer = session.ask("trellis_references", arguments);
     assert!(answer.get("error").is_none(), "{answer}");
+    // #1740: every references page repeats the answer's completeness.
+    crate::page_completeness::assert_page_mirrors(
+        &answer["data"]["page"],
+        &answer["data"]["completeness"],
+    );
     answer
 }
 
@@ -301,5 +306,43 @@ async fn reference_completeness_keeps_unresolved_sites_inside_the_destinations()
             assert_eq!(users["status"], "partial", "{answer}");
             assert!(users["unprovenSites"].as_u64().unwrap() > 0, "{answer}");
         }
+    }
+}
+
+/// #1740: a projection that keeps only `data.page` still tells a complete references answer
+/// from a partial one, by a gap or by an unproven site, on every page and grouping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reference_completeness_page_keeps_partial_and_complete() {
+    let checkout = Checkout::with_files(&files()).await;
+    let mut all = checkout.session(ToolSet::All);
+    let kept = |answer: &Value| json!({"page":answer["data"]["page"]})["page"].clone();
+    let clean = kept(&references(&mut all, json!({"paths":["src/clean.rs"]})));
+    assert_eq!(
+        clean["completeness"],
+        json!({"status":"complete","truncated":false,"boundSites":0,"unprovenSites":0,
+            "gapDocuments":0}),
+        "{clean}"
+    );
+    let consumer = kept(&references(&mut all, json!({"paths":["src/consumer.rs"]})));
+    assert_eq!(consumer["completeness"]["status"], "partial", "{consumer}");
+    assert_eq!(consumer["completeness"]["gapDocuments"], 1, "{consumer}");
+    let missing = kept(&references(&mut all, json!({"paths":["src/missing.rs"]})));
+    assert_eq!(missing["completeness"]["status"], "partial", "{missing}");
+    assert!(
+        missing["completeness"]["unprovenSites"].as_u64().unwrap() > 0,
+        "{missing}"
+    );
+    // Every page of a paged, grouped answer keeps the whole answer's completeness.
+    let whole = kept(&references(&mut all, json!({})))["completeness"].clone();
+    let mut arguments = json!({"groupBy":"directory","limit":1,"offset":0});
+    loop {
+        let answer = references(&mut all, arguments.clone());
+        let page = kept(&answer);
+        assert_eq!(page["completeness"], whole, "{arguments}");
+        let Some(next) = page["nextOffset"].as_u64() else {
+            break;
+        };
+        arguments["offset"] = json!(next);
+        arguments["expectedBasis"] = answer["evidenceBasis"].clone();
     }
 }

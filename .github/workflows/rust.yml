@@ -28,7 +28,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.ref == 'refs/heads/main' && github.run_attempt == 1) }}
 jobs:
   # verify's lanes run as separate jobs, so the slowest lane, not their sum on
-  # one runner, sets the wall time. Every lane runs on both platforms; locally,
+  # one runner, sets the wall time. Every lane runs on Ubuntu, and on macOS for
+  # qualify/** pushes only (see the matrix); locally,
   # ./tools/verify with no arguments still runs them all.
   verify:
     name: ${{ matrix.job }} (${{ matrix.os }})
@@ -39,9 +40,12 @@ jobs:
         # macOS jobs run on the self-hosted runner on the maintainer's Mac
         # (labels self-hosted, macOS, ARM64, trellis-local); hosted macOS runners
         # aren't paid for. The matrix value keeps the name `macos-latest`, so the
-        # check names (and tools/ci-verify.sh) are unchanged. A pull request from a
-        # fork never runs on the self-hosted runner (see runs-on).
-        os: [ubuntu-latest, macos-latest]
+        # check names (and tools/ci-verify.sh) are unchanged. That runner is the
+        # same Mac that runs local builds under the heavy-run lease, so macOS jobs
+        # exist only for qualify/** pushes, which only collaborators can make;
+        # pull-request and main runs are Ubuntu-only. A merge's macOS evidence is
+        # the local full verify of the exact qualifier tree (owner, 2026-12-19).
+        os: ${{ startsWith(github.ref, 'refs/heads/qualify/') && fromJSON('["ubuntu-latest","macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
         job: [browser, tests, checks]
         include:
           # The browser half of the rust lane: debug binaries, the query
@@ -58,7 +62,7 @@ jobs:
           - job: checks
             lanes: --lane lint --lane semantic --lane cohorts --lane checks
             workspaces: . -> target
-    # A fork's pull request keeps the hosted macos-latest label, which has no runner.
+    # runs-on still refuses the self-hosted runner to a fork's pull request, as a backstop.
     # The self-hosted runner's ~/.rustup is shared with other repositories' jobs,
     # which change its default toolchain; pin this job's (and the lease child's)
     # toolchain explicitly, including for builds outside the checkout.
@@ -207,7 +211,8 @@ jobs:
       # layout font in the background, and installs them with apt only if one is missing, since
       # only the browser suite at its end needs them (#244).
       # On the self-hosted macOS runner, verify waits its turn on the host's
-      # shared heavy-run lease (one medium slot), so CI takes turns with local
+      # shared heavy-run lease (one medium slot; the tests lane temporarily holds
+      # the large lease), so CI takes turns with local
       # builds instead of competing for the machine. Setup above stays outside it.
       # There, rustc also runs through ghrunner's sccache daemon, addressed by
       # the socket it listens on (its cache is /Users/ghrunner/Library/Caches/
@@ -222,7 +227,10 @@ jobs:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
           TRELLIS_BROWSER_SYSTEM_DEPS: ${{ runner.os == 'Linux' && '1' || '' }}
           MIMIR_HEAVY_LOCK_FILE: ${{ runner.environment == 'self-hosted' && '/Users/Shared/mimir-heavy-locks/heavy.lock' || '' }}
-          MIMIR_HEAVY_TIER: medium
+          # Temporarily large for the tests lane: its --lib and integration test
+          # builds overlapping another medium Rust build make the host swap hard.
+          # Revert to medium once mimir's second-slot memory floor (#2447) ships.
+          MIMIR_HEAVY_TIER: ${{ matrix.job == 'tests' && 'large' || 'medium' }}
           MIMIR_HEAVY_LOCK_TIMEOUT: 14400
           MIMIR_HEAVY_LABEL: "gh:${{ github.repository }} ${{ github.job }}/${{ matrix.job }} #${{ github.run_number }}"
           RUSTC_WRAPPER: ${{ runner.environment == 'self-hosted' && 'sccache' || '' }}

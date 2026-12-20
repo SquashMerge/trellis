@@ -645,6 +645,9 @@ pub struct Store {
     maintenance_busy_attempts: Arc<AtomicU64>,
     #[cfg(feature = "test-support")]
     mcp_read_busy_attempts: Arc<std::sync::atomic::AtomicUsize>,
+    /// #1690 tests: native call relations this store's evidence reads have read.
+    #[cfg(feature = "test-support")]
+    native_call_reads: Arc<std::sync::atomic::AtomicUsize>,
     workspace_root: String,
     recovery_required: Arc<AtomicBool>,
     recovery_disposition: Arc<AtomicU8>,
@@ -1098,11 +1101,11 @@ SELECT (SELECT length(content_hash)+20 FROM class_projections WHERE cid=x.cid)+(
 UNION ALL
 SELECT (SELECT length(content_hash)+20 FROM class_projections WHERE cid=x.cid)+COALESCE(length(CAST(x.id AS BLOB)),0)+39+(CASE WHEN x.target IS NULL THEN 0 ELSE 39 END)+COALESCE(length(CAST(x.payload AS BLOB)),0) AS row_bytes,1 AS class,0 AS read_a FROM class_relations x WHERE x.cid=?2
 )"#;
-const DATABASE_SCHEMA_VERSION: u32 = 56;
+const DATABASE_SCHEMA_VERSION: u32 = 57;
 const EXTRACTOR_VERSION: &str = "native-v6-delta-v1";
 const EVIDENCE_FORMAT: &str = "terminal-native-graph-v1";
-const CACHE_SCHEMA_V56: &str = r#"
-CREATE TABLE index_metadata(singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL CHECK(schema_version=56), extractor_version TEXT NOT NULL CHECK(extractor_version='native-v6-delta-v1'), root_spelling TEXT NOT NULL, root_device TEXT NOT NULL, root_inode TEXT NOT NULL, index_generation TEXT NOT NULL, index_revision INTEGER NOT NULL CHECK(index_revision BETWEEN 0 AND 9007199254740991), last_opened_at INTEGER NOT NULL CHECK(last_opened_at BETWEEN 0 AND 9007199254740991), indexed_at TEXT NOT NULL, stats TEXT NOT NULL, diagnostics TEXT NOT NULL, reconcile_options TEXT);
+const CACHE_SCHEMA_V57: &str = r#"
+CREATE TABLE index_metadata(singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL CHECK(schema_version=57), extractor_version TEXT NOT NULL CHECK(extractor_version='native-v6-delta-v1'), root_spelling TEXT NOT NULL, root_device TEXT NOT NULL, root_inode TEXT NOT NULL, index_generation TEXT NOT NULL, index_revision INTEGER NOT NULL CHECK(index_revision BETWEEN 0 AND 9007199254740991), last_opened_at INTEGER NOT NULL CHECK(last_opened_at BETWEEN 0 AND 9007199254740991), indexed_at TEXT NOT NULL, stats TEXT NOT NULL, diagnostics TEXT NOT NULL, reconcile_options TEXT);
 CREATE TABLE native_producers(id TEXT NOT NULL,version TEXT NOT NULL,executable_hash TEXT NOT NULL CHECK(length(executable_hash)=64),kind TEXT NOT NULL CHECK(kind='native'),position_encoding TEXT NOT NULL CHECK(position_encoding='utf8'),PRIMARY KEY(id,version));
 CREATE TABLE native_producer_languages(producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,inventory_authenticated INTEGER NOT NULL CHECK(inventory_authenticated IN (0,1)),ordinal INTEGER NOT NULL CHECK(ordinal>=0),PRIMARY KEY(producer_id,producer_version,language),UNIQUE(producer_id,producer_version,ordinal),FOREIGN KEY(producer_id,producer_version) REFERENCES native_producers(id,version) DEFERRABLE INITIALLY DEFERRED);
 CREATE TABLE native_producer_inputs(producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,component_name TEXT NOT NULL,ordinal INTEGER NOT NULL CHECK(ordinal>=0),PRIMARY KEY(producer_id,producer_version,language,component_name),UNIQUE(producer_id,producer_version,language,ordinal),FOREIGN KEY(producer_id,producer_version,language) REFERENCES native_producer_languages(producer_id,producer_version,language) DEFERRABLE INITIALLY DEFERRED);
@@ -1204,7 +1207,7 @@ CREATE INDEX semantic_raw_selections_base ON semantic_revision_raw_selections(ba
 CREATE INDEX semantic_raw_selections_base_pin ON semantic_revision_raw_selections(base_captured_pin) WHERE base_captured_pin IS NOT NULL;
 CREATE TABLE semantic_raw_proofs(capture_id INTEGER NOT NULL REFERENCES semantic_raw_captures(capture_id),proof_id BLOB NOT NULL CHECK(length(proof_id)=32),record_kind TEXT NOT NULL CHECK(record_kind IN ('occurrence','symbolInformation','relationship')),fact_digest BLOB NOT NULL CHECK(length(fact_digest)=32),document_id INTEGER NOT NULL REFERENCES semantic_raw_proof_documents(document_id),UNIQUE(capture_id,proof_id),UNIQUE(document_id,record_kind,fact_digest));
 CREATE TABLE semantic_raw_proof_documents(document_id INTEGER PRIMARY KEY,capture_id INTEGER NOT NULL REFERENCES semantic_raw_captures(capture_id) ON DELETE CASCADE,language TEXT NOT NULL,path TEXT NOT NULL,UNIQUE(capture_id,language,path));
-CREATE TABLE semantic_raw_documents(capture_id INTEGER NOT NULL REFERENCES semantic_raw_captures(capture_id) ON DELETE CASCADE,language TEXT NOT NULL,path TEXT NOT NULL,source_hash TEXT NOT NULL CHECK(length(source_hash)=64),wire_digest TEXT NOT NULL CHECK(length(wire_digest)=64),capped INTEGER NOT NULL CHECK(capped IN (0,1,2,3)),PRIMARY KEY(capture_id,language,path));
+CREATE TABLE semantic_raw_documents(capture_id INTEGER NOT NULL REFERENCES semantic_raw_captures(capture_id) ON DELETE CASCADE,language TEXT NOT NULL,path TEXT NOT NULL,source_hash TEXT NOT NULL CHECK(length(source_hash)=64),wire_digest TEXT NOT NULL CHECK(length(wire_digest)=64),capped INTEGER NOT NULL CHECK(capped IN (0,1,2,3,4)),PRIMARY KEY(capture_id,language,path));
 CREATE TABLE semantic_raw_shared_keys(capture_id INTEGER NOT NULL REFERENCES semantic_raw_captures(capture_id) ON DELETE CASCADE,symbol TEXT NOT NULL,scope TEXT NOT NULL,language TEXT NOT NULL,path TEXT NOT NULL,fact_digest TEXT NOT NULL CHECK(length(fact_digest)=64),PRIMARY KEY(capture_id,symbol,scope,language,path,fact_digest)) WITHOUT ROWID;
 CREATE INDEX semantic_raw_shared_keys_document ON semantic_raw_shared_keys(capture_id,language,path);
 CREATE TABLE semantic_reimport(revision_id TEXT NOT NULL REFERENCES native_revisions(id) ON DELETE CASCADE,producer TEXT NOT NULL,language TEXT NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(revision_id,producer,language));
@@ -2688,7 +2691,17 @@ impl EvidenceResponse {
         &self,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Vec<crate::architecture_inputs::ManifestInput>> {
-        let selected = self.selected(None)?;
+        self.cargo_manifests_at(None, check)
+    }
+
+    /// The retained `Cargo.toml` files of the selected revision `pin` (the head for `None`),
+    /// bounded as [`Self::head_manifests`] bounds the head's (#1569).
+    pub(crate) fn cargo_manifests_at(
+        &self,
+        pin: Option<IndexPin>,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Vec<crate::architecture_inputs::ManifestInput>> {
+        let selected = self.selected(pin)?;
         check()?;
         let (dependencies, config): (i64, i64) = self.db.query_row(
             "SELECT length(CAST(retained_dependencies AS BLOB)),length(CAST(retained_config AS BLOB)) FROM native_revisions WHERE id=?1",
@@ -2706,6 +2719,40 @@ impl EvidenceResponse {
         let cargo = |path: &str| path == "Cargo.toml" || path.ends_with("/Cargo.toml");
         let (manifests, _) = self.retained_manifests(&selected.key, &cargo, check)?;
         Ok(manifests.into_values().collect())
+    }
+
+    /// The rules bundle a read of revision `pin` (the head for `None`) evaluates under
+    /// (#1569): its nested apps are decided against that revision's retained `Cargo.toml`
+    /// files, so a read of an older revision sees the nested apps it had.
+    pub(crate) fn rules_bundle_at(
+        &self,
+        pin: Option<IndexPin>,
+    ) -> Result<Option<crate::rules::Config>> {
+        crate::rules::load_bundle(Path::new(self.store.workspace_root()), || {
+            self.cargo_manifests_at(pin, &mut || Ok(()))
+        })
+    }
+
+    /// The rules the Architecture owner builds revision `pin` (the head for `None`) under
+    /// (#1569), and whether they did not load: the bundle; else, lenient per file, the root
+    /// file alone when only a nested file fails, so a core keeps the root file's mappings;
+    /// else none.
+    pub(crate) fn owner_rules_at(
+        &self,
+        pin: Option<IndexPin>,
+    ) -> (Option<crate::rules::Config>, bool) {
+        crate::rules::load_owner(Path::new(self.store.workspace_root()), || {
+            self.cargo_manifests_at(pin, &mut || Ok(()))
+        })
+    }
+
+    /// The bundle at `pin` for a reference read, lenient per file (#1569): the bundle when
+    /// every file loads; when only a nested file fails, the root file alone, from the same
+    /// capture; `None` when the root file is missing or does not load.
+    pub(crate) fn rules_lenient_at(&self, pin: Option<IndexPin>) -> Option<crate::rules::Config> {
+        crate::rules::load_lenient(Path::new(self.store.workspace_root()), || {
+            self.cargo_manifests_at(pin, &mut || Ok(()))
+        })
     }
 
     pub(crate) fn report_index_failure(&self, error: anyhow::Error) -> anyhow::Error {
@@ -3623,7 +3670,7 @@ fn expected_cache_objects() -> Result<&'static Vec<CacheObject>> {
     #[cfg(test)]
     EXPECTED_CACHE_SHAPE_BUILDS.with(|count| count.set(count.get() + 1));
     let expected = Connection::open_in_memory()?;
-    expected.execute_batch(CACHE_SCHEMA_V56)?;
+    expected.execute_batch(CACHE_SCHEMA_V57)?;
     let built = cache_objects(&expected)?;
     Ok(EXPECTED.get_or_init(|| built))
 }
@@ -3647,7 +3694,7 @@ mod cache_shape_once_tests {
 
     fn current_schema_db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V56).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V57).unwrap();
         db.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)
             .unwrap();
         db
@@ -4489,7 +4536,7 @@ fn journal_may_be_hot(journal: &Path) -> bool {
 fn storage_result<T>(result: rusqlite::Result<T>) -> Result<T> {
     match result {
         Err(rusqlite::Error::SqliteFailure(info, _))
-            if info.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK =>
+            if info.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_ROLLBACK =>
         {
             Err(HotIndexJournal.into())
         }
@@ -5055,19 +5102,79 @@ pub(crate) struct WriterCounters {
     pub total: RowByteCount,
     pub reused_occurrence_reads: u64,
 }
+/// A value the immutable writer both binds and inspects. Since rusqlite 0.44,
+/// `ToSql` writes straight into the statement and no longer returns the value,
+/// so the writer's values name their SQLite form themselves. Callers pass
+/// `&[&a, &b, ..]`, not a macro of their own: the reference resolver reads
+/// rusqlite's `params!` as binding no names, but not a local macro.
+pub(crate) trait WriterValue: rusqlite::ToSql {
+    fn value_ref(&self) -> rusqlite::types::ValueRef<'_>;
+}
+impl WriterValue for bool {
+    fn value_ref(&self) -> rusqlite::types::ValueRef<'_> {
+        rusqlite::types::ValueRef::Integer(i64::from(*self))
+    }
+}
+impl WriterValue for i32 {
+    fn value_ref(&self) -> rusqlite::types::ValueRef<'_> {
+        rusqlite::types::ValueRef::Integer(i64::from(*self))
+    }
+}
+impl WriterValue for i64 {
+    fn value_ref(&self) -> rusqlite::types::ValueRef<'_> {
+        rusqlite::types::ValueRef::Integer(*self)
+    }
+}
+impl WriterValue for u32 {
+    fn value_ref(&self) -> rusqlite::types::ValueRef<'_> {
+        rusqlite::types::ValueRef::Integer(i64::from(*self))
+    }
+}
+impl WriterValue for f64 {
+    fn value_ref(&self) -> rusqlite::types::ValueRef<'_> {
+        rusqlite::types::ValueRef::Real(*self)
+    }
+}
+impl WriterValue for str {
+    fn value_ref(&self) -> rusqlite::types::ValueRef<'_> {
+        rusqlite::types::ValueRef::Text(self.as_bytes())
+    }
+}
+impl WriterValue for String {
+    fn value_ref(&self) -> rusqlite::types::ValueRef<'_> {
+        self.as_str().value_ref()
+    }
+}
+impl WriterValue for [u8] {
+    fn value_ref(&self) -> rusqlite::types::ValueRef<'_> {
+        rusqlite::types::ValueRef::Blob(self)
+    }
+}
+impl WriterValue for Vec<u8> {
+    fn value_ref(&self) -> rusqlite::types::ValueRef<'_> {
+        self.as_slice().value_ref()
+    }
+}
+impl<T: WriterValue> WriterValue for Option<T> {
+    fn value_ref(&self) -> rusqlite::types::ValueRef<'_> {
+        self.as_ref()
+            .map_or(rusqlite::types::ValueRef::Null, WriterValue::value_ref)
+    }
+}
+impl<T: WriterValue + ?Sized> WriterValue for &T {
+    fn value_ref(&self) -> rusqlite::types::ValueRef<'_> {
+        (**self).value_ref()
+    }
+}
 impl WriterCounters {
-    fn record(&mut self, family: &str, values: &[&dyn rusqlite::ToSql]) -> Result<()> {
-        use rusqlite::types::{ToSqlOutput, Value, ValueRef};
+    fn record(&mut self, family: &str, values: &[&dyn WriterValue]) -> Result<()> {
+        use rusqlite::types::ValueRef;
         let mut bytes = 0u64;
         for value in values {
-            bytes += match value.to_sql()? {
-                ToSqlOutput::Borrowed(ValueRef::Null) | ToSqlOutput::Owned(Value::Null) => 0,
-                ToSqlOutput::Borrowed(ValueRef::Integer(_) | ValueRef::Real(_))
-                | ToSqlOutput::Owned(Value::Integer(_) | Value::Real(_)) => 8,
-                ToSqlOutput::Borrowed(ValueRef::Text(v) | ValueRef::Blob(v)) => v.len() as u64,
-                ToSqlOutput::Owned(Value::Text(v)) => v.len() as u64,
-                ToSqlOutput::Owned(Value::Blob(v)) => v.len() as u64,
-                _ => anyhow::bail!("unsupported SQLite writer counter value"),
+            bytes += match value.value_ref() {
+                ValueRef::Null => 0,
+                ValueRef::Integer(_) | ValueRef::Real(_) => 8,
+                ValueRef::Text(v) | ValueRef::Blob(v) => v.len() as u64,
             };
         }
         let group = match family {
@@ -5191,10 +5298,10 @@ impl ImmutableAppend {
         &mut self,
         db: &Connection,
         sql: &str,
-        values: &[&dyn rusqlite::ToSql],
+        values: &[&dyn WriterValue],
     ) -> Result<()> {
         ensure!(
-            db.execute(sql, values)? == 1,
+            db.execute(sql, rusqlite::params_from_iter(values))? == 1,
             "incompatible_index: missing manifest row"
         );
         self.counters.record("manifest", values)
@@ -5245,28 +5352,22 @@ impl ImmutableAppend {
     }
     /// `CAST(? AS TEXT)` of one value. Integer and UTF-8 text keys convert in Rust;
     /// any other value still asks SQLite.
-    fn key(db: &Connection, values: &[&dyn rusqlite::ToSql], i: usize) -> Result<String> {
-        use rusqlite::types::{ToSqlOutput, Value, ValueRef};
-        match values[i].to_sql()? {
-            ToSqlOutput::Borrowed(ValueRef::Integer(value))
-            | ToSqlOutput::Owned(Value::Integer(value)) => return Ok(value.to_string()),
-            ToSqlOutput::Borrowed(ValueRef::Text(value)) => {
+    fn key(db: &Connection, values: &[&dyn WriterValue], i: usize) -> Result<String> {
+        use rusqlite::types::ValueRef;
+        match values[i].value_ref() {
+            ValueRef::Integer(value) => return Ok(value.to_string()),
+            ValueRef::Text(value) => {
                 if let Ok(value) = std::str::from_utf8(value) {
                     return Ok(value.to_owned());
                 }
             }
-            ToSqlOutput::Owned(Value::Text(value)) => return Ok(value),
             _ => {}
         }
         Ok(db
             .prepare_cached("SELECT CAST(?1 AS TEXT)")?
             .query_row([values[i]], |row| row.get(0))?)
     }
-    fn group(
-        table: &str,
-        db: &Connection,
-        values: &[&dyn rusqlite::ToSql],
-    ) -> Result<Option<String>> {
+    fn group(table: &str, db: &Connection, values: &[&dyn WriterValue]) -> Result<Option<String>> {
         let key = match table {
             "native_producer_languages" => Some(format!(
                 "{}\u{1f}{}",
@@ -5299,13 +5400,7 @@ impl ImmutableAppend {
         };
         Ok(key)
     }
-    fn insert(
-        &mut self,
-        db: &Connection,
-        sql: &str,
-        values: &[&dyn rusqlite::ToSql],
-    ) -> Result<usize> {
-        use rusqlite::types::{ToSqlOutput, Value, ValueRef};
+    fn insert(&mut self, db: &Connection, sql: &str, values: &[&dyn WriterValue]) -> Result<usize> {
         if !self.shapes.contains_key(sql) {
             let shape = ImmutableShape::new(db, sql)?;
             self.shapes.insert(sql.to_owned(), shape);
@@ -5320,29 +5415,35 @@ impl ImmutableAppend {
         let stored_key = || -> Result<bool> {
             Ok(db
                 .prepare_cached(&shape.probe)?
-                .query_row(key_values.as_slice(), |row| row.get::<_, i64>(0))?
+                .query_row(rusqlite::params_from_iter(&key_values), |row| {
+                    row.get::<_, i64>(0)
+                })?
                 != 0)
         };
         // A NULL key matches a stored row under `IS` but never conflicts with a
         // uniqueness constraint, so it keeps the key probe before the plain insert.
-        let null_key = shape.keys.iter().any(|i| {
-            matches!(
-                values[*i].to_sql(),
-                Ok(ToSqlOutput::Borrowed(ValueRef::Null) | ToSqlOutput::Owned(Value::Null))
-                    | Err(_)
-            )
-        });
+        let null_key = shape
+            .keys
+            .iter()
+            .any(|i| matches!(values[*i].value_ref(), rusqlite::types::ValueRef::Null));
         let (exists, inserted) = if null_key {
             if stored_key()? {
                 (true, 0)
             } else {
-                (false, db.prepare_cached(sql)?.execute(values)?)
+                (
+                    false,
+                    db.prepare_cached(sql)?
+                        .execute(rusqlite::params_from_iter(values))?,
+                )
             }
         } else {
             // A skipped insert is a stored row with the same key. A row that fails
             // another constraint (CHECK or NOT NULL run before the key's uniqueness
             // check) is still compared when its key is stored, as the probe did.
-            match db.prepare_cached(&shape.upsert)?.execute(values) {
+            match db
+                .prepare_cached(&shape.upsert)?
+                .execute(rusqlite::params_from_iter(values))
+            {
                 Ok(0) => (true, 0),
                 Ok(inserted) => (false, inserted),
                 Err(error)
@@ -5368,7 +5469,7 @@ impl ImmutableAppend {
             }
             let exact: i64 = db
                 .prepare_cached(&shape.exact)?
-                .query_row(values, |row| row.get(0))?;
+                .query_row(rusqlite::params_from_iter(values), |row| row.get(0))?;
             control_ensure!(
                 exact == 1,
                 format!("incompatible_index: immutable {table} differs from captured evidence")
@@ -5542,7 +5643,7 @@ fn write_graph_document(
         immutable.insert(
             db,
             "INSERT INTO graph_nodes VALUES(?1,?2,?3,?4)",
-            params![gid, stored_sid(&n.id)?, n.name, kind],
+            &[&gid, &stored_sid(&n.id)?, &n.name, &kind],
         )?;
     }
     for class in &grouped.classes {
@@ -5552,14 +5653,14 @@ fn write_graph_document(
         immutable.insert(
             db,
             "INSERT INTO classes VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![
-                cid,
-                gid,
-                stored_sid(&class.symbol.id)?,
-                class.symbol.name,
-                class.qualified_name,
-                class.symbol.path,
-                json(class)?,
+            &[
+                &cid,
+                &gid,
+                &stored_sid(&class.symbol.id)?,
+                &class.symbol.name,
+                &class.qualified_name,
+                &class.symbol.path,
+                &json(class)?,
             ],
         )?;
     }
@@ -5570,12 +5671,12 @@ fn write_graph_document(
         immutable.insert(
             db,
             "INSERT INTO class_relations VALUES(?1,?2,?3,?4,?5)",
-            params![
-                cid,
-                relation.id,
-                stored_sid(&relation.owner)?,
-                relation.target.as_deref().map(stored_sid).transpose()?,
-                json(relation)?,
+            &[
+                &cid,
+                &relation.id,
+                &stored_sid(&relation.owner)?,
+                &relation.target.as_deref().map(stored_sid).transpose()?,
+                &json(relation)?,
             ],
         )?;
     }
@@ -8423,7 +8524,7 @@ fn write_raw_proofs_range(db: &Connection, values: &str, low: i64, high: i64) ->
     match db.execute(&with_capture_ids(values, RAW_PROOFS_SQL), [low, high]) {
         Err(rusqlite::Error::SqliteFailure(info, message))
             if matches!(
-                info.extended_code,
+                info.extended_code.get(),
                 rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL | rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
             ) =>
         {
@@ -9731,12 +9832,12 @@ fn write_native(
             immutable.insert(
                 db,
                 "INSERT INTO native_producers VALUES(?1,?2,?3,?4,?5)",
-                params![
-                    a.producer.id,
-                    a.producer.version,
-                    a.producer.executable_hash,
-                    a.producer.kind,
-                    a.producer.position_encoding
+                &[
+                    &a.producer.id,
+                    &a.producer.version,
+                    &a.producer.executable_hash,
+                    &a.producer.kind,
+                    &a.producer.position_encoding,
                 ],
             )?;
         }
@@ -9747,56 +9848,55 @@ fn write_native(
             immutable.insert(
                 db,
                 "INSERT INTO native_producer_languages VALUES(?1,?2,?3,?4,?5)",
-                params![
-                    a.producer.id,
-                    a.producer.version,
-                    language,
-                    1,
-                    ordinal as i64
+                &[
+                    &a.producer.id,
+                    &a.producer.version,
+                    &language,
+                    &1,
+                    &(ordinal as i64),
                 ],
             )?;
         }
         immutable.insert(
             db,
             "INSERT INTO native_source_sets VALUES(?1,?2)",
-            params![a.source_set.id, a.source_set.root_id],
+            &[&a.source_set.id, &a.source_set.root_id],
         )?;
         for (ordinal, language) in a.source_set.languages.iter().enumerate() {
             immutable.insert(
                 db,
                 "INSERT INTO native_source_set_languages VALUES(?1,?2,?3)",
-                params![a.source_set.id, language, ordinal as i64],
+                &[&a.source_set.id, &language, &(ordinal as i64)],
             )?;
         }
         for (ordinal, dependency) in a.source_set.dependencies.iter().enumerate() {
             immutable.insert(
                 db,
                 "INSERT INTO native_source_set_dependencies VALUES(?1,?2,?3)",
-                params![a.source_set.id, dependency, ordinal as i64],
+                &[&a.source_set.id, &dependency, &(ordinal as i64)],
             )?;
         }
         immutable.insert_manifest(
             db,
             "INSERT INTO native_revisions VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
-            params![
-                revision_key,
-                a.revision.source_set_id,
-                a.revision.toolchain_hash,
-                a.revision.config_hash,
-                a.revision.dependency_hash,
-                a.revision.id,
-                json(&a.revision.documents)?,
-                json(&a.source_set.dependencies)?,
-                json(&retained_toolchain)?,
-                json(&retained_config)?,
-                json(&retained_dependencies)?,
-                json(capture.reconcile_options())?,
-                json(&classes.warnings)?,
-                classes.truncated,
-                json(stats)?,
-                json(full_diagnostics)?,
-                revision.index_revision as i64,
-            ],
+            &[
+                &revision_key,
+                &a.revision.source_set_id,
+                &a.revision.toolchain_hash,
+                &a.revision.config_hash,
+                &a.revision.dependency_hash,
+                &a.revision.id,
+                &json(&a.revision.documents)?,
+                &json(&a.source_set.dependencies)?,
+                &json(&retained_toolchain)?,
+                &json(&retained_config)?,
+                &json(&retained_dependencies)?,
+                &json(capture.reconcile_options())?,
+                &json(&classes.warnings)?,
+                &classes.truncated,
+                &json(stats)?,
+                &json(full_diagnostics)?,
+                &(revision.index_revision as i64)],
         )?;
         for (key, observation) in capture.persisted_inputs()? {
             check_cancel(cancel)?;
@@ -9807,7 +9907,7 @@ fn write_native(
             immutable.insert_manifest(
                 db,
                 "INSERT INTO revision_capture_inputs VALUES(?1,?2,?3)",
-                params![revision_key, key, json(&observation)?],
+                &[&revision_key, &key, &json(&observation)?],
             )?;
         }
     }
@@ -9918,17 +10018,17 @@ fn write_native(
             immutable.insert(
                 db,
                 "INSERT INTO document_versions(id,language,path,content_hash,extraction_context,producer_id,producer_version,byte_length,source_bytes,native_witness,call_count) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-                params![
-                    ids.version_id,
-                    file.language,
-                    file.path,
-                    file.hash,
-                    context,
-                    a.producer.id,
-                    a.producer.version,
-                    file.text.len() as i64,
-                    file.text.as_bytes(),
-                    match witness.take() {
+                &[
+                    &ids.version_id,
+                    &file.language,
+                    &file.path,
+                    &file.hash,
+                    &context,
+                    &a.producer.id,
+                    &a.producer.version,
+                    &(file.text.len() as i64),
+                    &file.text.as_bytes(),
+                    &match witness.take() {
                         Some(witness) => witness?,
                         None => publication_native_witness(
                             doc,
@@ -9940,7 +10040,7 @@ fn write_native(
                         )?,
                     },
                     // The version's measured calls, which site summaries sum (#1637).
-                    grouped.native_calls.len() as i64,
+                    &(grouped.native_calls.len() as i64),
                 ],
             )?;
         }
@@ -9951,19 +10051,18 @@ fn write_native(
             immutable.insert(
                 db,
                 "INSERT INTO graph_projections(vid,language,graph_hash,state,class_extraction_state,class_extraction_payload,class_summary_payload) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![
-                    vid,
-                    file.language,
-                    ids.graph_hash,
-                    "ready",
-                    if crate::class_catalog::supports_language(&file.language) {
+                &[
+                    &vid,
+                    &file.language,
+                    &ids.graph_hash,
+                    &"ready",
+                    &if crate::class_catalog::supports_language(&file.language) {
                         "ready"
                     } else {
                         "notApplicable"
                     },
-                    extractions.get(&file.path).map(json).transpose()?,
-                    extractions.get(&file.path).map(|extraction| json(&extraction.summary())).transpose()?,
-                ],
+                    &extractions.get(&file.path).map(json).transpose()?,
+                    &extractions.get(&file.path).map(|extraction| json(&extraction.summary())).transpose()?],
             )?;
         }
         let gid: i64 = db
@@ -9973,7 +10072,7 @@ fn write_native(
             immutable.insert(
                 db,
                 "INSERT INTO class_projections(gid,content_hash,state) VALUES(?1,?2,?3)",
-                params![gid, ids.class_hash, "ready"],
+                &[&gid, &ids.class_hash, &"ready"],
             )?;
         }
         let cid: i64 = db
@@ -9992,21 +10091,21 @@ fn write_native(
         immutable.insert_manifest(
             db,
             "INSERT INTO revision_documents VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-            params![
-                revision_key,
-                file.language,
-                file.path,
-                vid,
-                gid,
-                cid,
-                json(&capture.source_stat(&file.path)?)?,
-                coverage.requested,
-                coverage.selected,
-                coverage.state,
-                coverage.diagnostic,
-                ordinal as i64,
-                (class_complete && !classes.fitted.contains(&file.path))
-                    || !crate::class_catalog::supports_language(&file.language),
+            &[
+                &revision_key,
+                &file.language,
+                &file.path,
+                &vid,
+                &gid,
+                &cid,
+                &json(&capture.source_stat(&file.path)?)?,
+                &coverage.requested,
+                &coverage.selected,
+                &coverage.state,
+                &coverage.diagnostic,
+                &(ordinal as i64),
+                &((class_complete && !classes.fitted.contains(&file.path))
+                    || !crate::class_catalog::supports_language(&file.language)),
             ],
         )?;
         for (kind, roles) in [
@@ -10020,7 +10119,7 @@ fn write_native(
                 immutable.insert(
                     db,
                     "INSERT INTO native_version_coverage_roles VALUES(?1,?2,?3,?4)",
-                    params![vid, kind, role, ordinal as i64],
+                    &[&vid, &kind, &role, &(ordinal as i64)],
                 )?;
             }
         }
@@ -10059,43 +10158,45 @@ fn write_native(
             })
             .transpose()?;
         let sig = d.key.signature.as_ref();
-        immutable.insert(db,"INSERT INTO native_version_declarations VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![
-            vid,stored_sid(&d.syntax_id)?,owner.as_deref().map(stored_sid).transpose()?,d.kind,d.role.as_str(),d.name,d.lookup_key,sig.is_some(),sig.map(|s|s.type_parameter_count as i64),
-            sig.map(|s|s.variadic),d.key.ordinal as i64,d.range.start as i64,d.range.end as i64,
-            d.name_range.as_ref().map(|r|r.start as i64),d.name_range.as_ref().map(|r|r.end as i64),
-        ])?;
+        immutable.insert(db,"INSERT INTO native_version_declarations VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",&[
+            &vid,&stored_sid(&d.syntax_id)?,&owner.as_deref().map(stored_sid).transpose()?,&d.kind,&d.role.as_str(),&d.name,&d.lookup_key,&sig.is_some(),&sig.map(|s|s.type_parameter_count as i64),
+            &sig.map(|s|s.variadic),&(d.key.ordinal as i64),&(d.range.start as i64),&(d.range.end as i64),
+            &d.name_range.as_ref().map(|r|r.start as i64),&d.name_range.as_ref().map(|r|r.end as i64)])?;
         if let Some(sig) = sig {
             for (ordinal, parameter) in sig.parameter_types.iter().enumerate() {
                 immutable.insert(
                     db,
                     "INSERT INTO native_version_own_signature_types VALUES(?1,?2,?3,?4)",
-                    params![vid, stored_sid(&d.syntax_id)?, ordinal as i64, parameter],
+                    &[
+                        &vid,
+                        &stored_sid(&d.syntax_id)?,
+                        &(ordinal as i64),
+                        &parameter,
+                    ],
                 )?;
             }
         }
         for (ordinal, key) in d.ancestors.iter().enumerate() {
             let sig = key.signature.as_ref();
-            immutable.insert(db,"INSERT INTO native_version_declaration_ancestors VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![
-                vid,stored_sid(&d.syntax_id)?,ordinal as i64,key.kind,key.name,key.ordinal as i64,sig.is_some(),
-                sig.map(|s|s.type_parameter_count as i64),sig.map(|s|s.variadic),
-            ])?;
+            immutable.insert(db,"INSERT INTO native_version_declaration_ancestors VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",&[
+                &vid,&stored_sid(&d.syntax_id)?,&(ordinal as i64),&key.kind,&key.name,&(key.ordinal as i64),&sig.is_some(),
+                &sig.map(|s|s.type_parameter_count as i64),&sig.map(|s|s.variadic)])?;
             if let Some(sig) = sig {
                 for (parameter_ordinal, parameter) in sig.parameter_types.iter().enumerate() {
-                    immutable.insert(db,"INSERT INTO native_version_ancestor_signature_types VALUES(?1,?2,?3,?4,?5)",params![
-                        vid,stored_sid(&d.syntax_id)?,ordinal as i64,parameter_ordinal as i64,parameter,
-                    ])?;
+                    immutable.insert(db,"INSERT INTO native_version_ancestor_signature_types VALUES(?1,?2,?3,?4,?5)",&[
+                        &vid,&stored_sid(&d.syntax_id)?,&(ordinal as i64),&(parameter_ordinal as i64),&parameter])?;
                 }
             }
         }
         immutable.insert(
             db,
             "INSERT INTO native_version_headers VALUES(?1,?2,?3,?4,?5)",
-            params![
-                vid,
-                stored_sid(&d.syntax_id)?,
-                d.header.kind,
-                d.header.name,
-                d.header.result_type,
+            &[
+                &vid,
+                &stored_sid(&d.syntax_id)?,
+                &d.header.kind,
+                &d.header.name,
+                &d.header.result_type,
             ],
         )?;
         for (kind, items) in [
@@ -10107,7 +10208,13 @@ fn write_native(
                 immutable.insert(
                     db,
                     "INSERT INTO native_version_header_items VALUES(?1,?2,?3,?4,?5)",
-                    params![vid, stored_sid(&d.syntax_id)?, kind, ordinal as i64, item],
+                    &[
+                        &vid,
+                        &stored_sid(&d.syntax_id)?,
+                        &kind,
+                        &(ordinal as i64),
+                        &item,
+                    ],
                 )?;
             }
         }
@@ -10115,13 +10222,13 @@ fn write_native(
             immutable.insert(
                 db,
                 "INSERT INTO native_version_parameters VALUES(?1,?2,?3,?4,?5,?6)",
-                params![
-                    vid,
-                    stored_sid(&d.syntax_id)?,
-                    ordinal as i64,
-                    parameter.name,
-                    parameter.type_name,
-                    parameter.variadic,
+                &[
+                    &vid,
+                    &stored_sid(&d.syntax_id)?,
+                    &(ordinal as i64),
+                    &parameter.name,
+                    &parameter.type_name,
+                    &parameter.variadic,
                 ],
             )?;
         }
@@ -10141,25 +10248,25 @@ fn write_native(
             immutable.insert(
                 db,
                 "INSERT INTO native_version_capability_families VALUES(?1,?2,?3,?4,?5)",
-                params![
-                    vid,
-                    kind,
-                    family.available,
-                    family.diagnostic,
-                    ordinal as i64
+                &[
+                    &vid,
+                    &kind,
+                    &family.available,
+                    &family.diagnostic,
+                    &(ordinal as i64),
                 ],
             )?;
             for (gap_ordinal, gap) in family.gaps.iter().enumerate() {
                 immutable.insert(
                     db,
                     "INSERT INTO native_version_capability_gaps VALUES(?1,?2,?3,?4,?5,?6)",
-                    params![
-                        vid,
-                        kind,
-                        gap_ordinal as i64,
-                        gap.range.start as i64,
-                        gap.range.end as i64,
-                        gap.diagnostic
+                    &[
+                        &vid,
+                        &kind,
+                        &(gap_ordinal as i64),
+                        &(gap.range.start as i64),
+                        &(gap.range.end as i64),
+                        &gap.diagnostic,
                     ],
                 )?;
             }
@@ -10168,7 +10275,12 @@ fn write_native(
             immutable.insert(
                 db,
                 "INSERT INTO native_version_macro_expansions VALUES(?1,?2,?3,?4)",
-                params![vid, ordinal as i64, range.start as i64, range.end as i64],
+                &[
+                    &vid,
+                    &(ordinal as i64),
+                    &(range.start as i64),
+                    &(range.end as i64),
+                ],
             )?;
         }
     }
@@ -10184,15 +10296,15 @@ fn write_native(
         immutable.insert(
             db,
             "INSERT INTO native_version_references VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![
-                vid,
-                stored_occ(&reference.id)?,
-                stored_sid(&reference.owner_syntax_id)?,
-                reference.ordinal as i64,
-                reference.range.start as i64,
-                reference.range.end as i64,
-                reference.spelling,
-                (reference.lookup_key != reference.spelling).then_some(&reference.lookup_key)
+            &[
+                &vid,
+                &stored_occ(&reference.id)?,
+                &stored_sid(&reference.owner_syntax_id)?,
+                &(reference.ordinal as i64),
+                &(reference.range.start as i64),
+                &(reference.range.end as i64),
+                &reference.spelling,
+                &(reference.lookup_key != reference.spelling).then_some(&reference.lookup_key),
             ],
         )?;
     }
@@ -10208,16 +10320,16 @@ fn write_native(
         immutable.insert(
             db,
             "INSERT INTO native_version_control_regions VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            params![
-                vid,
-                stored_occ(&r.id)?,
-                stored_sid(&r.owner_syntax_id)?,
-                r.ordinal as i64,
-                r.kind,
-                r.range.start as i64,
-                r.range.end as i64,
-                r.parent_id.as_deref().map(stored_occ).transpose()?,
-                r.arm,
+            &[
+                &vid,
+                &stored_occ(&r.id)?,
+                &stored_sid(&r.owner_syntax_id)?,
+                &(r.ordinal as i64),
+                &r.kind,
+                &(r.range.start as i64),
+                &(r.range.end as i64),
+                &r.parent_id.as_deref().map(stored_occ).transpose()?,
+                &r.arm,
             ],
         )?;
     }
@@ -10267,25 +10379,30 @@ fn write_native(
         immutable.insert(
             db,
             "INSERT INTO native_version_calls VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![
-                vid,
-                stored_occ(&c.id)?,
-                stored_sid(&c.owner_syntax_id)?,
-                c.ordinal as i64,
-                c.range.start as i64,
-                c.range.end as i64,
-                c.callee_range.as_ref().map(|r| r.start as i64),
-                c.callee_range.as_ref().map(|r| r.end as i64),
-                c.spelling,
-                document.key.language,
-                callee_lookup_key,
+            &[
+                &vid,
+                &stored_occ(&c.id)?,
+                &stored_sid(&c.owner_syntax_id)?,
+                &(c.ordinal as i64),
+                &(c.range.start as i64),
+                &(c.range.end as i64),
+                &c.callee_range.as_ref().map(|r| r.start as i64),
+                &c.callee_range.as_ref().map(|r| r.end as i64),
+                &c.spelling,
+                &document.key.language,
+                &callee_lookup_key,
             ],
         )?;
         for (ordinal, region) in c.region_ids.iter().enumerate() {
             immutable.insert(
                 db,
                 "INSERT INTO native_version_call_regions VALUES(?1,?2,?3,?4)",
-                params![vid, stored_occ(&c.id)?, stored_occ(region)?, ordinal as i64],
+                &[
+                    &vid,
+                    &stored_occ(&c.id)?,
+                    &stored_occ(region)?,
+                    &(ordinal as i64),
+                ],
             )?;
         }
     }
@@ -10309,7 +10426,7 @@ fn validate_v8_bootstrap(db: &Connection) -> Result<()> {
         indexed_at.is_empty() && options.is_none(),
         "incompatible_index: invalid v8 bootstrap metadata"
     );
-    // Fixed identifiers from CACHE_SCHEMA_V56 only. Do not read table names from
+    // Fixed identifiers from CACHE_SCHEMA_V57 only. Do not read table names from
     // sqlite_master or treat a partial publication as a valid empty bootstrap.
     for name in [
         "class_projections",
@@ -12904,6 +13021,8 @@ impl Store {
             maintenance_busy_attempts: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "test-support")]
             mcp_read_busy_attempts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(feature = "test-support")]
+            native_call_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             recovery_required: Arc::new(AtomicBool::new(false)),
             recovery_disposition: Arc::new(AtomicU8::new(RecoveryDisposition::Ready as u8)),
             obsolete_format_marker: Arc::new(Mutex::new(None)),
@@ -13318,7 +13437,7 @@ impl Store {
             db.pragma_update(None, "synchronous", "FULL")?;
             db.execute_batch("BEGIN IMMEDIATE")?;
             let result = (|| -> Result<()> {
-                db.execute_batch(CACHE_SCHEMA_V56)?;
+                db.execute_batch(CACHE_SCHEMA_V57)?;
                 let age = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
                 ensure!(age <= 9_007_199_254_740_991, "invalid_open_age");
                 db.execute(
@@ -14974,6 +15093,25 @@ impl Store {
         self.evidence_response_daemon_local()
     }
 
+    /// The checkout's rules bundle (#1569, slice 4), its nested apps decided against the
+    /// published head, read in a response of its own. `None` without a root rules file.
+    pub(crate) fn rules_bundle(&self) -> Result<Option<crate::rules::Config>> {
+        self.rules_bundle_at(None)
+    }
+
+    /// The rules bundle of revision `pin` (the head for `None`), read in a response of its
+    /// own (#1569).
+    pub(crate) fn rules_bundle_at(
+        &self,
+        pin: Option<IndexPin>,
+    ) -> Result<Option<crate::rules::Config>> {
+        crate::rules::load_bundle(Path::new(self.workspace_root()), || {
+            let response = self.evidence_response_daemon_local()?;
+            let manifests = response.cargo_manifests_at(pin, &mut || Ok(()))?;
+            response.finish(manifests)
+        })
+    }
+
     /// Where this checkout's index database is, for tests that edit it directly.
     #[cfg(test)]
     pub(crate) fn index_db_path_for_tests(&self) -> std::path::PathBuf {
@@ -14993,6 +15131,15 @@ impl Store {
         if let Some(hook) = hook {
             hook(path, stage);
         }
+    }
+
+    /// Native call relations (ranked incoming scans and outgoing call reads) this store's
+    /// evidence reads have read (#1690 tests: a `segment:"producer"` page reads none).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn native_call_reads_for_tests(&self) -> usize {
+        self.native_call_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     #[cfg(feature = "test-support")]
@@ -22107,7 +22254,7 @@ impl Store {
 #[test]
 fn selected_ancillary_budget_matches_main_text_key_bytes() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V56).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V57).unwrap();
     // The aggregate needs only synthetic child rows; FK behavior is covered by
     // publication/retention tests, not this isolated budget-SQL fixture.
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
@@ -22250,7 +22397,7 @@ fn selected_ancillary_budget_matches_main_text_key_bytes() {
 #[test]
 fn immutable_reference_slot_rejects_changed_payload() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V56).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V57).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     let owner = [0x11u8; 16];
     let original = [0x22u8; 16];
@@ -22262,7 +22409,7 @@ fn immutable_reference_slot_rejects_changed_payload() {
             .insert(
                 &db,
                 sql,
-                params![1, id, &owner[..], 0, 0, 4, "name", None::<&str>],
+                &[&1, &id, &&owner[..], &0, &0, &4, &"name", &None::<&str>],
             )
             .unwrap();
     }
@@ -22270,7 +22417,16 @@ fn immutable_reference_slot_rejects_changed_payload() {
         .insert(
             &db,
             sql,
-            params![1, &changed[..], &owner[..], 0, 0, 4, "name", None::<&str>],
+            &[
+                &1,
+                &&changed[..],
+                &&owner[..],
+                &0,
+                &0,
+                &4,
+                &"name",
+                &None::<&str>,
+            ],
         )
         .unwrap_err();
     assert!(
@@ -22308,30 +22464,30 @@ fn immutable_rows(db: &Connection, table: &str) -> Vec<(Option<i64>, Option<i64>
 #[test]
 fn immutable_append_inserts_skips_identical_and_rejects_changed_rows() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V56).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V57).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     let sql = "INSERT INTO native_version_macro_expansions VALUES(?1,?2,?3,?4)";
     let mut append = ImmutableAppend::default();
 
     // A fresh key is inserted and counted as a written native row.
-    assert_eq!(append.insert(&db, sql, params![7, 0, 2, 9]).unwrap(), 1);
+    assert_eq!(append.insert(&db, sql, &[&7, &0, &2, &9]).unwrap(), 1);
     assert_eq!(append.counters.native.rows, 1);
     assert_eq!(append.counters.reused_occurrence_reads, 0);
 
     // The identical row under a stored key is reused: nothing is written, no error.
-    assert_eq!(append.insert(&db, sql, params![7, 0, 2, 9]).unwrap(), 0);
+    assert_eq!(append.insert(&db, sql, &[&7, &0, &2, &9]).unwrap(), 0);
     assert_eq!(append.counters.native.rows, 1);
     assert_eq!(append.counters.reused_occurrence_reads, 1);
 
     // A differing row under a stored key fails typed and leaves the stored row.
-    let error = append.insert(&db, sql, params![7, 0, 2, 10]).unwrap_err();
+    let error = append.insert(&db, sql, &[&7, &0, &2, &10]).unwrap_err();
     assert!(
         error.downcast_ref::<ControlIntegrity>().is_some(),
         "{error:#}"
     );
     // So does one that also violates a CHECK constraint, which SQLite evaluates
     // before the key's uniqueness.
-    let error = append.insert(&db, sql, params![7, 0, 9, 2]).unwrap_err();
+    let error = append.insert(&db, sql, &[&7, &0, &9, &2]).unwrap_err();
     assert!(
         error.downcast_ref::<ControlIntegrity>().is_some(),
         "{error:#}"
@@ -22342,7 +22498,7 @@ fn immutable_append_inserts_skips_identical_and_rejects_changed_rows() {
     );
 
     // A CHECK violation under a fresh key stays SQLite's constraint failure.
-    let error = append.insert(&db, sql, params![7, 1, 9, 2]).unwrap_err();
+    let error = append.insert(&db, sql, &[&7, &1, &9, &2]).unwrap_err();
     assert!(
         error.downcast_ref::<ControlIntegrity>().is_none(),
         "{error:#}"
@@ -22379,19 +22535,19 @@ fn immutable_append_null_key_keeps_the_probe() {
     let mut append = ImmutableAppend::default();
     assert_eq!(
         append
-            .insert(&db, sql, params![7, None::<i64>, 2, 9])
+            .insert(&db, sql, &[&7, &None::<i64>, &2, &9])
             .unwrap(),
         1
     );
     assert_eq!(
         append
-            .insert(&db, sql, params![7, None::<i64>, 2, 9])
+            .insert(&db, sql, &[&7, &None::<i64>, &2, &9])
             .unwrap(),
         0
     );
     assert_eq!(append.counters.reused_occurrence_reads, 1);
     let error = append
-        .insert(&db, sql, params![7, None::<i64>, 2, 10])
+        .insert(&db, sql, &[&7, &None::<i64>, &2, &10])
         .unwrap_err();
     assert!(
         error.downcast_ref::<ControlIntegrity>().is_some(),
@@ -22407,12 +22563,12 @@ fn immutable_append_null_key_keeps_the_probe() {
 #[test]
 fn immutable_append_key_text_matches_sqlite_cast() {
     let db = Connection::open_in_memory().unwrap();
-    let cast = |value: &dyn rusqlite::ToSql| -> String {
+    let cast = |value: &dyn WriterValue| -> String {
         db.query_row("SELECT CAST(?1 AS TEXT)", [value], |row| row.get(0))
             .unwrap()
     };
     let text = String::from("source-set:\u{1f}é");
-    let values: [&dyn rusqlite::ToSql; 6] = [&0i64, &-42i64, &i64::MAX, &"rust", &text, &1.5f64];
+    let values: [&dyn WriterValue; 6] = [&0i64, &-42i64, &i64::MAX, &"rust", &text, &1.5f64];
     for (i, value) in values.iter().enumerate() {
         assert_eq!(ImmutableAppend::key(&db, &values, i).unwrap(), cast(*value));
     }

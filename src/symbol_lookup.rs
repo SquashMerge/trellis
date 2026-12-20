@@ -427,8 +427,9 @@ fn bounded_tree(root: Node<'_>, limit: &mut Limit<'_>, visits: &mut usize) -> Re
     }
 }
 
-/// Written self-type path, without generic arguments or reference qualifiers. This is not
-/// type resolution: every trait impl and specialization of the same path shares a key.
+/// Written self-type path, without generic arguments or reference qualifiers, in its
+/// canonical in-file spelling (#1742, see [`in_file_path`]). This is not type resolution:
+/// every trait impl and specialization of the same path shares a key.
 fn written_type(node: Node<'_>, text: &[u8]) -> Option<String> {
     let mut pending = vec![(node, 0)];
     let mut parts = Vec::new();
@@ -455,7 +456,28 @@ fn written_type(node: Node<'_>, text: &[u8]) -> Option<String> {
             _ => return None,
         }
     }
-    (!parts.is_empty()).then(|| parts.join("::"))
+    in_file_path(parts).map(|parts| parts.join("::"))
+}
+
+/// A key names a declaration by its file and the named declarations around it, so a self
+/// type written relative to the crate's modules is spelled as the file's own keys spell it
+/// (#1742). Leading `self` segments name this module and are dropped, as `impl self::T`
+/// means `impl T`. A path that then starts with `super` or `crate` leaves this file's
+/// module, which no key segment can name, so only the type's own name remains. Every other
+/// path, including a global `::` path, keeps its written segments.
+fn in_file_path(mut parts: Vec<String>) -> Option<Vec<String>> {
+    let local = parts.iter().take_while(|part| *part == "self").count();
+    parts.drain(..local);
+    if parts
+        .first()
+        .is_some_and(|first| first == "super" || first == "crate")
+    {
+        parts.drain(..parts.len() - 1);
+    }
+    let named = parts
+        .last()
+        .is_some_and(|name| !matches!(name.as_str(), "self" | "super" | "crate"));
+    named.then_some(parts)
 }
 
 #[cfg(test)]
@@ -630,8 +652,8 @@ mod tests {
         let fixture = Fixture::new();
         let (file, native) = fixture.measure(
             "store.rs",
-            "            impl<T> First for crate::data::Store<T> { fn save() {} }
-            impl Second for crate::data::Store<u8> { fn save() {} }",
+            "            impl<T> First for data::Store<T> { fn save() {} }
+            impl Second for &data::Store<u8> { fn save() {} }",
         );
         let result = keys(&file, &native.declarations).unwrap();
         let methods: Vec<_> = native
@@ -641,10 +663,44 @@ mod tests {
             .collect();
         assert_eq!(methods.len(), 2);
         for method in methods {
-            assert_eq!(
-                result[&method.syntax_id],
-                "store.rs::crate::data::Store::save"
-            );
+            assert_eq!(result[&method.syntax_id], "store.rs::data::Store::save");
+        }
+    }
+
+    /// #1742: a self type written relative to the crate's modules gets the key its own file
+    /// spells, never the written `super::`, `self::` or `crate::` path.
+    #[test]
+    fn crate_relative_self_types_get_their_in_file_keys() {
+        let fixture = Fixture::new();
+        let (file, native) = fixture.measure(
+            "src/store/display.rs",
+            "impl super::Store { fn up() {} }
+            impl self::Local { fn here() {} }
+            impl<T> Trait for crate::a::Typed<T> { fn far() {} }
+            impl super::super::Root { fn root() {} }
+            impl self::inner::Nested { fn nested() {} }
+            impl inner::Nested { fn written() {} }
+            mod inner { impl super::Store { fn inside() {} } }",
+        );
+        let result = keys(&file, &native.declarations).unwrap();
+        let key = |name: &str| {
+            let method = native
+                .declarations
+                .iter()
+                .find(|d| d.name.as_deref() == Some(name))
+                .unwrap();
+            result[&method.syntax_id].clone()
+        };
+        for (name, expected) in [
+            ("up", "src/store/display.rs::Store::up"),
+            ("here", "src/store/display.rs::Local::here"),
+            ("far", "src/store/display.rs::Typed::far"),
+            ("root", "src/store/display.rs::Root::root"),
+            ("nested", "src/store/display.rs::inner::Nested::nested"),
+            ("written", "src/store/display.rs::inner::Nested::written"),
+            ("inside", "src/store/display.rs::inner::Store::inside"),
+        ] {
+            assert_eq!(key(name), expected, "{name}");
         }
     }
 

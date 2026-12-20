@@ -1203,6 +1203,112 @@ fn a_private_glob_read_again_from_a_fresh_tree_must_match_the_kept_plan() {
     );
 }
 
+/// #1741: a glob leaf of a use-tree group, beside a named leaf, is bound by the anchor where
+/// its path ends. An incremental build, a clean source with a kept plan or the glob's own
+/// source changed, gives the references a full build does.
+#[test]
+fn a_nested_group_glob_builds_incrementally_as_in_full() {
+    const LIB: (&str, &str) = ("src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n");
+    const C: (&str, &str) = ("src/c.rs", "pub struct T;\n");
+    const B: &str = "use crate::{c::T, a::*};\npub fn g(_: T) { f(); }\n";
+    let bind = |snapshot: &mut Snapshot| {
+        let (a, b) = (
+            document(snapshot, "src/a.rs"),
+            document(snapshot, "src/b.rs"),
+        );
+        let module = snapshot.documents[a]
+            .declarations
+            .iter()
+            .find(|d| d.kind == "module")
+            .unwrap()
+            .syntax_id
+            .clone();
+        let text = snapshot.documents[b].file.text.clone();
+        let at = |needle: &str, len: usize, outcome| SemanticAnchor {
+            range: crate::native_evidence::Range {
+                start: text.find(needle).unwrap(),
+                end: text.find(needle).unwrap() + len,
+            },
+            call_id: None,
+            type_role: false,
+            direct: false,
+            outcome,
+            basis_site: false,
+            provenance_id: format!("proof-{needle}"),
+            proof: crate::semantic_records::ProofIdentity::Literal(format!("proof-{needle}")),
+            metadata: SemanticMetadata::default(),
+        };
+        let anchors = vec![
+            at("a::*", 1, SemanticOutcome::Internal(a, module)),
+            at("T, ", 1, target(snapshot, "src/c.rs", "T")),
+        ];
+        let semantic = &mut snapshot.documents[b].semantic;
+        semantic.producer_id = Some("rust-analyzer".into());
+        semantic.complete = true;
+        semantic.anchors = anchors;
+    };
+    // The canonical references, once their glob site is seen bound to its module.
+    let glob_target = |references: &ReferenceBase| {
+        let data = references.canonical().unwrap();
+        let glob = data["selected"]["data"]["production"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|edge| edge["sites"].as_array().unwrap())
+            .find(|site| site["spelling"] == "a::*")
+            .unwrap_or_else(|| panic!("no glob site: {data}"))
+            .clone();
+        assert_eq!(glob["mapping"], "semantic", "{glob}");
+        assert_eq!(glob["target"]["document"]["path"], "src/a.rs", "{glob}");
+        data
+    };
+    for (path, text) in [
+        // A clean source keeps its plan: the glob's source changes only a body.
+        ("src/a.rs", "pub fn f() { let _ = 2; }\npub fn x1() {}\n"),
+        // The glob's own source changes.
+        (
+            "src/b.rs",
+            "use crate::{c::T, a::*};\npub fn g(_: T) { f(); f(); }\n",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut before = parallel_tests::snapshot_in(
+            root.path(),
+            &[
+                LIB,
+                C,
+                ("src/a.rs", "pub fn f() { let _ = 1; }\npub fn x1() {}\n"),
+                ("src/b.rs", B),
+            ],
+        );
+        bind(&mut before);
+        let (base, kept_syntax) = kept_full(&before);
+        let mut after = parallel_tests::snapshot_in(root.path(), &[(path, text)]);
+        bind(&mut after);
+        let dirty = BTreeSet::from([after.documents[document(&after, path)].key.clone()]);
+        let oracle = full(&after, 2);
+        for preparation in [
+            kept_prepare(&after, &kept_syntax, &dirty),
+            incremental::prepare_with_workers(&after, 2, None, &mut || Ok(())).unwrap(),
+        ] {
+            let result = incremental::finish_incremental(
+                &after,
+                preparation,
+                &base,
+                &dirty,
+                &BTreeSet::new(),
+                &mut || Ok(()),
+            )
+            .unwrap();
+            assert_eq!(
+                glob_target(&result.references),
+                glob_target(&oracle),
+                "{path}"
+            );
+        }
+    }
+}
+
 /// #1406: a core's resolved sites, sampled by edge or unresolved, leave no list slot unused.
 #[test]
 fn resolved_sites_hold_no_spare_capacity() {

@@ -25,6 +25,8 @@ git2 = { version = "=0.21.0", default-features = false, features = ["vendored-li
 ignore = "0.4"
 globset = "0.4"
 icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
+# Python `str` character classes for the decider packet builder (src/decider/text.rs).
+icu_properties = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 libc = "0.2"
 notify = "9"
 # Opt-in OTLP span export (#1442): HTTP/protobuf only, sent through the reqwest
@@ -35,8 +37,10 @@ opentelemetry-otlp = { version = "0.33.1", default-features = false, features = 
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "internal-logs"] }
 protobuf = "3"
 rand = "0.10"
+# The decider packet builder's ports of the reference's regular expressions.
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"] }
-rusqlite = { version = "0.43", features = ["bundled", "blob"] }
+rusqlite = { version = "0.44", features = ["bundled", "blob"] }
 scip = "0.10"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
@@ -52,6 +56,8 @@ unicode-ident = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tree-sitter = "0.27"
+# The decider's Go segmentation, pinned to the reference's grammar (src/decider).
+tree-sitter-go = "=0.25.0"
 tree-sitter-java = "0.23"
 tree-sitter-javascript = "0.25"
 tree-sitter-python = "0.25"

@@ -582,7 +582,18 @@ class CiVerify(unittest.TestCase):
 class CiVerifyConfig(unittest.TestCase):
     def test_required_checks_match_the_rust_workflow_matrix(self):
         workflow = (ROOT / ".github" / "workflows" / "rust.yml").read_text()
-        oses = re.search(r"^\s*os: \[(.*)\]$", workflow, re.M).group(1).split(", ")
+        # The os matrix is built from github.ref: both platforms for qualify/**
+        # pushes (the qualifier Factory's ci-verify.sh reads), Ubuntu alone otherwise.
+        os_line = re.search(r"^\s*os: (.*)$", workflow, re.M).group(1)
+        branches = re.fullmatch(
+            r"\$\{\{ startsWith\(github\.ref, 'refs/heads/qualify/'\) "
+            r"&& fromJSON\('(\[.*?\])'\) \|\| fromJSON\('(\[.*?\])'\) \}\}",
+            os_line,
+        )
+        self.assertIsNotNone(branches, os_line)
+        oses = json.loads(branches.group(1))
+        self.assertEqual(oses, ["ubuntu-latest", "macos-latest"])
+        self.assertEqual(json.loads(branches.group(2)), ["ubuntu-latest"])
         jobs = re.search(r"^\s*job: \[(.*)\]$", workflow, re.M).group(1).split(", ")
         self.assertIn('name: ${{ matrix.job }} (${{ matrix.os }})', workflow)
         script = SCRIPT.read_text()
