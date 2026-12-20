@@ -42,10 +42,14 @@ Waiting jobs queue first in, first out, so later medium jobs can't starve a larg
 one. A large job at the head of the queue keeps the slot it gets while it waits
 for the other.
 
-A medium job can name an exclusivity class in `MIMIR_HEAVY_EXCLUSIVE_CLASS`
-(lowercase letters, digits and `-`, up to 32 characters). Medium jobs with the
-same class don't share the main slots: the later one waits, and other medium jobs
-may pass it in the queue meanwhile. Large and small jobs ignore the class.
+A medium job can name an exclusivity class in `MIMIR_HEAVY_EXCLUSIVE_CLASS`.
+Medium jobs with the same class don't share the main slots: the later one waits,
+and other medium jobs may pass it in the queue meanwhile. The value must be empty
+or match `[a-z0-9][a-z0-9-]{0,31}`. When a lease file or Worklink relay is
+configured and the lease isn't already held, an invalid value fails the job at
+every tier before it runs. A valid class affects medium admission only; large
+and small jobs don't use it. The guarantee holds only when every helper sharing
+the pool understands classes (mimir rc37 or later, or this copy).
 
 **Verify runs at the medium tier.** A caller that sets `MIMIR_HEAVY_TIER` keeps
 its choice, so `MIMIR_HEAVY_TIER=large ./tools/verify` runs verify alone, for
