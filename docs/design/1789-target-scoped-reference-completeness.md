@@ -7,42 +7,39 @@ change. The draft amendment is in [section 11](#11-contract); it is written into
 
 **Revision history.**
 
-- **This revision** answers Prime's HOLD on §2.6 at `ce5d07e9`, under the owner's ruling of
-  2026-12-19: **sound only**.
-  - Any checked-in `.cargo/config*` falls back.
-  - Producer coverage falls back.
-  - Unknown packages stay relevant, with no blanket exclusion.
-  - The configuration outside the checkout is an express limit.
-  - The note now says plainly that this repository, like any checkout with build-time-fetched
-    vendor directories, keeps #1688's behaviour.
-- **Section 2.6 itself** came in the previous revision, at the coordinator's direction. It
-  proves an unread or unproven input irrelevant to M when no Cargo target links both that
-  input's target and M's.
+- **This revision** follows two decisions of 2026-12-19:
+  - **The owner's ruling that Rust completeness is producer-first.** Where rust-analyzer
+    evidence positively proves a gap, it settles the gap. The syntactic probe of sections 1–4
+    is the fallback ([section 0](#0-producer-first)).
+  - **The coordinator's decision to defer the Cargo-linkage irrelevance proof**, after Prime's
+    HOLD at `4e2d247b`. Incomplete alias inputs keep the plain #1688 fallback, and Prime's two
+    counterexamples are recorded as the bar for any future linkage proof
+    ([section 2.6](#26-deferred-a-cargo-linkage-irrelevance-proof)).
+- **It keeps the answers to Prime's earlier HOLDs**, at `64b8e626` and `29c7e52c`:
+  - **Alias inventory.** It is built from the whole checkout, independently of M, S and
+    #1684's gap credit. It reads every alias-capable input from pinned snapshot bytes. An input
+    it can't read that way opens the name set, and keyword sources such as
+    `extern crate self as public_api` are resolved
+    ([section 2.2](#22-the-alias-inventory-and-its-closure)).
+  - **Macro chains.** Definitions are followed through chains wherever they are defined, with a
+    bound. A chain's summary carries the globs, keyword-only paths and reach sites it can
+    produce, not only its identifiers. Anything past the bound is untrusted
+    ([section 2.3](#23-macro-definition-chains)).
+  - **Measured sites.** They are judged by their recorded kind and full path, which the core
+    retains for each unproven candidate. Sites already mapped to M stay as #1688 counts them,
+    and a missing witness falls back ([section 4](#4-measured-unproven-sites)).
 
-It also keeps the answers to Prime's two earlier design HOLDs, at `64b8e626` and `29c7e52c`.
-Where a boundary was open, those answers take the simplest sound rule, which is to fall
-back:
+**Build order.**
 
-- **Alias inventory.**
-  - It is built from the whole checkout, independently of M, S and #1684's gap credit.
-  - It reads every alias-capable input from pinned snapshot bytes. An input it can't read
-    that way opens the name set.
-  - An unreadable input is ruled irrelevant only by the Cargo target-linkage proof of
-    section 2.6, never by a missing declared edge.
-  - Keyword sources such as `extern crate self as public_api` are resolved.
+1. **#1690 slices 3–5 come first.** They give the producer path: slice 3's reader and storage
+   for the expansion sidecar, then slice 5's C3 generated uses and C5 positive proof.
+2. **#1788 and this note's probe** follow, as the fallback.
+3. **R1 and R2** ([section 0](#0-producer-first)) are the reference-specific additions the
+   producer path needs beyond #1690.
 
-  See [section 2.2](#22-the-alias-inventory-and-its-closure).
-- **Macro definitions.** They are followed through chains wherever they are defined, with a
-  bound. A chain's summary carries the globs, keyword-only paths and reach sites the chain can
-  produce, not only its identifiers. Anything past the bound is untrusted
-  ([section 2.3](#23-macro-definition-chains)).
-- **Measured sites.** They are judged by their recorded kind and full path, which the core
-  must retain for each unproven candidate, since an ordinal alone doesn't recover it. Sites
-  already mapped to M stay as #1688 counts them. A missing witness falls back
-  ([section 4](#4-measured-unproven-sites)).
-
-**Depends on #1788.** Its design note, `docs/design/1788-inert-macro-literals.md` on branch
-`design/1788-inert-macros`, has no pull request yet. It decides which literals in local and
+**The fallback probe depends on #1788.** Its design note,
+`docs/design/1788-inert-macro-literals.md` on branch `design/1788-inert-macros`, has no pull
+request yet. It decides which literals in local and
 ecosystem macros stop counting. This note reuses that literal classification unchanged (see
 [section 3](#3-the-probe-over-uncovered-text)), so the literal rules land in one place for
 calls and references. That a literal is inert does not prove that a macro's expansion creates
@@ -74,7 +71,11 @@ the set can't be bounded or its inputs can't be read.
 
 ## Decisions proposed
 
-1. **Inbound gaps are target-scoped.** An uncovered region of a searched document counts only
+0. **Producer first.** A gap that fresh rust-analyzer evidence positively proves, by #1684's
+   region credit and #1690's C3 and C5 proofs (plus R1 and R2), is settled by the producer. It
+   counts toward M only through the producer rows that reach M ([section 0](#0-producer-first)).
+   Everything below is the fallback for gaps the producer doesn't prove.
+1. **Inbound gaps are target-scoped.** An unsettled region of a searched document counts only
    when the [reference probe](#3-the-probe-over-uncovered-text) finds something in it that
    could reach M: a name in the target's name set N(M), or one of a few name-free shapes.
 2. **N(M) is closed under every renaming the resolver and the producer follow.**
@@ -84,15 +85,15 @@ the set can't be bounded or its inputs can't be read.
    - **Where the aliases come from:** an inventory of the whole checkout, independent of M, of
      S and of producer gap credit.
    - **When it gives up:** if N(M) can't be bounded, or an alias-capable input has no proved
-     pinned bytes, the answer falls back to #1688's behaviour ([section 2](#2-the-targets-names-nm)).
-     The exception is an input that the Cargo target graph proves irrelevant to M: no target
-     links both its target and M's ([section 2.6](#26-irrelevance-by-cargo-target-linkage)).
+     pinned bytes, the unsettled gaps and residual sites fall back to #1688's behaviour
+     ([section 2.4](#24-when-nm-is-open)). There is no Cargo-linkage exception
+     ([section 2.6](#26-deferred-a-cargo-linkage-irrelevance-proof)).
 3. **Two probe modes per document.** **Path mode** applies where no producer covers the
    document, so its only possible sites are native `references:v2` sites, which are always
-   paths. **Occurrence mode** applies where a producer covers it, so any identifier could be a
-   site ([section 1](#1-what-a-hidden-site-must-spell)).
+   paths. **Occurrence mode** applies to a producer-covered document's unsettled gaps, where
+   any identifier could be a site ([section 1](#1-what-a-hidden-site-must-spell)).
 4. **Inbound unproven candidates are target-scoped, by each site's recorded kind and full
-   path.**
+   path,** for sites no fresh producer binding proves.
    - Sites already mapped to M are never dropped.
    - Reach sites are judged by the file they reach.
    - A site whose kind or path isn't available stays unproven.
@@ -100,11 +101,105 @@ the set can't be bounded or its inputs can't be read.
      ([section 4](#4-measured-unproven-sites)).
 5. **Outbound relations, other languages and unread sources are unchanged**
    ([sections 6](#6-outbound-relations-unchanged) and [7](#7-non-rust-documents-and-whole-document-causes)).
-6. **An option for the owner, V:** a name counts only where its item's effective visibility
-   lets it be named. It rests on the checkout compiling, as #1210 and #1223 already do. It is
-   the biggest precision lever in occurrence mode ([section 2.5](#25-option-v-visibility)).
+6. **Option V (visibility) is deferred** until producer-first is measured
+   ([section 2.5](#25-option-v-visibility-deferred)).
 7. **No output shape changes, and `toolVersion` is unchanged.** Only which documents and sites
    are counted changes, and the `note` text when the probe falls back.
+
+## 0. Producer first
+
+**Owner ruling, 2026-12-19:** Rust completeness is producer-first. Where rust-analyzer covers a
+document at the pin with a positive proof, its evidence settles the macro, alias and linkage
+questions. It resolved them against Cargo's real graph: `RUSTFLAGS`, configuration and vendor
+directories included. The syntactic probe of sections 1–4 is the fallback where no producer is
+configured, where coverage is stale or missing, or where the producer's proof is absent
+(inactive `cfg` or features, proc macros without a server, failed build scripts).
+
+### When the producer settles a gap
+
+A recorded `reference` gap G of a searched Rust document D is **settled by the producer** when
+all of these hold at the answer's pin. Every one reads an existing fact or proof.
+
+1. **Fresh coverage.** D has a selected, requested rust-analyzer coverage tuple that is fresh
+   at the pin: not stale, pending or a historical projection (#620).
+2. **#1684 region credit.** G has #1684's phase-1 reference credit:
+   - authenticated, current `Covered` input;
+   - complete reference-use settlement;
+   - no located skip intersecting G, and no unlocated blocker on D.
+
+   This exists today (#1721). `EvidenceResponse::mcp_reference_scope_gaps` already subtracts
+   it through `semantic_reference_regions`.
+3. **Positive expansion accounting.** G's trigger is accounted for, in one of two ways.
+
+   **A whole-trigger gap**, whose range equals exactly one trigger T: #1690's C5 holds for G,
+   clauses 1–8, as slice 5 computes it from the records slice 3 stores.
+   - D's extension is `complete`.
+   - T's expansion is `complete`, and so is every trigger nested in it.
+   - T's `uses` equals T's `descended`.
+   - T's `unresolvedLocal` and `unrepresentedCalls` are 0.
+   - Every generated record of T is admitted under C3 (anchor, owner proof, target) or
+     deduplicated, without a typed skip.
+   - No skip blocks G.
+   - Phase-1 reference credit holds for G.
+
+   Until #1690's slice 6 lands, a would-be generated-member target blocks credit, as C5 says.
+   Clause 6 is call-specific; keeping it only makes references stricter.
+
+   **A sub-trigger gap**, lying inside a trigger but not equal to one, is covered by R2.
+
+The records come from #1690's [A1 trigger accounting](1690-producer-callness-and-reference-paging.md#a1-where-the-data-comes-from-in-rust-analyzer),
+validated and stored by slice 3's reader (B2, B3). C3 admission and the C5 proof come from
+slice 5. No new producer fact is invented here. Two needs that #1690 doesn't meet are listed
+below as R1 and R2.
+
+### What a settled gap means for M
+
+A settled gap is not a gap document for any target. Its references are the producer's rows:
+phase-1 occurrences, and, from slice 5, C3 generated uses anchored at G. Those rows are
+already sites of the relation, bound or unproven under #1688. So D counts toward M through G
+only when one of those rows has a target in M, and then as a site, not as a gap. No name, alias
+inventory or linkage reasoning is applied to a settled gap. The producer's resolution already
+reflects the real effective linkage.
+
+### What references need beyond #1690
+
+**R1: unresolved names.** C5 counts an unresolved *callee* in `unrepresentedCalls`. Nothing in
+#1690 counts a non-call name or path in a trigger's source range or walked expansions that
+`classify_token` resolves to no definition.
+- *Why it matters:* such a name adds no SCIP occurrence, no `descended` count and no generated
+  use. A region holding one looks fully resolved, yet the name could be a reference to M that
+  rust-analyzer failed to resolve.
+- *What's needed:* a per-trigger `unresolvedRefs` count in A1's trigger accounting, with credit
+  requiring it to be 0. That is a driver field.
+- *Where it lands:* in #1731, if slice 2's protocol is still open when this is ratified;
+  otherwise in a protocol bump in a later slice.
+- *Until R1 lands,* no gap is settled through clause 3. The producer then settles only what
+  #1684's phase-1 credit already settles today, and everything else takes the fallback probe.
+- *Phase-1 credit itself:* whether it already guards unresolved source names is a question for
+  the supervisor ([question 6](#12-questions-for-the-owner-and-supervisor)).
+
+**R2: sub-trigger gaps.** Decision 0019's format-string, named-argument and `matches!` pattern
+gaps lie inside a measured macro's invocation, so no trigger's range equals them. C5's clause 2
+gives them no credit.
+- *What's needed:* a new proof rule over the same stored records, adding no fact. A gap G
+  inside exactly one innermost trigger T is settled when T meets C5's clauses 1 and 3–7, with
+  R1, over T's whole range, and phase-1 credit holds for G.
+- *Where it lands:* it is specified here for #1690's slice 5 or a follow-up slice. Until then,
+  these gaps take the fallback probe.
+
+### What stays on the fallback
+
+The syntactic probe (sections 1–4) handles every gap the producer doesn't settle:
+
+- documents with no fresh rust-analyzer coverage;
+- gaps whose trigger isn't fully observed (`unobservable` built-in derives, `expandError`,
+  `depthLimit`, `capped`, or inactive `cfg`);
+- gaps no trigger accounts for: `macro_rules!` bodies, derive-helper and other non-macro
+  attributes, and inert built-in attributes;
+- everything before R1, and before R2 for sub-trigger gaps.
+
+In a producer-covered document these gaps use occurrence mode. Producer coverage also disables
+any linkage reasoning for the fallback ([section 2.6](#26-deferred-a-cargo-linkage-irrelevance-proof)).
 
 ## 1. What a hidden site must spell
 
@@ -153,10 +248,9 @@ falls back where it can't.
 | **Path** | Its language has no selected producer at the answer's basis, or the producer has no requested, selected, `complete` or `partial` coverage tuple for it. Then no producer site can exist there, so its sites are native, and native sites are paths. | Next to `::`, inside a `use` or `extern crate` run, or anywhere inside a user macro, a non-inert attribute or a `macro_rules!` body (a macro can paste any token into a path) |
 | **Occurrence** | A producer covers the document, including a historical projection (#620). | Anywhere outside comments and skipped literals |
 
-#1684's settlement runs first, unchanged. A native gap that a fresh, exact producer region
-proves is already discharged, and the probe never sees it. The settlement discharges gaps
-only. It supplies no alias or macro inventory, so section 2 still reads the text of
-discharged regions.
+[Section 0](#0-producer-first)'s producer settlement runs first, including #1684's existing
+credit. A settled gap is never probed. Settlement discharges gaps only. It supplies no alias
+or macro inventory, so section 2 still reads the text of settled regions.
 
 ## 2. The target's names N(M)
 
@@ -227,12 +321,9 @@ bytes, or can't be proved:
   [question 3](#12-questions-for-the-owner-and-supervisor).
 - a hidden alias whose right side is a metavariable (`Original as $n`).
 
-**An incomplete input opens N(M), unless the Cargo target graph proves it irrelevant to M**
-([section 2.6](#26-irrelevance-by-cargo-target-linkage)). A missing declared dependency edge
-is never that proof. A Cargo package's binary target links its own library with no declared
-dependency, so a binary-side facade can alias a library item. The proof uses the whole target
-graph, implicit same-package linkage included, and falls back whenever that graph is
-incomplete.
+**An incomplete input opens N(M), with no exception.** A Cargo-linkage irrelevance proof is
+deferred ([section 2.6](#26-deferred-a-cargo-linkage-irrelevance-proof)). With N(M) open, only
+the fallback falls back: producer-settled gaps stay settled ([section 2.4](#24-when-nm-is-open)).
 
 #### Closure rules
 
@@ -253,13 +344,15 @@ and no more. The closure has **no edge limit**: `references:v2` follows four imp
 but a producer follows any number, and the closure has to cover both. Counts and retained
 bytes are both charged ([section 8](#8-bounds)).
 
-**Cost of conservatism.** Without section 2.6, one unread document, unproved `include!` or
-untrusted macro anywhere in the revision would open N(M) for every target. This repository
-has such inputs, all in fixture packages: the `OUT_DIR` include in
-`tests/fixtures/resident-ra/build-inputs/gen`, and the proc-macro crates
-`tests/fixtures/resident-ra/build-inputs/pm` and `tests/fixtures/resident-ra/expansions/macros`.
-[Section 9](#9-expected-effect) re-estimates how often the fallback still fires once section
-2.6 applies.
+**Cost of conservatism.** One unread document, unproved `include!` or untrusted macro anywhere
+in the revision opens N(M) for every target. This repository has such inputs, all in fixture
+packages:
+- the `OUT_DIR` include in `tests/fixtures/resident-ra/build-inputs/gen`;
+- the proc-macro crates `tests/fixtures/resident-ra/build-inputs/pm` and
+  `tests/fixtures/resident-ra/expansions/macros`.
+
+So here the fallback probe never narrows by name. Only producer settlement and the
+name-independent rules of section 2.4 reduce the gaps ([section 9](#9-expected-effect)).
 
 ### 2.3 Macro definition chains
 
@@ -308,10 +401,17 @@ external macro that hard-codes a name with no spelling in the checkout is
 ### 2.4 When N(M) is open
 
 N(M) can't be bounded when M declares names that no text spells, or when the inventory is
-incomplete. Then the answer falls back to #1688's rules: every
-uncovered region in S counts, and every residual site is unproven. Its `gapDocuments`,
-`unprovenSites` and `status` equal #1688's at the same pin, and the `note` says why. N(M) is
-open when:
+incomplete. Then the fallback reverts to #1688's rules:
+
+- **Unsettled gaps count,** with one exception. A gap still doesn't count when a
+  name-independent rule rules it out: an inert built-in attribute other than `doc` (a
+  `derive(…)` counts only when M declares a proc macro), or a region holding nothing but
+  comments and skipped literals.
+- **Every residual site is unproven** (section 4 is off).
+- **Producer-settled gaps stay settled** ([section 0](#0-producer-first)).
+
+Apart from those settled gaps and name-independent rules, `gapDocuments`, `unprovenSites` and
+`status` equal #1688's at the same pin, and the `note` says why. N(M) is open when:
 
 - M uses `paste!`, `concat_idents!` or `${concat(…)}`, or a macro it invokes in item position
   has an untrusted chain.
@@ -326,9 +426,7 @@ open when:
 - M invokes, in item position, a macro with no checkout definition other than
   `thread_local!`.
 - M has an `include!` that #1738's rules don't prove.
-- The inventory has an incomplete input
-  ([section 2.2](#22-the-alias-inventory-and-its-closure)) that the Cargo target graph doesn't
-  prove irrelevant to M ([section 2.6](#26-irrelevance-by-cargo-target-linkage)).
+- The inventory has any incomplete input ([section 2.2](#22-the-alias-inventory-and-its-closure)).
 - A budget in [section 8](#8-bounds) is spent.
 
 **To check at build time:** whether rust-analyzer resolves a call of a derived trait method
@@ -337,7 +435,13 @@ file. If it resolves to the deriving file, each closed-list derive also adds its
 names (`clone`, `fmt`, `eq`, `hash`, `serialize`, …) to N(M). A fixture decides this before
 the closed list ships.
 
-### 2.5 Option V: visibility
+### 2.5 Option V: visibility (deferred)
+
+**Deferred under producer-first.** V was the precision lever for occurrence mode. Under
+producer-first, occurrence mode applies only to the gaps the producer leaves unsettled
+(section 0), and on a checkout with an incomplete inventory the fallback doesn't narrow by name
+at all. Whether V is still worth an owner decision is measured after #1690's slice 5 and R1.
+The rule is kept here for that decision.
 
 On a checkout that compiles, an item of M can be named only where its **effective
 visibility** allows. Option V narrows the probe to match, counting each name of M only in
@@ -365,150 +469,42 @@ on the same assumption as the #1210 and #1223 rulings ("on a checkout that compi
 also needs the effective-visibility rules above. That is why it is a separate owner decision.
 Without V, the design is sound for non-compiling code too.
 
-### 2.6 Irrelevance by Cargo target linkage
+### 2.6 Deferred: a Cargo-linkage irrelevance proof
 
-Without this proof, any single incomplete input anywhere sends every answer back to #1688.
-This section rules an input out only on a pinned, positive proof that it is separated from M
-in the compilation scope. It uses a conservative upper bound on linkage and membership, so
-it helps only where that bound is complete ([below](#where-it-falls-back-plainly)). Elsewhere
-the answer keeps #1688's behaviour.
+The previous revisions proposed ruling an incomplete alias input irrelevant to M when no Cargo
+target links both a target containing the input and a target containing a file of M. That
+proof is **deferred** (coordinator, 2026-12-19, after Prime's HOLD at `4e2d247b`):
 
-#### Why linkage is the right test
+- incomplete alias inputs keep the plain #1688 fallback ([section 2.4](#24-when-nm-is-open));
+- under producer-first the proof is largely moot, since rust-analyzer's evidence already
+  reflects the effective linkage it resolved against;
+- the owner's sound-only ruling of 2026-12-19 stands: no blanket exclusion of unbuildable or
+  unknown packages.
 
-An incomplete input I can matter to M only through a site in some target U. There are three
-ways:
+**Requirements for any future linkage proof.** It must **pin effective linkage positively**:
+prove that the linkage and membership inputs of the selected compilation scope are covered by
+the pin, and fall back when they aren't. These cases defeat a graph read from retained
+manifests:
 
-- **An alias in I's target names M.** That needs I's target to link M's crate.
-- **A macro defined in I's target is invoked in U and expands to a path into M.** That needs U
-  to link both I's target and M's crate. A `macro_rules!` body resolves its item paths at the
-  call site, so I's own target needn't link M.
-- **Text included into, or generated by a proc macro from, I's target** reaches U the same
-  way.
-
-So I is irrelevant to M exactly when **no target links both a target containing I and a target
-containing a file of M**. Here "links" is reflexive and transitive: every target links itself.
-
-#### The target graph, at the pin
-
-The nodes are the Cargo targets of every retained `Cargo.toml`, read from that manifest with
-Cargo's target rules, the way `src/scip_raw/cargo_targets.rs` reads them (#394): every
-package's lib, bins, examples, tests, benches and build script. A package's targets come
-from its own manifest, so they don't depend on proving its workspace. Workspace inheritance
-uses the rules.md proofs: #772 members, #1265 member packages, and #1569 nested roots and
-cross-workspace dependencies. Nothing runs `cargo metadata`. Every real linkage is an edge,
-over-approximated wherever Cargo's choice depends on something not read:
-
-- **Implicit same-package linkage:** each bin, example, test and bench links its package's
-  lib.
-- **Declared dependencies:** normal, dev and build dependencies, including target-specific
-  (`[target.'cfg(…)'.dependencies]`), optional and feature-gated ones, and renamed ones
-  (`package = …`). Each links **every** target of the depending package to the dependency's
-  lib. Features and `cfg` are never resolved: an edge that might exist is an edge. So a
-  feature-gated dependency needs no resolving.
-- **Workspace inheritance:** `workspace = true` entries, inherited from the
-  `[workspace.dependencies]` of the workspace root that #772 or #1569 proves for the package.
-  An entry whose root isn't proved is an unknown edge (below).
-- **Path, workspace and patch members:** a `path` dependency, and `[patch]` and `[replace]`
-  entries in a captured root manifest. A patch links every target depending on the patched
-  name to the patch's lib.
-- **The build script:** a `build.rs` target links its build dependencies. Its generated output
-  reaches the package's targets only through `include!`, and an unproved `include!` is already
-  an incomplete input of the including target.
-
-#### Which targets contain a document
-
-A document belongs to every target whose crate root reaches it through `mod` (with `#[path]`)
-or a literal `include!`. That is the reach #394 reads, keeping the **set** of targets instead
-of collapsing it to one. A document reached through a construct the reader can't follow
-exactly has an unknown membership. This applies both to M's files and to every incomplete
-input.
-
-#### Unknown packages and edges stay relevant
-
-Some packages and edges can't be read:
-
-- a retained `Cargo.toml` that didn't parse;
-- a `path` dependency naming a directory with no captured manifest, such as a git-ignored
-  `vendor/` that is fetched at build time;
-- an inherited entry whose workspace root isn't proved;
-- a package containing an incomplete input of its own (an unproved `include!`, say).
-
-Each of these is an **unknown package** that links every target. Every target that links an
-unknown package therefore links everything. Unknowns are never excluded:
-
-- **A missing file proves nothing.** That a manifest or directory is absent from the
-  snapshot doesn't mean the working checkout can't compile it.
-- **A parse failure proves nothing.** It is no evidence that those sources take no part in
-  another target.
-
-Prime's bridge counterexample is a three-package checkout. A bridge target links both M's
-provider and a helper. The helper defines a macro through an unproved `include!`, and the
-macro introduces an alias of M. The bridge also has a path dependency in a git-ignored
-`vendor/` directory, present during the build and absent from the snapshot. The checkout
-compiles. If the bridge were dropped for its absent vendor manifest, the only common target
-would vanish, and the helper's input would be ruled irrelevant to M when it isn't.
-
-The only way out of "relevant" is **a pinned, positive proof that the input and M are
-separated in the actual compilation scope**. That proof is the complete graph of this
-section, with no unknowns on any path to either side.
-
-#### When the proof gives up
-
-The proof gives up in any of these cases. The input then stays relevant, N(M) is open, and
-the answer falls back:
-
-- **Checked-in Cargo configuration.** The checkout has a `.cargo/config` or
-  `.cargo/config.toml` at any depth that sets any key that can add linkage or change what is
-  compiled:
-  - **`rustflags`, of any kind:** `[build] rustflags`, `[target.*] rustflags`,
-    `[target.*] rustdocflags`. Prime's offline fixture links two checkout crates with no
-    declared dependency through `[build] rustflags = ["--extern", …]`.
-  - **Other keys:** `[patch]`, `paths`, `[target.*] linker`, `[target.*.<lib>]` overrides,
-    `[build] rustc`, `rustc-wrapper` or `rustc-workspace-wrapper`, `[source]` replacement,
-    `[unstable]`, and `[env]`.
-
-  Recognising every such key is more work than the gain is worth, so the rule is simpler:
-  **any checked-in `.cargo/config*` at all** gives up. Its effects are not represented in the
-  graph.
-- **Membership.** A file of M, or the incomplete input, has unknown membership, or no target.
-- **Producer coverage.** A selected producer covers any Rust document of the revision. The
-  producer's linkage (its own `cargo metadata` run, environment and fetched sources) isn't
-  captured. So it may connect targets this graph keeps apart, and its sites are part of the
-  relation.
-- **Bounds.** The graph exceeds its bound ([section 8](#8-bounds)).
-
-**What the proof is relative to.** It is a statement about the pinned configuration: the
-retained manifests and the checked-in tree. Configuration outside the checkout can't be read
-at the pin: `RUSTFLAGS` and other `CARGO_*` environment variables, a user-level
-`~/.cargo/config.toml`, and `.cargo/config*` in directories above the checkout. The
-amendment states this as an express limit of the proof. Without it, no checkout could ever
-use the proof.
-
-#### Where it falls back, plainly
-
-The proof helps only when the target graph is complete:
-
-- no checked-in Cargo configuration;
-- no producer covering the revision;
-- every path dependency's manifest captured;
-- every manifest parsed;
-- every incomplete input and every file of M in a known target.
-
-**On a checkout with build-time-fetched vendor directories, answers keep #1688's behaviour.**
-That includes this repository: `drivers/pyrefly` and `drivers/rust-analyzer` depend on
-`vendor/…` paths missing from the snapshot. The same goes for a checkout with a selected Rust
-producer, or with any checked-in `.cargo/config*`. Falling back there is preferred to
-reporting completeness from an incomplete linkage graph.
-
-**Owner ruling (2026-12-19): sound only.** No blanket exclusion of unbuildable or unknown
-packages: the earlier question 6 is answered no.
-
-#### Computation
-
-The graph and the document memberships depend only on the pin. The core computes them once per
-pin, with the inventory: the reflexive-transitive linkage per target, and for each incomplete
-input the set of targets that link one of its targets. An answer then intersects that set
-with the set of targets that link one of M's targets.
+1. **Ambient configuration.** Two checkout packages, the same sources and manifests, no
+   checked-in Cargo configuration and no declared dependency. Setting only
+   `RUSTFLAGS="--extern provider=…"` turns an unresolved import into a successful
+   `pub use provider::Original as Renamed;` (Prime, offline Cargo check). Checked-in
+   `[build] rustflags` with `--extern` does the same, and so can configuration outside the
+   checkout or ignored inside it. Documenting such inputs as a limit doesn't prove separation.
+2. **The reflexive incomplete input.** If a package that contains an incomplete input links
+   every target, then that input's own target links both itself and M, so the input is always
+   relevant. A proof that rules out an unrelated member's unread document or `OUT_DIR` include
+   must distinguish incomplete alias bytes from incomplete linkage or membership, and prove the
+   latter complete independently.
+3. **The bridge.** A bridge target links both M's provider and a helper whose unproved
+   `include!` defines an alias-introducing macro. The bridge's path dependency is in a
+   git-ignored `vendor/`, present at build and absent from the snapshot. Dropping the bridge
+   for its missing manifest erases the only shared target. A missing file or a parse failure is
+   not evidence of exclusion.
+4. **Producer linkage.** While a selected producer covers any Rust document of the revision,
+   its linkage isn't captured, so no syntactic linkage proof may be used. Producer-first
+   settles those documents instead.
 
 ## 3. The probe over uncovered text
 
@@ -559,7 +555,11 @@ place. Its cause code is unchanged.
 - every mapped site whose targets aren't proved, including sites already mapped to M with a
   stale or residual proof.
 
-This section narrows only the **membership of sites with no target in M**. It never changes
+Under producer-first, most sites in producer-covered documents already carry a fresh producer
+binding, and #1688 classifies those as bound. This section concerns the rest: sites no fresh
+producer binding proves. On this repository's installed index that is still 868 unresolved
+sites under `src/`, with rust-analyzer selected. It narrows only the **membership of sites
+with no target in M**. It never changes
 how a recorded site is classified (bound or unproven), and that keeps it consistent with
 [section 5](#5-producer-scip-evidence-and-1684).
 
@@ -607,24 +607,24 @@ unsampled site's witness. So:
 
 ## 5. Producer (SCIP) evidence and #1684
 
-- **Settlement is unchanged.** An exact, fresh producer region proof still discharges its
-  native gap before any probing. A located skip, an unlocated applicable skip, caps,
-  exclusions and a stale or pending basis still block credit. Whole-document blockers still
-  make the whole document uncovered, and the whole document is then probed
+- **Producer settlement comes first** ([section 0](#0-producer-first)). #1684's phase-1 credit
+  is unchanged, and #1690's C5 proof, with R1 and R2, adds to it. Located skips, unlocated
+  blockers, caps, exclusions and a stale or pending basis still block credit. Whole-document
+  blockers make the whole document uncovered, and the whole document is then probed
   ([section 7](#7-non-rust-documents-and-whole-document-causes)).
-- **Credit and inventory are independent.** A proved region is no longer a gap, but its text
-  still feeds the alias inventory and the macro chain summaries ([section 2](#2-the-targets-names-nm)).
-- **Recorded producer sites keep their #1688 classification**, bound or unproven. Section 4
-  only decides whether an unproven candidate with no target in M belongs to M's relation. The
-  probe over uncovered text concerns only sites a producer could have emitted but didn't
-  prove.
-- **The mode is chosen per document, from the selected producer's coverage**
+- **Credit and inventory are independent.** A settled gap is no longer a gap, but its text
+  still feeds the alias inventory and the macro chain summaries the fallback uses
+  ([section 2](#2-the-targets-names-nm)).
+- **Recorded producer sites keep their #1688 classification**, bound or unproven. C3 generated
+  uses become rows of the relation from slice 5, like phase-1 occurrences. Section 4 only
+  decides whether an unproven candidate with no target in M belongs to M's relation.
+- **The fallback's mode is chosen per document, from the selected producer's coverage**
   ([section 1](#1-what-a-hidden-site-must-spell)). In a checkout without an imported producer,
   every document is in path mode.
 - **#1684's own `referenceCoverage` on call lists and graphs** keeps its name probe
-  (`Probe::Reference` with the declaration's name). Three refinements apply there by the same
-  reasoning: keep string literals in non-inert attributes, apply the alias closure, and apply
-  the macro chain summaries. Whether they land in the same change is
+  (`Probe::Reference` with the declaration's name). It takes the same producer settlement and,
+  for the fallback, three refinements: keep string literals in non-inert attributes, apply the
+  alias closure, and apply the macro chain summaries. Whether they land in the same change is
   [question 5](#12-questions-for-the-owner-and-supervisor).
 
 ## 6. Outbound relations: unchanged
@@ -676,9 +676,11 @@ a partial answer.
   every 1,024 steps. It stops when the worklist is empty or the name cap is reached.
 - **Pass B: the probe.** It reads each searched document's uncovered bytes once more, one
   document at a time, with the same include bounds.
-- **Target graph (section 2.6):** once per pin. At most 4,096 targets and 65,536 edges.
-  Linkage is computed by one breadth-first walk per target, with the deadline checked every
-  1,024 steps. Past a bound, the proof gives up and incomplete inputs stay relevant.
+- **Producer settlement (section 0):** for each candidate gap, it reads the stored #1684
+  region proof and, from slice 3's storage, D's extension status and the matching trigger's
+  counts, in one grouped read per answer. The deadline is checked every 1,024 grouped rows.
+  Nothing is re-validated on read (#261). Corruption found on read is typed corrupt, as for
+  any stored fact.
 - **Unproven sites:** witnesses are retained when sites are recorded
   ([section 4](#4-measured-unproven-sites)), and tested with the deadline checked every 1,024
   sites.
@@ -693,14 +695,55 @@ a partial answer.
 
 ## 9. Expected effect
 
-This is **a script estimate for this repository, not a measurement**. It must be remeasured
-after #1788 lands and the conservative fallbacks here are settled. A token-level script
-approximates the opaque regions, the declarations and the rules, and leans conservative: it
-counts fields and parameters as declarations, and uses a crude visibility test without the
-effective-visibility rules. The fallbacks are estimated separately, below the table. The
+This is **a script estimate for this repository, not a measurement**. The first part
+estimates producer settlement, and the table below it estimates the fallback probe.
+
+### Producer first, with rust-analyzer selected
+
+Of the 775 documents that have opaque regions in this approximation, the gap kinds each one
+holds put it in one of four groups. The approximation reads token trees, not rust-analyzer's
+actual expansion status, so it is a best case: it assumes every trigger in a group earns
+credit. The build measures the real rates.
+
+| Group | Documents | What settles or drops them |
+| --- | ---: | --- |
+| Only inert built-in attributes | 65 | The name-independent rule ([section 2.4](#24-when-nm-is-open)). No producer is needed, and it works with N(M) open. |
+| Whole-invocation triggers (plus inert attributes) | 46 | C5 credit: #1690 slice 5, plus R1 |
+| Also sub-trigger gaps (format captures, named arguments, `matches!` patterns) | 476 | C5 and R2: slice 5, R1 and R2 |
+| Also a gap no producer proof covers (`macro_rules!` bodies, derive-helper or `doc` attributes) | 188 | The fallback probe |
+
+- **On this repository the inventory is incomplete,** because of the fixture packages'
+  `OUT_DIR` include and proc-macro crates (section 2.2). So N(M) is open, and the fallback can't
+  narrow by name: each of the 188 documents still counts for every target.
+- **A typical inbound answer here could fall from about 775 gap documents to about 188**,
+  once #1690 slice 5, R1 and R2 land and if every trigger earns credit.
+- **522 of the 775 (67%) depend on slice 5.** Of those, 476 also need R2.
+- **Without R1,** beyond what #1684's credit already settles today, only the 65
+  inert-attribute documents drop.
+- **Without R2,** about 664 remain (476 + 188).
+- **The 188 are the target of a later proof rule.** Derive-helper attributes are the largest
+  part (156 documents). One option is a rule crediting a helper attribute on an item whose
+  every derive trigger meets C5's clauses 1 and 3–7 with R1; built-in derives are
+  `unobservable` and wouldn't qualify.
+- **Earlier text here, now withdrawn:** that every answer on this repository keeps #1688's
+  behaviour. That was before producer-first.
+
+The **`unprovenSites`** count is separate. With N(M) open on this repository, section 4 is
+off, and the sites no fresh producer binding proves (868 under `src/` on the installed index)
+stay unproven for every inbound answer. So until the inventory's incomplete inputs are
+handled, answers here stay `partial` even when every gap is settled. They name far fewer gap
+documents, though, and those depend on the target. The build measures this first.
+
+### The fallback probe
+
+This must be remeasured after #1788 lands and the conservative fallbacks here are settled. A
+token-level script approximates the opaque regions, the declarations and the rules, and leans
+conservative: it counts fields and parameters as declarations, and uses a crude visibility
+test without the effective-visibility rules. The
 sample was 120 random single-file targets under `src/`, with the whole checkout (823 Rust
 documents) as S. Today every target gets all 775 documents that have opaque regions in this
-approximation.
+approximation. These figures apply to the gaps the producer leaves unsettled, on a checkout
+whose inventory is complete.
 
 | Probe | Literal rule | p25 | Median | p75 | Max | Targets with 0 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -725,50 +768,6 @@ approximation.
   N(M) falls back. Without [section 4](#4-measured-unproven-sites), no inbound answer here can
   be `complete`, whatever the gaps.
 
-### How often answers here would still fall back
-
-This is a survey of this repository's tree, not a run.
-
-**What is in the tree.** The 823 Rust files sit under 21 Cargo packages:
-
-- the root `trellis` package: its lib, its bins, three examples, the integration tests under
-  `tests/`, and `build.rs`;
-- `drivers/pyrefly` and `drivers/rust-analyzer`;
-- two `tools/` packages;
-- 16 packages under `tests/fixtures/`, several of them nested workspaces.
-
-The root package has no path dependencies, and no other package declares one on it.
-
-**The incomplete inputs found:**
-
-- the `OUT_DIR` include in `tests/fixtures/resident-ra/build-inputs/gen/src/lib.rs`;
-- the proc-macro crates `…/build-inputs/pm` and `…/expansions/macros`.
-
-All three are fixture packages in their own nested workspaces. The survey found no unread Rust
-document: the largest Rust file is about 1 MB, under the default 2 MiB `--max-file-bytes`. Nor
-did it find metavariable macro forwarding, `paste!` or `concat_idents!` outside comments and
-test strings in the root package. The root package's two real includes, `build/*.rs`, are
-captured documents and are proved.
-
-**Result under the sound rule.** The two driver packages each depend on a `vendor/…` path
-missing from the snapshot. Each is an unknown package that links everything, so each connects
-the fixture inputs to the root package's targets. **Every answer on this repository falls back
-to #1688.** Two more conditions would block the proof on their own:
-
-- a selected rust-analyzer producer covers this revision;
-- any checked-in `.cargo/config*` (this repository has none).
-
-The fixture inputs would be irrelevant to the root package's targets only on a checkout with
-the drivers' vendored sources captured, no producer selected and no checked-in Cargo
-configuration. There, root-package targets would keep their target-scoped answers. They would
-fall back only for M's own reasons ([section 2.4](#24-when-nm-is-open): about 1 in 120 in the
-sample) and on budgets.
-
-**What the build measures.** The build measures the fallback rate on this repository and on
-the benchmark corpus first. Where an answer falls back, it is #1688's answer, unchanged.
-#1789 helps only checkouts whose whole revision has no incomplete alias input, or whose
-target graph is complete.
-
 ## 10. Tests
 
 Published-fixture tests at the MCP boundary (Explore `in` and `users`) assert `status`,
@@ -791,18 +790,33 @@ facade or macro definition it uses is **outside S**. Every fallback case also as
    (`#[derive(Debug)]`, `#[cfg(test)]`) is not a gap for any target.
 5. **Option V, if accepted.** A private field name of M used in a region outside M's subtree
    is not a gap. A control inside the subtree is.
-6. **An unrelated workspace member, on a complete graph.** The checkout has every manifest
-   captured and parsed, no checked-in `.cargo/config*`, and no selected producer. A workspace
-   member with its own unread document, or an `OUT_DIR` include, that no target links
-   together with M's crate is proved irrelevant
-   ([section 2.6](#26-irrelevance-by-cargo-target-linkage)). M's answer stays target-scoped,
-   not #1688's.
-7. **An irrelevant fixture, on a complete graph.** A nested fixture workspace with a
-   proc-macro crate, and no path to or from M's package, doesn't block M. Controls: the same
-   checkout plus a checked-in `.cargo/config.toml`, or a missing vendored path dependency, or
-   a selected producer. Each falls back.
+6. **Producer-settled whole-trigger gap.** A `json!` or user-macro invocation gap. D has
+   fresh coverage and phase-1 credit, the trigger meets C5 clauses 1–8 with R1, and every
+   generated use is admitted. The gap is not a gap document. A C3 generated use in it with a
+   target in M is a site, and the answer shows it as one.
+7. **Producer-settled sub-trigger gap (R2).** A format-string capture gap inside a credited
+   `format!` trigger is settled.
+8. **Settled with N(M) open.** On a checkout with an unread document elsewhere, a
+   producer-settled gap stays settled. Only the unsettled gaps fall back.
 
 **Negative cases (stay `partial`, or fall back):**
+
+- **Producer first:**
+  - D's coverage is stale, pending or historical: the gap is not settled and takes the
+    fallback.
+  - No phase-1 credit (a located skip, an unlocated blocker): not settled.
+  - The trigger's expansion is `unobservable` (a built-in derive), `expandError`, `depthLimit`
+    or `capped`, or a nested trigger isn't complete: not settled.
+  - `uses` ≠ `descended`, `unresolvedLocal` > 0, `unrepresentedCalls` > 0, or a generated use
+    with a typed skip: not settled.
+  - Before #1690's slice 6, a would-be generated-member target: not settled.
+  - R1: a trigger whose expansion names an unresolved path (a fixture that leaves
+    `crate::provider::Original` unresolvable). It is not settled, and the gap counts.
+  - A gap that no trigger equals and R2 doesn't cover (a `macro_rules!` body, a derive helper):
+    the fallback.
+  - The previous section 2.6 counterexamples stay as fixtures. They are now expected to fall
+    back: ambient `RUSTFLAGS=--extern`, checked-in `[build] rustflags`, the reflexive
+    incomplete input, and the git-ignored vendor bridge.
 
 - **The alias inventory:**
   - #1688's facade pin: `use crate::facade::Renamed` in an opaque region, with the measured
@@ -830,26 +844,6 @@ facade or macro definition it uses is **outside S**. Every fallback case also as
   - `extern crate x as y`.
   - A crate renamed by a dependency key.
   - A metavariable alias (`Original as $n`), which falls back.
-- **Target linkage (section 2.6):**
-  - A macro defined in a crate that doesn't link M, invoked in a third crate that links both
-    and expanding to `::m_crate::Original`: relevant, so an unread definition document falls
-    back.
-  - An input linked to M only through a dev, build, optional, feature-gated or
-    target-specific dependency, a renamed dependency, `workspace = true` inheritance, or a
-    `[patch]` path: relevant.
-  - Prime's `--extern` fixture: two checkout packages with no declared dependency, linked by
-    `[build] rustflags = ["--extern", …]` in a checked-in `.cargo/config.toml`. Any checked-in
-    `.cargo/config*` falls back.
-  - Prime's bridge fixture: a bridge target links M's provider and a helper whose unproved
-    `include!` defines an alias-introducing macro, and the bridge has a path dependency in a
-    git-ignored `vendor/` absent from the snapshot. The bridge stays an unknown package, the
-    input stays relevant, and the answer falls back.
-  - A path dependency to a directory missing from the snapshot, and a manifest that doesn't
-    parse: an unknown package that links everything, so relevant.
-  - A selected producer covering any Rust document of the revision: falls back.
-  - An incomplete input, or a file of M, reached by no target or by a construct the reader
-    can't follow: falls back.
-  - A graph past its bound: falls back.
 - **Macro chains:**
   - `relay!{}` invoked in S, whose body invokes `leaf!{}`, whose body spells
     `$crate::provider::Original`. Both definitions are outside S. The gap is at the
@@ -925,8 +919,15 @@ at #1674's [Probes](../amendments/mcp-readonly-pilot-contract/1674-answer-comple
 and at #1684's [Reference coverage](../amendments/mcp-readonly-pilot-contract/1684-producer-references-in-native-gaps.md#reference-coverage)
 (only if question 5 is answered yes). Draft text:
 
+> **Producer first.** A `reference` gap of a Rust document is settled by the producer when the
+> document's selected rust-analyzer coverage is fresh at the pin, #1684's reference credit
+> holds for the gap, and the gap's trigger is positively accounted. That means #1690's call
+> coverage proof (C5) over the trigger that equals the gap, or over the one innermost trigger
+> that contains it, together with a zero count of unresolved names. A settled gap is not a gap
+> document. Its references are the producer's rows.
+>
 > **Inbound gaps name the target.** For Explore `in` and observed `users`, a searched Rust
-> document whose source text was read is a gap document only when its uncovered text could
+> document whose source text was read is a gap document only when its unsettled text could
 > hold a site that reaches M. That text is its `opaqueMacros` regions, or the whole text for
 > any other cause. A site could reach M when the text holds:
 >
@@ -952,21 +953,10 @@ and at #1684's [Reference coverage](../amendments/mcp-readonly-pilot-contract/16
 > every residual site, as before, and the note says why, when:
 >
 > - the names can't be bounded; or
-> - an input that could hold an alias has no proved pinned bytes, and the Cargo target graph
->   at the pin doesn't prove it irrelevant to M.
+> - an input that could hold an alias has no proved pinned bytes.
 >
-> An input is irrelevant to M only on a pinned, positive proof of separation: no target links
-> both a target containing it and a target containing a file of M. The graph's links include
-> implicit same-package linkage, every declared dependency kind, workspace inheritance and
-> patches.
->
-> An unknown package links everything: an unparsable manifest, a missing path dependency, an
-> unproved inheritance root, or an incomplete input of its own. The proof is not used when the
-> checkout has any checked-in `.cargo/config*`, when a selected producer covers any Rust
-> document, or when an input or a file of M has unknown membership.
->
-> The proof is relative to the pinned configuration. Environment variables, user-level Cargo
-> configuration and configuration above the checkout are an express limit.
+> Producer-settled gaps stay settled, and gaps that a name-independent rule rules out don't
+> count.
 >
 > **Path and occurrence modes.** Where no selected producer covers a document, a name counts
 > only where a native site could hold it: next to `::`, in a `use` or `extern crate`, or inside
@@ -982,35 +972,53 @@ and at #1684's [Reference coverage](../amendments/mcp-readonly-pilot-contract/16
 > **Unchanged:** outbound answers, non-Rust documents, unread sources, cause codes, the summary
 > shape and `toolVersion`.
 
-**Ratification.** The probe parts (sections 1, 2.1–2.4, 2.6, 3 and 5) stay in the sound-probe
-direction that #1674, #1684 and #1738 set. They can be ratified by the supervisor under the
-owner's amendment-ratification delegation (2026-11-08). Three parts go to the owner, because
-they change what was ruled or what `complete` rests on: section 4, which narrows #1688's
-membership of unknown sites; option V; and question 3. Section 2.6 follows the owner's
-ruling of 2026-12-19, "sound only": the earlier question 6 is answered no. Its express limit
-on configuration outside the checkout is for the supervisor to confirm under that ruling.
+**Ratification.** The parts in the sound-probe direction that #1674, #1684 and #1738 set can be
+ratified by the supervisor under the owner's amendment-ratification delegation (2026-11-08):
+
+- the producer settlement of section 0, which implements the owner's producer-first ruling of
+  2026-12-19 over #1684 and #1690 proofs;
+- sections 1, 2.1–2.4, 3 and 5.
+
+R1 is a driver protocol addition, so it rides with a #1690 slice and its amendment. Two parts
+go to the owner, because they change what was ruled or what `complete` rests on: section 4,
+which narrows #1688's membership of unknown sites, and question 3. Option V and the linkage
+proof are deferred.
 
 ## 12. Questions for the owner and supervisor
 
-1. **Section 4: narrow the membership of unknown sites by the same name proof?** Sites mapped
-   to M are kept, and witnesses come from recorded kinds and full paths. Recommended: yes.
-   Without it, no inbound Rust answer can be `complete`.
-2. **Option V: effective-visibility narrowing, on the "checkout compiles" assumption of #1210
-   and #1223?** It applies the effective-visibility rules of section 2.5 (trait and enum items
-   inherit), with the broad test wherever that proof isn't available. Recommended: yes, as a
-   second slice after the base probe is measured. In the estimate it moves occurrence mode
-   from about 60% of documents to a median of about 19.
+1. **Section 4: narrow the membership of unknown sites by the same name proof?**
+   - **What it covers now:** under producer-first it applies only to sites that no fresh
+     producer binding proves, and only when N(M) is closed. Sites mapped to M are kept, and
+     witnesses come from recorded kinds and full paths.
+   - **Recommended:** yes, but it is moot on this repository while its inventory is
+     incomplete. It could be decided after slice 5 is measured.
+2. **Option V: deferred** ([section 2.5](#25-option-v-visibility-deferred)). Under
+   producer-first it touches only unsettled gaps in occurrence mode. Recommended: drop from
+   this change, and re-measure after slice 5, R1 and R2.
 3. **The macro limit.** Sites that a proc macro, or a macro from outside the checkout,
-   hard-codes into the calling crate with no spelling anywhere in the checkout: are they
-   covered by `rustNames` ("macros … remain uncertain")? Or does references need a `procMacros`
-   limit code (a closed-set addition, so a catalog change and a `toolVersion` bump)?
-   Recommended: covered by `rustNames`, and the amendment says so. Checkout macro chains and
-   facades are not part of this question: section 2 follows them, or falls back.
-4. **Order.** Recommended: #1788 first. This change consumes #1788's literal classification,
-   and the 38-document floor stays until #1788 lands.
-5. **#1684's call-list `referenceCoverage`:** apply the attribute-literal, alias-closure and
-   macro-chain refinements in the same change? Recommended: yes. They only add gaps.
+   hard-codes into the calling crate with no spelling anywhere in the checkout. Producer-first
+   narrows this to unsettled gaps: a proc macro whose expansion rust-analyzer observes
+   completely is accounted by C5. For the rest, are such sites covered by `rustNames`
+   ("macros … remain uncertain"), or does references need a `procMacros` limit code (a
+   catalog change and a `toolVersion` bump)? Recommended: `rustNames`, stated in the
+   amendment.
+4. **Order.** Recommended:
+   1. #1690 slices 3–5, with R1 in the driver protocol, so in #1731 if it is still open;
+   2. R2 with slice 5, or right after it;
+   3. #1788;
+   4. this note's fallback probe.
+5. **#1684's call-list `referenceCoverage`:** apply the same producer settlement, and for the
+   fallback the attribute-literal, alias-closure and macro-chain refinements, in the same
+   change? Recommended: yes.
+6. **Supervisor:** does #1684's existing phase-1 reference credit already guard against source
+   names that rust-analyzer leaves unresolved, which add no SCIP occurrence? If it doesn't,
+   R1's count, or a source-side equivalent, should gate it too.
 
-**Ruled:** the earlier question 6 (leaving packages that can't be built out of the target
-graph) was answered no by the owner on 2026-12-19: sound only, with no blanket exclusion of
-unbuildable or unknown packages ([section 2.6](#26-irrelevance-by-cargo-target-linkage)).
+**Ruled (owner, 2026-12-19):**
+
+- **Sound only.** No blanket exclusion of unbuildable or unknown packages; the earlier
+  question 6 was answered no.
+- **Rust completeness is producer-first** ([section 0](#0-producer-first)).
+
+**Deferred (coordinator, 2026-12-19):** the Cargo-linkage irrelevance proof
+([section 2.6](#26-deferred-a-cargo-linkage-irrelevance-proof)).
