@@ -686,6 +686,7 @@ fn nested_repetitions_are_bounded_in_steps() {
     assert!(!proved);
     // After the bound each pending call returns at its first step, so the overshoot is at
     // most a few steps per nesting level.
+    assert!(steps > macros::STEPS, "{steps}");
     assert!(steps <= macros::STEPS + 64 * macros::NESTING, "{steps}");
     assert!(!inert(&document, "deep!"));
     // Groups nested past the bound.
@@ -695,4 +696,11 @@ fn nested_repetitions_are_bounded_in_steps() {
         ")".repeat(macros::NESTING + 1),
     );
     assert!(!read(&groups).0);
+    // Either bound latches: a shallow definition after a deep one is not inert either.
+    let shallow = "macro_rules! flat { ($s:literal) => { $s }; }\npub fn later() { let _ = flat!(\"piece\"); }\n";
+    assert!(inert(shallow, "flat!(\"piece\")"));
+    for deep in [groups.as_str(), document.as_str()] {
+        let both = format!("{deep}{shallow}");
+        assert!(!inert(&both, "flat!(\"piece\")"), "{both}");
+    }
 }

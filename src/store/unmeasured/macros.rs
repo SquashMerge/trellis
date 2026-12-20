@@ -18,10 +18,12 @@ pub(super) const STEPS: usize = 1 << 18;
 /// How deeply a definition's groups and repetitions may nest (A5).
 pub(super) const NESTING: usize = 32;
 
-/// The analysis steps one document read has taken.
+/// The analysis steps one document read has taken, and whether its nesting bound was
+/// passed. Either latches: every later definition in the document is not inert.
 #[derive(Default)]
 struct Budget {
     used: std::cell::Cell<usize>,
+    too_deep: std::cell::Cell<bool>,
 }
 
 impl Budget {
@@ -33,7 +35,7 @@ impl Budget {
     }
 
     fn exhausted(&self) -> bool {
-        self.used.get() > STEPS
+        self.used.get() > STEPS || self.too_deep.get()
     }
 }
 
@@ -746,7 +748,11 @@ impl Parser<'_, '_> {
 
     /// The elements up to `end` (a group's close), in a matcher when `matcher`.
     fn elements(&mut self, end: usize, matcher: bool) -> Option<Vec<Node>> {
-        if self.nesting >= NESTING || !self.document.budget.charge(1) {
+        if self.nesting >= NESTING {
+            self.document.budget.too_deep.set(true);
+            return None;
+        }
+        if !self.document.budget.charge(1) {
             return None;
         }
         self.nesting += 1;
