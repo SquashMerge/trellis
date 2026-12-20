@@ -21,14 +21,17 @@ ROOT = Path(__file__).resolve().parent.parent
 LANE = "node tools/semantic-contract/test/run.mjs"  # what `--lane semantic` runs
 BACKSTOP = 120  # seconds; a hang backstop, not a speed bound
 
-# One stub stands in for every tool. It appends one record per call and, for the
-# semantic lane's command, can hold until the test releases it and exit as told.
+# One stub stands in for every tool. It writes one record per call, each to its own
+# file: lanes run in parallel, and a long record appended to a shared file can be
+# split across writes and interleave with another's. For the semantic lane's
+# command it can hold until the test releases it and exit as told.
 STUB = r"""#!/bin/sh
 name=$(basename "$0")
 lease=absent
 [ -d "${MIMIR_HEAVY_LOCK_FILE:-/nonexistent}.lease" ] && lease=present
+record=$(mktemp "$HEAVY_TEST_DIR/calls/call.XXXXXX") || exit 70
 printf '%s %s|held=%s|lease=%s|mark=%s\n' "$name" "$*" "${MIMIR_HEAVY_LOCK_HELD:-}" \
-  "$lease" "${HEAVY_TEST_MARK:-}" >>"$HEAVY_TEST_DIR/calls"
+  "$lease" "${HEAVY_TEST_MARK:-}" >"$record"
 case "$name $*" in
   "node tools/verify-env.mjs") echo /nonexistent-browsers ;;
   "node tools/semantic-contract/test/run.mjs")
@@ -86,6 +89,7 @@ class VerifyHeavyLease(unittest.TestCase):
         for name in ("rustc", "node", "cargo", "python3"):
             self.stub(name, STUB)
         (self.dir / "locks").mkdir()
+        (self.dir / "calls").mkdir()
         self.lock = self.dir / "locks" / "heavy.lock"
         self.lease = Path(str(self.lock) + ".lease")
         self.lease2 = Path(str(self.lock) + ".lease2")
@@ -147,8 +151,9 @@ class VerifyHeavyLease(unittest.TestCase):
         return self.finish(self.start(env, *args, command=command))
 
     def calls(self):
-        path = self.dir / "calls"
-        return path.read_text().splitlines() if path.exists() else []
+        """Every stub call's record, in no particular order."""
+        return sorted(line for record in (self.dir / "calls").iterdir()
+                      for line in record.read_text().splitlines())
 
     def events(self):
         path = self.dir / "events"
@@ -175,7 +180,8 @@ class VerifyHeavyLease(unittest.TestCase):
     def test_unset_or_empty_runs_directly_without_python(self):
         for env in (self.env(), self.env(MIMIR_HEAVY_LOCK_FILE="")):
             with self.subTest(env.get("MIMIR_HEAVY_LOCK_FILE")):
-                (self.dir / "calls").unlink(missing_ok=True)
+                for record in (self.dir / "calls").iterdir():
+                    record.unlink()
                 done = self.verify(env, "--lane", "semantic")
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                 self.assertEqual(self.lane_call(), LANE + "|held=|lease=absent|mark=")
