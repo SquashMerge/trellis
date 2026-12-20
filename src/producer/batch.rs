@@ -35,10 +35,6 @@ use std::{
 pub const ARTIFACT_PATH: &str = "out/index.scip";
 /// The frozen copy a batch names instead when the producer's group may still be running.
 pub const SNAPSHOT_PATH: &str = "snapshot/index.scip";
-/// A resident rust-analyzer use's validated expansion sidecar, beside its artifact in `out/`
-/// (#1690).
-pub const EXPANSIONS_FILE: &str = "index.rax.json";
-pub const EXPANSIONS_PATH: &str = "out/index.rax.json";
 /// The sidecar Trellis composes for the batch's whole artifact (#1690 B1a), which the
 /// descriptor names.
 pub const SNAPSHOT_EXPANSIONS_PATH: &str = "snapshot/index.rax.json";
@@ -386,6 +382,10 @@ pub struct BatchSpec<'a> {
     pub delta: Option<DeltaSpec>,
     /// The nested Cargo workspace roots' output appended to the artifact (#1636).
     pub nested: Option<&'a NestedPart>,
+    /// The producer's own artifact's sidecar, as a resident protocol-2 use validated and handed
+    /// it off (#1690 B1a): the only way its documents' entries are `resident`. `None` for a
+    /// root that ran its batch command, whose documents' entries are `bare`.
+    pub expansions: Option<&'a crate::expansions::ValidatedSidecar>,
 }
 
 /// What the nested Cargo workspace roots of a run add to its artifact (#1636): `Index` fields
@@ -1020,23 +1020,24 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
 /// and the descriptor's extension entry for it; `None` for a batch with no part that has one.
 ///
 /// One entry per artifact document, in the artifact's order, each naming its part: the
-/// producer's own `resident` entries (the validated sidecar a resident use left in
-/// `out/index.rax.json`, which only Trellis writes), the nested roots' `resident` and `cache`
-/// entries, and a record-free `bare` entry for every other document: a part with no sidecar (a
-/// one-shot root, a cache hit stored without one, or the producer when it ran its batch
-/// command). A document of the producer's own resident part never becomes `bare`.
+/// producer's own `resident` entries (the sidecar a resident use validated and handed off,
+/// `spec.expansions`), the nested roots' `resident` and `cache` entries, and a record-free `bare`
+/// entry for every other document: a part with no sidecar (a one-shot root, a cache hit stored
+/// without one, or the producer when it ran its batch command). A document of the producer's
+/// own resident part never becomes `bare`. A batch with no such part writes no sidecar, unless
+/// it is a delta on a base that has one: its documents are then all `bare`.
 fn compose_expansions(
     spec: &BatchSpec<'_>,
     artifact: &[u8],
     captured_hashes: &std::collections::BTreeMap<String, String>,
 ) -> Result<Option<Vec<ExtensionEntry>>> {
     use crate::expansions::{Entry, Part};
-    let root = spec.dir.join(EXPANSIONS_PATH);
-    let root = (spec.generation.origin == GenerationOrigin::TrellisRun
-        && !spec.nested.is_some_and(|nested| nested.alone)
-        && fs::symlink_metadata(&root).is_ok())
-    .then(|| read_bounded(&root, BatchLimits::PRODUCTION.extension_bytes))
-    .transpose()?;
+    // Only a validated resident handoff makes the root's entries `resident`; nothing on disk
+    // does (B1a).
+    let root = spec
+        .expansions
+        .filter(|_| !spec.nested.is_some_and(|nested| nested.alone))
+        .map(|validated| validated.bytes());
     let nested = spec
         .nested
         .map(|nested| &nested.expansions[..])

@@ -317,6 +317,7 @@ mod with_store {
                     snapshot: false,
                     delta: None,
                     nested: None,
+                    expansions: None,
                 },
             )
         })?;
@@ -474,6 +475,7 @@ mod with_store {
                         snapshot: false,
                         delta: None,
                         nested: None,
+                        expansions: None,
                     },
                 )
             })
@@ -516,6 +518,7 @@ mod with_store {
                     snapshot: false,
                     delta: None,
                     nested: None,
+                    expansions: None,
                 },
             )
         })?;
@@ -708,6 +711,7 @@ mod with_store {
                         snapshot: false,
                         delta: None,
                         nested: None,
+                        expansions: None,
                     },
                 )
             })
@@ -764,6 +768,7 @@ mod with_store {
                         snapshot: false,
                         delta: None,
                         nested: None,
+                        expansions: None,
                     },
                 );
                 Ok(error.map(|written| written.build_output_omitted))

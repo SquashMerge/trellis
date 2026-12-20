@@ -311,6 +311,7 @@ impl Run<'_> {
                 base_expansions: base.descriptor.extensions.is_some(),
             }),
             nested: Some(output),
+            expansions: None,
         }))
     }
 
@@ -381,9 +382,25 @@ impl Run<'_> {
             }
             output.reemitted.extend(root.documents.iter().cloned());
             let emitted = match cache.get(&root.session, &root.key, limit) {
-                // A hit stored with a sidecar gives `cache` entries; one stored without gives
-                // none, so its documents are `bare` (#1690 B1a).
-                Some(hit) => Emitted::Bytes(hit.bytes, hit.documents, hit.expansions, "cache"),
+                // A hit stored with a sidecar gives `cache` entries, charged to the run's
+                // expansion budget before they are decoded; one stored without gives none, so
+                // its documents are `bare` (#1690 B1a, B2). A hit whose entries no longer fit
+                // fails its root, as one over the artifact bound does.
+                Some(hit) => match hit.expansions {
+                    None => Emitted::Bytes(hit.bytes, hit.documents, None, "cache"),
+                    Some(stored) => match self.expansions.charge(&stored) {
+                        Ok(_) => match nested::cache_entries(&stored) {
+                            Ok(entries) => {
+                                Emitted::Bytes(hit.bytes, hit.documents, Some(entries), "cache")
+                            }
+                            Err(error) => Emitted::Failed(typed_code(&error).1),
+                        },
+                        Err(crate::expansions::Failure::Limit(limit)) => {
+                            Emitted::Failed(format!("limit_exceeded: {limit}"))
+                        }
+                        Err(failure) => Emitted::Failed(failure.to_string()),
+                    },
+                },
                 None => {
                     let fresh = match resident {
                         Some((owner, driver)) => {
@@ -393,6 +410,11 @@ impl Run<'_> {
                                 }
                                 Ok(None) => None,
                                 Err(error) if ends_run(&error) => return Err(error),
+                                // Its sidecar does not fit what the run's expansion budget has
+                                // left: the root fails, as one over the artifact bound does.
+                                Err(error) if typed_code(&error).0 == "limit_exceeded" => {
+                                    Some(Err(error))
+                                }
                                 Err(error) => {
                                     let _ = writeln_stderr(&format!(
                                         "nested root {} session: {error:#}",
@@ -1056,18 +1078,17 @@ impl Run<'_> {
         if driver.is_native() {
             let emitted = batch::scan_artifact(&bytes)?.documents;
             resident_use::check_documents(documents.as_deref(), &emitted, &synced.manifest)?;
-            // The part's sidecar is validated with its own artifact, before the part is
-            // accepted (#1690 B2): a refused one sends the root to its one-shot run.
+            // The part's sidecar is validated with its own artifact, against what the run's
+            // expansion budget has left, before the part is accepted (#1690 B2): an invalid one
+            // sends the root to its one-shot run, and one over the budget fails the root.
             if driver.writes_expansions() {
-                let mut budget =
-                    crate::expansions::Budget::of(&crate::semantic_batch::BatchLimits::PRODUCTION);
                 sidecar = Some(resident_use::check_expansions(
                     &server,
                     &use_id,
                     expansions.as_ref(),
                     &bytes,
                     documents.as_deref(),
-                    &mut budget,
+                    &mut self.expansions,
                 )?);
             }
         }
@@ -1079,12 +1100,12 @@ impl Run<'_> {
 }
 
 /// A session's artifact and its validated sidecar, when its driver writes one (#1690).
-type SessionOutput = (Vec<u8>, Option<Vec<u8>>);
+type SessionOutput = (Vec<u8>, Option<crate::expansions::ValidatedSidecar>);
 
 /// How one session use ended.
 enum SessionUse {
     /// The artifact, and its validated sidecar when the driver writes one (#1690).
-    Emitted(Vec<u8>, Option<Vec<u8>>),
+    Emitted(Vec<u8>, Option<crate::expansions::ValidatedSidecar>),
     /// No server was lent.
     Refused,
     /// The session's inputs changed, or its driver asked for a new server.

@@ -833,10 +833,18 @@ fn rust_analyzers_protocol_2_names_and_echoes_its_sidecar() {
         panic!("a delta");
     };
     assert_eq!(expansions.unwrap().bytes, 12);
-    // A done reply without its echo, a protocol-1 line, an echo on another reply, and an echo
-    // with another field are malformed.
-    for value in [
+    // A done reply without its echo parses, so the run refuses the use as `extension_invalid`
+    // (no echo) and falls back once.
+    let Reply::Full { expansions, .. } = done(
         json!({"v":2,"id":"u1","type":"done","mode":"full","rustAnalyzer":"1.99.1","emitted":[]}),
+    )
+    .unwrap() else {
+        panic!("a full emission");
+    };
+    assert_eq!(expansions, None);
+    // A protocol-1 line, an echo on another reply, and an echo with another field are
+    // malformed.
+    for value in [
         json!({"v":1,"id":"u1","type":"done","mode":"full","rustAnalyzer":"1.99.1","emitted":[],"expansions":echo}),
         json!({"v":2,"id":"u1","type":"reload","reason":"x","expansions":echo}),
         json!({"v":2,"id":"u1","type":"done","mode":"full","rustAnalyzer":"1.99.1","emitted":[],"expansions":{"bytes":1,"sha256":"b","extra":1}}),
@@ -1516,4 +1524,18 @@ fn a_base_without_expansions_cannot_serve_a_sidecar_delta() {
         decide(&facts(&ours, Some(&base))),
         Mode::Delta { .. }
     ));
+}
+
+/// A protocol-2 use whose `done` reply has no echo is refused as `extension_invalid` (no echo),
+/// not as a malformed reply, so the run's once-only fallback records why (#1690 B2).
+#[test]
+fn a_missing_echo_is_an_invalid_extension() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut budget = crate::expansions::Budget::of(&crate::semantic_batch::BatchLimits::PRODUCTION);
+    let before = budget;
+    let error = check_expansions(dir.path(), "u1", None, b"", None, &mut budget)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, format!("{EXTENSION_INVALID}: no echo"));
+    assert_eq!(budget, before);
 }

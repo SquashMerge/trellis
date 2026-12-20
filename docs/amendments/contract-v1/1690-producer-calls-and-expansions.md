@@ -32,13 +32,15 @@ this file by the slices that publish them. Native `Call` and `CallBinding` recor
   with the same range), every range in its document version, the order that rules out a
   repeated document, trigger, annotation or generated or member key, each trigger's counts,
   and the bounds. Every sidecar of a batch, and a delta base's re-decoded entries, share one
-  budget of bytes (the extension bound) and rows (the staged-row bound). A failure is a typed
+  budget of bytes (the extension bound), records (the staged-row bound) and live memory (the
+  batch live budget), each charged from a sidecar's bytes before it is decoded. A failure is a typed
   import failure, `producer_output_invalid`; publication is atomic, so the prior generation
   stays selected.
 - **Storage.** A capture keeps its sidecar's bytes beside its SCIP bytes, and the sidecar's
   SHA-256 beside the artifact hash, which is unchanged. A retained or witnessed capture is
   reused only when its stored sidecar hash is the one its descriptor names.
-- **Deltas.** A delta carries extensions exactly when its base does. Each base artifact that an
+- **Deltas.** A delta carries extensions exactly when its base does; a delta of a run whose
+  parts have no sidecar then pairs its documents with `bare` entries. Each base artifact that an
   inherited document is assigned to has its stored sidecar re-decoded under the base identity,
   and the inherited documents' entries validated, within the batch's budget.
 - **Raw proof record kinds.** `semantic_raw_proofs.record_kind` also admits `useExtension`,

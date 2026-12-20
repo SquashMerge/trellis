@@ -309,7 +309,11 @@ fn a_roots_output_is_rewritten_to_its_own_checkout_paths() {
         entry("../src/main.rs"),
         entry("src/other.rs"),
     ]);
-    let entries = nested::rewrite_expansions(&sidecar, &root).unwrap();
+    let entries = nested::rewrite_expansions(
+        &crate::expansions::ValidatedSidecar::assume_validated(sidecar),
+        &root,
+    )
+    .unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].path, "ws/src/lib.rs");
     assert_eq!(entries[0].source, Some(crate::expansions::Part::Resident));
@@ -352,7 +356,7 @@ fn the_cache_keeps_a_roots_sidecar_entries_apart_from_bare_ones() {
         .put("s", "k", b"bytes", 1, Some(std::slice::from_ref(&entry)))
         .unwrap();
     let hit = cache.get("s", "k", 1024).unwrap();
-    let entries = hit.expansions.unwrap();
+    let entries = nested::cache_entries(&hit.expansions.unwrap()).unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].source, Some(Part::Cache));
     assert_eq!(entries[0].path, "ws/src/lib.rs");

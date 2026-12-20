@@ -11168,6 +11168,7 @@ fn generated_delta_resettles_an_inherited_gap_with_no_selected_reference_evidenc
                         snapshot: false,
                         delta,
                         nested: None,
+                        expansions: None,
                     },
                 )
             })

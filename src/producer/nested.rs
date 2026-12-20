@@ -390,8 +390,11 @@ pub fn rewrite(
 /// `sidecar`, a root's validated expansion sidecar (its entries paired in order with the
 /// documents of the artifact [`rewrite`] read), as entries of a `resident` part in checkout
 /// paths: exactly the entries of the documents `rewrite` keeps (#1690 B1a).
-pub fn rewrite_expansions(sidecar: &[u8], root: &Root) -> Result<Vec<crate::expansions::Entry>> {
-    let parsed = crate::expansions::parse(sidecar)
+pub fn rewrite_expansions(
+    sidecar: &crate::expansions::ValidatedSidecar,
+    root: &Root,
+) -> Result<Vec<crate::expansions::Entry>> {
+    let parsed = crate::expansions::parse(sidecar.bytes())
         .map_err(|_| anyhow::anyhow!("producer_output_invalid: nested expansions"))?;
     let mut seen = BTreeSet::new();
     let mut kept = Vec::new();
@@ -433,13 +436,23 @@ const RAX_FORMAT: &str = "rax:1";
 /// The format of a cache entry stored without them.
 const BARE_FORMAT: &str = "bare";
 
-/// A cache hit: the rewritten output, its document count, and the sidecar entries it was
-/// stored with, as `cache` entries, when it was stored with them.
+/// A cache hit: the rewritten output, its document count, and the encoded sidecar entries it
+/// was stored with, when it was stored with them. The run charges them to its expansion budget
+/// before [`cache_entries`] decodes them (#1690 B2).
 #[derive(Debug, Eq, PartialEq)]
 pub struct CacheHit {
     pub bytes: Vec<u8>,
     pub documents: u64,
-    pub expansions: Option<Vec<crate::expansions::Entry>>,
+    pub expansions: Option<Vec<u8>>,
+}
+
+/// A `rax:1` hit's stored entries, as `cache` entries (B1a).
+pub fn cache_entries(bytes: &[u8]) -> Result<Vec<crate::expansions::Entry>> {
+    let mut entries = crate::expansions::parse(bytes)?.documents;
+    for entry in &mut entries {
+        entry.source = Some(crate::expansions::Part::Cache);
+    }
+    Ok(entries)
 }
 
 impl Cache {
@@ -477,11 +490,7 @@ impl Cache {
                 if bytes.len() as u64 != length || hex::encode(Sha256::digest(&bytes)) != *sha256 {
                     return None;
                 }
-                let mut entries = crate::expansions::parse(&bytes).ok()?.documents;
-                for entry in &mut entries {
-                    entry.source = Some(crate::expansions::Part::Cache);
-                }
-                Some(entries)
+                Some(bytes)
             }
             _ => return None,
         };

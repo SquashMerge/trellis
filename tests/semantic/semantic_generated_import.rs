@@ -12,6 +12,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 use tempfile::{Builder, TempDir};
+use trellis::expansions::ValidatedSidecar;
 use trellis::{
     indexer::{IndexOptions, index_workspace_bundle},
     model::IndexPin,
@@ -184,18 +185,19 @@ impl Inproc {
         id: &str,
         artifact: impl FnOnce(&str) -> Vec<u8>,
     ) -> anyhow::Result<(PathBuf, PathBuf, String)> {
-        self.write_run_with(row, languages, id, artifact, |_| {})
+        self.write_run_with(row, languages, id, artifact, |_| None)
     }
 
-    /// `write_run_of`, with `handed_off` run on the run directory once the artifact is there,
-    /// as a resident use hands its output off before the batch is written.
+    /// `write_run_of`, with the validated sidecar `handed_off` gives for the run directory once
+    /// the artifact is there, as a resident use hands its output off before the batch is
+    /// written.
     fn write_run_with(
         &self,
         row: profiles::Row,
         languages: &[&str],
         id: &str,
         artifact: impl FnOnce(&str) -> Vec<u8>,
-        handed_off: impl FnOnce(&Path),
+        handed_off: impl FnOnce(&Path) -> Option<ValidatedSidecar>,
     ) -> anyhow::Result<(PathBuf, PathBuf, String)> {
         let state = self.state();
         let dir = fs::canonicalize(state.create_run_dir(id).unwrap()).unwrap();
@@ -204,7 +206,7 @@ impl Inproc {
             .clone();
         fs::create_dir(dir.join("out")).unwrap();
         fs::write(dir.join(batch::ARTIFACT_PATH), artifact(&worktree)).unwrap();
-        handed_off(&dir);
+        let handoff = handed_off(&dir);
         let pin = row.target.pin().unwrap();
         let resolution = Resolution {
             launcher: "/stub".into(),
@@ -234,6 +236,7 @@ impl Inproc {
                     snapshot: false,
                     delta: None,
                     nested: None,
+                    expansions: handoff.as_ref(),
                 },
             )
         })?;
@@ -684,6 +687,7 @@ fn batch_trellis_did_not_run_still_binds_the_tool_version_to_the_pin() {
                     snapshot: false,
                     delta: None,
                     nested: None,
+                    expansions: None,
                 },
             )
         })
@@ -1404,27 +1408,53 @@ fn sha256(bytes: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(bytes))
 }
 
-/// A resident rust-analyzer run's validated sidecar, `out/index.rax.json`, for the artifact in
-/// `dir`: one record-free entry per document, at the checkout's text, unless `entry` changes it.
-fn write_driver_sidecar(root: &Path, dir: &Path, entry: impl Fn(usize, &mut Value)) {
+/// The texts a fixture's driver echoed: each document's hash as `echoed` gives it (the captured
+/// text's unless it changes it), and the checkout's text.
+struct Echoed<'a> {
+    root: &'a Path,
+    echoed: &'a dyn Fn(&str, String) -> String,
+}
+
+impl trellis::expansions::Documents for Echoed<'_> {
+    fn hash(&mut self, path: &str) -> anyhow::Result<Option<String>> {
+        Ok(Some((self.echoed)(
+            path,
+            sha256(&fs::read(self.root.join(path))?),
+        )))
+    }
+    fn text(&mut self, path: &str) -> anyhow::Result<Vec<u8>> {
+        Ok(fs::read(self.root.join(path))?)
+    }
+}
+
+/// A resident rust-analyzer use's handoff for the artifact in `dir`: a driver sidecar with one
+/// record-free entry per document at the text the driver echoed, which `echoed` gives (the
+/// captured text's hash unless it changes it), validated as the run validates it before it
+/// accepts the use (#1690 B2, point 1).
+fn validated_handoff(
+    root: &Path,
+    dir: &Path,
+    echoed: &dyn Fn(&str, String) -> String,
+) -> Option<ValidatedSidecar> {
     let artifact = fs::read(dir.join(batch::ARTIFACT_PATH)).unwrap();
     let documents: Vec<Value> = trellis::expansions::artifact_documents(&artifact)
         .unwrap()
         .into_iter()
-        .enumerate()
-        .map(|(at, (path, _))| {
-            let text = fs::read(root.join(&path)).unwrap();
-            let mut value = json!({"path": path, "sha256": sha256(&text),
-                "status": "complete", "triggers": [], "uses": [], "generated": [], "members": []});
-            entry(at, &mut value);
-            value
+        .map(|(path, _)| {
+            let sha = echoed(&path, sha256(&fs::read(root.join(&path)).unwrap()));
+            json!({"path": path, "sha256": sha, "status": "complete", "triggers": [],
+                "uses": [], "generated": [], "members": []})
         })
         .collect();
-    fs::write(
-        dir.join(batch::EXPANSIONS_PATH),
-        serde_json::to_vec(&json!({"v": 1, "documents": documents})).unwrap(),
-    )
-    .unwrap();
+    let sidecar = serde_json::to_vec(&json!({"v": 1, "documents": documents})).unwrap();
+    let mut budget = trellis::expansions::Budget::of(&BatchLimits::PRODUCTION);
+    let validated = trellis::expansions::validate_driver(
+        &artifact,
+        sidecar,
+        &mut Echoed { root, echoed },
+        &mut budget,
+    );
+    Some(validated.unwrap_or_else(|failure| panic!("the handoff validates: {failure}")))
 }
 
 fn rust_row() -> profiles::Row {
@@ -1446,7 +1476,7 @@ fn a_resident_runs_expansion_sidecar_is_admitted_and_stored_with_its_capture() {
             &["rust"],
             RUN_ID,
             |worktree| world.rust_artifact(worktree, "1.99.1 (58cf8f9c 2026-10-13)"),
-            |dir| write_driver_sidecar(&world.root, dir, |_, _| {}),
+            |dir| validated_handoff(&world.root, dir, &|_, sha| sha),
         )
         .unwrap();
     let written = Inproc::descriptor(&descriptor);
@@ -1482,13 +1512,10 @@ fn a_sidecar_for_other_texts_fails_staged_admission() {
             &["rust"],
             RUN_ID,
             |worktree| world.rust_artifact(worktree, "1.99.1 (58cf8f9c 2026-10-13)"),
-            |dir| {
-                write_driver_sidecar(&world.root, dir, |at, entry| {
-                    if at == 0 {
-                        entry["sha256"] = json!("0".repeat(64));
-                    }
-                })
-            },
+            // The driver analysed, and echoed, a text that is not the captured revision's: its
+            // sidecar passes the run's check against the echo, and staged admission, which
+            // reads the captured texts, refuses it.
+            |dir| validated_handoff(&world.root, dir, &|_, _| "0".repeat(64)),
         )
         .unwrap();
     let input =
@@ -1501,11 +1528,24 @@ fn a_sidecar_for_other_texts_fails_staged_admission() {
 }
 
 /// Without a part that has a sidecar, a batch is a phase-1 batch: no sidecar is written and
-/// the descriptor names no `extensions`.
+/// the descriptor names no `extensions`. Only a validated handoff makes a part resident: a
+/// sidecar file in the run directory, as a batch command could leave one, is not one (B1a).
 #[test]
-fn a_batch_without_a_resident_sidecar_has_no_extensions() {
+fn a_batch_without_a_resident_handoff_has_no_extensions() {
     let world = inproc();
-    let (dir, descriptor, _) = world.write_rust_run(RUN_ID, "1.99.1 (58cf8f9c 2026-10-13)");
+    let (dir, descriptor, _) = world
+        .write_run_with(
+            rust_row(),
+            &["rust"],
+            RUN_ID,
+            |worktree| world.rust_artifact(worktree, "1.99.1 (58cf8f9c 2026-10-13)"),
+            |dir| {
+                // What the batch command left beside its artifact is not a handoff.
+                fs::write(dir.join("out/index.rax.json"), br#"{"v":1,"documents":[]}"#).unwrap();
+                None
+            },
+        )
+        .unwrap();
     assert_eq!(Inproc::descriptor(&descriptor).extensions, None);
     assert!(!dir.join(batch::SNAPSHOT_EXPANSIONS_PATH).exists());
 }

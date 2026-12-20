@@ -316,6 +316,7 @@ impl World {
                         snapshot: false,
                         delta,
                         nested: None,
+                        expansions: None,
                     },
                 )
             })

@@ -906,4 +906,24 @@ fn each_part_of_a_mixed_nested_batch_names_its_sidecar_entries() {
         ]),
         "{stored:?}"
     );
+
+    // A manual run runs the batch command: the root's documents have no resident handoff, so
+    // they are `bare` beside the cached `ws/` entries.
+    let root = artifact(
+        &world,
+        "root-manual.scip",
+        &[("src/main.rs", "pkg manual().")],
+    );
+    resident_mode(&world, &root, json!({}), &edited);
+    let run = imported(&world);
+    assert_eq!(nested_record(&world, &run)["roots"][0]["via"], "cache");
+    let stored = stored_entries(&world);
+    assert_eq!(
+        stored.last().unwrap(),
+        &Some(vec![
+            entry("src/main.rs", "bare", "none"),
+            entry("ws/src/lib.rs", "cache", "complete"),
+        ]),
+        "{stored:?}"
+    );
 }

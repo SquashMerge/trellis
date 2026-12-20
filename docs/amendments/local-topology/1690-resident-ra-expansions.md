@@ -74,13 +74,25 @@ routing and the activation (B1, B1a, B2 and D5) land with slice 3, as
   any other reply carries no echo. A protocol-1 rust-analyzer driver is refused at its ready
   line, so it never runs against this reader.
 - **Before acceptance (B2, point 1).** After the echoed texts are checked, the run reads the
-  sidecar within the extension bound (128 MiB), checks it against its echo, and validates it
-  against the artifact the driver wrote and the texts it echoed, with the same validator
-  staged admission uses. A failure is `extension_invalid`: the server is failed and discarded,
-  the handoff directory is cleaned, and the run records
-  `resident: extensions invalid (<detail>)` and runs its batch command once. No pending request
-  names the refused output. A nested root's session validates its own sidecar the same way
-  before its part is accepted; a refused one sends that root to its one-shot run.
+  sidecar, checks it against its echo, and validates it against the artifact the driver wrote
+  and the texts it echoed, with the same validator staged admission uses. A `done` reply
+  without its echo, a missing sidecar, one that differs from its echo and one the validator
+  refuses are each `extension_invalid`: the server is failed and discarded, the handoff
+  directory is cleaned, and the run records `resident: extensions invalid (<detail>)` and runs
+  its batch command once. No pending request names the refused output. A nested root's
+  session validates its own sidecar the same way before its part is accepted; a refused one
+  sends that root to its one-shot run.
+- **One budget per run (B2).** All of a run's sidecars share one budget: their bytes (the
+  extension bound, 128 MiB), their records (the staged-row bound) and the live memory their
+  decoded form holds (the batch live budget). Each part is charged from its bytes before it is
+  decoded or kept: the root's and each nested session's sidecar when it is validated, and a
+  cache hit's stored entries before they are decoded. A refused part charges nothing. A root
+  sidecar over what is left fails the resident use, which falls back once; a nested part over
+  it fails its root, as a part over the artifact bound does. Staged admission keeps its own
+  budget of the same bounds over the batch's sidecar and the delta base's re-decoded entries.
+- **Provenance (B1a).** Only a validated handoff makes the root's entries `resident`: the run
+  carries the sidecar it validated to batch writing. Nothing on disk does, so a root that ran
+  its batch command contributes `bare` entries.
 - **The batch's sidecar (B1a).** The validated sidecar moves into the run beside its artifact.
   When the batch has a part with a sidecar, Trellis writes one sidecar for the batch's whole
   artifact beside its snapshot, with one entry per document, in the artifact's order, each
@@ -90,7 +102,9 @@ routing and the activation (B1, B1a, B2 and D5) land with slice 3, as
   batch command). A document of the root's resident part never becomes `bare`. Nested paths
   are rewritten, and a dropped copy drops its entry, as #1636 does for SCIP documents; the
   omission retry drops the omitted roots' entries with their documents and never falls back.
-  A batch with no such part writes no sidecar and no `extensions`.
+  A batch with no such part writes no sidecar and no `extensions`, except a delta on a base
+  that has one: it writes one, with `bare` entries for its documents of parts without one, so
+  that its inherited documents keep the base's entries.
 - **The nested cache.** Each entry records its sidecar format: `rax:1`, with the root's entries
   stored under the same write as its output, or `bare`. A `rax:1` hit gives `cache` entries, a
   `bare` hit gives none, and an entry that records no format is a miss.
@@ -100,4 +114,3 @@ routing and the activation (B1, B1a, B2 and D5) land with slice 3, as
   `ra-driver-fbfc9b88f77b` and the driver sources it was released from, so the source-hash
   test stays green. Until a target's harness-version-4 record passes, the pin's qualification
   does not pass for it, and that target keeps `rust-analyzer scip`.
-

@@ -1031,9 +1031,11 @@ pub fn parse_reply_in(protocol: u64, line: &str, id: &str) -> Result<Reply> {
     let raw: RawReply =
         serde_json::from_str(line).map_err(|_| anyhow!("resident: malformed reply"))?;
     ensure!(raw.v == protocol, "resident: malformed reply");
+    // Only a protocol-2 `done` reply may echo a sidecar. One without its echo parses, so the
+    // run refuses the use as `extension_invalid` and falls back once (#1690 B2).
     let expansions = raw.expansions;
     let echoes = protocol == EXPANSIONS_PROTOCOL && raw.kind == "done";
-    ensure!(expansions.is_some() == echoes, "resident: malformed reply");
+    ensure!(expansions.is_none() || echoes, "resident: malformed reply");
     if raw.kind == "error" {
         let code: String = raw
             .code
@@ -1207,10 +1209,12 @@ impl crate::expansions::Documents for EchoedTexts<'_> {
 }
 
 /// Read and validate the sidecar a protocol-2 use wrote beside `scip`, its artifact, under the
-/// server directory `server` (#1690 B2, point 1): the bytes the driver echoed, within the
-/// extension bound, describing exactly that artifact's documents at the texts it echoed.
-/// Returns the validated bytes. A sidecar that is missing, differs from its echo or fails
-/// validation is [`EXTENSION_INVALID`].
+/// server directory `server` (#1690 B2, point 1): the bytes the driver echoed, within what the
+/// run's expansion budget has left, describing exactly that artifact's documents at the texts
+/// it echoed. On success the budget keeps the sidecar's bytes and records charged, and the
+/// validated handoff is the proof that the part is resident (B1a). A sidecar that is missing,
+/// has no echo, differs from its echo or fails validation is [`EXTENSION_INVALID`]; one over
+/// what is left is `limit_exceeded`. A refused sidecar charges nothing.
 pub fn check_expansions(
     server: &Path,
     id: &str,
@@ -1218,19 +1222,23 @@ pub fn check_expansions(
     scip: &[u8],
     documents: Option<&[(String, String)]>,
     budget: &mut crate::expansions::Budget,
-) -> Result<Vec<u8>> {
+) -> Result<crate::expansions::ValidatedSidecar> {
     let invalid = |detail: &str| anyhow!("{EXTENSION_INVALID}: {detail}");
-    let echo = echo.ok_or_else(|| invalid("no echo"))?;
-    let limit = crate::semantic_batch::BatchLimits::PRODUCTION.extension_bytes;
-    if echo.bytes > limit {
-        return Err(invalid("over extension bytes"));
-    }
     let path = server.join(expansions_path(id));
-    let bytes = super::batch::read_bounded(&path, limit).map_err(|_| invalid("unreadable"))?;
+    let read = (|| {
+        let echo = echo.ok_or_else(|| invalid("no echo"))?;
+        if echo.bytes > budget.bytes {
+            return Err(anyhow!("limit_exceeded: extension bytes"));
+        }
+        let bytes =
+            super::batch::read_bounded(&path, echo.bytes).map_err(|_| invalid("unreadable"))?;
+        if bytes.len() as u64 != echo.bytes || hex::encode(Sha256::digest(&bytes)) != echo.sha256 {
+            return Err(invalid("echo mismatch"));
+        }
+        Ok(bytes)
+    })();
     let _ = fs::remove_file(&path);
-    if bytes.len() as u64 != echo.bytes || hex::encode(Sha256::digest(&bytes)) != echo.sha256 {
-        return Err(invalid("echo mismatch"));
-    }
+    let bytes = read?;
     let mut texts = EchoedTexts {
         worktree: server.join("worktree"),
         echoed: documents
@@ -1239,15 +1247,10 @@ pub fn check_expansions(
             .map(|(path, sha)| (path.as_str(), sha.as_str()))
             .collect(),
     };
-    match crate::expansions::validate(
-        scip,
-        &bytes,
-        crate::expansions::Writer::Driver,
-        &mut texts,
-        budget,
-    ) {
-        Ok(_) => Ok(bytes),
+    match crate::expansions::validate_driver(scip, bytes, &mut texts, budget) {
+        Ok(validated) => Ok(validated),
         Err(crate::expansions::Failure::Fault(error)) => Err(error),
+        Err(crate::expansions::Failure::Limit(limit)) => Err(anyhow!("limit_exceeded: {limit}")),
         Err(failure) => Err(invalid(&failure.to_string())),
     }
 }

@@ -81,6 +81,7 @@ fn budget() -> Budget {
     Budget {
         bytes: 1 << 20,
         rows: 1000,
+        memory: 1 << 30,
     }
 }
 
@@ -285,25 +286,105 @@ fn only_trellis_writes_parts_and_bare_entries() {
 }
 
 #[test]
-fn the_budget_bounds_bytes_and_rows() {
+fn the_budget_bounds_bytes_rows_and_live_memory_before_decoding() {
     let bytes = serde_json::to_vec(&sidecar()).unwrap();
-    let mut short = Budget {
-        bytes: bytes.len() as u64 - 1,
-        rows: 1000,
+    let charge = charge_of(&bytes);
+    // Six objects: the sidecar, two entries, a trigger, a use and a generated record.
+    assert_eq!(charge.rows, 6);
+    assert_eq!(charge.bytes, bytes.len() as u64);
+    assert!(charge.memory >= 2 * bytes.len() as u64);
+    let limited = |change: fn(&mut Budget)| {
+        let mut budget = budget();
+        change(&mut budget);
+        validate(&scip(), &bytes, Writer::Driver, &mut texts(), &mut budget)
     };
-    let result = validate(&scip(), &bytes, Writer::Driver, &mut texts(), &mut short);
-    assert!(matches!(result, Err(Failure::Limit("extension bytes"))));
-    let mut rows = Budget {
+    assert!(matches!(
+        limited(|b| b.bytes = 10),
+        Err(Failure::Limit("extension bytes"))
+    ));
+    assert!(matches!(
+        limited(|b| b.rows = 5),
+        Err(Failure::Limit("extension rows"))
+    ));
+    assert!(matches!(
+        limited(|b| b.memory = 100),
+        Err(Failure::Limit("extension memory"))
+    ));
+    // The charge is taken before anything is decoded: bytes that are not even JSON are over
+    // the bound, not invalid.
+    let mut small = Budget {
         bytes: 1 << 20,
-        rows: 2,
+        rows: 1000,
+        memory: 64,
     };
-    let result = validate(&scip(), &bytes, Writer::Driver, &mut texts(), &mut rows);
-    assert!(matches!(result, Err(Failure::Limit("extension rows"))));
-    // A budget is shared: what one sidecar used, the next cannot.
-    let mut shared = budget();
-    validate(&scip(), &bytes, Writer::Driver, &mut texts(), &mut shared).unwrap();
-    assert_eq!(shared.bytes, (1 << 20) - bytes.len() as u64);
-    assert_eq!(shared.rows, 997);
+    let result = validate(&scip(), b"{{{{", Writer::Driver, &mut texts(), &mut small);
+    assert!(matches!(result, Err(Failure::Limit("extension memory"))));
+}
+
+/// One budget covers a run's parts together (B2): two parts that each fit alone do not fit
+/// together, whether the second is a validated resident part or a cache hit, and a refused
+/// part charges nothing.
+#[test]
+fn parts_that_fit_alone_can_exceed_the_shared_budget() {
+    let bytes = serde_json::to_vec(&sidecar()).unwrap();
+    let one = charge_of(&bytes);
+    let mut shared = Budget {
+        bytes: 2 * one.bytes - 1,
+        rows: 1000,
+        memory: 1 << 30,
+    };
+    let first = validate_driver(&scip(), bytes.clone(), &mut texts(), &mut shared).unwrap();
+    assert_eq!(first.bytes(), &bytes[..]);
+    // The validated part keeps its bytes and records charged, and returns its live memory.
+    assert_eq!(shared.bytes, one.bytes - 1);
+    assert_eq!(shared.rows, 1000 - one.rows);
+    assert_eq!(shared.memory, 1 << 30);
+    let left = shared;
+    // A second resident part of the same size fits a fresh budget, but not what is left.
+    validate_driver(&scip(), bytes.clone(), &mut texts(), &mut budget()).unwrap();
+    assert!(matches!(
+        validate_driver(&scip(), bytes.clone(), &mut texts(), &mut shared),
+        Err(Failure::Limit("extension bytes"))
+    ));
+    assert_eq!(shared, left);
+    // So does a cache hit's stored entries, charged before they are decoded.
+    assert!(budget().charge(&bytes).is_ok());
+    assert!(matches!(
+        shared.charge(&bytes),
+        Err(Failure::Limit("extension bytes"))
+    ));
+    assert_eq!(shared, left);
+}
+
+/// SCIP ranges and the sidecar's share one position rule (#652): a CRLF line's content ends
+/// before its CR, so a range that ends on the CR is outside its document.
+#[test]
+fn a_range_ending_on_a_crlf_lines_cr_is_outside_its_document() {
+    let text = "fn a() {}\r\nfn b() {}\r\n";
+    let mut document = scip::types::Document::new();
+    document.relative_path = "a.rs".to_owned();
+    let mut index = scip::types::Index::new();
+    index.documents = vec![document];
+    let scip = index.write_to_bytes().unwrap();
+    let check = |end: i32| {
+        let value = json!({"v": 1, "documents": [{"path": "a.rs", "sha256": sha(text),
+            "status": "complete", "uses": [], "generated": [], "members": [],
+            "triggers": [{"kind": "fnLike", "range": [0, 0, end], "macro": null,
+                "annotated": null, "expansion": "complete", "descended": 0, "uses": 0,
+                "generated": 0, "members": 0, "unresolvedLocal": 0,
+                "unrepresentedCalls": 0}]}]});
+        validate(
+            &scip,
+            &serde_json::to_vec(&value).unwrap(),
+            Writer::Driver,
+            &mut Texts(BTreeMap::from([("a.rs", text)])),
+            &mut budget(),
+        )
+    };
+    check(9).unwrap();
+    assert!(
+        matches!(check(10), Err(Failure::Invalid(detail)) if detail == "range outside its document")
+    );
 }
 
 #[test]

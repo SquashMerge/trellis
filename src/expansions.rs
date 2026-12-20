@@ -253,40 +253,155 @@ pub trait Documents {
     fn wanted(&mut self, _path: &str) -> anyhow::Result<bool> {
         Ok(true)
     }
+    /// The producer's SCIP position encoding (1 UTF-8, 2 UTF-16, 3 UTF-32), which the
+    /// sidecar's ranges use as the artifact's do. rust-analyzer's is UTF-8.
+    fn position_encoding(&self) -> u8 {
+        1
+    }
 }
 
-/// What a batch may still read: its sidecars' bytes and records together, the delta base's
-/// re-decoded entries included (B2).
-#[derive(Clone, Copy, Debug)]
+/// What a run, or one batch's admission, may still read of its expansion sidecars together
+/// (B2): their bytes (the extension bound), their records (the staged-row bound) and the live
+/// memory their decoded form holds (the batch live budget, `unit_expansion_bytes`), the
+/// delta base's re-decoded entries included. Every charge is made from the bytes before they
+/// are decoded, so decoding never holds more than was charged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Budget {
     pub bytes: u64,
     pub rows: u64,
+    pub memory: u64,
+}
+
+/// What the decoded form of one JSON object or array holds besides its strings: the largest
+/// record a sidecar decodes into, and a vector's header.
+const OBJECT_LIVE_BYTES: u64 = {
+    let sizes = [
+        std::mem::size_of::<Entry>(),
+        std::mem::size_of::<Trigger>(),
+        std::mem::size_of::<Use>(),
+        std::mem::size_of::<Generated>(),
+        std::mem::size_of::<Member>(),
+    ];
+    let mut max = 0;
+    let mut at = 0;
+    while at < sizes.len() {
+        if sizes[at] > max {
+            max = sizes[at];
+        }
+        at += 1;
+    }
+    max as u64
+};
+const ARRAY_LIVE_BYTES: u64 = std::mem::size_of::<Vec<u8>>() as u64;
+
+/// The charge of a sidecar's bytes: its records (every JSON object outside a string, an upper
+/// bound on the entries and records it decodes into) and the live bytes its decoded form can
+/// hold (each object and array at its largest decoded size, and its strings, which decode to at
+/// most their own bytes, twice over for the decoder's buffer).
+pub fn charge_of(bytes: &[u8]) -> Budget {
+    let (mut objects, mut arrays, mut in_string, mut escaped) = (0u64, 0u64, false, false);
+    for &byte in bytes {
+        if in_string {
+            match (escaped, byte) {
+                (true, _) => escaped = false,
+                (false, b'\\') => escaped = true,
+                (false, b'"') => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => objects += 1,
+            b'[' => arrays += 1,
+            _ => {}
+        }
+    }
+    Budget {
+        bytes: bytes.len() as u64,
+        rows: objects,
+        memory: objects
+            .saturating_mul(OBJECT_LIVE_BYTES)
+            .saturating_add(arrays.saturating_mul(ARRAY_LIVE_BYTES))
+            .saturating_add((bytes.len() as u64).saturating_mul(2)),
+    }
 }
 
 impl Budget {
-    /// A batch's budget under `limits`.
+    /// A budget under `limits`.
     pub fn of(limits: &crate::semantic_batch::BatchLimits) -> Self {
         Self {
             bytes: limits.extension_bytes,
             rows: limits.staged_rows,
+            memory: limits.unit_expansion_bytes,
         }
     }
 
-    fn charge_bytes(&mut self, bytes: u64) -> Result<(), Failure> {
-        self.bytes = self
+    /// Charge `bytes` of a sidecar, before they are decoded, and return the charge; nothing is
+    /// charged when any bound would be exceeded.
+    pub fn charge(&mut self, bytes: &[u8]) -> Result<Budget, Failure> {
+        let charge = charge_of(bytes);
+        let bytes = self
             .bytes
-            .checked_sub(bytes)
+            .checked_sub(charge.bytes)
             .ok_or(Failure::Limit("extension bytes"))?;
-        Ok(())
+        let rows = self
+            .rows
+            .checked_sub(charge.rows)
+            .ok_or(Failure::Limit("extension rows"))?;
+        let memory = self
+            .memory
+            .checked_sub(charge.memory)
+            .ok_or(Failure::Limit("extension memory"))?;
+        *self = Budget {
+            bytes,
+            rows,
+            memory,
+        };
+        Ok(charge)
     }
 
-    fn charge_rows(&mut self, rows: u64) -> Result<(), Failure> {
-        self.rows = self
-            .rows
-            .checked_sub(rows)
-            .ok_or(Failure::Limit("extension rows"))?;
-        Ok(())
+    /// Return the live memory of a decoded sidecar that is no longer held; its bytes and
+    /// records stay charged.
+    pub fn release(&mut self, charge: Budget) {
+        self.memory = self.memory.saturating_add(charge.memory);
     }
+}
+
+/// A driver's sidecar that passed [`validate`] against the artifact it pairs with: the one
+/// proof batch writing accepts that a part's entries are `resident` (B1a, B2). Only the
+/// validator makes one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidatedSidecar {
+    bytes: Vec<u8>,
+}
+
+impl ValidatedSidecar {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// A unit test's stand-in for a sidecar the validator accepted.
+    #[cfg(test)]
+    pub(crate) fn assume_validated(bytes: Vec<u8>) -> Self {
+        Self { bytes }
+    }
+}
+
+/// Validate a driver's sidecar (B2, point 1) and keep its bytes as the proof of a resident
+/// part. The decoded form is released; the bytes stay charged.
+pub fn validate_driver(
+    scip: &[u8],
+    sidecar: Vec<u8>,
+    documents: &mut dyn Documents,
+    budget: &mut Budget,
+) -> Result<ValidatedSidecar, Failure> {
+    let mut trial = *budget;
+    let charge = charge_of(&sidecar);
+    validate(scip, &sidecar, Writer::Driver, documents, &mut trial)?;
+    trial.release(charge);
+    *budget = trial;
+    Ok(ValidatedSidecar { bytes: sidecar })
 }
 
 /// The longest document path an artifact may name, and the most documents, as batch writing
@@ -385,7 +500,7 @@ pub fn validate(
     documents: &mut dyn Documents,
     budget: &mut Budget,
 ) -> Result<Sidecar, Failure> {
-    budget.charge_bytes(sidecar.len() as u64)?;
+    budget.charge(sidecar)?;
     let parsed: Sidecar = serde_json::from_slice(sidecar).map_err(|_| invalid("closed format"))?;
     if parsed.v != FORMAT {
         return Err(invalid("format version"));
@@ -402,7 +517,6 @@ pub fn validate(
         if !seen.insert(path.as_str()) {
             return Err(invalid("duplicate document"));
         }
-        budget.charge_rows(entry.rows())?;
         check_entry(entry, wire, writer, documents)?;
     }
     Ok(parsed)
@@ -447,15 +561,16 @@ fn check_entry(
         return Ok(());
     }
     let text = documents.text(path).map_err(Failure::Fault)?;
-    let lines: Vec<&[u8]> = text.split(|byte| *byte == b'\n').collect();
+    let text = std::str::from_utf8(&text).map_err(|_| invalid("document text"))?;
+    let offsets = Offsets::of(entry, text, documents.position_encoding())?;
     // Triggers: valid ranges, in the driver's order, which rules out a repeated one.
     let mut triggers = Vec::with_capacity(entry.triggers.len());
     for trigger in &entry.triggers {
-        let range = position(&trigger.range, &lines)?;
+        let range = offsets.span(&trigger.range)?;
         match (trigger.kind, &trigger.annotated) {
             (TriggerKind::FnLike, Some(_)) => return Err(invalid("annotated fn-like trigger")),
             (_, Some(annotated)) => {
-                position(annotated, &lines)?;
+                offsets.span(annotated)?;
             }
             _ => {}
         }
@@ -502,7 +617,7 @@ fn check_entry(
                 return Err(invalid("use origin"));
             }
             let at = trigger_of(annotation.trigger)?;
-            let range = position(&annotation.range, &lines)?;
+            let range = offsets.span(&annotation.range)?;
             let outer = triggers[at].0;
             if range.0 < outer.0 || range.1 > outer.1 {
                 return Err(invalid("use outside its trigger"));
@@ -557,35 +672,58 @@ fn check_symbol(symbol: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-/// A range's start and end, as (line, column) in UTF-8 code units.
-type Span = ((u32, u32), (u32, u32));
+/// A range's start and end, as byte offsets into its document.
+type Span = (usize, usize);
 
-/// A SCIP range in `lines`: three or four non-negative components, nonempty, each end inside
-/// its line and on a scalar boundary (#652 and the position rules).
-fn position(range: &[i32], lines: &[&[u8]]) -> Result<Span, Failure> {
-    let values: Vec<u32> = range
-        .iter()
-        .map(|value| u32::try_from(*value))
-        .collect::<Result<_, _>>()
-        .map_err(|_| invalid("range components"))?;
-    let (start, end) = match values[..] {
-        [line, start, end] => ((line, start), (line, end)),
-        [start_line, start, end_line, end] => ((start_line, start), (end_line, end)),
-        _ => return Err(invalid("range components")),
-    };
-    if start >= end {
-        return Err(invalid("empty range"));
+/// A range's two endpoints, as `(line, character)`: three or four non-negative components.
+fn endpoints(range: &[i32]) -> Result<[(i32, i32); 2], Failure> {
+    if range.iter().any(|value| *value < 0) {
+        return Err(invalid("range components"));
     }
-    for (line, column) in [start, end] {
-        let text = lines
-            .get(line as usize)
-            .ok_or_else(|| invalid("range outside its document"))?;
-        let column = column as usize;
-        if column > text.len() || (column < text.len() && text[column] & 0xC0 == 0x80) {
-            return Err(invalid("range outside its document"));
+    match range[..] {
+        [line, start, end] => Ok([(line, start), (line, end)]),
+        [start_line, start, end_line, end] => Ok([(start_line, start), (end_line, end)]),
+        _ => Err(invalid("range components")),
+    }
+}
+
+/// Every range endpoint of one entry, converted once to a byte offset by the rule SCIP ranges
+/// are admitted by (`scip_raw::source_byte_offsets`, #652): a line's content excludes its line
+/// ending, CRLF included, and a position must fall on a scalar boundary inside its line.
+struct Offsets(std::collections::BTreeMap<(i32, i32), usize>);
+
+impl Offsets {
+    fn of(entry: &Entry, text: &str, encoding: u8) -> Result<Self, Failure> {
+        let mut positions = Vec::new();
+        let ranges = entry
+            .triggers
+            .iter()
+            .flat_map(|trigger| std::iter::once(&trigger.range).chain(&trigger.annotated))
+            .chain(entry.uses.iter().map(|annotation| &annotation.range));
+        for range in ranges {
+            positions.extend(endpoints(range)?);
         }
+        let never = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        crate::scip_raw::source_byte_offsets(text, encoding, &mut positions, &never)
+            .map(Self)
+            .map_err(|_| invalid("range outside its document"))
     }
-    Ok((start, end))
+
+    /// `range` as a nonempty byte span.
+    fn span(&self, range: &[i32]) -> Result<Span, Failure> {
+        let [start, end] = endpoints(range)?;
+        let offset = |at| {
+            self.0
+                .get(&at)
+                .copied()
+                .ok_or_else(|| invalid("range outside its document"))
+        };
+        let span = (offset(start)?, offset(end)?);
+        if span.0 >= span.1 {
+            return Err(invalid("empty range"));
+        }
+        Ok(span)
+    }
 }
 
 /// An occurrence's primary range values, as SCIP encodes them.

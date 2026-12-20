@@ -594,6 +594,7 @@ impl PickupOwner {
                         snapshot: false,
                         delta: None,
                         nested: None,
+                        expansions: None,
                     },
                 );
                 Ok((revision, Step::Write(written)))

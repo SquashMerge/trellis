@@ -568,6 +568,7 @@ impl Passes<'_> {
             native,
             source_set_id: &self.descriptor.source_set.id,
             revision_id: &self.descriptor.source_revision,
+            encoding: self.descriptor.producer.position_encoding,
         };
         let mut budget = self.expansions.get();
         let result = crate::expansions::validate(
@@ -577,9 +578,14 @@ impl Passes<'_> {
             &mut documents,
             &mut budget,
         );
-        self.expansions.set(budget);
         match result {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                // The decoded sidecar is dropped here: its live memory is returned, while its
+                // bytes and records stay charged to the batch.
+                budget.release(crate::expansions::charge_of(sidecar));
+                self.expansions.set(budget);
+                Ok(())
+            }
             Err(crate::expansions::Failure::Invalid(detail)) => {
                 Err(ScipCaptureError::InvalidArtifact(format!("expansions: {detail}")).into())
             }
@@ -883,6 +889,7 @@ struct StagedTexts<'c, 's, 'n> {
     native: &'n mut dyn NativeSource,
     source_set_id: &'s str,
     revision_id: &'s str,
+    encoding: u8,
 }
 
 impl StagedTexts<'_, '_, '_> {
@@ -916,6 +923,10 @@ impl crate::expansions::Documents for StagedTexts<'_, '_, '_> {
             return Err(admission("captured source length").into());
         }
         Ok(bytes)
+    }
+
+    fn position_encoding(&self) -> u8 {
+        self.encoding
     }
 
     fn wanted(&mut self, path: &str) -> Result<bool> {

@@ -60,7 +60,8 @@
 //! length and SHA-256. The sidecar has one record-free `complete` entry per document of the
 //! output, with the SHA-256 of its worktree text, unless the `expansions` key names a file to
 //! copy instead. `badExpansions` breaks it: `missing` writes none, `echo` echoes a wrong hash,
-//! `entry` drops the last document's entry, `hash` gives the first entry a wrong text hash.
+//! `noEcho` sends no echo, `entry` drops the last document's entry, `hash` gives the first entry
+//! a wrong text hash.
 //!
 //! As the native drivers do, it keeps the revision of its last emission and answers a `delta`
 //! from any other revision `stateMismatch`, and it asks for a new server (`reload`) when a path
@@ -513,7 +514,9 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
             } else {
                 sha256_hex(&bytes)
             };
-            reply["expansions"] = json!({"bytes": bytes.len(), "sha256": sha});
+            if bad != "noEcho" {
+                reply["expansions"] = json!({"bytes": bytes.len(), "sha256": sha});
+            }
         };
         if let Some(marker) = mode["reloadOnce"].as_str()
             && rust

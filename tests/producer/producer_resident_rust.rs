@@ -798,3 +798,8 @@ fn a_sidecar_without_an_entry_for_each_document_falls_back_once() {
 fn a_sidecar_for_another_text_falls_back_once() {
     a_refused_sidecar_falls_back_once("hash", "document hash");
 }
+
+#[test]
+fn a_done_reply_without_its_echo_falls_back_once() {
+    a_refused_sidecar_falls_back_once("noEcho", "no echo");
+}

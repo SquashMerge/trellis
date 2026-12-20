@@ -469,6 +469,9 @@ struct Run<'a> {
     /// Each nested root's build scripts its last resident session ran without recording their
     /// output, by root directory (#1651).
     nested_build_scripts: std::collections::BTreeMap<String, resident_use::BuildScriptScan>,
+    /// What the run's expansion sidecars may still take, all parts together (#1690 B2): each
+    /// part is charged before it is kept.
+    expansions: crate::expansions::Budget,
 }
 
 /// What a producer phase handed to batch writing.
@@ -482,6 +485,9 @@ struct Produced {
     delta: Option<batch::DeltaSpec>,
     /// The nested roots' output, appended to the artifact (#1636).
     nested: Option<nested_run::NestedOutput>,
+    /// The producer's own artifact's validated sidecar, when a resident protocol-2 use handed
+    /// one off (#1690 B1a): the only proof that its entries are `resident`.
+    expansions: Option<crate::expansions::ValidatedSidecar>,
 }
 
 /// How a resident attempt ended.
@@ -1050,6 +1056,7 @@ impl Run<'_> {
             driver: None,
             delta,
             nested: None,
+            expansions: None,
         };
         if let Err(error) = self.attach_nested(&mut produced, None) {
             return Ok(self.finish_from_error(&error, produced.diagnostics.as_ref()));
@@ -1755,15 +1762,13 @@ impl Run<'_> {
             let emitted = batch::scan_artifact(&bytes)?.documents;
             resident_use::check_documents(documents.as_deref(), &emitted, &synced.manifest)?;
             if driver.writes_expansions() {
-                let mut budget =
-                    crate::expansions::Budget::of(&crate::semantic_batch::BatchLimits::PRODUCTION);
                 sidecar = Some(resident_use::check_expansions(
                     &server,
                     &use_id,
                     expansions.as_ref(),
                     &bytes,
                     documents.as_deref(),
-                    &mut budget,
+                    &mut self.expansions,
                 )?);
             }
         }
@@ -1777,10 +1782,6 @@ impl Run<'_> {
         private_dir(&staging)?;
         resident_fault("TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_STAGED")?;
         fs::rename(&artifact, staging.join("index.scip")).context("resident: move artifact")?;
-        if let Some(bytes) = &sidecar {
-            batch::write_new(&staging.join(batch::EXPANSIONS_FILE), bytes)
-                .context("resident: write the expansion sidecar")?;
-        }
         fs::rename(&staging, self.dir.join("out")).context("resident: move artifact")?;
         resident_fault("TRELLIS_TEST_PRODUCER_FAIL_RESIDENT_HANDED_OFF")?;
         let note = resident_use::note(&reply, &mode);
@@ -1792,6 +1793,7 @@ impl Run<'_> {
             driver: Some(driver.clone()),
             delta,
             nested: None,
+            expansions: sidecar,
         })))
     }
 
@@ -1981,6 +1983,7 @@ impl Run<'_> {
                     snapshot: frozen,
                     delta,
                     nested: produced.nested.as_ref().map(|nested| &nested.part),
+                    expansions: produced.expansions.as_ref(),
                 },
             )
         });
@@ -2349,6 +2352,11 @@ impl ProducerOwner {
             },
             nested: None,
             nested_build_scripts: Default::default(),
+            expansions: crate::expansions::Budget::of(
+                &ctx.store
+                    .batch_limits()
+                    .unwrap_or(crate::semantic_batch::BatchLimits::PRODUCTION),
+            ),
         };
         let finish = match run.execute() {
             Ok(finish) => finish,
