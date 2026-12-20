@@ -4491,6 +4491,16 @@ pub(crate) mod producer_reference_tests {
             Self::publish(false, filler)
         }
 
+        /// The split fixture with `filler` appended to the source document (#1788).
+        pub(crate) fn split_with_source_suffix(filler: &str) -> Self {
+            Self::publish(true, filler)
+        }
+
+        /// The source document's text as written.
+        pub(crate) fn source_text(&self) -> String {
+            fs::read_to_string(self._root.path().join(PATH)).unwrap()
+        }
+
         fn publish(split: bool, filler: &str) -> Self {
             let state = tempfile::tempdir().unwrap();
             let root = tempfile::tempdir().unwrap();
@@ -4499,7 +4509,7 @@ pub(crate) mod producer_reference_tests {
             if split {
                 fs::write(
                     physical.join(PATH),
-                    format!("{TEXT}use std::fmt;\nuse missing::Something;\n"),
+                    format!("{TEXT}use std::fmt;\nuse missing::Something;\n{filler}"),
                 )
                 .unwrap();
                 fs::write(

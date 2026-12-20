@@ -77,6 +77,8 @@ or a run of whole tokens, so it starts at a token.
     hold a call, even with no `(` in its token tree (`relay! { target }`).
   - **Names and references:** every string literal in it could hold any name. Its other text
     is matched by name.
+
+  *Amended by [#1788: literal-inert local macros and qualified ecosystem macros](1788-inert-macro-literals.md): a same-document `macro_rules!` that cannot turn a literal into code, and `tokio`, `futures`, `tracing`, `log` and `anyhow` macros qualified by their crate, keep literals as literals; a keyword before `!` is the operator; `macro_use` outside an attribute is an identifier; a document where a macro could generate a binding proves nothing; and a `mod` a macro could emit holds any name.*
 - **The built-in `include!`** (proved as above, with `std` or `core` as its crates) compiles
   another file's text in place. Its literal is a path, so the name test cannot see what it
   brings in.
