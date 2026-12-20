@@ -3118,9 +3118,10 @@ mod tests {
     /// rust-analyzer emits nothing for the implicit capture in `format_args!("{Present}")`,
     /// so settlement seals a literal that still holds a reference. It emits nothing for the
     /// unresolved `Present` in `keep!(Present)` either; in this capture the invocation's
-    /// unrecovered `keep` name blocks that seal, so the test stores one, as a settlement
-    /// that recovered the name would, or an index published before #1793. Both regions stay
-    /// uncovered for both reference reads, and the row recovered from
+    /// unrecovered `keep` name blocks that seal. The test then stores a seal for every
+    /// reference gap of the document, as a settlement that recovered every name would, or an
+    /// index published before #1793. Both regions, and the document, stay uncovered for the
+    /// range, directional and file-level reads, and the row recovered from
     /// `keep!(crate::provider::Present)` is still returned.
     #[cfg(feature = "test-support")]
     #[test]
@@ -3227,40 +3228,70 @@ mod tests {
         uncovered(fixture.pin, "published");
         // The read, not the publication, withholds the credit, so any stored seal row, one
         // published before #1793 or one a delta carried forward, discharges nothing either.
-        let (unresolved, capture) = (span(UNRESOLVED), span(CAPTURE));
+        // Seal every reference gap of the document, so only the Rust guard in each read can
+        // keep it uncovered: with credit, all three reads would count nothing.
+        let capture = span(CAPTURE);
         fixture.edit(&format!(
             "INSERT INTO semantic_reference_regions
-             SELECT payload_id,{0},{1},json_set(body,'$.range.start',{0},'$.range.end',{1})
-             FROM semantic_reference_regions WHERE start_byte={2} AND end_byte={3}",
-            unresolved.start, unresolved.end, capture.start, capture.end,
+             SELECT r.payload_id,g.start_byte,g.end_byte,
+                 json_set(r.body,'$.range.start',g.start_byte,'$.range.end',g.end_byte)
+             FROM native_version_capability_gaps g
+             JOIN document_versions v ON v.vid=g.vid AND v.path='src/lib.rs'
+             JOIN semantic_reference_regions r ON r.start_byte={} AND r.end_byte={}
+             WHERE g.kind='reference' AND NOT EXISTS (
+                 SELECT 1 FROM semantic_reference_regions e
+                 WHERE e.payload_id=r.payload_id AND e.start_byte=g.start_byte
+                     AND e.end_byte=g.end_byte)",
+            capture.start, capture.end,
         ));
+        let db = Connection::open(fixture.store.index_db_path_for_tests()).unwrap();
+        let unsealed: i64 = db
+            .query_row(
+                "SELECT count(*) FROM native_version_capability_gaps g
+                 JOIN document_versions v ON v.vid=g.vid AND v.path='src/lib.rs'
+                 WHERE g.kind='reference' AND NOT EXISTS (
+                     SELECT 1 FROM semantic_reference_regions r
+                     WHERE r.start_byte=g.start_byte AND r.end_byte=g.end_byte)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unsealed, 0, "every reference gap is sealed");
         assert!(sealed(fixture.pin, UNRESOLVED));
-        uncovered(fixture.pin, "stored");
+        uncovered(fixture.pin, "every gap sealed");
 
         // The withdrawal is Rust's alone: relabelled as another language, the same document's
-        // seals still discharge their regions.
+        // seals discharge every region, for the range and the file-level reads alike.
         fixture.edit(
             "UPDATE revision_documents SET language='python' WHERE path='src/lib.rs';
              UPDATE semantic_coverage SET language='python' WHERE path='src/lib.rs';
              UPDATE semantic_producer_languages SET language='python' WHERE language='rust';",
         );
-        let mut module = fixture.module.clone();
-        module.document = std::sync::Arc::new(crate::native_records::DocumentKey {
+        let python = crate::native_records::DocumentKey {
             language: "python".into(),
-            ..(*module.document).clone()
-        });
-        for range in [unresolved, capture] {
+            ..(*fixture.module.document).clone()
+        };
+        let mut module = fixture.module.clone();
+        module.document = std::sync::Arc::new(python.clone());
+        for needle in [UNRESOLVED, CAPTURE] {
             let within = fixture.relation(
                 fixture.pin,
                 Callees,
                 &[&module],
                 &McpReferenceScope {
-                    range: Some(&range),
+                    range: Some(&span(needle)),
                     ..Default::default()
                 },
             );
-            assert_eq!(within.unmeasured.documents, 0, "{range:?}");
+            assert_eq!(within.unmeasured.documents, 0, "{needle}");
         }
+        let gaps = fixture
+            .store
+            .evidence_response()
+            .unwrap()
+            .architecture_reference_gaps(fixture.pin, &[python], &mut || Ok(()))
+            .unwrap();
+        assert_eq!(gaps.documents, 0);
     }
 
     #[cfg(feature = "test-support")]
