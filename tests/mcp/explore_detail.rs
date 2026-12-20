@@ -178,7 +178,8 @@ async fn explore_reference_only_sections_keep_page_local_proof_in_both_modes() {
                 crate::page_completeness::section_cursor(page),
                 json!({"offset":0,"total":1,"nextOffset":null})
             );
-            assert_eq!(page["meta"]["referenceCoverage"]["gapDocuments"], 0);
+            // The reference sits in a Rust gap, which earns no reference credit (#1793).
+            assert_eq!(page["meta"]["referenceCoverage"]["gapDocuments"], 1);
             let proofs = page["meta"]["referenceProvenance"].as_array().unwrap();
             assert_eq!(proofs.len(), 1);
             assert_eq!(references[0]["provenanceId"], proofs[0]["id"]);

@@ -4,9 +4,12 @@
 use super::*;
 use crate::store::mcp_read::explore_semantic_tests::{PRODUCER, PublishedFixture};
 
+/// #1793: settlement seals the fixture's zero-use Rust macro definition region, but a Rust
+/// seal earns no reference credit, so the graph's reference coverage is the native one, and
+/// its call completeness and references are unchanged.
 #[test]
 #[cfg(feature = "test-support")]
-fn a_covered_zero_use_region_changes_only_reference_coverage() {
+fn a_sealed_rust_zero_use_region_earns_no_reference_coverage() {
     use crate::graph_query::GraphDirection::Callers;
     use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
 
@@ -15,7 +18,7 @@ fn a_covered_zero_use_region_changes_only_reference_coverage() {
     let absent = fixture.endpoint("absent");
     let subjects = [&absent, &expr];
     let calls = json!({"gapDocuments":1,"status":"partial","boundSites":0,"unprovenSites":0});
-    for (pin, uncovered) in [(fixture.native_pin, 1), (fixture.pin, 0)] {
+    for (pin, uncovered) in [(fixture.native_pin, 1), (fixture.pin, 1)] {
         let relation = fixture.relation(pin, Callers, &subjects, &Default::default());
         let page = with_references(
             "trellis_call_graph",

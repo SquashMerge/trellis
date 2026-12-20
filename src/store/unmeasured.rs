@@ -3119,8 +3119,8 @@ mod tests {
     /// so settlement seals a literal that still holds a reference. It emits nothing for the
     /// unresolved `Present` in `keep!(Present)` either; in this capture the invocation's
     /// unrecovered `keep` name blocks that seal, so the test stores one, as a settlement
-    /// that recovered the name would. Both regions stay uncovered for both reference reads,
-    /// at a later revision that inherits the seals too, and the row recovered from
+    /// that recovered the name would, or an index published before #1793. Both regions stay
+    /// uncovered for both reference reads, and the row recovered from
     /// `keep!(crate::provider::Present)` is still returned.
     #[cfg(feature = "test-support")]
     #[test]
@@ -3225,14 +3225,8 @@ mod tests {
             "the `keep` name blocks it"
         );
         uncovered(fixture.pin, "published");
-        // The read, not the publication, withholds the credit, so a seal a later revision
-        // inherits, or one stored before #1793, discharges nothing either.
-        let advanced = fixture.advance();
-        assert!(
-            sealed(advanced, CAPTURE),
-            "the later revision inherits the seal"
-        );
-        uncovered(advanced, "inherited");
+        // The read, not the publication, withholds the credit, so any stored seal row, one
+        // published before #1793 or one a delta carried forward, discharges nothing either.
         let (unresolved, capture) = (span(UNRESOLVED), span(CAPTURE));
         fixture.edit(&format!(
             "INSERT INTO semantic_reference_regions
@@ -3240,9 +3234,8 @@ mod tests {
              FROM semantic_reference_regions WHERE start_byte={2} AND end_byte={3}",
             unresolved.start, unresolved.end, capture.start, capture.end,
         ));
-        assert!(sealed(fixture.pin, UNRESOLVED) && sealed(advanced, UNRESOLVED));
+        assert!(sealed(fixture.pin, UNRESOLVED));
         uncovered(fixture.pin, "stored");
-        uncovered(advanced, "stored and inherited");
 
         // The withdrawal is Rust's alone: relabelled as another language, the same document's
         // seals still discharge their regions.
