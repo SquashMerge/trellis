@@ -5,10 +5,19 @@ work gets a reviewed design note first). No product code and no contract text ar
 change. The draft amendment is in [section 11](#11-contract); it is written into
 `docs/amendments/` with the build, after this note is reviewed.
 
-**Revision history.** This revision adds [section 2.6](#26-irrelevance-by-cargo-target-linkage),
-at the coordinator's direction. It proves an unread or unproven input irrelevant to M when no
-Cargo target links both that input's target and M's. Without it, one such input anywhere
-sends every answer back to #1688.
+**Revision history.**
+
+- **This revision** answers Prime's HOLD on §2.6 at `ce5d07e9`, under the owner's ruling of
+  2026-12-19: **sound only**.
+  - Any checked-in `.cargo/config*` falls back.
+  - Producer coverage falls back.
+  - Unknown packages stay relevant, with no blanket exclusion.
+  - The configuration outside the checkout is an express limit.
+  - The note now says plainly that this repository, like any checkout with build-time-fetched
+    vendor directories, keeps #1688's behaviour.
+- **Section 2.6 itself** came in the previous revision, at the coordinator's direction. It
+  proves an unread or unproven input irrelevant to M when no Cargo target links both that
+  input's target and M's.
 
 It also keeps the answers to Prime's two earlier design HOLDs, at `64b8e626` and `29c7e52c`.
 Where a boundary was open, those answers take the simplest sound rule, which is to fall
@@ -358,9 +367,11 @@ Without V, the design is sound for non-compiling code too.
 
 ### 2.6 Irrelevance by Cargo target linkage
 
-Without this proof, any single incomplete input anywhere would send every answer back to
-#1688, so on most Rust checkouts the feature would deliver nothing. This is the simplest
-sound way to rule an input out.
+Without this proof, any single incomplete input anywhere sends every answer back to #1688.
+This section rules an input out only on a pinned, positive proof that it is separated from M
+in the compilation scope. It uses a conservative upper bound on linkage and membership, so
+it helps only where that bound is complete ([below](#where-it-falls-back-plainly)). Elsewhere
+the answer keeps #1688's behaviour.
 
 #### Why linkage is the right test
 
@@ -412,45 +423,85 @@ of collapsing it to one. A document reached through a construct the reader can't
 exactly has an unknown membership. This applies both to M's files and to every incomplete
 input.
 
-#### Unknown packages and edges
+#### Unknown packages and edges stay relevant
 
 Some packages and edges can't be read:
 
 - a retained `Cargo.toml` that didn't parse;
-- a `path` dependency naming a directory with no captured manifest;
-- an inherited entry whose workspace root isn't proved.
+- a `path` dependency naming a directory with no captured manifest, such as a git-ignored
+  `vendor/` that is fetched at build time;
+- an inherited entry whose workspace root isn't proved;
+- a package containing an incomplete input of its own (an unproved `include!`, say).
 
 Each of these is an **unknown package** that links every target. Every target that links an
-unknown package therefore links everything, so in practice one unknown package makes every
-incomplete input relevant. See [question 6](#12-questions-for-the-owner-and-supervisor) for
-the case of packages that can't be built at the pin.
+unknown package therefore links everything. Unknowns are never excluded:
+
+- **A missing file proves nothing.** That a manifest or directory is absent from the
+  snapshot doesn't mean the working checkout can't compile it.
+- **A parse failure proves nothing.** It is no evidence that those sources take no part in
+  another target.
+
+Prime's bridge counterexample is a three-package checkout. A bridge target links both M's
+provider and a helper. The helper defines a macro through an unproved `include!`, and the
+macro introduces an alias of M. The bridge also has a path dependency in a git-ignored
+`vendor/` directory, present during the build and absent from the snapshot. The checkout
+compiles. If the bridge were dropped for its absent vendor manifest, the only common target
+would vanish, and the helper's input would be ruled irrelevant to M when it isn't.
+
+The only way out of "relevant" is **a pinned, positive proof that the input and M are
+separated in the actual compilation scope**. That proof is the complete graph of this
+section, with no unknowns on any path to either side.
 
 #### When the proof gives up
 
-The proof gives up in these cases. The input then stays relevant, N(M) is open, and the answer
-falls back:
+The proof gives up in any of these cases. The input then stays relevant, N(M) is open, and
+the answer falls back:
 
-- the checkout has a `.cargo/config` or `.cargo/config.toml` that may set `[patch]` or
-  `paths`;
-- a file of M, or the incomplete input, has unknown membership, or no target;
-- the graph exceeds its bound ([section 8](#8-bounds)).
+- **Checked-in Cargo configuration.** The checkout has a `.cargo/config` or
+  `.cargo/config.toml` at any depth that sets any key that can add linkage or change what is
+  compiled:
+  - **`rustflags`, of any kind:** `[build] rustflags`, `[target.*] rustflags`,
+    `[target.*] rustdocflags`. Prime's offline fixture links two checkout crates with no
+    declared dependency through `[build] rustflags = ["--extern", …]`.
+  - **Other keys:** `[patch]`, `paths`, `[target.*] linker`, `[target.*.<lib>]` overrides,
+    `[build] rustc`, `rustc-wrapper` or `rustc-workspace-wrapper`, `[source]` replacement,
+    `[unstable]`, and `[env]`.
 
-Cargo configuration outside the checkout, such as a user-level `[patch]` or `paths` in
-`~/.cargo/config.toml`, is not captured and not seen. That is a stated limit, in line with
-"nothing runs `cargo metadata`" (rules.md).
+  Recognising every such key is more work than the gain is worth, so the rule is simpler:
+  **any checked-in `.cargo/config*` at all** gives up. Its effects are not represented in the
+  graph.
+- **Membership.** A file of M, or the incomplete input, has unknown membership, or no target.
+- **Producer coverage.** A selected producer covers any Rust document of the revision. The
+  producer's linkage (its own `cargo metadata` run, environment and fetched sources) isn't
+  captured. So it may connect targets this graph keeps apart, and its sites are part of the
+  relation.
+- **Bounds.** The graph exceeds its bound ([section 8](#8-bounds)).
 
-#### Missing path dependencies
+**What the proof is relative to.** It is a statement about the pinned configuration: the
+retained manifests and the checked-in tree. Configuration outside the checkout can't be read
+at the pin: `RUSTFLAGS` and other `CARGO_*` environment variables, a user-level
+`~/.cargo/config.toml`, and `.cargo/config*` in directories above the checkout. The
+amendment states this as an express limit of the proof. Without it, no checkout could ever
+use the proof.
 
-The strict rule above makes a package with a vendored path dependency that isn't in the
-snapshot, or with a manifest that doesn't parse, link everything. This repository has two: `drivers/pyrefly` and
-`drivers/rust-analyzer` depend on `vendor/…` directories that are fetched at build time and
-aren't captured. A package with a missing path dependency or an unparsable manifest can't be built at the
-pin. So under the owner's "checkout compiles" assumption (the one option V rests on) such
-packages could be left out of the graph, together with their targets' links.
+#### Where it falls back, plainly
 
-Whether to do that is [question 6](#12-questions-for-the-owner-and-supervisor). Without it,
-the drivers' unknown crates connect every target, and this repository falls back for every
-target ([section 9](#9-expected-effect)).
+The proof helps only when the target graph is complete:
+
+- no checked-in Cargo configuration;
+- no producer covering the revision;
+- every path dependency's manifest captured;
+- every manifest parsed;
+- every incomplete input and every file of M in a known target.
+
+**On a checkout with build-time-fetched vendor directories, answers keep #1688's behaviour.**
+That includes this repository: `drivers/pyrefly` and `drivers/rust-analyzer` depend on
+`vendor/…` paths missing from the snapshot. The same goes for a checkout with a selected Rust
+producer, or with any checked-in `.cargo/config*`. Falling back there is preferred to
+reporting completeness from an incomplete linkage graph.
+
+**Owner ruling (2026-12-19): sound only.** No blanket exclusion of unbuildable or unknown
+packages: the earlier question 6 is answered no.
 
 #### Computation
 
@@ -617,20 +668,6 @@ a partial answer.
     kept.
   - **If the deadline cuts it,** the memo isn't kept. The answer fails retryable, and the next
     answer starts again.
-- **Target linkage (section 2.6):**
-  - A macro defined in a crate that doesn't link M, invoked in a third crate that links both
-    and expanding to `::m_crate::Original`: relevant, so an unread definition document falls
-    back.
-  - An input linked to M only through a dev, build, optional, feature-gated or
-    target-specific dependency, a renamed dependency, `workspace = true` inheritance, or a
-    `[patch]` path: relevant.
-  - A path dependency to a directory missing from the snapshot, and a manifest that doesn't
-    parse: an unknown package that links everything, so relevant. Under question 6, if it is
-    answered yes: left out.
-  - A `.cargo/config.toml` with `[patch]` or `paths`: falls back.
-  - An incomplete input, or a file of M, reached by no target or by a construct the reader
-    can't follow: falls back.
-  - A graph past its bound: falls back.
 - **Macro chains:** at most 1,024 definitions, 8 MiB of definition bodies, 16,384 merged
   summary words and the six flags. Each summary is merged into a caller once, as #1762's
   include summaries are. The deadline is checked at each definition and each merge. A chain
@@ -713,24 +750,24 @@ did it find metavariable macro forwarding, `paste!` or `concat_idents!` outside 
 test strings in the root package. The root package's two real includes, `build/*.rs`, are
 captured documents and are proved.
 
-**With the strict section 2.6.** The two driver packages each depend on a `vendor/…` path
-that isn't in the snapshot. Each makes an unknown crate that links everything, so it connects
-the fixture inputs to the root package's targets. **Every root-package target falls back.**
-For targets in the fixture packages, the fixture's own incomplete input keeps them falling
-back anyway.
+**Result under the sound rule.** The two driver packages each depend on a `vendor/…` path
+missing from the snapshot. Each is an unknown package that links everything, so each connects
+the fixture inputs to the root package's targets. **Every answer on this repository falls back
+to #1688.** Two more conditions would block the proof on their own:
 
-**With question 6 answered yes** (packages whose path dependencies are missing from the
-snapshot can't be built at the pin, and are left out). No target that links the root package
-links a fixture package. So the three inputs are irrelevant to every root-package target,
-and targets in the root package (most of the checkout's Rust files) keep their target-scoped
-answers. They still fall
-back for M's own reasons ([section 2.4](#24-when-nm-is-open): about 1 in 120 in the sample)
-and on budgets. Targets in the fixture packages that contain or link one of these inputs
-still fall back.
+- a selected rust-analyzer producer covers this revision;
+- any checked-in `.cargo/config*` (this repository has none).
 
-**What the build measures.** The build measures this fallback rate on this repository and on
-the benchmark corpus before anything else. A vendored path dependency outside the snapshot is
-common, so question 6 decides whether #1789 helps typical checkouts.
+The fixture inputs would be irrelevant to the root package's targets only on a checkout with
+the drivers' vendored sources captured, no producer selected and no checked-in Cargo
+configuration. There, root-package targets would keep their target-scoped answers. They would
+fall back only for M's own reasons ([section 2.4](#24-when-nm-is-open): about 1 in 120 in the
+sample) and on budgets.
+
+**What the build measures.** The build measures the fallback rate on this repository and on
+the benchmark corpus first. Where an answer falls back, it is #1688's answer, unchanged.
+#1789 helps only checkouts whose whole revision has no incomplete alias input, or whose
+target graph is complete.
 
 ## 10. Tests
 
@@ -754,12 +791,16 @@ facade or macro definition it uses is **outside S**. Every fallback case also as
    (`#[derive(Debug)]`, `#[cfg(test)]`) is not a gap for any target.
 5. **Option V, if accepted.** A private field name of M used in a region outside M's subtree
    is not a gap. A control inside the subtree is.
-6. **An unrelated workspace member.** A member with its own unread document, or an
-   `OUT_DIR` include, that no target links together with M's crate is proved irrelevant
+6. **An unrelated workspace member, on a complete graph.** The checkout has every manifest
+   captured and parsed, no checked-in `.cargo/config*`, and no selected producer. A workspace
+   member with its own unread document, or an `OUT_DIR` include, that no target links
+   together with M's crate is proved irrelevant
    ([section 2.6](#26-irrelevance-by-cargo-target-linkage)). M's answer stays target-scoped,
    not #1688's.
-7. **An irrelevant fixture.** A nested fixture workspace with a proc-macro crate, and no path
-   to or from M's package, doesn't block M.
+7. **An irrelevant fixture, on a complete graph.** A nested fixture workspace with a
+   proc-macro crate, and no path to or from M's package, doesn't block M. Controls: the same
+   checkout plus a checked-in `.cargo/config.toml`, or a missing vendored path dependency, or
+   a selected producer. Each falls back.
 
 **Negative cases (stay `partial`, or fall back):**
 
@@ -789,6 +830,26 @@ facade or macro definition it uses is **outside S**. Every fallback case also as
   - `extern crate x as y`.
   - A crate renamed by a dependency key.
   - A metavariable alias (`Original as $n`), which falls back.
+- **Target linkage (section 2.6):**
+  - A macro defined in a crate that doesn't link M, invoked in a third crate that links both
+    and expanding to `::m_crate::Original`: relevant, so an unread definition document falls
+    back.
+  - An input linked to M only through a dev, build, optional, feature-gated or
+    target-specific dependency, a renamed dependency, `workspace = true` inheritance, or a
+    `[patch]` path: relevant.
+  - Prime's `--extern` fixture: two checkout packages with no declared dependency, linked by
+    `[build] rustflags = ["--extern", …]` in a checked-in `.cargo/config.toml`. Any checked-in
+    `.cargo/config*` falls back.
+  - Prime's bridge fixture: a bridge target links M's provider and a helper whose unproved
+    `include!` defines an alias-introducing macro, and the bridge has a path dependency in a
+    git-ignored `vendor/` absent from the snapshot. The bridge stays an unknown package, the
+    input stays relevant, and the answer falls back.
+  - A path dependency to a directory missing from the snapshot, and a manifest that doesn't
+    parse: an unknown package that links everything, so relevant.
+  - A selected producer covering any Rust document of the revision: falls back.
+  - An incomplete input, or a file of M, reached by no target or by a construct the reader
+    can't follow: falls back.
+  - A graph past its bound: falls back.
 - **Macro chains:**
   - `relay!{}` invoked in S, whose body invokes `leaf!{}`, whose body spells
     `$crate::provider::Original`. Both definitions are outside S. The gap is at the
@@ -894,10 +955,18 @@ and at #1684's [Reference coverage](../amendments/mcp-readonly-pilot-contract/16
 > - an input that could hold an alias has no proved pinned bytes, and the Cargo target graph
 >   at the pin doesn't prove it irrelevant to M.
 >
-> An input is irrelevant to M when no target links both a target containing it and a target
-> containing a file of M. The graph's links include implicit same-package linkage, every
-> declared dependency kind, workspace inheritance and patches. An unknown package links
-> everything.
+> An input is irrelevant to M only on a pinned, positive proof of separation: no target links
+> both a target containing it and a target containing a file of M. The graph's links include
+> implicit same-package linkage, every declared dependency kind, workspace inheritance and
+> patches.
+>
+> An unknown package links everything: an unparsable manifest, a missing path dependency, an
+> unproved inheritance root, or an incomplete input of its own. The proof is not used when the
+> checkout has any checked-in `.cargo/config*`, when a selected producer covers any Rust
+> document, or when an input or a file of M has unknown membership.
+>
+> The proof is relative to the pinned configuration. Environment variables, user-level Cargo
+> configuration and configuration above the checkout are an express limit.
 >
 > **Path and occurrence modes.** Where no selected producer covers a document, a name counts
 > only where a native site could hold it: next to `::`, in a `use` or `extern crate`, or inside
@@ -917,8 +986,9 @@ and at #1684's [Reference coverage](../amendments/mcp-readonly-pilot-contract/16
 direction that #1674, #1684 and #1738 set. They can be ratified by the supervisor under the
 owner's amendment-ratification delegation (2026-11-08). Three parts go to the owner, because
 they change what was ruled or what `complete` rests on: section 4, which narrows #1688's
-membership of unknown sites; option V; question 3; and question 6, which leaves packages
-that can't be built out of the target graph.
+membership of unknown sites; option V; and question 3. Section 2.6 follows the owner's
+ruling of 2026-12-19, "sound only": the earlier question 6 is answered no. Its express limit
+on configuration outside the checkout is for the supervisor to confirm under that ruling.
 
 ## 12. Questions for the owner and supervisor
 
@@ -940,14 +1010,7 @@ that can't be built out of the target graph.
    and the 38-document floor stays until #1788 lands.
 5. **#1684's call-list `referenceCoverage`:** apply the attribute-literal, alias-closure and
    macro-chain refinements in the same change? Recommended: yes. They only add gaps.
-6. **Packages that can't be built at the pin.** Should a package whose `path` dependency is
-   missing from the snapshot, or whose manifest doesn't parse, be left out of section 2.6's
-   target graph, on the "checkout compiles" assumption that option V also rests on?
-   - **If not:** each such package is an unknown crate that links everything. On this
-     repository, the two driver packages' vendored `vendor/…` dependencies then send every
-     answer back to #1688, and #1789 delivers nothing here.
-   - **If so:** the root package's targets keep their target-scoped answers
-     ([section 9](#9-expected-effect)).
 
-   Recommended: yes, with the excluded packages named in the `note` when they decide an
-   answer.
+**Ruled:** the earlier question 6 (leaving packages that can't be built out of the target
+graph) was answered no by the owner on 2026-12-19: sound only, with no blanket exclusion of
+unbuildable or unknown packages ([section 2.6](#26-irrelevance-by-cargo-target-linkage)).
