@@ -9,7 +9,22 @@ is written into `docs/amendments/` with the build.
 **Build order** (owner, question 7): #1802 lands first. It carries the include-capable gap
 corrections and the direct leading `..`. Then #1795 lands, after #1790.
 
-**This revision records the owner's rulings.** Question 10 replaces the fail-closed `OUT_DIR`
+**This revision answers Prime's HOLD at `deaf3dae`** (issuecomment-7888654066).
+The answer can rely on the question 10 exception while its one-cause histogram shows
+`literal`, which outranks `unverifiedInclude`. So the disclosure now has its own count,
+`unverifiedIncludes`. It counts every document holding a qualifying include, whatever that
+document's cause, and it drives:
+
+- the `gaps` sample;
+- the note's "Unverified" clause;
+- the warning.
+
+It fits the unchanged 4,608-byte budget ([3.2](#32-bounds)), and P8 adds the mixed case.
+
+Prime also confirmed the C3 carve-out's premise: stable rustc rejects, with E0659, an item-level
+import that would re-bind `include`, `concat` or `env` for the include that brings it in.
+
+**The revision before recorded the owner's rulings.** Question 10 replaces the fail-closed `OUT_DIR`
 rule with an explicit exception, under Prime's conditions (issuecomment-7888108837). It is
 described in [1.5](#15-what-each-gap-document-holds), signal 2.
 
@@ -312,17 +327,23 @@ Signal 6 is read across the whole revision.
      #1788 amends them. There is one carve-out: #1788's C3 makes a document binding-open
      because of an item-level `include!`, and that include doesn't count against **its own**
      identity. Its expansion can't re-resolve its own path or its eagerly expanded arguments
-     without rustc's E0659 ambiguity error. That is the premise #1788's A2 relies on, and the
-     build checks it with a compiled control (P8). Every other binding-open or poisoning
-     trigger in the document still applies. If stable rustc accepts the control, the carve-out
-     is dropped and the shape is `include`;
+     without rustc's E0659 ambiguity error. That is the premise #1788's A2 relies on. Prime
+     confirmed it on stable rustc: an item-level import that would re-bind `include`,
+     `concat` or `env` for that include is rejected with E0659. The build keeps the compiled
+     control as a test (P8). Every other binding-open or poisoning trigger in the document
+     still applies. If a later stable rustc accepts the control, the carve-out is dropped and
+     the shape is `include`;
    - a literal that starts with `/` and whose segments are all plain names (no `.`, no `..`,
      no empty segment);
    - no escapes in the literal.
 
    **Prime's conditions apply:**
-   - **It is unverified.** It is exposed as an include beyond the textual claim, counted and
-     sampled in `gaps`, never as proof that the output was generated.
+   - **It is unverified, and always disclosed.** It is exposed as an include beyond the
+     textual claim, never as proof that the output was generated. The summary's
+     `unverifiedIncludes` counts every document that holds one, **whatever that document's
+     cause**. A document can also be `literal`, say, which wins the one-cause histogram, and
+     the count still shows the include. Each such document is sampled in `gaps`, and the note
+     and the warning name the count.
    - **It adds no bytes to the selected captured documents.** If the destination is among
      them, it is searched there in its own right. If it isn't, the promise excludes it.
    - **It blanks nothing.** The scan of the region is unchanged, and a spelling that the
@@ -563,7 +584,7 @@ The incoming-calls completeness summary (`data.completeness`, and Explore's
 
 ```
 completeness:{status:"complete"|"textual"|"partial", truncated:boolean, boundSites:UInt,
-  unprovenSites:UInt, gapDocuments:UInt,
+  unprovenSites:UInt, gapDocuments:UInt, unverifiedIncludes:UInt,
   gaps:[{path:Path,line:UInt,cause:"unread"|"include"|"bounds"|"unverifiedInclude"}]
     (at most 3, at most 1,024 encoded bytes),
   causes:[{cause:Cause,count:UInt}] (at most 9),
@@ -577,9 +598,17 @@ completeness:{status:"complete"|"textual"|"partial", truncated:boolean, boundSit
 **`causes`** counts the gap documents by cause, most documents first, then by code. The counts
 sum to `gapDocuments`.
 
-**`gaps`** samples, each at its first place, first the blocking documents that have no
-candidate row (`unread`, `include`, `bounds`), then the `unverifiedInclude` documents. It takes
-the first 3 in that order that fit its byte cap ([3.2](#32-bounds)).
+**`unverifiedIncludes`** counts the gap documents that hold a qualifying unverified `OUT_DIR`
+include (signal 2), whatever their cause in `causes`. It is the question 10 disclosure, and it
+is 0 when no answer relies on the exception.
+
+**`gaps`** takes, in this order, the first 3 samples that fit its byte cap
+([3.2](#32-bounds)):
+
+1. the blocking documents with no candidate row (`unread`, `include`, `bounds`), each at its
+   first place;
+2. every document `unverifiedIncludes` counts, at its include, with cause `unverifiedInclude`,
+   whatever its own cause.
 
 - On a `complete` answer it is empty.
 - On a `textual` answer it holds only `unverifiedInclude` samples: the unverified includes
@@ -614,8 +643,8 @@ characters uses its escaped length. Their sum is the total cap.
 
 | Field | Cap | How it is kept |
 |---|---:|---|
-| Fixed fields: `status`, `truncated`, the three counts, `limits` | 256 | By construction: closed values, 16-digit `UInt`s and six fixed limit codes |
-| `causes` | 512 | By construction: at most 9 closed codes with 16-digit counts |
+| Fixed fields: `status`, `truncated`, the four counts (`unverifiedIncludes` included), `limits` | 288 | By construction: closed values, 16-digit `UInt`s and six fixed limit codes; about 269 at worst |
+| `causes` | 480 | By construction: at most 9 closed codes with 16-digit counts; about 403 at worst |
 | `note` | 640 | By construction. The note is fixed text and integers only, with **no interpolated name or path** ([section 5](#5-wording)). A test asserts that the longest combination of clauses fits. |
 | `gaps` | 1,024 | Filled in path order while a sample fits, at most 3 |
 | `gapCandidates` | 2,048 | Filled in path order while a row fits, at most 8 |
@@ -634,8 +663,8 @@ section's `meta.labels`.
 2. `gapCandidates`, in path order, one row per `name`, `alias` or `literal` document. A row is
    added while the list holds fewer than 8 rows and its encoded bytes, the row included, stay
    within 2,048.
-3. `gaps`: first the `unread`, `include` and `bounds` documents, then the `unverifiedInclude`
-   documents, each group in path order. A sample is added while the list holds fewer than 3
+3. `gaps`: first the `unread`, `include` and `bounds` documents, then every document
+   `unverifiedIncludes` counts, each group in path order. A sample is added while the list holds fewer than 3
    samples and its encoded bytes stay within 1,024.
 
 **A document whose candidate row isn't added:**
@@ -646,7 +675,7 @@ section's `meta.labels`.
 
 So `textual` never depends on a candidate the answer didn't show. A sample left out of `gaps`
 changes no status: every sampled cause is either blocking or `unverifiedInclude`, whose count
-`causes` and the note still carry. The document is still
+`unverifiedIncludes` and the note still carry. The document is still
 counted in `causes`. Prime's 72,691-byte case (eight legal 1,510-byte escaped paths) gives no
 candidate row, since one escaped row exceeds 2,048 bytes. Every `literal` document there is
 `bounds`.
@@ -775,7 +804,7 @@ those that don't apply are left out.
 | | `partial`, `unread` | "1 document was not read (see gaps)." |
 | | `partial`, `bounds` | "3 more documents spell the name in macro strings than the summary lists." |
 | | `complete` | today's text |
-| Unverified | `textual`, `unverifiedInclude` > 0 | "1 unverified OUT_DIR include is beyond this claim (see gaps)." |
+| Unverified | `textual`, `unverifiedIncludes` > 0 | "1 unverified OUT_DIR include is beyond this claim (see gaps)." It is driven by `unverifiedIncludes`, never by the cause histogram. |
 | Unseen | `textual`, `macroText` > 0 | "Not seen: names that macros in 26 documents could build." |
 
 On a `partial` answer the Unverified and Unseen clauses are left out; `causes` still counts
@@ -797,8 +826,8 @@ The longest combination, with every count at 16 digits, is about 554 bytes for `
 
 **`limits`** are unchanged and fixed per relation: `aliases`, `functionValues`, `reExports`,
 `dynamicDispatch`, `implicitCalls` and `procMacros`. What a `textual` answer adds to what isn't
-promised (`macroText`), and the unverified includes beyond its claim (`unverifiedInclude`), are
-carried by `causes`.
+promised (`macroText`) is carried by `causes`. The unverified includes beyond its claim are
+carried by `unverifiedIncludes`.
 
 **Labels.**
 
@@ -809,7 +838,7 @@ carried by `causes`.
 
   | Answer | Message |
   |---|---|
-  | `textual` | "Unmeasured source in 26 documents; none spells the name in code." With `unverifiedInclude`, it adds: "; 1 unverified OUT_DIR include is beyond this claim (see gaps)." |
+  | `textual` | "Unmeasured source in 26 documents; none spells the name in code." When `unverifiedIncludes` > 0, it adds: "; 1 unverified OUT_DIR include is beyond this claim (see gaps)." |
   | `partial`, with a blocking document | "Unmeasured source in 3 documents could hold a site of this answer (include 1, name 2); see completeness.gaps and gapCandidates." The two largest blocking causes are named. |
   | `partial`, with only non-blocking gap documents, on a page that doesn't cover the relation | "Unmeasured source in 26 documents; none spells the name in code; this page does not cover the whole relation (see note)." |
 
@@ -912,7 +941,8 @@ ratification, and it changes no output shape.
 > has it. For `textual` it doesn't block, under these conditions:
 >
 > - its destination is unverified, and is exposed as an include beyond the textual claim, not
->   as generated output;
+>   as generated output. `unverifiedIncludes` counts every document that holds one, whatever
+>   its cause, and drives the `gaps` sample, the note and the warning;
 > - a destination among the selected captured documents is searched there, and other bytes
 >   are outside the promise;
 > - it blanks no spelling the ordinary scan keeps;
@@ -935,9 +965,11 @@ ratification, and it changes no output shape.
 >   occurrence, in path order, as `{path, line, cause, region, unverified:true}`. A row is
 >   added while there are fewer than 8 and the list stays within 2,048 encoded bytes. A
 >   `literal` document whose row isn't added is `bounds`.
+> - `unverifiedIncludes` counts the documents holding an `unverifiedInclude` shape, whatever
+>   their cause.
 > - `gaps` samples, each with its `cause`, first the `unread`, `include` and `bounds`
->   documents, then the `unverifiedInclude` ones, each group in path order: at most 3, within
->   1,024 encoded bytes.
+>   documents, then every document `unverifiedIncludes` counts (as `unverifiedInclude`), each
+>   group in path order: at most 3, within 1,024 encoded bytes.
 > - `causes` counts every document, revision-wide blockers included, and the counts sum to
 >   `gapDocuments`.
 > - The note holds fixed text and integers only, at most 640 encoded bytes. Its
@@ -1055,11 +1087,21 @@ says so. Every Rust program in a negative case is one that stable rustc accepts.
     escaped suffix: each is `include`;
   - the answer is never `complete`, with or without other gaps.
 
+  **The mixed case** (Prime, `deaf3dae`). The same document also holds
+  `let _ = helper::relay!("open_store");`. That gives:
+  - `textual`, with a `literal` candidate at the `relay!` line;
+  - `causes` shows `literal:1`, because `literal` wins the histogram;
+  - `unverifiedIncludes` is 1, and `gaps` samples the include as `unverifiedInclude`;
+  - the note's "Unverified" clause and the warning's "beyond this claim" form are present.
+
+  A twin where two documents each hold the include, one of them also `literal`, gives
+  `unverifiedIncludes:2`.
+
   **The C3 carve-out premise** (signal 2). A compiled control checks it. The included output
   holds `use helper::concat;`, or `pub use helper::relay as include;`, so that it would
-  re-resolve the include's own path or argument. The test records that stable rustc rejects it
-  with E0659. If rustc accepts it, the carve-out is dropped and the shape is `include` once
-  #1788 lands.
+  re-resolve the include's own path or argument. Prime confirmed that stable rustc rejects
+  this with E0659. The test keeps the control. If a later rustc accepts it, the carve-out is
+  dropped and the shape is `include` once #1788 lands.
 - **P9. Not promised: built identifiers.** Each of these is `textual`, with `macroText` and the
   "Not seen" clause:
   - `concat_idents!(open_, store)()`;
@@ -1201,7 +1243,8 @@ The owner's question 10 ruling decides the benchmark corpus.
     document binding-open because of its own include, so the include itself isn't proved, and
     its literal is kept as code.
   - **What that needs.** The same C3 carve-out as the `OUT_DIR` shape: an item-level direct
-    include doesn't count against its own identity. That is not yet designed for followed
+    include doesn't count against its own identity. Prime's E0659 finding covers the
+    include's own path and arguments. That is not yet designed for followed
     includes, whose text can bind names for the rest of the document (#1788 N21). It goes with
     #1795's build and its review.
   - **Without it,** after #1788 these two documents are `include` blockers, and the corpus's
