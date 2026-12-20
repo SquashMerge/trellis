@@ -319,7 +319,7 @@ directory or app target, it is the union over M's files.
 | **Crate names** | For a crate root in M: the package name with `-` as `_`, the `[lib] name`, and every dependency key that renames the package in a member manifest. `extern crate self as …` and other keyword-sourced aliases come from the closure ([section 2.2](#22-the-alias-inventory-and-its-closure)). |
 | **Macros** | Every `macro_rules!` and `macro` name defined in M's text, and every `#[proc_macro_derive(Name)]`, `#[proc_macro]` and `#[proc_macro_attribute]` name in M. |
 | **M's opaque text** | Every identifier in M's own uncovered regions, including regions a producer proved. Items that `thread_local!`, `cfg_if!`, `bitflags!`-style or user macros declare there are spelled only there. |
-| **Items placed in M by macros** | For each checkout macro invoked in item position in M (module, impl or trait level): the identifiers in its whole definition chain ([section 2.3](#23-macro-definition-chains)). An untrusted chain opens N(M). |
+| **Items placed in M by macros** | Not narrowed. An item-position invocation in M (module, impl or trait level) of any macro that #1738 and #1788 don't prove, other than `thread_local!`, opens N(M), since narrowing macro invocations by name is deferred ([section 2.3](#23-macro-definition-chains)). |
 | **Included text** | For an `include!` in M that #1738's rules prove: every identifier in the included text, and its own includes, followed the same way. Otherwise, N(M) is open. |
 
 ### 2.2 The alias inventory and its closure
@@ -367,10 +367,11 @@ bytes, or can't be proved:
 - an `include!` that #1738's rules don't prove: a computed path such as `OUT_DIR`, a `..`
   segment, a target outside the checkout or not captured, a target that isn't a selected
   document of the same language and source set, or a spent include budget;
-- an invocation of a checkout proc macro, or of a checkout macro whose chain is untrusted
-  ([section 2.3](#23-macro-definition-chains)), since either could emit a `use … as`. An
-  external macro that emits an alias spelled nowhere in the checkout is
-  [question 3](#12-questions-for-the-owner-and-supervisor).
+- a checkout proc macro, or any checkout macro definition whose own chain is untrusted
+  ([section 2.3](#23-macro-definition-chains)), since either could emit a `use … as` that no
+  text spells. This is judged per definition, not per invocation, so it doesn't depend on how
+  an invocation binds. An external macro that emits an alias spelled nowhere in the checkout
+  is [question 3](#12-questions-for-the-owner-and-supervisor).
 - a hidden alias whose right side is a metavariable (`Original as $n`).
 
 **An incomplete input opens N(M), with no exception.** A Cargo-linkage irrelevance proof is
@@ -407,6 +408,31 @@ So here the fallback probe never narrows by name. Only producer settlement and t
 name-independent rules of section 2.4 reduce the gaps ([section 9](#9-expected-effect)).
 
 ### 2.3 Macro definition chains
+
+**Deferred: narrowing macro invocations by name.** A summary keyed by a macro's name can't
+follow how an invocation binds. trellisbot's counterexample:
+
+- `leaf!` spells `$crate::provider::Original`;
+- a module re-exports it as `exported`;
+- the only searched file imports it as `relay` and invokes `relay!()`, which spells no name
+  of M;
+- an unrelated `macro_rules! relay` elsewhere doesn't cover `leaf`.
+
+So in the fallback, **every invocation of a macro that #1738 and #1788 don't prove counts as
+uncertain, for every target**. In item position in M, such an invocation opens N(M). The
+chain summaries below are not used to narrow invocations. That could change only once an
+invocation's binding is proved to resolve to the summarized definitions, through re-exports
+and renamed imports, and this note specifies no such proof.
+
+The summaries are still used, **per definition**: their aliases and `mod` names feed the
+inventory, and a definition whose own chain is untrusted makes the inventory incomplete
+([section 2.2](#22-the-alias-inventory-and-its-closure)).
+
+**If narrowing is revisited,** its fixtures must include the renamed, re-exported macro above,
+with every definition outside the searched set, and with no unrelated incomplete input that
+would mask the result by opening N(M) anyway.
+
+What follows is the summary as it would be used for narrowing, kept for that revisit.
 
 A macro invocation may reach a spelling only through other macros. For example, `relay!{}`'s
 body invokes `leaf!{}`, and only `leaf!`'s body spells `$crate::provider::Original`. Both
@@ -465,8 +491,7 @@ incomplete. Then the fallback reverts to #1688's rules:
 Apart from those settled gaps and name-independent rules, `gapDocuments`, `unprovenSites` and
 `status` equal #1688's at the same pin, and the `note` says why. N(M) is open when:
 
-- M uses `paste!`, `concat_idents!` or `${concat(…)}`, or a macro it invokes in item position
-  has an untrusted chain.
+- M uses `paste!`, `concat_idents!` or `${concat(…)}`.
 - M has a `#[derive]` that isn't on a closed list of derives that add no nameable item: the
   std derives (`Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash`,
   `Default`), serde `Serialize` and `Deserialize`, clap `Parser`, `Args`, `Subcommand` and
@@ -475,8 +500,8 @@ Apart from those settled gaps and name-independent rules, `gapDocuments`, `unpro
 - M has an attribute macro outside the built-in inert list (`#[cfg]`, `#[test]`, `#[allow]`
   and the rest of the rules.md list), and outside the proved `#[tokio::main]`,
   `#[tokio::test]` and `#[async_trait]`.
-- M invokes, in item position, a macro with no checkout definition other than
-  `thread_local!`.
+- M invokes, in item position, any macro that #1738 and #1788 don't prove, other than
+  `thread_local!` ([section 2.3](#23-macro-definition-chains)).
 - M has an `include!` that #1738's rules don't prove.
 - The inventory has any incomplete input ([section 2.2](#22-the-alias-inventory-and-its-closure)).
 - A budget in [section 8](#8-bounds) is spent.
@@ -574,8 +599,7 @@ probe adds:
 | A path of keywords only (`super::super`, `crate`, `self`, `$crate`) | Always. |
 | `Self` | The region lies in an impl whose header spells a name in N(M), or in a trait of M, or the enclosing impl or trait can't be read from the native declarations. |
 | `.` then a decimal integer, after an identifier, `)`, `]` or `?` | Occurrence mode only, when M declares a tuple struct or tuple variant. |
-| A macro invocation with a checkout definition | Its own text matches by the rules above, or its chain summary ([section 2.3](#23-macro-definition-chains)) holds a name in N(M), or carries a flag that would count here directly: a glob, a keyword-only path, `Self` under the `Self` rule, a tuple-field access in occurrence mode, a kept literal, or a reach to a file of M (or one that can't be resolved). It also counts when the summary is untrusted. This holds **even when every definition in the chain is outside S**: a producer can attribute a site that a body spells to the invocation. |
-| Any other macro that #1738 and #1788 don't prove | Its own text matches, or #1738 or #1788 keeps its literals. |
+| An invocation of any macro that #1738 and #1788 don't prove | Always, for every target. Narrowing by its chain summary is deferred ([section 2.3](#23-macro-definition-chains)): a re-exported or renamed import can bind the invocation to a definition the name-keyed summary doesn't cover. |
 | A built-in inert attribute (the rules.md list: `cfg`, `cfg_attr` predicates, `test`, `allow` and the other lints, `doc`, `inline`, `repr`, `must_use` and the rest; `path` is not on this list) | Never, with two exceptions: `derive(…)` paths match M's derive-macro names, and in occurrence mode a `doc` attribute or doc comment is matched by name, since an intra-doc link may resolve. |
 | `#[path = "…"]` (an attribute item, in whole-text probing or in a token tree) | Its literal resolves, as #1271 resolves it, to a file of M, or can't be resolved. This is a reach test, not a name test. |
 | Any other attribute (derive helpers, attribute macros) | By name anywhere in it, **its string literals included**. `#[serde(with = "crate::codec")]` names a path in a literal. This differs from #1738, which skips attribute literals and calls a derive that reads them the `procMacros` limit. File-level references have no such limit, so they keep the literal. |
@@ -593,7 +617,7 @@ place. Its cause code is unchanged.
 | Glob imports and glob re-exports | No. Any glob counts. |
 | Trait method references through generic bounds (`t.run()` with `T: Tr`) | Yes. The method's name is declared in M when the trait is in M; a concrete impl method in M is declared in M too. |
 | Types inside macros (`vec![Original; 3]`, `PhantomData::<Original>`) | Yes, by name |
-| Sites or items that checkout macro chains produce | Yes while the chain is trusted; otherwise always counted, or N(M) is open |
+| Sites or items that macro invocations produce | No. Every unproved macro invocation counts, and one in item position in M opens N(M); narrowing is deferred (section 2.3). |
 | Derive inputs | They are measured items. Helper attributes match by name, literals included. |
 | Reach sites (`#[path]`, `include!`, Cargo path dependencies) | By their resolved file, never by name |
 | Sites that a proc macro or an out-of-checkout macro hard-codes, with no spelling in the checkout | No. This is the `rustNames` limit ("macros … remain uncertain"); see [question 3](#12-questions-for-the-owner-and-supervisor). |
@@ -818,8 +842,15 @@ whose inventory is complete.
 
 - **Today's literal rule sets a floor** of the 38 documents that hold a string literal in an
   unproved macro. This is #1788's problem, and the reason for the dependency.
-- **In path mode** (no producer), a typical target goes from about 775 to about 22 gap
-  documents after #1788, before fallbacks.
+- **These rows predate deferring macro-invocation narrowing.** They matched names inside
+  unproved macro invocations. With every unproved invocation now uncertain
+  ([section 2.3](#23-macro-definition-chains)), the 91 documents that hold one count for every
+  target. The most common are `thread_local!`, `cfg_if!`-style macros, the local
+  `selected_ensure!` and `tokio::select!`. The after-#1788 medians become about 98 in path
+  mode (p25 92, p75 108, none at 0) and about 340 in occurrence mode. #1788 proving more
+  ecosystem macros, `thread_local!` and `tokio::select!` say, would lower the first figure.
+- **In path mode** (no producer), a typical target goes from about 775 to about 98 gap
+  documents after #1788 with this deferral (about 22 with narrowing), before fallbacks.
 - **In occurrence mode, common field and method names dominate**: `path`, `name`, `kind`,
   `id`, `language`, `key`. Without V, about 60% of the documents remain. With V, a typical
   target keeps about 19.
@@ -913,7 +944,11 @@ facade or macro definition it uses is **outside S**. Every fallback case also as
   - `extern crate x as y`.
   - A crate renamed by a dependency key.
   - A metavariable alias (`Original as $n`), which falls back.
-- **Macro chains:**
+- **Macro chains** (every unproved invocation counts; narrowing is deferred):
+  - trellisbot's case: `leaf!` spells `$crate::provider::Original`, is re-exported as
+    `exported`, and is imported as `relay` in the only searched file, alongside an unrelated
+    `macro_rules! relay` elsewhere. `relay!()` counts. A future narrowing must keep this
+    fixture, with every definition outside S and no unrelated incomplete input masking it.
   - `relay!{}` invoked in S, whose body invokes `leaf!{}`, whose body spells
     `$crate::provider::Original`. Both definitions are outside S. The gap is at the
     invocation.
@@ -1009,8 +1044,7 @@ and at #1684's [Reference coverage](../amendments/mcp-readonly-pilot-contract/16
 > - a name of M;
 > - a glob, or a path of keywords only;
 > - `Self` in an impl or trait of M;
-> - an invocation of a macro whose definition chain spells a name of M, can produce any of
->   the other shapes in this list, or can't be followed;
+> - an invocation of any macro that #1738 and #1788 don't prove;
 > - a reach to a file of M;
 > - where a producer covers the document, a tuple-field access of M's tuple type.
 >
