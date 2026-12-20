@@ -7,7 +7,15 @@ change. The draft amendment is in [section 11](#11-contract); it is written into
 
 **Revision history.**
 
-- **This revision** answers Prime's HOLD on §0 at `ef1a1da7`:
+- **This revision** answers Prime's HOLD on the fallback at `446cd591`:
+  - §11 and the active sections no longer derive M's names from macro chains.
+  - The live definition-body inventory scan is separated from the deferred name and flag
+    projection, and never follows a nested invocation by name.
+  - An unproved `thread_local!` no longer gets an exemption; only #1788 B3's proved identity
+    does.
+  - It also takes trellisbot's deferral of name-based narrowing of macro invocations, at
+    `56f85f96`.
+- **Earlier,** it answered Prime's HOLD on §0 at `ef1a1da7`:
   - Rust phase-1 reference credit is no longer a basis (#1793).
   - R1 becomes complete in-region use accounting, shipped as a versioned driver and reader.
   - R2 is deferred.
@@ -97,8 +105,9 @@ the set can't be bounded or its inputs can't be read.
    could reach M: a name in the target's name set N(M), or one of a few name-free shapes.
 2. **N(M) is closed under every renaming the resolver and the producer follow.**
    - **What it covers:** declared names, module and crate names, macro names, names declared
-     inside M's own opaque text or placed in M by macro chains, and every alias chain, with no
-     edge limit.
+     inside M's own opaque text, and every alias chain, with no edge limit.
+   - **What opens it instead:** an item-position invocation in M of any macro not proved by
+     #1738's or #1788 B3's identity rules.
    - **Where the aliases come from:** an inventory of the whole checkout, independent of M, of
      S and of producer gap credit.
    - **When it gives up:** if N(M) can't be bounded, or an alias-capable input has no proved
@@ -318,8 +327,8 @@ directory or app target, it is the union over M's files.
 | **Unbound modules** | When a file module of M has no proved `mod` binding, its `mod` item may be hidden in an opaque region (`cfg_if! { … mod imp; }`) or in a macro body. Then every identifier after a `mod` token in any uncovered region or macro body of the checkout is added. |
 | **Crate names** | For a crate root in M: the package name with `-` as `_`, the `[lib] name`, and every dependency key that renames the package in a member manifest. `extern crate self as …` and other keyword-sourced aliases come from the closure ([section 2.2](#22-the-alias-inventory-and-its-closure)). |
 | **Macros** | Every `macro_rules!` and `macro` name defined in M's text, and every `#[proc_macro_derive(Name)]`, `#[proc_macro]` and `#[proc_macro_attribute]` name in M. |
-| **M's opaque text** | Every identifier in M's own uncovered regions, including regions a producer proved. Items that `thread_local!`, `cfg_if!`, `bitflags!`-style or user macros declare there are spelled only there. |
-| **Items placed in M by macros** | Not narrowed. An item-position invocation in M (module, impl or trait level) of any macro that #1738 and #1788 don't prove, other than `thread_local!`, opens N(M), since narrowing macro invocations by name is deferred ([section 2.3](#23-macro-definition-chains)). |
+| **M's opaque text** | Every identifier in M's own uncovered regions, including regions a producer proved. Items that a proved `thread_local!` declares are spelled only there. Any other item-position macro opens N(M) (row below). |
+| **Items placed in M by macros** | Not narrowed. An item-position invocation in M (module, impl or trait level) opens N(M), unless #1738's identity rules or #1788 B3 prove the macro: for example `std`'s `thread_local!` under B3's identity checks, with its nested checks kept. A `thread_local!` that is shadowed or otherwise unproved opens N(M) like any other macro. Narrowing macro invocations by name is deferred ([section 2.3](#23-macro-definition-chains)). |
 | **Included text** | For an `include!` in M that #1738's rules prove: every identifier in the included text, and its own includes, followed the same way. Otherwise, N(M) is open. |
 
 ### 2.2 The alias inventory and its closure
@@ -367,11 +376,17 @@ bytes, or can't be proved:
 - an `include!` that #1738's rules don't prove: a computed path such as `OUT_DIR`, a `..`
   segment, a target outside the checkout or not captured, a target that isn't a selected
   document of the same language and source set, or a spent include budget;
-- a checkout proc macro, or any checkout macro definition whose own chain is untrusted
-  ([section 2.3](#23-macro-definition-chains)), since either could emit a `use … as` that no
-  text spells. This is judged per definition, not per invocation, so it doesn't depend on how
-  an invocation binds. An external macro that emits an alias spelled nowhere in the checkout
-  is [question 3](#12-questions-for-the-owner-and-supervisor).
+- **a proc macro defined in the checkout**, since its output is code, not text. This holds
+  whether or not an invocation of it is found, because invocations can't be bound to it by
+  name.
+- **a readable checkout macro definition that can emit text the scan can't see**
+  ([section 2.3](#23-macro-definition-chains)), even though its bytes were read:
+  - a nested invocation through a metavariable (`$m!`);
+  - `paste!`, `concat_idents!` or `${concat(…)}`;
+  - an `include!` whose path isn't a plain literal;
+  - a definition past the bounds.
+- An external macro that emits an alias spelled nowhere in the checkout is
+  [question 3](#12-questions-for-the-owner-and-supervisor).
 - a hidden alias whose right side is a metavariable (`Original as $n`).
 
 **An incomplete input opens N(M), with no exception.** A Cargo-linkage irrelevance proof is
@@ -424,15 +439,28 @@ chain summaries below are not used to narrow invocations. That could change only
 invocation's binding is proved to resolve to the summarized definitions, through re-exports
 and renamed imports, and this note specifies no such proof.
 
-The summaries are still used, **per definition**: their aliases and `mod` names feed the
-inventory, and a definition whose own chain is untrusted makes the inventory incomplete
-([section 2.2](#22-the-alias-inventory-and-its-closure)).
+**The live part: the inventory scan of definitions.** The alias inventory
+([section 2.2](#22-the-alias-inventory-and-its-closure)) reads the text of **every** checkout
+macro definition body directly, for aliases and `mod` names. It never follows a nested
+invocation to a definition by name. So its completeness doesn't rest on any edge whose binding
+is unproved, even when a same-named definition exists. What it can't see from text makes it
+incomplete:
+
+- a checkout proc macro;
+- `$m!` forwarding;
+- identifier building;
+- a non-literal `include!`;
+- a definition past the bounds.
+
+That is per definition and independent of how any invocation binds. **No name or flag
+summary is computed.**
 
 **If narrowing is revisited,** its fixtures must include the renamed, re-exported macro above,
 with every definition outside the searched set, and with no unrelated incomplete input that
 would mask the result by opening N(M) anyway.
 
-What follows is the summary as it would be used for narrowing, kept for that revisit.
+**The deferred part: the name and flag projection.** What follows is the chain summary as it
+would be used for narrowing, kept for reference only. Nothing in sections 2–4 or 11 uses it.
 
 A macro invocation may reach a spelling only through other macros. For example, `relay!{}`'s
 body invokes `leaf!{}`, and only `leaf!`'s body spells `$crate::provider::Original`. Both
@@ -500,8 +528,10 @@ Apart from those settled gaps and name-independent rules, `gapDocuments`, `unpro
 - M has an attribute macro outside the built-in inert list (`#[cfg]`, `#[test]`, `#[allow]`
   and the rest of the rules.md list), and outside the proved `#[tokio::main]`,
   `#[tokio::test]` and `#[async_trait]`.
-- M invokes, in item position, any macro that #1738 and #1788 don't prove, other than
-  `thread_local!` ([section 2.3](#23-macro-definition-chains)).
+- M invokes, in item position, any macro that #1738's identity rules or #1788 B3 don't prove
+  ([section 2.3](#23-macro-definition-chains)). A proved `std` `thread_local!`, with B3's
+  nested checks, is the only exception. A shadowed or otherwise unproved `thread_local!` opens
+  N(M).
 - M has an `include!` that #1738's rules don't prove.
 - The inventory has any incomplete input ([section 2.2](#22-the-alias-inventory-and-its-closure)).
 - A budget in [section 8](#8-bounds) is spent.
@@ -690,7 +720,7 @@ unsampled site's witness. So:
   blockers make the whole document uncovered, and the whole document is then probed
   ([section 7](#7-non-rust-documents-and-whole-document-causes)).
 - **Credit and inventory are independent.** A settled gap is no longer a gap, but its text
-  still feeds the alias inventory and the macro chain summaries the fallback uses
+  still feeds the alias inventory, including the definition-body scan, that the fallback uses
   ([section 2](#2-the-targets-names-nm)).
 - **Recorded producer sites keep their #1688 classification**, bound or unproven. C3 generated
   uses become rows of the relation from slice 5, like phase-1 occurrences. Section 4 only
@@ -700,8 +730,8 @@ unsampled site's witness. So:
   every document is in path mode.
 - **#1684's own `referenceCoverage` on call lists and graphs** keeps its name probe
   (`Probe::Reference` with the declaration's name). It takes the same producer settlement and,
-  for the fallback, three refinements: keep string literals in non-inert attributes, apply the
-  alias closure, and apply the macro chain summaries. Whether they land in the same change is
+  for the fallback, two refinements: keep string literals in non-inert attributes, and apply
+  the alias closure. Every unproved macro invocation counts, as in section 3. Whether they land in the same change is
   [question 5](#12-questions-for-the-owner-and-supervisor).
 
 ## 6. Outbound relations: unchanged
@@ -735,7 +765,7 @@ a partial answer.
 
 - **Declarations of M:** one grouped read. N(M) is capped at 16,384 names, #1738's merged-word
   bound.
-- **Pass A: the inventory and chain summaries,** once per pin, memoized in the core.
+- **Pass A: the inventory,** once per pin, memoized in the core.
   - **What it reads:** the whole pinned text of every selected Rust document (25.7 MB on this
     repository), one document at a time, through the admitted snapshot read.
   - **Includes:** proved `include!`s are followed under #1738's bounds (4 edges, 64 lookups,
@@ -745,10 +775,10 @@ a partial answer.
     kept.
   - **If the deadline cuts it,** the memo isn't kept. The answer fails retryable, and the next
     answer starts again.
-- **Macro chains:** at most 1,024 definitions, 8 MiB of definition bodies, 16,384 merged
-  summary words and the six flags. Each summary is merged into a caller once, as #1762's
-  include summaries are. The deadline is checked at each definition and each merge. A chain
-  past these bounds is untrusted.
+- **Macro definitions (live inventory scan):** at most 1,024 definitions and 8 MiB of
+  definition bodies, read as part of pass A, with the deadline checked at each definition.
+  Past these bounds, the inventory is incomplete. No chain summary or merge is computed: the
+  name and flag projection is deferred.
 - **Closure:** a worklist that sees each name and each pair once, with the deadline checked
   every 1,024 steps. It stops when the worklist is empty or the name cap is reached.
 - **Pass B: the probe.** It reads each searched document's uncovered bytes once more, one
@@ -846,9 +876,14 @@ whose inventory is complete.
   unproved macro invocations. With every unproved invocation now uncertain
   ([section 2.3](#23-macro-definition-chains)), the 91 documents that hold one count for every
   target. The most common are `thread_local!`, `cfg_if!`-style macros, the local
-  `selected_ensure!` and `tokio::select!`. The after-#1788 medians become about 98 in path
-  mode (p25 92, p75 108, none at 0) and about 340 in occurrence mode. #1788 proving more
-  ecosystem macros, `thread_local!` and `tokio::select!` say, would lower the first figure.
+  `selected_ensure!` and `tokio::select!`. The script's `if!` entries are the `!` operator,
+  which #1788's C1 stops reading as a macro. Under the script's masks, the after-#1788
+  medians become **approximately** 98 in path mode (p25 92, p75 108, none at 0) and 340 in
+  occurrence mode.
+
+  These are approximations. #1788 B3 already lists `std`'s `thread_local!` and qualified
+  `tokio::select!`, and whether an invocation is actually proved depends on its context
+  (imports, shadowing, nested checks). So the real figure is lower where those proofs hold.
 - **In path mode** (no producer), a typical target goes from about 775 to about 98 gap
   documents after #1788 with this deferral (about 22 with narrowing), before fallbacks.
 - **In occurrence mode, common field and method names dominate**: `path`, `name`, `kind`,
@@ -949,6 +984,12 @@ facade or macro definition it uses is **outside S**. Every fallback case also as
     `exported`, and is imported as `relay` in the only searched file, alongside an unrelated
     `macro_rules! relay` elsewhere. `relay!()` counts. A future narrowing must keep this
     fixture, with every definition outside S and no unrelated incomplete input masking it.
+  - Prime's `thread_local` case: a checkout macro `leaf` that emits `pub struct Original;`,
+    imported into M as `thread_local`. `thread_local!()` places `Original` in M without
+    spelling it there, a facade glob re-exports it, and a consumer names
+    `crate::facade::Original`. The shadowed `thread_local!` is unproved, so N(M) is open and
+    the answer falls back. A control uses a proved `std` `thread_local!` with B3's nested
+    checks.
   - `relay!{}` invoked in S, whose body invokes `leaf!{}`, whose body spells
     `$crate::provider::Original`. Both definitions are outside S. The gap is at the
     invocation.
@@ -1054,15 +1095,26 @@ and at #1684's [Reference coverage](../amendments/mcp-readonly-pilot-contract/16
 >
 > - its declarations that another file can name;
 > - its module, crate and macro names;
-> - the identifiers in its own uncovered text, and those its macro chains place in it;
+> - the identifiers in its own uncovered text;
 > - every alias of any of them, keyword-sourced aliases included, with no edge limit.
 >
-> Aliases are read from the pinned text of every selected Rust document, whatever M, the
-> searched documents or producer credit are. The answer counts every uncovered region and
-> every residual site, as before, and the note says why, when:
+> Aliases are read from the pinned text of every selected Rust document, and the text of
+> every checkout macro definition body, whatever M, the searched documents or producer credit
+> are. A nested macro invocation is never followed by name.
 >
-> - the names can't be bounded; or
-> - an input that could hold an alias has no proved pinned bytes.
+> The answer counts every unsettled uncovered region and every residual site, as before, and
+> the note says why, when any of these holds:
+>
+> - the names can't be bounded;
+> - M invokes, in item position, a macro that #1738's identity rules or #1788 B3 don't prove.
+>   A proved `std` `thread_local!` is the only exception;
+> - an input that could hold an alias has no proved pinned bytes;
+> - a readable input can emit text the scan can't see: a checkout proc macro, `$m!`
+>   forwarding, identifier building, a non-literal `include!`, or a definition past the
+>   bounds.
+>
+> Narrowing macro invocations by name or by chain summary is deferred: every invocation of a
+> macro that #1738 and #1788 don't prove counts.
 >
 > Producer-settled gaps stay settled, and gaps that a name-independent rule rules out don't
 > count.
@@ -1114,7 +1166,7 @@ proof are deferred.
    amendment.
 4. **Order:** decided, as in the build order at the top.
 5. **#1684's call-list `referenceCoverage`:** apply the same producer settlement, and for the
-   fallback the attribute-literal, alias-closure and macro-chain refinements, in the same
+   fallback the attribute-literal and alias-closure refinements, in the same
    change? Recommended: yes.
 6. **Phase-1 credit:** answered by Prime at `ef1a1da7`. It doesn't guard against unemitted
    names, and [#1793](https://github.com/SquashMerge/trellis/issues/1793) withdraws it for
