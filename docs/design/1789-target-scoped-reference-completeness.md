@@ -5,15 +5,21 @@ work gets a reviewed design note first). No product code and no contract text ar
 change. The draft amendment is in [section 11](#11-contract); it is written into
 `docs/amendments/` with the build, after this note is reviewed.
 
-**Revision history.** This revision answers Prime's second design HOLD, at `64b8e626`, and
-keeps the answers to the first, at `29c7e52c`. Where a boundary was open, it takes the
-simplest sound rule, which is to fall back:
+**Revision history.** This revision adds [section 2.6](#26-irrelevance-by-cargo-target-linkage),
+at the coordinator's direction. It proves an unread or unproven input irrelevant to M when no
+Cargo target links both that input's target and M's. Without it, one such input anywhere
+sends every answer back to #1688.
+
+It also keeps the answers to Prime's two earlier design HOLDs, at `64b8e626` and `29c7e52c`.
+Where a boundary was open, those answers take the simplest sound rule, which is to fall
+back:
 
 - **Alias inventory.**
   - It is built from the whole checkout, independently of M, S and #1684's gap credit.
   - It reads every alias-capable input from pinned snapshot bytes. An input it can't read
     that way opens the name set.
-  - An unreadable input is never ruled irrelevant.
+  - An unreadable input is ruled irrelevant only by the Cargo target-linkage proof of
+    section 2.6, never by a missing declared edge.
   - Keyword sources such as `extern crate self as public_api` are resolved.
 
   See [section 2.2](#22-the-alias-inventory-and-its-closure).
@@ -68,8 +74,10 @@ the set can't be bounded or its inputs can't be read.
      edge limit.
    - **Where the aliases come from:** an inventory of the whole checkout, independent of M, of
      S and of producer gap credit.
-   - **When it gives up:** if N(M) can't be bounded, or any alias-capable input has no proved
+   - **When it gives up:** if N(M) can't be bounded, or an alias-capable input has no proved
      pinned bytes, the answer falls back to #1688's behaviour ([section 2](#2-the-targets-names-nm)).
+     The exception is an input that the Cargo target graph proves irrelevant to M: no target
+     links both its target and M's ([section 2.6](#26-irrelevance-by-cargo-target-linkage)).
 3. **Two probe modes per document.** **Path mode** applies where no producer covers the
    document, so its only possible sites are native `references:v2` sites, which are always
    paths. **Occurrence mode** applies where a producer covers it, so any identifier could be a
@@ -210,11 +218,12 @@ bytes, or can't be proved:
   [question 3](#12-questions-for-the-owner-and-supervisor).
 - a hidden alias whose right side is a metavariable (`Original as $n`).
 
-**An incomplete input opens N(M) for every target, with no irrelevance exception.** A missing
-declared dependency edge proves nothing here. A Cargo package's binary target can name its own
-library with no declared dependency, so a binary-side facade can alias a library item. Proving
-an input irrelevant would need the actual target linkage and expansion context at the pin,
-which the reference model doesn't have. It is left for later.
+**An incomplete input opens N(M), unless the Cargo target graph proves it irrelevant to M**
+([section 2.6](#26-irrelevance-by-cargo-target-linkage)). A missing declared dependency edge
+is never that proof. A Cargo package's binary target links its own library with no declared
+dependency, so a binary-side facade can alias a library item. The proof uses the whole target
+graph, implicit same-package linkage included, and falls back whenever that graph is
+incomplete.
 
 #### Closure rules
 
@@ -235,16 +244,13 @@ and no more. The closure has **no edge limit**: `references:v2` follows four imp
 but a producer follows any number, and the closure has to cover both. Counts and retained
 bytes are both charged ([section 8](#8-bounds)).
 
-**Cost of conservatism.** One unread document, unproved `include!` or untrusted macro anywhere
-in the selected revision opens N(M) for every target in the checkout. This repository has
-such inputs: #1738 counts an `OUT_DIR` include in one fixture. So as written, this repository
-would fall back for every target. Two things follow:
-
-- **The build measures fallback first**, on this repository and on the benchmark corpus,
-  before anything else.
-- **The owner decides** ([question 6](#12-questions-for-the-owner-and-supervisor)) whether a
-  later, separately reviewed slice may scope incomplete inputs by proved target linkage, for
-  example a fixture that no Cargo target compiles.
+**Cost of conservatism.** Without section 2.6, one unread document, unproved `include!` or
+untrusted macro anywhere in the revision would open N(M) for every target. This repository
+has such inputs, all in fixture packages: the `OUT_DIR` include in
+`tests/fixtures/resident-ra/build-inputs/gen`, and the proc-macro crates
+`tests/fixtures/resident-ra/build-inputs/pm` and `tests/fixtures/resident-ra/expansions/macros`.
+[Section 9](#9-expected-effect) re-estimates how often the fallback still fires once section
+2.6 applies.
 
 ### 2.3 Macro definition chains
 
@@ -311,8 +317,9 @@ open when:
 - M invokes, in item position, a macro with no checkout definition other than
   `thread_local!`.
 - M has an `include!` that #1738's rules don't prove.
-- The inventory has any incomplete input
-  ([section 2.2](#22-the-alias-inventory-and-its-closure)), wherever it is.
+- The inventory has an incomplete input
+  ([section 2.2](#22-the-alias-inventory-and-its-closure)) that the Cargo target graph doesn't
+  prove irrelevant to M ([section 2.6](#26-irrelevance-by-cargo-target-linkage)).
 - A budget in [section 8](#8-bounds) is spent.
 
 **To check at build time:** whether rust-analyzer resolves a call of a derived trait method
@@ -348,6 +355,109 @@ V is the largest precision gain in occurrence mode, because common field and met
 on the same assumption as the #1210 and #1223 rulings ("on a checkout that compiles"), and
 also needs the effective-visibility rules above. That is why it is a separate owner decision.
 Without V, the design is sound for non-compiling code too.
+
+### 2.6 Irrelevance by Cargo target linkage
+
+Without this proof, any single incomplete input anywhere would send every answer back to
+#1688, so on most Rust checkouts the feature would deliver nothing. This is the simplest
+sound way to rule an input out.
+
+#### Why linkage is the right test
+
+An incomplete input I can matter to M only through a site in some target U. There are three
+ways:
+
+- **An alias in I's target names M.** That needs I's target to link M's crate.
+- **A macro defined in I's target is invoked in U and expands to a path into M.** That needs U
+  to link both I's target and M's crate. A `macro_rules!` body resolves its item paths at the
+  call site, so I's own target needn't link M.
+- **Text included into, or generated by a proc macro from, I's target** reaches U the same
+  way.
+
+So I is irrelevant to M exactly when **no target links both a target containing I and a target
+containing a file of M**. Here "links" is reflexive and transitive: every target links itself.
+
+#### The target graph, at the pin
+
+The nodes are the Cargo targets of every retained `Cargo.toml`, read from that manifest with
+Cargo's target rules, the way `src/scip_raw/cargo_targets.rs` reads them (#394): every
+package's lib, bins, examples, tests, benches and build script. A package's targets come
+from its own manifest, so they don't depend on proving its workspace. Workspace inheritance
+uses the rules.md proofs: #772 members, #1265 member packages, and #1569 nested roots and
+cross-workspace dependencies. Nothing runs `cargo metadata`. Every real linkage is an edge,
+over-approximated wherever Cargo's choice depends on something not read:
+
+- **Implicit same-package linkage:** each bin, example, test and bench links its package's
+  lib.
+- **Declared dependencies:** normal, dev and build dependencies, including target-specific
+  (`[target.'cfg(…)'.dependencies]`), optional and feature-gated ones, and renamed ones
+  (`package = …`). Each links **every** target of the depending package to the dependency's
+  lib. Features and `cfg` are never resolved: an edge that might exist is an edge. So a
+  feature-gated dependency needs no resolving.
+- **Workspace inheritance:** `workspace = true` entries, inherited from the
+  `[workspace.dependencies]` of the workspace root that #772 or #1569 proves for the package.
+  An entry whose root isn't proved is an unknown edge (below).
+- **Path, workspace and patch members:** a `path` dependency, and `[patch]` and `[replace]`
+  entries in a captured root manifest. A patch links every target depending on the patched
+  name to the patch's lib.
+- **The build script:** a `build.rs` target links its build dependencies. Its generated output
+  reaches the package's targets only through `include!`, and an unproved `include!` is already
+  an incomplete input of the including target.
+
+#### Which targets contain a document
+
+A document belongs to every target whose crate root reaches it through `mod` (with `#[path]`)
+or a literal `include!`. That is the reach #394 reads, keeping the **set** of targets instead
+of collapsing it to one. A document reached through a construct the reader can't follow
+exactly has an unknown membership. This applies both to M's files and to every incomplete
+input.
+
+#### Unknown packages and edges
+
+Some packages and edges can't be read:
+
+- a retained `Cargo.toml` that didn't parse;
+- a `path` dependency naming a directory with no captured manifest;
+- an inherited entry whose workspace root isn't proved.
+
+Each of these is an **unknown package** that links every target. Every target that links an
+unknown package therefore links everything, so in practice one unknown package makes every
+incomplete input relevant. See [question 6](#12-questions-for-the-owner-and-supervisor) for
+the case of packages that can't be built at the pin.
+
+#### When the proof gives up
+
+The proof gives up in these cases. The input then stays relevant, N(M) is open, and the answer
+falls back:
+
+- the checkout has a `.cargo/config` or `.cargo/config.toml` that may set `[patch]` or
+  `paths`;
+- a file of M, or the incomplete input, has unknown membership, or no target;
+- the graph exceeds its bound ([section 8](#8-bounds)).
+
+Cargo configuration outside the checkout, such as a user-level `[patch]` or `paths` in
+`~/.cargo/config.toml`, is not captured and not seen. That is a stated limit, in line with
+"nothing runs `cargo metadata`" (rules.md).
+
+#### Missing path dependencies
+
+The strict rule above makes a package with a vendored path dependency that isn't in the
+snapshot, or with a manifest that doesn't parse, link everything. This repository has two: `drivers/pyrefly` and
+`drivers/rust-analyzer` depend on `vendor/…` directories that are fetched at build time and
+aren't captured. A package with a missing path dependency or an unparsable manifest can't be built at the
+pin. So under the owner's "checkout compiles" assumption (the one option V rests on) such
+packages could be left out of the graph, together with their targets' links.
+
+Whether to do that is [question 6](#12-questions-for-the-owner-and-supervisor). Without it,
+the drivers' unknown crates connect every target, and this repository falls back for every
+target ([section 9](#9-expected-effect)).
+
+#### Computation
+
+The graph and the document memberships depend only on the pin. The core computes them once per
+pin, with the inventory: the reflexive-transitive linkage per target, and for each incomplete
+input the set of targets that link one of its targets. An answer then intersects that set
+with the set of targets that link one of M's targets.
 
 ## 3. The probe over uncovered text
 
@@ -507,6 +617,20 @@ a partial answer.
     kept.
   - **If the deadline cuts it,** the memo isn't kept. The answer fails retryable, and the next
     answer starts again.
+- **Target linkage (section 2.6):**
+  - A macro defined in a crate that doesn't link M, invoked in a third crate that links both
+    and expanding to `::m_crate::Original`: relevant, so an unread definition document falls
+    back.
+  - An input linked to M only through a dev, build, optional, feature-gated or
+    target-specific dependency, a renamed dependency, `workspace = true` inheritance, or a
+    `[patch]` path: relevant.
+  - A path dependency to a directory missing from the snapshot, and a manifest that doesn't
+    parse: an unknown package that links everything, so relevant. Under question 6, if it is
+    answered yes: left out.
+  - A `.cargo/config.toml` with `[patch]` or `paths`: falls back.
+  - An incomplete input, or a file of M, reached by no target or by a construct the reader
+    can't follow: falls back.
+  - A graph past its bound: falls back.
 - **Macro chains:** at most 1,024 definitions, 8 MiB of definition bodies, 16,384 merged
   summary words and the six flags. Each summary is merged into a caller once, as #1762's
   include summaries are. The deadline is checked at each definition and each merge. A chain
@@ -515,6 +639,9 @@ a partial answer.
   every 1,024 steps. It stops when the worklist is empty or the name cap is reached.
 - **Pass B: the probe.** It reads each searched document's uncovered bytes once more, one
   document at a time, with the same include bounds.
+- **Target graph (section 2.6):** once per pin. At most 4,096 targets and 65,536 edges.
+  Linkage is computed by one breadth-first walk per target, with the deadline checked every
+  1,024 steps. Past a bound, the proof gives up and incomplete inputs stay relevant.
 - **Unproven sites:** witnesses are retained when sites are recorded
   ([section 4](#4-measured-unproven-sites)), and tested with the deadline checked every 1,024
   sites.
@@ -533,13 +660,10 @@ This is **a script estimate for this repository, not a measurement**. It must be
 after #1788 lands and the conservative fallbacks here are settled. A token-level script
 approximates the opaque regions, the declarations and the rules, and leans conservative: it
 counts fields and parameters as declarations, and uses a crude visibility test without the
-effective-visibility rules. It does **not** model the fallbacks of sections 2.2–2.4 (an
-incomplete inventory, untrusted macro chains). Under the plain fallback, any incomplete input
-anywhere turns **every** target back into #1688's full answer. This repository has at least
-one (#1738's `OUT_DIR` fixture), so until [question 6](#12-questions-for-the-owner-and-supervisor)
-is settled the figures below describe the probe, not what an answer here would report. The sample was 120 random single-file targets under `src/`, with the whole checkout
-(823 Rust documents) as S. Today every target gets all 775 documents that have opaque regions
-in this approximation.
+effective-visibility rules. The fallbacks are estimated separately, below the table. The
+sample was 120 random single-file targets under `src/`, with the whole checkout (823 Rust
+documents) as S. Today every target gets all 775 documents that have opaque regions in this
+approximation.
 
 | Probe | Literal rule | p25 | Median | p75 | Max | Targets with 0 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -564,6 +688,50 @@ in this approximation.
   N(M) falls back. Without [section 4](#4-measured-unproven-sites), no inbound answer here can
   be `complete`, whatever the gaps.
 
+### How often answers here would still fall back
+
+This is a survey of this repository's tree, not a run.
+
+**What is in the tree.** The 823 Rust files sit under 21 Cargo packages:
+
+- the root `trellis` package: its lib, its bins, three examples, the integration tests under
+  `tests/`, and `build.rs`;
+- `drivers/pyrefly` and `drivers/rust-analyzer`;
+- two `tools/` packages;
+- 16 packages under `tests/fixtures/`, several of them nested workspaces.
+
+The root package has no path dependencies, and no other package declares one on it.
+
+**The incomplete inputs found:**
+
+- the `OUT_DIR` include in `tests/fixtures/resident-ra/build-inputs/gen/src/lib.rs`;
+- the proc-macro crates `…/build-inputs/pm` and `…/expansions/macros`.
+
+All three are fixture packages in their own nested workspaces. The survey found no unread Rust
+document: the largest Rust file is about 1 MB, under the default 2 MiB `--max-file-bytes`. Nor
+did it find metavariable macro forwarding, `paste!` or `concat_idents!` outside comments and
+test strings in the root package. The root package's two real includes, `build/*.rs`, are
+captured documents and are proved.
+
+**With the strict section 2.6.** The two driver packages each depend on a `vendor/…` path
+that isn't in the snapshot. Each makes an unknown crate that links everything, so it connects
+the fixture inputs to the root package's targets. **Every root-package target falls back.**
+For targets in the fixture packages, the fixture's own incomplete input keeps them falling
+back anyway.
+
+**With question 6 answered yes** (packages whose path dependencies are missing from the
+snapshot can't be built at the pin, and are left out). No target that links the root package
+links a fixture package. So the three inputs are irrelevant to every root-package target,
+and targets in the root package (most of the checkout's Rust files) keep their target-scoped
+answers. They still fall
+back for M's own reasons ([section 2.4](#24-when-nm-is-open): about 1 in 120 in the sample)
+and on budgets. Targets in the fixture packages that contain or link one of these inputs
+still fall back.
+
+**What the build measures.** The build measures this fallback rate on this repository and on
+the benchmark corpus before anything else. A vendored path dependency outside the snapshot is
+common, so question 6 decides whether #1789 helps typical checkouts.
+
 ## 10. Tests
 
 Published-fixture tests at the MCP boundary (Explore `in` and `users`) assert `status`,
@@ -586,6 +754,12 @@ facade or macro definition it uses is **outside S**. Every fallback case also as
    (`#[derive(Debug)]`, `#[cfg(test)]`) is not a gap for any target.
 5. **Option V, if accepted.** A private field name of M used in a region outside M's subtree
    is not a gap. A control inside the subtree is.
+6. **An unrelated workspace member.** A member with its own unread document, or an
+   `OUT_DIR` include, that no target links together with M's crate is proved irrelevant
+   ([section 2.6](#26-irrelevance-by-cargo-target-linkage)). M's answer stays target-scoped,
+   not #1688's.
+7. **An irrelevant fixture.** A nested fixture workspace with a proc-macro crate, and no path
+   to or from M's package, doesn't block M.
 
 **Negative cases (stay `partial`, or fall back):**
 
@@ -602,8 +776,9 @@ facade or macro definition it uses is **outside S**. Every fallback case also as
   - A facade with `include!(concat!(env!("OUT_DIR"), …))`: falls back.
   - Prime's package with separate `consumer` (bin) and library targets and no declared
     dependency: `pub use <lib>::Original as Renamed;` in the binary's facade, with the
-    consumer naming `crate::facade::Renamed`. Two variants: the facade read (the name counts),
-    and the facade unread (falls back). No dependency-edge exception applies.
+    consumer naming `crate::facade::Renamed`. The bin links the lib through implicit
+    same-package linkage, so the facade is relevant to M. Two variants: the facade read
+    (`Renamed` counts), and the facade unread (relevant, so the answer falls back).
   - `extern crate self as public_api;` as a measured item in the crate root, with M = the
     crate root, and `public_api` used in an opaque region. The inventory reads it from pinned
     text, not from the import table.
@@ -712,9 +887,17 @@ and at #1684's [Reference coverage](../amendments/mcp-readonly-pilot-contract/16
 > - every alias of any of them, keyword-sourced aliases included, with no edge limit.
 >
 > Aliases are read from the pinned text of every selected Rust document, whatever M, the
-> searched documents or producer credit are. When the names can't be bounded, or any input
-> that could hold an alias has no proved pinned bytes, the answer counts every uncovered
-> region and every residual site, as before, and the note says why.
+> searched documents or producer credit are. The answer counts every uncovered region and
+> every residual site, as before, and the note says why, when:
+>
+> - the names can't be bounded; or
+> - an input that could hold an alias has no proved pinned bytes, and the Cargo target graph
+>   at the pin doesn't prove it irrelevant to M.
+>
+> An input is irrelevant to M when no target links both a target containing it and a target
+> containing a file of M. The graph's links include implicit same-package linkage, every
+> declared dependency kind, workspace inheritance and patches. An unknown package links
+> everything.
 >
 > **Path and occurrence modes.** Where no selected producer covers a document, a name counts
 > only where a native site could hold it: next to `::`, in a `use` or `extern crate`, or inside
@@ -730,12 +913,12 @@ and at #1684's [Reference coverage](../amendments/mcp-readonly-pilot-contract/16
 > **Unchanged:** outbound answers, non-Rust documents, unread sources, cause codes, the summary
 > shape and `toolVersion`.
 
-**Ratification.** The probe parts (sections 1, 2.1–2.4, 3 and 5) stay in the sound-probe
+**Ratification.** The probe parts (sections 1, 2.1–2.4, 2.6, 3 and 5) stay in the sound-probe
 direction that #1674, #1684 and #1738 set. They can be ratified by the supervisor under the
 owner's amendment-ratification delegation (2026-11-08). Three parts go to the owner, because
 they change what was ruled or what `complete` rests on: section 4, which narrows #1688's
-membership of unknown sites; option V; and question 3. Question 6 (scoping incomplete inputs)
-is for the owner too, in a later slice.
+membership of unknown sites; option V; question 3; and question 6, which leaves packages
+that can't be built out of the target graph.
 
 ## 12. Questions for the owner and supervisor
 
@@ -757,14 +940,14 @@ is for the owner too, in a later slice.
    and the 38-document floor stays until #1788 lands.
 5. **#1684's call-list `referenceCoverage`:** apply the attribute-literal, alias-closure and
    macro-chain refinements in the same change? Recommended: yes. They only add gaps.
-6. **Incomplete inputs.** As designed, one unread document, unproved `include!` (an `OUT_DIR`
-   fixture, a non-document fragment) or untrusted checkout macro chain anywhere in the
-   revision opens N(M) for every target. This repository has at least one such input, so the
-   whole feature would fall back here until it is handled. Should a later, separately
-   reviewed slice prove irrelevance from the actual Cargo target linkage and expansion
-   context at the pin (for example, a file no target compiles)? Or should the owner accept a
-   stated limit instead?
+6. **Packages that can't be built at the pin.** Should a package whose `path` dependency is
+   missing from the snapshot, or whose manifest doesn't parse, be left out of section 2.6's
+   target graph, on the "checkout compiles" assumption that option V also rests on?
+   - **If not:** each such package is an unknown crate that links everything. On this
+     repository, the two driver packages' vendored `vendor/…` dependencies then send every
+     answer back to #1688, and #1789 delivers nothing here.
+   - **If so:** the root package's targets keep their target-scoped answers
+     ([section 9](#9-expected-effect)).
 
-   Recommended: build this slice with the plain fallback, measure how often it falls back,
-   then decide. No dependency-edge shortcut, since Prime showed a binary target can alias its
-   own library with no declared edge.
+   Recommended: yes, with the excluded packages named in the `note` when they decide an
+   answer.
