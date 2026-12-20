@@ -7,7 +7,13 @@ change. The draft amendment is in [section 11](#11-contract); it is written into
 
 **Revision history.**
 
-- **This revision** follows two decisions of 2026-12-19:
+- **This revision** answers Prime's HOLD on §0 at `ef1a1da7`:
+  - Rust phase-1 reference credit is no longer a basis (#1793).
+  - R1 becomes complete in-region use accounting, shipped as a versioned driver and reader.
+  - R2 is deferred.
+  - The sequencing is decided (below).
+  - The estimate now covers R1 alone, and R1 with R2.
+- **The previous revision** followed two decisions of 2026-12-19:
   - **The owner's ruling that Rust completeness is producer-first.** Where rust-analyzer
     evidence positively proves a gap, it settles the gap. The syntactic probe of sections 1–4
     is the fallback ([section 0](#0-producer-first)).
@@ -29,13 +35,18 @@ change. The draft amendment is in [section 11](#11-contract); it is written into
     retains for each unproven candidate. Sites already mapped to M stay as #1688 counts them,
     and a missing witness falls back ([section 4](#4-measured-unproven-sites)).
 
-**Build order.**
+**Build order** (decided 2026-12-19):
 
-1. **#1690 slices 3–5 come first.** They give the producer path: slice 3's reader and storage
-   for the expansion sidecar, then slice 5's C3 generated uses and C5 positive proof.
-2. **#1788 and this note's probe** follow, as the fallback.
-3. **R1 and R2** ([section 0](#0-producer-first)) are the reference-specific additions the
-   producer path needs beyond #1690.
+1. **#1731.** Keep the `ra-driver-fbfc9b88f77b` tag, and qualify #1731 for its ratified
+   slice-2 scope. It grants no new reference credit.
+2. **#1793** withdraws the legacy Rust reference-gap credit and keeps the rows.
+3. **#1690's slices 3–5** proceed as designed for calls. Slice 5's C3 generated uses become
+   rows that settled gaps route to.
+4. **R1** ([section 0](#0-producer-first)) lands later as a versioned driver and reader, with
+   its own release and qualification.
+5. **#1788 and this note's fallback probe** follow. They don't depend on R1.
+
+R2 is deferred.
 
 **The fallback probe depends on #1788.** Its design note,
 `docs/design/1788-inert-macro-literals.md` on branch `design/1788-inert-macros`, has no pull
@@ -71,10 +82,12 @@ the set can't be bounded or its inputs can't be read.
 
 ## Decisions proposed
 
-0. **Producer first.** A gap that fresh rust-analyzer evidence positively proves, by #1684's
-   region credit and #1690's C3 and C5 proofs (plus R1 and R2), is settled by the producer. It
-   counts toward M only through the producer rows that reach M ([section 0](#0-producer-first)).
-   Everything below is the fallback for gaps the producer doesn't prove.
+0. **Producer first.** A whole-trigger gap is settled by the producer when fresh rust-analyzer
+   evidence carries R1's complete in-region use accounting and routes every use to an admitted
+   row or a proved exclusion. Phase-1 credit doesn't count for Rust (#1793). A settled gap
+   counts toward M only through the producer rows that reach M
+   ([section 0](#0-producer-first)). Everything below is the fallback for gaps the producer
+   doesn't prove.
 1. **Inbound gaps are target-scoped.** An unsettled region of a searched document counts only
    when the [reference probe](#3-the-probe-over-uncovered-text) finds something in it that
    could reach M: a name in the target's name set N(M), or one of a few name-free shapes.
@@ -115,88 +128,121 @@ directories included. The syntactic probe of sections 1–4 is the fallback wher
 configured, where coverage is stale or missing, or where the producer's proof is absent
 (inactive `cfg` or features, proc macros without a server, failed build scripts).
 
+### No Rust reference credit without in-region use accounting
+
+#1684's phase-1 reference credit (#1721) is **not** a basis for settling a Rust reference gap.
+Prime showed that it can credit a region that still holds an unemitted reference:
+
+- an unresolved `keep!(Present)` emits no occurrence and no diagnostic;
+- a compiler-checked `format_args!("{Present}")` with an imported `const` has no occurrence
+  inside the literal.
+
+Both have complete, all-zero #1690 trigger accounting. Credit is built from admitted claims,
+skips and omitted native claims, with no inventory of the names in the region.
+
+[#1793](https://github.com/SquashMerge/trellis/issues/1793) withdraws Rust reference-gap
+credit and keeps the admitted rows. It is fixed separately. This note assumes #1793: a Rust
+reference gap is settled by the producer only through R1 below. Neither phase-1 credit nor
+#1690's C5 counts alone settle one.
+
 ### When the producer settles a gap
 
 A recorded `reference` gap G of a searched Rust document D is **settled by the producer** when
-all of these hold at the answer's pin. Every one reads an existing fact or proof.
+all of these hold at the answer's pin:
 
 1. **Fresh coverage.** D has a selected, requested rust-analyzer coverage tuple that is fresh
    at the pin: not stale, pending or a historical projection (#620).
-2. **#1684 region credit.** G has #1684's phase-1 reference credit:
-   - authenticated, current `Covered` input;
-   - complete reference-use settlement;
-   - no located skip intersecting G, and no unlocated blocker on D.
-
-   This exists today (#1721). `EvidenceResponse::mcp_reference_scope_gaps` already subtracts
-   it through `semantic_reference_regions`.
-3. **Positive expansion accounting.** G's trigger is accounted for, in one of two ways.
-
-   **A whole-trigger gap**, whose range equals exactly one trigger T: #1690's C5 holds for G,
-   clauses 1–8, as slice 5 computes it from the records slice 3 stores.
-   - D's extension is `complete`.
-   - T's expansion is `complete`, and so is every trigger nested in it.
-   - T's `uses` equals T's `descended`.
-   - T's `unresolvedLocal` and `unrepresentedCalls` are 0.
-   - Every generated record of T is admitted under C3 (anchor, owner proof, target) or
-     deduplicated, without a typed skip.
-   - No skip blocks G.
-   - Phase-1 reference credit holds for G.
-
-   Until #1690's slice 6 lands, a would-be generated-member target blocks credit, as C5 says.
-   Clause 6 is call-specific; keeping it only makes references stricter.
-
-   **A sub-trigger gap**, lying inside a trigger but not equal to one, is covered by R2.
-
-The records come from #1690's [A1 trigger accounting](1690-producer-callness-and-reference-paging.md#a1-where-the-data-comes-from-in-rust-analyzer),
-validated and stored by slice 3's reader (B2, B3). C3 admission and the C5 proof come from
-slice 5. No new producer fact is invented here. Two needs that #1690 doesn't meet are listed
-below as R1 and R2.
+2. **A whole-trigger gap.** G's range equals exactly one trigger T in #1690's A1 trigger
+   inventory, which slice 3's reader stores. A gap that lies inside a trigger without equaling
+   it waits for R2, which is deferred.
+3. **R1 accounting proves G.** The versioned R1 record for T is present, supported and
+   uncapped, and accounts for every use in G (below). Absent, unsupported, older or capped
+   accounting gives no credit.
+4. **Every use is routed.** Every use R1 accounts for has one of these: an admitted producer
+   row (a SCIP occurrence row, or a C3 generated-use row once #1690's slice 5 lands), an
+   equivalent deduplication, or a proved exclusion from the relation. No use carries a blocker.
+5. **Nothing blocks G.** No located skip intersects G, and no unlocated blocker applies to D.
+   Until #1690's slice 6, a would-be generated-member target is a blocker, as C5 says.
 
 ### What a settled gap means for M
 
-A settled gap is not a gap document for any target. Its references are the producer's rows:
-phase-1 occurrences, and, from slice 5, C3 generated uses anchored at G. Those rows are
-already sites of the relation, bound or unproven under #1688. So D counts toward M through G
-only when one of those rows has a target in M, and then as a site, not as a gap. No name, alias
-inventory or linkage reasoning is applied to a settled gap. The producer's resolution already
-reflects the real effective linkage.
+A settled gap is not a gap document for any target. Its references are the producer's rows,
+which are sites of the relation, bound or unproven under #1688. So D counts toward M through G
+only when one of those rows has a target in M, and then as a site, not as a gap. No name,
+alias inventory or linkage reasoning is applied to a settled gap. The producer's resolution
+already reflects the real effective linkage.
 
-### What references need beyond #1690
+### R1: complete in-region use accounting
 
-**R1: unresolved names.** C5 counts an unresolved *callee* in `unrepresentedCalls`. Nothing in
-#1690 counts a non-call name or path in a trigger's source range or walked expansions that
-`classify_token` resolves to no definition.
-- *Why it matters:* such a name adds no SCIP occurrence, no `descended` count and no generated
-  use. A region holding one looks fully resolved, yet the name could be a reference to M that
-  rust-analyzer failed to resolve.
-- *What's needed:* a per-trigger `unresolvedRefs` count in A1's trigger accounting, with credit
-  requiring it to be 0. That is a driver field.
-- *Where it lands:* in #1731, if slice 2's protocol is still open when this is ratified;
-  otherwise in a protocol bump in a later slice.
-- *Until R1 lands,* no gap is settled through clause 3. The producer then settles only what
-  #1684's phase-1 credit already settles today, and everything else takes the fallback probe.
-- *Phase-1 credit itself:* whether it already guards unresolved source names is a question for
-  the supervisor ([question 6](#12-questions-for-the-owner-and-supervisor)).
+A count of failed classifications isn't enough: zero unresolved names doesn't prove that every
+use was emitted. R1 is a **positive inventory**, from the driver, of every use in the trigger's
+region. It is independent of the SCIP occurrence list.
 
-**R2: sub-trigger gaps.** Decision 0019's format-string, named-argument and `matches!` pattern
-gaps lie inside a measured macro's invocation, so no trigger's range equals them. C5's clause 2
-gives them no credit.
-- *What's needed:* a new proof rule over the same stored records, adding no fact. A gap G
-  inside exactly one innermost trigger T is settled when T meets C5's clauses 1 and 3–7, with
-  R1, over T's whole range, and phase-1 credit holds for G.
-- *Where it lands:* it is specified here for #1690's slice 5 or a follow-up slice. Until then,
-  these gaps take the fallback probe.
+**What it enumerates**, for trigger T and every trigger nested in or delegated from T's
+expansion:
+
+- **Every eligible source use in T's range.** That is every name or path segment that could
+  resolve to a definition, including:
+  - format-string internals: implicit captures (`{NAME}`), width and precision references
+    (`{:W$}`), and named-argument labels, each kept distinct;
+  - `matches!` pattern paths;
+  - names the ordinary identifier walk doesn't reach.
+- **Every observed expansion use:** each `source`, `definitionBody` and `generated` use in the
+  walked expansions. Unresolved or unrepresented uses are carried through nested and delegated
+  triggers, so a `complete` expansion status alone never stands in for them.
+
+**How each use is recorded:** with its source range where it has one, and exactly one
+disposition:
+
+| Disposition | Meaning |
+| --- | --- |
+| **represented** | It names the occurrence or generated-use claim that represents it |
+| **excluded** | Proved outside the relation, such as a local binding or a hygienic macro-internal local, with the proof kind |
+| **blocked** | With a reason: unresolved; resolved but not representable (a definition that can't be encoded, an incomplete projection); a format label whose capture-or-label role can't be proved; a mapping that can't be proved |
+
+**The per-trigger counts:** `eligibleUses`, `represented`, `excluded` and `blocked`. Credit
+needs `eligibleUses = represented + excluded` and `blocked = 0` over T and its nested and
+delegated triggers. Trellis then checks the routing itself: each represented use must
+correspond to an admitted row or a deduplication, at its own range.
+
+**How it ships:** as a new driver protocol version and reader, its own release and its own
+qualification. That qualification includes a release whose only change is the new reference
+proof, with the SCIP bytes the same. A document produced by an older driver, or without the
+record, keeps the fallback. It is not part of #1731's tag. That tag qualifies for its ratified
+slice-2 scope, and grants no reference credit.
+
+### R2: sub-trigger gaps (deferred)
+
+Decision 0019's format-string, named-argument and `matches!` pattern gaps lie inside a
+measured macro's invocation, so no trigger's range equals them. R2 would credit such a gap G
+inside an innermost trigger T. It is **deferred**, because containment plus counts doesn't
+prove it:
+
+- **The geometry is the opposite of C3's.** C3 admits a generated row when its trigger lies
+  *inside* one reference gap. Here the trigger *contains* the gap. A generated use anchored
+  only at T can't be assigned to one of several subgaps by containment.
+- **What R2 would need,** if later specified:
+  - R1's per-use source ranges, to place every source use of T in or out of G;
+  - each generated use of T placed in G, or accounted for at a separately admitted enclosing
+    scope;
+  - any unplaceable generated use blocking every subgap of T.
+- **First fixtures:** the resolved and unresolved `matches!` pair, the resolved and missing
+  implicit-capture pair, and a named-argument label as a distinct control.
+
+Until R2 is specified and covered by emitted evidence, sub-trigger gaps take the fallback.
 
 ### What stays on the fallback
 
 The syntactic probe (sections 1–4) handles every gap the producer doesn't settle:
 
 - documents with no fresh rust-analyzer coverage;
+- documents whose driver has no R1 record;
 - gaps whose trigger isn't fully observed (`unobservable` built-in derives, `expandError`,
   `depthLimit`, `capped`, or inactive `cfg`);
+- gaps with any blocked use;
+- sub-trigger gaps (R2 is deferred);
 - gaps no trigger accounts for: `macro_rules!` bodies, derive-helper and other non-macro
-  attributes, and inert built-in attributes;
-- everything before R1, and before R2 for sub-trigger gaps.
+  attributes, and inert built-in attributes.
 
 In a producer-covered document these gaps use occurrence mode. Producer coverage also disables
 any linkage reasoning for the fallback ([section 2.6](#26-deferred-a-cargo-linkage-irrelevance-proof)).
@@ -248,9 +294,10 @@ falls back where it can't.
 | **Path** | Its language has no selected producer at the answer's basis, or the producer has no requested, selected, `complete` or `partial` coverage tuple for it. Then no producer site can exist there, so its sites are native, and native sites are paths. | Next to `::`, inside a `use` or `extern crate` run, or anywhere inside a user macro, a non-inert attribute or a `macro_rules!` body (a macro can paste any token into a path) |
 | **Occurrence** | A producer covers the document, including a historical projection (#620). | Anywhere outside comments and skipped literals |
 
-[Section 0](#0-producer-first)'s producer settlement runs first, including #1684's existing
-credit. A settled gap is never probed. Settlement discharges gaps only. It supplies no alias
-or macro inventory, so section 2 still reads the text of settled regions.
+[Section 0](#0-producer-first)'s producer settlement runs first. After #1793, Rust gaps have
+no phase-1 credit, so only R1 settles them. A settled gap is never probed. Settlement
+discharges gaps only. It supplies no alias or macro inventory, so section 2 still reads the
+text of settled regions.
 
 ## 2. The target's names N(M)
 
@@ -607,8 +654,9 @@ unsampled site's witness. So:
 
 ## 5. Producer (SCIP) evidence and #1684
 
-- **Producer settlement comes first** ([section 0](#0-producer-first)). #1684's phase-1 credit
-  is unchanged, and #1690's C5 proof, with R1 and R2, adds to it. Located skips, unlocated
+- **Producer settlement comes first** ([section 0](#0-producer-first)). For Rust it rests on
+  R1 alone: #1793 withdraws Rust phase-1 reference credit and keeps the rows. Non-Rust credit
+  is unchanged. Located skips, unlocated
   blockers, caps, exclusions and a stale or pending basis still block credit. Whole-document
   blockers make the whole document uncovered, and the whole document is then probed
   ([section 7](#7-non-rust-documents-and-whole-document-causes)).
@@ -702,37 +750,39 @@ estimates producer settlement, and the table below it estimates the fallback pro
 
 Of the 775 documents that have opaque regions in this approximation, the gap kinds each one
 holds put it in one of four groups. The approximation reads token trees, not rust-analyzer's
-actual expansion status, so it is a best case: it assumes every trigger in a group earns
-credit. The build measures the real rates.
+actual expansion or the R1 accounting. So it is a best case: it assumes every whole-trigger
+gap in a group earns R1 credit. The build measures the real rates.
 
 | Group | Documents | What settles or drops them |
 | --- | ---: | --- |
 | Only inert built-in attributes | 65 | The name-independent rule ([section 2.4](#24-when-nm-is-open)). No producer is needed, and it works with N(M) open. |
-| Whole-invocation triggers (plus inert attributes) | 46 | C5 credit: #1690 slice 5, plus R1 |
-| Also sub-trigger gaps (format captures, named arguments, `matches!` patterns) | 476 | C5 and R2: slice 5, R1 and R2 |
+| Whole-invocation triggers (plus inert attributes) | 46 | R1, with slice 5 for generated-use rows |
+| Also sub-trigger gaps (format captures, named arguments, `matches!` patterns) | 476 | R1 and R2, which is deferred |
 | Also a gap no producer proof covers (`macro_rules!` bodies, derive-helper or `doc` attributes) | 188 | The fallback probe |
 
-- **On this repository the inventory is incomplete,** because of the fixture packages'
-  `OUT_DIR` include and proc-macro crates (section 2.2). So N(M) is open, and the fallback can't
-  narrow by name: each of the 188 documents still counts for every target.
-- **A typical inbound answer here could fall from about 775 gap documents to about 188**,
-  once #1690 slice 5, R1 and R2 land and if every trigger earns credit.
-- **522 of the 775 (67%) depend on slice 5.** Of those, 476 also need R2.
-- **Without R1,** beyond what #1684's credit already settles today, only the 65
-  inert-attribute documents drop.
-- **Without R2,** about 664 remain (476 + 188).
-- **The 188 are the target of a later proof rule.** Derive-helper attributes are the largest
-  part (156 documents). One option is a rule crediting a helper attribute on an item whose
-  every derive trigger meets C5's clauses 1 and 3–7 with R1; built-in derives are
-  `unobservable` and wouldn't qualify.
-- **Earlier text here, now withdrawn:** that every answer on this repository keeps #1688's
-  behaviour. That was before producer-first.
+This repository's inventory is incomplete, because of the fixture packages' `OUT_DIR`
+include and proc-macro crates (section 2.2). So N(M) is open, and the fallback can't narrow by
+name: every unsettled gap document counts for every target.
+
+| Stage | Gap documents for a typical inbound answer |
+| --- | ---: |
+| Today (#1688) | about 775 |
+| After #1793, before R1 | about 710: only the 65 inert-attribute documents drop |
+| **R1 only** (no R2) | **about 664**: the 46 whole-trigger documents also settle |
+| R1 and R2, if R2 is later proved for every sub-trigger gap | about 188 |
+
+- **Without R2, most of the 775 → 188 improvement doesn't survive.** R1 alone reaches about
+  664, a 14% cut, because 476 of the documents also hold format-capture or `matches!` gaps,
+  and those stay on the fallback.
+- **Per Prime, the 476 aren't counted as attainable** until R2's cases are covered by emitted
+  evidence.
+- **On a checkout whose inventory is complete,** the fallback probe narrows those 664 by name
+  instead (the table below).
 
 The **`unprovenSites`** count is separate. With N(M) open on this repository, section 4 is
 off, and the sites no fresh producer binding proves (868 under `src/` on the installed index)
-stay unproven for every inbound answer. So until the inventory's incomplete inputs are
-handled, answers here stay `partial` even when every gap is settled. They name far fewer gap
-documents, though, and those depend on the target. The build measures this first.
+stay unproven for every inbound answer. So answers here stay `partial` even when every gap is
+settled. The build measures this first.
 
 ### The fallback probe
 
@@ -791,12 +841,10 @@ facade or macro definition it uses is **outside S**. Every fallback case also as
 5. **Option V, if accepted.** A private field name of M used in a region outside M's subtree
    is not a gap. A control inside the subtree is.
 6. **Producer-settled whole-trigger gap.** A `json!` or user-macro invocation gap. D has
-   fresh coverage and phase-1 credit, the trigger meets C5 clauses 1–8 with R1, and every
-   generated use is admitted. The gap is not a gap document. A C3 generated use in it with a
-   target in M is a site, and the answer shows it as one.
-7. **Producer-settled sub-trigger gap (R2).** A format-string capture gap inside a credited
-   `format!` trigger is settled.
-8. **Settled with N(M) open.** On a checkout with an unread document elsewhere, a
+   fresh coverage, the trigger's R1 record shows every use represented or excluded with none
+   blocked, and each represented use matches an admitted row. The gap is not a gap document.
+   A row in it with a target in M is a site, and the answer shows it as one.
+7. **Settled with N(M) open.** On a checkout with an unread document elsewhere, a
    producer-settled gap stays settled. Only the unsettled gaps fall back.
 
 **Negative cases (stay `partial`, or fall back):**
@@ -804,16 +852,25 @@ facade or macro definition it uses is **outside S**. Every fallback case also as
 - **Producer first:**
   - D's coverage is stale, pending or historical: the gap is not settled and takes the
     fallback.
-  - No phase-1 credit (a located skip, an unlocated blocker): not settled.
+  - Prime's #1793 cases, with only phase-1 credit and complete, all-zero #1690 accounting: an
+    unresolved `keep!(Present)`, and `format_args!("{Present}")` with an imported `const`. Not
+    settled.
+  - No R1 record, an older driver, or a capped or unsupported record: not settled.
+  - R1 shows a blocked use (unresolved, unrepresentable, or an unproved label or capture
+    role), or `eligibleUses` ≠ `represented + excluded`: not settled.
+  - A represented use with no matching admitted row: not settled.
+  - A nested or delegated trigger carrying an unresolved use, inside a `complete` outer
+    expansion: not settled.
+  - A located skip, or an unlocated blocker: not settled.
   - The trigger's expansion is `unobservable` (a built-in derive), `expandError`, `depthLimit`
     or `capped`, or a nested trigger isn't complete: not settled.
   - `uses` ≠ `descended`, `unresolvedLocal` > 0, `unrepresentedCalls` > 0, or a generated use
     with a typed skip: not settled.
   - Before #1690's slice 6, a would-be generated-member target: not settled.
-  - R1: a trigger whose expansion names an unresolved path (a fixture that leaves
-    `crate::provider::Original` unresolvable). It is not settled, and the gap counts.
-  - A gap that no trigger equals and R2 doesn't cover (a `macro_rules!` body, a derive helper):
+  - Sub-trigger gaps (R2 is deferred): the resolved and unresolved `matches!` pair, the
+    resolved and missing implicit-capture pair, and a named-argument label control. All take
     the fallback.
+  - A gap that no trigger equals (a `macro_rules!` body, a derive helper): the fallback.
   - The previous section 2.6 counterexamples stay as fixtures. They are now expected to fall
     back: ambient `RUSTFLAGS=--extern`, checked-in `[build] rustflags`, the reflexive
     incomplete input, and the git-ignored vendor bridge.
@@ -919,11 +976,17 @@ at #1674's [Probes](../amendments/mcp-readonly-pilot-contract/1674-answer-comple
 and at #1684's [Reference coverage](../amendments/mcp-readonly-pilot-contract/1684-producer-references-in-native-gaps.md#reference-coverage)
 (only if question 5 is answered yes). Draft text:
 
-> **Producer first.** A `reference` gap of a Rust document is settled by the producer when the
-> document's selected rust-analyzer coverage is fresh at the pin, #1684's reference credit
-> holds for the gap, and the gap's trigger is positively accounted. That means #1690's call
-> coverage proof (C5) over the trigger that equals the gap, or over the one innermost trigger
-> that contains it, together with a zero count of unresolved names. A settled gap is not a gap
+> **Producer first.** A `reference` gap of a Rust document is settled by the producer when all
+> of these hold:
+>
+> - the document's selected rust-analyzer coverage is fresh at the pin;
+> - the gap equals one trigger;
+> - a versioned, complete in-region use accounting from the driver covers every source and
+>   expansion use of that trigger and its nested and delegated triggers;
+> - every use is routed to an admitted row, a deduplication or a proved exclusion, with none
+>   blocked.
+>
+> #1684's phase-1 credit does not settle a Rust gap (#1793). A settled gap is not a gap
 > document. Its references are the producer's rows.
 >
 > **Inbound gaps name the target.** For Explore `in` and observed `users`, a searched Rust
@@ -979,7 +1042,8 @@ ratified by the supervisor under the owner's amendment-ratification delegation (
   2026-12-19 over #1684 and #1690 proofs;
 - sections 1, 2.1–2.4, 3 and 5.
 
-R1 is a driver protocol addition, so it rides with a #1690 slice and its amendment. Two parts
+R1 is a versioned driver protocol and reader addition, with its own release, qualification
+and amendment. R2 is deferred. Two parts
 go to the owner, because they change what was ruled or what `complete` rests on: section 4,
 which narrows #1688's membership of unknown sites, and question 3. Option V and the linkage
 proof are deferred.
@@ -991,28 +1055,24 @@ proof are deferred.
      producer binding proves, and only when N(M) is closed. Sites mapped to M are kept, and
      witnesses come from recorded kinds and full paths.
    - **Recommended:** yes, but it is moot on this repository while its inventory is
-     incomplete. It could be decided after slice 5 is measured.
+     incomplete. It could be decided after R1 is measured.
 2. **Option V: deferred** ([section 2.5](#25-option-v-visibility-deferred)). Under
    producer-first it touches only unsettled gaps in occurrence mode. Recommended: drop from
-   this change, and re-measure after slice 5, R1 and R2.
+   this change, and re-measure after R1.
 3. **The macro limit.** Sites that a proc macro, or a macro from outside the checkout,
    hard-codes into the calling crate with no spelling anywhere in the checkout. Producer-first
    narrows this to unsettled gaps: a proc macro whose expansion rust-analyzer observes
-   completely is accounted by C5. For the rest, are such sites covered by `rustNames`
+   completely is accounted by R1. For the rest, are such sites covered by `rustNames`
    ("macros … remain uncertain"), or does references need a `procMacros` limit code (a
    catalog change and a `toolVersion` bump)? Recommended: `rustNames`, stated in the
    amendment.
-4. **Order.** Recommended:
-   1. #1690 slices 3–5, with R1 in the driver protocol, so in #1731 if it is still open;
-   2. R2 with slice 5, or right after it;
-   3. #1788;
-   4. this note's fallback probe.
+4. **Order:** decided, as in the build order at the top.
 5. **#1684's call-list `referenceCoverage`:** apply the same producer settlement, and for the
    fallback the attribute-literal, alias-closure and macro-chain refinements, in the same
    change? Recommended: yes.
-6. **Supervisor:** does #1684's existing phase-1 reference credit already guard against source
-   names that rust-analyzer leaves unresolved, which add no SCIP occurrence? If it doesn't,
-   R1's count, or a source-side equivalent, should gate it too.
+6. **Phase-1 credit:** answered by Prime at `ef1a1da7`. It doesn't guard against unemitted
+   names, and [#1793](https://github.com/SquashMerge/trellis/issues/1793) withdraws it for
+   Rust.
 
 **Ruled (owner, 2026-12-19):**
 
