@@ -1,8 +1,14 @@
 # Design: literal-inert macros for the completeness probe (#1788)
 
 **Status: proposed, for design review before building** (owner rule of 2026-12-19: soundness
-work gets a reviewed design note first). Nothing here is built. Section 7 holds the proposed
-contract text. Section 8 lists the decisions that need the owner.
+work gets a reviewed design note first). Nothing here is built.
+
+Revised after the owner's ruling of 2026-12-19 that Rust completeness is **producer-first**.
+Where rust-analyzer positively proves a macro region, under #1690's C5, that proof settles
+the region. The syntactic rules in this note are the **fallback** for regions it doesn't
+settle. Section 2 says where each applies.
+
+Section 8 holds the proposed contract text. Section 9 lists the decisions that need the owner.
 
 ## 1. Problem
 
@@ -22,7 +28,7 @@ In the 2026-12-19 agent benchmark (aggregate figures from #1788):
 - agents then grepped to confirm, at about 0.4–0.9M tokens per run.
 
 On this repository the gap floor is about the same: roughly 26 documents, measured as in
-section 5. The causes are ordinary macros: `tokio::select!`, `tokio::join!`, the local
+section 6. The causes are ordinary macros: `tokio::select!`, `tokio::join!`, the local
 `selected_ensure!`, `control_ensure!`, `changed!`, `measured!` and `expired!`, and a
 test-generating `per_tool!`.
 
@@ -30,7 +36,136 @@ test-generating `per_tool!`.
 The repository's content is untrusted. Every counterexample from #1762's six review rounds must
 stay `partial`. The bar for a counterexample stays the same: a program stable rustc accepts.
 
-## 2. What doesn't change
+## 2. Producer-first: where rust-analyzer settles a macro region
+
+By owner ruling (2026-12-19), a Rust macro region is settled by rust-analyzer's own expansion
+wherever the producer covers the document at the pin with a positive proof. The syntactic
+rules in sections 4–8 then never see that region. They apply only to the regions the
+producer doesn't settle.
+
+### 2.1 What settles a region: #1690's C5 credit
+
+#1690 ([design](1690-producer-callness-and-reference-paging.md)) already defines the proof.
+For the regions it credits, it gives #1788 everything it needs, and more:
+
+- **Every macro is covered,** not only literal-inert ones: cross-document macros, ecosystem
+  macros, and proc macros with a working server.
+- **Outgoing calls are settled too,** which the rules in this note never do.
+
+A region is settled when its `callee` gap G earns credit under
+[C5, "call coverage needs a positive proof"](1690-producer-callness-and-reference-paging.md#c5-call-coverage-needs-a-positive-proof).
+That needs all eight clauses:
+
+1. the document's extension is `complete`, with its trigger inventory present;
+2. exactly one trigger T has a range equal to G's;
+3. T's expansion, and every trigger nested in it, is `complete`;
+4. T's `uses` count equals its `descended` count;
+5. T has no `unresolvedLocal`, and every `generated` record of T was admitted without a skip;
+6. T's `unrepresentedCalls` is 0;
+7. no located skip intersects G, and no unlocated skip blocks the document;
+8. phase 1's reference credit holds for the same region. This is #1684's region settlement
+   ([reference coverage](../amendments/mcp-readonly-pilot-contract/1684-producer-references-in-native-gaps.md#reference-coverage)):
+   the current selected producer and basis, authenticated `Covered` input, and complete
+   reference-use settlement.
+
+**The facts and proofs behind the credit:**
+
+- **[A1](1690-producer-callness-and-reference-paging.md#a1-where-the-data-comes-from-in-rust-analyzer)**
+  records, per trigger: the trigger inventory; the expansion status; the `descended`,
+  `uses`, `unresolvedLocal` and `unrepresentedCalls` counts; and the origin and call-ness of
+  each expanded token.
+- **[C1](1690-producer-callness-and-reference-paging.md#c1-producer-calls)** admits
+  `source`-origin producer calls. A call to the target written inside a macro's arguments,
+  such as `selected_ensure!(check(x), "…")`, is a row.
+- **[C3](1690-producer-callness-and-reference-paging.md#c3-generated-uses-ownership-and-proof)**
+  admits `definitionBody`- and `generated`-origin uses. A call that a macro body emits, such
+  as `target() + $x`, is a row with the anchor range. Its proof is the `generatedUse` claim,
+  and one proof wins per row.
+
+So in a credited region, every call to the target is an admitted producer row. The region
+can't hide one, and the name probe doesn't read it.
+
+**Which slice provides what:**
+
+| Slice | Provides |
+|---|---|
+| 2 (#1731) | The driver emits A1's data. No pin lands. |
+| 3 | The reader, validation, storage and the v2 pin. The data is stored, and no facts are published yet. |
+| 4 | C1 producer calls. |
+| 5 | C3 generated uses and **C5 credit**. Credit first exists here. |
+| 6 | C4 generated members. Until slice 6, a use whose target would be a generated member blocks its region. |
+
+**Where credit applies.** Per C5's "What credit does" and the owner's answer (7) on #1690, a
+credited G leaves #1674's call `completeness.gapDocuments` **only for explicitly scoped
+reads of the subjects it covers**: the standalone incoming and outgoing call lists, and
+Explore's calls sections. Native traversal, counts and labels stay distinct.
+
+**Call graphs don't get C5 credit in phase 2.** They take it only with Phase 3's
+"completeness per hop". That is my reading of #1690, and the supervisor should confirm it.
+Until then, a caller graph's documents are judged by the fallback (2.2), even on a checkout
+where the producer runs.
+
+### 2.2 Where the fallback applies
+
+Sections 4–8 apply, per region, to every `callee` gap of a document in an answer's scope
+that has no C5 credit for that read:
+
+- **No producer:** none is configured, the language has no selected producer, or the
+  producer isn't qualified for the target.
+- **Coverage not current:** it is stale, pending or missing at the pin, or the document's
+  extension is capped, `bare` or absent.
+- **No proof for the region:**
+  - an inactive `cfg` or feature, so the trigger doesn't expand;
+  - a proc macro with no server, or a build script that failed (`expandError`);
+  - `unobservable` derives, or `depthLimit` or `capped` expansions;
+  - unresolved locals, unrepresented calls or skips;
+  - a would-be generated-member target before slice 6.
+- **Gaps with no trigger:** a `macro_rules!` body gap is one. This matters for A below: the
+  body of a local macro is always probed by the fallback, so a name the body spells still
+  counts.
+- **Reads C5 doesn't credit:** call graphs, until Phase 3.
+
+The two compose per region. Credited gaps leave the answer's inventory. The #1738 probe, with
+this note's rules A–C, runs over the gaps that remain.
+
+The identity scan still reads the whole document text. A document leaves `gapDocuments` when
+no remaining region could hold a site. Since credit only removes regions, the two together
+are sound when each is.
+
+### 2.3 The cross-document `selected_ensure!` question
+
+- **On this repository,** rust-analyzer is configured and covers most Rust documents. Its
+  `selected_ensure!` invocations are fn-like `macro_rules!` triggers that expand completely.
+  - **Standalone call lists:** after slices 3–5, the nine documents that import it should
+    earn C5 credit. Decision D (section 9) is then **moot here** for those lists, as long as
+    the documents' coverage is current and complete. The slice-5 re-measure should confirm
+    this, because some documents here have failed or partial semantic coverage today.
+  - **Caller graphs:** those documents stay on the fallback until Phase 3, so they still
+    count there.
+- **On producer-less checkouts,** and for documents the producer doesn't prove, the case
+  remains exactly as section 6 estimates.
+- **The cross-document resolver** (section 9, D) is still sound to build, but it is worth
+  much less now:
+  - it would help only producer-less checkouts, failed or stale documents, and call graphs
+    before Phase 3;
+  - it needs a bounded resolver across documents, with its own design.
+
+  I recommend filing it as a **deferred follow-up**. Decide after the slice-5 re-measure,
+  and after Phase 3 settles graph completeness.
+
+### 2.4 Build order
+
+1. **#1690 slices 3, 4 and 5 first.** They settle the regions the producer covers, for every
+   kind of macro, in both directions.
+2. **#1788 A–C after, or in parallel** if a builder is free.
+   - They are cheap and independent: the scanner and identity code in
+     `src/store/unmeasured.rs`, plus fixtures. They need no producer data.
+   - #1690 slice 5's credit acts on which regions are read, so the two meet only where the
+     inventory is chosen. A rebase settles that.
+3. **#1788's re-measure is reported both ways:** producer-less (the native index only, as in
+   section 6) and with the producer after slice 5.
+
+## 3. What doesn't change
 
 - **Outgoing calls and callee graphs** (`Probe::CallWithin`). Every user-macro invocation in a
   declaration stays a gap, whether inert or not. A macro can emit a call without any literal:
@@ -52,7 +187,7 @@ stay `partial`. The bar for a counterexample stays the same: a program stable ru
 - **No stored fact, input, output shape or catalog text changes.** `toolVersion` is unchanged,
   as it was for #1738.
 
-## 3. Proposal
+## 4. Proposal
 
 There are three independent parts. Each is sound on its own and can land on its own:
 
@@ -60,7 +195,10 @@ There are three independent parts. Each is sound on its own and can land on its 
 - **B:** additions to the known-crate list;
 - **C:** two precision fixes to the existing scan.
 
-Section 8 has a fourth part, D: cross-document macros. It is not proposed for building
+All three are the producer-first **fallback** (section 2): they read only regions without
+C5 credit.
+
+Section 9 has a fourth part, D: cross-document macros. It is not proposed for building
 without an owner decision.
 
 ### A. Literal-inert local macros
@@ -130,7 +268,7 @@ end of the file for a definition at file level.
   All of these resolve through path-based scope, which this reader doesn't follow.
 - **Cross-document:** an invocation that relies on a definition in another document stays
   untrusted. That covers a parent file's definition before `mod this;`, a `#[macro_use] mod`,
-  `use crate::store::selected_ensure;` and `#[macro_export]` paths. See section 8, D.
+  `use crate::store::selected_ensure;` and `#[macro_export]` paths. See section 9, D.
 
 #### A3. When a definition is inert
 
@@ -288,7 +426,7 @@ inert.
 - **Calls still found.** The expansion can call a fixed name from a transcriber. Every
   transcriber involved is in the same document, inside a `macro_definition` gap, so a name
   probe finds the name there and counts the document. It can also call an identifier passed
-  in `I`, which stays in the calls mask at `p`. Outgoing calls are unchanged (section 2).
+  in `I`, which stays in the calls mask at `p`. Outgoing calls are unchanged (section 3).
 
 ### B. Known-crate additions
 
@@ -348,7 +486,7 @@ Two entries are not proposed:
   under the stated `procMacros` limit, so they need no entry.
 - **Optional, `candle_core::bail!`:** this is `Err(Error::Msg(format!(…)))`. It is used by one
   document here, so it's a narrow crate to put on a general list. It is a supervisor call
-  (section 8).
+  (section 9).
 
 ### C. Two precision fixes to the existing scan
 
@@ -375,11 +513,11 @@ Both make the scan more exact. Neither trusts anything new.
   - **Elsewhere,** rustc parses it as an ordinary identifier: a field, a variable, a method or
     a path segment.
 
-## 4. What stays partial, and why
+## 5. What stays partial, and why
 
 | Case | Why it stays partial |
 |---|---|
-| A macro defined in **another document**, such as `use crate::store::selected_ensure;`, `#[macro_use] mod macros;`, a parent file's definition or `$crate::m!` | Path-based resolution across documents, re-exports and globs isn't followed. The using document can't see the transcriber. Section 8, D. |
+| A macro defined in **another document**, such as `use crate::store::selected_ensure;`, `#[macro_use] mod macros;`, a parent file's definition or `$crate::m!` | Path-based resolution across documents, re-exports and globs isn't followed. The using document can't see the transcriber. Section 9, D. |
 | A local macro that **forwards a literal to `include!`**, `include_str!`, `include_bytes!`, `concat!` or `env!`, directly or through a local macro | T1. Transitive forwarding is covered, at any depth up to 8. |
 | A local macro that passes a **`$x:tt` or `$x:literal` into any of those**, or into a cross-document or unknown macro | T1. |
 | **tt-munchers**, reordering macros, separator-changing repetitions and `$a $b $c` glue | T3. They can assemble an invocation the caller never wrote. |
@@ -396,7 +534,7 @@ Both make the scan more exact. Neither trusts anything new.
 
 All of these are conservative `partial`s. None is a new stated limit.
 
-## 5. Expected effect
+## 6. Expected effect
 
 **Method.** This is an estimate, not a measurement. It was made at `82ffb18f` without a
 build, using a token-level model of #1738's scan. The model reads every tracked `.rs`
@@ -428,15 +566,25 @@ and it costs nothing.
   `core`.
 - **`qwen3.rs`**, unless `candle_core` is added.
 
-So parts A to C cut the floor by **about 55%**, from 26 to 12 (11 with candle). That isn't the
-issue's acceptance: "calls answers for targets that no macro literal names come back
-`complete`". On a repository shaped like this one, the cross-document `selected_ensure!` is
-most of what's left. Meeting the acceptance needs part D, or an owner amendment to the
-acceptance (section 8).
+So, **without a producer**, parts A to C cut the floor by **about 55%**, from 26 to 12 (11 with
+candle). That isn't the issue's acceptance: "calls answers for targets that no macro literal
+names come back `complete`". On a producer-less checkout shaped like this one, the
+cross-document `selected_ensure!` is most of what's left.
 
-The builder re-measures with the real binary, as #1762 did, and reports the figure in the PR.
+**With the producer** (section 2), after #1690 slice 5, standalone call lists here should
+lose every floor document whose invocation regions earn C5 credit. That includes the nine
+cross-document ones, whatever the macro. The fallback then matters for:
 
-## 6. Tests
+- caller graphs, until Phase 3;
+- documents whose producer coverage fails or is stale;
+- regions C5 leaves out.
+
+The table above is the producer-less, native-index-only case.
+
+The builder re-measures with the real binary, as #1762 did. The PR reports the result both
+producer-less and, once slice 5 has landed, with the producer.
+
+## 7. Tests
 
 Unit tests go in `src/store/unmeasured.rs` (`unmeasured::tests`): scanner masks, the inert
 classification and the bounds. Published-fixture tests go in
@@ -543,7 +691,7 @@ an included file whose text calls the target:
 - **B4.** The bound applies per document, including an `include!` target. An includer with
   64 definitions, including a target with its own 64, is `complete`.
 
-## 7. Contract
+## 8. Contract
 
 The implementation PR adds
 `docs/amendments/mcp-readonly-pilot-contract/1788-inert-macro-literals.md`. It amends
@@ -589,6 +737,10 @@ text, for parts A–C:
 >   is read as the attribute only inside an attribute's brackets or a macro's tokens.
 >
 > Any other macro, a macro defined in another document included, stays a user macro.
+>
+> These rules read only the regions that producer evidence doesn't settle. A `callee` gap
+> that earns #1690's positive call-coverage credit (C5) leaves the read's inventory first,
+> for the reads that credit applies to.
 
 **Ratification route.**
 
@@ -599,13 +751,20 @@ text, for parts A–C:
     falls under the same limit as `serde_json` does today.
   - Building A on rustc's E0659 (A2) is a premise, not a new limit. Programs that rustc
     rejects have no sites, and N9 checks the premise.
-- **Owner:** anything in section 8.
+- **Owner:** anything in section 9.
 
-## 8. Decisions for the owner
+## 9. Decisions for the owner
 
-1. **D: cross-document macros, needed for #1788's acceptance here.** After parts A–C, the
-   largest remaining cause on this repository is one macro defined in `store.rs` and used in
-   nine other documents. Proving such a use sound needs a bounded resolver:
+1. **D: cross-document macros, now a deferred fallback follow-up.** The producer-first ruling
+   changes this. Where rust-analyzer covers a document, #1690's C5 settles a cross-document
+   macro's invocation with no resolver (section 2.3). D matters only for:
+   - producer-less checkouts;
+   - documents the producer doesn't prove;
+   - caller graphs before Phase 3.
+
+   Without a producer, the largest remaining cause on this repository after A–C is one
+   macro defined in `store.rs` and used in nine other documents. Proving such a use sound
+   needs a bounded resolver:
    - **Resolve the import:** `use crate::…::m` (or `self`/`super`) in the module that
      contains the invocation resolves to exactly one captured document's top-level
      `macro_rules! m` plus `pub(crate) use m;`.
@@ -619,12 +778,14 @@ text, for parts A–C:
      resolve at the call site.
 
    That changes "a `macro_rules!` of the same document included" and adds lookups to the
-   include-style walk. It needs its own design note. **Options:**
-   - (a) build A–C now, and file D as a follow-up design;
-   - (b) amend #1788's acceptance to "the floor falls to the cross-document cases";
-   - (c) do both.
-
-   I recommend (a) plus (b).
+   include-style walk. It needs its own design note. **Recommendation:**
+   - build #1690 slices 3–5 first, and A–C after or in parallel (section 2.4);
+   - file D as a deferred follow-up, and decide on it after the slice-5 re-measure and
+     Phase 3's graph completeness;
+   - restate #1788's acceptance in two parts:
+     - with the producer, standalone call lists for targets that no macro literal names
+       come back `complete` on the documents C5 credits;
+     - without it, the floor falls to the cross-document cases.
 2. **`candle_core::bail!` on the list** (1 document here). It is a supervisor-level call. I
    lean no: the list should hold widely used crates, and a project-specific entry sets a
    precedent for corpus-tuning.
