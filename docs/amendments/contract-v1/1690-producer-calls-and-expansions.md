@@ -3,7 +3,7 @@
 - **Issue:** [#1690](https://github.com/SquashMerge/trellis/issues/1690)
 - **Owner ruling:** extend the resident rust-analyzer driver to emit call-ness, expansion origin, triggers and generated members, bounded and versioned (owner, 2026-12-13, on [#1690](https://github.com/SquashMerge/trellis/issues/1690)); the design, accepted with the owner's rulings of 2026-12-16/17 on [#1728](https://github.com/SquashMerge/trellis/pull/1728); the descriptor stays format 1 with an optional `extensions` field (supervisor decision, 2026-12-17)
 - **Date:** 2026-12-17
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-20 under the owner's amendment-ratification delegation (2026-11-08). It implements the owner-approved #1690 design (slice 3, D5), and Prime2 cleared the source at 23c9545f.
 - **Amends:** [Batch admission](../../semantic-evidence/contract-v1.md#batch-admission-61-amendment-owner-ruling-2026-10-26)
 
 This amends [#1684: producer references in native gaps](1684-producer-references-in-native-gaps.md)

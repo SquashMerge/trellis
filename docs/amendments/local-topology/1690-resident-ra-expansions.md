@@ -3,7 +3,7 @@
 - **Issue:** [#1690](https://github.com/SquashMerge/trellis/issues/1690)
 - **Owner ruling:** extend the resident rust-analyzer driver to emit call-ness, expansion origin, triggers and generated members, bounded and versioned, following #1419's pin and release flow (owner, 2026-12-13, on [#1690](https://github.com/SquashMerge/trellis/issues/1690)); the design, accepted with the owner's rulings of 2026-12-16/17 on [#1728](https://github.com/SquashMerge/trellis/pull/1728)
 - **Date:** 2026-12-13
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-20 under the owner's amendment-ratification delegation (2026-11-08). It implements the owner-approved #1690 design (slice 3, D5), and Prime2 cleared the source at 23c9545f.
 - **Amends:** [Automatic producer re-runs (#660)](../../local-topology.md#automatic-producer-re-runs-660)
 
 This amends [#1419: rust-analyzer's resident row runs the released driver](1419-rust-analyzer-resident.md).
