@@ -2215,6 +2215,15 @@ fn literals_a_macro_could_forward_stay_partial() {
             vec![],
             "pub fn caller",
         ),
+        // T1: a repetition could extend a fixed path with a qualifier (Prime2 on #1799).
+        (
+            "macro_rules! run { ($file:literal $(, $q:ident)?) => { $($q ::)? std::stringify!($file) }; }\npub fn caller() -> &'static str { let x = run!(\"code parts/piece.inc\", fwd); x }\n".into(),
+            vec![(
+                "src/fwd.rs",
+                "pub mod std { pub use crate::forward as stringify; }\npub fn helper() {}\n",
+            )],
+            "pub fn caller",
+        ),
         // N12, B qualification.
         (
             "pub fn caller() -> i32 { helper::select! { \"code parts/piece.inc\" } }\n".into(),
@@ -2698,5 +2707,33 @@ fn producer_rows_settle_no_rust_call_gap() {
         let head = fixture.advance();
         seal(&fixture);
         check(calls(&fixture, head, &absent));
+    }
+}
+
+/// #1788: Rust's whitespace separates tokens, so N22's keyword passed with an invisible
+/// U+200E after it still binds and loads a module (Prime2 on #1799).
+#[test]
+fn an_invisible_separator_does_not_hide_a_binding_word() {
+    for lib in [
+        "pub fn target() -> i32 { 1 }\nmacro_rules! load { ($keyword:ident, $name:ident) => { $keyword $name; }; }\nload!(mod\u{200E}, tokio);\npub fn caller() -> i32 {\n    tokio::select!(\"code parts/piece.inc\")\n}\n",
+        "pub fn target() -> i32 { 1 }\nmacro_rules! load { ($keyword:ident, $name:ident) => { $keyword $name; }; }\nload!(mod\u{200E}, hidden);\npub fn caller() -> i32 { hidden::f() }\n",
+    ] {
+        let completeness = target_completeness(&[
+            ("src/lib.rs", lib),
+            ("src/code parts/piece.inc", "target()\n"),
+            (
+                "src/tokio.rs",
+                "pub(crate) use crate::select;\npub fn helper() {}\n",
+            ),
+        ]);
+        assert_eq!(completeness["status"], "partial", "{lib} {completeness}");
+        assert!(
+            completeness["gaps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|gap| gap["path"] == "src/lib.rs"),
+            "{lib} {completeness}"
+        );
     }
 }

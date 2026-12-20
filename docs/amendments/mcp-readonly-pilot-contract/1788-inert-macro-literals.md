@@ -33,7 +33,10 @@ reference gap.
   carry a `path` attribute is a user macro.
 
   Every definition of `m` in the document must be literal-inert, and only the first 64
-  definitions and 64 KiB of definition text are read. An unqualified `m!` inside the
+  definitions and 64 KiB of definition text are read. Their analysis is also bounded: 2^18
+  steps per document, counting every parsed token, visited element and neighbour set, and 32
+  levels of nested groups and repetitions. Past any bound, the definition being read and
+  every later one are not literal-inert. An unqualified `m!` inside the
   textual scope of such a definition, and outside every `macro_rules!` body, is
   literal-inert. That scope is the rest of the definition's enclosing block. Its literals
   are skipped as a proved list macro's are. Its other tokens are matched by name, and it
@@ -43,7 +46,9 @@ reference gap.
   `tracing::{enabled, span, trace_span, debug_span, info_span, warn_span, error_span}`,
   `log::{log, log_enabled}` and `anyhow::format_err` are proved only when qualified by
   exactly their crate. `tokio` and `futures` join the known crates. `thread_local` joins
-  the std entries, under their existing rule.
+  the std entries, under their existing rule, with `std` as its only crate.
+- **Tokens.** Rust's whitespace (Pattern_White_Space: the ASCII whitespace with vertical tab,
+  U+0085, U+200E, U+200F, U+2028 and U+2029) separates tokens wherever these rules read them.
 - **Keywords and `macro_use`.** A keyword of every edition (2015's strict and reserved
   keywords; not `async`, `await`, `dyn`, `try` or `gen`) before `!` is the operator, not a
   macro. `macro_use` is read as the attribute only inside an attribute's brackets or a
@@ -83,7 +88,8 @@ Any other macro, a macro defined in another document included, stays a user macr
   body, matchers included, is scanned for binding words; an invocation inside a
   `macro_rules!` body is never literal-inert; a wild run must border its own group's edge,
   `,` or `;`, not a neighbouring group's delimiter; a transcriber repetition of a `tt` must
-  repeat with exactly the matcher's separator.
+  repeat with exactly the matcher's separator; a fixed path in a transcriber is proved only
+  when nothing before it, a repetition's last token included, could add a qualifier.
 
 `toolVersion` is unchanged: no input, output shape or catalog text changes, only which
 documents an answer counts and names, as for #1738.

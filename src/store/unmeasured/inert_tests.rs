@@ -220,6 +220,16 @@ fn definitions_that_could_change_a_literal_are_not_inert() {
             "macro_rules! strip { ($q:ident $c:tt $($t:tt)*) => { $($t)* }; }\n",
             "strip!(tokio :: select!(\"piece.inc\"))",
         ),
+        // T1: a repetition before a fixed path could extend it with a qualifier
+        // (`run!("piece.inc", fwd)` invokes `fwd::std::stringify!`).
+        (
+            "macro_rules! run { ($file:literal $(, $q:ident)?) => { $($q ::)? std::stringify!($file) }; }\n",
+            "run!(\"piece.inc\", fwd)",
+        ),
+        (
+            "macro_rules! run { ($file:literal $(, $q:ident)?) => { $($q)? ::std::stringify!($file) }; }\n",
+            "run!(\"piece.inc\", fwd)",
+        ),
         // T3, a run beside other tokens, or substituted twice.
         (
             "macro_rules! m { ($($t:tt)*) => { x $($t)* }; }\n",
@@ -434,6 +444,8 @@ fn ecosystem_macros_are_proved_only_qualified() {
             "futures::join! { \"piece.inc\" }",
         ),
         ("", "tokio::spawn! { \"piece.inc\" }"),
+        // `thread_local!` is proved unqualified or as `std::thread_local!` only.
+        ("", "core::thread_local!(static X: &str = \"piece.inc\")"),
     ] {
         let document = format!("{header}pub fn caller() {{ let _ = {call}; }}\n");
         assert_eq!(any_name(&document, call), call.find('"'), "{document}");
@@ -610,4 +622,75 @@ fn a_poisoned_document_has_no_inert_macro() {
         ),
         Some(3)
     );
+}
+
+/// Rust's whitespace (Pattern_White_Space) separates tokens, so a binding word followed by an
+/// invisible separator such as U+200E is still that word, for C3 and for C4 (Prime2 on
+/// #1799).
+#[test]
+fn rust_whitespace_separates_a_binding_word() {
+    for space in [
+        "\u{200E}", "\u{200F}", "\u{0085}", "\u{2028}", "\u{2029}", "\u{000B}", "\u{000C}",
+    ] {
+        let text = format!("mod{space}tokio");
+        let words: Vec<&str> = Lexer::new(text.as_bytes())
+            .map(|(from, to, _)| &text[from..to])
+            .collect();
+        assert_eq!(words, ["mod", "tokio"], "{space:?}");
+        let load = "macro_rules! load { ($keyword:ident, $name:ident) => { $keyword $name; }; }\n";
+        // C3: a generated `mod tokio;` could rebind the qualifier.
+        let call = "tokio::select!(\"piece.inc\")";
+        let document =
+            format!("{load}load!(mod{space}, tokio);\npub fn caller() {{ let _ = {call}; }}\n");
+        assert!(identity(&document).poisoned, "{space:?}");
+        assert_eq!(any_name(&document, call), call.find('"'), "{space:?}");
+        // C4: a literal-free invocation that loads a module holds any name.
+        let call = format!("load!(mod{space}, hidden)");
+        let document = format!("{load}{call};\n");
+        assert!(
+            probe(&document, &call, Probe::Name("target")).is_some(),
+            "{space:?}"
+        );
+        // The same holds between a word and `!`, and in the identity scan.
+        let document = format!("pub fn f() {{ let _ = other!(use{space}x as y); }}\n");
+        assert!(identity(&document).poisoned, "{space:?}");
+    }
+}
+
+/// A5: the analysis of nested repetitions is charged step by step, so its work stays within
+/// [`macros::STEPS`] whatever their shape; past the bound, and past the nesting bound, the
+/// definition is not inert (Prime2 on #1799).
+#[test]
+fn nested_repetitions_are_bounded_in_steps() {
+    // Nested unseparated repetitions, each with several elements.
+    let nested = |levels: usize| {
+        let mut matcher = "$a:ident b".to_owned();
+        for level in 0..levels {
+            matcher = format!("$( c{level} {matcher} d )*");
+        }
+        format!(
+            "macro_rules! deep {{ ({matcher}) => {{ 1 }}; }}\npub fn caller() {{ let _ = deep!(\"piece\"); }}\n"
+        )
+    };
+    let read = |document: &str| {
+        let mut read = macros::Document::read(document.as_bytes());
+        let inert = !read.inert(&Identity::default()).is_empty();
+        (inert, read.steps())
+    };
+    let (proved, steps) = read(&nested(5));
+    assert!(proved);
+    assert!(steps < macros::STEPS / 4, "{steps}");
+    let document = nested(13);
+    assert!(document.len() < 512);
+    let (proved, steps) = read(&document);
+    assert!(!proved);
+    assert!(steps <= macros::STEPS + 64, "{steps}");
+    assert!(!inert(&document, "deep!"));
+    // Groups nested past the bound.
+    let groups = format!(
+        "macro_rules! deep {{ ({}$s:literal{}) => {{ $s }}; }}\npub fn caller() {{ let _ = deep!(\"piece\"); }}\n",
+        "(".repeat(macros::NESTING + 1),
+        ")".repeat(macros::NESTING + 1),
+    );
+    assert!(!read(&groups).0);
 }

@@ -296,7 +296,7 @@ const LITERAL_MACROS: &[(&[u8], &[&[u8]])] = &[
     (b"compile_error", STD),
     // #1788 B3: binding-safe, ratified by the supervisor (2026-12-20). Its tokens still get
     // every nested check.
-    (b"thread_local", STD),
+    (b"thread_local", &[b"std"]),
     (b"json", &[b"serde_json"]),
     (b"anyhow", &[b"anyhow"]),
     (b"bail", &[b"anyhow"]),
@@ -462,6 +462,12 @@ impl Iterator for Lexer<'_> {
         loop {
             let at = self.at;
             let byte = *text.get(at)?;
+            // #1788: Rust's whitespace (Pattern_White_Space) separates tokens.
+            let space = rust_space(text, at);
+            if space > 0 {
+                self.at += space;
+                continue;
+            }
             let (end, lexeme) = match byte {
                 b'/' if text.get(at + 1) == Some(&b'/') => {
                     let end = text[at..]
@@ -484,10 +490,7 @@ impl Iterator for Lexer<'_> {
                     None => return self.stop(),
                 },
                 byte if word_byte(byte) => {
-                    let mut word = text[at..]
-                        .iter()
-                        .position(|&byte| !word_byte(byte))
-                        .map_or(text.len(), |n| at + n);
+                    let mut word = word_end(text, at);
                     let hashes = text[word..].iter().take_while(|&&b| b == b'#').count();
                     let prefix = &text[at..word];
                     let next = text.get(word + hashes);
@@ -513,10 +516,7 @@ impl Iterator for Lexer<'_> {
                             && next.is_some_and(|&byte| identifier_byte(byte))
                         {
                             // A raw identifier, `r#name`, is one token.
-                            word = text[word + 1..]
-                                .iter()
-                                .position(|&byte| !word_byte(byte))
-                                .map_or(text.len(), |n| word + 1 + n);
+                            word = word_end(text, word + 1);
                         }
                         // A byte literal `b'x'` is read from its quote. Any other word
                         // directly before a quote is not a token boundary this scan knows.
@@ -529,10 +529,6 @@ impl Iterator for Lexer<'_> {
                             _ => (word, Lexeme::Word),
                         }
                     }
-                }
-                byte if byte.is_ascii_whitespace() => {
-                    self.at += 1;
-                    continue;
                 }
                 _ => (at + 1, Lexeme::Punct),
             };
@@ -827,6 +823,8 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
             }
         }
     }
+    blank_rust_spaces(&mut scan.calls);
+    blank_rust_spaces(&mut scan.references);
     scan
 }
 
@@ -1330,6 +1328,42 @@ fn concat_expr(code: &[u8]) -> bool {
 
 fn word_byte(byte: u8) -> bool {
     identifier_byte(byte) || byte >= 0x80
+}
+
+/// The length of the Rust whitespace character (Pattern_White_Space) at `at`, or 0: ASCII
+/// tab, line feed, vertical tab, form feed, carriage return and space, U+0085, U+200E LEFT-TO-RIGHT
+/// MARK, U+200F RIGHT-TO-LEFT MARK, U+2028 and U+2029 (#1788). Rustc separates tokens at each.
+fn rust_space(text: &[u8], at: usize) -> usize {
+    match text.get(at..) {
+        Some([b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' ', ..]) => 1,
+        Some([0xc2, 0x85, ..]) => 2,
+        Some([0xe2, 0x80, 0x8e | 0x8f | 0xa8 | 0xa9, ..]) => 3,
+        _ => 0,
+    }
+}
+
+/// The end of the word starting at `from`: its word bytes up to Rust whitespace.
+fn word_end(text: &[u8], from: usize) -> usize {
+    let mut at = from;
+    while at < text.len() && word_byte(text[at]) && rust_space(text, at) == 0 {
+        at += 1;
+    }
+    at
+}
+
+/// Write every non-ASCII or vertical-tab Rust whitespace character in `mask` as ASCII spaces,
+/// so the byte-level readers of a mask see it as whitespace. Offsets are kept.
+fn blank_rust_spaces(mask: &mut [u8]) {
+    let mut at = 0;
+    while at < mask.len() {
+        let space = rust_space(mask, at);
+        if space > 0 {
+            mask[at..at + space].fill(b' ');
+            at += space;
+        } else {
+            at += 1;
+        }
+    }
 }
 
 /// The end of the nested block comment opening at `at`, past its `*/`.

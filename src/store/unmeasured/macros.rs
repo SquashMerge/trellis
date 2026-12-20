@@ -11,6 +11,31 @@ pub(super) const DEFINITIONS: usize = 64;
 pub(super) const DEFINITION_BYTES: usize = 64 << 10;
 /// How deep local macros may invoke one another (A5).
 pub(super) const DEPTH: usize = 8;
+/// How many analysis steps one document read takes over its definitions: parsed tokens,
+/// visited nodes and neighbour sets, nested repetitions included (A5). Past it, the definition
+/// being judged and every later one are not inert.
+pub(super) const STEPS: usize = 1 << 18;
+/// How deeply a definition's groups and repetitions may nest (A5).
+pub(super) const NESTING: usize = 32;
+
+/// The analysis steps one document read has taken.
+#[derive(Default)]
+struct Budget {
+    used: std::cell::Cell<usize>,
+}
+
+impl Budget {
+    /// Take `steps` more; whether the total is still within [`STEPS`].
+    fn charge(&self, steps: usize) -> bool {
+        let used = self.used.get().saturating_add(steps);
+        self.used.set(used);
+        used <= STEPS
+    }
+
+    fn exhausted(&self) -> bool {
+        self.used.get() > STEPS
+    }
+}
 
 /// The words that bind a name or load a module (C3, C4, T9).
 const BINDING: &[&[u8]] = &[b"mod", b"use", b"extern", b"macro", b"macro_rules"];
@@ -108,6 +133,7 @@ pub(super) struct Document<'t> {
     pub(super) macro_use: Vec<usize>,
     /// The names a `macro m` item defines (A1.5).
     declared: BTreeSet<Vec<u8>>,
+    budget: Budget,
 }
 
 impl<'t> Document<'t> {
@@ -147,9 +173,16 @@ impl<'t> Document<'t> {
             definitions: Vec::new(),
             macro_use: Vec::new(),
             declared: BTreeSet::new(),
+            budget: Budget::default(),
         };
         document.walk();
         document
+    }
+
+    /// The analysis steps taken so far (A5).
+    #[cfg(test)]
+    pub(super) fn steps(&self) -> usize {
+        self.budget.used.get()
     }
 
     fn word(&self, at: usize) -> &'t [u8] {
@@ -481,7 +514,7 @@ impl<'t> Document<'t> {
                 arm.check(self, identity, &mut local)?;
             }
         }
-        (depth <= DEPTH).then_some(depth)
+        (depth <= DEPTH && !self.budget.exhausted()).then_some(depth)
     }
 
     /// A1.2: a definition's outer attributes are all on the closed list.
@@ -678,6 +711,7 @@ struct Parser<'d, 't> {
     at: usize,
     end: usize,
     ids: usize,
+    nesting: usize,
 }
 
 impl Parser<'_, '_> {
@@ -712,6 +746,10 @@ impl Parser<'_, '_> {
 
     /// The elements up to `end` (a group's close), in a matcher when `matcher`.
     fn elements(&mut self, end: usize, matcher: bool) -> Option<Vec<Node>> {
+        if self.nesting >= NESTING || !self.document.budget.charge(1) {
+            return None;
+        }
+        self.nesting += 1;
         let outer = self.end;
         self.end = end;
         let mut nodes = Vec::new();
@@ -747,10 +785,14 @@ impl Parser<'_, '_> {
                     Elem::Punct(text)
                 }
             };
+            if !self.document.budget.charge(1) {
+                return None;
+            }
             let node = self.node(elem);
             nodes.push(node);
         }
         self.end = outer;
+        self.nesting -= 1;
         Some(nodes)
     }
 
@@ -758,6 +800,9 @@ impl Parser<'_, '_> {
     fn close(&self, at: usize) -> Option<usize> {
         let mut depth = 0_usize;
         for index in at..self.end {
+            if !self.document.budget.charge(1) {
+                return None;
+            }
             match self.document.toks[index].kind {
                 Kind::Open => depth += 1,
                 Kind::Close => {
@@ -851,6 +896,7 @@ impl Arms {
             at: from,
             end,
             ids: 0,
+            nesting: 0,
         };
         let mut arms = Vec::new();
         while parser.peek().is_some() {
@@ -909,6 +955,7 @@ fn walk(
     reverse: bool,
     record: &mut dyn FnMut(usize, &[Next]),
     var: &Classify<'_>,
+    budget: &Budget,
 ) -> Vec<Next> {
     let mut adjacent = entry;
     let ordered: Vec<&Node> = if reverse {
@@ -917,10 +964,14 @@ fn walk(
         nodes.iter().collect()
     };
     for node in ordered {
+        // Past the bound the result is incomplete, and the definition is not inert.
+        if !budget.charge(1 + adjacent.len()) {
+            return adjacent;
+        }
         record(node.id, &adjacent);
         adjacent = match &node.elem {
             Elem::Group(body) => {
-                walk(body, vec![Next::Edge], reverse, record, var);
+                walk(body, vec![Next::Edge], reverse, record, var, budget);
                 vec![Next::Delimiter]
             }
             Elem::Rep {
@@ -943,16 +994,17 @@ fn walk(
                                 reverse,
                                 &mut |_: usize, _: &[Next]| {},
                                 var,
+                                budget,
                             ) {
                                 add(&mut inner, next);
                             }
-                            if inner.len() == before {
+                            if inner.len() == before || budget.exhausted() {
                                 break;
                             }
                         },
                     }
                 }
-                let mut after = walk(body, inner, reverse, record, var);
+                let mut after = walk(body, inner, reverse, record, var, budget);
                 if *op != b'+' {
                     for next in adjacent {
                         add(&mut after, next);
@@ -972,12 +1024,20 @@ fn walk(
 }
 
 /// Every node of `nodes`, depth first, with the transcriber repetitions around it.
-fn each<'n>(nodes: &'n [Node], depth: usize, visit: &mut dyn FnMut(&'n Node, usize)) {
+fn each<'n>(
+    nodes: &'n [Node],
+    depth: usize,
+    budget: &Budget,
+    visit: &mut dyn FnMut(&'n Node, usize),
+) {
     for node in nodes {
+        if !budget.charge(1) {
+            return;
+        }
         visit(node, depth);
         match &node.elem {
-            Elem::Group(body) => each(body, depth, visit),
-            Elem::Rep { body, .. } => each(body, depth + 1, visit),
+            Elem::Group(body) => each(body, depth, budget, visit),
+            Elem::Rep { body, .. } => each(body, depth + 1, budget, visit),
             _ => {}
         }
     }
@@ -991,6 +1051,7 @@ impl Arm {
         identity: &Identity,
         local: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Option<()> {
+        let budget = &document.budget;
         // The matcher's metavariables.
         let mut bindings: BTreeMap<Vec<u8>, Binding> = BTreeMap::new();
         fn bind(
@@ -1040,10 +1101,14 @@ impl Arm {
                 before.insert(id, adjacent.to_vec());
             },
             &matcher_class,
+            budget,
         );
+        if budget.exhausted() {
+            return None;
+        }
         let capturing = |node: &Node| matches!(&node.elem, Elem::Var(_, Some(fragment)) if class(fragment).is_some_and(|(_, invocation)| invocation));
         let mut matcher_ok = true;
-        each(&self.matcher, 0, &mut |node, _| {
+        each(&self.matcher, 0, budget, &mut |node, _| {
             if capturing(node) {
                 matcher_ok &= before[&node.id].iter().all(|next| match next {
                     Next::Edge | Next::Run => true,
@@ -1058,7 +1123,7 @@ impl Arm {
             } = &node.elem
             {
                 let mut holds = false;
-                each(body, 0, &mut |inner, _| holds |= capturing(inner));
+                each(body, 0, budget, &mut |inner, _| holds |= capturing(inner));
                 matcher_ok &= !holds
                     || separator
                         .as_deref()
@@ -1070,7 +1135,7 @@ impl Arm {
         }
         // The transcriber's metavariables must all be bound (T5).
         let mut declared = true;
-        each(&self.transcriber, 0, &mut |node, _| {
+        each(&self.transcriber, 0, budget, &mut |node, _| {
             if let Elem::Var(name, _) = &node.elem {
                 declared &= bindings.contains_key(name);
             }
@@ -1090,6 +1155,7 @@ impl Arm {
                 before.insert(id, adjacent.to_vec());
             },
             &transcriber_class,
+            budget,
         );
         walk(
             &self.transcriber,
@@ -1099,7 +1165,11 @@ impl Arm {
                 after.insert(id, adjacent.to_vec());
             },
             &transcriber_class,
+            budget,
         );
+        if budget.exhausted() {
+            return None;
+        }
         let isolated = |id: usize| {
             [&before[&id], &after[&id]].into_iter().all(|set| {
                 set.iter().all(|next| match next {
@@ -1112,44 +1182,49 @@ impl Arm {
         // T3: wild runs are verbatim and isolated; T9: no binding word.
         let mut ok = true;
         let mut runs: BTreeSet<usize> = BTreeSet::new();
-        each(&self.transcriber, 0, &mut |node, depth| match &node.elem {
-            Elem::Word(word) => ok &= !BINDING.contains(&word.as_slice()),
-            Elem::Rep {
-                body, separator, ..
-            } if depth == 0 => {
-                if let [
-                    Node {
-                        id,
-                        elem: Elem::Var(name, None),
-                    },
-                ] = body.as_slice()
-                    && let Some(binding) = bindings.get(name)
-                    && binding.class == Class::Wild
-                {
-                    ok &= binding.depth == 1
-                        && binding.alone.as_ref() == Some(separator)
-                        && isolated(node.id);
-                    runs.insert(*id);
+        each(
+            &self.transcriber,
+            0,
+            budget,
+            &mut |node, depth| match &node.elem {
+                Elem::Word(word) => ok &= !BINDING.contains(&word.as_slice()),
+                Elem::Rep {
+                    body, separator, ..
+                } if depth == 0 => {
+                    if let [
+                        Node {
+                            id,
+                            elem: Elem::Var(name, None),
+                        },
+                    ] = body.as_slice()
+                        && let Some(binding) = bindings.get(name)
+                        && binding.class == Class::Wild
+                    {
+                        ok &= binding.depth == 1
+                            && binding.alone.as_ref() == Some(separator)
+                            && isolated(node.id);
+                        runs.insert(*id);
+                    }
                 }
-            }
-            Elem::Var(name, None)
-                if bindings[name].class == Class::Wild && !runs.contains(&node.id) =>
-            {
-                ok &= depth == 0 && bindings[name].depth == 0 && isolated(node.id);
-            }
-            _ => {}
-        });
+                Elem::Var(name, None)
+                    if bindings[name].class == Class::Wild && !runs.contains(&node.id) =>
+                {
+                    ok &= depth == 0 && bindings[name].depth == 0 && isolated(node.id);
+                }
+                _ => {}
+            },
+        );
         if !ok {
             return None;
         }
-        attributes(&self.transcriber)?;
+        attributes(&self.transcriber, budget)?;
         bangs(&self.transcriber, &before, document, identity, local)
     }
 }
 
 /// T6: no metavariable, and no word `path`, inside an attribute of `nodes`; a `#` starts only
 /// an attribute.
-fn attributes(nodes: &[Node]) -> Option<()> {
+fn attributes(nodes: &[Node], budget: &Budget) -> Option<()> {
     for (index, node) in nodes.iter().enumerate() {
         match &node.elem {
             Elem::Punct(punct) if punct.as_slice() == b"#" => {
@@ -1166,7 +1241,7 @@ fn attributes(nodes: &[Node]) -> Option<()> {
                     return None;
                 };
                 let mut plain = true;
-                each(body, 0, &mut |inner, _| {
+                each(body, 0, budget, &mut |inner, _| {
                     plain &= match &inner.elem {
                         Elem::Var(..) | Elem::Crate | Elem::Rep { .. } => false,
                         Elem::Word(word) => stripped(word) != b"path",
@@ -1177,7 +1252,7 @@ fn attributes(nodes: &[Node]) -> Option<()> {
                     return None;
                 }
             }
-            Elem::Group(body) | Elem::Rep { body, .. } => attributes(body)?,
+            Elem::Group(body) | Elem::Rep { body, .. } => attributes(body, budget)?,
             _ => {}
         }
     }
@@ -1226,6 +1301,19 @@ fn bangs(
                                 Some(Elem::Punct(punct)) if punct.starts_with(b":") => return None,
                                 _ => break,
                             }
+                        }
+                        // T1: whatever can come before the path's first token, after
+                        // flattening repetitions, must not extend it with another segment
+                        // (`$($q ::)? std::stringify!` could be `fwd::std::stringify!`).
+                        let first = if leading { at - 1 } else { at };
+                        let joins = before[&nodes[first].id].iter().any(|next| match next {
+                            Next::Punct(punct) => punct.as_slice() == b"::",
+                            Next::Var(_) | Next::Crate | Next::Run => true,
+                            Next::Edge | Next::Delimiter | Next::Literal | Next::Lifetime => false,
+                            Next::Word(_) => leading,
+                        });
+                        if joins {
+                            return None;
                         }
                         path.reverse();
                         let (&name, qualifiers) = path.split_last()?;
