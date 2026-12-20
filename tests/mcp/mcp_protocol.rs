@@ -188,17 +188,19 @@ async fn graph_sidecars_count_only_retained_expanded_subjects() {
                 assert!(retained.contains(branches["src/b02.rs"].as_str()));
                 let reference_count = retained.len() + if scoped { 0 } else { 2 };
                 assert_eq!(sample["total"], reference_count);
-                // #1793: Rust gaps earn no reference credit, so the two control documents
-                // outside the app scope, whose gaps name the retained `b02` branch, count
-                // for an unscoped caller graph too.
-                let controls = if direction == "callers" && !scoped {
-                    2
-                } else {
-                    0
+                // #1793: Rust gaps earn no reference credit, so the control documents whose
+                // gaps name the retained `b02` branch count for a caller graph too: both
+                // unscoped, and only `src/scope_test.rs` inside the `main` app, which
+                // `outside/control.rs` is not part of.
+                let controls = match (direction, scoped) {
+                    ("callers", false) => 2,
+                    ("callers", true) => 1,
+                    _ => 0,
                 };
                 assert_eq!(
                     data["referenceCoverage"]["gapDocuments"],
-                    retained.len() + controls
+                    retained.len() + controls,
+                    "{direction}, compact={compact}, scoped={scoped}"
                 );
                 let items = sample["items"].as_array().unwrap();
                 assert!(

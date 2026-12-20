@@ -3262,8 +3262,10 @@ mod tests {
 
         // The withdrawal is Rust's alone: relabelled as another language, the same document's
         // seals discharge every region, for the range and the file-level reads alike.
+        // The relabel leaves rows that name the old language; only the reads matter here.
         fixture.edit(
-            "UPDATE revision_documents SET language='python' WHERE path='src/lib.rs';
+            "PRAGMA foreign_keys=OFF;
+             UPDATE revision_documents SET language='python' WHERE path='src/lib.rs';
              UPDATE semantic_coverage SET language='python' WHERE path='src/lib.rs';
              UPDATE semantic_producer_languages SET language='python' WHERE language='rust';",
         );
