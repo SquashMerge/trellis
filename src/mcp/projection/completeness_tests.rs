@@ -2277,7 +2277,7 @@ fn literals_a_macro_could_forward_stay_partial() {
         files.extend(extra);
         let completeness = target_completeness(&files);
         assert_eq!(completeness["status"], "partial", "{lib} {completeness}");
-        let line = line_of(&lib, first);
+        let line = sampled_line(&lib, line_of(&lib, first));
         assert!(
             completeness["gaps"]
                 .as_array()
@@ -2355,7 +2355,8 @@ fn prime2s_four_fallback_holes_stay_partial() {
         // Edition 2015's macro names may not parse as Rust 2024 here, so for N17 only the
         // status is pinned.
         if extra.is_empty() || extra[0].0 != "Cargo.toml" {
-            let line = line_of(&lib, "pub fn caller");
+            let invocation = line_of(&lib, "pub fn caller");
+            let line = sampled_line(&lib, invocation);
             assert!(
                 completeness["gaps"]
                     .as_array()
@@ -2368,7 +2369,7 @@ fn prime2s_four_fallback_holes_stay_partial() {
             let page = outgoing_page(&fixture, "src/lib.rs", "caller", false);
             assert_eq!(
                 page["data"]["completeness"]["gaps"],
-                json!([{"path":"src/lib.rs","line":line}]),
+                json!([{"path":"src/lib.rs","line":invocation}]),
                 "{lib} {page}"
             );
         }
@@ -2505,7 +2506,7 @@ fn generated_bindings_and_module_loads_stay_partial() {
         files.extend(extra);
         let completeness = target_completeness(&files);
         assert_eq!(completeness["status"], "partial", "{lib} {completeness}");
-        let line = line_of(&lib, first);
+        let line = sampled_line(&lib, line_of(&lib, first));
         assert!(
             completeness["gaps"]
                 .as_array()
@@ -2738,6 +2739,28 @@ fn an_invisible_separator_does_not_hide_a_binding_word() {
     }
 }
 
+/// The line a document's gap is sampled at, when the invocation at `line` is a gap: #1802 makes
+/// a `macro_rules!` body holding `include!` or `$m!` a gap too, so an earlier forwarding
+/// definition in the same document is its first place.
+fn sampled_line(text: &str, line: u64) -> u64 {
+    let metavariable_bang = |row: &str| {
+        row.match_indices('$').any(|(at, _)| {
+            let rest = &row[at + 1..];
+            let name = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            name > 0 && rest[name..].trim_start().starts_with('!')
+        })
+    };
+    text.lines()
+        .position(|row| {
+            row.contains("macro_rules!") && (row.contains("include!") || metavariable_bang(row))
+        })
+        .map(|index| u64::try_from(index + 1).unwrap())
+        .filter(|&forward| forward < line)
+        .unwrap_or(line)
+}
+
 /// The paths and lines of an answer's sampled gaps.
 fn gap_places(completeness: &Value) -> Vec<(String, u64)> {
     completeness["gaps"]
@@ -2953,8 +2976,9 @@ fn a_direct_leading_parent_include_is_followed_to_a_searched_document() {
             "pub fn helper() -> i32 { 2 }\n",
             json!([{"path":"src/sub/tests.rs","line":1}]),
         ),
+        // Inside a user macro's tokens, the anchor is wherever the macro is invoked.
         (
-            "pub fn t() -> i32 { let _ = vec![include!(\"../inputs.rs\")]; 0 }\n",
+            "pub fn t() -> i32 { let _ = relay! { include!(\"../inputs.rs\") }; 0 }\n",
             "pub fn helper() -> i32 { 2 }\n",
             json!([{"path":"src/sub/tests.rs","line":1}]),
         ),

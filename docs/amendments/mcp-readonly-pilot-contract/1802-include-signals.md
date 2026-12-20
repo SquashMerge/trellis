@@ -31,7 +31,7 @@ An opaque Rust region could hold any name, wherever it holds any of these:
   list macro's tokens is not a signal.
 - **A macro named `include` that is not the proved built-in**, such as `facade::include!` or
   `$crate::include!`.
-- **A macro invoked through a metavariable (`$m!`).**
+- **A macro invoked through a metavariable** (`$m!`, `$m ! $args`), whatever its tokens.
 - **Any `mod` token in a macro's tokens** (#1788 C4, unchanged).
 
 Each holds any name from its own first token. A followed include whose text holds one carries

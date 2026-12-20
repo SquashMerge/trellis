@@ -774,7 +774,14 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
                     matches!(path.as_slice(), [(from, to)] if keyword(&text[*from..*to]));
                 match byte {
                     b':' if !bang && colons < 2 => colons += 1,
-                    b'!' if !path.is_empty() && colons == 0 && !bang && !operator => bang = true,
+                    b'!' if !path.is_empty() && colons == 0 && !bang && !operator => {
+                        // #1802: `$m !` invokes whatever `$m` names, `include` included,
+                        // whatever its tokens are (`$m ! $args` too).
+                        if metavariable && path.len() == 1 {
+                            scan.code_string.get_or_insert(path[0].0);
+                        }
+                        bang = true;
+                    }
                     b'(' | b'[' | b'{' => {
                         let group = if defining {
                             Group::Definition
@@ -3452,14 +3459,15 @@ mod tests {
         ] {
             assert_eq!(opaque(text).first(Probe::Name("target")), None, "{text}");
         }
-        // A qualified or shadowed `include!` is a user macro: its literal could hold any name.
+        // A qualified or shadowed `include!` is a user macro: its literal could hold any name,
+        // and (#1802) so could the macro itself, from its first token.
         let text = r#"helper::include!("generated.inc")"#;
-        assert_eq!(opaque(text).first(Probe::Name("target")), at(text, "\""));
+        assert_eq!(opaque(text).first(Probe::Name("target")), Some(0));
         let shadowed = regions(&[
             (0, "macro_rules! include { ($f:literal) => {}; }"),
             (100, r#"include!("a.rs")"#),
         ]);
-        assert_eq!(shadowed.first(Probe::Name("target")), Some(109));
+        assert_eq!(shadowed.first(Probe::Name("target")), Some(100));
     }
 
     /// #1738: an `include!` is looked up only when its whole argument is one plain literal
