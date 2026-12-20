@@ -95,13 +95,22 @@ admitted row. R1 ships as a new driver protocol and reader, with its own release
 qualification.
 
 **Producer settlement of a Rust call gap, once ratified and built.** I expect it to be C5's
-clauses 1–7, with R1's accounting in place of clause 8:
+clauses 1–7, with R1's accounting in place of clause 8. The exact text belongs to #1690's
+and #1789's amendments, and the owner or supervisor ratifies it. This note doesn't define
+it. Whatever its text, it must stay **relation-specific** (Prime2):
 
-- every represented call routes to an admitted producer call or generated-use row;
-- no use is `blocked`.
-
-The exact text belongs to #1690's and #1789's amendments, and the owner or supervisor
-ratifies it. This note doesn't define it.
+- **Each call must reach the call relation.** For every use R1 accounts for that could be a
+  call relevant to the scoped read, the amendment must prove one of two things:
+  - an admitted producer **call** row (C1, or a C3 generated use with call proof) reaches
+    the scoped call relation;
+  - or an equivalent native call row does.
+- **Reference evidence doesn't count.** A reference-only row, or an exclusion proved for
+  the reference relation, does not settle a possible call.
+- **Outgoing needs an owner.** Outgoing credit also needs a **proved owner** wherever the
+  call could belong to the requested declaration. A row with no proved owner (C3's "no
+  exact join") can't settle an outgoing gap.
+- **The two inventories stay apart.** Call credit settles only the `callee` inventory, and
+  reference credit only the `reference` inventory (2.2).
 
 **Where that credit will apply.** Per C5's "What credit does" and the owner's answer (7) on
 #1690, it covers explicitly scoped reads: the standalone call lists and Explore's calls
@@ -132,6 +141,21 @@ the fallback covers:
 The two compose per region. Credited gaps leave the answer's inventory, and the #1738 probe
 with rules A–C runs over the rest. Credit only removes regions, so the composition is sound
 when each part is.
+
+**No credit, observably.** Until R1-based call credit is ratified and built, nothing removes
+a Rust `callee` gap from a calls answer.
+
+- **No reference seal counts for calls.** That includes a seal published today, one stored
+  in the index, and one inherited through delta reuse.
+- **#1793 handles the read side for references.** Its reads ignore stored and inherited
+  Rust reference seals, so they don't suppress reference gaps either.
+- **The inventories stay separate.** A credit, a seal, a producer row or a fallback-probe
+  result for the `reference` inventory never clears a `callee` gap, and the reverse holds
+  too.
+- **The admitted rows stay visible.** Producer rows admitted under #1684, and after slices
+  4–5 under C1 and C3, still appear in answers. They are evidence, not settlement.
+
+Section 7.4 has the control fixture that pins this.
 
 **References benefit too.** The #1789 fallback probe for references reuses this note's
 literal classification unchanged (its section 3). Building A–C therefore narrows references
@@ -243,6 +267,17 @@ A **local definition** of `m` is a `macro_rules! m` that meets all of these:
 5. `m` is not a listed name (`format`, `json`, `include`, …), and the document has no
    `macro m` item (`decl_macro`). A listed name that the document redefines stays untrusted
    under the existing rule. This note doesn't open that case.
+6. **The document has no `#[macro_use]` at all.** That means any `macro_use` that C2 reads
+   as a possible attribute, including one inside `cfg_attr` or inside a macro's tokens.
+   - A `#[macro_use] mod other;` brings `other.rs`'s `macro_rules!` definitions into textual
+     scope from that point on. They come from a file module, so they are **not**
+     macro-expanded, and E0659 doesn't stop them from shadowing a local definition (Prime2's
+     hole 1).
+   - An inline `#[macro_use] mod` does the same past its closing brace.
+   - `#[macro_use] extern crate` feeds a prelude that textual scope outranks. It is excluded
+     anyway, to keep the rule simple.
+
+   None of the five documents A clears on this repository has a `#[macro_use]`.
 
 If a document has any definition of `m` that fails a rule, or that A3 doesn't find inert, then
 `m` is untrusted everywhere in that document.
@@ -271,14 +306,13 @@ end of the file for a definition at file level.
   - a qualified one: `crate::m!`, `self::m!`, `$crate::m!`, `super::…::m!`;
   - one before the definition;
   - one outside the definition's block, for example a definition in one function and the
-    invocation in another;
-  - one after an inline `#[macro_use] mod` that holds the definition. The strict block rule
-    treats it as out of scope, which is conservative.
+    invocation in another.
 
   All of these resolve through path-based scope, which this reader doesn't follow.
 - **Cross-document:** an invocation that relies on a definition in another document stays
-  untrusted. That covers a parent file's definition before `mod this;`, a `#[macro_use] mod`,
-  `use crate::store::selected_ensure;` and `#[macro_export]` paths. See section 9, D.
+  untrusted. That covers a parent file's definition before `mod this;`,
+  `use crate::store::selected_ensure;` and `#[macro_export]` paths. A `#[macro_use] mod`
+  turns off A for the whole document (A1.6). See section 9, D.
 
 #### A3. When a definition is inert
 
@@ -299,7 +333,8 @@ The matcher gives each metavariable its fragment kind. The kinds fall into three
   merge with its neighbours into a new macro path. Any invocation inside it was parsed from
   contiguous tokens of the caller, so the scan saw it there.
 
-A definition is **inert** when every arm's transcriber meets all of T1 to T7. In these rules,
+A definition is **inert** when every arm meets all of T1 to T8. T1–T7 constrain the
+transcriber, and T8 the matcher. In these rules,
 "adjacent" means next to it in the same delimited group, after flattening repetitions:
 
 - the tokens before and after a repetition are adjacent to the first and last tokens of its
@@ -325,8 +360,8 @@ A definition is **inert** when every arm's transcriber meets all of T1 to T7. In
 - **T2. No `!` follows a substitution.** Every `!` token in the transcriber is preceded by one
   of these:
   - a fixed identifier: the invocation case, judged by T1;
-  - a keyword such as `if`, `while`, `return`, `match`, `in`, `let` or `else`, where it is the
-    prefix operator;
+  - a keyword in C1's edition-independent set, such as `if`, `while`, `return`, `match`,
+    `in`, `let` or `else`, where it is the prefix operator;
   - a fixed punctuation token or group opening other than `::`, also the prefix operator.
 
   A `!` adjacent to a metavariable, a repetition, a `$crate` path or a closing delimiter makes
@@ -349,17 +384,45 @@ A definition is **inert** when every arm's transcriber meets all of T1 to T7. In
 - **T5. No metavariable expressions.** A transcriber with `${…}` (`${concat}`, `${count}`,
   `${index}`, …), `$$`, or a `$` that the parser can't classify is not inert. That includes an
   undeclared metavariable that isn't `$crate`.
-- **T6. Attributes take no metavariables.** No metavariable appears inside a `#[…]` or `#![…]`
-  in the transcriber. That rules out `#[path = $s] mod x;`, `#[doc = $s]`, `#[$m]` and
-  `#[cfg_attr($c, …)]`. An attribute without metavariables is allowed, such as
-  `#[tokio::test(flavor = "multi_thread")]` or `#[cfg(feature = "x")]`. A proc-macro
-  attribute or derive in the transcriber sees the generated item exactly as if it had been
-  written there. That is the existing stated `procMacros` limit, unchanged.
+- **T6. Attributes take no metavariables, and no `path`.** No metavariable appears inside a
+  `#[…]` or `#![…]` in the transcriber. No attribute there contains the identifier `path`,
+  fixed or not, including inside `cfg_attr`.
+  - **Ruled out:** `#[path = $s] mod x;`, `#[path = "x.inc"] mod x;`, `#[doc = $s]`, `#[$m]`
+    and `#[cfg_attr($c, …)]`.
+  - **Allowed:** an attribute without metavariables or `path`, such as
+    `#[tokio::test(flavor = "multi_thread")]` or `#[cfg(feature = "x")]`. A proc-macro
+    attribute or derive in the transcriber sees the generated item exactly as if it had been
+    written there. That is the existing stated `procMacros` limit, unchanged.
 - **T7. It is read whole.** An unbalanced delimiter, an arm with no `=>`, a fragment kind not
   listed above, or a token the parser doesn't know makes the definition not inert.
+- **T8. The matcher strips no qualifier** (Prime2's hole 2). The scan judges each caller
+  invocation by its whole written path, `tokio::select!` included. Suppose a matcher
+  consumes the tokens just before a capture, as `(tokio :: $($t:tt)*)` does. Then the
+  transcriber can re-emit `select ! ("x")` unqualified, and that resolves to whatever
+  `select` means at the call site, such as a local forwarder to `include!`.
+  - **Which captures:** every capture that can hold a macro invocation: `tt` (alone or as a
+    repetition), `expr`, `expr_2021`, `stmt`, `block`, `item`, `pat`, `pat_param`, `ty` and
+    `meta`.
+  - **The rule:** in the matcher, each such capture must come right after a group start,
+    `,`, `;`, `=` or `=>`, never after an identifier, `::`, `$crate`, another capture or
+    any other token.
+  - **Separators:** a repetition of such a capture has a `,` or `;` separator, or none.
 
-The rules look only at the transcriber's token shapes and the matcher's kinds. They need no
-macro-by-example engine.
+  A caller token after one of those can't be part of a path, so the capture starts with
+  the invocation's full path.
+
+  The transcriber side needs no new rule. A wild run is isolated by T3. An atom is
+  substituted as an opaque nonterminal, which can't take a qualifier.
+
+The rules look only at the token shapes of the matcher and transcriber and at the matcher's
+kinds. They need no macro-by-example engine.
+
+**One rule at the invocation, for forwarded items** (Prime2's hole 3). An `item`, `stmt` or
+`tt` capture can carry the caller's own `#[path = "code.inc"] mod x;` into the expansion.
+That loads a file whose calls this reader never measured, and A would then skip its
+literal. So an invocation whose token tree contains an attribute holding the identifier
+`path`, directly or inside `cfg_attr`, is **untrusted**, even when its macro is inert. A
+`path` attribute written outside any macro is still #1703's concern, as before.
 
 #### A4. Transitivity, precisely
 
@@ -418,21 +481,27 @@ Take a program that compiles, and an invocation `I` of `m` at offset `p` that th
 inert.
 
 - **Resolution.** `p` lies in the textual scope of a local, non-expanded definition of `m`,
-  so `I` expands with one of `m`'s local definitions (A2). All of them are inert.
+  and the document has no `#[macro_use]` to bring another document's definitions into that
+  scope (A1.6). So `I` expands with one of `m`'s local definitions (A2), and all of them are
+  inert.
 - **No new invocations.** Each token of the expansion comes either from the transcriber or
   from a fragment of `I`. An invocation in the expansion is one of three kinds:
   - written whole in the transcriber, which T1 proves;
   - whole inside one fragment, meaning an atom or an isolated verbatim wild run (T3). Then it
-    was contiguous in `I`, and the scan judged it at the call site by its own identity. An
-    untrusted inner macro keeps its literals as code.
+    was contiguous in `I`, with its full written path, since T8 strips no qualifier. The
+    scan judged it at the call site by that path and its own identity. An untrusted inner
+    macro keeps its literals as code.
   - spread across a fragment boundary. That needs a `!` next to a substituted token, which T2
     and T3 forbid.
 
   By induction on expansion steps (A4), no step reaches `include!`, a proc macro,
   `concat_idents!` or an unproved macro.
-- **No new identifiers.** Rust builds an identifier from a literal only with `${concat}`
-  (T5 and the document guard), with `concat_idents!` (T1), or in a proc macro (T1; T6 for
-  attributes, otherwise the `procMacros` limit). So each literal of `I` stays a literal.
+- **No new identifiers or loaded files.** Rust builds an identifier from a literal only
+  with `${concat}` (T5 and the document guard), with `concat_idents!` (T1), or in a proc
+  macro (T1; T6 for attributes, otherwise the `procMacros` limit).
+  - A literal becomes a file to load only through `include!` (T1) or a `path` attribute.
+    The transcriber can't write one (T6), and an invocation that carries one is untrusted.
+  - So each literal of `I` stays a literal.
 - **Calls still found.** The expansion can call a fixed name from a transcriber. Every
   transcriber involved is in the same document, inside a `macro_definition` gap, so a name
   probe finds the name there and counts the document. It can also call an identifier passed
@@ -494,19 +563,27 @@ Two entries are not proposed:
 - **`thiserror`, `serde`, `clap`:** these are derives with helper attributes
   (`#[error("…")]`, `#[serde(rename = "…")]`). Literals in attributes are already skipped
   under the stated `procMacros` limit, so they need no entry.
-- **Optional, `candle_core::bail!`:** this is `Err(Error::Msg(format!(…)))`. It is used by one
-  document here, so it's a narrow crate to put on a general list. It is a supervisor call
-  (section 9).
+- **`candle_core::bail!`: excluded by supervisor ruling.** It is
+  `Err(Error::Msg(format!(…)))`, but it is used by one document here, and a project-specific
+  entry would tune the general list to one corpus.
 
 ### C. Two precision fixes to the existing scan
 
 Both make the scan more exact. Neither trusts anything new.
 
-- **C1. A keyword before `!` is the operator.** A single-segment path that is a strict or
-  reserved keyword, such as `if`, `while`, `return`, `match`, `in`, `let`, `else` or `loop`,
-  followed by `!` is the prefix `!` operator, not a macro name. Rust doesn't allow a keyword
-  as a macro name unless it is raw. Today `if !(a || b.contains("x"))` inside a token tree
-  reads as an untrusted `if!` macro, and its literal is kept as code.
+- **C1. A keyword before `!` is the operator.** A single-segment path that is a keyword
+  **in every edition**, followed by `!`, is the prefix `!` operator, not a macro name. Rust
+  doesn't allow a keyword as a macro name unless it is raw. Today `if !(a || b.contains("x"))`
+  inside a token tree reads as an untrusted `if!` macro, and its literal is kept as code.
+  - **The set:** the 2015 strict and reserved keywords: `as`, `break`, `const`, `continue`,
+    `crate`, `else`, `enum`, `extern`, `false`, `fn`, `for`, `if`, `impl`, `in`, `let`,
+    `loop`, `match`, `mod`, `move`, `mut`, `pub`, `ref`, `return`, `self`, `Self`, `static`,
+    `struct`, `super`, `trait`, `true`, `type`, `unsafe`, `use`, `where`, `while`,
+    `abstract`, `become`, `box`, `do`, `final`, `macro`, `override`, `priv`, `typeof`,
+    `unsized`, `virtual` and `yield`.
+  - **Not in the set:** `async`, `await`, `dyn`, `try` and `gen`. Edition 2015 lets
+    `async!` be a user macro (Prime2's hole 4), and the reader doesn't track editions, so
+    these stay macro names.
   - A raw identifier (`r#if!`) stays a macro.
   - Weak keywords (`union`, `macro_rules`, `raw`, `safe`) are identifiers and stay macro
     names.
@@ -532,7 +609,11 @@ Both make the scan more exact. Neither trusts anything new.
 | A local macro that passes a **`$x:tt` or `$x:literal` into any of those**, or into a cross-document or unknown macro | T1. |
 | **tt-munchers**, reordering macros, separator-changing repetitions and `$a $b $c` glue | T3. They can assemble an invocation the caller never wrote. |
 | `$m!(…)`, `$crate::m!(…)`, `$i::json!(…)`, `${concat(…)}`, `${count}`, `concat_idents!`, nested `macro_rules!` | T1, T2, T5. |
-| Metavariables inside attributes (`#[path = $s]`, `#[$m]`) | T6. |
+| Metavariables inside attributes (`#[path = $s]`, `#[$m]`), or any `path` attribute in a transcriber | T6. |
+| A matcher that consumes tokens before an invocation-capable capture, such as `(tokio :: $($t:tt)*)` | T8. It could strip a qualifier the scan relied on. |
+| An invocation carrying a `#[path]` attribute (`m! { #[path = "code.inc"] mod x; }`) | It is untrusted at the invocation (A3). |
+| Any document with a `#[macro_use]` | A1.6. Another document's definitions could shadow the local one. |
+| `async!`, `await!`, `dyn!`, `try!`, `gen!` | C1 leaves them as macro names, since they are identifiers in some editions. |
 | A definition with `#[cfg]`, `#[cfg_attr]` or `local_inner_macros`; one inside another macro's tokens (`cfg_if!`); one redefined later; more than 64 definitions, more than 64 KiB, or depth over 8 | A1 and A5. Resolution or behaviour isn't certain. |
 | An invocation **before** the definition, **outside its block**, or **qualified** (`crate::m!`) | A2. It resolves through path-based scope. |
 | A listed name that the document redefines (`macro_rules! format`) | It is untrusted under the existing rule. This note doesn't open that case. |
@@ -562,22 +643,26 @@ documents. #1738's own figure was about 29, measured at `ac89885a`.
 | A: same-document inert macros | 21 | 5 | `store.rs` (`selected_ensure!`, `control_ensure!`), `architecture_core_tests.rs` (`changed!`), `native_evidence/extract.rs` (`measured!`), `tests/index/native_store.rs` (`expired!`), `tests/mcp/output_envelopes.rs` (`per_tool!`) |
 | + B: qualified `tokio`/`tracing` entries | 15 | 6 | four `tokio::select!` documents, one `tokio::join!`, one `tracing::enabled!` |
 | + C2: `macro_use` precision | 12 | 3 | `references/rust.rs`, `references/rust/digest.rs`, `references/rust/kept.rs` |
-| + optional `candle_core::bail!` | 11 | 1 | `search_embed/qwen3.rs` |
+| ~~`candle_core::bail!`~~ | — | — | Excluded by supervisor ruling. `search_embed/qwen3.rs` stays. |
 
 No floor document here needed C1. It is included because it is the same reading error,
 and it costs nothing.
 
-**What remains (11–12):**
+A1.6 and T8 remove none of A's five documents. None of them has a `#[macro_use]`, and
+every one of their matchers puts its captures after a group start or `,`.
+
+**What remains (12):**
 
 - **9 documents that use `selected_ensure!` from another document**, through
   `use crate::store::selected_ensure;`: `files_read.rs`, `metrics_read.rs`,
   `navigation_read.rs`, `semantic_payload.rs` and five `store/native_first/` modules.
 - **`sequence_callback_hops_tests.rs`**, poisoned by a test helper imported under the name
   `core`.
-- **`qwen3.rs`**, unless `candle_core` is added.
+- **`qwen3.rs`**, for its `candle_core::bail!`.
 
-So, **without a producer**, parts A to C cut the floor by **about 55%**, from 26 to 12 (11 with
-candle). That isn't the issue's acceptance: "calls answers for targets that no macro literal
+So, **without a producer**, parts A to C cut the floor by **about 55%**, from 26 to 12. That
+is an **estimate**, and its 12 still include the nine cross-document documents. It isn't the
+issue's acceptance: "calls answers for targets that no macro literal
 names come back `complete`". On a producer-less checkout shaped like this one, the
 cross-document `selected_ensure!` is most of what's left.
 
@@ -596,6 +681,15 @@ the macro. The fallback then still matters for:
 The builder re-measures with the real binary, as #1762 did, and reports the result in the
 PR. A second re-measure follows R1-based credit.
 
+When that later credit is tested for acceptance, the test asserts two things **separately**:
+
+- **Credited gaps are removed:** the exact gaps the credit names leave the answer's
+  `callee` inventory;
+- **whole-answer `complete`:** which still depends on every other region and term.
+
+Then a fallback region that is still partial can't hide a credit that failed to apply, and
+the reverse can't happen either.
+
 ## 7. Tests
 
 Unit tests go in `src/store/unmeasured.rs` (`unmeasured::tests`): scanner masks, the inert
@@ -604,7 +698,7 @@ classification and the bounds. Published-fixture tests go in
 the gap's `path`/`line` at the invoking document, for incoming calls and, where relevant,
 outgoing calls. Every negative program is one stable rustc accepts.
 
-### 6.1 Positive: these are now `complete`, with the target absent
+### 7.1 Positive: these are now `complete`, with the target absent
 
 - **P1. A `selected_ensure!`-shaped local macro.** `($c:expr, $($m:tt)+) => { if !$c { return
   Err(format!($($m)+)); } }`, invoked with a literal message holding an unrelated
@@ -628,7 +722,7 @@ outgoing calls. Every negative program is one stable rustc accepts.
   references** to `LIMIT` still report a gap at the `{`, and incoming calls of an unrelated
   name are `complete`.
 
-### 6.2 Negative: these stay `partial`
+### 7.2 Negative: these stay `partial`
 
 **Every #1762 regression stays as it is.** If one now relied on a local macro being untrusted
 only for its literals, it gets a direct twin. The existing cases are:
@@ -693,7 +787,32 @@ an included file whose text calls the target:
   - `#[cfg_attr(all(), macro_use)] extern crate helper;` still poisons;
   - a `macro_use` word inside a user macro's token tree still counts.
 
-### 6.3 Bounds
+Prime2's four holes. Each is a program stable Rust accepts. Each keeps the **invoking**
+document `partial` with no producer credit, and each asserts the gap line at the invocation:
+
+- **N14. Shadowing through `#[macro_use] mod`.** `lib.rs` holds, in order:
+  - an inert `macro_rules! m { ($s:literal) => { let _ = $s; } }`;
+  - `#[macro_use] mod fwd;`, where `fwd.rs` defines
+    `macro_rules! m { ($s:literal) => { include!($s) } }`;
+  - `fn caller() { m!("piece.inc") }`.
+
+  `piece.inc` calls `target()`. A second variant puts `fwd`'s definition in an inline
+  `#[macro_use] mod fwd { … }` before the invocation.
+- **N15. Qualifier stripping.** `lib.rs` defines
+  `macro_rules! strip { (tokio :: $($t:tt)*) => { $($t)* } }` and a forwarding
+  `macro_rules! select { ($s:literal) => { include!($s) } }`, then calls
+  `strip!(tokio::select!("piece.inc"))`. Variants:
+  - an `expr` capture, `(tokio :: $e:expr) => { $e }`;
+  - a capture after another capture, `($q:ident $c:tt $($t:tt)*) => { $($t)* }`.
+- **N16. A forwarded `#[path]` item.**
+  `macro_rules! items { ($($i:item)*) => { $($i)* } }` with
+  `items! { #[path = "code.inc"] mod hidden; }`. `code.inc` isn't captured as a Rust document
+  and calls `target()`. A variant uses `#[cfg_attr(all(), path = "code.inc")]`.
+- **N17. `async!` in edition 2015.** A fixture crate with `edition = "2015"` defines
+  `macro_rules! async { ($s:literal) => { include!($s) } }` and calls
+  `async!("piece.inc")`. Controls: the same with `try!` and `dyn!`.
+
+### 7.3 Bounds
 
 - **B1.** 65 inert definitions, each invoked with a literal. The answer is `partial`, with one
   gap document caused by the 65th. With 64 definitions it is `complete`.
@@ -702,6 +821,31 @@ an included file whose text calls the target:
   `partial`, and an earlier one's is not.
 - **B4.** The bound applies per document, including an `include!` target. An includer with
   64 definitions, including a target with its own 64, is `complete`.
+
+### 7.4 The no-credit control
+
+Admitted producer rows stay visible, and the Rust `callee` gap still goes through the
+fallback. This is a published fixture with a rust-analyzer batch. The phase-1 builder admits
+#1684 reference rows in it, and once slices 4–5 land, C1 and C3 call rows as well. Its
+document holds two things:
+
+- a reference row inside a user-macro invocation `relay!(Present, "piece.inc")`;
+- the same document's `callee` gap.
+
+**What it asserts:**
+
+1. **The rows are returned.** The admitted producer rows appear in the references answer,
+   and in the call lists once slice 4 lands.
+2. **The calls answer is unchanged by them.** It stays `partial`, with the gap at the
+   invocation line. That holds:
+   - with the phase-1 seal present;
+   - with a seal stored in the index;
+   - with a seal inherited through a delta reuse;
+   - after #1793.
+3. **The fallback decides.** The same fixture with an inert local `relay!` and a target
+   absent from it comes back `complete` for calls. The references answer's
+   `referenceCoverage` is still decided by #1793's rules alone: no call-side result clears
+   a reference gap, and no reference-side result clears a call gap.
 
 ## 8. Contract
 
@@ -732,7 +876,11 @@ text, for parts A–C:
 >   - re-emits a `tt` only verbatim (the matcher's own repetition and separator), between
 >     group edges, `,` or `;`;
 >   - uses no `${…}` or `$$`;
->   - and puts no metavariable in an attribute.
+>   - and puts no metavariable, and no `path`, in an attribute.
+>
+>   Its matcher puts every capture that can hold an invocation right after a group start,
+>   `,`, `;`, `=` or `=>`. The document has no `#[macro_use]`. An invocation whose tokens
+>   carry a `path` attribute is a user macro.
 >
 >   Every definition of `m` in the document must be literal-inert, and only the first 64
 >   definitions and 64 KiB of definition text are read. An unqualified `m!` inside the
@@ -745,8 +893,10 @@ text, for parts A–C:
 >   `tracing::{enabled, span, trace_span, debug_span, info_span, warn_span, error_span}`,
 >   `log::{log, log_enabled}` and `anyhow::format_err` are proved only when qualified by
 >   exactly their crate. `tokio` and `futures` join the known crates.
-> - **Keywords and `macro_use`.** A keyword before `!` is the operator, not a macro. `macro_use`
->   is read as the attribute only inside an attribute's brackets or a macro's tokens.
+> - **Keywords and `macro_use`.** A keyword of every edition (2015's strict and reserved
+>   keywords; not `async`, `await`, `dyn`, `try` or `gen`) before `!` is the operator, not a
+>   macro. `macro_use` is read as the attribute only inside an attribute's brackets or a
+>   macro's tokens.
 >
 > Any other macro, a macro defined in another document included, stays a user macro.
 >
@@ -801,13 +951,14 @@ text, for parts A–C:
        producer-less ones;
    - restate #1788's acceptance in two parts:
      - **now:** without producer call credit (every Rust checkout until R1-based credit),
-       the floor falls to the cross-document, rebound-crate and unknown-macro cases. All
-       #1762 regressions stay `partial`, and a fixture covers transitive local-macro
-       forwarding.
+       the floor falls to the cross-document, rebound-crate and unknown-macro cases. That is
+       an estimated 26 → 12 here, with the nine cross-document documents still in it. All
+       #1762 regressions and N14–N17 stay `partial`, a fixture covers transitive
+       local-macro forwarding, and the 7.4 control holds.
      - **after R1-based credit:** standalone call lists for targets that no macro literal
-       names come back `complete` on the documents that credit settles.
-2. **`candle_core::bail!` on the list** (1 document here). It is a supervisor-level call. I
-   lean no: the list should hold widely used crates, and a project-specific entry sets a
-   precedent for corpus-tuning.
+       names come back `complete` on the documents that credit settles. The test asserts
+       the removal of the exact credited gaps separately from whole-answer `complete`
+       (section 6).
+2. **`candle_core::bail!`: settled.** The supervisor ruled it excluded from the list.
 3. **Unqualified trust for the new names (B2).** Not proposed. It would need module-aware
    import tracking. Revisit only if a measurement shows unqualified `select!` matters.
