@@ -8,9 +8,9 @@
 
 This amends [#1419: rust-analyzer's resident row runs the released driver](1419-rust-analyzer-resident.md).
 It records what slice 2 of the design (`docs/design/1690-producer-callness-and-reference-paging.md`,
-sections A1 to A3) builds into the driver, and how it refines A1. The Trellis reader (B1 to B3), the
-fallback routing and the activation (D5) are not changed here: they land with the reader and the
-pin.
+sections A1 to A3) builds into the driver, and how it refines A1. The Trellis reader, the fallback
+routing and the activation (B1, B1a, B2 and D5) land with slice 3, as
+[the reader](#the-reader-slice-3) records below.
 
 - **Protocol 2.** Each `full` and `delta` request names a sidecar path, `out/<id>.rax.json`,
   validated like `output`. `ready` announces sidecar format 1, and `done` gives the sidecar's
@@ -65,3 +65,39 @@ pin.
     as nested expansions. One over a bound is never requested, and the trigger records
     `depthLimit` or `capped`. A derive attribute, at the source or nested, is charged for all
     of its paths, because expanding it expands them all.
+
+## The reader (slice 3)
+
+- **Protocol 2 on the Trellis side.** rust-analyzer's resident row speaks protocol 2; every
+  other driver keeps protocol 1. Its ready line must announce sidecar format 1, every request
+  names `out/<id>.rax.json`, and every `done` reply must echo the sidecar's length and SHA-256;
+  any other reply carries no echo. A protocol-1 rust-analyzer driver is refused at its ready
+  line, so it never runs against this reader.
+- **Before acceptance (B2, point 1).** After the echoed texts are checked, the run reads the
+  sidecar within the extension bound (128 MiB), checks it against its echo, and validates it
+  against the artifact the driver wrote and the texts it echoed, with the same validator
+  staged admission uses. A failure is `extension_invalid`: the server is failed and discarded,
+  the handoff directory is cleaned, and the run records
+  `resident: extensions invalid (<detail>)` and runs its batch command once. No pending request
+  names the refused output. A nested root's session validates its own sidecar the same way
+  before its part is accepted; a refused one sends that root to its one-shot run.
+- **The batch's sidecar (B1a).** The validated sidecar moves into the run beside its artifact.
+  When the batch has a part with a sidecar, Trellis writes one sidecar for the batch's whole
+  artifact beside its snapshot, with one entry per document, in the artifact's order, each
+  naming its part: `resident` (the root's or a nested session's), `cache` (a nested cache hit
+  stored with entries) or `bare` (a record-free entry, status `none`, for a document whose part
+  has none: a one-shot root, a cache hit stored without entries, or the root when it ran its
+  batch command). A document of the root's resident part never becomes `bare`. Nested paths
+  are rewritten, and a dropped copy drops its entry, as #1636 does for SCIP documents; the
+  omission retry drops the omitted roots' entries with their documents and never falls back.
+  A batch with no such part writes no sidecar and no `extensions`.
+- **The nested cache.** Each entry records its sidecar format: `rax:1`, with the root's entries
+  stored under the same write as its output, or `bare`. A `rax:1` hit gives `cache` entries, a
+  `bare` hit gives none, and an entry that records no format is a miss.
+- **Deltas.** A driver that writes sidecars asks for a delta only on a base whose descriptor
+  has extensions; otherwise the use is full, `resident: full (base has no expansions)`.
+- **Activation (D5).** This reader lands with the pin of the protocol-2 driver
+  `ra-driver-fbfc9b88f77b` and the driver sources it was released from, so the source-hash
+  test stays green. Until a target's harness-version-4 record passes, the pin's qualification
+  does not pass for it, and that target keeps `rust-analyzer scip`.
+

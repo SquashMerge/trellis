@@ -295,6 +295,24 @@ fn a_roots_output_is_rewritten_to_its_own_checkout_paths() {
     assert_eq!(paths, ["ws/src/lib.rs"]);
     nested::check_owned(&bytes, &root).unwrap();
     assert!(nested::rewrite(b"\xff\xff", &root, None).is_err());
+    // The paired sidecar keeps exactly the entries of the documents kept, rewritten the same
+    // way, as a resident part's (#1690 B1a).
+    let entry = |path: &str| {
+        let mut entry = crate::expansions::Entry::bare(path, &"a".repeat(64));
+        entry.status = "complete".into();
+        entry.source = None;
+        entry
+    };
+    let sidecar = crate::expansions::encode(vec![
+        entry("src/lib.rs"),
+        entry("src/lib.rs"),
+        entry("../src/main.rs"),
+        entry("src/other.rs"),
+    ]);
+    let entries = nested::rewrite_expansions(&sidecar, &root).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path, "ws/src/lib.rs");
+    assert_eq!(entries[0].source, Some(crate::expansions::Part::Resident));
 }
 
 #[test]
@@ -302,11 +320,57 @@ fn the_cache_returns_only_the_entry_of_the_same_key() {
     let dir = tempfile::tempdir().unwrap();
     let cache = nested::Cache::new(dir.path());
     assert!(cache.get("s", "k", 1024).is_none());
-    cache.put("s", "k", b"bytes", 3).unwrap();
-    assert_eq!(cache.get("s", "k", 1024), Some((b"bytes".to_vec(), 3)));
+    cache.put("s", "k", b"bytes", 3, None).unwrap();
+    assert_eq!(
+        cache.get("s", "k", 1024),
+        Some(nested::CacheHit {
+            bytes: b"bytes".to_vec(),
+            documents: 3,
+            expansions: None,
+        })
+    );
     assert!(cache.get("s", "other", 1024).is_none());
     assert!(cache.get("s", "k", 2).is_none());
     // A torn entry is a miss.
     std::fs::write(dir.path().join("nested/s.scip"), b"bytez").unwrap();
+    assert!(cache.get("s", "k", 1024).is_none());
+}
+
+/// A root's output is cached with its sidecar entries under one write, and a hit gives them as
+/// `cache` entries; an output stored without them is a `bare` hit, never reported with entries
+/// (#1690 B1a).
+#[test]
+fn the_cache_keeps_a_roots_sidecar_entries_apart_from_bare_ones() {
+    use crate::expansions::{Entry, Part};
+    use sha2::Digest;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = nested::Cache::new(dir.path());
+    let mut entry = Entry::bare("ws/src/lib.rs", &"a".repeat(64));
+    entry.status = "complete".into();
+    entry.source = Some(Part::Resident);
+    cache
+        .put("s", "k", b"bytes", 1, Some(std::slice::from_ref(&entry)))
+        .unwrap();
+    let hit = cache.get("s", "k", 1024).unwrap();
+    let entries = hit.expansions.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].source, Some(Part::Cache));
+    assert_eq!(entries[0].path, "ws/src/lib.rs");
+    // A torn sidecar is a miss, not a bare hit.
+    std::fs::write(dir.path().join("nested/s.rax.json"), b"{}").unwrap();
+    assert!(cache.get("s", "k", 1024).is_none());
+    // Stored again without entries, the hit is bare.
+    cache.put("s", "k", b"bytes", 1, None).unwrap();
+    assert_eq!(cache.get("s", "k", 1024).unwrap().expansions, None);
+    assert!(!dir.path().join("nested/s.rax.json").exists());
+    // An entry written before the format was recorded is a miss.
+    std::fs::write(
+        dir.path().join("nested/s.json"),
+        format!(
+            r#"{{"key":"k","sha256":"{}","length":5,"documents":1}}"#,
+            hex::encode(sha2::Sha256::digest(b"bytes"))
+        ),
+    )
+    .unwrap();
     assert!(cache.get("s", "k", 1024).is_none());
 }

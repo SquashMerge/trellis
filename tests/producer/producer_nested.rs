@@ -789,3 +789,121 @@ fn a_dropped_duplicate_is_not_charged_to_the_artifact_bound() {
     assert_eq!(record["roots"][0]["outcome"], "emitted", "{record}");
     assert!(coverage(&world).contains(&("ws/src/lib.rs".into(), "complete".into())));
 }
+
+/// The sidecar entries each capture of the stub stores, as `(path, source, status)`, newest
+/// capture last; `None` for a capture without a sidecar (#1690 B1a).
+fn stored_entries(world: &World) -> Vec<Option<Vec<(String, String, String)>>> {
+    let db =
+        Connection::open_with_flags(world.index_db(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let stored: Vec<Option<Vec<u8>>> = db
+        .prepare(
+            "SELECT expansions_bytes FROM semantic_raw_captures WHERE producer_id=?1 \
+             ORDER BY capture_id",
+        )
+        .unwrap()
+        .query_map([STUB], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    stored
+        .into_iter()
+        .map(|bytes| {
+            let sidecar: Value = serde_json::from_slice(&bytes?).unwrap();
+            Some(
+                sidecar["documents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|entry| {
+                        let text = |key: &str| entry[key].as_str().unwrap().to_owned();
+                        (text("path"), text("source"), text("status"))
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn entry(path: &str, source: &str, status: &str) -> (String, String, String) {
+    (path.into(), source.into(), status.into())
+}
+
+/// A batch's sidecar pairs one entry with each document of its one artifact, each naming its
+/// part (#1690 B1a): the root server's `resident` entries, a nested session's `resident` ones in
+/// checkout paths, and `bare` ones for a root its one-shot run served, or a cache hit stored
+/// without entries. A batch with no part that has a sidecar has none, and a nested session's
+/// entries are cached with its output, so its next hit gives them as `cache` entries.
+#[test]
+fn each_part_of_a_mixed_nested_batch_names_its_sidecar_entries() {
+    let world = resident_world();
+    opted_in(&world);
+    // The manual run ran the batch command and `ws/` one-shot: no sidecar. The first automatic
+    // run's root server wrote one, and `ws/` came from that one-shot output in the cache.
+    let stored = stored_entries(&world);
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    assert_eq!(stored[0], None);
+    assert_eq!(
+        stored[1],
+        Some(vec![
+            entry("src/main.rs", "resident", "complete"),
+            entry("ws/src/lib.rs", "bare", "none"),
+        ])
+    );
+
+    // An edit in `ws/` re-emits it through its session: a nested-only delta whose base has a
+    // sidecar, carrying the session's entries in checkout paths.
+    let edited = ws_artifact(&world, 1);
+    resident_mode(&world, &root_artifact(&world, 9), json!({}), &edited);
+    edit(
+        &world,
+        "ws/src/lib.rs",
+        "pub fn ws() { helper(); }\nfn helper() {}\n",
+    );
+    let records = ended(&world, 2);
+    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    assert_eq!(records[1]["nestedRoots"]["roots"][0]["via"], "session");
+    let stored = stored_entries(&world);
+    assert_eq!(
+        stored.last().unwrap(),
+        &Some(vec![entry("ws/src/lib.rs", "resident", "complete")]),
+        "{stored:?}"
+    );
+
+    // A full reconciliation of the root takes `ws/` from the cache the session filled: its
+    // entries come back as `cache` entries.
+    let root = artifact(
+        &world,
+        "root-again.scip",
+        &[("src/main.rs", "pkg again().")],
+    );
+    resident_mode(
+        &world,
+        &root,
+        json!({"escalate": "stub", "emit": root}),
+        &edited,
+    );
+    edit(
+        &world,
+        "src/main.rs",
+        "fn main() { again(); }\nfn again() {}\n",
+    );
+    let records = ended(&world, 3);
+    assert_eq!(records[2]["outcome"], "imported", "{}", records[2]);
+    assert!(
+        records[2]["resident"]
+            .as_str()
+            .is_some_and(|note| note.starts_with("resident: full")),
+        "{}",
+        records[2]
+    );
+    assert_eq!(records[2]["nestedRoots"]["roots"][0]["via"], "cache");
+    let stored = stored_entries(&world);
+    assert_eq!(
+        stored.last().unwrap(),
+        &Some(vec![
+            entry("src/main.rs", "resident", "complete"),
+            entry("ws/src/lib.rs", "cache", "complete"),
+        ]),
+        "{stored:?}"
+    );
+}

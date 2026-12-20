@@ -387,6 +387,26 @@ pub fn rewrite(
     Ok((bytes, kept))
 }
 
+/// `sidecar`, a root's validated expansion sidecar (its entries paired in order with the
+/// documents of the artifact [`rewrite`] read), as entries of a `resident` part in checkout
+/// paths: exactly the entries of the documents `rewrite` keeps (#1690 B1a).
+pub fn rewrite_expansions(sidecar: &[u8], root: &Root) -> Result<Vec<crate::expansions::Entry>> {
+    let parsed = crate::expansions::parse(sidecar)
+        .map_err(|_| anyhow::anyhow!("producer_output_invalid: nested expansions"))?;
+    let mut seen = BTreeSet::new();
+    let mut kept = Vec::new();
+    for mut entry in parsed.documents {
+        let path = format!("{}/{}", root.dir, entry.path);
+        if !root.documents.contains(&path) || !seen.insert(path.clone()) {
+            continue;
+        }
+        entry.path = path;
+        entry.source = Some(crate::expansions::Part::Resident);
+        kept.push(entry);
+    }
+    Ok(kept)
+}
+
 /// The per-root output cache (#1636): the rewritten output of each nested session's last
 /// emission, under `<producer state>/nested/`, keyed by the root's content key. Disposable: a
 /// missing, torn or foreign entry is a miss, and admission validates what a hit supplies.
@@ -401,6 +421,25 @@ struct Entry {
     sha256: String,
     length: u64,
     documents: u64,
+    /// The sidecar format stored with the output (#1690 B1a): `rax:1` with its entries'
+    /// length and SHA-256, or `bare` without them. An entry written before it is a miss.
+    format: String,
+    expansions_sha256: Option<String>,
+    expansions_length: Option<u64>,
+}
+
+/// The sidecar format of a cache entry that stored its root's entries (#1690).
+const RAX_FORMAT: &str = "rax:1";
+/// The format of a cache entry stored without them.
+const BARE_FORMAT: &str = "bare";
+
+/// A cache hit: the rewritten output, its document count, and the sidecar entries it was
+/// stored with, as `cache` entries, when it was stored with them.
+#[derive(Debug, Eq, PartialEq)]
+pub struct CacheHit {
+    pub bytes: Vec<u8>,
+    pub documents: u64,
+    pub expansions: Option<Vec<crate::expansions::Entry>>,
 }
 
 impl Cache {
@@ -410,42 +449,93 @@ impl Cache {
         }
     }
 
-    fn paths(&self, session: &str) -> (PathBuf, PathBuf) {
+    fn paths(&self, session: &str) -> (PathBuf, PathBuf, PathBuf) {
         (
             self.dir.join(format!("{session}.scip")),
             self.dir.join(format!("{session}.json")),
+            self.dir.join(format!("{session}.rax.json")),
         )
     }
 
-    /// The cached output of `session` for `key`, with its document count, read within `limit`
-    /// bytes.
-    pub fn get(&self, session: &str, key: &str, limit: u64) -> Option<(Vec<u8>, u64)> {
-        let (scip, json) = self.paths(session);
+    /// The cached output of `session` for `key`, with its document count and the sidecar
+    /// entries it was stored with, read within `limit` bytes. A `bare` entry is never reported
+    /// with entries.
+    pub fn get(&self, session: &str, key: &str, limit: u64) -> Option<CacheHit> {
+        let (scip, json, rax) = self.paths(session);
         let entry: Entry = serde_json::from_slice(&read_bounded(&json, 4096)?).ok()?;
         if entry.key != key || entry.length > limit {
             return None;
         }
+        let expansions = match (
+            entry.format.as_str(),
+            &entry.expansions_sha256,
+            entry.expansions_length,
+        ) {
+            (BARE_FORMAT, None, None) => None,
+            (RAX_FORMAT, Some(sha256), Some(length)) => {
+                let bytes = read_bounded(&rax, length)?;
+                if bytes.len() as u64 != length || hex::encode(Sha256::digest(&bytes)) != *sha256 {
+                    return None;
+                }
+                let mut entries = crate::expansions::parse(&bytes).ok()?.documents;
+                for entry in &mut entries {
+                    entry.source = Some(crate::expansions::Part::Cache);
+                }
+                Some(entries)
+            }
+            _ => return None,
+        };
         let bytes = read_bounded(&scip, entry.length)?;
         (bytes.len() as u64 == entry.length && hex::encode(Sha256::digest(&bytes)) == entry.sha256)
-            .then_some((bytes, entry.documents))
+            .then_some(CacheHit {
+                bytes,
+                documents: entry.documents,
+                expansions,
+            })
     }
 
-    /// Replace `session`'s entry: the bytes first, then the entry that names them, each
-    /// written whole and renamed into place.
-    pub fn put(&self, session: &str, key: &str, bytes: &[u8], documents: u64) -> Result<()> {
+    /// Replace `session`'s entry: the bytes and the sidecar entries first, then the entry that
+    /// names them, each written whole and renamed into place, so the output and its entries are
+    /// stored under one write (#1690 B1a).
+    pub fn put(
+        &self,
+        session: &str,
+        key: &str,
+        bytes: &[u8],
+        documents: u64,
+        expansions: Option<&[crate::expansions::Entry]>,
+    ) -> Result<()> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&self.dir)
             .with_context(|| format!("create {}", self.dir.display()))?;
-        let (scip, json) = self.paths(session);
+        let (scip, json, rax) = self.paths(session);
         let _ = fs::remove_file(&json);
         replace(&scip, bytes)?;
+        let (format, expansions_sha256, expansions_length) = match expansions {
+            Some(entries) => {
+                let encoded = crate::expansions::encode(entries.to_vec());
+                replace(&rax, &encoded)?;
+                (
+                    RAX_FORMAT,
+                    Some(hex::encode(Sha256::digest(&encoded))),
+                    Some(encoded.len() as u64),
+                )
+            }
+            None => {
+                let _ = fs::remove_file(&rax);
+                (BARE_FORMAT, None, None)
+            }
+        };
         let entry = Entry {
             key: key.to_owned(),
             sha256: hex::encode(Sha256::digest(bytes)),
             length: bytes.len() as u64,
             documents,
+            format: format.to_owned(),
+            expansions_sha256,
+            expansions_length,
         };
         replace(&json, &serde_json::to_vec(&entry)?)
     }

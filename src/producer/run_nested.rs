@@ -3,6 +3,7 @@
 //! after the producer's own artifact; the batch then carries both.
 
 use super::*;
+use crate::expansions::Entry;
 use crate::producer::nested::{self, Root};
 use crate::producer_records::{NestedRoot, NestedRoots};
 use sha2::Digest;
@@ -51,6 +52,8 @@ impl NestedOutput {
                 bytes: self.head.clone(),
                 alone: self.part.alone,
                 owned: self.part.owned.clone(),
+                // Each dropped document's paired entry goes with it (#1690 B1a).
+                expansions: Vec::new(),
             },
             head: self.head.clone(),
             reemitted: self.reemitted.clone(),
@@ -59,9 +62,10 @@ impl NestedOutput {
     }
 }
 
-/// How one root's emission ended.
+/// How one root's emission ended: its rewritten bytes, their document count, the sidecar
+/// entries of a part that has them (#1690 B1a), and how it was emitted.
 enum Emitted {
-    Bytes(Vec<u8>, u64, &'static str),
+    Bytes(Vec<u8>, u64, Option<Vec<Entry>>, &'static str),
     Failed(String),
 }
 
@@ -252,6 +256,7 @@ impl Run<'_> {
                 dependency_hash: prepared.basis.dependency_hash.clone(),
             },
             source_set_id: prepared.basis.source_set_id.clone(),
+            expansions: driver.writes_expansions(),
         };
         let mode = resident_use::decide(&resident_use::ModeFacts {
             qualified: Some(prepared.pin.version.as_str()),
@@ -343,6 +348,7 @@ impl Run<'_> {
                 bytes: head.clone(),
                 alone: alone.is_some(),
                 owned: plan.nested_documents(),
+                expansions: Vec::new(),
             },
             head: head.clone(),
             reemitted: BTreeSet::new(),
@@ -374,12 +380,16 @@ impl Run<'_> {
             }
             output.reemitted.extend(root.documents.iter().cloned());
             let emitted = match cache.get(&root.session, &root.key, limit) {
-                Some((bytes, documents)) => Emitted::Bytes(bytes, documents, "cache"),
+                // A hit stored with a sidecar gives `cache` entries; one stored without gives
+                // none, so its documents are `bare` (#1690 B1a).
+                Some(hit) => Emitted::Bytes(hit.bytes, hit.documents, hit.expansions, "cache"),
                 None => {
                     let fresh = match resident {
                         Some((owner, driver)) => {
                             match self.nested_session(owner, driver, root, start) {
-                                Ok(Some(artifact)) => Some(Ok((artifact, "session"))),
+                                Ok(Some((artifact, sidecar))) => {
+                                    Some(Ok((artifact, sidecar, "session")))
+                                }
                                 Ok(None) => None,
                                 Err(error) if ends_run(&error) => return Err(error),
                                 Err(error) => {
@@ -397,30 +407,43 @@ impl Run<'_> {
                         Some(fresh) => fresh,
                         None => self
                             .nested_one_shot(root)
-                            .map(|artifact| (artifact, "oneShot")),
+                            .map(|artifact| (artifact, None, "oneShot")),
                     };
                     match fresh {
                         Err(error) if ends_run(&error) => return Err(error),
                         Err(error) => Emitted::Failed(typed_code(&error).1),
-                        Ok((artifact, via)) => match nested::rewrite(&artifact, root, None) {
-                            Ok((bytes, documents)) => {
-                                if let Err(error) =
-                                    cache.put(&root.session, &root.key, &bytes, documents)
-                                {
-                                    let _ = writeln_stderr(&format!(
-                                        "nested root {} output not cached: {error:#}",
-                                        root.dir
-                                    ));
+                        Ok((artifact, sidecar, via)) => {
+                            match nested::rewrite(&artifact, root, None).and_then(
+                                |(bytes, documents)| {
+                                    let entries = sidecar
+                                        .map(|sidecar| nested::rewrite_expansions(&sidecar, root))
+                                        .transpose()?;
+                                    Ok((bytes, documents, entries))
+                                },
+                            ) {
+                                Ok((bytes, documents, entries)) => {
+                                    if let Err(error) = cache.put(
+                                        &root.session,
+                                        &root.key,
+                                        &bytes,
+                                        documents,
+                                        entries.as_deref(),
+                                    ) {
+                                        let _ = writeln_stderr(&format!(
+                                            "nested root {} output not cached: {error:#}",
+                                            root.dir
+                                        ));
+                                    }
+                                    Emitted::Bytes(bytes, documents, entries, via)
                                 }
-                                Emitted::Bytes(bytes, documents, via)
+                                Err(error) => Emitted::Failed(typed_code(&error).1),
                             }
-                            Err(error) => Emitted::Failed(typed_code(&error).1),
-                        },
+                        }
                     }
                 }
             };
             let emitted = match emitted {
-                Emitted::Bytes(bytes, documents, via) => {
+                Emitted::Bytes(bytes, documents, entries, via) => {
                     let checked = nested::check_owned(&bytes, root).and_then(|()| {
                         ensure!(
                             nested::fits(total, bytes.len() as u64, limit),
@@ -429,16 +452,17 @@ impl Run<'_> {
                         Ok(())
                     });
                     match checked {
-                        Ok(()) => Emitted::Bytes(bytes, documents, via),
+                        Ok(()) => Emitted::Bytes(bytes, documents, entries, via),
                         Err(error) => Emitted::Failed(typed_code(&error).1),
                     }
                 }
                 failed => failed,
             };
             match emitted {
-                Emitted::Bytes(bytes, documents, via) => {
+                Emitted::Bytes(bytes, documents, entries, via) => {
                     total += bytes.len() as u64;
                     output.part.bytes.extend_from_slice(&bytes);
+                    output.part.expansions.extend(entries.unwrap_or_default());
                     output.record.roots.push(NestedRoot {
                         path: root.dir.clone(),
                         key: root.key.clone(),
@@ -632,10 +656,10 @@ impl Run<'_> {
         driver: &resident_use::Driver,
         root: &Root,
         start: bool,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<SessionOutput>> {
         for restarted in [false, true] {
             match self.nested_session_once(owner, driver, root, start)? {
-                SessionUse::Emitted(bytes) => return Ok(Some(bytes)),
+                SessionUse::Emitted(bytes, sidecar) => return Ok(Some((bytes, sidecar))),
                 SessionUse::Refused => return Ok(None),
                 SessionUse::Restart if !restarted => continue,
                 SessionUse::Restart => anyhow::bail!("resident: inputs changed after a restart"),
@@ -1011,8 +1035,12 @@ impl Run<'_> {
             Exchanged::Done(reply) => reply,
             Exchanged::Cancelled | Exchanged::NotSent => anyhow::bail!("cancelled"),
         };
-        let documents = match reply {
-            Reply::Full { documents, .. } => documents,
+        let (documents, expansions) = match reply {
+            Reply::Full {
+                documents,
+                expansions,
+                ..
+            } => (documents, expansions),
             Reply::Reload { .. } => return Ok(SessionUse::Restart),
             Reply::Cancelled { .. } => anyhow::bail!("cancelled"),
             _ => anyhow::bail!("resident: unexpected nested reply"),
@@ -1023,20 +1051,39 @@ impl Run<'_> {
             plan::effective_limits(prepared.limits).artifact_bytes,
         )?;
         fs::remove_file(&artifact).context("resident: remove artifact")?;
+        let mut sidecar = None;
         if driver.is_native() {
             let emitted = batch::scan_artifact(&bytes)?.documents;
             resident_use::check_documents(documents.as_deref(), &emitted, &synced.manifest)?;
+            // The part's sidecar is validated with its own artifact, before the part is
+            // accepted (#1690 B2): a refused one sends the root to its one-shot run.
+            if driver.writes_expansions() {
+                let mut budget =
+                    crate::expansions::Budget::of(&crate::semantic_batch::BatchLimits::PRODUCTION);
+                sidecar = Some(resident_use::check_expansions(
+                    &server,
+                    &use_id,
+                    expansions.as_ref(),
+                    &bytes,
+                    documents.as_deref(),
+                    &mut budget,
+                )?);
+            }
         }
         let mut manifest = synced.manifest;
         manifest.emitted = Some(revision);
         resident_use::write_manifest(&server, &manifest)?;
-        Ok(SessionUse::Emitted(bytes))
+        Ok(SessionUse::Emitted(bytes, sidecar))
     }
 }
 
+/// A session's artifact and its validated sidecar, when its driver writes one (#1690).
+type SessionOutput = (Vec<u8>, Option<Vec<u8>>);
+
 /// How one session use ended.
 enum SessionUse {
-    Emitted(Vec<u8>),
+    /// The artifact, and its validated sidecar when the driver writes one (#1690).
+    Emitted(Vec<u8>, Option<Vec<u8>>),
     /// No server was lent.
     Refused,
     /// The session's inputs changed, or its driver asked for a new server.

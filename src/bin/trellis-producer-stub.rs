@@ -55,6 +55,13 @@
 //! - `hangUntilCancel`: file; it is created and the request waits for its cancel, which is
 //!   answered `cancelled` at the request's revision (`cancelRevision`: `null` for none).
 //!
+//! As rust-analyzer's (`rustAnalyzer`) it speaks protocol 2 (#1690): its ready line announces
+//! sidecar format 1, and each `done` writes the request's `expansions` sidecar and echoes its
+//! length and SHA-256. The sidecar has one record-free `complete` entry per document of the
+//! output, with the SHA-256 of its worktree text, unless the `expansions` key names a file to
+//! copy instead. `badExpansions` breaks it: `missing` writes none, `echo` echoes a wrong hash,
+//! `entry` drops the last document's entry, `hash` gives the first entry a wrong text hash.
+//!
 //! As the native drivers do, it keeps the revision of its last emission and answers a `delta`
 //! from any other revision `stateMismatch`, and it asks for a new server (`reload`) when a path
 //! of the request's step is one of `buildInputs`, before anything else (#1636).
@@ -292,6 +299,9 @@ fn driver_mode(mode_file: Option<&str>) -> Value {
 fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
     let rust = native.is_some();
     let engine_key = native.unwrap_or("typescript");
+    // rust-analyzer's protocol 2 writes an expansion sidecar (#1690).
+    let expansions = native == Some("rustAnalyzer");
+    let v = if expansions { 2 } else { 1 };
     use std::io::BufRead;
     let mut out = std::io::stdout();
     let mut send = |value: Value| {
@@ -332,8 +342,15 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
     match &mode["ready"] {
         Value::String(skip) if skip == "skip" => {}
         Value::Object(_) => send(mode["ready"].clone()),
+        _ if expansions => send(json!({
+            "v": v,
+            "type": "ready",
+            "driverSha256": sha,
+            engine_key: mode["version"].as_str().unwrap_or("1"),
+            "expansions": 1,
+        })),
         _ if rust => send(json!({
-            "v": 1,
+            "v": v,
             "type": "ready",
             "driverSha256": sha,
             engine_key: mode["version"].as_str().unwrap_or("1"),
@@ -375,7 +392,7 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
             continue;
         }
         if let Some(code) = mode["error"].as_str() {
-            send(json!({"v": 1, "id": id, "type": "error", "code": code, "message": "stub"}));
+            send(json!({"v": v, "id": id, "type": "error", "code": code, "message": "stub"}));
             std::process::exit(2);
         }
         if let Some(marker) = mode["hang"].as_str() {
@@ -396,7 +413,7 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
                         _ => request["revision"].clone(),
                     };
                     at = revision.as_str().map(str::to_owned);
-                    send(json!({"v": 1, "id": id, "type": "cancelled", "revision": revision}));
+                    send(json!({"v": v, "id": id, "type": "cancelled", "revision": revision}));
                     break;
                 }
             }
@@ -411,18 +428,18 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
             && let Some(inputs) = mode["buildInputs"].as_array()
             && step_paths().any(|path| inputs.contains(&path))
         {
-            send(json!({"v": 1, "id": id, "type": "reload", "reason": "build input"}));
+            send(json!({"v": v, "id": id, "type": "reload", "reason": "build input"}));
             continue;
         }
         if rust && request["op"] == "delta" && request["from"].as_str() != at.as_deref() {
-            send(json!({"v": 1, "id": id, "type": "stateMismatch", "revision": at}));
+            send(json!({"v": v, "id": id, "type": "stateMismatch", "revision": at}));
             continue;
         }
         if let Some(marker) = mode["mismatchOnce"].as_str()
             && !Path::new(marker).exists()
         {
             fs::write(marker, []).expect("mismatch marker");
-            send(json!({"v": 1, "id": id, "type": "stateMismatch", "revision": null}));
+            send(json!({"v": v, "id": id, "type": "stateMismatch", "revision": null}));
             continue;
         }
         let output = server.join(request["output"].as_str().expect("output"));
@@ -477,12 +494,33 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
             }
             object.insert("documents".to_owned(), json!(documents));
         };
+        // Protocol 2: the sidecar beside the output, and its echo.
+        let sidecar = |reply: &mut Value| {
+            if !expansions {
+                return;
+            }
+            let path = server.join(request["expansions"].as_str().expect("expansions"));
+            let bad = mode["badExpansions"].as_str().unwrap_or("");
+            let bytes = match mode["expansions"].as_str() {
+                Some(source) => fs::read(source).expect("expansions"),
+                None => stub_sidecar(&output, bad),
+            };
+            if bad != "missing" {
+                fs::write(&path, &bytes).expect("expansions");
+            }
+            let sha = if bad == "echo" {
+                "0".repeat(64)
+            } else {
+                sha256_hex(&bytes)
+            };
+            reply["expansions"] = json!({"bytes": bytes.len(), "sha256": sha});
+        };
         if let Some(marker) = mode["reloadOnce"].as_str()
             && rust
             && !Path::new(marker).exists()
         {
             fs::write(marker, []).expect("reload marker");
-            send(json!({"v": 1, "id": id, "type": "reload", "reason": "stub"}));
+            send(json!({"v": v, "id": id, "type": "reload", "reason": "stub"}));
             continue;
         }
         let copy = |entry: &Value| {
@@ -499,8 +537,9 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
             } else {
                 reemitted.clone()
             };
-            let mut reply = json!({"v": 1, "id": id, "type": "done", "mode": "delta", "typescript": typescript, "reemitted": reemitted, "emitted": emitted});
+            let mut reply = json!({"v": v, "id": id, "type": "done", "mode": "delta", "typescript": typescript, "reemitted": reemitted, "emitted": emitted});
             engine(&mut reply);
+            sidecar(&mut reply);
             at = request["revision"].as_str().map(str::to_owned);
             send(reply);
         } else {
@@ -516,16 +555,46 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
                 &mode["full"]
             };
             copy(entry);
-            let mut reply = json!({"v": 1, "id": id, "type": "done", "mode": "full", "typescript": typescript, "emitted": []});
+            let mut reply = json!({"v": v, "id": id, "type": "done", "mode": "full", "typescript": typescript, "emitted": []});
             if let Some(reason) = reason {
                 reply["reason"] = json!(reason);
             }
             engine(&mut reply);
+            sidecar(&mut reply);
             at = request["revision"].as_str().map(str::to_owned);
             send(reply);
         }
     }
     std::process::exit(0);
+}
+
+/// A record-free sidecar for the SCIP index at `output`: one `complete` entry per document, in
+/// its order, with the SHA-256 of the document's text in the working directory (#1690).
+fn stub_sidecar(output: &Path, bad: &str) -> Vec<u8> {
+    use protobuf::Message;
+    let index = fs::read(output)
+        .ok()
+        .and_then(|bytes| scip::types::Index::parse_from_bytes(&bytes).ok())
+        .unwrap_or_default();
+    let mut documents: Vec<Value> = index
+        .documents
+        .iter()
+        .map(|document| {
+            let text = fs::read(&document.relative_path).unwrap_or_default();
+            json!({"path": document.relative_path, "sha256": sha256_hex(&text),
+                   "status": "complete", "triggers": [], "uses": [], "generated": [],
+                   "members": []})
+        })
+        .collect();
+    if bad == "entry" {
+        documents.pop();
+    }
+    if bad == "hash"
+        && let Some(first) = documents.first_mut()
+    {
+        first["sha256"] = json!("0".repeat(64));
+    }
+    serde_json::to_vec(&json!({"v": 1, "documents": documents})).expect("sidecar")
 }
 
 fn sleep_forever() -> ! {

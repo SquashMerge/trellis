@@ -206,6 +206,28 @@ impl Store {
         })
     }
 
+    /// The expansion sidecar stored with artifact `ordinal` of raw batch `batch_id` (#1690 B3),
+    /// with its stored SHA-256, or `None` when the capture has none.
+    pub(crate) fn read_raw_capture_expansions(
+        &self,
+        batch_id: i64,
+        ordinal: u32,
+    ) -> Result<Option<(Vec<u8>, String)>> {
+        self.with_evidence(|db| {
+            let row: Option<(Option<Vec<u8>>, Option<String>)> = db
+                .query_row(
+                    "SELECT expansions_bytes,expansions_sha256 FROM semantic_raw_captures WHERE batch_id=?1 AND ordinal=?2",
+                    params![batch_id, ordinal],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            match row.context("delta base artifact missing")? {
+                (Some(bytes), Some(sha256)) => Ok(Some((bytes, sha256))),
+                _ => Ok(None),
+            }
+        })
+    }
+
     pub(crate) fn copy_raw_capture(
         &self,
         batch_id: i64,

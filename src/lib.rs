@@ -32,6 +32,7 @@ pub mod dependency_rust_symbols;
 pub(crate) mod diagnostic_markers;
 pub(crate) mod evidence_budget;
 pub(crate) mod evidence_limits;
+pub mod expansions;
 #[cfg(test)]
 mod extractor_inputs_tests;
 pub mod file_tree;

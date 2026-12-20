@@ -672,3 +672,127 @@ fn without_a_qualified_driver_rust_analyzer_keeps_its_batch_command() {
     assert_eq!(records[0]["resident"], "resident: no driver");
     assert!(requests(&world).is_empty());
 }
+
+/// The sidecar each selected capture of the stub stores (#1690 B3): its SHA-256 and length,
+/// by capture, newest last.
+fn stored_expansions(world: &World) -> Vec<(Option<String>, Option<i64>)> {
+    use rusqlite::{Connection, OpenFlags};
+    let db =
+        Connection::open_with_flags(world.index_db(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    db.prepare(
+        "SELECT expansions_sha256,length(expansions_bytes) FROM semantic_raw_captures \
+         WHERE producer_id=?1 ORDER BY capture_id",
+    )
+    .unwrap()
+    .query_map([STUB], |row| Ok((row.get(0)?, row.get(1)?)))
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
+}
+
+/// rust-analyzer's protocol 2 (#1690): every request names its sidecar, the run validates the
+/// one the driver wrote, the batch pairs it with the artifact, admission validates it again and
+/// the capture keeps it; a delta on that base carries one too.
+#[test]
+fn a_resident_rust_batch_carries_and_stores_its_expansion_sidecar() {
+    let world = world(&[USE], &[]);
+    opted_in(&world);
+    first_full_use(&world);
+    let stored = stored_expansions(&world);
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert!(stored[0].0.as_ref().is_some_and(|sha| sha.len() == 64));
+    assert!(stored[0].1.is_some_and(|length| length > 0));
+
+    rearm(&world, USE);
+    let path = "javascript/u00001.js";
+    edit(&world, path, "function edited() { g(); }\n");
+    world.wait_hook(USE);
+    let artifact = delta_artifact(&world, path);
+    mode(
+        &world,
+        None,
+        json!({"delta": {"emit": artifact, "reemitted": [path]}}),
+    );
+    world.release_hook(USE);
+    let records = ended(&world, 2);
+    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    assert_eq!(records[1]["resident"], "resident: delta");
+    let stored = stored_expansions(&world);
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    assert!(stored[1].0.is_some());
+    let requests = requests(&world);
+    for request in &requests {
+        assert_eq!(request["v"], 2, "{request}");
+        assert_eq!(
+            request["expansions"],
+            format!("out/{}.rax.json", request["id"].as_str().unwrap()),
+        );
+    }
+}
+
+/// A sidecar the reader refuses before acceptance sends the run to its batch command once
+/// (#1690 B2): the server is failed, and the batch the command wrote publishes phase-1
+/// evidence, with no sidecar.
+fn a_refused_sidecar_falls_back_once(bad: &str, detail: &str) {
+    let world = world(&[USE], &[]);
+    opted_in(&world);
+    first_full_use(&world);
+
+    rearm(&world, USE);
+    let path = "javascript/u00001.js";
+    edit(&world, path, "function edited() { g(); }\n");
+    world.wait_hook(USE);
+    let artifact = delta_artifact(&world, path);
+    let fallback = world.artifact(|index| {
+        index
+            .metadata
+            .as_mut()
+            .unwrap()
+            .tool_info
+            .as_mut()
+            .unwrap()
+            .arguments
+            .push("fallback".into());
+    });
+    mode(
+        &world,
+        Some(fallback),
+        json!({"badExpansions": bad, "delta": {"emit": artifact, "reemitted": [path]}}),
+    );
+    world.release_hook(USE);
+    let records = ended(&world, 2);
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    assert_eq!(
+        records[1]["resident"],
+        format!("resident: extensions invalid ({detail})")
+    );
+    trellis::testing::wait_until("the server failed", || {
+        resident(&world)["consecutiveFailures"] == 1
+    });
+    // The run's own batch command published phase-1 evidence: no sidecar.
+    let stored = stored_expansions(&world);
+    assert_eq!(stored.last().unwrap(), &(None, None), "{stored:?}");
+    // Only the one refused request reached the server.
+    assert_eq!(requests(&world).len(), 2);
+}
+
+#[test]
+fn a_missing_sidecar_falls_back_once() {
+    a_refused_sidecar_falls_back_once("missing", "unreadable");
+}
+
+#[test]
+fn a_sidecar_that_differs_from_its_echo_falls_back_once() {
+    a_refused_sidecar_falls_back_once("echo", "echo mismatch");
+}
+
+#[test]
+fn a_sidecar_without_an_entry_for_each_document_falls_back_once() {
+    a_refused_sidecar_falls_back_once("entry", "document coverage");
+}
+
+#[test]
+fn a_sidecar_for_another_text_falls_back_once() {
+    a_refused_sidecar_falls_back_once("hash", "document hash");
+}

@@ -127,6 +127,19 @@ pub struct ArtifactEntry {
     pub languages: Vec<String>,
 }
 
+/// A sidecar paired with one artifact (#1690 B1): rust-analyzer's expansion sidecar, the only
+/// kind. `artifacts` stays SCIP-only, with at most one extension per artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ExtensionEntry {
+    pub artifact_ordinal: u32,
+    pub kind: String,
+    pub version: u64,
+    pub relative_path: String,
+    pub byte_length: u64,
+    pub sha256: String,
+}
+
 impl ArtifactEntry {
     /// The canonical JSON array stored as `languages`.
     pub fn languages_json(&self) -> String {
@@ -159,6 +172,11 @@ pub struct Descriptor {
     /// `null` means a full batch.
     #[serde(deserialize_with = "nullable")]
     pub delta: Option<DeltaBase>,
+    /// The sidecars paired with artifacts (#1690 B1). Optional: an absent field means none, so
+    /// every descriptor written before it stays valid and imports as it did (format 1; the
+    /// supervisor's decision of 2026-12-17). Present, it names at least one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<Vec<ExtensionEntry>>,
 }
 
 /// The base a delta batch names: one full batch of the same producer (#1416).
@@ -484,6 +502,59 @@ impl Descriptor {
                 Ok(())
             }
         }
+    }
+
+    /// The extension paired with artifact `ordinal`, when there is one.
+    pub fn extension(&self, ordinal: u32) -> Option<&ExtensionEntry> {
+        self.extensions
+            .iter()
+            .flatten()
+            .find(|extension| extension.artifact_ordinal == ordinal)
+    }
+
+    /// Check 5a (#1690 B1): each extension names an artifact of this batch, at most one per
+    /// artifact, of the one known kind and version, within the extension bound, with its own
+    /// path. Only a batch a Trellis run wrote carries extensions.
+    pub fn check_extensions(&self, limits: &BatchLimits) -> Result<()> {
+        let Some(extensions) = &self.extensions else {
+            return Ok(());
+        };
+        let run = self
+            .generation
+            .as_ref()
+            .is_some_and(|generation| generation.origin == GenerationOrigin::TrellisRun);
+        if extensions.is_empty() || !run {
+            return Err(admission("extensions"));
+        }
+        let (mut ordinals, mut paths) = (BTreeSet::new(), BTreeSet::new());
+        let named: BTreeSet<&str> = self
+            .artifacts
+            .iter()
+            .map(|artifact| artifact.relative_path.as_str())
+            .chain(self.pages.iter().map(|page| page.relative_path.as_str()))
+            .collect();
+        for extension in extensions {
+            if (extension.artifact_ordinal as usize) >= self.artifacts.len()
+                || !ordinals.insert(extension.artifact_ordinal)
+            {
+                return Err(admission("extension artifact"));
+            }
+            if extension.kind != crate::expansions::KIND
+                || extension.version != crate::expansions::FORMAT
+            {
+                return Err(admission("extension kind"));
+            }
+            if extension.byte_length > limits.extension_bytes {
+                return Err(ScipCaptureError::LimitExceeded("extension bytes".into()));
+            }
+            if !hexhash(&extension.sha256)
+                || named.contains(extension.relative_path.as_str())
+                || !paths.insert(extension.relative_path.as_str())
+            {
+                return Err(admission("extension entry"));
+            }
+        }
+        Ok(())
     }
 
     /// Check 5: artifact entries and totals.

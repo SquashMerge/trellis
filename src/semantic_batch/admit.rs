@@ -6,8 +6,9 @@ use super::{
     AdmittedBatch, BatchCounters, BatchLimits,
     admission_proof::AdmissionProof,
     descriptor::{
-        ArtifactEntry, Descriptor, Disposition, GenerationOrigin, ImportOrigin, PageEntry,
-        PageKind, RowOrder, SourceManifestHasher, SourceRow, check_page_bytes, parse_page,
+        ArtifactEntry, Descriptor, Disposition, ExtensionEntry, GenerationOrigin, ImportOrigin,
+        PageEntry, PageKind, RowOrder, SourceManifestHasher, SourceRow, check_page_bytes,
+        parse_page,
     },
     limits::STAGE_CHECK_COPIED_BYTES,
 };
@@ -19,7 +20,9 @@ use crate::{
     scip_raw::{self, AuthenticatedArtifact, DocumentSource, ScipCaptureError},
     store::{
         InventoryStream, NativeReader, Store,
-        staging::{Stage, StageBudget, StageClaimSink, artifact_file, lookup_assigned},
+        staging::{
+            Stage, StageBudget, StageClaimSink, artifact_file, extension_file, lookup_assigned,
+        },
     },
 };
 use anyhow::{Context, Result};
@@ -58,6 +61,15 @@ pub(crate) trait BatchInputs {
         limits: &BatchLimits,
         progress: &mut dyn FnMut(u64) -> Result<()>,
     ) -> Result<CopiedInput>;
+    /// Copies one artifact's expansion sidecar to `dest` (#1690 B2).
+    fn copy_extension(
+        &mut self,
+        _entry: &ExtensionEntry,
+        _dest: &Path,
+        _limits: &BatchLimits,
+    ) -> Result<CopiedInput> {
+        Err(admission("extension input").into())
+    }
 }
 
 /// Which artifact a decode reads and the capture it authenticates against: the batch's own
@@ -108,6 +120,8 @@ pub(crate) struct Passes<'a> {
     pub module_roots: &'a scip_raw::ModuleRoots,
     /// The captured revision's retained native config, the source of Cargo manifests (#394).
     pub native_config: &'a [serde_json::Value],
+    /// What the batch's expansion sidecars may still read, the delta base's included (#1690).
+    pub expansions: std::cell::Cell<crate::expansions::Budget>,
 }
 
 pub(crate) fn check_cancel(cancel: &CancelFlag) -> std::result::Result<(), ScipCaptureError> {
@@ -240,13 +254,19 @@ impl Passes<'_> {
         )?;
         for artifact in &self.descriptor.artifacts {
             conn.execute(
-                "INSERT INTO artifacts(ordinal, path, languages, sha256, byte_length) VALUES(?1,?2,?3,?4,?5)",
+                "INSERT INTO artifacts(ordinal, path, languages, sha256, byte_length, expansions_sha256, expansions_length) VALUES(?1,?2,?3,?4,?5,?6,?7)",
                 params![
                     artifact.ordinal,
                     artifact.relative_path,
                     artifact.languages_json(),
                     artifact.sha256,
-                    artifact.byte_length as i64
+                    artifact.byte_length as i64,
+                    self.descriptor
+                        .extension(artifact.ordinal)
+                        .map(|extension| extension.sha256.clone()),
+                    self.descriptor
+                        .extension(artifact.ordinal)
+                        .map(|extension| extension.byte_length as i64),
                 ],
             )?;
         }
@@ -500,6 +520,23 @@ impl Passes<'_> {
                 cargo_targets,
                 counters,
             )?;
+            // The authoritative check of its paired sidecar, on the authenticated copy (#1690
+            // B2, point 2): a failure is a typed import failure, with no fallback.
+            if let Some(extension) = descriptor.extension(entry.ordinal) {
+                let staged = extension_file(stage_dir, entry.ordinal);
+                let copied = inputs.copy_extension(extension, &staged, self.limits)?;
+                if copied.len != extension.byte_length || copied.sha256 != extension.sha256 {
+                    return Err(admission("extension digest").into());
+                }
+                let sidecar = std::fs::read(&staged).context("staged extension")?;
+                self.check_extension(
+                    ArtifactSide::own(entry, descriptor),
+                    &dest,
+                    &sidecar,
+                    conn,
+                    native,
+                )?;
+            }
             #[cfg(all(feature = "test-support", unix))]
             if entry.ordinal == 0 {
                 pause_after_first_artifact()?;
@@ -509,6 +546,48 @@ impl Passes<'_> {
             check_assigned_documents(conn)?;
         }
         Ok(())
+    }
+
+    /// Validate `sidecar`, the expansion sidecar Trellis paired with the staged artifact at
+    /// `staged` (#1690 B2), against the captured texts of the documents assigned to it, charged
+    /// to the batch's extension budget. A delta base's sidecar is checked only for the
+    /// documents the delta inherits from it.
+    pub(crate) fn check_extension(
+        &self,
+        side: ArtifactSide<'_>,
+        staged: &Path,
+        sidecar: &[u8],
+        conn: &Connection,
+        native: &mut dyn NativeSource,
+    ) -> Result<()> {
+        check_cancel(self.cancel)?;
+        let scip = std::fs::read(staged).context("staged artifact")?;
+        let mut documents = StagedTexts {
+            conn,
+            side,
+            native,
+            source_set_id: &self.descriptor.source_set.id,
+            revision_id: &self.descriptor.source_revision,
+        };
+        let mut budget = self.expansions.get();
+        let result = crate::expansions::validate(
+            &scip,
+            sidecar,
+            crate::expansions::Writer::Trellis,
+            &mut documents,
+            &mut budget,
+        );
+        self.expansions.set(budget);
+        match result {
+            Ok(_) => Ok(()),
+            Err(crate::expansions::Failure::Invalid(detail)) => {
+                Err(ScipCaptureError::InvalidArtifact(format!("expansions: {detail}")).into())
+            }
+            Err(crate::expansions::Failure::Limit(limit)) => {
+                Err(ScipCaptureError::LimitExceeded(limit.into()).into())
+            }
+            Err(crate::expansions::Failure::Fault(error)) => Err(error),
+        }
     }
 
     pub(crate) fn decode(
@@ -760,6 +839,21 @@ impl BatchInputs for FileInputs<'_> {
             progress,
         )
     }
+
+    fn copy_extension(
+        &mut self,
+        entry: &ExtensionEntry,
+        dest: &Path,
+        limits: &BatchLimits,
+    ) -> Result<CopiedInput> {
+        copy_semantic_input_to_stage(
+            self.root,
+            &self.root.join(&entry.relative_path),
+            dest,
+            limits.extension_bytes,
+            |_| Ok(()),
+        )
+    }
 }
 
 /// A retained revision read through the store's native reader.
@@ -778,6 +872,56 @@ impl NativeSource for ReaderSource<'_, '_> {
 
     fn source_bytes(&mut self, document: &native::Document) -> Result<Vec<u8>> {
         self.reader.source_bytes(document)
+    }
+}
+
+/// The captured texts of the documents assigned to one staged artifact, as the expansion
+/// validator reads them (#1690 B2).
+struct StagedTexts<'c, 's, 'n> {
+    conn: &'c Connection,
+    side: ArtifactSide<'s>,
+    native: &'n mut dyn NativeSource,
+    source_set_id: &'s str,
+    revision_id: &'s str,
+}
+
+impl StagedTexts<'_, '_, '_> {
+    fn assigned(&self, path: &str) -> Result<Option<crate::store::staging::Assigned>> {
+        lookup_assigned(self.conn, self.side.ordinal, path)
+            .map_err(|_| anyhow::Error::from(admission("ambiguous document path")))
+    }
+}
+
+impl crate::expansions::Documents for StagedTexts<'_, '_, '_> {
+    fn hash(&mut self, path: &str) -> Result<Option<String>> {
+        Ok(self.assigned(path)?.map(|assigned| assigned.content_hash))
+    }
+
+    fn text(&mut self, path: &str) -> Result<Vec<u8>> {
+        let assigned = self
+            .assigned(path)?
+            .ok_or_else(|| admission("unlisted document"))?;
+        let document = native::Document {
+            key: native::DocumentKey {
+                source_set_id: self.source_set_id.to_owned(),
+                language: assigned.language,
+                path: path.to_owned(),
+            },
+            revision_id: self.revision_id.to_owned(),
+            content_hash: assigned.content_hash,
+            byte_length: assigned.byte_length,
+        };
+        let bytes = self.native.source_bytes(&document)?;
+        if bytes.len() != document.byte_length {
+            return Err(admission("captured source length").into());
+        }
+        Ok(bytes)
+    }
+
+    fn wanted(&mut self, path: &str) -> Result<bool> {
+        // A delta base's entry describes the base's text: only an inherited document's is
+        // checked, under the base identity (#1690 B3).
+        Ok(!self.side.skip_unassigned || self.assigned(path)?.is_some())
     }
 }
 
@@ -897,6 +1041,7 @@ pub fn stage_batch(
     })?;
     descriptor.check_pages(limits)?;
     descriptor.check_artifacts(limits)?;
+    descriptor.check_extensions(limits)?;
     descriptor.check_paths(root)?;
     let native_config = store.retained_native_components_at(captured)?.1;
     let module_roots = scip_raw::ModuleRoots::from_native_config(&native_config);
@@ -913,6 +1058,7 @@ pub fn stage_batch(
         budget: stage.budget(limits),
         module_roots: &module_roots,
         native_config: &native_config,
+        expansions: std::cell::Cell::new(crate::expansions::Budget::of(limits)),
     };
     let mut inputs = FileInputs { root };
     passes.begin(stage.conn()?, &bytes, descriptor_sha256)?;

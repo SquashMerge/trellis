@@ -14,8 +14,8 @@ use crate::{
         BatchLimits, StageInput,
         descriptor::{
             ArtifactEntry, Descriptor, DescriptorComponents, DescriptorMetadata,
-            DescriptorProducer, DescriptorSourceSet, FORMAT_VERSION, Generation, GenerationOrigin,
-            GenerationTrust, PageEntry, PageKind, SourceManifestHasher, Totals,
+            DescriptorProducer, DescriptorSourceSet, ExtensionEntry, FORMAT_VERSION, Generation,
+            GenerationOrigin, GenerationTrust, PageEntry, PageKind, SourceManifestHasher, Totals,
         },
     },
     store::NativeReader,
@@ -35,6 +35,13 @@ use std::{
 pub const ARTIFACT_PATH: &str = "out/index.scip";
 /// The frozen copy a batch names instead when the producer's group may still be running.
 pub const SNAPSHOT_PATH: &str = "snapshot/index.scip";
+/// A resident rust-analyzer use's validated expansion sidecar, beside its artifact in `out/`
+/// (#1690).
+pub const EXPANSIONS_FILE: &str = "index.rax.json";
+pub const EXPANSIONS_PATH: &str = "out/index.rax.json";
+/// The sidecar Trellis composes for the batch's whole artifact (#1690 B1a), which the
+/// descriptor names.
+pub const SNAPSHOT_EXPANSIONS_PATH: &str = "snapshot/index.rax.json";
 /// The build output directories of a scip-java artifact's generated sources (#1510): Gradle's
 /// `build/` and Maven's `target/`. A configured Gradle `buildDir` is added when it is readable.
 pub const BUILD_OUTPUT_DIRS: [&str; 2] = ["build", "target"];
@@ -85,7 +92,10 @@ fn varint(bytes: &[u8], at: &mut usize) -> Result<u64> {
     Err(invalid("artifact wire"))
 }
 
-fn for_each_field(bytes: &[u8], mut visit: impl FnMut(u64, Field<'_>) -> Result<()>) -> Result<()> {
+fn for_each_field<'b>(
+    bytes: &'b [u8],
+    mut visit: impl FnMut(u64, Field<'b>) -> Result<()>,
+) -> Result<()> {
     let mut at = 0;
     while at < bytes.len() {
         let tag = varint(bytes, &mut at)?;
@@ -169,6 +179,37 @@ pub fn scan_artifact(bytes: &[u8]) -> Result<ArtifactScan> {
         Ok(())
     })?;
     Ok(scan)
+}
+
+/// The artifact's documents in the order it holds them: each `relative_path` with the
+/// document's own wire bytes (Index field 2), bounded as [`scan_artifact`] is (#1690: an
+/// expansion sidecar pairs one entry with each, in this order).
+pub fn artifact_documents(bytes: &[u8]) -> Result<Vec<(String, &[u8])>> {
+    ensure!(
+        bytes.len() as u64 <= BatchLimits::PRODUCTION.artifact_bytes,
+        "limit_exceeded: producer artifact bytes"
+    );
+    let mut documents = Vec::new();
+    for_each_field(bytes, |number, field| {
+        if let (2, Field::Bytes(document)) = (number, field) {
+            let mut path = None;
+            for_each_field(document, |number, field| {
+                if let (1, Field::Bytes(relative)) = (number, field) {
+                    ensure!(relative.len() <= MAX_PATH_BYTES, invalid("document path"));
+                    path = Some(utf8(relative)?.to_owned());
+                }
+                Ok(())
+            })?;
+            let path = path.ok_or_else(|| invalid("document without path"))?;
+            documents.push((path, document));
+            ensure!(
+                documents.len() <= MAX_SCANNED_DOCUMENTS,
+                invalid("artifact documents")
+            );
+        }
+        Ok(())
+    })?;
+    Ok(documents)
 }
 
 /// `bytes` without every document after the first with the same `relative_path`, in the
@@ -395,6 +436,10 @@ pub struct NestedPart {
     /// analyses only: a copy in the producer's own artifact (a checkout-root crate that loads
     /// a nested crate by path) is dropped, so no document is emitted twice.
     pub owned: BTreeSet<String>,
+    /// The expansion sidecar entries of the roots whose part has one (#1690 B1a): a resident
+    /// session's (`resident`) or a cache hit's that stored one (`cache`), in checkout paths. A
+    /// root's documents without an entry are `bare`.
+    pub expansions: Vec<crate::expansions::Entry>,
 }
 
 /// A delta batch's base and the documents the producer re-emitted (#1416). A re-emitted
@@ -656,7 +701,7 @@ impl Pages {
     }
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -870,10 +915,15 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
     let mut coverage = Pages::new(PageKind::Coverage, "coverage");
     let (mut source_documents, mut covered, mut excluded, mut inherited) =
         (0_u64, 0_u64, 0_u64, 0_u64);
+    // The captured text hash of each artifact document, for its `bare` sidecar entry (#1690).
+    let mut captured_hashes = std::collections::BTreeMap::new();
     let mut inventory = reader.inventory()?;
     while let Some(document) = inventory.next_document()? {
         let native::DocumentKey { language, path, .. } = &document.key;
         hasher.push(language, path, &document.content_hash);
+        if scan.documents.contains(path) {
+            captured_hashes.insert(path.clone(), document.content_hash.clone());
+        }
         source_documents += 1;
         sources.push(
             &batch_dir,
@@ -922,6 +972,7 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
     if source_documents == 0 || covered + excluded + inherited == 0 {
         bail!("{PRODUCER_OUTPUT_INVALID}: no documents for the producer language");
     }
+    let extensions = compose_expansions(spec, &artifact, &captured_hashes)?;
     sources.flush(&batch_dir)?;
     coverage.flush(&batch_dir)?;
 
@@ -982,6 +1033,7 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
         }],
         generation: Some(generation.clone()),
         delta: spec.delta.as_ref().map(|delta| delta.base.clone()),
+        extensions,
     };
     let bytes = serde_json::to_vec(&descriptor)?;
     let path = batch_dir.join("descriptor.json");
@@ -992,6 +1044,87 @@ pub fn write_batch(reader: &NativeReader<'_>, spec: &BatchSpec<'_>) -> Result<Wr
         source_revision: descriptor.source_revision,
         build_output_omitted,
     })
+}
+
+/// The expansion sidecar of the batch's whole artifact (#1690 B1a), written beside its snapshot,
+/// and the descriptor's extension entry for it; `None` for a batch with no part that has one.
+///
+/// One entry per artifact document, in the artifact's order, each naming its part: the
+/// producer's own `resident` entries (the validated sidecar a resident use left in
+/// `out/index.rax.json`, which only Trellis writes), the nested roots' `resident` and `cache`
+/// entries, and a record-free `bare` entry for every other document: a part with no sidecar (a
+/// one-shot root, a cache hit stored without one, or the producer when it ran its batch
+/// command). A document of the producer's own resident part never becomes `bare`.
+fn compose_expansions(
+    spec: &BatchSpec<'_>,
+    artifact: &[u8],
+    captured_hashes: &std::collections::BTreeMap<String, String>,
+) -> Result<Option<Vec<ExtensionEntry>>> {
+    use crate::expansions::{Entry, Part};
+    let root = spec.dir.join(EXPANSIONS_PATH);
+    let root = (spec.generation.origin == GenerationOrigin::TrellisRun
+        && !spec.nested.is_some_and(|nested| nested.alone)
+        && fs::symlink_metadata(&root).is_ok())
+    .then(|| read_bounded(&root, BatchLimits::PRODUCTION.extension_bytes))
+    .transpose()?;
+    let nested = spec
+        .nested
+        .map(|nested| &nested.expansions[..])
+        .unwrap_or_default();
+    if root.is_none() && nested.is_empty() {
+        return Ok(None);
+    }
+    let owned = spec.nested.map(|nested| &nested.owned);
+    let mut entries = std::collections::BTreeMap::new();
+    if let Some(root) = &root {
+        for mut entry in crate::expansions::parse(root)?.documents {
+            if owned.is_some_and(|owned| owned.contains(&entry.path)) {
+                continue;
+            }
+            entry.source = Some(Part::Resident);
+            entries.insert(entry.path.clone(), entry);
+        }
+    }
+    for entry in nested {
+        entries.insert(entry.path.clone(), entry.clone());
+    }
+    let mut documents = Vec::new();
+    for (path, _) in artifact_documents(artifact)? {
+        let entry = match entries.remove(&path) {
+            Some(entry) => entry,
+            None => {
+                let nested = owned.is_some_and(|owned| owned.contains(&path));
+                ensure!(
+                    root.is_none() || nested,
+                    invalid("expansions: a resident document without its entry")
+                );
+                let sha256 = captured_hashes
+                    .get(&path)
+                    .ok_or_else(|| invalid("expansions: document outside the capture"))?;
+                Entry::bare(&path, sha256)
+            }
+        };
+        documents.push(entry);
+    }
+    let bytes = crate::expansions::encode(documents);
+    ensure!(
+        bytes.len() as u64 <= BatchLimits::PRODUCTION.extension_bytes,
+        "limit_exceeded: extension bytes"
+    );
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(spec.dir.join("snapshot"))
+        .context("create snapshot")?;
+    write_new(&spec.dir.join(SNAPSHOT_EXPANSIONS_PATH), &bytes)?;
+    Ok(Some(vec![ExtensionEntry {
+        artifact_ordinal: 0,
+        kind: crate::expansions::KIND.to_owned(),
+        version: crate::expansions::FORMAT,
+        relative_path: SNAPSHOT_EXPANSIONS_PATH.to_owned(),
+        byte_length: bytes.len() as u64,
+        sha256: scip_raw::sha(&bytes),
+    }]))
 }
 
 /// Copies the owner's artifact into `<dir>/out/index.scip`, hashing while copying. The source
