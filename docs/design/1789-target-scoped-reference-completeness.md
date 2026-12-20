@@ -5,16 +5,26 @@ work gets a reviewed design note first). No product code and no contract text ar
 change. The draft amendment is in [section 11](#11-contract); it is written into
 `docs/amendments/` with the build, after this note is reviewed.
 
-**This revision answers Prime's design HOLD at `29c7e52c`.** Prime found the direction sound
-but the proof incomplete in three places:
+**Revision history.** This revision answers Prime's second design HOLD, at `64b8e626`, and
+keeps the answers to the first, at `29c7e52c`. Where a boundary was open, it takes the
+simplest sound rule, which is to fall back:
 
-- **The alias inventory** is now built from the whole checkout, independently of M, S and
-  #1684's gap credit. Any input it can't read opens the name set, and keyword sources such as
-  `extern crate self as public_api` are resolved ([section 2.2](#22-the-alias-inventory-and-its-closure)).
-- **Macro definitions** are followed through chains wherever they are defined, with a bound,
-  and anything past the bound is untrusted ([section 2.3](#23-macro-definition-chains)).
-- **Measured sites** are judged by their recorded kind and full path, not by a slice of text.
-  Sites already mapped to M stay as #1688 counts them ([section 4](#4-measured-unproven-sites)).
+- **Alias inventory.**
+  - It is built from the whole checkout, independently of M, S and #1684's gap credit.
+  - It reads every alias-capable input from pinned snapshot bytes. An input it can't read
+    that way opens the name set.
+  - An unreadable input is never ruled irrelevant.
+  - Keyword sources such as `extern crate self as public_api` are resolved.
+
+  See [section 2.2](#22-the-alias-inventory-and-its-closure).
+- **Macro definitions.** They are followed through chains wherever they are defined, with a
+  bound. A chain's summary carries the globs, keyword-only paths and reach sites the chain can
+  produce, not only its identifiers. Anything past the bound is untrusted
+  ([section 2.3](#23-macro-definition-chains)).
+- **Measured sites.** They are judged by their recorded kind and full path, which the core
+  must retain for each unproven candidate, since an ordinal alone doesn't recover it. Sites
+  already mapped to M stay as #1688 counts them. A missing witness falls back
+  ([section 4](#4-measured-unproven-sites)).
 
 **Depends on #1788.** Its design note, `docs/design/1788-inert-macro-literals.md` on branch
 `design/1788-inert-macros`, has no pull request yet. It decides which literals in local and
@@ -58,8 +68,8 @@ the set can't be bounded or its inputs can't be read.
      edge limit.
    - **Where the aliases come from:** an inventory of the whole checkout, independent of M, of
      S and of producer gap credit.
-   - **When it gives up:** if N(M) can't be bounded, or the inventory can't read an input that
-     could matter, the answer falls back to #1688's behaviour ([section 2](#2-the-targets-names-nm)).
+   - **When it gives up:** if N(M) can't be bounded, or any alias-capable input has no proved
+     pinned bytes, the answer falls back to #1688's behaviour ([section 2](#2-the-targets-names-nm)).
 3. **Two probe modes per document.** **Path mode** applies where no producer covers the
    document, so its only possible sites are native `references:v2` sites, which are always
    paths. **Occurrence mode** applies where a producer covers it, so any identifier could be a
@@ -153,35 +163,58 @@ directory or app target, it is the union over M's files.
 
 #### The inventory
 
-The inventory holds every alias in the checkout. It is built once per answer, from the whole
-selected revision, **independently of M, of S and of #1684's credit**. An intervening facade
-outside M and S can introduce the only spelling a consumer uses. Its inputs:
+The inventory holds every alias in the checkout. It is built **independently of M, of S and
+of #1684's credit**, because an intervening facade outside M and S can introduce the only
+spelling a consumer uses.
 
-- **Every Rust document's measured imports**, from the resolver's import table
-  (`Import.path`, `Import.alias`).
-- **Every Rust document's uncovered text**, regions a producer proved included. For a
-  whole-document cause, that is the whole text.
-- **Every macro definition body** in the checkout ([section 2.3](#23-macro-definition-chains)).
-- **The text of every `include!` anywhere in the checkout** that #1738's rules prove, followed
-  through its own includes. The included fragment need not be a native document: a facade's
-  `include!("names.inc")` whose fragment says `pub use crate::provider::Original as Renamed;`
-  puts `Renamed` in the inventory.
+**Every input is read from pinned snapshot bytes.** That means the captured source bytes
+(`document_versions.source_bytes`) of a selected, captured Rust document of the answer's
+revision, through the same admitted read as #1674's region reader. A spelling or witness that
+isn't available at the pin is never treated as absence. The inputs are:
+
+- **The whole pinned text of every selected Rust document**, scanned once with #1738's token
+  scanner (comments and skipped literals blanked).
+  - This one pass reads measured and unmeasured aliases alike: every `use … as` (grouped trees
+    included), every `extern crate … as` (`self` included), and every `type A = …` with its
+    right-hand side.
+  - It also reads every token run that could form one inside a macro invocation or definition,
+    and every macro definition body ([section 2.3](#23-macro-definition-chains)).
+  - The resolver's import table can't replace it. It doesn't keep the source of an
+    `extern crate` binding or a type alias's right side, so it would miss
+    `extern crate self as public_api;`.
+  - Regions a producer proved are read like any others.
+- **Included text**, followed through its own includes, only where #1738's lookup proves it.
+  That needs a selected, captured document of the same language and source set at the
+  included path, whose pinned bytes are read the same way.
+
+  A fragment that isn't such a document, such as a facade's `include!("names.inc")` holding
+  `pub use crate::provider::Original as Renamed;`, has no proved bytes. Its `include!` is an
+  incomplete input, and the answer falls back. Reading non-document fragments would need a new
+  pinned byte source, which is out of scope.
+
+The inventory depends only on the pin, so the architecture core computes it once per pin,
+memoized beside the reference base. Each answer then runs only its own closure.
 
 #### Incomplete inputs
 
-The inventory is incomplete when any input that could hold an alias can't be read or proved:
+The inventory is incomplete when any input that could hold an alias has no proved pinned
+bytes, or can't be proved:
 
 - an unread document (`oversized`, `notUtf8`, `nonRegular`);
 - an `include!` that #1738's rules don't prove: a computed path such as `OUT_DIR`, a `..`
-  segment, a target outside the checkout or not captured, or a spent include budget;
-- a checkout proc macro, or another untrusted macro invocation, which could emit a `use … as`;
-- a macro chain past its bound;
+  segment, a target outside the checkout or not captured, a target that isn't a selected
+  document of the same language and source set, or a spent include budget;
+- an invocation of a checkout proc macro, or of a checkout macro whose chain is untrusted
+  ([section 2.3](#23-macro-definition-chains)), since either could emit a `use … as`. An
+  external macro that emits an alias spelled nowhere in the checkout is
+  [question 3](#12-questions-for-the-owner-and-supervisor).
 - a hidden alias whose right side is a metavariable (`Original as $n`).
 
-An incomplete input opens N(M) for every target, unless it is **proved irrelevant to M**. That
-holds when its crate, read from the module tree and the captured manifests, is neither M's
-crate nor a crate that reaches M's crate through declared path dependencies, directly or
-transitively. An input whose crate isn't proved is relevant.
+**An incomplete input opens N(M) for every target, with no irrelevance exception.** A missing
+declared dependency edge proves nothing here. A Cargo package's binary target can name its own
+library with no declared dependency, so a binary-side facade can alias a library item. Proving
+an input irrelevant would need the actual target linkage and expansion context at the pin,
+which the reference model doesn't have. It is left for later.
 
 #### Closure rules
 
@@ -202,9 +235,16 @@ and no more. The closure has **no edge limit**: `references:v2` follows four imp
 but a producer follows any number, and the closure has to cover both. Counts and retained
 bytes are both charged ([section 8](#8-bounds)).
 
-**Cost of conservatism.** One unread document, or one unproved `include!`, in M's crate (or in
-a crate that depends on it) opens N(M) for every target there. The build measures how often
-that happens on this repository and on the benchmark corpus.
+**Cost of conservatism.** One unread document, unproved `include!` or untrusted macro anywhere
+in the selected revision opens N(M) for every target in the checkout. This repository has
+such inputs: #1738 counts an `OUT_DIR` include in one fixture. So as written, this repository
+would fall back for every target. Two things follow:
+
+- **The build measures fallback first**, on this repository and on the benchmark corpus,
+  before anything else.
+- **The owner decides** ([question 6](#12-questions-for-the-owner-and-supervisor)) whether a
+  later, separately reviewed slice may scope incomplete inputs by proved target linkage, for
+  example a fixture that no Cargo target compiles.
 
 ### 2.3 Macro definition chains
 
@@ -219,9 +259,24 @@ macro name gets a **chain summary**:
 - **The summaries of every macro those bodies invoke**, at any nesting depth: by bare name,
   `$crate::name!` or `path::name!`, and macros that a body itself defines.
 - **The aliases and `mod` names in those bodies**, which go to the inventory.
+- **The name-free and reach shapes the chain can produce,** as flags. These are what
+  [section 3](#3-the-probe-over-uncovered-text) counts without a name:
+  - a glob (`::*`, or a `*` in a `use` run);
+  - a path of keywords only;
+  - `Self`;
+  - a tuple-field access;
+  - a kept literal (#1738 and #1788);
+  - a reach: an `include!` or a `#[path]` attribute, with its literal or the fact that it is
+    computed.
 
-Summaries form a graph, which may have cycles, and are computed once per answer by a fixpoint
-over it. A summary is **untrusted** when its chain:
+  For example, `relay!{}` → `leaf!{}` → `use super::*;` in a child module reaches the parent
+  file without spelling any of its names. The glob flag carries that.
+
+Summaries form a graph, which may have cycles, and are computed by a fixpoint over it. A
+caller's identifiers and flags are the union of its own and those of every summary it
+reaches. Identifiers depend on nothing but the pin, so the core computes them once per pin,
+beside the inventory. Each answer then tests a summary against N(M). A summary is
+**untrusted** when its chain:
 
 - invokes a macro through a metavariable (`$m!`) or a path the scan can't read;
 - invokes a checkout proc macro, or an external macro that #1738 and #1788 don't prove;
@@ -229,14 +284,16 @@ over it. A summary is **untrusted** when its chain:
 - runs past the bounds in [section 8](#8-bounds).
 
 An invocation with an untrusted summary counts for every target. One in item position in M
-opens N(M). A macro with no checkout definition is judged by #1738 and #1788 alone; an
+opens N(M). So does one in item position in M whose summary carries a glob, a reach or a kept
+literal, since included or glob-imported text could place items in M under names nothing
+spells. A macro with no checkout definition is judged by #1738 and #1788 alone; an
 external macro that hard-codes a name with no spelling in the checkout is
 [question 3](#12-questions-for-the-owner-and-supervisor).
 
 ### 2.4 When N(M) is open
 
 N(M) can't be bounded when M declares names that no text spells, or when the inventory is
-incomplete in a way that could matter for M. Then the answer falls back to #1688's rules: every
+incomplete. Then the answer falls back to #1688's rules: every
 uncovered region in S counts, and every residual site is unproven. Its `gapDocuments`,
 `unprovenSites` and `status` equal #1688's at the same pin, and the `note` says why. N(M) is
 open when:
@@ -254,8 +311,8 @@ open when:
 - M invokes, in item position, a macro with no checkout definition other than
   `thread_local!`.
 - M has an `include!` that #1738's rules don't prove.
-- The inventory has an incomplete input not proved irrelevant to M
-  ([section 2.2](#22-the-alias-inventory-and-its-closure)).
+- The inventory has any incomplete input
+  ([section 2.2](#22-the-alias-inventory-and-its-closure)), wherever it is.
 - A budget in [section 8](#8-bounds) is spent.
 
 **To check at build time:** whether rust-analyzer resolves a call of a derived trait method
@@ -308,7 +365,7 @@ probe adds:
 | A path of keywords only (`super::super`, `crate`, `self`, `$crate`) | Always. |
 | `Self` | The region lies in an impl whose header spells a name in N(M), or in a trait of M, or the enclosing impl or trait can't be read from the native declarations. |
 | `.` then a decimal integer, after an identifier, `)`, `]` or `?` | Occurrence mode only, when M declares a tuple struct or tuple variant. |
-| A macro invocation with a checkout definition | Its own text matches by the rules above, or its chain summary ([section 2.3](#23-macro-definition-chains)) holds a name in N(M), or the summary is untrusted. This holds **even when every definition in the chain is outside S**: a producer can attribute a site that a body spells to the invocation. |
+| A macro invocation with a checkout definition | Its own text matches by the rules above, or its chain summary ([section 2.3](#23-macro-definition-chains)) holds a name in N(M), or carries a flag that would count here directly: a glob, a keyword-only path, `Self` under the `Self` rule, a tuple-field access in occurrence mode, a kept literal, or a reach to a file of M (or one that can't be resolved). It also counts when the summary is untrusted. This holds **even when every definition in the chain is outside S**: a producer can attribute a site that a body spells to the invocation. |
 | Any other macro that #1738 and #1788 don't prove | Its own text matches, or #1738 or #1788 keeps its literals. |
 | A built-in inert attribute (the rules.md list: `cfg`, `cfg_attr` predicates, `test`, `allow` and the other lints, `doc`, `inline`, `repr`, `must_use` and the rest; `path` is not on this list) | Never, with two exceptions: `derive(…)` paths match M's derive-macro names, and in occurrence mode a `doc` attribute or doc comment is matched by name, since an intra-doc link may resolve. |
 | `#[path = "…"]` (an attribute item, in whole-text probing or in a token tree) | Its literal resolves, as #1271 resolves it, to a file of M, or can't be resolved. This is a reach test, not a name test. |
@@ -370,10 +427,22 @@ rules it out, and the two-pin facade case stays unproven, because `Renamed` is i
 inventory. It still narrows the membership of unknown sites, which #1688's owner rulings set,
 so it needs **owner approval** ([question 1](#12-questions-for-the-owner-and-supervisor)).
 
-**Implementation shape.** For each candidate, the core keeps the site's ordinal, through
-which it already reaches the site's kind and resolved path. `Scope::add` takes the answer's
-`could_reach(site)` predicate. Spellings come from the core's captured text, which is already
-in memory.
+**Retaining witnesses.** `SiteProof` keeps only an ordinal and proof flags today. Sampled
+`Site` records don't generally keep the full lexical path, and an ordinal can't recover an
+unsampled site's witness. So:
+
+- **When a site is recorded,** the core retains a witness for every candidate this section
+  could narrow: a site with a residual, no target, or no current proof. The witness is its
+  kind, its full lexical path (from the extractor's `RawSite` destination: the full import
+  path and alias for an import, the path segments for a qualified path), or its reached file
+  for a reach site. For a producer occurrence, it is the occurrence's spelling and the full
+  path around it in the pinned parse.
+- **Segments are interned,** and retained witnesses are charged to the reference work bound,
+  with their own cap of 4 MiB per core.
+- **A candidate whose witness wasn't retained,** because of the cap or a reconstruction that
+  failed, has no witness, and keeps the #1688 rule.
+
+`Scope::add` takes the answer's `could_reach(witness)` predicate.
 
 ## 5. Producer (SCIP) evidence and #1684
 
@@ -428,29 +497,35 @@ a partial answer.
 
 - **Declarations of M:** one grouped read. N(M) is capped at 16,384 names, #1738's merged-word
   bound.
-- **Pass A: the inventory.**
-  - **What it reads:** each Rust document of the selected revision's uncovered bytes, credited
-    regions included, or its whole text for a whole-document cause. Measured imports come from
-    the core.
-  - **How:** once, one document at a time, through #1674's region reader, following proved
-    `include!`s under #1738's bounds (4 edges, 64 lookups, 8 MiB, 16,384 merged words).
+- **Pass A: the inventory and chain summaries,** once per pin, memoized in the core.
+  - **What it reads:** the whole pinned text of every selected Rust document (25.7 MB on this
+    repository), one document at a time, through the admitted snapshot read.
+  - **Includes:** proved `include!`s are followed under #1738's bounds (4 edges, 64 lookups,
+    8 MiB, 16,384 merged words).
   - **Deadline:** checked before each document and every 1,024 grouped rows.
   - **Caps:** 16,384 alias pairs and 4 MiB of retained inventory bytes, charged as they are
     kept.
-- **Macro chains:** at most 1,024 definitions, 8 MiB of definition bodies and 16,384 merged
-  summary words. Each summary is merged into a caller once, as #1762's include summaries are.
-  The deadline is checked at each definition and each merge. A chain past these bounds is
-  untrusted.
+  - **If the deadline cuts it,** the memo isn't kept. The answer fails retryable, and the next
+    answer starts again.
+- **Macro chains:** at most 1,024 definitions, 8 MiB of definition bodies, 16,384 merged
+  summary words and the six flags. Each summary is merged into a caller once, as #1762's
+  include summaries are. The deadline is checked at each definition and each merge. A chain
+  past these bounds is untrusted.
 - **Closure:** a worklist that sees each name and each pair once, with the deadline checked
   every 1,024 steps. It stops when the worklist is empty or the name cap is reached.
 - **Pass B: the probe.** It reads each searched document's uncovered bytes once more, one
   document at a time, with the same include bounds.
-- **Unproven sites:** witnesses come from the core's records and captured text, with the
-  deadline checked every 1,024 sites.
-- **What it reads:** about twice the revision's uncovered bytes, plus included fragments. On
-  this repository that is about 1.3 MB of opaque-region text out of 25.7 MB of Rust source.
-  #1688 read none, but #1674's calls probes already read these bytes. One inventory and one
-  N(M) serve the whole answer, and Explore's `in` and `users` share them when M is the same.
+- **Unproven sites:** witnesses are retained when sites are recorded
+  ([section 4](#4-measured-unproven-sites)), and tested with the deadline checked every 1,024
+  sites.
+- **What it reads:**
+  - once per pin, the revision's Rust text;
+  - per answer, the searched documents' uncovered bytes. On this repository that is about
+    1.3 MB of opaque-region text, the same bytes #1674's calls probes already read. #1688
+    read none.
+
+  One N(M) serves the whole answer, and Explore's `in` and `users` share it when M is the
+  same.
 
 ## 9. Expected effect
 
@@ -459,8 +534,10 @@ after #1788 lands and the conservative fallbacks here are settled. A token-level
 approximates the opaque regions, the declarations and the rules, and leans conservative: it
 counts fields and parameters as declarations, and uses a crude visibility test without the
 effective-visibility rules. It does **not** model the fallbacks of sections 2.2–2.4 (an
-incomplete inventory, untrusted macro chains), which turn some targets back into #1688's full
-answer. The sample was 120 random single-file targets under `src/`, with the whole checkout
+incomplete inventory, untrusted macro chains). Under the plain fallback, any incomplete input
+anywhere turns **every** target back into #1688's full answer. This repository has at least
+one (#1738's `OUT_DIR` fixture), so until [question 6](#12-questions-for-the-owner-and-supervisor)
+is settled the figures below describe the probe, not what an answer here would report. The sample was 120 random single-file targets under `src/`, with the whole checkout
 (823 Rust documents) as S. Today every target gets all 775 documents that have opaque regions
 in this approximation.
 
@@ -507,9 +584,7 @@ facade or macro definition it uses is **outside S**. Every fallback case also as
    name, stays unproven.
 4. **Inert attributes.** A document whose only regions are inert attributes
    (`#[derive(Debug)]`, `#[cfg(test)]`) is not a gap for any target.
-5. **Irrelevant incomplete input.** An unread document in a crate that doesn't depend on M's
-   crate leaves N(M) closed.
-6. **Option V, if accepted.** A private field name of M used in a region outside M's subtree
+5. **Option V, if accepted.** A private field name of M used in a region outside M's subtree
    is not a gap. A control inside the subtree is.
 
 **Negative cases (stay `partial`, or fall back):**
@@ -520,11 +595,20 @@ facade or macro definition it uses is **outside S**. Every fallback case also as
   - The same alias hidden in a `cfg_if!` in the facade.
   - The same alias in a region of the facade that a producer proved (#1684 credit).
   - The same alias in a fragment `names.inc` that the facade includes, where the fragment is
-    not a native document.
+    not a selected native document: it has no proved pinned bytes, so the answer falls back.
+  - The same alias in an included `.rs` fragment that is a selected native document: it is
+    read, and `Renamed` counts.
   - An unread (oversized) facade: N(M) is open, and the answer falls back.
   - A facade with `include!(concat!(env!("OUT_DIR"), …))`: falls back.
-  - `extern crate self as public_api;` in the crate root, with M = the crate root, and
-    `public_api` used in an opaque region.
+  - Prime's package with separate `consumer` (bin) and library targets and no declared
+    dependency: `pub use <lib>::Original as Renamed;` in the binary's facade, with the
+    consumer naming `crate::facade::Renamed`. Two variants: the facade read (the name counts),
+    and the facade unread (falls back). No dependency-edge exception applies.
+  - `extern crate self as public_api;` as a measured item in the crate root, with M = the
+    crate root, and `public_api` used in an opaque region. The inventory reads it from pinned
+    text, not from the import table.
+  - A measured `type A = provider::Original;`, with `A` used under `Self` in an opaque
+    region.
   - `use crate::provider::{self as p};`.
   - A five-hop alias chain in occurrence mode (beyond `references:v2`'s four edges).
   - `extern crate x as y`.
@@ -536,6 +620,11 @@ facade or macro definition it uses is **outside S**. Every fallback case also as
     invocation.
   - The same chain placing the only externally nameable item in M, referenced by that name in
     S.
+  - `relay!{}` → `leaf!{}` → `use super::*;` in a child module, with M = the parent file:
+    the summary's glob flag makes the invocation count, though no name of M is spelled.
+  - A chain ending in `include!("x.rs")` with x.rs in M, and one ending in
+    `#[path = "x.rs"] mod y;`: the reach flag counts.
+  - A chain ending in a keyword-only path.
   - A cyclic chain.
   - A chain that forwards through `$m!`, which is untrusted.
   - A chain that invokes a checkout proc macro, which is untrusted.
@@ -553,6 +642,8 @@ facade or macro definition it uses is **outside S**. Every fallback case also as
   - A `#[path]` reach in a document under the whole-document fallback stays.
   - A site mapped to M with a stale proof stays unproven, whatever it spells.
   - A site with no witness stays unproven.
+  - An unsampled unresolved site past the witness cap stays unproven: there is no witness,
+    so the #1688 rule applies.
 - **Name-free shapes:** a keyword-only path (`pub(in super::super)` in a token tree); `Self`
   in an impl of M's type; a tuple field `.0` of M's tuple struct.
 - **Attribute literals:** `#[serde(with = "crate::codec")]` with M = `codec.rs`.
@@ -606,7 +697,8 @@ and at #1684's [Reference coverage](../amendments/mcp-readonly-pilot-contract/16
 > - a name of M;
 > - a glob, or a path of keywords only;
 > - `Self` in an impl or trait of M;
-> - an invocation of a macro whose definition chain spells a name of M, or can't be followed;
+> - an invocation of a macro whose definition chain spells a name of M, can produce any of
+>   the other shapes in this list, or can't be followed;
 > - a reach to a file of M;
 > - where a producer covers the document, a tuple-field access of M's tuple type.
 >
@@ -619,10 +711,10 @@ and at #1684's [Reference coverage](../amendments/mcp-readonly-pilot-contract/16
 > - the identifiers in its own uncovered text, and those its macro chains place in it;
 > - every alias of any of them, keyword-sourced aliases included, with no edge limit.
 >
-> Aliases are taken from the whole checkout, whatever M, the searched documents or producer
-> credit are. When the names can't be bounded, or an input that could hold an alias can't be
-> read and isn't proved irrelevant to M, the answer counts every uncovered region and every
-> residual site, as before, and the note says why.
+> Aliases are read from the pinned text of every selected Rust document, whatever M, the
+> searched documents or producer credit are. When the names can't be bounded, or any input
+> that could hold an alias has no proved pinned bytes, the answer counts every uncovered
+> region and every residual site, as before, and the note says why.
 >
 > **Path and occurrence modes.** Where no selected producer covers a document, a name counts
 > only where a native site could hold it: next to `::`, in a `use` or `extern crate`, or inside
@@ -642,7 +734,8 @@ and at #1684's [Reference coverage](../amendments/mcp-readonly-pilot-contract/16
 direction that #1674, #1684 and #1738 set. They can be ratified by the supervisor under the
 owner's amendment-ratification delegation (2026-11-08). Three parts go to the owner, because
 they change what was ruled or what `complete` rests on: section 4, which narrows #1688's
-membership of unknown sites; option V; and question 3.
+membership of unknown sites; option V; and question 3. Question 6 (scoping incomplete inputs)
+is for the owner too, in a later slice.
 
 ## 12. Questions for the owner and supervisor
 
@@ -664,3 +757,14 @@ membership of unknown sites; option V; and question 3.
    and the 38-document floor stays until #1788 lands.
 5. **#1684's call-list `referenceCoverage`:** apply the attribute-literal, alias-closure and
    macro-chain refinements in the same change? Recommended: yes. They only add gaps.
+6. **Incomplete inputs.** As designed, one unread document, unproved `include!` (an `OUT_DIR`
+   fixture, a non-document fragment) or untrusted checkout macro chain anywhere in the
+   revision opens N(M) for every target. This repository has at least one such input, so the
+   whole feature would fall back here until it is handled. Should a later, separately
+   reviewed slice prove irrelevance from the actual Cargo target linkage and expansion
+   context at the pin (for example, a file no target compiles)? Or should the owner accept a
+   stated limit instead?
+
+   Recommended: build this slice with the plain fallback, measure how often it falls back,
+   then decide. No dependency-edge shortcut, since Prime showed a binary target can alias its
+   own library with no declared edge.
