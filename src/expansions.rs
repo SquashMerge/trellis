@@ -13,16 +13,13 @@
 //! the authenticated copied bytes (B2). It checks the exact paired bytes: the closed format,
 //! the bounds, document coverage, every annotation against its SCIP occurrence, every range in
 //! its document version, the ordering that rules out duplicates, and each trigger's counts.
-use crate::producer::batch::artifact_documents;
 use protobuf::Message;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
-/// The sidecar format version: the driver's `ready` announces it, and a descriptor's extension
-/// entry names it.
-pub const FORMAT: u64 = 1;
-/// A descriptor extension's kind.
-pub const KIND: &str = "rustAnalyzerExpansions";
+/// The sidecar format version, which the driver's `ready` announces and a descriptor's extension
+/// entry names, and that entry's kind: the descriptor grammar's.
+pub use crate::batch_descriptor::{EXPANSIONS_FORMAT as FORMAT, EXPANSIONS_KIND as KIND};
 /// The driver's per-document bounds (A3): over one, the document is `capped:<bound>` and holds
 /// no records, so a valid entry never has more.
 pub const MAX_TRIGGERS: usize = 10_000;
@@ -290,6 +287,80 @@ impl Budget {
             .ok_or(Failure::Limit("extension rows"))?;
         Ok(())
     }
+}
+
+/// The longest document path an artifact may name, and the most documents, as batch writing
+/// bounds them.
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_DOCUMENTS: usize = 100_000;
+
+/// One varint at `at` in `bytes`.
+fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
+    let mut value = 0_u64;
+    for shift in (0..70).step_by(7) {
+        let byte = *bytes.get(*at)?;
+        *at += 1;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// The length-delimited fields `number` of the message `bytes`, in order; every other field is
+/// skipped. `None` for malformed wire.
+fn fields(bytes: &[u8], number: u64) -> Option<Vec<&[u8]>> {
+    let (mut at, mut found) = (0, Vec::new());
+    while at < bytes.len() {
+        let tag = varint(bytes, &mut at)?;
+        match tag & 7 {
+            0 => {
+                varint(bytes, &mut at)?;
+            }
+            1 | 5 => at = at.checked_add(if tag & 7 == 1 { 8 } else { 4 })?,
+            2 => {
+                let len = usize::try_from(varint(bytes, &mut at)?).ok()?;
+                let end = at.checked_add(len).filter(|end| *end <= bytes.len())?;
+                if tag >> 3 == number {
+                    found.push(&bytes[at..end]);
+                }
+                at = end;
+            }
+            _ => return None,
+        }
+        if at > bytes.len() {
+            return None;
+        }
+    }
+    Some(found)
+}
+
+/// The artifact's documents in the order it holds them (Index field 2): each `relative_path`
+/// (Document field 1) with the document's own wire bytes. A sidecar pairs one entry with each,
+/// in this order.
+pub fn artifact_documents(scip: &[u8]) -> anyhow::Result<Vec<(String, &[u8])>> {
+    let malformed = || anyhow::anyhow!("producer_output_invalid: artifact wire");
+    let documents = fields(scip, 2).ok_or_else(malformed)?;
+    anyhow::ensure!(
+        documents.len() <= MAX_DOCUMENTS,
+        "producer_output_invalid: artifact documents"
+    );
+    documents
+        .into_iter()
+        .map(|document| {
+            let path = fields(document, 1)
+                .ok_or_else(malformed)?
+                .pop()
+                .filter(|path| path.len() <= MAX_PATH_BYTES)
+                .and_then(|path| std::str::from_utf8(path).ok())
+                .ok_or_else(|| anyhow::anyhow!("producer_output_invalid: document path"))?;
+            Ok((path.to_owned(), document))
+        })
+        .collect()
 }
 
 /// Parse a sidecar Trellis wrote and validated, without checking it again.

@@ -24,6 +24,10 @@ use std::collections::BTreeSet;
 type Result<T> = std::result::Result<T, ScipCaptureError>;
 
 pub const FORMAT_VERSION: u8 = 1;
+/// The one kind of descriptor extension, and its format version (#1690 B1): rust-analyzer's
+/// expansion sidecar, as `crate::expansions` reads it.
+pub const EXPANSIONS_KIND: &str = "rustAnalyzerExpansions";
+pub const EXPANSIONS_FORMAT: u64 = 1;
 
 /// A key that must be present even when its value is `null`.
 fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -539,9 +543,7 @@ impl Descriptor {
             {
                 return Err(admission("extension artifact"));
             }
-            if extension.kind != crate::expansions::KIND
-                || extension.version != crate::expansions::FORMAT
-            {
+            if extension.kind != EXPANSIONS_KIND || extension.version != EXPANSIONS_FORMAT {
                 return Err(admission("extension kind"));
             }
             if extension.byte_length > limits.extension_bytes {

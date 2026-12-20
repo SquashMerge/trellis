@@ -367,6 +367,7 @@
       "deltaMode": {
         "driverSourceSha256": "fbfc9b88f77b5324fb1584b3c9b3c68663109cb5ce3b35a9c623707d46a63573",
         "driverSha256": {
+          "aarch64-apple-darwin": "7237d7affee85e0dd345caffba835588ba5d12ce06534c780199ec3d47335e09",
           "aarch64-unknown-linux-gnu": "c7387309f7b1ea948bfd6f9103aa098730cb42144ee026fc527b0b5cf2ac14ac",
           "x86_64-unknown-linux-gnu": "846b399801238364136d7eb6f45ab5202e99b9589ac24d7b645dd0af2e4a355b"
         },

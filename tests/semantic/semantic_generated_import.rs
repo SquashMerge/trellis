@@ -1408,7 +1408,7 @@ fn sha256(bytes: &[u8]) -> String {
 /// `dir`: one record-free entry per document, at the checkout's text, unless `entry` changes it.
 fn write_driver_sidecar(root: &Path, dir: &Path, entry: impl Fn(usize, &mut Value)) {
     let artifact = fs::read(dir.join(batch::ARTIFACT_PATH)).unwrap();
-    let documents: Vec<Value> = batch::artifact_documents(&artifact)
+    let documents: Vec<Value> = trellis::expansions::artifact_documents(&artifact)
         .unwrap()
         .into_iter()
         .enumerate()

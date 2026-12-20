@@ -1683,6 +1683,10 @@ impl Run<'_> {
             resident_use::write_manifest(&server, &manifest)?;
             return Ok(Driven::Kept(anyhow::anyhow!("{STALE_DURING}"), None));
         }
+        // A delta on a base with a sidecar carries one too (#1690 B3).
+        let base_expansions = base
+            .as_ref()
+            .is_some_and(|base| base.descriptor.extensions.is_some());
         let delta = match (&reply, &mode) {
             (
                 Reply::Delta {
@@ -1713,6 +1717,7 @@ impl Run<'_> {
                 Some(batch::DeltaSpec {
                     base: base.clone(),
                     reemitted,
+                    base_expansions,
                 })
             }
             (Reply::Delta { .. }, Mode::Full(_)) => anyhow::bail!("resident: unrequested delta"),
@@ -2541,6 +2546,8 @@ fn stub_delta(store: &Store, dir: &Path, producer: &str) -> Option<batch::DeltaS
             base_source_revision: revision,
         },
         reemitted: request.reemitted,
+        // The stand-in's batch command writes no sidecar.
+        base_expansions: false,
     })
 }
 

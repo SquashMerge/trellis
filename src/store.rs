@@ -8758,9 +8758,14 @@ fn prewrite_raw_rows(
             if let (Some(expansions_sha256), Some(expansions_length)) =
                 (expansions_sha256, expansions_length)
             {
-                let bytes = crate::producer::batch::read_bounded(
-                    &stage.extension_path(u32::try_from(*ordinal)?),
-                    u64::try_from(*expansions_length)?,
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(
+                    &mut std::io::Read::take(
+                        std::fs::File::open(stage.extension_path(u32::try_from(*ordinal)?))
+                            .context("staged extension")?,
+                        u64::try_from(*expansions_length)? + 1,
+                    ),
+                    &mut bytes,
                 )?;
                 ensure!(
                     bytes.len() as i64 == *expansions_length

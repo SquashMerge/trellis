@@ -308,6 +308,7 @@ impl Run<'_> {
             delta: Some(batch::DeltaSpec {
                 base: delta,
                 reemitted: output.reemitted.clone(),
+                base_expansions: base.descriptor.extensions.is_some(),
             }),
             nested: Some(output),
         }))

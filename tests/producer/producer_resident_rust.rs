@@ -698,10 +698,12 @@ fn a_resident_rust_batch_carries_and_stores_its_expansion_sidecar() {
     let world = world(&[USE], &[]);
     opted_in(&world);
     first_full_use(&world);
+    // The approval's manual run ran the batch command: no sidecar. The resident use's has one.
     let stored = stored_expansions(&world);
-    assert_eq!(stored.len(), 1, "{stored:?}");
-    assert!(stored[0].0.as_ref().is_some_and(|sha| sha.len() == 64));
-    assert!(stored[0].1.is_some_and(|length| length > 0));
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    assert_eq!(stored[0], (None, None));
+    assert!(stored[1].0.as_ref().is_some_and(|sha| sha.len() == 64));
+    assert!(stored[1].1.is_some_and(|length| length > 0));
 
     rearm(&world, USE);
     let path = "javascript/u00001.js";
@@ -718,8 +720,8 @@ fn a_resident_rust_batch_carries_and_stores_its_expansion_sidecar() {
     assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
     assert_eq!(records[1]["resident"], "resident: delta");
     let stored = stored_expansions(&world);
-    assert_eq!(stored.len(), 2, "{stored:?}");
-    assert!(stored[1].0.is_some());
+    assert_eq!(stored.len(), 3, "{stored:?}");
+    assert!(stored[2].0.is_some());
     let requests = requests(&world);
     for request in &requests {
         assert_eq!(request["v"], 2, "{request}");

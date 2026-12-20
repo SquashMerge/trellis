@@ -92,10 +92,7 @@ fn varint(bytes: &[u8], at: &mut usize) -> Result<u64> {
     Err(invalid("artifact wire"))
 }
 
-fn for_each_field<'b>(
-    bytes: &'b [u8],
-    mut visit: impl FnMut(u64, Field<'b>) -> Result<()>,
-) -> Result<()> {
+fn for_each_field(bytes: &[u8], mut visit: impl FnMut(u64, Field<'_>) -> Result<()>) -> Result<()> {
     let mut at = 0;
     while at < bytes.len() {
         let tag = varint(bytes, &mut at)?;
@@ -179,37 +176,6 @@ pub fn scan_artifact(bytes: &[u8]) -> Result<ArtifactScan> {
         Ok(())
     })?;
     Ok(scan)
-}
-
-/// The artifact's documents in the order it holds them: each `relative_path` with the
-/// document's own wire bytes (Index field 2), bounded as [`scan_artifact`] is (#1690: an
-/// expansion sidecar pairs one entry with each, in this order).
-pub fn artifact_documents(bytes: &[u8]) -> Result<Vec<(String, &[u8])>> {
-    ensure!(
-        bytes.len() as u64 <= BatchLimits::PRODUCTION.artifact_bytes,
-        "limit_exceeded: producer artifact bytes"
-    );
-    let mut documents = Vec::new();
-    for_each_field(bytes, |number, field| {
-        if let (2, Field::Bytes(document)) = (number, field) {
-            let mut path = None;
-            for_each_field(document, |number, field| {
-                if let (1, Field::Bytes(relative)) = (number, field) {
-                    ensure!(relative.len() <= MAX_PATH_BYTES, invalid("document path"));
-                    path = Some(utf8(relative)?.to_owned());
-                }
-                Ok(())
-            })?;
-            let path = path.ok_or_else(|| invalid("document without path"))?;
-            documents.push((path, document));
-            ensure!(
-                documents.len() <= MAX_SCANNED_DOCUMENTS,
-                invalid("artifact documents")
-            );
-        }
-        Ok(())
-    })?;
-    Ok(documents)
 }
 
 /// `bytes` without every document after the first with the same `relative_path`, in the
@@ -450,6 +416,10 @@ pub struct NestedPart {
 pub struct DeltaSpec {
     pub base: crate::batch_descriptor::DeltaBase,
     pub reemitted: BTreeSet<String>,
+    /// The base carries an expansion sidecar (#1690 B3). The delta then carries one too, with
+    /// `bare` entries for its documents of parts without one, so that its inherited documents
+    /// keep the base's entries.
+    pub base_expansions: bool,
 }
 
 /// A batch ready to import.
@@ -1071,7 +1041,11 @@ fn compose_expansions(
         .nested
         .map(|nested| &nested.expansions[..])
         .unwrap_or_default();
-    if root.is_none() && nested.is_empty() {
+    let delta_on_expansions = spec
+        .delta
+        .as_ref()
+        .is_some_and(|delta| delta.base_expansions);
+    if root.is_none() && nested.is_empty() && !delta_on_expansions {
         return Ok(None);
     }
     let owned = spec.nested.map(|nested| &nested.owned);
@@ -1089,7 +1063,7 @@ fn compose_expansions(
         entries.insert(entry.path.clone(), entry.clone());
     }
     let mut documents = Vec::new();
-    for (path, _) in artifact_documents(artifact)? {
+    for (path, _) in crate::expansions::artifact_documents(artifact)? {
         let entry = match entries.remove(&path) {
             Some(entry) => entry,
             None => {
