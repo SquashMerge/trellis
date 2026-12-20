@@ -7,7 +7,10 @@ change. The draft amendment is in [section 11](#11-contract); it is written into
 
 **Revision history.**
 
-- **This revision** answers Prime's HOLD on the fallback at `446cd591`:
+- **This revision** answers Prime's HOLD at `5264cc66`. An unproved macro invocation anywhere
+  whose tokens, or any checkout transcriber, hold `use`, `as` or `extern` makes the alias
+  inventory incomplete (Prime's `assemble!` control).
+- **Before that,** it answered Prime's HOLD on the fallback at `446cd591`:
   - §11 and the active sections no longer derive M's names from macro chains.
   - The live definition-body inventory scan is separated from the deferred name and flag
     projection, and never follows a nested invocation by name.
@@ -385,6 +388,17 @@ bytes, or can't be proved:
   - `paste!`, `concat_idents!` or `${concat(…)}`;
   - an `include!` whose path isn't a plain literal;
   - a definition past the bounds.
+- **a macro that could assemble an alias by substitution:** an invocation, anywhere in the revision, of a macro that #1738's identity rules and #1788
+  don't prove, when either of these holds:
+  - its tokens contain a non-raw `use`, `as` or `extern`;
+  - any checkout macro definition's transcriber does, since the invocation's binding to a
+    definition isn't proved.
+
+  Stable `macro_rules!` can't synthesize a keyword (#1788's C3 reasoning), so a substituted
+  alias must write `use`, `as` or `extern` in one of those two places. Prime's compiled
+  control assembles `pub use crate::provider::Original as Renamed;` from separately captured
+  tokens (`assemble!(pub, use, provider, Original, as, Renamed)`), so no alias run appears
+  in either the transcriber or the arguments.
 - An external macro that emits an alias spelled nowhere in the checkout is
   [question 3](#12-questions-for-the-owner-and-supervisor).
 - a hidden alias whose right side is a metavariable (`Original as $n`).
@@ -419,6 +433,10 @@ packages:
 - the proc-macro crates `tests/fixtures/resident-ra/build-inputs/pm` and
   `tests/fixtures/resident-ra/expansions/macros`.
 
+The `use`/`as`/`extern` rule above also fires on any checkout where a transcriber casts with
+`as` and some unproved macro is invoked anywhere. That is likely common, and the build
+measures it.
+
 So here the fallback probe never narrows by name. Only producer settlement and the
 name-independent rules of section 2.4 reduce the gaps ([section 9](#9-expected-effect)).
 
@@ -452,7 +470,11 @@ incomplete:
 - a non-literal `include!`;
 - a definition past the bounds.
 
-That is per definition and independent of how any invocation binds. **No name or flag
+That is per definition and independent of how any invocation binds. One rule is per
+invocation, and fails closed: an unproved macro invocation anywhere whose tokens, or any
+checkout transcriber, hold a non-raw `use`, `as` or `extern` also makes the inventory
+incomplete, because substitution can assemble an alias that no token run spells
+([section 2.2](#22-the-alias-inventory-and-its-closure)). **No name or flag
 summary is computed.**
 
 **If narrowing is revisited,** its fixtures must include the renamed, re-exported macro above,
@@ -984,6 +1006,18 @@ facade or macro definition it uses is **outside S**. Every fallback case also as
     `exported`, and is imported as `relay` in the only searched file, alongside an unrelated
     `macro_rules! relay` elsewhere. `relay!()` counts. A future narrowing must keep this
     fixture, with every definition outside S and no unrelated incomplete input masking it.
+  - Prime's `assemble!` case: a facade outside both M and S defines
+    `macro_rules! assemble { ($v:vis, $verb:tt, $m:ident, $n:ident, $join:tt, $a:ident) =>
+    { $v $verb crate::$m::$n $join $a; }; }` and invokes
+    `assemble!(pub, use, provider, Original, as, Renamed);`. M is `provider.rs`, and the only
+    searched file holds a proved `vec![crate::facade::Renamed]` as its only witness. There is
+    no other incomplete input. The unproved invocation's tokens hold `use` and `as`, so the
+    inventory is incomplete, N(M) opens, and the answer falls back. Two controls:
+    - the same tokens passed to a proved macro;
+    - an unproved invocation whose tokens hold no binding keyword, with no checkout
+      transcriber holding one.
+
+    Neither makes the inventory incomplete on this account.
   - Prime's `thread_local` case: a checkout macro `leaf` that emits `pub struct Original;`,
     imported into M as `thread_local`. `thread_local!()` places `Original` in M without
     spelling it there, a facade glob re-exports it, and a consumer names
@@ -1111,7 +1145,10 @@ and at #1684's [Reference coverage](../amendments/mcp-readonly-pilot-contract/16
 > - an input that could hold an alias has no proved pinned bytes;
 > - a readable input can emit text the scan can't see: a checkout proc macro, `$m!`
 >   forwarding, identifier building, a non-literal `include!`, or a definition past the
->   bounds.
+>   bounds;
+> - anywhere in the revision, an invocation of a macro that #1738 and #1788 don't prove, whose
+>   tokens contain a non-raw `use`, `as` or `extern`, or any checkout macro definition's
+>   transcriber does.
 >
 > Narrowing macro invocations by name or by chain summary is deferred: every invocation of a
 > macro that #1738 and #1788 don't prove counts.
