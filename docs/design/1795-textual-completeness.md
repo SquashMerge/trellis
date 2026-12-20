@@ -9,7 +9,14 @@ is written into `docs/amendments/` with the build.
 **Build order** (owner, question 7): #1802 lands first. It carries the include-capable gap
 corrections and the direct leading `..`. Then #1795 lands, after #1790.
 
-**This revision answers Prime's HOLD at `deaf3dae`** (issuecomment-7888654066).
+**This revision answers trellisbot at `8f2815f7`.** It keeps the question 10 witness when a
+stronger include signal wins. Each document keeps a qualifying-include flag, and the first
+one's place, apart from its strongest include class. So `unverifiedIncludes` is 1 for a document
+whose cause is `include` because of another signal, even on a `partial` answer. The histogram and
+blocking rule are unchanged, and P8 adds the control ([1.5](#15-what-each-gap-document-holds),
+[3.1](#31-shape)).
+
+**The revision before answered Prime's HOLD at `deaf3dae`** (issuecomment-7888654066).
 The answer can rely on the question 10 exception while its one-cause histogram shows
 `literal`, which outranks `unverifiedInclude`. So the disclosure now has its own count,
 `unverifiedIncludes`. It counts every document holding a qualifying include, whatever that
@@ -413,7 +420,15 @@ classifier walks them once and keeps, per document:
 
 - the earliest `name` or `alias` occurrence;
 - the earliest `literal` occurrence;
-- the strongest include class.
+- the strongest include class;
+- **independently of that class**, whether the document holds a qualifying unverified `OUT_DIR`
+  include (signal 2, question 10), and the first one's place.
+
+The last record is kept even when a stronger include signal in the same document wins the
+document's cause, for example an unresolved computed include that makes it `include`. So
+`unverifiedIncludes` and its `gaps` sample never depend on which cause won. A qualifying include
+counts only where it is written in the probed document itself. One in followed included text
+reaches the includer as `include`, like any other signal in that text.
 
 The scanner records grow:
 
@@ -599,8 +614,17 @@ completeness:{status:"complete"|"textual"|"partial", truncated:boolean, boundSit
 sum to `gapDocuments`.
 
 **`unverifiedIncludes`** counts the gap documents that hold a qualifying unverified `OUT_DIR`
-include (signal 2), whatever their cause in `causes`. It is the question 10 disclosure, and it
-is 0 when no answer relies on the exception.
+include (signal 2), whatever their cause in `causes` and whatever the answer's status. It is the
+question 10 disclosure, a structured count read from each document's independent record
+([1.5](#15-what-each-gap-document-holds)), not from the cause histogram. It is 0 exactly when no
+searched document holds such an include.
+
+- **On a `partial` answer it is still counted.** Take a document holding both a qualifying
+  include and an unresolved computed include: its cause is `include`, the answer is `partial`,
+  and `unverifiedIncludes` is 1.
+- **Only the note's textual-only clause is absent there.** The "Unverified" clause is left
+  out of a `partial` note, as section 5 says. The count and its `gaps` sample, when it fits, are
+  not.
 
 **`gaps`** takes, in this order, the first 3 samples that fit its byte cap
 ([3.2](#32-bounds)):
@@ -965,8 +989,10 @@ ratification, and it changes no output shape.
 >   occurrence, in path order, as `{path, line, cause, region, unverified:true}`. A row is
 >   added while there are fewer than 8 and the list stays within 2,048 encoded bytes. A
 >   `literal` document whose row isn't added is `bounds`.
-> - `unverifiedIncludes` counts the documents holding an `unverifiedInclude` shape, whatever
->   their cause.
+> - `unverifiedIncludes` counts the documents holding an `unverifiedInclude` shape, from a
+>   record kept apart from the document's cause, whatever that cause and whatever the status.
+>   A document whose cause is `include` because of another signal still counts. It is 0
+>   exactly when no searched document holds such an include.
 > - `gaps` samples, each with its `cause`, first the `unread`, `include` and `bounds`
 >   documents, then every document `unverifiedIncludes` counts (as `unverifiedInclude`), each
 >   group in path order: at most 3, within 1,024 encoded bytes.
@@ -1096,6 +1122,17 @@ says so. Every Rust program in a negative case is one that stable rustc accepts.
 
   A twin where two documents each hold the include, one of them also `literal`, gives
   `unverifiedIncludes:2`.
+
+  **The mixed blocker control** (trellisbot, `8f2815f7`). Compare two documents:
+  - **The mixed document** holds a qualifying `include!(concat!(env!("OUT_DIR"),
+    "/piece.inc"))` and an unrelated unresolved computed include.
+  - **The blocker-only document** holds only the computed include.
+
+  Each alone gives `partial` and `causes` `include:1`, with the histogram and blocking rule
+  unchanged. But `unverifiedIncludes` is 1 for the mixed document and 0 for the blocker-only
+  one. The mixed answer's `gaps` holds both the `include` sample and an `unverifiedInclude`
+  sample at the qualifying include, while they fit. Its note has no "Unverified" clause,
+  because the answer is `partial`.
 
   **The C3 carve-out premise** (signal 2). A compiled control checks it. The included output
   holds `use helper::concat;`, or `pub use helper::relay as include;`, so that it would
