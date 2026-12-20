@@ -7,9 +7,11 @@ change. The draft amendment is in [section 11](#11-contract); it is written into
 
 **Revision history.**
 
-- **This revision** answers Prime's HOLD at `5264cc66`. An unproved macro invocation anywhere
-  whose tokens, or any checkout transcriber, hold `use`, `as` or `extern` makes the alias
-  inventory incomplete (Prime's `assemble!` control).
+- **This revision** answers trellisbot's review at `172c9331`. The substitution guard adds
+  `mod` and `path` attributes (trellisbot's `mount!` control).
+- **Before that,** it answered Prime's HOLD at `5264cc66`. An unproved macro invocation
+  anywhere whose tokens, or any checkout transcriber, hold `use`, `as` or `extern` makes the
+  alias inventory incomplete (Prime's `assemble!` control).
 - **Before that,** it answered Prime's HOLD on the fallback at `446cd591`:
   - §11 and the active sections no longer derive M's names from macro chains.
   - The live definition-body inventory scan is separated from the deferred name and flag
@@ -327,7 +329,7 @@ directory or app target, it is the union over M's files.
 | --- | --- |
 | **Declarations** | Every native declaration owned by a document of M that another file can name: modules, types, traits, functions, methods, constants and statics, fields and variants, type aliases. Parameters, type parameters, local variables and anonymous functions are left out, since another file can't name them. |
 | **Module names** | The `mod` item names that bind each file module of M, taken from the resolver's module tree. That includes `#[path]` modules, whose name need not be the file stem. The file stem is always added. |
-| **Unbound modules** | When a file module of M has no proved `mod` binding, its `mod` item may be hidden in an opaque region (`cfg_if! { … mod imp; }`) or in a macro body. Then every identifier after a `mod` token in any uncovered region or macro body of the checkout is added. |
+| **Unbound modules** | When a file module of M has no proved `mod` binding, its `mod` item may be hidden in an opaque region (`cfg_if! { … mod imp; }`) or in a macro body. Then every identifier after a `mod` token in any uncovered region or macro body of the checkout is added. A `mod` item, or a `path` attribute, assembled by substitution isn't seen this way. So an unproved invocation whose tokens, or any checkout transcriber, hold `mod` or a `path` attribute makes the inventory incomplete and opens N(M) ([section 2.2](#22-the-alias-inventory-and-its-closure)). |
 | **Crate names** | For a crate root in M: the package name with `-` as `_`, the `[lib] name`, and every dependency key that renames the package in a member manifest. `extern crate self as …` and other keyword-sourced aliases come from the closure ([section 2.2](#22-the-alias-inventory-and-its-closure)). |
 | **Macros** | Every `macro_rules!` and `macro` name defined in M's text, and every `#[proc_macro_derive(Name)]`, `#[proc_macro]` and `#[proc_macro_attribute]` name in M. |
 | **M's opaque text** | Every identifier in M's own uncovered regions, including regions a producer proved. Items that a proved `thread_local!` declares are spelled only there. Any other item-position macro opens N(M) (row below). |
@@ -388,17 +390,25 @@ bytes, or can't be proved:
   - `paste!`, `concat_idents!` or `${concat(…)}`;
   - an `include!` whose path isn't a plain literal;
   - a definition past the bounds.
-- **a macro that could assemble an alias by substitution:** an invocation, anywhere in the revision, of a macro that #1738's identity rules and #1788
-  don't prove, when either of these holds:
-  - its tokens contain a non-raw `use`, `as` or `extern`;
+- **a macro that could assemble an alias or a module binding by substitution:** an
+  invocation, anywhere in the revision, of a macro that #1738's identity rules and #1788 don't
+  prove, when either of these holds:
+  - its tokens contain a non-raw `use`, `as`, `extern` or `mod`, or carry a `path` attribute;
   - any checkout macro definition's transcriber does, since the invocation's binding to a
     definition isn't proved.
 
   Stable `macro_rules!` can't synthesize a keyword (#1788's C3 reasoning), so a substituted
-  alias must write `use`, `as` or `extern` in one of those two places. Prime's compiled
-  control assembles `pub use crate::provider::Original as Renamed;` from separately captured
-  tokens (`assemble!(pub, use, provider, Original, as, Renamed)`), so no alias run appears
-  in either the transcriber or the arguments.
+  binding must write its keyword in one of those two places. #1788 already treats `path` as
+  untrusted.
+
+  Two compiled controls show why:
+  - **Prime's `assemble!`** builds `pub use crate::provider::Original as Renamed;` from
+    separately captured tokens (`assemble!(pub, use, provider, Original, as, Renamed)`), so no
+    alias run appears in the transcriber or the arguments.
+  - **trellisbot's `mount!`**, defined as
+    `macro_rules! mount { ($name:ident, $kw:tt) => { #[path = "provider.rs"] $kw $name; }; }`
+    and invoked as `mount!(renamed, mod);` in a crate root, binds `provider.rs` as module
+    `renamed`. No `mod` precedes `renamed` in any text the unbound-module rule reads.
 - An external macro that emits an alias spelled nowhere in the checkout is
   [question 3](#12-questions-for-the-owner-and-supervisor).
 - a hidden alias whose right side is a metavariable (`Original as $n`).
@@ -433,7 +443,7 @@ packages:
 - the proc-macro crates `tests/fixtures/resident-ra/build-inputs/pm` and
   `tests/fixtures/resident-ra/expansions/macros`.
 
-The `use`/`as`/`extern` rule above also fires on any checkout where a transcriber casts with
+The `use`/`as`/`extern`/`mod` rule above also fires on any checkout where a transcriber casts with
 `as` and some unproved macro is invoked anywhere. That is likely common, and the build
 measures it.
 
@@ -472,8 +482,9 @@ incomplete:
 
 That is per definition and independent of how any invocation binds. One rule is per
 invocation, and fails closed: an unproved macro invocation anywhere whose tokens, or any
-checkout transcriber, hold a non-raw `use`, `as` or `extern` also makes the inventory
-incomplete, because substitution can assemble an alias that no token run spells
+checkout transcriber, hold a non-raw `use`, `as`, `extern` or `mod`, or carry a `path`
+attribute, also makes the inventory incomplete. Substitution can assemble an alias or a
+module binding that no token run spells
 ([section 2.2](#22-the-alias-inventory-and-its-closure)). **No name or flag
 summary is computed.**
 
@@ -1018,6 +1029,15 @@ facade or macro definition it uses is **outside S**. Every fallback case also as
       transcriber holding one.
 
     Neither makes the inventory incomplete on this account.
+  - trellisbot's `mount!` case: `mount!(renamed, mod);` in a crate root outside M and S, with
+    the `#[path = "provider.rs"] $kw $name;` transcriber above. M is `provider.rs`. The
+    consumer's gap names `renamed::Original` inside a proved `vec!` and is kept. There is no
+    other reason to open N(M). The invocation's `mod` token and the transcriber's `path`
+    attribute make the inventory incomplete, N(M) opens, and the answer falls back.
+  - A transcriber-only control for the import-rename branch: an unproved invocation whose own
+    tokens hold no binding keyword, of a checkout macro whose transcriber writes
+    `$v use crate::$m::$n as $a;`. The keyword is only in the transcriber, and the inventory is
+    still incomplete.
   - Prime's `thread_local` case: a checkout macro `leaf` that emits `pub struct Original;`,
     imported into M as `thread_local`. `thread_local!()` places `Original` in M without
     spelling it there, a facade glob re-exports it, and a consumer names
@@ -1147,8 +1167,8 @@ and at #1684's [Reference coverage](../amendments/mcp-readonly-pilot-contract/16
 >   forwarding, identifier building, a non-literal `include!`, or a definition past the
 >   bounds;
 > - anywhere in the revision, an invocation of a macro that #1738 and #1788 don't prove, whose
->   tokens contain a non-raw `use`, `as` or `extern`, or any checkout macro definition's
->   transcriber does.
+>   tokens contain a non-raw `use`, `as`, `extern` or `mod`, or carry a `path` attribute, or
+>   any checkout macro definition's transcriber does.
 >
 > Narrowing macro invocations by name or by chain summary is deferred: every invocation of a
 > macro that #1738 and #1788 don't prove counts.
