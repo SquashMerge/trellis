@@ -1,7 +1,7 @@
 # Amendment (#1790): a list's status rides on its first row
 
 - **Issue:** [#1790](https://github.com/SquashMerge/trellis/issues/1790)
-- **Owner ruling:** the owner filed [#1790](https://github.com/SquashMerge/trellis/issues/1790) on 2026-12-19, after that day's benchmark. It asks for completeness where code-mode projections keep it, in one place in Explore, without making Explore's per-call payload larger than it was before #1740. The removals below await the owner's ruling. See the [design note](../../design/1790-completeness-survives-projection.md#7-owner-questions)
+- **Owner ruling:** the owner filed [#1790](https://github.com/SquashMerge/trellis/issues/1790) on 2026-12-19, after that day's benchmark. It asks for completeness where code-mode projections keep it, in one place in Explore, without making Explore's per-call payload larger than it was before #1740. On 2026-12-20 the supervisor, who wrote that acceptance line, clarified that it compares a fixed retained payload (see [Payload](#payload)). The removals below await the owner's ruling. See the [design note](../../design/1790-completeness-survives-projection.md#7-owner-questions)
 - **Date:** 2026-12-19
 - **Ratification:** proposed, for owner ratification. It removes public fields (#1740's `page.completeness`), changes the text of the #1674 and #1688 `note`, and adds a field to row DTOs
 - **Amends:** [#1740 the mirror](1740-page-completeness.md#the-mirror), [#1740 references](1740-page-completeness.md#references), [#1674 the summary](1674-answer-completeness.md#the-summary), [#1688 the summary](1688-reference-completeness.md#the-summary), [#1584 closed output and rows](1584-explore.md#closed-output-and-rows)
@@ -112,8 +112,13 @@ detail modes.
 
 ## Payload
 
-Against the same answer before #1740, each completeness header saves its note's fixed
-sentence and carries at most one marker on the page:
+The acceptance compares a **fixed retained payload**. The supervisor, who wrote #1790's
+acceptance line, clarified on 2026-12-20 that completeness overhead must not grow, and that
+pages need not hold fewer rows. For the same retained rows and hints, every response is no
+larger than its pre-#1740 shape.
+
+Against that shape, each completeness header saves its note's fixed sentence and carries at
+most one marker on the page:
 
 | Header | Saved | Largest marker |
 |---|---:|---:|
@@ -121,8 +126,12 @@ sentence and carries at most one marker on the page:
 | Native callees | 77 bytes | 68 |
 | Reference views and users | 69 bytes | 60 |
 
-So every Explore call that carries completeness is smaller than it was before #1740, whatever
-its counts.
+So every Explore response that carries completeness is smaller than the pre-#1740 shape of
+the same retained payload, whatever its counts.
+
+A greedy fit may use the saving to keep another row or hint. Each call's total bytes stay
+bounded by the unchanged page caps: the 24,576-byte architecture page target and the
+49,152-byte full-detail frame.
 
 ## Catalog
 
