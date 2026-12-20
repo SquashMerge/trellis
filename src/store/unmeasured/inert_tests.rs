@@ -283,7 +283,12 @@ fn definitions_that_could_change_a_literal_are_not_inert() {
     ] {
         let document = format!("{definitions}pub fn caller() {{ let _ = {call}; }}\n");
         assert!(!inert(&document, call), "{document}");
-        assert_eq!(any_name(&document, call), call.find('"'), "{document}");
+        // At the first literal, or earlier where C4 charges the invocation itself.
+        let at = any_name(&document, call);
+        assert!(
+            at.is_some_and(|at| at <= call.find('"').unwrap()),
+            "{document} {at:?}"
+        );
     }
 }
 

@@ -627,7 +627,7 @@ fn a_callee_graph_lists_an_opaque_gap_with_a_call_shape_in_an_expanded_body() {
     let fixture = PublishedFixture::new(
         &[(
             "src/o.rs",
-            "fn Target() {}\nfn O() {\n    Target();\n    wrap!(hidden());\n}\nfn P() {\n    Target();\n    json![1, 2];\n}\n",
+            "fn Target() {}\nfn O() {\n    Target();\n    let _ = wrap!(hidden());\n}\nfn P() {\n    Target();\n    json![1, 2];\n}\n",
         )],
         &[("src/o.rs", "src/o.rs")],
     );
@@ -2011,7 +2011,7 @@ fn literal_inert_and_qualified_macros_leave_unrelated_calls_complete() {
             None,
         ),
         (
-            "pub fn caller() -> bool {\n    tracing::enabled!(target: \"piece.inc\", tracing::Level::INFO)\n}\n",
+            "pub fn caller() {\n    let _ = tracing::info_span!(\"piece.inc\");\n}\n",
             None,
         ),
         // P8, C2.
@@ -2627,22 +2627,34 @@ fn producer_rows_settle_no_rust_call_gap() {
     use crate::graph_query::GraphDirection::Callers;
     use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
 
-    let calls = |fixture: &ReferenceFixture, pin, producer: Option<&str>, name: &str| {
+    // Incoming calls are read at the admitted head only.
+    let calls = |fixture: &ReferenceFixture, pin, root: &crate::native_records::Declaration| {
         let read = fixture.store.evidence_response().unwrap();
-        let root = fixture.endpoint(name);
         let found = read
             .mcp_incoming_excluding_bound_elsewhere(
                 &root.syntax_id,
                 0,
                 50,
                 Some(pin),
-                producer,
+                Some("rust-analyzer"),
                 false,
                 &mut || Ok(()),
             )
             .unwrap()
             .unwrap();
         found.unmeasured
+    };
+    // Seal every Rust reference gap of every payload, as a published, stored or inherited
+    // seal would.
+    let seal = |fixture: &ReferenceFixture| {
+        fixture.edit(
+            "INSERT OR IGNORE INTO semantic_reference_regions(payload_id,start_byte,end_byte,body)
+             SELECT p.payload_id,g.start_byte,g.end_byte,'{}'
+             FROM native_version_capability_gaps g
+             JOIN document_versions v ON v.vid=g.vid
+             JOIN semantic_payloads p ON p.version_id=v.id
+             WHERE g.kind='reference'",
+        );
     };
     for (suffix, gaps) in [
         // A user macro: partial at its line.
@@ -2654,32 +2666,9 @@ fn producer_rows_settle_no_rust_call_gap() {
         ),
     ] {
         let fixture = ReferenceFixture::split_with_source_suffix(suffix);
-        // The admitted producer rows are still returned.
-        let references = fixture.relation(
-            fixture.pin,
-            Callers,
-            &[&fixture.target],
-            &Default::default(),
-        );
-        assert!(references.totals[0] > 0, "{suffix}");
-        let pins = [
-            (fixture.native_pin, None),
-            (fixture.pin, Some("rust-analyzer")),
-            (fixture.advance(), Some("rust-analyzer")),
-        ];
-        // Seal every Rust reference gap of every payload, as a published, stored or
-        // inherited seal would.
-        fixture.edit(
-            "INSERT OR IGNORE INTO semantic_reference_regions(payload_id,start_byte,end_byte,body)
-             SELECT p.payload_id,g.start_byte,g.end_byte,'{}'
-             FROM native_version_capability_gaps g
-             JOIN document_versions v ON v.vid=g.vid
-             JOIN semantic_payloads p ON p.version_id=v.id
-             WHERE g.kind='reference'",
-        );
         let source = fixture.source_text();
-        for (pin, producer) in pins {
-            let unmeasured = calls(&fixture, pin, producer, "absent");
+        let absent = fixture.endpoint("absent");
+        let check = |unmeasured: crate::store::unmeasured::Unmeasured| {
             assert_eq!(unmeasured.documents, gaps, "{suffix}");
             if gaps > 0 {
                 assert_eq!(
@@ -2691,6 +2680,22 @@ fn producer_rows_settle_no_rust_call_gap() {
                     "{suffix}"
                 );
             }
-        }
+        };
+        // The admitted producer rows are still returned.
+        let references = fixture.relation(
+            fixture.pin,
+            Callers,
+            &[&fixture.target],
+            &Default::default(),
+        );
+        assert!(references.totals[0] > 0, "{suffix}");
+        // The published seal, then every reference gap sealed in the index.
+        check(calls(&fixture, fixture.pin, &absent));
+        seal(&fixture);
+        check(calls(&fixture, fixture.pin, &absent));
+        // A seal inherited through a delta reuse.
+        let head = fixture.advance();
+        seal(&fixture);
+        check(calls(&fixture, head, &absent));
     }
 }
