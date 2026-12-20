@@ -12,6 +12,17 @@ producer proof exists yet for a Rust call gap. Its replacement is R1-based credi
 which has to be ratified and built first. **Until then, rules A–C are the operative path for
 Rust calls answers, even where the producer runs.** Section 2 says where each applies.
 
+**This revision answers Prime2's review at `e92ea168`.** It closes four fallback holes:
+
+- shadowing through `#[macro_use] mod` (A1.6);
+- qualifier stripping by a matcher (T8);
+- a forwarded `#[path]` item (A3);
+- `async!` in edition 2015 (C1).
+
+It also makes the no-credit rule observable (2.2 and 7.4), keeps future call credit
+relation-specific (2.1), states the acceptance test (section 6), and records
+`candle_core::bail!` as excluded.
+
 Section 8 holds the proposed contract text. Section 9 lists the decisions that need the owner.
 
 ## 1. Problem
