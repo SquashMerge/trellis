@@ -736,7 +736,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 72
+                  "const": 74
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -5278,6 +5278,30 @@
             "typescript"
           ]
         },
+        "ListStatus": {
+          "additionalProperties": false,
+          "description": "Only on a page's first native call row: the native call relation's status and gap documents, as in data.completeness. Producer references are not covered.",
+          "properties": {
+            "gapDocuments": {
+              "$ref": "#/$defs/UInt"
+            },
+            "scope": {
+              "const": "nativeCalls"
+            },
+            "status": {
+              "enum": [
+                "complete",
+                "partial"
+              ]
+            }
+          },
+          "required": [
+            "scope",
+            "status",
+            "gapDocuments"
+          ],
+          "type": "object"
+        },
         "Path": {
           "minLength": 1,
           "pattern": "^(?![\\s\\S]*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))[^/\\\\\\u0000]+(?:/[^/\\\\\\u0000]+)*(?![\\s\\S])",
@@ -5812,6 +5836,9 @@
                               }
                             ]
                           },
+                          "list": {
+                            "$ref": "#/$defs/ListStatus"
+                          },
                           "nativeCandidates": {
                             "additionalProperties": false,
                             "properties": {
@@ -5980,6 +6007,9 @@
                               }
                             ]
                           },
+                          "list": {
+                            "$ref": "#/$defs/ListStatus"
+                          },
                           "path": {
                             "$ref": "#/$defs/Path"
                           },
@@ -6114,39 +6144,8 @@
                 },
                 "page": {
                   "additionalProperties": false,
-                  "description": "nextCall asks for the next page at this basis, when it fits a request; else repeat the request with symbolId, offset:nextOffset and that expectedBasis. nextOffset is null on the last page. completeness repeats those fields of data.completeness.",
+                  "description": "nextCall asks for the next page at this basis, when it fits a request; else repeat the request with symbolId, offset:nextOffset and that expectedBasis. nextOffset is null on the last page.",
                   "properties": {
-                    "completeness": {
-                      "additionalProperties": false,
-                      "properties": {
-                        "boundSites": {
-                          "$ref": "#/$defs/UInt"
-                        },
-                        "gapDocuments": {
-                          "$ref": "#/$defs/UInt"
-                        },
-                        "status": {
-                          "enum": [
-                            "complete",
-                            "partial"
-                          ]
-                        },
-                        "truncated": {
-                          "type": "boolean"
-                        },
-                        "unprovenSites": {
-                          "$ref": "#/$defs/UInt"
-                        }
-                      },
-                      "required": [
-                        "status",
-                        "truncated",
-                        "boundSites",
-                        "unprovenSites",
-                        "gapDocuments"
-                      ],
-                      "type": "object"
-                    },
                     "nextCall": {
                       "additionalProperties": false,
                       "properties": {
@@ -6232,8 +6231,7 @@
                   },
                   "required": [
                     "offset",
-                    "nextOffset",
-                    "completeness"
+                    "nextOffset"
                   ],
                   "type": "object"
                 },
@@ -7857,6 +7855,30 @@
           ],
           "type": "object"
         },
+        "ListStatus": {
+          "additionalProperties": false,
+          "description": "Only on a page's first native call row: the native call relation's status and gap documents, as in data.completeness. Producer references are not covered.",
+          "properties": {
+            "gapDocuments": {
+              "$ref": "#/$defs/UInt"
+            },
+            "scope": {
+              "const": "nativeCalls"
+            },
+            "status": {
+              "enum": [
+                "complete",
+                "partial"
+              ]
+            }
+          },
+          "required": [
+            "scope",
+            "status",
+            "gapDocuments"
+          ],
+          "type": "object"
+        },
         "Path": {
           "minLength": 1,
           "pattern": "^(?![\\s\\S]*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))[^/\\\\\\u0000]+(?:/[^/\\\\\\u0000]+)*(?![\\s\\S])",
@@ -8402,6 +8424,9 @@
                           "lines": {
                             "$ref": "#/$defs/Range"
                           },
+                          "list": {
+                            "$ref": "#/$defs/ListStatus"
+                          },
                           "matchedBy": {
                             "const": "name"
                           },
@@ -8547,6 +8572,9 @@
                                 "type": "null"
                               }
                             ]
+                          },
+                          "list": {
+                            "$ref": "#/$defs/ListStatus"
                           },
                           "path": {
                             "$ref": "#/$defs/Path"
@@ -8742,39 +8770,8 @@
                 },
                 "page": {
                   "additionalProperties": false,
-                  "description": "nextCall asks for the next page at this basis, when it fits a request; else repeat the request with symbolId, offset:nextOffset and that expectedBasis. nextOffset is null on the last page. completeness repeats those fields of data.completeness.",
+                  "description": "nextCall asks for the next page at this basis, when it fits a request; else repeat the request with symbolId, offset:nextOffset and that expectedBasis. nextOffset is null on the last page.",
                   "properties": {
-                    "completeness": {
-                      "additionalProperties": false,
-                      "properties": {
-                        "boundSites": {
-                          "$ref": "#/$defs/UInt"
-                        },
-                        "gapDocuments": {
-                          "$ref": "#/$defs/UInt"
-                        },
-                        "status": {
-                          "enum": [
-                            "complete",
-                            "partial"
-                          ]
-                        },
-                        "truncated": {
-                          "type": "boolean"
-                        },
-                        "unprovenSites": {
-                          "$ref": "#/$defs/UInt"
-                        }
-                      },
-                      "required": [
-                        "status",
-                        "truncated",
-                        "boundSites",
-                        "unprovenSites",
-                        "gapDocuments"
-                      ],
-                      "type": "object"
-                    },
                     "nextCall": {
                       "additionalProperties": false,
                       "properties": {
@@ -8860,8 +8857,7 @@
                   },
                   "required": [
                     "offset",
-                    "nextOffset",
-                    "completeness"
+                    "nextOffset"
                   ],
                   "type": "object"
                 },
@@ -13318,6 +13314,9 @@
               ],
               "type": "object"
             },
+            "list": {
+              "$ref": "#/$defs/ListStatus"
+            },
             "omittedSites": {
               "$ref": "#/$defs/UInt"
             },
@@ -13597,6 +13596,26 @@
             "javascript",
             "typescript"
           ]
+        },
+        "ListStatus": {
+          "additionalProperties": false,
+          "description": "Only on the first row of each non-empty paged array: the answer's status and gap documents, as in data.completeness.",
+          "properties": {
+            "gapDocuments": {
+              "$ref": "#/$defs/UInt"
+            },
+            "status": {
+              "enum": [
+                "complete",
+                "partial"
+              ]
+            }
+          },
+          "required": [
+            "status",
+            "gapDocuments"
+          ],
+          "type": "object"
         },
         "Path": {
           "minLength": 1,
@@ -14850,6 +14869,9 @@
                       },
                       "identity": {
                         "$ref": "#/$defs/ExternalIdentity"
+                      },
+                      "list": {
+                        "$ref": "#/$defs/ListStatus"
                       }
                     },
                     "required": [
@@ -14872,6 +14894,9 @@
                   "items": {
                     "additionalProperties": false,
                     "properties": {
+                      "list": {
+                        "$ref": "#/$defs/ListStatus"
+                      },
                       "production": {
                         "$ref": "#/$defs/UInt"
                       },
@@ -14931,6 +14956,9 @@
                       "identity": {
                         "$ref": "#/$defs/Identity"
                       },
+                      "list": {
+                        "$ref": "#/$defs/ListStatus"
+                      },
                       "provenanceId": {
                         "$ref": "#/$defs/Text"
                       },
@@ -14951,38 +14979,6 @@
                 "page": {
                   "additionalProperties": false,
                   "properties": {
-                    "completeness": {
-                      "additionalProperties": false,
-                      "description": "Repeats those fields of data.completeness.",
-                      "properties": {
-                        "boundSites": {
-                          "$ref": "#/$defs/UInt"
-                        },
-                        "gapDocuments": {
-                          "$ref": "#/$defs/UInt"
-                        },
-                        "status": {
-                          "enum": [
-                            "complete",
-                            "partial"
-                          ]
-                        },
-                        "truncated": {
-                          "const": false
-                        },
-                        "unprovenSites": {
-                          "$ref": "#/$defs/UInt"
-                        }
-                      },
-                      "required": [
-                        "status",
-                        "truncated",
-                        "boundSites",
-                        "unprovenSites",
-                        "gapDocuments"
-                      ],
-                      "type": "object"
-                    },
                     "nextOffset": {
                       "anyOf": [
                         {
@@ -15003,8 +14999,7 @@
                   "required": [
                     "offset",
                     "nextOffset",
-                    "total",
-                    "completeness"
+                    "total"
                   ],
                   "type": "object"
                 },
@@ -15115,6 +15110,9 @@
                   "items": {
                     "additionalProperties": false,
                     "properties": {
+                      "list": {
+                        "$ref": "#/$defs/ListStatus"
+                      },
                       "reason": {
                         "$ref": "#/$defs/Text"
                       },
