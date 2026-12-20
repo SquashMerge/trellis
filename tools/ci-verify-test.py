@@ -606,6 +606,7 @@ class CiVerifyConfig(unittest.TestCase):
         # tests lane's Rust lib builds are exclusive with each other (#1803).
         workflow = (ROOT / ".github" / "workflows" / "rust.yml").read_text()
         self.assertEqual(re.findall(r"^\s*MIMIR_HEAVY_TIER: (.*)$", workflow, re.M), ["medium"])
+        self.assertEqual(re.findall(r"^\s*MIMIR_HEAVY_MAIN_SLOTS: (.*)$", workflow, re.M), ["3"])
         self.assertEqual(re.findall(r"^\s*MIMIR_HEAVY_EXCLUSIVE_CLASS: (.*)$", workflow, re.M),
                          ["${{ matrix.job == 'tests' && 'rust-lib' || '' }}"])
 

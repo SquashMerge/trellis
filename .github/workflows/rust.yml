@@ -232,6 +232,9 @@ jobs:
           # build and make the host swap (#1774). Lint, check and other non-lib
           # runs stay untagged; an empty class is no class.
           MIMIR_HEAVY_EXCLUSIVE_CLASS: ${{ matrix.job == 'tests' && 'rust-lib' || '' }}
+          # Three main slots (owner-approved trial, 2026-12-20): every participant must
+          # match, or a 2-slot waiter ahead in the queue keeps slot 3 idle.
+          MIMIR_HEAVY_MAIN_SLOTS: 3
           MIMIR_HEAVY_LOCK_TIMEOUT: 14400
           MIMIR_HEAVY_LABEL: "gh:${{ github.repository }} ${{ github.job }}/${{ matrix.job }} #${{ github.run_number }}"
           RUSTC_WRAPPER: ${{ runner.environment == 'self-hosted' && 'sccache' || '' }}
