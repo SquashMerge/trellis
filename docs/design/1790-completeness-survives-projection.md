@@ -1,10 +1,21 @@
 # Design note: completeness that survives projection (#1790)
 
-**Status:** Proposed. The contract text is the proposed
+**Status:** Proposed, revised after Prime's design review of the first draft (HOLD at
+`e66c3d91`). The contract text is the proposed
 [amendment](../amendments/mcp-readonly-pilot-contract/1790-list-status-on-first-row.md), for
 owner ratification: it removes #1740's `page.completeness` and changes the text of the
 completeness `note`. [Owner questions](#7-owner-questions) lists what needs a ruling. No code
 changes until the design clears review.
+
+**What changed after the review:**
+
+- The marker no longer carries a cursor. `page.nextOffset` stays the one continuation (§3.1).
+- A call marker names its scope, native calls, and never sits on a producer-reference
+  row (§3.2).
+- §4 proves the Explore ceiling for every call, not from sample medians, and §4.2 says how
+  the fitters charge the marker.
+- The call graph's note is in scope (§3.4).
+- The catalog numbers are Prime's measurements.
 
 ## Problem
 
@@ -52,8 +63,9 @@ requires `completeness`. That copy is a 327-byte closed object.
 `trellis_call_graph` carries `data.completeness`, which adds #1701's `unproven`,
 `unexpanded` and `unexpandedNodes`. Its `data.result` keeps `partial`, `truncated`,
 `frontier` and `omitted`. The envelope carries `partial` and the scoped
-`coverageIncomplete`. There is no `page`. #1740 left the graph unchanged, and this design
-leaves it unchanged too (§3.4).
+`coverageIncomplete`. There is no `page`. #1740 left the graph unchanged. This design gives it
+no marker. Its only change is the shorter `note` (§3.3), because the graph's summary is built
+by the same `Sites::value` as the call lists' (§3.4).
 
 ### 1.3 `trellis_references`
 
@@ -171,142 +183,248 @@ The rows add to 90 for 74 results because 16 results keep both `page` and rows.
   or aggregate. Only a field the agent chooses to keep survives.
 - **The paging marker already rides in `nextOffset`** for the loops that keep it. The greps
   that found only rows the agent had not yet fetched (about 0.84M) followed unfetched pages,
-  projections that dropped rows, and other queries. A `nextOffset` on the first row reaches
-  the peeks among them.
+  projections that dropped rows, and other queries. A row-level cursor would reach the peeks
+  among them, but §3.1 shows it cannot be scoped to the row's own list.
+
 
 ## 3. Proposal
 
 ### 3.1 Options weighed
 
 The count is how many of the 74 projected completeness-bearing results would show a status.
-"Harm" is what the option breaks in the observed code.
+"Harm" is what the option breaks in the observed code, or in the contract. The bytes are the
+worst case for one Explore section header against its pre-#1740 size, with §3.3 applied and
+every count at the 16-digit `UInt` maximum.
 
-| Option | Shows | Harm | Bytes per list |
+| Option | Shows | Harm | Worst bytes per header |
 |---|---:|---|---:|
-| Today: #1740's `page.completeness` | 23 | none | +105 |
-| **A. `list` marker on the first row; `page` is paging only** | **23** (keeps the 16 that also keep rows; gains 7 of the 11 rows-only results, the other 4 being call graphs or a filter that may drop the first row; loses 7 page-only) | none | **+64** |
-| B. A, and `page` keeps a status too | 30 | none, but two compact copies | about +100 |
-| Flag on the last row | 18 (head slices drop it) | none | +64 |
-| Sentinel last row | about 18 | `rows.length` counts it, and 4 projections count rows. Field picks yield a tuple of nulls, `x.row.*` on a row-less sentinel throws, and path sets gain `undefined` | about +70 |
+| Today: #1740's `page.completeness` | 23 | none | +105 or more (no §3.3) |
+| **A′. A scoped status and gap count on the first row; the cursor stays in `page`** | **23** | none | **−9** |
+| A. A′, plus a row cursor defined as the enclosing stream's continuation | 23 | a second cursor copy, and a reader can mistake it for the array's own | +21 (a reference view: 60 + 30 − 69) |
+| B. A′, plus `page.status` | 30 | a second compact status copy | +11 (a callees section: −9 + 20) |
+| Flag on the last row | 18 (head slices drop it) | none | as A′ |
+| Sentinel last row | about 18 | `rows.length` counts it, and 4 projections count rows. Field picks yield a tuple of nulls, `x.row.*` on a row-less sentinel throws, and path sets gain `undefined` | as A′ or worse |
 | Row array becomes `{items, status}` | about 15 (only where the container is returned whole) | every `.map`, `.filter` and `.slice` on the array throws (82 uses) | about +30 |
-| Flag on every row | about 24 (also survives filters) | none | +64 per row, about 3.2 KB for 50 rows |
+| Flag on every row | about 24 (also survives filters) | none | up to 82 per row |
 
-The sentinel and the object wrapper break the projections that the benchmark shows agents
-write most often, so they are out. A flag on every row breaks the payload acceptance. The
-first row beats the last because agents peek at heads.
+- **A, A′ and B against today.** A and A′ keep the 16 projections that keep both `page` and
+  rows. They gain 7 of the 11 rows-only results; the other 4 are call graphs, or a filter
+  that may drop the first row. They lose the 7 projections that keep only `page`. B keeps
+  those 7 as well.
+- **The cursor cannot be the row's own.** One `page.nextOffset` continues the whole stream:
+  - `trellis_references` pages `modules`, `externalPackages`, `production`, `tests`,
+    `unresolved` (or `groups`) as one sequence in `paged`;
+  - an Explore references section concatenates `out` then `in`;
+  - a call section runs native calls, then producer references (#1690);
+  - observed users share their rules page with other rows.
 
-### 3.2 Recommendation: option A
+  So the last `production` edge, `out` row or native call on a page can sit under a
+  non-null cursor even when its own array, view or relation is exhausted. A row cursor
+  could only mean "the enclosing stream continues", a second copy of `page.nextOffset`,
+  and its digits break the per-header bound for reference views. A′ leaves the cursor in
+  `page`. The paging-marker request is met there, not on the row.
+- **The other options.** The sentinel and the object wrapper break the projections agents
+  write most often. A flag on every row breaks the payload bound. The first row beats the
+  last because agents peek at heads (§2.2).
 
-Carry one compact **list marker** on the **first row** of each list, and put `page` back to
-paging only:
+### 3.2 Recommendation: A′
+
+One compact **list marker** goes on the first row of each list that has a completeness
+summary. `page` goes back to paging only:
 
 ```
-list:{status:"complete"|"partial", nextOffset:UInt|null, gapDocuments:UInt}
+native call rows:              list:{scope:"nativeCalls", status:"complete"|"partial", gapDocuments:UInt}
+reference and observed-user rows:  list:{status:"complete"|"partial", gapDocuments:UInt}
 ```
 
-- **`status` and `gapDocuments`** are the fields of the answer's summary, equal by
-  construction on every page. `gapDocuments > 0` is the "could hide a site" signal, and
-  `coverageIncomplete` fires on it. #1795 will add `textual` to `status` here when it
-  lands.
-- **`nextOffset`** is the page's `nextOffset`, the paging marker: more rows of this list exist
-  exactly when it is not null. It is the same value as in `page`, which is still the cursor.
-- **Not copied:** `truncated` (non-null `nextOffset` covers it), `boundSites` and
-  `unprovenSites` (rows already carry per-row proof as `bindingMatch` or `disposition`), and
-  `gaps`, `limits` and `note`.
+- **Values.** `status` and `gapDocuments` are the same fields of the summary the marker
+  names, equal by construction on every page and in both detail modes.
+  - `gapDocuments > 0` is the "could hide a site" signal, and `coverageIncomplete` fires on
+    it.
+  - #1795 will add `textual` to `status` here when it lands.
+  - The marker makes no claim about rows past the page. `page.nextOffset` is the only
+    cursor.
+- **Scope.**
+  - **A call marker carries `scope:"nativeCalls"`.** Its status is the native call
+    relation's (#1674). In an Explore call section, native call rows share the array with
+    producer-reference rows (#1684, #1690), whose coverage that status does not describe.
+    `rows.map(x => x.row)` drops the tag, so the scope must travel in the field itself.
+    The value says "native" because #1690's producer references can be calls too.
+  - **A producer-reference row never carries a marker.** `referenceCoverage` gives a gap
+    count, not a status, so there is nothing scoped to put there. A page with no native
+    call row carries no call marker, which covers two cases:
+    - an Explore page that starts in the producer segment;
+    - a standalone `segment:"producer"` page, whose native status is necessarily
+      `partial`.
+  - **A reference or observed-user marker carries no `scope`.** The scope is already on the
+    row:
+    - an Explore reference row names its `view` (`out` or `in`) in the same object;
+    - observed-user rows and the rows of `trellis_references` each belong to one relation.
+
+    A `scope` there would duplicate `view` and break the per-header bound (§4.1).
 - **Where:**
-  - call lists: `callers[0]` or `calls[0]`, and `references.items[0]` when the page holds
-    producer reference rows;
+  - call lists: `callers[0]` or `calls[0]`, never `references.items`;
   - `trellis_references`: the first row of each non-empty paged array (`modules`,
-    `production`, `tests`, `unresolved`, `externalPackages`, or `groups`), because agents
-    project a single array;
-  - Explore `callers` and `callees` with a summary: `rows[0].row.list`, whatever the first row
-    is. It goes inside `row`, not on the tag wrapper, so `rows.map(x => x.row)` keeps it;
-  - Explore `references`: the first row of each `view` on the page, with that view's header
-    values;
-  - observed users: the first `observed_user` row, with the `users` header's values.
-- **Nowhere else.** No other row carries it, and `meta.defaults` never holds it. An empty row
-  array carries none: an agent that projects only rows sees `[]`, as today, and the summary,
-  labels and `page` still answer. Endpoint callers and other sections without a summary carry
-  none.
-- **One canonical summary.** The full summary stays where it is (`data.completeness`, or
-  the Explore header). The marker is the one compact copy, and `page.completeness` is removed
+    `production`, `tests`, `unresolved`, `externalPackages`, or `groups`), from
+    `data.completeness`, because agents project a single array;
+  - Explore `callers` and `callees` with a summary: the first `incoming_call` or
+    `outgoing_call` row of the page, inside `row` (`rows[k].row.list`) so that
+    `rows.map(x => x.row)` keeps it;
+  - Explore `references`: the first row of each `view` on the page, from
+    `meta.references.<view>.completeness`;
+  - observed users: the first `observed_user` row of the page, from the `users` header.
+- **Nowhere else.** No other row carries it, and `meta.defaults` never holds it. An empty
+  array, or an array with no row of the marked relation, carries none. An agent that
+  projects only such rows sees what it sees today. The summary, labels and `page` still
+  answer.
+- **One canonical summary.** The full summary stays where it is: `data.completeness`, or the
+  Explore header. The marker is the one compact copy, and `page.completeness` is removed
   everywhere.
 
-**Why A rather than B.** On this run A shows the status in as many projections as today, 23
-of 74, at about 40 fewer bytes per list. It trades the 7 projections that keep only `page`
-and picks for the 7 that keep only rows. A is the option that meets the issue's acceptance:
-a rows-only or section-items-only projection shows the status. A is also the one that keeps
-a single compact location. B shows the most (30), at a second compact copy of about 36 bytes
-per page, and it still fits under the pre-#1740 payload once §3.3 is applied. The numbers
-come from one run and are small, so this is [owner question 1](#7-owner-questions).
+**Why A′.**
+
+- It meets the acceptance: a rows-only or section-items-only projection shows the status.
+- It keeps one compact placement.
+- It is the only option whose Explore ceiling holds for every call (§4.1).
+- On this run it shows the status as often as today: 23 of 74. It does not raise aggregate
+  visibility. The gain is that what it shows is scoped and lands where the acceptance
+  projections look.
+- B shows more (30), but it needs a second copy and another removal to meet the pointwise
+  bound.
+
+The numbers come from one run and are small, so the choice is
+[owner question 1](#7-owner-questions).
 
 ### 3.3 Paying for the marker: drop the note's fixed sentence
 
-The marker is about 64 bytes, so a callers or callees section would sit about 40 bytes
-above its pre-#1740 size if nothing else changed. A references section would sit 64 bytes
-above per view, because #1740 gave references sections no copy. The completeness `note`
-ends with a fixed sentence that only restates `limits`:
+The completeness `note` ends with a fixed sentence that only restates `limits`. Dropping it
+replaces `". " + sentence` with `"."`:
 
-| Relation | Sentence | Bytes |
+| Relation | Sentence | Bytes saved |
 |---|---|---:|
 | callers | "Not seen by a name match: aliases, function values, re-exports, dynamic dispatch, implicit calls, procedural macros." | 117 |
 | callees | "Not seen: dynamic dispatch targets, implicit calls, procedural macro output." | 77 |
 | references | "Structural conventions are not compiler resolution; see limitations." | 69 |
 
-Remove the sentence in every tool and both detail modes. `limits` keeps the codes, and the
-codes follow #1672's precedent of compact codes over prose. The grep follow-up analysis
-also found the callers sentence misleading. "Not seen by a name match" implies that a name
-match ran and found nothing, but the answer never says what it found.
+The sentence goes from every note:
+
+- the call lists, the call graph and `trellis_references`;
+- Explore's native and reference headers;
+- both detail modes.
+
+The call graph's note shares this code (`Sites::value`), and one rule is simpler than an
+exception.
+
+`limits` keeps the codes, following #1672's precedent of compact codes over prose. The grep
+follow-up analysis also found the callers sentence misleading. "Not seen by a name match"
+implies that a name match ran and found nothing, but the answer never says what it found.
 
 ### 3.4 Unchanged
 
-- **The call graph.** Its `nodes[0]` is the root, which the common projections drop
-  (`nodes.slice(1)`, `nodes.filter(n => n.depth)`). Of the 15 graph projections with no
-  visible completeness, 12 pick fields or aggregate. A head marker would reach one.
-  `data.result.partial`, `truncated` and `frontier` stay as #1740 left them.
-- Every summary field other than the note text; labels; warnings, including
-  `coverageIncomplete`; `referenceCoverage` (a separate relation); paging semantics and
-  bounds.
-- **Tool descriptions and the advertised envelopes**, so code-mode discovery is unchanged. A
-  description line telling agents to keep `page` was considered and rejected. Explore's
-  discovery pin has 42 bytes of headroom, and the 12-19 run shows that agents saw `page`'s
-  completeness in raw output and still picked `.total`.
+- **The call graph gets no marker.** Its `nodes[0]` is the root, which the common
+  projections drop (`nodes.slice(1)`, `nodes.filter(n => n.depth)`). Of the 15 graph
+  projections with no visible completeness, 12 pick fields or aggregate. Its only change is
+  the shorter note (§3.3). `data.result.partial`, `truncated` and `frontier` stay as #1740
+  left them.
+- **Every summary field other than the note text**, and where each summary sits.
+- **Labels and warnings**, including `coverageIncomplete`.
+- **`referenceCoverage`.**
+- **Paging order and semantics.**
+- **Bounds.**
+- **Tool descriptions and the advertised envelopes**, so code-mode discovery is unchanged.
+
+A description line telling agents to keep `page` was considered and rejected. Explore's
+discovery pin has 42 bytes of headroom, and the 12-19 run shows agents saw `page`'s
+completeness in raw output and still picked `.total`.
 
 ## 4. Budgets
 
-### 4.1 Explore per-call payload against the pre-#1740 shape
+### 4.1 Explore per-call payload: a bound for every call
 
-I applied the proposal to the run's actual Trellis outputs. The pre-#1740 shape is today's
-output without `page.completeness`. All bytes are compact JSON.
+**Marker sizes**, as exact compact JSON including the leading comma and key. `d(n)` is the
+number of decimal digits of `n`. The `UInt` maximum, 2⁵³ − 1, has 16.
 
-| Results | n | Pre-#1740 median | Today median | Proposed median | Proposed − pre-#1740 (median, min, max) | Proposed − today (median) |
-|---|---:|---:|---:|---:|---|---:|
-| Explore, compact, with a summary | 22 | 12,479 | 12,585 | 12,426 | −53, −117, −9 | −159 |
-| Explore, full | 1 | 18,102 | 18,207 | 18,049 | −53 | −158 |
-| `trellis_incoming_calls` | 6 | 7,099 | 7,204 | 7,045 | −55 | −160 |
+| Marker | `complete` (then `gapDocuments` is 0) | `partial` | Maximum |
+|---|---:|---:|---:|
+| Native calls: `,"list":{"scope":"nativeCalls","status":…,"gapDocuments":n}` | 68 | 66 + d(n) | 82 |
+| Native calls, outgoing (#1674: `gapDocuments` is 0 or 1) | 68 | 67 | 68 |
+| Reference or observed user: `,"list":{"status":…,"gapDocuments":n}` | 46 | 44 + d(n) | 60 |
 
-Each section nets out as follows:
+**The bound.** Compare one Explore call with the same call in the pre-#1740 shape (today
+without `page.completeness`). Every byte that differs belongs to a completeness header
+(`meta.native.<dir>`, `meta.references.out`, `in` or `users`) or to that header's marker:
 
-| Section | Change from today | Change from the pre-#1740 shape |
-|---|---|---|
-| Native `callers` | −105 − 117 + 64 = −158 | −53 |
-| Native `callees` | −105 − 77 + 64 = −118 | −13 |
-| References, per view with rows | −69 + 64 = −5 | −5 |
+- each header loses its note's fixed sentence (§3.3);
+- each header has at most one marker on the page;
+- nothing else in the call changes: the rows, other sections, `data.page`, labels and the
+  envelope.
 
-So **every Explore call with a completeness-bearing section is smaller than before #1740**,
-and the acceptance holds by construction. A test pins it (§6). A standalone references
-page shrinks by about 110 bytes with one non-empty paged array. With three, it grows by
-about 18 bytes. The acceptance does not bound standalone payloads.
+| Header | Sentence saved | Largest marker | Worst change |
+|---|---:|---:|---:|
+| Native callers (`meta.native.incoming`) | 117 | 82 | −35 |
+| Native callees (`meta.native.outgoing`) | 77 | 68 | −9 |
+| `meta.references.out` or `.in` | 69 | 60 | −9 |
+| `meta.references.users` | 69 | 60 | −9 |
+| A header with no marked row on the page | full saving | 0 | −69 or less |
 
-### 4.2 Catalog
+So **every Explore call that carries completeness is at least 9 bytes smaller than its
+pre-#1740 shape, whatever its counts**. A call without completeness is unchanged. This
+holds in both detail modes.
+
+**Against today**, each callers or callees section also drops `page.completeness`, which is
+at least 101 bytes. A section with the same rows therefore never costs more than today, and
+no Explore page or call-list page holds fewer rows than it does today.
+
+The same changes, applied to the run's real outputs, give these deltas against the pre-#1740
+shape (compact JSON):
+
+| Results | n | Median | Least saving | Against today, median |
+|---|---:|---:|---:|---:|
+| Explore, compact | 22 | −55 | −15 | −161 |
+| Explore, full | 1 | −55 | −55 | −160 |
+| `trellis_incoming_calls` | 6 | −55 | −55 | −160 |
+
+**Standalone `trellis_references` is not bound by the acceptance.** A page drops about 106
+bytes of `page.completeness` and 69 bytes of sentence, and adds up to 60 bytes per non-empty
+paged array. It shrinks with one or two arrays. With all five arrays it can grow by at most
+125 bytes, so its fitter charges the markers (§4.2).
+
+### 4.2 Fit and progress
+
+A marker's values belong to the relation and do not depend on the page. Each fitter can
+therefore charge a marker's exact bytes to the first marked row of each run while it selects
+rows, before deciding where the page ends:
+
+- `src/mcp/projection.rs`, the call-list page fit (incoming and outgoing), for the response
+  byte cut;
+- `src/mcp/architecture.rs`, `paged`:
+  - one marker per non-empty paged array;
+  - the grouped external package descriptors that ride beside their rows (#908);
+  - the single-row continuation check that recomputes the real frame with `nextOffset` and
+    the summary;
+- `src/mcp/explore/project.rs` and the section fit in `src/mcp/explore/read.rs`:
+  - the first native call row;
+  - the first row of each view;
+  - the first `observed_user` row;
+  - the 24,576-byte architecture page target with its lone-row exception;
+  - the 49,152-byte full-detail frame.
+
+The marker carries no cursor, so no cursor digits are charged on rows. `page.nextOffset`'s
+digits are charged as they are today.
+
+A lone first row that fits only without its marker takes today's lone-row path: it is
+emitted alone when the rule allows, or refused with the typed failure. Every page still
+advances by at least one row.
+
+### 4.3 Catalog
 
 | Budget | Effect |
 |---|---|
 | Code-mode discovery: `DISCOVERY_BYTES` 19,101 (18,941 today) and `EXPLORE_DISCOVERY_BYTES` 1,344 (1,302 today) | **0**: descriptions and advertised envelopes are unchanged; `page` and rows stay bare objects |
 | #1744 §4 discovery budgets: `trellis_explore` ≤ 1,664, `default` ≤ 3,584 from the flip, `explore` ≤ 1,728 | **0** for the same reason |
 | Advertised Explore entry ≤ 3,072 (≤ 4,096 per #1744) | **0** |
-| Full Explore entry ≤ 12,288 (#1684); 11,396 at its last recorded measure, `toolVersion` 69 | **about +440**: the closed `ListStatus` definition (about 403 bytes with its description) and `list` on `ReferenceItem` (37). Estimated at 11,836, which leaves about 450. The build measures it; the description can shrink by about 100 bytes if needed |
-| Full catalog ≤ 507,904 headroom line under `CATALOG_BYTES` 524,288 (#1725); 255,640 at #1725 | **about +500**: each call list −358 (the page copy and its `required` entry) + 403 + 3 × 37 ≈ +156; references ≈ +200 (its paged row definitions each take `list`). Explore is not in the `all` set |
+| Full Explore entry ≤ 12,288 (#1684); **11,335 today**, measured by Prime on `tools/list` of the `820a3f17` binary, whose catalog code matches this base | **0**. Explore's full schema leaves native call rows and reference-view rows open (`{"type":"object"}`), and the one closed row type, the producer `ReferenceItem`, never carries a marker. The first draft's +440 came from marking `ReferenceItem` |
+| Full `all` catalog: entries total **267,173** bytes (legacy frame 267,218 with LF), under the 507,904-byte headroom line and `CATALOG_BYTES` 524,288 (#1725) | **about +280**. Each call list: −358 (the page copy and its `required` entry), +382 (a closed `ListStatus` definition with a one-line description), +2 × 37 (`list` on its full and compact row), so about +98. `trellis_references`: about −416, +315, +5 × 37, so about +84 |
 
 ## 5. Contract
 
@@ -315,7 +433,7 @@ The amendment is
 It amends:
 
 - #1740's mirror and its references section, which it supersedes;
-- #1674's and #1688's summaries, for the note;
+- #1674's and #1688's summaries, for the note and the marker;
 - #1584's closed output and rows, where rows gain `list` and `Page` loses `completeness`.
 
 Each section carries a pointer to it.
@@ -323,9 +441,8 @@ Each section carries a pointer to it.
 It needs **owner ratification**, not supervisor ratification. It does more than move
 existing fields:
 
-- it removes the public `page.completeness`, and with it the page copies of `truncated`,
-  `boundSites` and `unprovenSites`;
-- it changes the text of `note`;
+- it removes the public `page.completeness`;
+- it changes the text of `note` in every tool;
 - it adds a field to row DTOs.
 
 ## 6. Tests and `toolVersion`
@@ -336,43 +453,58 @@ existing fields:
 Tests, one per required behavior, at normal size:
 
 1. **Call lists**, compact and full, incoming and outgoing:
-   - `callers[0].list`, or `calls[0].list`, equals the summary's `status` and
-     `gapDocuments` and the page's `nextOffset`;
-   - no other row has `list`;
+   - `callers[0].list` or `calls[0].list` is `{scope:"nativeCalls", status, gapDocuments}`
+     from `data.completeness`;
+   - no other row, and no `references.items` row, has `list`;
    - `data.page` has no `completeness`;
-   - an empty last page has no marker;
-   - a page whose producer references are listed marks `references.items[0]`;
-   - a middle page and a pinned last page (#1700) carry the status the summary carries.
-2. **`trellis_references`**, in all three `groupBy` modes: each non-empty paged array's first
-   row carries the same marker, on every page of one basis.
-3. **Explore `callers` and `callees`**, in both detail modes:
-   - the marker sits in `rows[0].row`;
-   - `page` is `{offset, nextOffset, total}`;
-   - a page that starts in the producer reference segment marks that reference row;
-   - endpoint callers carry no marker;
-   - `meta.defaults` never holds `list`.
-4. **Explore `references` and observed users**: the first row of each view carries that
-   view's header values.
-5. **Projection acceptance.** On fixture answers, these projections keep a
-   `list.status`:
+   - an empty page has no marker;
+   - a `segment:"producer"` page has no marker.
+2. **A mixed stream** (an Explore call section):
+   - a page with native calls then producer references marks only the first native row;
+   - a page that starts in the reference segment has no marker;
+   - `referenceCoverage` is unchanged.
+3. **Explore references:**
+   - when `out` rows end mid-page and `in` rows follow, the first row of each view carries
+     its own header's values;
+   - distinct headers (`out` complete with 0 gaps, `in` partial with N) give distinct
+     markers;
+   - no marker carries a cursor while `page.nextOffset` is not null.
+4. **Observed users**: on a rules page that also holds other rows, only the first
+   `observed_user` row is marked.
+5. **`trellis_references`**, in all three `groupBy` modes:
+   - each non-empty paged array's first row carries the same marker on every page of one
+     basis;
+   - a page that crosses from `production` into `tests` marks both;
+   - package descriptors are not marked.
+6. **Projection acceptance.** On fixture answers, these projections keep a `list.status`:
    - `data.callers`;
    - `data.sections[0].rows`;
    - `sections[0].rows.map(x => x.row)`;
    - `.slice(0, 2)` of each.
-
-   A Node test in `tests/mcp-catalog-sdk.test.mjs`, or a Rust test that serializes those
-   paths, both work.
-6. **Notes**: no note ends with the fixed sentence, and `limits` is unchanged.
-7. **Payload**: for fixture `callers`, `callees` and `references` sections, the answer is no
-   larger than the same answer with the marker removed and the sentence restored. That is
-   the pre-#1740 shape.
-8. **Catalog**:
-   - the full schemas define the closed `ListStatus` and allow `list` on the listed row DTOs;
-   - `page` has no `completeness`;
-   - the full Explore entry is at most 12,288 bytes;
-   - the full catalog stays under the #1725 headroom;
-   - the discovery pins pass unchanged;
-   - `TOOL_VERSION` is 75.
+7. **Notes.** No note ends with the fixed sentence: the call lists, call graph,
+   `trellis_references` and every Explore header. `limits` is unchanged.
+8. **Byte bound:**
+   - a constant test serializes the largest markers (`gapDocuments` at 2⁵³ − 1, or 1 for
+     outgoing) and asserts each is below its header's sentence saving, as in §4.1;
+   - a pointwise fixture test, for callers, callees, a two-view references section,
+     observed users and a multi-section call, checks that the answer is smaller than the
+     same answer with the markers removed and the sentences restored;
+   - the same rows never cost more than today in call lists and Explore.
+9. **Fit and progress**, in each fitter named in §4.2:
+   - at a byte boundary where the marker decides whether a row fits, the page stops before
+     the overflowing row;
+   - paging from `nextOffset` reaches the end without repeating or skipping a row;
+   - a lone row that fits only without its marker takes today's lone-row path;
+   - `paged`'s single-row continuation check and grouped package descriptors include the
+     marker.
+10. **Catalog:**
+    - the full schemas define the closed `ListStatus` and allow `list` on the call and
+      references row definitions;
+    - `page` has no `completeness`;
+    - the full Explore entry is unchanged and at most 12,288 bytes;
+    - the full catalog stays under the #1725 headroom;
+    - the discovery pins pass unchanged;
+    - `TOOL_VERSION` is 75.
 
 The existing #1740 tests (`explore_callers_page_summary_names_the_next_offset`, the
 completeness tests in `src/mcp/projection/completeness_tests.rs` and the references page
@@ -380,12 +512,18 @@ tests) are rewritten to the marker. They pin a dropped invariant.
 
 ## 7. Owner questions
 
-1. **A or B** (§3.2). Under A, `page` is paging only and the first row carries the one
-   compact status. Under B, `page` also keeps a status. On this run, A shows the status in
-   23 of 74 projections and B in 30. Both stay under the pre-#1740 payload.
-2. **Remove #1740's `page.completeness`.** This removes public fields, including the page
-   copies of `truncated`, `boundSites` and `unprovenSites`. Under B, a smaller copy stays.
-3. **Drop the note's fixed limits sentence** in every tool and detail mode, keeping
-   `limits`.
+1. **A′, A or B** (§3.1). All three remove `page.completeness` and drop the sentence.
+   - **A′, recommended:** a scoped status and gap count on the first row; the cursor only in
+     `page`. 23 of 74 projections show the status. Every Explore call is smaller than its
+     pre-#1740 shape (§4.1).
+   - **A:** A′ plus a row cursor, defined as the enclosing stream's continuation. Same
+     visibility, plus a "more pages" signal in peeks. It adds a second cursor copy and is
+     not bounded per call.
+   - **B:** A′ plus `page.status`. 30 of 74. It adds a second status copy, and a callees
+     section can exceed its pre-#1740 size by up to 11 bytes unless something else goes.
+2. **Remove #1740's public `page.completeness`** from the call lists, `trellis_references`
+   and Explore sections.
+3. **Drop the note's fixed limits sentence** from every completeness note, including the
+   call graph's, keeping `limits`.
 
-The recommendation is A with 2 and 3. The design assumes nothing else that needs a ruling.
+The recommendation is A′ with 2 and 3. The design assumes nothing else that needs a ruling.

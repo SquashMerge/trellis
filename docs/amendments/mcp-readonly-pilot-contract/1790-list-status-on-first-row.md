@@ -14,7 +14,8 @@ full output schemas change.
 ## Why
 
 In the 2026-12-19 benchmark, code-mode agents kept #1740's `page.completeness` in 23 of 74
-projected calls, references and Explore results. Of the 51 results that lost it:
+projected results from the calls, references and Explore tools. Of the 51 results that lost
+it:
 
 - 11 kept the row array but not `page`;
 - 40 picked named row fields or aggregated them, which no placement survives.
@@ -25,36 +26,56 @@ counts.
 
 ## The marker
 
-A list with a completeness summary carries one compact marker on its first row:
+A list with a completeness summary carries one compact marker on the first row of that
+relation on the page:
 
 ```
-list:{status:"complete"|"partial", nextOffset:UInt|null, gapDocuments:UInt}
+native call rows:                  list:{scope:"nativeCalls", status:"complete"|"partial", gapDocuments:UInt}
+reference and observed-user rows:  list:{status:"complete"|"partial", gapDocuments:UInt}
 ```
 
-- **Values.** `status` and `gapDocuments` are the same fields of the list's summary, on every
-  page, in both detail modes and whatever `compact` is. `nextOffset` is the page's
-  `nextOffset`: it is not null exactly when rows of this list lie past the page. The marker
-  adds no evidence and never disagrees with its sources.
+- **Values.** `status` and `gapDocuments` are the same fields of the summary the marker
+  names, on every page, in both detail modes and whatever `compact` is. The marker adds no
+  evidence and never disagrees with its source.
+- **No cursor.** The marker claims nothing about rows past the page. `page.nextOffset` is
+  the only continuation, and it continues the page's whole stream, not any one array, view
+  or relation.
+- **Scope.**
+  - A call marker's `scope:"nativeCalls"` says its status is the native call relation's
+    (#1674). It does not cover producer-reference rows, which can share the array (#1684,
+    #1690).
+  - A producer-reference row never carries a marker.
+  - A reference marker's scope is its row's `view`. An observed-user or `trellis_references`
+    marker's scope is the one relation its rows belong to. These markers have no `scope`
+    field.
 - **Where:**
   - `trellis_incoming_calls`: `data.callers[0]`. `trellis_outgoing_calls`: `data.calls[0]`.
-    Both also mark `data.references.items[0]` when the page lists producer reference rows
-    (#1690). Each marker carries the answer's summary (`data.completeness`).
+    Both come from `data.completeness`. Neither marks `data.references.items`.
   - `trellis_references`: the first row of each non-empty paged array of the page (`modules`,
     `production`, `tests`, `unresolved`, `externalPackages`, or `groups` when grouped), from
     `data.completeness`.
   - Explore `callers` and `callees` sections whose `meta.native.incoming` or `outgoing` carries
-    `completeness`: `rows[0].row.list`, inside the first tagged row's `row` whatever its type,
-    including an appended reference row.
+    `completeness`: the first `incoming_call` or `outgoing_call` row of the page, inside its
+    `row`.
   - Explore `references` sections: the first row of each `view` on the page, from
     `meta.references.out.completeness` or `meta.references.in.completeness`.
   - Observed users: the first `observed_user` row of a page, from
     `meta.references.users.completeness`.
-- **Nowhere else.** No other row carries `list`. An empty row array carries none.
-  Compact `meta.defaults` (#1672) never holds it. These carry none:
+- **Nowhere else.** No other row carries `list`, and compact `meta.defaults` (#1672) never
+  holds it. These carry none:
+  - an empty array, or one with no row of the marked relation (for example, a page that
+    starts in the producer segment, or a `segment:"producer"` page);
   - call graphs;
   - an endpoint's structural callers;
   - every other section and tool.
-- **Size.** About 64 bytes of JSON per marker. It does not grow with the rows.
+- **Size and fit.**
+  - A call marker is at most 82 bytes of JSON, and at most 68 on outgoing calls, whose
+    `gapDocuments` is 0 or 1. Any other marker is at most 60. Each figure counts the key and
+    comma.
+  - Every fitter charges the marker to its row before choosing where the page ends. That
+    includes `trellis_references`' grouped package descriptors and its single-row
+    continuation check.
+  - The lone-row rules are unchanged.
 
 ## Page
 
@@ -72,7 +93,7 @@ again #1700's `{offset, nextOffset, nextCall?}`, the architecture page
 ## Notes
 
 The `note` of the #1674 and #1688 summaries no longer ends with the fixed sentence that
-names the limits:
+names the limits. That covers every tool, the call graph included:
 
 - "Not seen by a name match: …" for callers;
 - "Not seen: …" for callees;
@@ -86,8 +107,22 @@ detail modes.
 - Every other summary field, and where each summary sits.
 - Labels and warnings, including `coverageIncomplete`.
 - `referenceCoverage` (#1684), which describes a different relation.
-- Paging order and semantics, the call graph, bounds, tool descriptions and the advertised
-  envelopes.
+- Paging order and semantics, bounds, tool descriptions and the advertised envelopes.
+- The call graph, apart from its shorter note.
+
+## Payload
+
+Against the same answer before #1740, each completeness header saves its note's fixed
+sentence and carries at most one marker on the page:
+
+| Header | Saved | Largest marker |
+|---|---:|---:|
+| Native callers | 117 bytes | 82 |
+| Native callees | 77 bytes | 68 |
+| Reference views and users | 69 bytes | 60 |
+
+So every Explore call that carries completeness is smaller than it was before #1740, whatever
+its counts.
 
 ## Catalog
 
@@ -96,10 +131,11 @@ The full output schemas change:
 - They add a closed `ListStatus` definition.
 - They add an optional `list` property, referring to `ListStatus`, on:
   - `IncomingCaller`, `CompactIncomingCaller`, `CallItem` and `CompactCallItem`;
-  - `ReferenceItem`;
   - the paged row definitions of `trellis_references`.
+
+  `ReferenceItem` is unchanged.
 - They remove `completeness` from the call lists' and `trellis_references`' `data.page`.
 
-Explore's full schema gains `ListStatus` through `ReferenceItem`. Its other rows are open
-objects. The full Explore entry stays within 12,288 bytes (#1684), and the full catalog stays
-within #1725's headroom.
+Explore's full schema is unchanged: the rows that carry a marker are open objects in it. The
+full Explore entry stays at 11,335 of 12,288 bytes (#1684). The full catalog grows by about
+280 bytes, within #1725's headroom.
