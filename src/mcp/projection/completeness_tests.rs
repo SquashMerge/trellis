@@ -2014,9 +2014,10 @@ fn literal_inert_and_qualified_macros_leave_unrelated_calls_complete() {
             "pub fn caller() {\n    let _ = tracing::info_span!(\"piece.inc\");\n}\n",
             None,
         ),
-        // P8, C2.
+        // P8, C2. A `macro_use` word in a macro's tokens still counts (N13), so the
+        // identifier stays outside `json!`.
         (
-            "pub struct Flags { pub macro_use: bool }\npub fn caller(flags: &Flags) -> serde_json::Value {\n    let macro_use = flags.macro_use;\n    serde_json::json!([\"piece.inc\", macro_use])\n}\n",
+            "pub struct Flags { pub macro_use: bool }\npub fn caller(flags: &Flags) -> serde_json::Value {\n    let macro_use = flags.macro_use;\n    let _ = macro_use;\n    serde_json::json!([\"piece.inc\"])\n}\n",
             None,
         ),
         // P9, C1.
