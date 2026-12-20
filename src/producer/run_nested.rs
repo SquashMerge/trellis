@@ -51,8 +51,8 @@ impl NestedOutput {
                 bytes: self.head.clone(),
                 alone: self.part.alone,
                 owned: self.part.owned.clone(),
-                // Each dropped document's paired entry goes with it (#1690 B1a), and what the
-                // entries held of the run's expansion budget is given back by the run.
+                // Each dropped document's paired entry goes with it (#1690 B1a), and the run
+                // returns the live memory the entries held (B2).
                 expansions: Vec::new(),
                 charge: crate::expansions::Budget::default(),
             },

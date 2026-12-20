@@ -1904,8 +1904,10 @@ impl Run<'_> {
             Refused::Import => "import_refused",
             _ => "batch_refused",
         };
-        // The dropped entries no longer hold any of the run's expansion budget (#1690 B2).
-        self.expansions.refund(nested.part.charge);
+        // The dropped entries no longer hold live memory, which goes back to the run's
+        // expansion budget (#1690 B2). Their bytes and records stay charged: they bound work
+        // already done on input read and validated, and the retry admits no new nested input.
+        self.expansions.release(nested.part.charge);
         produced.nested = Some(nested.without_documents(&format!("{label} ({class})")));
         // The refused request is terminal: it is retired before anything else, so a retry that
         // fails, or a second submission that is rejected, ends the run with its own terminal

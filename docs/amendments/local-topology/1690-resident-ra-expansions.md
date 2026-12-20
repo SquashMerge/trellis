@@ -91,7 +91,9 @@ routing and the activation (B1, B1a, B2 and D5) land with slice 3, as
   batch writer reserves its decode of the root's entries and its output, measured first and
   written once, before it makes them. A refused part charges nothing. A root sidecar over what
   is left fails the resident use, which falls back once; a nested part over it fails its root,
-  as a part over the artifact bound does. Staged admission keeps its own
+  as a part over the artifact bound does. When the omission retry drops the nested roots'
+  entries, their live memory is returned; their bytes and records stay charged, as work done
+  on input already read, and the retry admits no new nested input. Staged admission keeps its own
   budget of the same bounds over the batch's sidecar and the delta base's re-decoded entries.
 - **Provenance (B1a).** Only a validated handoff makes the root's entries `resident`: the run
   carries the sidecar it validated to batch writing. Nothing on disk does, so a root that ran

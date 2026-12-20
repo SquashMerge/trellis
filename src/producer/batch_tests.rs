@@ -414,9 +414,10 @@ mod with_store {
         assert_eq!(sources, ["resident", "resident"]);
     }
 
-    /// The omission retry (#1636) drops the nested roots' entries; the run gives back what they
-    /// held of its expansion budget before writing again (#1690 B2), so a root-only sidecar
-    /// that fits by itself is written even when it did not fit beside them.
+    /// The omission retry (#1636) drops the nested roots' entries; the run returns the live
+    /// memory they held before writing again (#1690 B2), while their bytes and records stay
+    /// charged, so a root-only sidecar that fits by itself is written even when it did not fit
+    /// beside them.
     #[test]
     fn the_omission_retry_writes_a_root_only_sidecar_with_the_dropped_entries_given_back() {
         let world = world(&js(&["a", "b"]));
@@ -450,8 +451,11 @@ mod with_store {
             format!("{stale:#}").contains("limit_exceeded: extension memory"),
             "{stale:#}"
         );
-        left.refund(nested_charge);
-        left.refund(nested_charge);
+        let before = left;
+        left.release(nested_charge);
+        left.release(nested_charge);
+        assert_eq!((left.bytes, left.rows), (before.bytes, before.rows));
+        assert_eq!(left.memory, before.memory + 2 * nested_charge.memory);
         let (_, descriptor) = write_with_handoff(&world, &artifact, &validated, left).unwrap();
         assert!(descriptor.extensions.is_some());
     }

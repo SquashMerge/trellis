@@ -417,8 +417,8 @@ pub struct NestedPart {
     /// session's (`resident`) or a cache hit's that stored one (`cache`), in checkout paths. A
     /// root's documents without an entry are `bare`.
     pub expansions: Vec<crate::expansions::Entry>,
-    /// What those entries hold of the run's expansion budget (#1690 B2): given back when they
-    /// are dropped.
+    /// What those entries hold of the run's expansion budget (#1690 B2). When they are dropped
+    /// their live memory is returned; their bytes and records stay charged.
     pub charge: crate::expansions::Budget,
 }
 
