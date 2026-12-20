@@ -1,11 +1,11 @@
 # Design note: completeness that survives projection (#1790)
 
-**Status:** Proposed, revised after Prime's design review of the first draft (HOLD at
-`e66c3d91`). The contract text is the proposed
-[amendment](../amendments/mcp-readonly-pilot-contract/1790-list-status-on-first-row.md), for
-owner ratification: it removes #1740's `page.completeness` and changes the text of the
-completeness `note`. [Owner questions](#7-owner-questions) lists what needs a ruling. No code
-changes until the design clears review.
+**Status:** Decided. On 2026-12-20 the owner chose A′ as specified here (at c0c44fe9), with
+both removals. The design was revised after Prime's design review of the first draft (HOLD
+at `e66c3d91`). The contract text is the ratified
+[amendment](../amendments/mcp-readonly-pilot-contract/1790-list-status-on-first-row.md). It
+removes #1740's `page.completeness` and changes the text of the completeness `note`.
+[Owner questions](#7-owner-questions) records what the owner ruled on.
 
 **What changed after the review:**
 
@@ -465,8 +465,8 @@ existing fields:
 
 ## 6. Tests and `toolVersion`
 
-**`toolVersion` 75.** It is the next free value after the provisional 73 (#1775) and 74
-(#1788); main is at 72. The supervisor confirms the batch value.
+**`toolVersion` 74**, provisional: #1788 did not bump it, and the supervisor assigns the
+final value at merge.
 
 Tests, one per required behavior, at normal size:
 
@@ -528,7 +528,7 @@ Tests, one per required behavior, at normal size:
     - the full Explore entry is unchanged and at most 12,288 bytes;
     - the full catalog stays under the #1725 headroom;
     - the discovery pins pass unchanged;
-    - `TOOL_VERSION` is 75.
+    - `TOOL_VERSION` is 74.
 
 The existing #1740 tests (`explore_callers_page_summary_names_the_next_offset`, the
 completeness tests in `src/mcp/projection/completeness_tests.rs` and the references page

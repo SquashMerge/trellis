@@ -175,7 +175,7 @@ async fn explore_reference_only_sections_keep_page_local_proof_in_both_modes() {
             let references = rows(page, "references");
             assert_eq!(references.len(), 1, "{page}");
             assert_eq!(
-                crate::page_completeness::section_cursor(page),
+                crate::list_status::section_cursor(page),
                 json!({"offset":0,"total":1,"nextOffset":null})
             );
             assert_eq!(page["meta"]["referenceCoverage"]["gapDocuments"], 0);
@@ -449,7 +449,7 @@ pub fn target() {}
                 json!({"offset":0,"nextOffset":null,"total":1}),
                 "{detail}"
             );
-            crate::page_completeness::section_cursor(section(&endpoint, "callees"));
+            crate::list_status::section_cursor(section(&endpoint, "callees"));
             let http = sites[0]["site"]["caller"]["stableLookupKey"].clone();
             assert_eq!(http, "web/app.js::load");
             if let Some(prior) = &baseline {

@@ -3,11 +3,11 @@
 - **Issue:** [#1790](https://github.com/SquashMerge/trellis/issues/1790)
 - **Owner ruling:** the owner filed [#1790](https://github.com/SquashMerge/trellis/issues/1790) on 2026-12-19, after that day's benchmark. It asks for completeness where code-mode projections keep it, in one place in Explore, without making Explore's per-call payload larger than it was before #1740. On 2026-12-20 the supervisor, who wrote that acceptance line, clarified that it compares a fixed retained payload (see [Payload](#payload)). The removals below await the owner's ruling. See the [design note](../../design/1790-completeness-survives-projection.md#7-owner-questions)
 - **Date:** 2026-12-19
-- **Ratification:** proposed, for owner ratification. It removes public fields (#1740's `page.completeness`), changes the text of the #1674 and #1688 `note`, and adds a field to row DTOs
+- **Ratification:** Ratified by the owner on 2026-12-20. The owner chose A′ as specified in the design note at c0c44fe9, with both removals: #1740's public `page.completeness`, and the fixed limits sentence in every completeness note, the call graph's included. The design was approved on [PR #1796](https://github.com/SquashMerge/trellis/pull/1796)
 - **Amends:** [#1740 the mirror](1740-page-completeness.md#the-mirror), [#1740 references](1740-page-completeness.md#references), [#1674 the summary](1674-answer-completeness.md#the-summary), [#1688 the summary](1688-reference-completeness.md#the-summary), [#1584 closed output and rows](1584-explore.md#closed-output-and-rows)
 
-`toolVersion` is **75**, the next free value after the provisional 73 (#1775) and 74 (#1788).
-Main is at 72. The supervisor assigns the merge batch's value. Tool descriptions and the
+`toolVersion` is **74** (previously 72), provisional. #1788 did not bump it, and the
+supervisor assigns the final value at merge. Tool descriptions and the
 default advertised envelopes are unchanged, so code-mode discovery is the same size. The
 full output schemas change.
 

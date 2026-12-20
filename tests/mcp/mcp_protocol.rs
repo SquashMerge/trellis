@@ -7843,7 +7843,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 72,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 74,
             "{reply}"
         );
     }
@@ -21515,9 +21515,8 @@ async fn call_graph_oversized_answer_is_byte_reduced_and_valid() {
             let sites = if unproven == 1 { "site" } else { "sites" };
             format!("{unproven} unproven {sites}; {bound_note}")
         };
-        candidate["data"]["completeness"]["note"] = json!(format!(
-            "{note}. Not seen: dynamic dispatch targets, implicit calls, procedural macro output."
-        ));
+        // #1790: the note no longer repeats the limits.
+        candidate["data"]["completeness"]["note"] = json!(format!("{note}."));
         if count == k {
             assert_eq!(
                 candidate["data"]["completeness"],

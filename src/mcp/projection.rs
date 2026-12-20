@@ -1708,6 +1708,17 @@ pub fn outgoing_page(
     Ok(Some(build(count, &shown, compact, emitted)?))
 }
 
+/// #1790: a standalone call list's first native call carries `list`, the answer's status
+/// scoped to its native calls. Producer reference rows (`data.references`) carry none.
+fn mark_native_calls(data: &mut Value, field: &str) {
+    if let Some(marker) =
+        completeness::list_marker(&data["completeness"], Some(completeness::NATIVE_CALLS))
+        && let Some(rows) = data[field].as_array_mut()
+    {
+        completeness::mark_first(rows.iter_mut(), |_| true, &marker);
+    }
+}
+
 /// Uncapped shared DTO builder. The standalone fitter and retained-facts projection
 /// both use this implementation; it performs no admission, IO or timing.
 fn project_outgoing(
@@ -1902,11 +1913,9 @@ fn project_outgoing(
         data["externalOmitted"] = json!(omitted);
     }
     // #1700: a standalone page and the offset that continues it, null on the last page.
-    if let Some(mut page) = paging.page("trellis_outgoing_calls", next, result.owner.selected.pin) {
-        // #1740: the page repeats the answer's completeness, for projections that keep it.
-        if let Some(summary) = completeness::page_summary(&data["completeness"]) {
-            page["completeness"] = summary;
-        }
+    let standalone = paging.page("trellis_outgoing_calls", next, result.owner.selected.pin);
+    let marked = standalone.is_some();
+    if let Some(page) = standalone {
         data["page"] = page;
         if compacted {
             slim_calls(&mut data, "calls", None)?;
@@ -1914,6 +1923,12 @@ fn project_outgoing(
     }
     if compacted {
         compact_data(&mut data, "calls");
+    }
+    // #1790: the first native call carries the answer's status, after compaction so that
+    // `defaults` never holds it; the fitter measures the marked page. An Explore section's
+    // rows are marked by the section.
+    if marked {
+        mark_native_calls(&mut data, "calls");
     }
     Ok(native::NativeProjection {
         data,
@@ -2758,11 +2773,9 @@ fn project_incoming(
         data["pointsElsewhereOmitted"] = json!(result.points_elsewhere_omitted);
     }
     // #1700: a standalone page and the offset that continues it, null on the last page.
-    if let Some(mut page) = paging.page("trellis_incoming_calls", next, owner.pin) {
-        // #1740: the page repeats the answer's completeness, for projections that keep it.
-        if let Some(summary) = completeness::page_summary(&data["completeness"]) {
-            page["completeness"] = summary;
-        }
+    let standalone = paging.page("trellis_incoming_calls", next, owner.pin);
+    let marked = standalone.is_some();
+    if let Some(page) = standalone {
         data["page"] = page;
         if compact && let Paging::Standalone { caller_keys, .. } = paging {
             slim_calls(&mut data, "callers", caller_keys)?;
@@ -2783,6 +2796,10 @@ fn project_incoming(
                 .map(|(_, status)| status)
                 .collect(),
         );
+    }
+    // #1790: as for outgoing calls, after compaction.
+    if marked {
+        mark_native_calls(&mut data, "callers");
     }
     Ok(native::NativeProjection {
         data,

@@ -1934,3 +1934,46 @@ fn include_lookups_are_bounded_found_or_not() {
         "{page}"
     );
 }
+
+/// #1790: the fixed sentence each note no longer ends with pays for its header's marker,
+/// whatever the counts: a marker at the `UInt` maximum (and outgoing calls' 0 or 1 gap
+/// document) is smaller than the sentence it replaces, so a response with the same retained
+/// rows is smaller than its pre-#1740 shape. Each saving is the old `". sentence"` less the
+/// new `"."`.
+#[test]
+fn list_markers_are_smaller_than_the_sentences_they_replace() {
+    const CALLERS: &str = "Not seen by a name match: aliases, function values, re-exports, dynamic dispatch, implicit calls, procedural macros.";
+    const CALLEES: &str =
+        "Not seen: dynamic dispatch targets, implicit calls, procedural macro output.";
+    const REFERENCES: &str = "Structural conventions are not compiler resolution; see limitations.";
+    let saving = |sentence: &str| format!("x. {sentence}").len() - "x.".len();
+    let max = (1_u64 << 53) - 1;
+    let wire = |gaps: u64, scope: Option<&str>| {
+        let mut row = json!({"path":"a.rs"});
+        let bare = serde_json::to_vec(&row).unwrap().len();
+        let summary = json!({"status":"partial","gapDocuments":gaps});
+        row["list"] = completeness::list_marker(&summary, scope).unwrap();
+        let complete = json!({"status":"complete","gapDocuments":0});
+        let mut done = json!({"path":"a.rs"});
+        done["list"] = completeness::list_marker(&complete, scope).unwrap();
+        (serde_json::to_vec(&row).unwrap().len() - bare)
+            .max(serde_json::to_vec(&done).unwrap().len() - bare)
+    };
+    let calls = Some(completeness::NATIVE_CALLS);
+    for (marker, sentence, bytes) in [
+        (wire(max, calls), CALLERS, 82),
+        (wire(1, calls), CALLEES, 68),
+        (wire(max, None), REFERENCES, 60),
+    ] {
+        assert_eq!(marker, bytes, "{sentence}");
+        assert!(
+            marker < saving(sentence),
+            "{marker} >= {}",
+            saving(sentence)
+        );
+    }
+    assert_eq!(
+        [saving(CALLERS), saving(CALLEES), saving(REFERENCES)],
+        [117, 77, 69]
+    );
+}

@@ -130,15 +130,10 @@ impl Sites<'_> {
 
     /// The closed `completeness` object, a few hundred bytes whatever the answer's size.
     pub fn value(&self) -> Value {
-        let (limits, unseen): (&[&str], &str) = match self.relation {
-            Relation::Callers => (
-                &CALLER_LIMITS,
-                "Not seen by a name match: aliases, function values, re-exports, dynamic dispatch, implicit calls, procedural macros.",
-            ),
-            Relation::Callees => (
-                &CALLEE_LIMITS,
-                "Not seen: dynamic dispatch targets, implicit calls, procedural macro output.",
-            ),
+        // #1790: `limits` names what a name match cannot see; the note no longer repeats it.
+        let limits: &[&str] = match self.relation {
+            Relation::Callers => &CALLER_LIMITS,
+            Relation::Callees => &CALLEE_LIMITS,
         };
         let sites = |n: u64| if n == 1 { "site" } else { "sites" };
         let mut clauses = Vec::new();
@@ -228,7 +223,7 @@ impl Sites<'_> {
                 .map(|place| json!({"path":place.path,"line":place.line}))
                 .collect::<Vec<_>>(),
             "limits":limits,
-            "note":format!("{note}. {unseen}"),
+            "note":format!("{note}."),
         });
         if let Some(graph) = &self.graph {
             value["unproven"] = graph
@@ -254,30 +249,57 @@ impl Sites<'_> {
     }
 }
 
-/// #1740: the fields of an answer's `completeness` that its `page` repeats.
-pub const PAGE_FIELDS: [&str; 5] = [
-    "status",
-    "truncated",
-    "boundSites",
-    "unprovenSites",
-    "gapDocuments",
-];
+/// #1790: the `scope` of a native call list's marker. Its status is the native call
+/// relation's; producer-reference rows, which can share the array, carry no marker.
+pub const NATIVE_CALLS: &str = "nativeCalls";
 
-/// #1740: the compact copy of an answer's `completeness` that its `page` carries, so that a
-/// code-mode projection keeping `page` keeps it: the status, the cut and the counts, without
-/// the gaps, limits or note. `gapDocuments > 0` is exactly when `coverageIncomplete` is warned.
-/// `None` when the answer has no completeness.
-pub fn page_summary(completeness: &Value) -> Option<Value> {
+/// #1790: the compact status a list carries on its first row, so a code-mode projection
+/// that keeps rows and drops the rest still tells a complete answer from a partial one: the
+/// summary's `status` and `gapDocuments`, and a call list's `scope`. It names no cursor:
+/// `page.nextOffset` alone continues the page's stream. `None` when there is no summary.
+pub fn list_marker(completeness: &Value, scope: Option<&str>) -> Option<Value> {
     let completeness = completeness.as_object()?;
-    Some(Value::Object(
-        PAGE_FIELDS
-            .iter()
-            .filter_map(|field| {
-                let value = completeness.get(*field)?;
-                Some(((*field).to_owned(), value.clone()))
-            })
-            .collect(),
-    ))
+    let mut marker = serde_json::Map::new();
+    if let Some(scope) = scope {
+        marker.insert("scope".into(), json!(scope));
+    }
+    marker.insert("status".into(), completeness.get("status")?.clone());
+    marker.insert(
+        "gapDocuments".into(),
+        completeness.get("gapDocuments")?.clone(),
+    );
+    Some(Value::Object(marker))
+}
+
+/// #1790: the closed schema of [`list_marker`]; `scope` is present exactly for call lists.
+pub fn list_marker_schema(scope: Option<&str>) -> Value {
+    let mut properties = serde_json::Map::new();
+    let mut required = Vec::new();
+    if let Some(scope) = scope {
+        properties.insert("scope".into(), json!({"const":scope}));
+        required.push("scope");
+    }
+    properties.insert("status".into(), json!({"enum":["complete","partial"]}));
+    properties.insert("gapDocuments".into(), json!({"$ref":"#/$defs/UInt"}));
+    required.extend(["status", "gapDocuments"]);
+    let description = if scope.is_some() {
+        "Only on a page's first native call row: the native call relation's status and gap documents, as in data.completeness. Producer references are not covered."
+    } else {
+        "Only on the first row of each non-empty paged array: the answer's status and gap documents, as in data.completeness."
+    };
+    json!({"type":"object","additionalProperties":false,"properties":properties,
+        "required":required,"description":description})
+}
+
+/// #1790: put `marker` on the first of `rows` that `marks` accepts, as `list`.
+pub fn mark_first<'a>(
+    rows: impl IntoIterator<Item = &'a mut Value>,
+    marks: impl Fn(&Value) -> bool,
+    marker: &Value,
+) {
+    if let Some(row) = rows.into_iter().find(|row| marks(row)) {
+        row["list"] = marker.clone();
+    }
 }
 
 /// `coverageIncomplete`, scoped to the documents whose unmeasured source could hold `what`.
