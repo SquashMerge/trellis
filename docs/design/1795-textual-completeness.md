@@ -1197,6 +1197,15 @@ The owner's question 10 ruling decides the benchmark corpus.
 - **The two `..` test documents.** Their direct `include!("../build/….rs")` targets are
   captured and searched, so with #1802's direct leading `..` they are followed. Their text
   spells none of the five targets.
+  - **The catch.** Both includes are in item position. Once #1788 lands, its C3 makes each
+    document binding-open because of its own include, so the include itself isn't proved, and
+    its literal is kept as code.
+  - **What that needs.** The same C3 carve-out as the `OUT_DIR` shape: an item-level direct
+    include doesn't count against its own identity. That is not yet designed for followed
+    includes, whose text can bind names for the rest of the document (#1788 N21). It goes with
+    #1795's build and its review.
+  - **Without it,** after #1788 these two documents are `include` blockers, and the corpus's
+    calls answers stay `partial`.
 - **`build.rs`.** Its includes are followed.
 - **The rest of the floor** is user or unlisted macros whose literals don't spell the target,
   so it is `macroText`.
@@ -1214,7 +1223,8 @@ candidate.
   0.21M. The follow-up in the five answers' windows was about 0.58M, part of it greps that
   found rows the agent hadn't fetched yet.
 - **What it rests on:** #1790's marker, so agents see the status; #1802 landing first, for
-  the direct leading `..`; and, after #1788, the C3 carve-out.
+  the direct leading `..`; and, after #1788, the C3 carve-out for both the `OUT_DIR` shape and
+  the followed item-level includes.
 
 **This repository today** also has the fixture whose macro emits `mod inner;` (#1788 C4,
 signal 7). That is `include` and blocks, so every incoming-calls answer whose scope searches
