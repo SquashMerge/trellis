@@ -601,6 +601,14 @@ class CiVerifyConfig(unittest.TestCase):
         self.assertEqual(sorted(listed), sorted(f"{j} ({o})" for j in jobs for o in oses))
         self.assertEqual(sorted(listed), sorted(REQUIRED))
 
+    def test_only_the_tests_lane_takes_the_rust_lib_class(self):
+        # On the self-hosted runner every lane takes the medium lease; only the
+        # tests lane's Rust lib builds are exclusive with each other (#1803).
+        workflow = (ROOT / ".github" / "workflows" / "rust.yml").read_text()
+        self.assertEqual(re.findall(r"^\s*MIMIR_HEAVY_TIER: (.*)$", workflow, re.M), ["medium"])
+        self.assertEqual(re.findall(r"^\s*MIMIR_HEAVY_EXCLUSIVE_CLASS: (.*)$", workflow, re.M),
+                         ["${{ matrix.job == 'tests' && 'rust-lib' || '' }}"])
+
     def test_factory_config_runs_this_script_within_its_timeout(self):
         config = json.loads((ROOT / ".factory.json").read_text())
         self.assertEqual(config["verify"], "sh tools/ci-verify.sh")

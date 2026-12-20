@@ -227,9 +227,11 @@ jobs:
           TRELLIS_BROWSER_SYSTEM_DEPS: ${{ runner.os == 'Linux' && '1' || '' }}
           MIMIR_HEAVY_LOCK_FILE: ${{ runner.environment == 'self-hosted' && '/Users/Shared/mimir-heavy-locks/heavy.lock' || '' }}
           MIMIR_HEAVY_TIER: medium
-          # Medium jobs in the rust-lib class never share the main slots, so this
-          # Rust build doesn't overlap another big one and make the host swap (#1774).
-          MIMIR_HEAVY_EXCLUSIVE_CLASS: rust-lib
+          # Medium jobs in the rust-lib class never share the main slots, so the
+          # tests lane's --lib and integration builds don't overlap another such
+          # build and make the host swap (#1774). Lint, check and other non-lib
+          # runs stay untagged; an empty class is no class.
+          MIMIR_HEAVY_EXCLUSIVE_CLASS: ${{ matrix.job == 'tests' && 'rust-lib' || '' }}
           MIMIR_HEAVY_LOCK_TIMEOUT: 14400
           MIMIR_HEAVY_LABEL: "gh:${{ github.repository }} ${{ github.job }}/${{ matrix.job }} #${{ github.run_number }}"
           RUSTC_WRAPPER: ${{ runner.environment == 'self-hosted' && 'sccache' || '' }}
