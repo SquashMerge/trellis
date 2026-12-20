@@ -2034,6 +2034,7 @@ impl EvidenceResponse {
              LEFT JOIN semantic_payloads p ON p.payload_id=c.payload_id AND p.version_id=v.id
              LEFT JOIN semantic_reference_regions proof ON proof.payload_id=p.payload_id
                 AND proof.start_byte=g.start_byte AND proof.end_byte=g.end_byte
+                AND m.language<>'rust'
                 AND NOT EXISTS (
                     SELECT 1 FROM semantic_projection_origins o
                     WHERE o.revision_id=c.revision_id AND o.producer_id=c.producer_id
@@ -2082,7 +2083,9 @@ impl EvidenceResponse {
                 tick()?;
                 // The published region row is the settlement seal, including Covered input,
                 // scope, exclusions and authenticated inheritance. A tuple's state alone is
-                // not a seal, and only that exact native gap is discharged by it.
+                // not a seal, and only that exact native gap is discharged by it. A Rust
+                // seal discharges nothing (#1793): its settlement has no inventory of the
+                // uses the producer never emitted, so the query never matches one.
                 if recorded
                     && probes.is_some()
                     && !row.get::<_, bool>(11)?
@@ -2162,6 +2165,7 @@ impl EvidenceResponse {
              LEFT JOIN semantic_payloads p ON p.payload_id=c.payload_id AND p.version_id=v.id
              LEFT JOIN semantic_reference_regions proof ON proof.payload_id=p.payload_id
                 AND proof.start_byte=g.start_byte AND proof.end_byte=g.end_byte
+                AND m.language<>'rust'
                 AND NOT EXISTS (
                     SELECT 1 FROM semantic_projection_origins o
                     WHERE o.revision_id=c.revision_id AND o.producer_id=c.producer_id
@@ -2197,7 +2201,8 @@ impl EvidenceResponse {
                     break;
                 }
                 check()?;
-                // Only the exact native gap a published region proves is discharged (#1684).
+                // Only the exact native gap a published region proves is discharged (#1684),
+                // and never a Rust one (#1793): the query never matches a Rust seal.
                 if recorded
                     && first_gap.is_none()
                     && !row.get::<_, bool>(9)?
@@ -3109,6 +3114,162 @@ mod tests {
         );
     }
 
+    /// #1793: a Rust gap's region seal earns no reference credit, however it was stored.
+    /// rust-analyzer emits nothing for the implicit capture in `format_args!("{Present}")`,
+    /// so settlement seals a literal that still holds a reference. It emits nothing for the
+    /// unresolved `Present` in `keep!(Present)` either; in this capture the invocation's
+    /// unrecovered `keep` name blocks that seal, so the test stores one, as a settlement
+    /// that recovered the name would. Both regions stay uncovered for both reference reads,
+    /// at a later revision that inherits the seals too, and the row recovered from
+    /// `keep!(crate::provider::Present)` is still returned.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn rust_gap_seals_earn_no_reference_credit() {
+        use crate::{
+            graph_query::GraphDirection::{Callees, Callers},
+            native_records::Range,
+            store::mcp_read::{
+                McpReferenceScope,
+                producer_reference_tests::{ReferenceFixture, UNEMITTED_TEXT},
+            },
+        };
+        const UNRESOLVED: &str = "keep!(Present)";
+        const CAPTURE: &str = "\"{Present}\"";
+        let fixture = ReferenceFixture::unemitted();
+        let span = |needle: &str| {
+            let start = UNEMITTED_TEXT.find(needle).unwrap();
+            Range {
+                start,
+                end: start + needle.len(),
+            }
+        };
+        let sealed = |pin, needle| {
+            fixture
+                .store
+                .producer_reference_evidence_for_tests(pin, "rust-analyzer")
+                .unwrap()
+                .regions
+                .iter()
+                .any(|region| region.range == span(needle))
+        };
+        let uncovered = |pin, label: &str| {
+            for needle in [UNRESOLVED, CAPTURE] {
+                let range = span(needle);
+                let within = fixture
+                    .relation(
+                        pin,
+                        Callees,
+                        &[&fixture.module],
+                        &McpReferenceScope {
+                            range: Some(&range),
+                            ..Default::default()
+                        },
+                    )
+                    .unmeasured;
+                assert_eq!(within.documents, 1, "{label}: {needle}");
+                let line = UNEMITTED_TEXT[..range.start].lines().count();
+                assert_eq!(
+                    within.samples,
+                    [UnmeasuredPlace {
+                        path: "src/lib.rs".into(),
+                        line: u64::try_from(line).unwrap()
+                    }],
+                    "{label}: {needle}"
+                );
+            }
+            // The admitted row stays visible while its document still counts.
+            let incoming = fixture.relation(
+                pin,
+                Callers,
+                &[&fixture.target],
+                &McpReferenceScope::default(),
+            );
+            assert_eq!(incoming.unmeasured.documents, 1, "{label}");
+            let [row] = incoming.groups[0].as_slice() else {
+                panic!(
+                    "{label}: expected the one emitted reference: {:?}",
+                    incoming.groups
+                );
+            };
+            let qualified = span("keep!(crate::provider::Present)");
+            assert_eq!(
+                &UNEMITTED_TEXT[row.fact.range.start..row.fact.range.end],
+                "Present",
+                "{label}"
+            );
+            assert!(
+                qualified.start <= row.fact.range.start && row.fact.range.end <= qualified.end,
+                "{label}"
+            );
+            let gaps = fixture
+                .store
+                .evidence_response()
+                .unwrap()
+                .architecture_reference_gaps(
+                    pin,
+                    &[(*fixture.target.document).clone()],
+                    &mut || Ok(()),
+                )
+                .unwrap();
+            assert_eq!(gaps.documents, 1, "{label}");
+            assert_eq!(
+                gaps.causes,
+                BTreeMap::from([("opaqueMacros", 1)]),
+                "{label}"
+            );
+        };
+
+        assert!(sealed(fixture.pin, CAPTURE), "settlement seals the literal");
+        assert!(
+            !sealed(fixture.pin, UNRESOLVED),
+            "the `keep` name blocks it"
+        );
+        uncovered(fixture.pin, "published");
+        // The read, not the publication, withholds the credit, so a seal a later revision
+        // inherits, or one stored before #1793, discharges nothing either.
+        let advanced = fixture.advance();
+        assert!(
+            sealed(advanced, CAPTURE),
+            "the later revision inherits the seal"
+        );
+        uncovered(advanced, "inherited");
+        let (unresolved, capture) = (span(UNRESOLVED), span(CAPTURE));
+        fixture.edit(&format!(
+            "INSERT INTO semantic_reference_regions
+             SELECT payload_id,{0},{1},json_set(body,'$.range.start',{0},'$.range.end',{1})
+             FROM semantic_reference_regions WHERE start_byte={2} AND end_byte={3}",
+            unresolved.start, unresolved.end, capture.start, capture.end,
+        ));
+        assert!(sealed(fixture.pin, UNRESOLVED) && sealed(advanced, UNRESOLVED));
+        uncovered(fixture.pin, "stored");
+        uncovered(advanced, "stored and inherited");
+
+        // The withdrawal is Rust's alone: relabelled as another language, the same document's
+        // seals still discharge their regions.
+        fixture.edit(
+            "UPDATE revision_documents SET language='python' WHERE path='src/lib.rs';
+             UPDATE semantic_coverage SET language='python' WHERE path='src/lib.rs';
+             UPDATE semantic_producer_languages SET language='python' WHERE language='rust';",
+        );
+        let mut module = fixture.module.clone();
+        module.document = std::sync::Arc::new(crate::native_records::DocumentKey {
+            language: "python".into(),
+            ..(*module.document).clone()
+        });
+        for range in [unresolved, capture] {
+            let within = fixture.relation(
+                fixture.pin,
+                Callees,
+                &[&module],
+                &McpReferenceScope {
+                    range: Some(&range),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(within.unmeasured.documents, 0, "{range:?}");
+        }
+    }
+
     #[cfg(feature = "test-support")]
     #[test]
     fn reference_coverage_uses_the_same_selected_regions_for_single_and_grouped_probes() {
@@ -3126,8 +3287,10 @@ mod tests {
             .store
             .producer_reference_evidence_for_tests(fixture.pin, "rust-analyzer")
             .unwrap();
+        // Settlement still seals the zero-use macro definition region, but a Rust seal earns
+        // no reference credit (#1793): the selected pin counts what the native one does.
         let [covered] = published.regions.as_slice() else {
-            panic!("expected only the zero-use macro definition region to be covered");
+            panic!("expected only the zero-use macro definition region to be sealed");
         };
         let within = |pin, range| {
             fixture
@@ -3156,8 +3319,8 @@ mod tests {
             counts(fixture.native_pin, Callers, &[&absent, &expr]),
             before
         );
-        assert_eq!(counts(fixture.pin, Callers, &[&expr]).documents, 0);
-        assert_eq!(counts(fixture.pin, Callers, &[&absent, &expr]).documents, 0);
+        assert_eq!(counts(fixture.pin, Callers, &[&expr]), before);
+        assert_eq!(counts(fixture.pin, Callers, &[&absent, &expr]), before);
         assert_eq!(
             counts(fixture.native_pin, Callers, &[&fixture.target]).documents,
             1
@@ -3168,7 +3331,7 @@ mod tests {
             "the recovered use shares its region with an independent skip"
         );
         assert_eq!(within(fixture.native_pin, &covered.range).documents, 1);
-        assert_eq!(within(fixture.pin, &covered.range).documents, 0);
+        assert_eq!(within(fixture.pin, &covered.range).documents, 1);
 
         // A reference-only region with no settlement seal. Its name could matter to
         // `caller` but not `target`, while the enclosing owner's outgoing probe has no
@@ -3191,7 +3354,7 @@ mod tests {
         assert_eq!(grouped.documents, 1, "each document counts only once");
         assert_eq!(grouped.samples, caller.samples, "the earliest match wins");
         assert_eq!(within(fixture.pin, name).documents, 1);
-        assert_eq!(within(fixture.pin, &covered.range).documents, 0);
+        assert_eq!(within(fixture.pin, &covered.range).documents, 1);
 
         fixture.edit("UPDATE semantic_coverage_freshness SET freshness='possiblyStale'");
         assert_eq!(within(fixture.pin, &covered.range).documents, 1);
