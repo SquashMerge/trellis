@@ -3470,13 +3470,14 @@ mod tests {
         ] {
             assert_eq!(call(text), at(text, "foo"), "{text}");
         }
-        // Unterminated: the rest stays code.
+        // Unterminated: the rest stays code, and (#1802) the region holds any name from where
+        // the scan stopped, since an include-capable construct could be in the unread rest.
         for text in [
             r#"format!("open foo()"#,
             "format!(/* foo()",
             r##"format!(r#"foo()"##,
         ] {
-            assert_eq!(call(text), at(text, "foo"), "{text}");
+            assert_eq!(call(text), Some("format!(".len()), "{text}");
         }
         // Outgoing calls: a `(` outside skipped literals and comments, or any user macro,
         // which may emit a call with neither (`relay! { target }`).

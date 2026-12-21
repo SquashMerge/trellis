@@ -1363,7 +1363,9 @@ fn a_hidden_call_beside_tricky_tokens_or_a_user_format_stays_a_gap() {
         let _ = format!(\"unused\", second_target = 0);\n\
         }\n";
     let fixture = PublishedFixture::new(&[("src/lib.rs", source)], &[]);
-    for (name, line) in [("first_target", 6), ("second_target", 7)] {
+    // #1802: the scan stops, unsure, at the raw identifier before the escaped literal on line 6,
+    // so that line holds any name, and it is the document's first place for both names.
+    for (name, line) in [("first_target", 6), ("second_target", 6)] {
         let page = incoming_page(&fixture, ("src/lib.rs", name), 50, false);
         let completeness = &page["data"]["completeness"];
         assert_eq!(completeness["status"], "partial", "{name} {page}");

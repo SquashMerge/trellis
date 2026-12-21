@@ -46,6 +46,13 @@ does an `include!`, a `mod` in a macro, or a literal a user macro keeps. A comme
 `macro_rules!` matcher or transcriber can make the parser recover, which is how
 `$ /* … */ m!` reaches this case.
 
+**Uncertainty holds any name.** #1738 kept the rest of a region as code wherever its scan
+stopped, unsure of a token boundary. A name or reference probe cannot see an include-capable
+construct in text it cannot read, though. So a region, or a document unmeasured whole, holds
+any name from where the scan stopped. Its text also stays code, so a call probe still matches
+by its `(`. To keep such stops rare, a lifetime or label may start with any XID_Start character
+(`'α`), as rustc reads it; identifiers already take any non-ASCII character.
+
 ## Include renames
 
 A rename of the built-in `include` lets another document invoke it with no literal and no
