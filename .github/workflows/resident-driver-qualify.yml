@@ -1,0 +1,196 @@
+name: Resident driver qualification
+# Qualifies the resident scip-typescript, Pyrefly and scip-java drivers for the Linux release
+# targets (#1554), as Decision 0017 requires before a pin names a target (#1417, #1508, #1547,
+# #1558). Each job runs one driver's full equality harness on the target's own runner, with the
+# corpora of the aarch64-apple-darwin qualification, then the strict end-to-end test of a daemon's
+# automatic runs. scip-typescript's and scip-java's drivers are the ones this checkout compiles in;
+# Pyrefly's is the published binary for the checked-in driver sources, never one built here.
+#
+# Every producer is provisioned at its pin and checked against it: a missing or different one fails
+# the job, never skips. A passing job uploads its record, which a pull request checks in beside the
+# driver's harness before the pin names the target:
+#   tools/resident-ts/qualification-v3-<target>.json
+#   tools/resident-pyrefly/qualification-<tag>-<target>.json
+#   tools/resident-java/qualification-v1-<target>.json
+# A pull request that changes a compiled-in driver, its harness or its probes re-qualifies all
+# three. The rust-analyzer driver has its own workflow, which shards a much longer run.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/resident-driver-qualify.yml'
+      - 'src/producer/drivers/**'
+      - 'src/producer/java_driver.rs'
+      - 'tools/resident-ts/**'
+      - 'tools/resident-java/**'
+      - 'tests/fixtures/resident-ts/**'
+      - 'tests/fixtures/resident-java/**'
+permissions:
+  contents: read
+concurrency:
+  group: resident-driver-qualify-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  PROFILE: docs/semantic-evidence/hardware/mac-mini-m5-pro-v1.json
+  # The commit a record names: a pull request's own head, not its merge ref.
+  COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+jobs:
+  qualify:
+    name: ${{ matrix.driver }} (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        driver: [typescript, pyrefly, java]
+        target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
+    runs-on: ${{ matrix.target == 'x86_64-unknown-linux-gnu' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 90
+    env:
+      TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.COMMIT }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: mkdir -p out record
+
+      # scip-typescript: the pinned npm package, loading the TypeScript version the pin qualifies,
+      # under the pin's Node.
+      - if: matrix.driver == 'typescript'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24.11.1
+      - name: Install the pinned scip-typescript and check it
+        if: matrix.driver == 'typescript'
+        run: |
+          pin() { jq -er ".semanticProducers[] | select(.name == \"scip-typescript\") | $1" "$PROFILE"; }
+          version=$(pin .version)
+          test "$(npm view "@sourcegraph/scip-typescript@$version" dist.integrity)" = "$(pin .artifactDigest)"
+          npm install -g "@sourcegraph/scip-typescript@$version"
+          package="$(npm root -g)/@sourcegraph/scip-typescript"
+          test "$(jq -r .version "$package/package.json")" = "$version"
+          typescript=$(node -p 'require("node:module").createRequire(process.argv[1])("typescript").version' "$package/dist/src/main.js")
+          test "$typescript" = "$(pin .deltaMode.typescriptVersion)"
+          echo "PACKAGE=$package" >> "$GITHUB_ENV"
+      - name: Equality harness (scip-typescript)
+        if: matrix.driver == 'typescript'
+        run: |
+          node tools/synthetic-cohorts/generate.mjs --out "$RUNNER_TEMP/cohorts" --size medium
+          fixtures=tests/fixtures
+          node tools/resident-ts/harness.mjs --package "$PACKAGE" \
+            --out out/harness.json --scratch "$RUNNER_TEMP/harness" \
+            --corpus "order-probe=$fixtures/resident-ts/order-probe:$fixtures/resident-ts/order-probe-steps.json" \
+            --corpus "union-order=$fixtures/resident-ts/union-order:$fixtures/resident-ts/union-order-steps.json" \
+            --corpus "typescript-mixed=$fixtures/typescript-mixed" \
+            --corpus "javascript-fixture=$fixtures/producers/javascript" \
+            --corpus "medium-cohort=$RUNNER_TEMP/cohorts/medium" \
+            --corpus "trellis=.:$fixtures/resident-ts/trellis-steps.json" \
+            2>&1 | tee out/harness.log
+          echo "RECORD=qualification-v3-$TARGET.json" >> "$GITHUB_ENV"
+          echo "E2E=producer_e2e_resident::automatic_runs_use_the_resident_driver_strict" >> "$GITHUB_ENV"
+
+      # Pyrefly: the published driver of the checked-in sources, the pinned CLI, and as the Trellis
+      # corpus the tree the driver was released from.
+      - name: Download the published Pyrefly driver and check its hashes
+        if: matrix.driver == 'pyrefly'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="pyrefly-driver-$(python3 tools/resident-pyrefly/build.py source-hash | cut -c1-12)"
+          asset="trellis-pyrefly-driver-$TARGET"
+          gh release download "$tag" --pattern "$asset" --pattern "$asset.sha256" --dir driver
+          (cd driver && sha256sum --check --strict "$asset.sha256")
+          digest=$(gh api "repos/$GH_REPO/releases/tags/$tag" --jq ".assets[] | select(.name == \"$asset\") | .digest")
+          test "$digest" = "sha256:$(sha256sum "driver/$asset" | cut -d' ' -f1)"
+          chmod +x "driver/$asset"
+          python3 tools/resident-pyrefly/build.py cli --target "$TARGET" --dest cli
+          python3 tools/resident-pyrefly/build.py rich --dest corpora/rich
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "TRELLIS_PYREFLY_DRIVER_BIN=$PWD/driver/$asset" >> "$GITHUB_ENV"
+          echo "$PWD/cli" >> "$GITHUB_PATH"
+      - if: matrix.driver == 'pyrefly'
+        uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          path: corpora/trellis
+          persist-credentials: false
+      - name: Equality harness (Pyrefly)
+        if: matrix.driver == 'pyrefly'
+        run: |
+          fixtures=tests/fixtures/resident-pyrefly
+          python3 -I tools/resident-pyrefly/harness.py --driver "$TRELLIS_PYREFLY_DRIVER_BIN" \
+            --pyrefly cli/pyrefly --out out/harness.json --mismatch-dir out/mismatches \
+            --scratch "$RUNNER_TEMP/harness" \
+            --corpus "probe=$fixtures/probe:$fixtures/probe-steps.json" --site "probe=$fixtures/site" \
+            --corpus rich=corpora/rich --generate rich=16 \
+            --corpus trellis=corpora/trellis --generate trellis=16 \
+            2>&1 | tee out/harness.log
+          echo "RECORD=qualification-$TAG-$TARGET.json" >> "$GITHUB_ENV"
+          echo "E2E=producer_e2e_resident_pyrefly::automatic_runs_use_the_resident_pyrefly_driver_strict" >> "$GITHUB_ENV"
+
+      # The compiled-in drivers and the end-to-end tests need this checkout's Trellis.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+      - uses: ./.github/actions/setup-mold
+      - uses: ./.github/actions/install-nextest
+      - name: Build Trellis and its producer tests
+        run: cargo nextest run --locked --features test-support --test producer --no-run
+
+      # scip-java: the pinned launcher, and the JDK of the macOS qualification.
+      - if: matrix.driver == 'java'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25.0.3'
+      - name: Install the pinned scip-java and check it
+        if: matrix.driver == 'java'
+        run: |
+          pin() { jq -er ".semanticProducers[] | select(.name == \"scip-java\") | $1" "$PROFILE"; }
+          mkdir -p launcher
+          curl -fsSL --retry 3 --proto '=https' -o launcher/scip-java "$(pin .installMethod)"
+          echo "$(pin .executableHash)  launcher/scip-java" | sha256sum --check --strict
+          chmod +x launcher/scip-java
+          echo "TRELLIS_SCIP_JAVA_BIN=$PWD/launcher/scip-java" >> "$GITHUB_ENV"
+          echo "$PWD/launcher" >> "$GITHUB_PATH"
+      - name: Equality harness (scip-java)
+        if: matrix.driver == 'java'
+        run: |
+          fixtures=tests/fixtures
+          python3 -I tools/resident-java/harness.py --trellis target/debug/trellis \
+            --launcher "$TRELLIS_SCIP_JAVA_BIN" --jdk "$JAVA_HOME" \
+            --out out/harness.json --scratch "$RUNNER_TEMP/harness" \
+            --corpus "java-gradle-probe=$fixtures/producers/java-gradle+$fixtures/resident-java/probe:$fixtures/resident-java/probe-steps.json" \
+            2>&1 | tee out/harness.log
+          echo "RECORD=qualification-v1-$TARGET.json" >> "$GITHUB_ENV"
+          echo "E2E=producer_e2e_resident_java::automatic_runs_use_the_resident_scip_java_driver_strict" >> "$GITHUB_ENV"
+
+      # The harness step fails on any result but `passed`; so does this one.
+      - name: Write the qualification record
+        run: |
+          jq -e --indent 1 --arg target "$TARGET" --arg commit "$COMMIT" \
+            'if .result == "passed" then {target: $target, commit: $commit} + . else error("not passed") end' \
+            out/harness.json > "record/$RECORD"
+          jq '{target, commit, harnessVersion, driverSha256, steps, result}' "record/$RECORD"
+      - name: Automatic runs through the resident driver (strict)
+        run: |
+          cargo nextest run --locked --features test-support --test producer --run-ignored only \
+            --no-capture -E "test(=$E2E)" 2>&1 | tee out/e2e.log
+          grep -q 'E2E-EVIDENCE' out/e2e.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: harness-${{ matrix.driver }}-${{ matrix.target }}
+          path: out/
+          if-no-files-found: ignore
+      # Only a job whose every step passed uploads a record.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: qualification-${{ matrix.driver }}-${{ matrix.target }}
+          path: record/
+          if-no-files-found: error
