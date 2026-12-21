@@ -52,7 +52,8 @@ reference gap.
 - **Keywords and `macro_use`.** A keyword of every edition (2015's strict and reserved
   keywords; not `async`, `await`, `dyn`, `try` or `gen`) before `!` is the operator, not a
   macro. `macro_use` is read as the attribute only inside an attribute's brackets or a
-  macro's tokens.
+  macro's tokens, and `use` followed by `<` is a precise-capturing bound
+  (`impl Trait + use<'a>`), not a `use` item.
 - **Generated bindings.** A document proves no listed, ecosystem, `include!` or local
   macro when any of these holds:
   - a `mod`, `use`, `extern`, `macro` or `macro_rules` token appears in a `macro_rules!`

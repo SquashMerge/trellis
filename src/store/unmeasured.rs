@@ -970,6 +970,15 @@ impl Identity {
                     KNOWN_CRATES.contains(&word) || listed(word)
                 });
         for at in occurrences(&code, b"use").filter(|&at| boundary(at, 3)) {
+            // #1788: `use<…>` is a precise-capturing bound (`impl Trait + use<'a>`), never a
+            // `use` item, whose tree cannot start with `<`.
+            if code[at + 3..]
+                .iter()
+                .find(|byte| !byte.is_ascii_whitespace())
+                == Some(&b'<')
+            {
+                continue;
+            }
             let tail = &code[at + 3..code.len().min(at + 3 + 4096)];
             // An item this scan cannot read whole proves nothing in the document.
             let Some(end) = tail.iter().position(|&byte| byte == b';') else {

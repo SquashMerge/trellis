@@ -480,6 +480,13 @@ fn macro_use_outside_an_attribute_is_an_identifier() {
     ] {
         assert!(identity(document).clean(), "{document}");
     }
+    // A precise-capturing bound is not a `use` item either.
+    for document in [
+        "pub fn f<'a>(x: &'a u8) -> impl Sized + use<'a> { x }\n",
+        "pub fn g() -> impl Fn() + use <> { || () }\n",
+    ] {
+        assert!(identity(document).clean(), "{document}");
+    }
     for document in [
         "#[cfg_attr(all(), macro_use)]\nextern crate helper;\n",
         "#[macro_use]\nfn f() {}\n",
