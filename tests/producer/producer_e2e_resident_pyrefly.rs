@@ -142,13 +142,14 @@ fn edit(checkout: &support::Checkout, path: &str, text: &str) {
 
 /// `value` without what names a batch, a capture or an answer rather than the evidence.
 fn evidence(value: &Value) -> Value {
-    const NAMES: [&str; 10] = [
+    const NAMES: [&str; 11] = [
         "provenance",
         "provenanceId",
         "semanticBases",
         "semanticBasisRef",
         "basisRef",
         "basis",
+        "indexRevision",
         "requestId",
         "capturedProofId",
         "artifactHash",
