@@ -1,3 +1,6 @@
+#[path = "../support/socket_tmpdir.rs"]
+mod socket_tmpdir;
+
 use serde_json::json;
 use std::io::{self, Cursor};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -25,11 +28,22 @@ fn request() -> Request {
 fn election_preserves_private_socket_and_only_holder_recovers_stale_socket() {
     let temp = tempfile::tempdir().unwrap();
     let paths = paths(&temp);
+    socket_tmpdir::assert_requested_socket_mode(&paths);
+    let assert_clean_shutdown = || {
+        assert!(!paths.socket.exists());
+        assert!(paths.run.is_dir());
+        if let Some(private) = paths.private_dir() {
+            assert!(!private.exists());
+        }
+    };
+
     let first = SocketOwner::acquire(&paths).unwrap().unwrap();
-    assert_eq!(
-        std::fs::metadata(&paths.run).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
+    for dir in [paths.run.as_path(), paths.socket.parent().unwrap()] {
+        assert_eq!(
+            std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
     assert_eq!(
         std::fs::metadata(&paths.socket)
             .unwrap()
@@ -41,15 +55,43 @@ fn election_preserves_private_socket_and_only_holder_recovers_stale_socket() {
     let inode = std::fs::metadata(&paths.socket).unwrap().ino();
     assert!(SocketOwner::acquire(&paths).unwrap().is_none());
     assert_eq!(std::fs::metadata(&paths.socket).unwrap().ino(), inode);
+    UnixStream::connect(&paths.socket).expect("the losing candidate must leave the live socket");
     drop(first);
-    let stale = UnixListener::bind(&paths.socket).unwrap();
-    drop(stale);
+    assert_clean_shutdown();
+
+    // Simulate the socket file a crashed owner would leave, including its
+    // private directory when the production path falls back outside run/.
+    if let Some(private) = paths.private_dir() {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(private)
+            .unwrap();
+    }
+    drop(UnixListener::bind(&paths.socket).unwrap());
+    let stale_inode = std::fs::metadata(&paths.socket).unwrap().ino();
+    let election = std::fs::File::open(&paths.lock).unwrap();
+    assert_eq!(flock(&election), 0);
+    assert!(SocketOwner::acquire(&paths).unwrap().is_none());
+    assert_eq!(std::fs::metadata(&paths.socket).unwrap().ino(), stale_inode);
+    assert_eq!(
+        UnixStream::connect(&paths.socket).unwrap_err().kind(),
+        io::ErrorKind::ConnectionRefused
+    );
+    drop(election);
+
     let next = SocketOwner::acquire(&paths).unwrap().unwrap();
     // Inode numbers are recycled, so prove replacement by behavior: the stale
     // socket file has no listener, while the new owner accepts (#131).
     UnixStream::connect(&paths.socket).expect("new owner must replace the stale socket");
     drop(next);
-    assert!(!paths.socket.exists());
+    assert_clean_shutdown();
+}
+
+#[test]
+fn election_works_with_short_and_long_tmpdir() {
+    socket_tmpdir::run_with_short_and_long_tmpdir(
+        "daemon_socket::election_preserves_private_socket_and_only_holder_recovers_stale_socket",
+    );
 }
 
 #[test]
