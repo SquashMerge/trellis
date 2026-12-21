@@ -917,3 +917,70 @@ fn only_a_hash_verified_run_records_the_version_its_executable_reported() {
     // The synthetic stand-in has no executable to verify.
     refused(declare("trellis-synthetic-scip", verified_run(), "2"));
 }
+
+/// The descriptor's optional `extensions` (#1690 B1): absent, a descriptor parses, admits and
+/// serializes byte for byte as before; present, each entry pairs one artifact of a batch a
+/// Trellis run wrote with a sidecar of the one known kind and version.
+#[test]
+fn extensions_are_optional_and_closed() {
+    let bytes = descriptor_bytes(&descriptor_json());
+    let plain = Descriptor::parse(&bytes).unwrap();
+    assert_eq!(plain.extensions, None);
+    plain.check_extensions(&limits()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&plain).unwrap().get("extensions"),
+        None
+    );
+
+    let mut value = descriptor_json();
+    value["generation"] = json!({
+        "origin": "trellisRun", "generationId": "0".repeat(32), "trustProfile": "restricted",
+        "runtime": [], "observed": [], "asserted": ["source", "config", "dependencyManifests",
+            "producerVersion", "producerExecutable", "runtime", "externalInputs"],
+    });
+    value["extensions"] = json!([{"artifactOrdinal": 1, "kind": "rustAnalyzerExpansions",
+        "version": 1, "relativePath": "a/1.rax.json", "byteLength": 5, "sha256": hex('6')}]);
+    let descriptor = Descriptor::parse(&descriptor_bytes(&value)).unwrap();
+    descriptor.check_extensions(&limits()).unwrap();
+    assert_eq!(descriptor.extension(1).unwrap().byte_length, 5);
+    assert!(descriptor.extension(0).is_none());
+
+    let mut unknown = value.clone();
+    unknown["extensions"][0]["extra"] = json!(1);
+    assert!(Descriptor::parse(&descriptor_bytes(&unknown)).is_err());
+
+    let cases: [(&str, Change); 7] = [
+        ("extensions", |d| d.extensions = Some(Vec::new())),
+        ("extensions", |d| d.generation = None),
+        ("extension artifact", |d| {
+            d.extensions.as_mut().unwrap()[0].artifact_ordinal = 2
+        }),
+        ("extension artifact", |d| {
+            let entry = d.extensions.as_ref().unwrap()[0].clone();
+            d.extensions.as_mut().unwrap().push(entry);
+        }),
+        ("extension kind", |d| {
+            d.extensions.as_mut().unwrap()[0].version = 2
+        }),
+        ("extension entry", |d| {
+            d.extensions.as_mut().unwrap()[0].relative_path = "a/0.scip".into()
+        }),
+        ("extension entry", |d| {
+            d.extensions.as_mut().unwrap()[0].sha256 = "x".into()
+        }),
+    ];
+    for (detail, change) in cases {
+        let mut changed = descriptor.clone();
+        change(&mut changed);
+        assert_eq!(
+            admission_detail(changed.check_extensions(&limits()).unwrap_err()),
+            detail
+        );
+    }
+    let mut large = descriptor.clone();
+    large.extensions.as_mut().unwrap()[0].byte_length = limits().extension_bytes + 1;
+    assert!(matches!(
+        large.check_extensions(&limits()),
+        Err(ScipCaptureError::LimitExceeded(name)) if name == "extension bytes"
+    ));
+}

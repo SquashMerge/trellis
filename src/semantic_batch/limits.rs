@@ -35,6 +35,9 @@ pub struct BatchLimits {
     pub artifacts: u64,
     pub artifact_bytes: u64,
     pub total_artifact_bytes: u64,
+    /// One rust-analyzer expansion sidecar (#1690 B1), and every sidecar and delta-base entry
+    /// one batch reads, together.
+    pub extension_bytes: u64,
     pub candidates: u64,
     pub wire_fields: u64,
     pub unit_expansion_bytes: u64,
@@ -66,6 +69,7 @@ impl BatchLimits {
         // mid-size repository with its test lanes fits.
         artifact_bytes: 256 * MIB,
         total_artifact_bytes: 512 * MIB,
+        extension_bytes: 128 * MIB,
         candidates: 4_000_000,
         wire_fields: 64_000_000,
         // Owner ruling 2026-10-30 (#394): one batch's live memory budget, 1 GiB (was 128 MiB,

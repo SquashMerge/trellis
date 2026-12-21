@@ -31,6 +31,8 @@ page.completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UI
   unprovenSites:UInt, gapDocuments:UInt}
 ```
 
+*Amended by [#1790: a list's status rides on its first row; `page` no longer repeats it](1790-list-status-on-first-row.md).*
+
 - **Where.**
   - `trellis_incoming_calls` and `trellis_outgoing_calls`: `data.page.completeness`,
     required in `data.page`, which is present on every standalone page (#1700).
@@ -75,6 +77,8 @@ it the same way: `data.page.completeness` holds the summary's `status`, `truncat
 `unprovenSites` and `gapDocuments`. Like the summary, the mirror is the same on every page
 of one basis and in every `groupBy` mode. `gaps`, `gapCauses`, `limits` and `note` stay only
 in `data.completeness`.
+
+*Amended by [#1790: a list's status rides on its first row; `page` no longer repeats it](1790-list-status-on-first-row.md).*
 
 Explore's `references` section is unchanged. Its `out`, `in` and `users` headers each carry
 their own completeness under `meta.references`, and its one `page` pages the rows of both

@@ -4,9 +4,12 @@
 use super::*;
 use crate::store::mcp_read::explore_semantic_tests::{PRODUCER, PublishedFixture};
 
+/// #1793: settlement seals the fixture's zero-use Rust macro definition region, but a Rust
+/// seal earns no reference credit, so the graph's reference coverage is the native one, and
+/// its call completeness and references are unchanged.
 #[test]
 #[cfg(feature = "test-support")]
-fn a_covered_zero_use_region_changes_only_reference_coverage() {
+fn a_sealed_rust_zero_use_region_earns_no_reference_coverage() {
     use crate::graph_query::GraphDirection::Callers;
     use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
 
@@ -15,7 +18,7 @@ fn a_covered_zero_use_region_changes_only_reference_coverage() {
     let absent = fixture.endpoint("absent");
     let subjects = [&absent, &expr];
     let calls = json!({"gapDocuments":1,"status":"partial","boundSites":0,"unprovenSites":0});
-    for (pin, uncovered) in [(fixture.native_pin, 1), (fixture.pin, 0)] {
+    for (pin, uncovered) in [(fixture.native_pin, 1), (fixture.pin, 1)] {
         let relation = fixture.relation(pin, Callers, &subjects, &Default::default());
         let page = with_references(
             "trellis_call_graph",
@@ -2736,4 +2739,47 @@ fn an_invisible_separator_does_not_hide_a_binding_word() {
             "{lib} {completeness}"
         );
     }
+}
+
+/// #1790: the fixed sentence each note no longer ends with pays for its header's marker,
+/// whatever the counts: a marker at the `UInt` maximum (and outgoing calls' 0 or 1 gap
+/// document) is smaller than the sentence it replaces, so a response with the same retained
+/// rows is smaller than its pre-#1740 shape. Each saving is the old `". sentence"` less the
+/// new `"."`.
+#[test]
+fn list_markers_are_smaller_than_the_sentences_they_replace() {
+    const CALLERS: &str = "Not seen by a name match: aliases, function values, re-exports, dynamic dispatch, implicit calls, procedural macros.";
+    const CALLEES: &str =
+        "Not seen: dynamic dispatch targets, implicit calls, procedural macro output.";
+    const REFERENCES: &str = "Structural conventions are not compiler resolution; see limitations.";
+    let saving = |sentence: &str| format!("x. {sentence}").len() - "x.".len();
+    let max = (1_u64 << 53) - 1;
+    let wire = |gaps: u64, scope: Option<&str>| {
+        let mut row = json!({"path":"a.rs"});
+        let bare = serde_json::to_vec(&row).unwrap().len();
+        let summary = json!({"status":"partial","gapDocuments":gaps});
+        row["list"] = completeness::list_marker(&summary, scope).unwrap();
+        let complete = json!({"status":"complete","gapDocuments":0});
+        let mut done = json!({"path":"a.rs"});
+        done["list"] = completeness::list_marker(&complete, scope).unwrap();
+        (serde_json::to_vec(&row).unwrap().len() - bare)
+            .max(serde_json::to_vec(&done).unwrap().len() - bare)
+    };
+    let calls = Some(completeness::NATIVE_CALLS);
+    for (marker, sentence, bytes) in [
+        (wire(max, calls), CALLERS, 82),
+        (wire(1, calls), CALLEES, 68),
+        (wire(max, None), REFERENCES, 60),
+    ] {
+        assert_eq!(marker, bytes, "{sentence}");
+        assert!(
+            marker < saving(sentence),
+            "{marker} >= {}",
+            saving(sentence)
+        );
+    }
+    assert_eq!(
+        [saving(CALLERS), saving(CALLEES), saving(REFERENCES)],
+        [117, 77, 69]
+    );
 }

@@ -211,8 +211,7 @@ jobs:
       # layout font in the background, and installs them with apt only if one is missing, since
       # only the browser suite at its end needs them (#244).
       # On the self-hosted macOS runner, verify waits its turn on the host's
-      # shared heavy-run lease (one medium slot; the tests lane temporarily holds
-      # the large lease), so CI takes turns with local
+      # shared heavy-run lease (one medium slot), so CI takes turns with local
       # builds instead of competing for the machine. Setup above stays outside it.
       # There, rustc also runs through ghrunner's sccache daemon, addressed by
       # the socket it listens on (its cache is /Users/ghrunner/Library/Caches/
@@ -227,10 +226,15 @@ jobs:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
           TRELLIS_BROWSER_SYSTEM_DEPS: ${{ runner.os == 'Linux' && '1' || '' }}
           MIMIR_HEAVY_LOCK_FILE: ${{ runner.environment == 'self-hosted' && '/Users/Shared/mimir-heavy-locks/heavy.lock' || '' }}
-          # Temporarily large for the tests lane: its --lib and integration test
-          # builds overlapping another medium Rust build make the host swap hard.
-          # Revert to medium once mimir's second-slot memory floor (#2447) ships.
-          MIMIR_HEAVY_TIER: ${{ matrix.job == 'tests' && 'large' || 'medium' }}
+          MIMIR_HEAVY_TIER: medium
+          # Medium jobs in the rust-lib class never share the main slots, so the
+          # tests lane's --lib and integration builds don't overlap another such
+          # build and make the host swap (#1774). Lint, check and other non-lib
+          # runs stay untagged; an empty class is no class.
+          MIMIR_HEAVY_EXCLUSIVE_CLASS: ${{ matrix.job == 'tests' && 'rust-lib' || '' }}
+          # Three main slots (owner-approved trial, 2026-12-20): every participant must
+          # match, or a 2-slot waiter ahead in the queue keeps slot 3 idle.
+          MIMIR_HEAVY_MAIN_SLOTS: 3
           MIMIR_HEAVY_LOCK_TIMEOUT: 14400
           MIMIR_HEAVY_LABEL: "gh:${{ github.repository }} ${{ github.job }}/${{ matrix.job }} #${{ github.run_number }}"
           RUSTC_WRAPPER: ${{ runner.environment == 'self-hosted' && 'sccache' || '' }}

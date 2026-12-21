@@ -137,6 +137,7 @@ completeness:{status:"complete"|"partial", truncated:false, boundSites:UInt,
   and evidence modes are not limits.
 - **`note`** gives the unproven count and the gap documents with their causes, or says the
   relation is proved, then one fixed sentence about structural conventions.
+  *Amended by [#1790: the note no longer ends with the structural conventions sentence, and a list's first row carries its status](1790-list-status-on-first-row.md#notes).*
 
 ## Labels
 

@@ -52,6 +52,9 @@ fn pages(session: &mut Session, tool: &str, first: Value) -> Vec<Page> {
     loop {
         let answer = ask(session, tool, arguments.clone());
         assert!(answer.get("error").is_none(), "{answer}");
+        // #1790: only the first native call is marked; producer references never are, and a
+        // `segment:"producer"` page lists no native call to mark.
+        crate::list_status::assert_call_list_marked(&answer);
         let data = &answer["data"];
         let next = data["page"]["nextOffset"].clone();
         assert_eq!(data["page"]["offset"], arguments["offset"], "{data}");

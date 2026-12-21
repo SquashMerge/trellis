@@ -513,6 +513,15 @@ fn the_basis_table_keeps_the_emitted_caller_prefix_inside_the_response_cap() {
         // #1674, #1700: the byte cut, not a limit, made this page short.
         prefix["data"]["completeness"] = page["data"]["completeness"].clone();
         prefix["data"]["page"] = page["data"]["page"].clone();
+        // #1790: a standalone page's first caller carries the answer's status, and the fit
+        // charged it: the next prefix, marked the same way, overflows.
+        if count > 0 {
+            prefix["data"]["callers"][0]["list"] = super::completeness::list_marker(
+                &prefix["data"]["completeness"],
+                Some(super::completeness::NATIVE_CALLS),
+            )
+            .unwrap();
+        }
         super::test_support::with_empty_references(prefix)
     };
     let completeness = &page["data"]["completeness"];

@@ -21,7 +21,7 @@ fn p(n: u8) -> String {
 /// five-byte binary) and ordinal 1 (capture 11: nothing), and one excluded document.
 fn fixture() -> Connection {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V57).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V59).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     db.execute(
         "INSERT INTO semantic_raw_batches VALUES(1,'producer','1','profile','set','native-1',?1,?2,x'7b7d','decoder',NULL)",
@@ -30,7 +30,7 @@ fn fixture() -> Connection {
     .unwrap();
     for (capture, ordinal, hash) in [(10, 0, h("a")), (11, 1, h("b"))] {
         db.execute(
-            "INSERT INTO semantic_raw_captures VALUES(?1,1,?2,'[\"java\"]','producer',?3,'set','native-1',x'0102030405','decoder')",
+            "INSERT INTO semantic_raw_captures VALUES(?1,1,?2,'[\"java\"]','producer',?3,'set','native-1',x'0102030405','decoder',NULL,NULL)",
             params![capture, ordinal, hash],
         )
         .unwrap();
@@ -175,6 +175,7 @@ fn a_capture_is_found_only_by_its_exact_metadata_and_read_in_blocks() {
         captured_revision: "native-1",
         decoder_version: "decoder",
         byte_length,
+        expansions_sha256: None,
     };
     assert_eq!(rows.capture_id(&key(5)).unwrap(), Some(10));
     assert_eq!(rows.capture_id(&key(6)).unwrap(), None);

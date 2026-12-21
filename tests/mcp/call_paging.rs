@@ -18,10 +18,8 @@ fn ask(session: &mut Session, tool: &str, arguments: Value) -> Value {
     let answer = session.ask(tool, arguments);
     assert!(answer.get("error").is_none(), "{answer}");
     validate_structured_content(&[json!({"name":tool,"structuredContent":answer})]);
-    // #1740: every page repeats its answer's completeness.
-    if let Some(page) = answer["data"].get("page") {
-        crate::page_completeness::assert_page_mirrors(page, &answer["data"]["completeness"]);
-    }
+    // #1790: every page's first native call carries its answer's status.
+    crate::list_status::assert_call_list_marked(&answer);
     answer
 }
 

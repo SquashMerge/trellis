@@ -65,7 +65,7 @@ CREATE TABLE sources(ord INTEGER PRIMARY KEY, language TEXT NOT NULL, path TEXT 
 CREATE INDEX sources_path ON sources(path);
 CREATE TABLE coverage(source_ord INTEGER PRIMARY KEY REFERENCES sources(ord), artifact INTEGER, exclusion TEXT, inherited INTEGER NOT NULL DEFAULT 0 CHECK(inherited IN (0,1)), CHECK((artifact IS NULL)<>(exclusion IS NULL)));
 CREATE INDEX coverage_artifact ON coverage(artifact, source_ord);
-CREATE TABLE artifacts(ordinal INTEGER PRIMARY KEY, path TEXT NOT NULL, languages TEXT NOT NULL, sha256 TEXT NOT NULL, byte_length INTEGER NOT NULL, documents INTEGER NOT NULL DEFAULT 0, claims INTEGER NOT NULL DEFAULT 0, base INTEGER NOT NULL DEFAULT 0 CHECK(base IN (0,1)), UNIQUE(sha256, base));
+CREATE TABLE artifacts(ordinal INTEGER PRIMARY KEY, path TEXT NOT NULL, languages TEXT NOT NULL, sha256 TEXT NOT NULL, byte_length INTEGER NOT NULL, documents INTEGER NOT NULL DEFAULT 0, claims INTEGER NOT NULL DEFAULT 0, base INTEGER NOT NULL DEFAULT 0 CHECK(base IN (0,1)), expansions_sha256 TEXT, expansions_length INTEGER, CHECK((expansions_sha256 IS NULL)=(expansions_length IS NULL)), UNIQUE(sha256, base));
 CREATE TABLE delta_base(singleton INTEGER PRIMARY KEY CHECK(singleton=1), batch_id INTEGER NOT NULL, descriptor_sha256 TEXT NOT NULL, descriptor_bytes BLOB NOT NULL, captured_revision TEXT NOT NULL, captured_generation TEXT NOT NULL, captured_index_revision INTEGER NOT NULL);
 CREATE TABLE base_documents(language TEXT NOT NULL, path TEXT NOT NULL, content_hash TEXT, byte_length INTEGER, artifact INTEGER, exclusion TEXT, PRIMARY KEY(language, path)) WITHOUT ROWID;
 CREATE TABLE documents(source_ord INTEGER PRIMARY KEY, artifact INTEGER NOT NULL, path TEXT NOT NULL, wire_digest TEXT NOT NULL, capped INTEGER NOT NULL CHECK(capped IN (0,1,2,3,4)), UNIQUE(artifact,path));
@@ -307,6 +307,11 @@ pub fn artifact_file(dir: &Path, ordinal: u32) -> PathBuf {
     dir.join(format!("artifact-{ordinal}.scip"))
 }
 
+/// The staged copy of the expansion sidecar paired with artifact `ordinal` (#1690 B2).
+pub fn extension_file(dir: &Path, ordinal: u32) -> PathBuf {
+    dir.join(format!("artifact-{ordinal}.rax.json"))
+}
+
 fn tree_bytes(dir: &Path) -> u64 {
     std::fs::read_dir(dir)
         .map(|entries| {
@@ -436,6 +441,10 @@ impl Stage {
 
     pub fn artifact_path(&self, ordinal: u32) -> PathBuf {
         artifact_file(&self.dir, ordinal)
+    }
+
+    pub fn extension_path(&self, ordinal: u32) -> PathBuf {
+        extension_file(&self.dir, ordinal)
     }
 
     /// The stage connection, opened on first use and again after `release_connection`.

@@ -387,6 +387,93 @@ pub fn rewrite(
     Ok((bytes, kept))
 }
 
+/// A root part's sidecar, before its entries are kept (#1690 B1a, B2).
+#[derive(Debug, Eq, PartialEq)]
+pub enum PartSidecar {
+    /// The part has none: its documents' entries are `bare`.
+    None,
+    /// A session's sidecar, which the validator accepted against what the run had left.
+    Session(crate::expansions::ValidatedSidecar),
+    /// A cache hit's stored sidecar, not yet decoded.
+    Cached(Vec<u8>),
+    /// A cache hit whose stored sidecar is larger than what the run has left: it was not read.
+    OverBudget,
+}
+
+/// A root's part the nested accumulator accepted: its sidecar entries, when it has a sidecar,
+/// and what they hold of the run's expansion budget.
+#[derive(Debug, Default, PartialEq)]
+pub struct Kept {
+    pub entries: Option<Vec<crate::expansions::Entry>>,
+    pub charge: crate::expansions::Budget,
+}
+
+/// The nested accumulator's acceptance of one root's part (#1636, #1690 B2): its documents
+/// must be the root's, its bytes must fit the artifact bound after `total` bytes already kept,
+/// and its sidecar must fit what the run's expansion `budget` has left. The part's whole charge
+/// (its sidecar's bytes, records and the live memory of its decoded entries) is committed to
+/// `budget` only when the part is kept; a part refused on any path leaves `budget` unchanged.
+pub fn accept_part(
+    budget: &mut crate::expansions::Budget,
+    total: u64,
+    limit: u64,
+    bytes: &[u8],
+    sidecar: &PartSidecar,
+    root: &Root,
+) -> Result<Kept> {
+    check_owned(bytes, root)?;
+    ensure!(
+        fits(total, bytes.len() as u64, limit),
+        "limit_exceeded: producer artifact bytes"
+    );
+    keep_part(budget, sidecar, root)
+}
+
+/// The step of [`accept_part`] that keeps a root's sidecar entries (B1a, B2): the sidecar's
+/// bytes, records and the live memory of its decoded form are charged to `budget` before it is
+/// decoded, and stay charged while the entries are kept. A session's sidecar was validated
+/// against what the run had left, on a copy of the budget; it is charged here, as a cache
+/// hit's is. The entries are the root's in checkout paths, exactly those of the documents
+/// [`rewrite`] keeps, each naming its part. Over the budget, nothing is kept or charged and the
+/// root fails `limit_exceeded`.
+pub fn keep_part(
+    budget: &mut crate::expansions::Budget,
+    sidecar: &PartSidecar,
+    root: &Root,
+) -> Result<Kept> {
+    use crate::expansions::{Failure, Part};
+    let over = |failure: Failure| match failure {
+        Failure::Limit(limit) => anyhow::anyhow!("limit_exceeded: {limit}"),
+        other => anyhow::anyhow!("producer_output_invalid: nested expansions ({other})"),
+    };
+    let mut trial = *budget;
+    let (bytes, source) = match sidecar {
+        PartSidecar::None => return Ok(Kept::default()),
+        PartSidecar::OverBudget => anyhow::bail!("limit_exceeded: extension bytes"),
+        PartSidecar::Session(validated) => (validated.bytes(), Part::Resident),
+        PartSidecar::Cached(bytes) => (&bytes[..], Part::Cache),
+    };
+    let charge = trial.charge(bytes).map_err(over)?;
+    let parsed = crate::expansions::parse(bytes)
+        .map_err(|_| anyhow::anyhow!("producer_output_invalid: nested expansions"))?;
+    let mut seen = BTreeSet::new();
+    let mut kept = Vec::new();
+    for mut entry in parsed.documents {
+        let path = format!("{}/{}", root.dir, entry.path);
+        if !root.documents.contains(&path) || !seen.insert(path.clone()) {
+            continue;
+        }
+        entry.path = path;
+        entry.source = Some(source);
+        kept.push(entry);
+    }
+    *budget = trial;
+    Ok(Kept {
+        entries: Some(kept),
+        charge,
+    })
+}
+
 /// The per-root output cache (#1636): the rewritten output of each nested session's last
 /// emission, under `<producer state>/nested/`, keyed by the root's content key. Disposable: a
 /// missing, torn or foreign entry is a miss, and admission validates what a hit supplies.
@@ -401,6 +488,25 @@ struct Entry {
     sha256: String,
     length: u64,
     documents: u64,
+    /// The sidecar format stored with the output (#1690 B1a): `rax:1` with its entries'
+    /// length and SHA-256, or `bare` without them. An entry written before it is a miss.
+    format: String,
+    expansions_sha256: Option<String>,
+    expansions_length: Option<u64>,
+}
+
+/// The sidecar format of a cache entry that stored its root's entries (#1690).
+const RAX_FORMAT: &str = "rax:1";
+/// The format of a cache entry stored without them.
+const BARE_FORMAT: &str = "bare";
+
+/// A cache hit: the rewritten output, its document count, and the session's validated sidecar
+/// it was stored with, still undecoded, when it was stored with one (#1690 B2).
+#[derive(Debug, Eq, PartialEq)]
+pub struct CacheHit {
+    pub bytes: Vec<u8>,
+    pub documents: u64,
+    pub expansions: PartSidecar,
 }
 
 impl Cache {
@@ -410,42 +516,91 @@ impl Cache {
         }
     }
 
-    fn paths(&self, session: &str) -> (PathBuf, PathBuf) {
+    fn paths(&self, session: &str) -> (PathBuf, PathBuf, PathBuf) {
         (
             self.dir.join(format!("{session}.scip")),
             self.dir.join(format!("{session}.json")),
+            self.dir.join(format!("{session}.rax.json")),
         )
     }
 
-    /// The cached output of `session` for `key`, with its document count, read within `limit`
-    /// bytes.
-    pub fn get(&self, session: &str, key: &str, limit: u64) -> Option<(Vec<u8>, u64)> {
-        let (scip, json) = self.paths(session);
+    /// The cached output of `session` for `key`, with its document count and the sidecar it was
+    /// stored with, read within `limit` bytes. A stored sidecar larger than `allowance`, what
+    /// the run's expansion budget has left, is not read: the hit is [`PartSidecar::OverBudget`].
+    /// A `bare` entry is never reported with a sidecar.
+    pub fn get(&self, session: &str, key: &str, limit: u64, allowance: u64) -> Option<CacheHit> {
+        let (scip, json, rax) = self.paths(session);
         let entry: Entry = serde_json::from_slice(&read_bounded(&json, 4096)?).ok()?;
         if entry.key != key || entry.length > limit {
             return None;
         }
+        let expansions = match (
+            entry.format.as_str(),
+            &entry.expansions_sha256,
+            entry.expansions_length,
+        ) {
+            (BARE_FORMAT, None, None) => PartSidecar::None,
+            (RAX_FORMAT, Some(_), Some(length)) if length > allowance => PartSidecar::OverBudget,
+            (RAX_FORMAT, Some(sha256), Some(length)) => {
+                let bytes = read_bounded(&rax, length)?;
+                if bytes.len() as u64 != length || hex::encode(Sha256::digest(&bytes)) != *sha256 {
+                    return None;
+                }
+                PartSidecar::Cached(bytes)
+            }
+            _ => return None,
+        };
         let bytes = read_bounded(&scip, entry.length)?;
         (bytes.len() as u64 == entry.length && hex::encode(Sha256::digest(&bytes)) == entry.sha256)
-            .then_some((bytes, entry.documents))
+            .then_some(CacheHit {
+                bytes,
+                documents: entry.documents,
+                expansions,
+            })
     }
 
-    /// Replace `session`'s entry: the bytes first, then the entry that names them, each
-    /// written whole and renamed into place.
-    pub fn put(&self, session: &str, key: &str, bytes: &[u8], documents: u64) -> Result<()> {
+    /// Replace `session`'s entry: the bytes and the session's validated sidecar first, then the
+    /// entry that names them, each written whole and renamed into place, so the output and its
+    /// sidecar are stored under one write (#1690 B1a).
+    pub fn put(
+        &self,
+        session: &str,
+        key: &str,
+        bytes: &[u8],
+        documents: u64,
+        expansions: Option<&crate::expansions::ValidatedSidecar>,
+    ) -> Result<()> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&self.dir)
             .with_context(|| format!("create {}", self.dir.display()))?;
-        let (scip, json) = self.paths(session);
+        let (scip, json, rax) = self.paths(session);
         let _ = fs::remove_file(&json);
         replace(&scip, bytes)?;
+        let (format, expansions_sha256, expansions_length) = match expansions {
+            Some(validated) => {
+                let encoded = validated.bytes();
+                replace(&rax, encoded)?;
+                (
+                    RAX_FORMAT,
+                    Some(hex::encode(Sha256::digest(encoded))),
+                    Some(encoded.len() as u64),
+                )
+            }
+            None => {
+                let _ = fs::remove_file(&rax);
+                (BARE_FORMAT, None, None)
+            }
+        };
         let entry = Entry {
             key: key.to_owned(),
             sha256: hex::encode(Sha256::digest(bytes)),
             length: bytes.len() as u64,
             documents,
+            format: format.to_owned(),
+            expansions_sha256,
+            expansions_length,
         };
         replace(&json, &serde_json::to_vec(&entry)?)
     }
