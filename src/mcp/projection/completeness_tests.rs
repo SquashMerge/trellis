@@ -411,7 +411,7 @@ fn an_opaque_gap_with_a_call_shape_in_the_body_makes_outgoing_partial() {
     let fixture = PublishedFixture::new(
         &[(
             "src/o.rs",
-            "fn Target() {}\nfn O() {\n    Target();\n    wrap!(hidden());\n}\nfn P() {\n    Target();\n    json![1, 2];\n}\nfn Q() { wrap!(elsewhere()); }\n",
+            "fn Target() {}\nfn O() {\n    Target();\n    let _ = wrap!(hidden());\n}\nfn P() {\n    Target();\n    json![1, 2];\n}\nfn Q() { let _ = wrap!(elsewhere()); }\n",
         )],
         &[("src/o.rs", "src/o.rs")],
     );
@@ -630,7 +630,7 @@ fn a_callee_graph_lists_an_opaque_gap_with_a_call_shape_in_an_expanded_body() {
     let fixture = PublishedFixture::new(
         &[(
             "src/o.rs",
-            "fn Target() {}\nfn O() {\n    Target();\n    wrap!(hidden());\n}\nfn P() {\n    Target();\n    json![1, 2];\n}\n",
+            "fn Target() {}\nfn O() {\n    Target();\n    let _ = wrap!(hidden());\n}\nfn P() {\n    Target();\n    json![1, 2];\n}\n",
         )],
         &[("src/o.rs", "src/o.rs")],
     );
@@ -1332,7 +1332,7 @@ fn a_parenthesis_in_a_format_string_is_not_an_outgoing_gap() {
     let fixture = PublishedFixture::new(
         &[(
             "src/o.rs",
-            "fn Target() {}\nfn O() {\n    Target();\n    eprintln!(\"calls f() for {x}\", x = 1);\n    json![\"g()\" /* h() */];\n}\nfn P() {\n    Target();\n    wrap!(\"g()\", hidden());\n}\n",
+            "fn Target() {}\nfn O() {\n    Target();\n    eprintln!(\"calls f() for {x}\", x = 1);\n    json![\"g()\" /* h() */];\n}\nfn P() {\n    Target();\n    let _ = wrap!(\"g()\", hidden());\n}\n",
         )],
         &[("src/o.rs", "src/o.rs")],
     );
@@ -1451,8 +1451,16 @@ fn literals_in_user_or_shadowed_macros_could_hold_a_call() {
 /// `include!` is a gap.
 #[test]
 fn an_include_of_a_captured_document_could_hold_only_what_its_text_could() {
-    let lib = "pub fn target() -> i32 { 1 }\npub fn caller() { include!(\"inputs.rs\"); }\n";
+    // #1788 C3: an `include!` in item or statement position could bind in the includer, so
+    // the includes here are expressions.
+    let lib =
+        "pub fn target() -> i32 { 1 }\npub fn caller() { let _ = include!(\"inputs.rs\"); }\n";
     for (lib, inputs, gaps) in [
+        (
+            "pub fn target() -> i32 { 1 }\npub fn caller() { include!(\"inputs.rs\"); }\n",
+            "pub fn helper() -> i32 { 2 }\n",
+            json!([{"path":"src/lib.rs","line":2}]),
+        ),
         (lib, "pub fn helper() -> i32 { 2 }\n", json!([])),
         (lib, "pub fn helper() { wrap!(other()); }\n", json!([])),
         (
@@ -1466,12 +1474,12 @@ fn an_include_of_a_captured_document_could_hold_only_what_its_text_could() {
             json!([{"path":"src/inputs.rs","line":1},{"path":"src/lib.rs","line":2}]),
         ),
         (
-            "pub fn target() -> i32 { 1 }\npub fn caller() { include!(\"sub/../inputs.rs\"); }\n",
+            "pub fn target() -> i32 { 1 }\npub fn caller() { let _ = include!(\"sub/../inputs.rs\"); }\n",
             "pub fn helper() -> i32 { 2 }\n",
             json!([{"path":"src/lib.rs","line":2}]),
         ),
         (
-            "pub fn target() -> i32 { 1 }\npub fn caller() { include!(concat!(env!(\"OUT_DIR\"), \"/inputs.rs\")); }\n",
+            "pub fn target() -> i32 { 1 }\npub fn caller() { let _ = include!(concat!(env!(\"OUT_DIR\"), \"/inputs.rs\")); }\n",
             "pub fn helper() -> i32 { 2 }\n",
             json!([{"path":"src/lib.rs","line":2}]),
         ),
@@ -1570,7 +1578,7 @@ fn include_reads_are_shared_and_bounded() {
             format!(
                 "pub fn target() -> i32 {{ 1 }}\npub fn caller() {{\n{}}}\n",
                 (0..10)
-                    .map(|a| format!("    include!(\"a{a}.rs\");\n"))
+                    .map(|a| format!("    let _ = include!(\"a{a}.rs\");\n"))
                     .collect::<String>()
             ),
         )];
@@ -1588,7 +1596,7 @@ fn include_reads_are_shared_and_bounded() {
                 format!("src/a{a}.rs"),
                 names
                     .iter()
-                    .map(|name| format!("include!(\"{name}.rs\");\n"))
+                    .map(|name| format!("const _: () = include!(\"{name}.rs\");\n"))
                     .chain([format!("pub fn a{a}() {{}}\n")])
                     .collect(),
             ));
@@ -1679,7 +1687,7 @@ fn an_include_chain_past_the_depth_bound_is_a_gap() {
     let mut files: Vec<(String, String)> = vec![
         (
             "src/lib.rs".into(),
-            "pub fn target() -> i32 { 1 }\ninclude!(\"a0.rs\");\n".into(),
+            "pub fn target() -> i32 { 1 }\nconst _: i32 = include!(\"a0.rs\");\n".into(),
         ),
         (
             "src/leaf.rs".into(),
@@ -1694,7 +1702,7 @@ fn an_include_chain_past_the_depth_bound_is_a_gap() {
         };
         files.push((
             format!("src/a{a}.rs"),
-            format!("include!(\"{next}.rs\");\npub fn a{a}() {{}}\n"),
+            format!("const _: i32 = include!(\"{next}.rs\");\npub fn a{a}() {{}}\n"),
         ));
     }
     let files: Vec<(&str, &str)> = files
@@ -1745,7 +1753,7 @@ fn an_included_file_inherits_its_includers_bindings() {
         &[
             (
                 "src/lib.rs",
-                "use helper::json;\npub fn target() -> i32 { 1 }\npub fn caller() { include! { \"wrapper.rs\" } }\n",
+                "use helper::json;\npub fn target() -> i32 { 1 }\npub fn caller() { let _ = include! { \"wrapper.rs\" }; }\n",
             ),
             (
                 "src/wrapper.rs",
@@ -1767,7 +1775,8 @@ fn an_included_file_inherits_its_includers_bindings() {
 /// gap.
 #[test]
 fn include_summaries_merge_each_child_once_within_a_bound() {
-    let repeated: String = std::iter::repeat_n("include!(\"small.rs\");\n", 1000).collect();
+    let repeated: String =
+        std::iter::repeat_n("const _: () = include!(\"small.rs\");\n", 1000).collect();
     let many: String = (0..17_000).map(|n| format!("w{n} ")).collect();
     let big = format!("m! {{ {many} }}\npub fn big() {{}}\n");
     for (mid, extra, gaps) in [
@@ -1781,7 +1790,7 @@ fn include_summaries_merge_each_child_once_within_a_bound() {
             json!([]),
         ),
         (
-            "include!(\"big.rs\");\npub fn mid() {}\n".to_owned(),
+            "const _: () = include!(\"big.rs\");\npub fn mid() {}\n".to_owned(),
             ("src/big.rs", big.clone()),
             json!([{"path":"src/lib.rs","line":2}]),
         ),
@@ -1790,7 +1799,7 @@ fn include_summaries_merge_each_child_once_within_a_bound() {
             &[
                 (
                     "src/lib.rs",
-                    "pub fn target() -> i32 { 1 }\ninclude!(\"mid.rs\");\n",
+                    "pub fn target() -> i32 { 1 }\nconst _: () = include!(\"mid.rs\");\n",
                 ),
                 ("src/mid.rs", mid.as_str()),
                 (extra.0, extra.1.as_str()),
@@ -1840,7 +1849,7 @@ fn grouped_and_overlong_uses_prove_nothing_they_do_not_show() {
         &[
             (
                 "src/lib.rs",
-                "use {core::mem, helper::json};\npub fn target() -> i32 { 1 }\npub fn caller() { include! { \"wrapper.rs\" } }\n",
+                "use {core::mem, helper::json};\npub fn target() -> i32 { 1 }\npub fn caller() { let _ = include! { \"wrapper.rs\" }; }\n",
             ),
             (
                 "src/wrapper.rs",
@@ -1916,7 +1925,7 @@ fn placeholder_sample(text: &str, line: u64) {
 #[test]
 fn include_lookups_are_bounded_found_or_not() {
     let missing: String = (0..64)
-        .map(|n| format!("include!(\"missing{n}.rs\");\n"))
+        .map(|n| format!("const _: () = include!(\"missing{n}.rs\");\n"))
         .collect();
     let a = format!("{missing}pub fn a() {{}}\n");
     let fixture = PublishedFixture::new(
@@ -1925,7 +1934,7 @@ fn include_lookups_are_bounded_found_or_not() {
             ("src/inputs.rs", "pub fn helper() -> i32 { 2 }\n"),
             (
                 "src/lib.rs",
-                "pub fn target() -> i32 { 1 }\npub fn caller() { include!(\"inputs.rs\"); }\n",
+                "pub fn target() -> i32 { 1 }\npub fn caller() { let _ = include!(\"inputs.rs\"); }\n",
             ),
         ],
         &[],
@@ -1936,6 +1945,800 @@ fn include_lookups_are_bounded_found_or_not() {
         json!([{"path":"src/a.rs","line":1},{"path":"src/lib.rs","line":2}]),
         "{page}"
     );
+}
+
+/// #1788: a fixture's `src/lib.rs` body, its other files, and the text on the line expected
+/// to be its first gap.
+type MacroCase<'a> = (String, Vec<(&'a str, &'a str)>, &'a str);
+
+/// #1788: the incoming-calls completeness of `target` in `src/lib.rs` over `files`.
+fn target_completeness(files: &[(&str, &str)]) -> Value {
+    let fixture = PublishedFixture::new(files, &[]);
+    incoming_page(&fixture, ("src/lib.rs", "target"), 50, false)["data"]["completeness"].clone()
+}
+
+/// The 1-based line of the first line of `text` that contains `marker`.
+fn line_of(text: &str, marker: &str) -> u64 {
+    u64::try_from(text.lines().position(|line| line.contains(marker)).unwrap() + 1).unwrap()
+}
+
+/// #1788 (7.1): a literal in a literal-inert local macro, a qualified ecosystem macro, or a
+/// list macro in a document whose `macro_use` words are identifiers or whose `if !(…)` is the
+/// operator, cannot hold an unrelated call: incoming calls are `complete`. Outgoing calls of
+/// the invoking declaration still count an inert macro as a user macro.
+#[test]
+fn literal_inert_and_qualified_macros_leave_unrelated_calls_complete() {
+    const TARGET: &str = "pub fn target() -> i32 { 1 }\n";
+    for (body, invocation) in [
+        // P1, `selected_ensure!`.
+        (
+            "macro_rules! ensure_that { ($c:expr, $($m:tt)+) => { if !$c { return Err(format!($($m)+)); } }; }\npub fn caller(x: bool) -> Result<(), String> {\n    ensure_that!(x, \"piece.inc {}\", 1);\n    Ok(())\n}\n",
+            Some("ensure_that!(x"),
+        ),
+        // P2, transitive.
+        (
+            "macro_rules! inner { ($s:literal) => { let _ = format!($s); }; }\nmacro_rules! outer { ($s:literal) => { inner!($s); }; }\npub fn caller() {\n    outer!(\"piece.inc\");\n}\n",
+            Some("outer!(\""),
+        ),
+        // P3, self-recursive.
+        (
+            "macro_rules! each { () => {}; ($s:literal $(, $r:literal)*) => { let _ = $s; each!($($r),*); }; }\npub fn caller() {\n    each!(\"piece.inc\", \"other.inc\");\n}\n",
+            Some("each!(\"piece"),
+        ),
+        // P4, function-local, with a block.
+        (
+            "pub fn caller() -> i32 {\n    macro_rules! expired { ($label:literal, $body:block) => { { let _ = $label; $body } }; }\n    expired!(\"piece.inc\", { 1 })\n}\n",
+            Some("expired!(\""),
+        ),
+        // P5, generated test items.
+        (
+            "macro_rules! per_tool { ($($name:ident => $lit:literal),* $(,)?) => { $( #[test] fn $name() { helper($lit); } )* }; }\npub fn helper(_: &str) {}\nper_tool! { first => \"piece.inc\", second => \"other.inc\" }\n",
+            None,
+        ),
+        // P6, a re-export is harmless.
+        (
+            "macro_rules! m { ($s:literal) => { let _ = $s; }; }\npub(crate) use m;\npub fn caller() {\n    m!(\"piece.inc\");\n}\n",
+            Some("m!(\"piece"),
+        ),
+        (
+            "macro_rules! m { ($s:literal) => { let _ = $s; }; }\nmod inner {\n    use crate::other::m;\n    pub fn caller() {\n        m!(\"piece.inc\");\n    }\n}\n",
+            None,
+        ),
+        // P7, qualified ecosystem macros.
+        (
+            "pub async fn caller(f: impl std::future::Future<Output = ()>) {\n    tokio::select! { _ = f => { let _ = \"piece.inc\"; } }\n}\n",
+            None,
+        ),
+        (
+            "pub async fn caller() {\n    let _ = ::tokio::join!(async { \"piece.inc\" });\n}\n",
+            None,
+        ),
+        (
+            "pub fn caller() {\n    let _ = tracing::info_span!(\"piece.inc\");\n}\n",
+            None,
+        ),
+        // P8, C2. A `macro_use` word in a macro's tokens still counts (N13), so the
+        // identifier stays outside `json!`.
+        (
+            "pub struct Flags { pub macro_use: bool }\npub fn caller(flags: &Flags) -> serde_json::Value {\n    let macro_use = flags.macro_use;\n    let _ = macro_use;\n    serde_json::json!([\"piece.inc\"])\n}\n",
+            None,
+        ),
+        // P9, C1.
+        (
+            "pub fn caller(x: &str) -> serde_json::Value {\n    serde_json::json!([if !(x.contains(\"piece.inc\")) { 1 } else { 2 }])\n}\n",
+            None,
+        ),
+        // `thread_local!` at item level, with a qualified list macro elsewhere.
+        (
+            "thread_local! { static X: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }\npub fn caller() -> serde_json::Value {\n    serde_json::json!([\"piece.inc\"])\n}\n",
+            None,
+        ),
+        // An untrusted macro in expression position, with a list macro elsewhere.
+        (
+            "pub fn caller() -> serde_json::Value {\n    let _ = other!(x);\n    serde_json::json!([\"piece.inc\"])\n}\n",
+            None,
+        ),
+    ] {
+        let lib = format!("{TARGET}{body}");
+        let files = [
+            ("src/lib.rs", lib.as_str()),
+            ("src/piece.inc", "target()\n"),
+        ];
+        let completeness = target_completeness(&files);
+        assert_eq!(completeness["status"], "complete", "{lib} {completeness}");
+        assert_eq!(completeness["gapDocuments"], 0, "{lib} {completeness}");
+        if let Some(invocation) = invocation {
+            // A literal-inert macro is still a user macro for calls inside a declaration.
+            let fixture = PublishedFixture::new(&files, &[]);
+            let page = outgoing_page(&fixture, "src/lib.rs", "caller", false);
+            assert_eq!(page["partial"], true, "{lib} {page}");
+            let line = line_of(&lib, invocation);
+            let first = page["data"]["completeness"]["gaps"][0]["line"]
+                .as_u64()
+                .unwrap();
+            assert!(first <= line, "{lib} {page}");
+        }
+    }
+    // P1 with the target as an argument identifier: partial at the invocation.
+    let lib = "pub fn target() -> i32 { 1 }\nmacro_rules! ensure_that { ($c:expr, $($m:tt)+) => { if !$c { return Err(format!($($m)+)); } }; }\npub fn caller() -> Result<(), String> {\n    ensure_that!(target() > 0, \"message\");\n    Ok(())\n}\n";
+    let completeness = target_completeness(&[("src/lib.rs", lib)]);
+    assert_eq!(completeness["status"], "partial", "{completeness}");
+    assert_eq!(
+        completeness["gaps"],
+        json!([{"path":"src/lib.rs","line":4}]),
+        "{completeness}"
+    );
+}
+
+/// #1788 P10: an inert macro forwarding `"{LIMIT}"` to `format!` still leaves a references
+/// gap at the placeholder's `{`.
+#[test]
+fn an_inert_macros_placeholder_is_still_a_reference_gap() {
+    placeholder_sample(
+        "// LIMIT\nmacro_rules! say { ($s:literal) => { format!($s) }; }\npub fn f() -> String {\n    say!(\"{LIMIT}\")\n}\n",
+        4,
+    );
+}
+
+/// #1788 (7.2): programs stable Rust accepts in which a literal, or a module a macro loads,
+/// could bring in a call of `target` without spelling it. Each keeps the invoking document
+/// `partial` at the first place that could hold it; the scanner tests show the invocation
+/// itself is charged.
+#[test]
+fn literals_a_macro_could_forward_stay_partial() {
+    const TARGET: &str = "pub fn target() -> i32 { 1 }\n";
+    let cases: Vec<MacroCase<'_>> = vec![
+        // N1, transitive forwarding into `include!`, two and three deep.
+        (
+            "macro_rules! inner { ($s:literal) => { include!($s) }; }\nmacro_rules! outer { ($s:literal) => { inner!($s) }; }\npub fn caller() -> i32 { outer!(\"code parts/piece.inc\") }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        (
+            "macro_rules! a { ($s:literal) => { include!($s) }; }\nmacro_rules! b { ($s:literal) => { a!($s) }; }\nmacro_rules! c { ($s:literal) => { b!($s) }; }\npub fn caller() -> i32 { c!(\"code parts/piece.inc\") }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        // N2.
+        (
+            "macro_rules! fwd { ($x:tt) => { include!($x) }; }\npub fn caller() -> i32 { fwd!(\"code parts/piece.inc\") }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        // N3, through a local forwarder that is not inert, and through one from elsewhere.
+        (
+            "macro_rules! relay { ($s:literal) => { include!($s) }; }\nmacro_rules! wrap { ($($t:tt)*) => { relay!($($t)*) }; }\npub fn caller() -> i32 { wrap!(\"code parts/piece.inc\") }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        (
+            "use crate::fwd::relay;\nmacro_rules! wrap { ($($t:tt)*) => { relay!($($t)*) }; }\npub fn caller() -> i32 { wrap!(\"code parts/piece.inc\") }\n".into(),
+            vec![(
+                "src/fwd.rs",
+                "macro_rules! relay { ($s:literal) => { include!($s) }; }\npub(crate) use relay;\npub fn helper() {}\n",
+            )],
+            "pub fn caller",
+        ),
+        // N4, assembled invocations.
+        (
+            "macro_rules! m { ($a:tt, $c:tt) => { $a ! $c }; }\npub fn caller() -> i32 { m!(include, (\"code parts/piece.inc\")) }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        (
+            "macro_rules! m { ($b:tt, $a:ident, $c:tt) => { $a $b $c }; }\npub fn caller() -> i32 { m!(!, include, (\"code parts/piece.inc\")) }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        (
+            "macro_rules! m { ($($t:tt),*) => { $($t)* }; }\npub fn caller() -> i32 { m!(include, !, (\"code parts/piece.inc\")) }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        // N5, metavariable paths.
+        (
+            "macro_rules! m { ($m:ident, $s:literal) => { $m!($s) }; }\npub fn caller() -> i32 { m!(include, \"code parts/piece.inc\") }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        (
+            "#[macro_export]\nmacro_rules! fwd { ($s:literal) => { include!($s) }; }\nmacro_rules! m { ($s:literal) => { $crate::fwd!($s) }; }\npub fn caller() -> i32 { m!(\"code parts/piece.inc\") }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        (
+            "macro_rules! m { ($i:ident, $s:literal) => { $i::json!($s) }; }\npub fn caller() -> i32 { m!(helper, \"code parts/piece.inc\") }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        // N6, concatenation and a nested definition.
+        (
+            "macro_rules! m { ($s:literal) => { include!(concat!($s, \".inc\")) }; }\npub fn caller() -> i32 { m!(\"code parts/piece\") }\n".into(),
+            vec![],
+            "macro_rules! m",
+        ),
+        (
+            "macro_rules! m { ($s:literal) => { macro_rules! n { () => { include!($s) } } }; }\nm!(\"code parts/piece.inc\");\npub fn caller() -> i32 { n!() }\n".into(),
+            vec![],
+            "m!(\"code",
+        ),
+        // N7, attributes.
+        (
+            "macro_rules! m { ($s:literal) => { #[path = $s] mod x; }; }\nm!(\"code.inc\");\npub fn caller() -> i32 { x::f() }\n".into(),
+            vec![],
+            "macro_rules! m",
+        ),
+        // N8, resolution.
+        (
+            "pub fn caller() -> i32 { m!(\"code parts/piece.inc\") }\nmacro_rules! m { ($s:literal) => { $s }; }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        (
+            "pub fn other() -> i32 { macro_rules! m { ($s:literal) => { $s }; } m!(1) }\npub fn caller() -> i32 { m!(\"code parts/piece.inc\") }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        (
+            "macro_rules! m { ($s:literal) => { $s }; }\npub(crate) use m;\npub fn caller() -> i32 { crate::m!(\"code parts/piece.inc\") }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        (
+            "#[cfg(any())]\nmacro_rules! m { ($s:literal) => { $s }; }\nuse crate::fwd::m;\npub fn caller() -> i32 { m!(\"code parts/piece.inc\") }\n".into(),
+            vec![(
+                "src/fwd.rs",
+                "macro_rules! m { ($s:literal) => { include!($s) }; }\npub(crate) use m;\npub fn helper() {}\n",
+            )],
+            "pub fn caller",
+        ),
+        (
+            "macro_rules! m { ($s:literal) => { $s }; }\nmacro_rules! m { ($s:literal) => { include!($s) }; }\npub fn caller() -> i32 { m!(\"code parts/piece.inc\") }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        (
+            "cfg_if::cfg_if! { if #[cfg(all())] { macro_rules! m { ($s:literal) => { include!($s) }; } } }\npub fn caller() -> i32 { m!(\"code parts/piece.inc\") }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        // N9: a macro-expanded definition between the inert one and its invocation. Stable
+        // rustc 1.98.1 rejects this program (E0659); C3 keeps it partial anyway.
+        (
+            "macro_rules! m { ($s:literal) => { $s }; }\ncrate::define!();\npub fn caller() -> i32 { m!(\"code parts/piece.inc\") }\n".into(),
+            vec![(
+                "src/fwd.rs",
+                "#[macro_export]\nmacro_rules! define { () => { macro_rules! m { ($s:literal) => { include!($s) } } }; }\npub fn helper() {}\n",
+            )],
+            "pub fn caller",
+        ),
+        // N11, a poisoned document.
+        (
+            "use helper as serde_json;\nmacro_rules! m { ($s:literal) => { format!($s) }; }\npub fn caller() -> String { m!(\"code parts/piece.inc\") }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        // T1: a repetition could extend a fixed path with a qualifier (Prime2 on #1799).
+        (
+            "macro_rules! run { ($file:literal $(, $q:ident)?) => { $($q ::)? std::stringify!($file) }; }\npub fn caller() -> &'static str { let x = run!(\"code parts/piece.inc\", fwd); x }\n".into(),
+            vec![(
+                "src/fwd.rs",
+                "pub mod std { pub use crate::forward as stringify; }\npub fn helper() {}\n",
+            )],
+            "pub fn caller",
+        ),
+        // N12, B qualification.
+        (
+            "pub fn caller() -> i32 { helper::select! { \"code parts/piece.inc\" } }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        (
+            "pub fn caller() -> i32 { select! { \"code parts/piece.inc\" } }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        (
+            "use tokio::select;\npub fn caller() -> i32 { select! { \"code parts/piece.inc\" } }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        (
+            "mod tokio { pub use helper::relay as select; }\npub fn caller() -> i32 { tokio::select! { \"code parts/piece.inc\" } }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        (
+            "use {core::mem, helper::tokio};\npub fn caller() -> i32 { tokio::select! { \"code parts/piece.inc\" } }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        // N13, C1 and C2 limits.
+        (
+            "macro_rules! r#if { ($s:literal) => { include!($s) }; }\npub fn caller() -> i32 { r#if!(\"code parts/piece.inc\") }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        (
+            "#[cfg_attr(all(), macro_use)]\nextern crate helper;\npub fn caller() -> serde_json::Value { serde_json::json!([\"code parts/piece.inc\"]) }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+        (
+            "pub fn caller() -> serde_json::Value { let _ = other! { macro_use }; serde_json::json!([\"code parts/piece.inc\"]) }\n".into(),
+            vec![],
+            "pub fn caller",
+        ),
+    ];
+    for (body, extra, first) in cases {
+        let lib = format!("{TARGET}{body}");
+        let mut files = vec![
+            ("src/lib.rs", lib.as_str()),
+            ("src/code parts/piece.inc", "target()\n"),
+            ("src/code.inc", "pub fn f() -> i32 { target() }\n"),
+        ];
+        files.extend(extra);
+        let completeness = target_completeness(&files);
+        assert_eq!(completeness["status"], "partial", "{lib} {completeness}");
+        let line = line_of(&lib, first);
+        assert!(
+            completeness["gaps"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"path":"src/lib.rs","line":line})),
+            "{lib} {completeness}"
+        );
+    }
+}
+
+/// #1788 N14 to N17, Prime2's four holes: each keeps the invoking document `partial`, with the
+/// gap at the invocation.
+#[test]
+fn prime2s_four_fallback_holes_stay_partial() {
+    const TARGET: &str = "pub fn target() -> i32 { 1 }\n";
+    let cases: Vec<(String, Vec<(&str, &str)>)> = vec![
+        // N14, shadowing through `#[macro_use] mod`, out of line and inline.
+        (
+            "macro_rules! m { ($s:literal) => { $s }; }\n#[macro_use]\nmod fwd;\npub fn caller() -> i32 { m!(\"code parts/piece.inc\") }\n".into(),
+            vec![(
+                "src/fwd.rs",
+                "macro_rules! m { ($s:literal) => { include!($s) }; }\npub fn helper() {}\n",
+            )],
+        ),
+        (
+            "macro_rules! m { ($s:literal) => { $s }; }\n#[macro_use]\nmod fwd { macro_rules! m { ($s:literal) => { include!($s) }; } pub fn helper() {} }\npub fn caller() -> i32 { m!(\"code parts/piece.inc\") }\n".into(),
+            vec![],
+        ),
+        // N15, qualifier stripping.
+        (
+            "macro_rules! strip { (tokio :: $($t:tt)*) => { $($t)* }; }\npub fn caller() -> i32 { strip!(tokio::select!(\"code parts/piece.inc\")) }\n".into(),
+            vec![],
+        ),
+        (
+            "macro_rules! strip { (tokio :: $e:expr) => { $e }; }\npub fn caller() -> i32 { strip!(tokio::select!(\"code parts/piece.inc\")) }\n".into(),
+            vec![],
+        ),
+        (
+            "macro_rules! strip { ($q:ident $c:tt $($t:tt)*) => { $($t)* }; }\npub fn caller() -> i32 { strip!(tokio :: select!(\"code parts/piece.inc\")) }\n".into(),
+            vec![],
+        ),
+        // N16, a forwarded `#[path]` item.
+        (
+            "macro_rules! items { ($($i:item)*) => { $($i)* }; }\npub fn caller() -> i32 { items! { #[path = \"code.inc\"] mod hidden; } hidden::f() }\n".into(),
+            vec![],
+        ),
+        (
+            "macro_rules! items { ($($i:item)*) => { $($i)* }; }\npub fn caller() -> i32 { items! { #[cfg_attr(all(), path = \"code.inc\")] mod hidden; } hidden::f() }\n".into(),
+            vec![],
+        ),
+        // N17, `async!` in edition 2015, and the `try!` and `dyn!` controls.
+        (
+            "macro_rules! async { ($s:literal) => { include!($s) }; }\npub fn caller() -> i32 { async!(\"code parts/piece.inc\") }\n".into(),
+            vec![("Cargo.toml", "[package]\nname = \"e2015\"\nversion = \"0.1.0\"\nedition = \"2015\"\n")],
+        ),
+        (
+            "macro_rules! try { ($s:literal) => { include!($s) }; }\npub fn caller() -> i32 { try!(\"code parts/piece.inc\") }\n".into(),
+            vec![("Cargo.toml", "[package]\nname = \"e2015\"\nversion = \"0.1.0\"\nedition = \"2015\"\n")],
+        ),
+        (
+            "macro_rules! dyn { ($s:literal) => { include!($s) }; }\npub fn caller() -> i32 { dyn!(\"code parts/piece.inc\") }\n".into(),
+            vec![("Cargo.toml", "[package]\nname = \"e2015\"\nversion = \"0.1.0\"\nedition = \"2015\"\n")],
+        ),
+    ];
+    for (body, extra) in cases {
+        let lib = format!("{TARGET}{body}");
+        let mut files = vec![
+            ("src/lib.rs", lib.as_str()),
+            ("src/code parts/piece.inc", "target()\n"),
+            ("src/code.inc", "pub fn f() -> i32 { target() }\n"),
+        ];
+        files.extend(extra.iter().copied());
+        let completeness = target_completeness(&files);
+        assert_eq!(completeness["status"], "partial", "{lib} {completeness}");
+        // Edition 2015's macro names may not parse as Rust 2024 here, so for N17 only the
+        // status is pinned.
+        if extra.is_empty() || extra[0].0 != "Cargo.toml" {
+            let line = line_of(&lib, "pub fn caller");
+            assert!(
+                completeness["gaps"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!({"path":"src/lib.rs","line":line})),
+                "{lib} {completeness}"
+            );
+            // Outgoing calls of the invoking declaration stay partial at the invocation.
+            let fixture = PublishedFixture::new(&files, &[]);
+            let page = outgoing_page(&fixture, "src/lib.rs", "caller", false);
+            assert_eq!(
+                page["data"]["completeness"]["gaps"],
+                json!([{"path":"src/lib.rs","line":line}]),
+                "{lib} {page}"
+            );
+        }
+    }
+}
+
+/// #1788 N18 to N22 and their #1738 variants: a macro that could generate a binding, or load
+/// a module file, keeps the invoking document `partial`.
+#[test]
+fn generated_bindings_and_module_loads_stay_partial() {
+    const TARGET: &str = "pub fn target() -> i32 { 1 }\n";
+    let forwarder = (
+        "src/fwd.rs",
+        "#[macro_export]\nmacro_rules! select { ($p:literal) => { include!($p) }; }\n#[macro_export]\nmacro_rules! stringify { ($p:literal) => { include!($p) }; }\n#[macro_export]\nmacro_rules! json { ($p:literal) => { include!($p) }; }\npub fn helper() {}\n",
+    );
+    let cases: Vec<MacroCase<'_>> = vec![
+        // N18, a generated binding for a qualifier, and its variants.
+        (
+            "macro_rules! shadow { ($name:ident) => { mod $name { pub(crate) use crate::select; } }; }\nshadow!(tokio);\npub fn caller() -> i32 {\n    tokio::select!(\"code parts/piece.inc\")\n}\n".into(),
+            vec![forwarder],
+            "macro_rules! shadow",
+        ),
+        (
+            "use crate::shadows::shadow;\nshadow!(tokio);\npub fn caller() -> i32 {\n    tokio::select!(\"code parts/piece.inc\")\n}\n".into(),
+            vec![
+                forwarder,
+                (
+                    "src/shadows.rs",
+                    "macro_rules! shadow { ($name:ident) => { mod $name { pub(crate) use crate::select; } }; }\npub(crate) use shadow;\npub fn helper() {}\n",
+                ),
+            ],
+            "tokio::select!",
+        ),
+        (
+            "macro_rules! shadow { ($name:ident) => { mod $name { pub(crate) use crate::select; } }; }\npub fn caller() -> i32 {\n    shadow!(tokio);\n    tokio::select!(\"code parts/piece.inc\")\n}\n".into(),
+            vec![forwarder],
+            "macro_rules! shadow",
+        ),
+        (
+            "macro_rules! pass { ($($t:tt)*) => { $($t)* }; }\nuse crate::shadows::shadow;\npass!(shadow!(tokio););\npub fn caller() -> i32 {\n    tokio::select!(\"code parts/piece.inc\")\n}\n".into(),
+            vec![
+                forwarder,
+                (
+                    "src/shadows.rs",
+                    "macro_rules! shadow { ($name:ident) => { mod $name { pub(crate) use crate::select; } }; }\npub(crate) use shadow;\npub fn helper() {}\n",
+                ),
+            ],
+            "tokio::select!",
+        ),
+        (
+            "macro_rules! shadow { ($name:ident) => { mod $name { pub(crate) use crate::json; } }; }\nshadow!(serde_json);\npub fn caller() -> i32 {\n    serde_json::json!(\"code parts/piece.inc\")\n}\n".into(),
+            vec![forwarder],
+            "macro_rules! shadow",
+        ),
+        // N19, a generated binding inside an inert-looking transcriber.
+        (
+            "macro_rules! wrap { ($alias:ident, $file:literal) => { mod $alias { pub(crate) use crate::stringify; } std::stringify!($file) }; }\npub fn caller() -> i32 {\n    wrap!(std, \"code parts/piece.inc\")\n}\n".into(),
+            vec![forwarder],
+            "macro_rules! wrap",
+        ),
+        // N20, an out-of-line module from a macro; `hidden.rs` is not captured.
+        (
+            "macro_rules! load { (\"piece\") => { mod hidden; }; }\nload!(\"piece\");\npub fn caller() -> i32 { hidden::f() }\n".into(),
+            vec![],
+            "macro_rules! load",
+        ),
+        (
+            "macro_rules! load { () => { mod hidden; }; }\nload!();\npub fn caller() -> i32 { hidden::f() }\n".into(),
+            vec![],
+            "macro_rules! load",
+        ),
+        (
+            "macro_rules! items { ($($i:item)*) => { $($i)* }; }\nitems! { mod hidden; }\npub fn caller() -> i32 { hidden::f() }\n".into(),
+            vec![],
+            "items! {",
+        ),
+        (
+            "macro_rules! load { ($n:ident) => { mod $n; }; }\nload!(hidden);\npub fn caller() -> i32 { hidden::f() }\n".into(),
+            vec![],
+            "macro_rules! load",
+        ),
+        // C4 charges the invocation itself: here it comes before the definition.
+        (
+            "crate::load!();\n#[macro_export]\nmacro_rules! load { () => { mod hidden; }; }\npub fn caller() -> i32 { hidden::f() }\n".into(),
+            vec![],
+            "crate::load!();",
+        ),
+        // N21, `include!` in item position: the included text binds in the includer's scope.
+        (
+            "include!(\"defs.rs\");\npub fn caller() -> i32 {\n    serde_json::json!(\"code parts/piece.inc\")\n}\n".into(),
+            vec![
+                forwarder,
+                (
+                    "src/defs.rs",
+                    "mod serde_json { pub use crate::json; }\npub fn defs() {}\n",
+                ),
+            ],
+            "include!(\"defs.rs\")",
+        ),
+        // N22, keywords through captures, and the variants.
+        (
+            "macro_rules! load { ($keyword:ident, $name:ident) => { $keyword $name; }; }\nload!(mod, hidden);\npub fn caller() -> i32 { hidden::f() }\n".into(),
+            vec![],
+            "load!(mod, hidden)",
+        ),
+        (
+            "macro_rules! load { ($keyword:ident, $name:ident) => { $keyword $name; }; }\nload!(mod, tokio);\npub fn caller() -> i32 {\n    tokio::select!(\"code parts/piece.inc\")\n}\n".into(),
+            vec![("src/tokio.rs", "pub(crate) use crate::select;\npub fn helper() {}\n"), forwarder],
+            "load!(mod, tokio)",
+        ),
+        (
+            "macro_rules! load { ($k:ident, $n:ident) => { $k $n; }; }\nmacro_rules! outer { ($k:ident, $n:ident) => { load!($k, $n); }; }\nouter!(mod, tokio);\npub fn caller() -> i32 {\n    tokio::select!(\"code parts/piece.inc\")\n}\n".into(),
+            vec![("src/tokio.rs", "pub(crate) use crate::select;\npub fn helper() {}\n"), forwarder],
+            "outer!(mod, tokio)",
+        ),
+        (
+            "macro_rules! load { ($keyword:tt, $name:ident) => { $keyword $name; }; }\nload!(mod, hidden);\npub fn caller() -> i32 { hidden::f() }\n".into(),
+            vec![],
+            "load!(mod, hidden)",
+        ),
+        (
+            "thread_local! { static X: i32 = { #[path = \"code.inc\"] mod hidden; hidden::f() }; }\npub fn caller() -> i32 { X.with(|x| *x) }\n".into(),
+            vec![],
+            "thread_local!",
+        ),
+    ];
+    for (body, extra, first) in cases {
+        let lib = format!("{TARGET}{body}");
+        let mut files = vec![
+            ("src/lib.rs", lib.as_str()),
+            ("src/code parts/piece.inc", "target()\n"),
+            ("src/code.inc", "pub fn f() -> i32 { target() }\n"),
+        ];
+        files.extend(extra);
+        let completeness = target_completeness(&files);
+        assert_eq!(completeness["status"], "partial", "{lib} {completeness}");
+        let line = line_of(&lib, first);
+        assert!(
+            completeness["gaps"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"path":"src/lib.rs","line":line})),
+            "{lib} {completeness}"
+        );
+    }
+}
+
+/// #1788 N10: an included file's local macros count only from a clean includer, and an
+/// includer's own definition never proves an invocation in the included text.
+#[test]
+fn included_local_macros_follow_the_includer() {
+    for (lib, inputs) in [
+        (
+            "use helper::json;\npub fn target() -> i32 { 1 }\npub fn caller() { let _ = include!(\"inputs.rs\"); }\n",
+            "macro_rules! m { ($s:literal) => { json!($s) }; }\npub fn helper() { let _ = m!(\"code parts/piece.inc\"); }\n",
+        ),
+        (
+            "macro_rules! m { ($s:literal) => { $s }; }\npub fn target() -> i32 { 1 }\npub fn caller() { let _ = include!(\"inputs.rs\"); }\n",
+            "pub fn helper() { let _ = m!(\"code parts/piece.inc\"); }\n",
+        ),
+    ] {
+        let completeness = target_completeness(&[
+            ("src/lib.rs", lib),
+            ("src/inputs.rs", inputs),
+            ("src/code parts/piece.inc", "target()\n"),
+        ]);
+        assert_eq!(completeness["status"], "partial", "{lib} {completeness}");
+        assert!(
+            completeness["gaps"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"path":"src/lib.rs","line":line_of(lib, "include!")})),
+            "{lib} {completeness}"
+        );
+    }
+}
+
+/// #1788 A5 (7.3): the bounds on local macros apply per document, an `include!` target
+/// included.
+#[test]
+fn local_macro_bounds_apply_per_document() {
+    let many = |count: usize, prefix: &str| -> String {
+        let mut text: String = (0..count)
+            .map(|n| format!("macro_rules! {prefix}{n} {{ ($s:literal) => {{ $s }}; }}\n"))
+            .collect();
+        text.push_str(&format!("pub fn {prefix}_caller() {{\n"));
+        for n in 0..count {
+            text.push_str(&format!(
+                "    let _ = {prefix}{n}!(\"code parts/piece.inc\");\n"
+            ));
+        }
+        text.push_str("}\n");
+        text
+    };
+    // B1: 64 definitions are read, the 65th is not.
+    for (count, gaps) in [(64, 0), (65, 1)] {
+        let lib = format!("pub fn target() -> i32 {{ 1 }}\n{}", many(count, "m"));
+        let completeness = target_completeness(&[
+            ("src/lib.rs", lib.as_str()),
+            ("src/code parts/piece.inc", "target()\n"),
+        ]);
+        assert_eq!(completeness["gapDocuments"], gaps, "{count} {completeness}");
+        if gaps > 0 {
+            assert_eq!(
+                completeness["gaps"],
+                json!([{"path":"src/lib.rs","line":line_of(&lib, "m64!")}]),
+                "{completeness}"
+            );
+        }
+    }
+    // B2: a chain of nine local macros is past the depth bound; eight is within it.
+    for (depth, gaps) in [(8, 0), (9, 1)] {
+        let mut lib = "pub fn target() -> i32 { 1 }\nmacro_rules! c0 { ($s:literal) => { $s }; }\n"
+            .to_owned();
+        for n in 1..=depth {
+            lib.push_str(&format!(
+                "macro_rules! c{n} {{ ($s:literal) => {{ c{}!($s) }}; }}\n",
+                n - 1
+            ));
+        }
+        lib.push_str(&format!(
+            "pub fn caller() -> &'static str {{\n    c{depth}!(\"code parts/piece.inc\")\n}}\n"
+        ));
+        let completeness = target_completeness(&[
+            ("src/lib.rs", lib.as_str()),
+            ("src/code parts/piece.inc", "target()\n"),
+        ]);
+        assert_eq!(completeness["gapDocuments"], gaps, "{depth} {completeness}");
+    }
+    // B3: the definition that crosses 64 KiB is not inert; an earlier one is.
+    let lib = format!(
+        "pub fn target() -> i32 {{ 1 }}\nmacro_rules! early {{ ($s:literal) => {{ ($s, \"{}\") }}; }}\nmacro_rules! late {{ ($s:literal) => {{ ($s, \"{}\") }}; }}\npub fn caller() {{\n    let _ = early!(\"code parts/piece.inc\");\n    let _ = late!(\"code parts/piece.inc\");\n}}\n",
+        "x".repeat(40 << 10),
+        "x".repeat(30 << 10),
+    );
+    let completeness = target_completeness(&[
+        ("src/lib.rs", lib.as_str()),
+        ("src/code parts/piece.inc", "target()\n"),
+    ]);
+    assert_eq!(
+        completeness["gaps"],
+        json!([{"path":"src/lib.rs","line":line_of(&lib, "late!(")}]),
+        "{completeness}"
+    );
+    // B4: an includer with 64 definitions includes a target with its own 64.
+    let lib = format!(
+        "pub fn target() -> i32 {{ 1 }}\n{}pub fn caller() {{ let _ = include!(\"inputs.rs\"); }}\n",
+        many(64, "m")
+    );
+    let inputs = many(64, "n");
+    let completeness = target_completeness(&[
+        ("src/lib.rs", lib.as_str()),
+        ("src/inputs.rs", inputs.as_str()),
+        ("src/code parts/piece.inc", "target()\n"),
+    ]);
+    assert_eq!(completeness["status"], "complete", "{completeness}");
+}
+
+/// #1788 7.4: no producer credit for a Rust `callee` gap. Admitted producer rows stay
+/// visible, and the calls answer is decided by the fallback alone: a user macro's literal
+/// keeps the invoking document partial whatever settlement seal the reference inventory
+/// holds, and the same document with an inert local macro comes back complete.
+#[test]
+#[cfg(feature = "test-support")]
+fn producer_rows_settle_no_rust_call_gap() {
+    use crate::graph_query::GraphDirection::Callers;
+    use crate::store::mcp_read::producer_reference_tests::ReferenceFixture;
+
+    // Incoming calls are read at the admitted head only.
+    let calls = |fixture: &ReferenceFixture, pin, root: &crate::native_records::Declaration| {
+        let read = fixture.store.evidence_response().unwrap();
+        let found = read
+            .mcp_incoming_excluding_bound_elsewhere(
+                &root.syntax_id,
+                0,
+                50,
+                Some(pin),
+                Some("rust-analyzer"),
+                false,
+                &mut || Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        found.unmeasured
+    };
+    // Seal every Rust reference gap of every payload, as a published, stored or inherited
+    // seal would.
+    let seal = |fixture: &ReferenceFixture| {
+        fixture.edit(
+            "INSERT OR IGNORE INTO semantic_reference_regions(payload_id,start_byte,end_byte,body)
+             SELECT p.payload_id,g.start_byte,g.end_byte,'{}'
+             FROM native_version_capability_gaps g
+             JOIN document_versions v ON v.vid=g.vid
+             JOIN semantic_payloads p ON p.version_id=v.id
+             WHERE g.kind='reference'",
+        );
+    };
+    for (suffix, gaps) in [
+        // A user macro: partial at its line.
+        ("pub fn relayed() { relay!(Present, \"piece.inc\"); }\n", 1),
+        // An inert local macro: complete.
+        (
+            "macro_rules! keep { ($i:ident, $s:literal) => { let _ = ($s, stringify!($i)); }; }\npub fn relayed() { keep!(Present, \"piece.inc\"); }\n",
+            0,
+        ),
+    ] {
+        let fixture = ReferenceFixture::split_with_source_suffix(suffix);
+        let source = fixture.source_text();
+        let absent = fixture.endpoint("absent");
+        let check = |unmeasured: crate::store::unmeasured::Unmeasured| {
+            assert_eq!(unmeasured.documents, gaps, "{suffix}");
+            if gaps > 0 {
+                assert_eq!(
+                    unmeasured.samples,
+                    [crate::store::unmeasured::UnmeasuredPlace {
+                        path: "src/lib.rs".into(),
+                        line: line_of(&source, "relay!"),
+                    }],
+                    "{suffix}"
+                );
+            }
+        };
+        // The admitted producer rows are still returned.
+        let references = fixture.relation(
+            fixture.pin,
+            Callers,
+            &[&fixture.target],
+            &Default::default(),
+        );
+        assert!(references.totals[0] > 0, "{suffix}");
+        // The published seal, then every reference gap sealed in the index.
+        check(calls(&fixture, fixture.pin, &absent));
+        seal(&fixture);
+        check(calls(&fixture, fixture.pin, &absent));
+        // A seal inherited through a delta reuse.
+        let head = fixture.advance();
+        seal(&fixture);
+        check(calls(&fixture, head, &absent));
+    }
+}
+
+/// #1788: Rust's whitespace separates tokens, so N22's keyword passed with an invisible
+/// U+200E after it still binds and loads a module (Prime2 on #1799).
+#[test]
+fn an_invisible_separator_does_not_hide_a_binding_word() {
+    for lib in [
+        "pub fn target() -> i32 { 1 }\nmacro_rules! load { ($keyword:ident, $name:ident) => { $keyword $name; }; }\nload!(mod\u{200E}, tokio);\npub fn caller() -> i32 {\n    tokio::select!(\"code parts/piece.inc\")\n}\n",
+        "pub fn target() -> i32 { 1 }\nmacro_rules! load { ($keyword:ident, $name:ident) => { $keyword $name; }; }\nload!(mod\u{200E}, hidden);\npub fn caller() -> i32 { hidden::f() }\n",
+    ] {
+        let completeness = target_completeness(&[
+            ("src/lib.rs", lib),
+            ("src/code parts/piece.inc", "target()\n"),
+            (
+                "src/tokio.rs",
+                "pub(crate) use crate::select;\npub fn helper() {}\n",
+            ),
+        ]);
+        assert_eq!(completeness["status"], "partial", "{lib} {completeness}");
+        assert!(
+            completeness["gaps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|gap| gap["path"] == "src/lib.rs"),
+            "{lib} {completeness}"
+        );
+    }
 }
 
 /// #1790: the fixed sentence each note no longer ends with pays for its header's marker,
@@ -1979,4 +2782,30 @@ fn list_markers_are_smaller_than_the_sentences_they_replace() {
         [saving(CALLERS), saving(CALLEES), saving(REFERENCES)],
         [117, 77, 69]
     );
+}
+
+/// #1788: an `include!` path holding U+200E is looked up exactly as written, never with the
+/// character rewritten as spaces; a missing exact target is a gap (Prime2 on #1799).
+#[test]
+fn an_include_path_keeps_its_whitespace_characters() {
+    let lib = "pub fn target() -> i32 { 1 }\npub fn caller() { let _ = include!(\"piece\u{200E}.rs\"); }\n";
+    let decoy = ("src/piece   .rs", "pub fn decoy() -> i32 { target() }\n");
+    for (exact, gaps) in [
+        (
+            Some(("src/piece\u{200E}.rs", "pub fn helper() -> i32 { 2 }\n")),
+            json!([]),
+        ),
+        (None, json!([{"path":"src/lib.rs","line":2}])),
+    ] {
+        let mut files = vec![("src/lib.rs", lib), decoy];
+        files.extend(exact);
+        let completeness = target_completeness(&files);
+        let mut gaps_seen = completeness["gaps"].clone();
+        // The decoy spells the target in measured code; only the gap list matters here.
+        gaps_seen
+            .as_array_mut()
+            .unwrap()
+            .retain(|gap| gap["path"] != "src/piece   .rs");
+        assert_eq!(gaps_seen, gaps, "{exact:?} {completeness}");
+    }
 }

@@ -456,7 +456,9 @@ fn sequence_coverage_warning_is_scoped_to_the_bodies_it_searched() {
             Some(2),
         ),
         (
-            "fn a() { b(); json![1]; }\nfn b() {}\nfn z() { wrap!(c()); }\nfn c() {}\n",
+            // #1788 C3: `wrap!` in statement position would make the document prove no
+            // list macro, `json!` included, so it is an expression here.
+            "fn a() { b(); json![1]; }\nfn b() {}\nfn z() { let _ = wrap!(c()); }\nfn c() {}\n",
             None,
         ),
     ] {
