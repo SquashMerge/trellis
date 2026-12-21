@@ -3,7 +3,7 @@
 - **Issue:** [#1802](https://github.com/SquashMerge/trellis/issues/1802)
 - **Owner ruling:** on 2026-12-20 the owner ruled, on the #1795 design (question 7), that these #1738 corrections land first, on their own, under supervisor ratification; see the design note `docs/design/1795-textual-completeness.md` on PR #1801, cleared by Prime at `1fcb9d88`
 - **Date:** 2026-12-20
-- **Ratification:** proposed, for ratification by the supervisor under the owner's amendment-ratification delegation (2026-11-08): it closes holes in the "sound probe" direction ratified for #1738, found with compiled stable-Rust controls, and relaxes only the `..` rule, for a proved anchor
+- **Ratification:** Ratified by the supervisor on 2026-12-21 under the owner's amendment-ratification delegation (2026-11-08), after Prime's source clearance at ac4b130c: it closes holes in the "sound probe" direction ratified for #1738, found with compiled stable-Rust controls, and relaxes only the `..` rule, for a proved anchor
 - **Amends:** [#1738 opaque Rust regions](1738-probes-skip-literals.md#what-a-probe-reads-in-an-opaque-rust-region)
 
 #1738's name and reference probes could report `complete` while a macro, or a renamed
@@ -11,7 +11,7 @@
 gap holds no literal and no target name. This amendment makes each such construct a gap for
 every name and reference probe (incoming calls, caller graphs and #1684's reference coverage),
 and so for `complete`. It reads only the regions and texts #1738 already reads, plus one
-grouped read of the revision's Rust documents for renames.
+metadata listing of the revision's Rust documents for renames, with a per-document search.
 
 ## Include-capable gaps
 
@@ -67,9 +67,11 @@ A rename of the built-in `include` lets another document invoke it with no liter
   `include` in the unread rest counts at that place.
 - **Every selected Rust document admitted without its text** (#576) counts the same way, at
   line 1, since it could hold such a rename.
-- **The read.** One grouped read finds the selected Rust documents whose bytes hold `include`,
-  or that were admitted without their text. Only the former are read, one at a time, under
-  the answer's deadline.
+- **The read.** One grouped metadata read lists the selected Rust documents, including those
+  admitted without their text. Then, one document at a time and under the answer's deadline,
+  a checked search of that document's bytes (one row by key) asks whether it holds `include`.
+  Only documents that do are read and token-scanned. No single query searches more than one
+  document's bytes.
 - **Narrowing it** needs a proof of which invocations can reach the rename. That is left for
   a later change.
 
