@@ -2,12 +2,13 @@
 """Offline checks of tools/ci-verify.sh, the factory's repository verify on CI.
 
 Each test runs the real script with fake `git` and `gh` first on PATH in a
-temporary directory: nothing reaches the network and nothing is pushed. The
-fake gh answers each call with the next scripted response (the last one
-repeats) and applies the script's own --jq filter with the real jq. The first
-gh call is the script's look at the commit's runs before it pushes. With
-FAKE_LOCAL_COMMIT set, GitHub does not know the commit until it is pushed: gh
-answers those calls with 422 "No commit found for SHA" and they use up no
+temporary directory with its own HOME and XDG_CONFIG_HOME. The fakes need no
+Git configuration or credentials; nothing reaches the network and nothing is
+pushed. The fake gh answers each call with the next scripted response (the
+last one repeats) and applies the script's own --jq filter with the real jq.
+The first gh call is the script's look at the commit's runs before it pushes.
+With FAKE_LOCAL_COMMIT set, GitHub does not know the commit until it is pushed:
+gh answers those calls with 422 "No commit found for SHA" and they use up no
 scripted response.
 
 Time is virtual (#1537). CI_VERIFY_CLOCK names a fake clock that only moves when
@@ -45,6 +46,7 @@ BACKSTOP = 300  # seconds; a hang backstop, never an expected outcome
 # backstop: a process left running (such as a watchdog's timer) never goes.
 LEFTOVER_BACKSTOP = 60
 TOKEN = "fake-token-never-printed"
+WAIT_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
 FAKE_GIT = r"""#!/bin/sh
 printf '%s\n' "$*" >>"$FAKE_DIR/git-calls"
@@ -205,7 +207,11 @@ class CiVerify(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.dir = Path(temp.name).resolve()
         bin_ = self.dir / "bin"
+        home = self.dir / "home"
+        xdg_config_home = self.dir / "xdg"
         bin_.mkdir()
+        home.mkdir()
+        xdg_config_home.mkdir()
         (bin_ / "git").write_text(FAKE_GIT)
         (bin_ / "gh").write_text(FAKE_GH.format(python=sys.executable, jq=JQ or "jq"))
         (bin_ / "awk").write_text(FAKE_AWK.format(awk=REAL_AWK))
@@ -216,7 +222,8 @@ class CiVerify(unittest.TestCase):
         self.bin = bin_
         self.env = {
             "PATH": f"{bin_}:/usr/bin:/bin",
-            "HOME": str(self.dir),
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(xdg_config_home),
             "TMPDIR": str(self.dir),
             "FAKE_DIR": str(self.dir),
             "FAKE_SHA": SHA,
@@ -236,15 +243,18 @@ class CiVerify(unittest.TestCase):
     def run_script(self, responses, env=None, script=SCRIPT, **overrides):
         (self.dir / "gh-responses.json").write_text(json.dumps(responses))
         (self.dir / "pauses").unlink(missing_ok=True)
+
+        # A shell cannot trap a signal ignored on entry (e.g. SIGINT in a
+        # background job under ./tools/verify or SIGHUP under nohup).
+        def reset_signals():
+            for sig in WAIT_SIGNALS:
+                signal.signal(sig, signal.SIG_DFL)
+
         # Each run is its own process group, so the backstop can stop all of it
-        # and nothing it started may outlive it. A background job of a
-        # non-interactive shell, as under ./tools/verify, starts with SIGINT
-        # ignored, and a shell cannot trap a signal ignored on entry: give the
-        # script SIGINT's default, as a terminal would.
+        # and nothing it started may outlive it.
         proc = subprocess.Popen(["sh", str(script)], cwd=self.dir, env={**(env or self.env), **overrides},
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                start_new_session=True,
-                                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+                                start_new_session=True, preexec_fn=reset_signals)
         try:
             out, err = proc.communicate(timeout=BACKSTOP)
         except subprocess.TimeoutExpired:
@@ -524,10 +534,13 @@ class CiVerify(unittest.TestCase):
         self.assertEqual(self.pushes(), [f"push --porcelain origin {SHA}:{REF}"])
 
     def test_a_signal_while_waiting_deletes_the_pushed_branch(self):
+        # Exercise the inherited SIGHUP disposition even without nohup.
+        previous_hup = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGHUP, previous_hup)
         # The signal comes while the script waits for a poll after the push
         # (gh) or between polls (pause), sent by the fake it is waiting for.
         for at in ("gh", "pause"):
-            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            for sig in WAIT_SIGNALS:
                 with self.subTest(at=at, signal=sig.name):
                     (self.dir / "git-calls").unlink(missing_ok=True)
                     (self.dir / "gh-calls").unlink(missing_ok=True)
@@ -536,8 +549,10 @@ class CiVerify(unittest.TestCase):
                     self.assertNotIn("not started", err)
                     self.assertEqual(self.pushes(), [f"push --porcelain origin {SHA}:{REF}",
                                                      f"push origin --delete {REF}"])
-                    # The look before the push, then the poll the signal ended.
+                    # One baseline look and one poll. Only the pause case
+                    # reaches the wait after that poll.
                     self.assertEqual(len(self.calls("gh")), 2)
+                    self.assertEqual(self.pauses(), ["1"] if at == "pause" else [])
 
     def test_a_watchdog_stopped_before_it_records_its_timer_still_stops_it(self):
         # Deliver the stop, on every bounded call, just before the watchdog
