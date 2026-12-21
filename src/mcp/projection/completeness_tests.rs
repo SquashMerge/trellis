@@ -2783,3 +2783,29 @@ fn list_markers_are_smaller_than_the_sentences_they_replace() {
         [117, 77, 69]
     );
 }
+
+/// #1788: an `include!` path holding U+200E is looked up exactly as written, never with the
+/// character rewritten as spaces; a missing exact target is a gap (Prime2 on #1799).
+#[test]
+fn an_include_path_keeps_its_whitespace_characters() {
+    let lib = "pub fn target() -> i32 { 1 }\npub fn caller() { let _ = include!(\"piece\u{200E}.rs\"); }\n";
+    let decoy = ("src/piece   .rs", "pub fn decoy() -> i32 { target() }\n");
+    for (exact, gaps) in [
+        (
+            Some(("src/piece\u{200E}.rs", "pub fn helper() -> i32 { 2 }\n")),
+            json!([]),
+        ),
+        (None, json!([{"path":"src/lib.rs","line":2}])),
+    ] {
+        let mut files = vec![("src/lib.rs", lib), decoy];
+        files.extend(exact);
+        let completeness = target_completeness(&files);
+        let mut gaps_seen = completeness["gaps"].clone();
+        // The decoy spells the target in measured code; only the gap list matters here.
+        gaps_seen
+            .as_array_mut()
+            .unwrap()
+            .retain(|gap| gap["path"] != "src/piece   .rs");
+        assert_eq!(gaps_seen, gaps, "{exact:?} {completeness}");
+    }
+}

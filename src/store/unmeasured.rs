@@ -718,7 +718,14 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
     let mut colons = 0_u8;
     let mut bang = false;
     let mut defining = false;
+    // The end of the previous token: the bytes between two tokens are Rust whitespace.
+    let mut separated = 0;
     for (at, end, lexeme) in Lexer::new(text) {
+        // Only separators are written as ASCII spaces; a literal or comment keeps its bytes,
+        // so an `include!` path is looked up as written.
+        blank_rust_spaces(&mut scan.calls[separated..at]);
+        blank_rust_spaces(&mut scan.references[separated..at]);
+        separated = end;
         let token = match lexeme {
             Lexeme::Quote => {
                 path.clear();
@@ -823,8 +830,6 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
             }
         }
     }
-    blank_rust_spaces(&mut scan.calls);
-    blank_rust_spaces(&mut scan.references);
     scan
 }
 
@@ -1360,8 +1365,9 @@ fn word_end(text: &[u8], from: usize) -> usize {
     at
 }
 
-/// Write every non-ASCII or vertical-tab Rust whitespace character in `mask` as ASCII spaces,
-/// so the byte-level readers of a mask see it as whitespace. Offsets are kept.
+/// Write every non-ASCII or vertical-tab Rust whitespace character in `mask`, a run of token
+/// separators, as ASCII spaces, so the byte-level readers of a mask see it as whitespace.
+/// Offsets are kept.
 fn blank_rust_spaces(mask: &mut [u8]) {
     let mut at = 0;
     while at < mask.len() {
