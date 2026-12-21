@@ -735,7 +735,12 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
     let mut dollar = false;
     let mut metavariable = false;
     for (at, end, lexeme) in Lexer::new(text) {
-        let after_dollar = std::mem::take(&mut dollar);
+        // A comment between `$` and its name keeps the `$` pending (`$ /* … */ m!`).
+        let after_dollar = if lexeme == Lexeme::Comment {
+            dollar
+        } else {
+            std::mem::take(&mut dollar)
+        };
         let token = match lexeme {
             Lexeme::Quote => {
                 path.clear();
@@ -770,8 +775,9 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
             Lexeme::Punct => {
                 let byte = text[at];
                 // C1: a keyword before `!` is the operator, not a macro name.
-                let operator =
-                    matches!(path.as_slice(), [(from, to)] if keyword(&text[*from..*to]));
+                // A metavariable named like a keyword (`$if !`) is never the operator.
+                let operator = !metavariable
+                    && matches!(path.as_slice(), [(from, to)] if keyword(&text[*from..*to]));
                 match byte {
                     b':' if !bang && colons < 2 => colons += 1,
                     b'!' if !path.is_empty() && colons == 0 && !bang && !operator => {
@@ -1906,7 +1912,14 @@ impl DocumentRegions {
             };
             min(found, code)
         });
-        min(found, self.any_at)
+        // A place that holds any name counts for a probe only inside the probe's range.
+        let any = self.any_at.filter(|&at| match probe {
+            Probe::CallWithin(from, to) | Probe::Within(from, to) => from <= at && at < to,
+            Probe::Name(_) | Probe::Reference(_) => true,
+            // Find reads no include (#1738), and its probe is unchanged.
+            Probe::Contains(_) => false,
+        });
+        min(found, any)
     }
 }
 
@@ -2114,7 +2127,7 @@ fn read_region_bytes<'b>(
         SelectedIntegrity("store_unavailable: unmeasured source length".into())
     );
     let rust_opaque = key.language == "rust" && recorded;
-    let regions = if rust_opaque {
+    let (regions, any_at) = if rust_opaque {
         // The whole text says which macro names the document defines or imports.
         let mut document = vec![0; length];
         handle.read_at_exact(&mut document, 0)?;
@@ -2156,9 +2169,9 @@ fn read_region_bytes<'b>(
                 masks.includes[index].1 = include;
             }
         }
-        regions
+        (regions, None)
     } else {
-        ranges
+        let regions = ranges
             .into_iter()
             .map(|(start, end)| {
                 let mut bytes = vec![0; end - start];
@@ -2169,7 +2182,24 @@ fn read_region_bytes<'b>(
                     masks: None,
                 })
             })
-            .collect::<Result<Vec<_>>>()?
+            .collect::<Result<Vec<_>>>()?;
+        // #1802: a Rust document unmeasured whole (parser recovery, walk bounds, a kept file
+        // module, a failed tuple) is matched by name over its raw text, which sees no
+        // include-capable construct. Its tokens are scanned for them too, so one there holds any
+        // name: a kept literal, an `include!`, a `mod` in a macro, or any #1802 signal.
+        let signal = (key.language == "rust")
+            .then(|| regions.iter().find(|region| region.start == 0))
+            .flatten()
+            .filter(|region| region.bytes.len() == length)
+            .and_then(|region| {
+                let identity = Identity::of(&region.bytes);
+                let scan = rust_masks(&region.bytes, 0, &identity, true);
+                min(
+                    scan.code_string,
+                    scan.includes.iter().map(|&(at, _)| at).min(),
+                )
+            });
+        (regions, signal)
     };
     Ok(DocumentRegions {
         vid,
@@ -2178,7 +2208,7 @@ fn read_region_bytes<'b>(
         language: key.language.clone(),
         rust_opaque,
         regions,
-        any_at: None,
+        any_at,
     })
 }
 
@@ -2479,7 +2509,7 @@ impl EvidenceResponse {
             )?;
             regions.unread = unread;
             if let Some(blocker) = found.remove(&key) {
-                regions.any_at = Some(blocker.at);
+                regions.any_at = min(regions.any_at, Some(blocker.at));
             }
             visit(&key, &regions)?;
         }
@@ -2668,7 +2698,7 @@ impl EvidenceResponse {
                 include_scope.as_ref(),
             )?;
             document.unread = unread;
-            document.any_at = blocker.map(|blocker| blocker.at);
+            document.any_at = min(document.any_at, blocker.map(|blocker| blocker.at));
             self.mcp_probe_any(&document, probes, &mut unmeasured)?;
         }
         for (key, blocker) in found {
@@ -3172,6 +3202,75 @@ mod tests {
             "#[cfg(include)]",
         ] {
             assert_eq!(opaque(text).first(Probe::Name("target")), None, "{text}");
+        }
+    }
+
+    /// #1802 (Prime at `c6f9a370`): a metavariable in macro-name position is a signal however
+    /// it is spelled: with comments between `$` and its name (line, block and nested block),
+    /// and with a keyword as its name, which is never the `!` operator after `$`. Each
+    /// definition is probed alone, so no invocation text can mask a miss.
+    #[test]
+    fn a_metavariable_macro_name_is_a_signal_in_every_spelling() {
+        for (definition, needle) in [
+            (
+                "macro_rules! i { ($m:ident) => { $m!(stringify!(piece)) }; }",
+                "m!(",
+            ),
+            (
+                "macro_rules! i { ($m:ident) => { $ /* comment */ m!(stringify!(piece)) }; }",
+                "m!(",
+            ),
+            (
+                "macro_rules! i { ($m:ident) => { $ /* a /* nested */ b */ m ! (stringify!(piece)) }; }",
+                "m ! (",
+            ),
+            (
+                "macro_rules! i { ($m:ident) => { $ // comment\n m!(stringify!(piece)) }; }",
+                "m!(",
+            ),
+            (
+                "macro_rules! i { ($if:ident, $args:tt) => { $if ! $args }; }",
+                "if ! $args",
+            ),
+            (
+                "macro_rules! i { ($match:ident) => { $match!(stringify!(piece)) }; }",
+                "match!(",
+            ),
+            (
+                "macro_rules! i { ($loop:ident, $a:tt) => { $loop ! $a }; }",
+                "loop ! $a",
+            ),
+            (
+                "macro_rules! i { ($fn:ident) => { $ /* c */ fn![stringify!(piece)] }; }",
+                "fn![",
+            ),
+            (
+                "macro_rules! i { ($while:ident) => { $while!{ stringify!(piece) } }; }",
+                "while!{",
+            ),
+        ] {
+            assert_eq!(
+                opaque(definition).first(Probe::Name("open_store")),
+                at(definition, needle),
+                "{definition}"
+            );
+            assert_eq!(
+                opaque(definition).first(Probe::Reference("open_store")),
+                at(definition, needle),
+                "{definition}"
+            );
+        }
+        // A bare keyword before `!` stays the operator, and a comment alone keeps no `$`.
+        for text in [
+            "let _ = vec![if !x { 1 } else { 2 }];",
+            "macro_rules! i { ($x:expr) => { if !$x { 1 } else { 2 } }; }",
+            "macro_rules! i { ($x:expr) => { $x /* c */ + m!(1) }; }",
+        ] {
+            assert_eq!(
+                opaque(text).first(Probe::Name("open_store")),
+                None,
+                "{text}"
+            );
         }
     }
 

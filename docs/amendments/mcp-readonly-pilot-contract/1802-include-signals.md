@@ -35,7 +35,16 @@ An opaque Rust region could hold any name, wherever it holds any of these:
 - **Any `mod` token in a macro's tokens** (#1788 C4, unchanged).
 
 Each holds any name from its own first token. A followed include whose text holds one carries
-it to the including region, at any depth, as #1738's summaries already do.
+it to the including region, at any depth, as #1738's summaries already do. The scan treats a comment between `$` and its
+name as part of the metavariable (`$ /* … */ m!`), and never takes a keyword-named metavariable
+(`$if !`) for the `!` operator.
+
+**A Rust document unmeasured whole** (parser recovery, walk bounds, a kept file module, a
+failed tuple) was matched by name over its raw text, which sees none of these. Its tokens are
+now scanned too, with #1738's rules. Any of the constructs above holds any name there, and so
+does an `include!`, a `mod` in a macro, or a literal a user macro keeps. A comment in a
+`macro_rules!` matcher or transcriber can make the parser recover, which is how
+`$ /* … */ m!` reaches this case.
 
 ## Include renames
 

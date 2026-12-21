@@ -3030,3 +3030,69 @@ fn a_direct_leading_parent_include_is_followed_to_a_searched_document() {
     );
     assert_eq!(page["data"]["completeness"]["status"], "complete", "{page}");
 }
+
+/// #1802 (Prime at `c6f9a370`): the forwarding definition is a gap on its own, in a document
+/// of its own, however its metavariable is spelled. The invocation is checked apart from it,
+/// so it cannot mask a miss in the definition.
+#[test]
+fn a_metavariable_forwarder_is_a_gap_in_its_own_document() {
+    for (name, body) in [
+        ("m", "$m!(stringify!(piece))"),
+        ("m", "$ /* comment */ m!(stringify!(piece))"),
+        ("m", "$ /* a /* nested */ b */ m ! (stringify!(piece))"),
+        ("m", "$ // comment\n    m!(stringify!(piece))"),
+        ("if", "$if ! (stringify!(piece))"),
+        ("match", "$match!(stringify!(piece))"),
+    ] {
+        let macros = format!(
+            "macro_rules! invoke {{ (${name}:ident) => {{\n    {body}\n}}; }}\npub fn helper() {{}}\n"
+        );
+        let fixture = PublishedFixture::new(
+            &[
+                ("src/macros.rs", macros.as_str()),
+                ("src/lib.rs", "pub fn open_store() {}\n"),
+            ],
+            &[],
+        );
+        let page = incoming_page(&fixture, ("src/lib.rs", "open_store"), 50, false);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["status"], "partial", "{macros} {page}");
+        assert!(
+            gap_places(completeness)
+                .iter()
+                .any(|(path, _)| path == "src/macros.rs"),
+            "{macros} {page}"
+        );
+    }
+}
+
+/// #1802: a Rust document the parser recovered from is unmeasured whole and was matched by name
+/// only. An include-capable construct there, here a user macro's literal and an `include!` of a
+/// computed path, holds any name; the same document without one stays clear.
+#[test]
+fn a_parse_recovered_document_is_scanned_for_include_signals() {
+    for (broken, gap) in [
+        ("pub fn b() { relay!(\"piece.inc\"); }\nfn c( {\n", true),
+        (
+            "pub fn b() { let _ = include!(concat!(env!(\"OUT_DIR\"), \"/x.rs\")); }\nfn c( {\n",
+            true,
+        ),
+        ("pub fn b() { let _ = 1; }\nfn c( {\n", false),
+    ] {
+        let fixture = PublishedFixture::new(
+            &[
+                ("src/lib.rs", "pub fn open_store() {}\n"),
+                ("src/broken.rs", broken),
+            ],
+            &[],
+        );
+        let page = incoming_page(&fixture, ("src/lib.rs", "open_store"), 50, false);
+        let completeness = &page["data"]["completeness"];
+        let places = gap_places(completeness);
+        assert_eq!(
+            places.iter().any(|(path, _)| path == "src/broken.rs"),
+            gap,
+            "{broken} {page}"
+        );
+    }
+}
