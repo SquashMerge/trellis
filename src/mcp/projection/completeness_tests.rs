@@ -2999,6 +2999,64 @@ fn every_blocker_of_the_revision_is_visited() {
     }
 }
 
+/// #1795, Prime's second #1810 controls: a remaining blocker is outside the search only when
+/// the answer's scope leaves it out; only `include` documents are counted outside (outside
+/// unread documents are not); and the blocking samples stay in path order whether a document
+/// is partial or a remaining blocker.
+#[test]
+fn remaining_blockers_keep_their_scope_and_path_order() {
+    let (_state, _workspace, store, pin) = native_store(
+        &[
+            ("defs/target.rs", b"fn Target() {}\n"),
+            ("src/a.rs", b"fn A() { Target(); }\n"),
+            ("src/b.rs", b"pub use std::include as inc;\npub fn f() {}\n"),
+            ("src/z.rs", b"pub fn z() { relay!(include); }\n"),
+            ("vendor/big.rs", &[b'/'; 200]),
+            ("vendor/facade.rs", b"pub use std::include as inc;\n"),
+            ("vendor/huge.rs", &[b'/'; 200]),
+        ],
+        Some(100),
+        &[],
+    );
+    let read = store.evidence_response().unwrap();
+    let selected = read.selected(Some(pin)).unwrap();
+    let mut unmeasured = crate::store::unmeasured::Unmeasured {
+        textual: Some(Default::default()),
+        ..Default::default()
+    };
+    read.mcp_scope_each(
+        &selected,
+        &|key: &crate::native_records::DocumentKey| !key.path.starts_with("vendor/"),
+        true,
+        true,
+        &mut || Ok(()),
+        &mut |_, document| read.mcp_classify_unmeasured(document, "Target", &mut unmeasured),
+    )
+    .unwrap();
+    let textual = unmeasured.textual.unwrap();
+    let blocking: Vec<_> = textual
+        .blocking
+        .iter()
+        .map(|gap| (gap.path.as_str(), gap.cause))
+        .collect();
+    assert_eq!(
+        blocking,
+        [
+            ("src/b.rs", "include"),
+            ("src/z.rs", "include"),
+            ("vendor/big.rs", "unread")
+        ]
+    );
+    use crate::store::unmeasured::Cause;
+    assert_eq!(
+        (textual.count(Cause::Include), textual.count(Cause::Unread)),
+        (3, 2),
+        "{textual:?}"
+    );
+    // Of the three include documents, only the rename the scope leaves out is outside.
+    assert_eq!(textual.outside, 1, "{textual:?}");
+}
+
 /// #1802: a direct `include!` whose leading `..` steps out of a captured document's real
 /// directory is followed to a document the answer searches, and is a gap otherwise.
 #[test]
@@ -3320,6 +3378,27 @@ fn textual_fixture(files: &[(&str, &str)]) -> PublishedFixture {
     PublishedFixture::new(&all, &[])
 }
 
+/// #1795, Prime's second #1810 control: an unfiltered answer searches a fully measured
+/// document that renames `include`, so its note never calls that blocker outside the search.
+#[test]
+fn a_searched_rename_is_not_called_outside_the_search() {
+    let fixture = textual_fixture(&[("src/a.rs", "pub use std::include as inc;\npub fn f() {}\n")]);
+    let page = textual_page_at(&fixture, 0, 50);
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(completeness["status"], "partial", "{page}");
+    assert_eq!(
+        completeness["causes"],
+        json!([{"cause":"include","count":1}]),
+        "{page}"
+    );
+    let note = completeness["note"].as_str().unwrap();
+    assert!(
+        note.contains("1 document can bring in text Trellis did not read"),
+        "{note}"
+    );
+    assert!(!note.contains("outside the searched documents"), "{note}");
+}
+
 /// The `coverageIncomplete` message of an envelope, if it has one.
 fn coverage_message(page: &Value) -> Option<String> {
     page["warnings"]
@@ -3635,22 +3714,50 @@ fn built_identifiers_are_not_promised() {
     }
 }
 
-/// #1795, Prime's #1810 control: a `${concat(…)}` in a document the parser recovered from
-/// builds the name no text search finds. The answer is never `complete`, and the document is
-/// `macroText` at the expression.
+/// #1795, Prime's #1810 controls: a document the parser recovered from is read with the same
+/// causes and disclosure as a recorded region. A built identifier (`${concat(…)}`, `paste!`,
+/// `concat_idents!`) is `macroText`, and a qualifying `OUT_DIR` include is still disclosed.
+/// The comment-separated `$ x` makes the pinned grammar recover.
 #[test]
-fn a_recovered_documents_built_identifier_is_not_promised() {
-    let text =
-        "macro_rules! build { () => { crate::defs::${concat(open_, store)}() }; }\npub fn g() {}\n";
-    let fixture = textual_fixture(&[("src/g.rs", text)]);
-    let page = textual_page_at(&fixture, 0, 50);
-    let completeness = &page["data"]["completeness"];
-    assert_eq!(completeness["status"], "textual", "{page}");
-    assert_eq!(
-        completeness["causes"],
-        json!([{"cause":"macroText","count":1}]),
-        "{page}"
-    );
+fn a_recovered_document_keeps_its_causes_and_disclosure() {
+    let pass = "macro_rules! pass { ($x:tt) => { $ /*c*/ x }; }\n";
+    for (body, cause, unverified) in [
+        (
+            "macro_rules! build { () => { crate::defs::${concat(open_, store)}() }; }\npub fn g() {}\n",
+            "macroText",
+            0,
+        ),
+        (
+            "pub fn g() { paste! { [<open _store>]() }; }\n",
+            "macroText",
+            0,
+        ),
+        (
+            "pub fn g() { concat_idents!(open_, store)(); }\n",
+            "macroText",
+            0,
+        ),
+        (
+            "pub fn g() { let _ = include!(concat!(env!(\"OUT_DIR\"), \"/piece.inc\")); }\n",
+            "unverifiedInclude",
+            1,
+        ),
+    ] {
+        let text = format!("{pass}{body}");
+        let fixture = textual_fixture(&[("src/g.rs", text.as_str())]);
+        let page = textual_page_at(&fixture, 0, 50);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["status"], "textual", "{text} {page}");
+        assert_eq!(
+            completeness["causes"],
+            json!([{"cause":cause,"count":1}]),
+            "{text} {page}"
+        );
+        assert_eq!(
+            completeness["unverifiedIncludes"], unverified,
+            "{text} {page}"
+        );
+    }
 }
 
 /// #1795 N1–N5: each blocking cause keeps the answer `partial`, at its place: a candidate row

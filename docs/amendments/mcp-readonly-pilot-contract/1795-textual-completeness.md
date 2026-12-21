@@ -109,7 +109,15 @@ These follow from the rules above:
   for `textual` it is `macroText`, which is not promised. Any `${…}` metavariable expression
   is `macroText` at its place, in a document unmeasured whole (parser recovery) too.
 - **Decoded literals.** A kept literal with escapes is also judged by its decoded value, so
-  `"op\x65n_store"` is a `literal` candidate.
+  `"op\x65n_store"` is a `literal` candidate. A raw literal (`r"…"`, `r#"…"#`, `br"…"`) has no
+  escapes and is judged as written.
+- **Documents read whole.** A Rust document unmeasured whole (parser recovery) is also read as
+  one recorded region, under its own identity, so it gets the same causes (a built identifier
+  is `macroText`) and the same `OUT_DIR` disclosure. Its raw text is still matched by name, so a
+  spelling anywhere in it is `name`.
+- **Scope and order of revision-wide blockers.** A #1802 blocker the answer's scope keeps is a
+  searched document; only `include` documents the scope leaves out are counted as outside it.
+  Blockers are visited in the same path order as the other gap documents.
 - **Code wins over literals.** A spelling of the name in code, an alternate one included (a
   Kelvin sign for `K`), is `name` whatever a kept literal spells earlier in the document.
 - **Bounded classification.** Each document is classified in one pass over its kept literals

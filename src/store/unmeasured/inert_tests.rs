@@ -31,7 +31,7 @@ fn probe(document: &str, gap: &str, probe: Probe<'_>) -> Option<usize> {
             &identity(document),
         ),
         any_at: None,
-        text_at: None,
+        whole: None,
         searched: true,
     };
     regions.first(probe).map(|at| at - start)

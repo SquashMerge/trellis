@@ -148,7 +148,7 @@ pub struct Textual {
     /// Owner ruling 10: the documents holding an unverified `OUT_DIR` include, whatever their
     /// cause.
     pub unverified_includes: u64,
-    /// The `include` or `unread` documents outside the searched documents.
+    /// The `include` documents outside the searched documents.
     pub outside: u64,
     /// The documents the answer searches.
     pub searched: u64,
@@ -798,6 +798,9 @@ impl Group {
     }
 }
 
+/// A string literal kept as code: its range, and its text's range unless it is raw.
+type Kept = (usize, usize, Option<(usize, usize)>);
+
 /// One scanned opaque Rust region: [`rust_masks`] for calls and for references, the first
 /// literal and the first string literal kept as code, the first invocation of a macro that is
 /// not a proved [`LITERAL_MACROS`] one, and the offset of each built-in `include!`'s name.
@@ -807,8 +810,9 @@ struct Scan {
     code_literal: Option<usize>,
     /// The first string literal kept as code: it could hold any name.
     code_string: Option<usize>,
-    /// The range of each string literal kept as code (#1795: a name there is a `literal`).
-    kept: Vec<(usize, usize)>,
+    /// The range of each string literal kept as code (#1795: a name there is a `literal`),
+    /// with its text's range when it is not raw: only that text has escapes to decode.
+    kept: Vec<Kept>,
     /// The first include-capable signal, which could hold any name: (#1788 C4) a `mod` token in
     /// a macro's tokens or an invocation of a macro whose body has one, (#1802) the word
     /// `include` handed to a macro, a macro named `include` that is not the built-in, `$m!`,
@@ -1053,9 +1057,9 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
                 // judged as an include.
                 if !skip && !groups.contains(&Group::Include) {
                     scan.code_literal.get_or_insert(at);
-                    if matches!(token, Lexeme::Str(..)) {
+                    if let Lexeme::Str(open, close, raw) = token {
                         scan.code_string.get_or_insert(at);
-                        scan.kept.push((at, end));
+                        scan.kept.push((at, end, (!raw).then_some((open, close))));
                     }
                 }
                 skip
@@ -1113,14 +1117,7 @@ fn rust_regions(regions: Vec<(usize, Vec<u8>)>, path: &str, identity: &Identity)
                 .iter()
                 .map(|&(at, nested)| {
                     // #1795 (owner ruling 10): the one unverified build-output shape.
-                    // A direct include is the proved built-in; so must `concat!` and `env!`
-                    // be.
-                    if !nested
-                        && !identity.poisoned
-                        && !identity.untrusted.contains(b"concat".as_slice())
-                        && !identity.untrusted.contains(b"env".as_slice())
-                        && out_dir_include(&scan.calls, at)
-                    {
+                    if unverified_output(identity, &scan.calls, at, nested) {
                         return (at, Include::OutDir);
                     }
                     // #1802: only a direct `include!` resolves from this document.
@@ -1699,6 +1696,16 @@ fn metavariable_expr(code: &[u8]) -> Option<usize> {
     None
 }
 
+/// #1795 (owner ruling 10): whether the include at `at` in `code` is the one unverified
+/// build-output shape: direct, with `concat!` and `env!` the proved built-ins too.
+fn unverified_output(identity: &Identity, code: &[u8], at: usize, nested: bool) -> bool {
+    !nested
+        && !identity.poisoned
+        && !identity.untrusted.contains(b"concat".as_slice())
+        && !identity.untrusted.contains(b"env".as_slice())
+        && out_dir_include(code, at)
+}
+
 /// Whether `code` holds a `${concat` metavariable expression.
 fn concat_expr(code: &[u8]) -> bool {
     let before = |at: usize| {
@@ -1958,10 +1965,11 @@ pub(crate) struct DocumentRegions {
     /// #1802: the document renames the built-in `include` (or is an unread Rust document of the
     /// revision), so every probe matches here, whether or not its regions do.
     any_at: Option<usize>,
-    /// #1795: a Rust document unmeasured whole holds a `${…}` metavariable expression here, which
-    /// can build any identifier from tokens (`${concat(open_, store)}`): every name or reference
-    /// probe matches here, as `macroText`.
-    text_at: Option<usize>,
+    /// #1795: a Rust document unmeasured whole, read as one recorded region: the same token
+    /// scan, identity and include shape check, so it holds what a recorded region holds, by
+    /// the same causes and with the same `OUT_DIR` disclosure. Its regions still match by name
+    /// over the raw text.
+    whole: Option<Region>,
     /// Whether the answer searches this document: false for a revision-wide blocker it does
     /// not (#1795).
     searched: bool,
@@ -2012,25 +2020,18 @@ fn exact_places<'t>(text: &'t [u8], name: &'t str) -> impl Iterator<Item = usize
         })
 }
 
-/// The first offset in a kept literal's tokens `body` where it spells `name`, as written or,
-/// with escapes, decoded (at its start).
-fn literal_spelling(body: &[u8], language: &str, name: &str) -> Option<usize> {
+/// The first offset in a kept literal's tokens `body` where it spells `name`: as written or,
+/// for a literal that is not raw, as its `text` decodes (at its start). Rust decodes no escape
+/// in a raw literal.
+fn literal_spelling(body: &[u8], text: Option<&[u8]>, language: &str, name: &str) -> Option<usize> {
     let written = first_match(body, language, false, Probe::Name(name));
-    let decoded = match (
-        body.iter().position(|&byte| byte == b'"'),
-        body.iter().rposition(|&byte| byte == b'"'),
-    ) {
-        (Some(open), Some(close))
-            if open < close
-                && body[open..close].contains(&b'\\')
-                && unescape(&body[open + 1..close]).is_some_and(|(decoded, _)| {
-                    first_match(&decoded, language, false, Probe::Name(name)).is_some()
-                }) =>
-        {
-            Some(0)
-        }
-        _ => None,
-    };
+    let decoded = text
+        .filter(|text| text.contains(&b'\\'))
+        .and_then(unescape)
+        .is_some_and(|(decoded, _)| {
+            first_match(&decoded, language, false, Probe::Name(name)).is_some()
+        })
+        .then_some(0);
     min(written, decoded)
 }
 
@@ -2064,7 +2065,7 @@ struct Masks {
     includes: Vec<(usize, Include)>,
     code_literal: Option<usize>,
     code_string: Option<usize>,
-    kept: Vec<(usize, usize)>,
+    kept: Vec<Kept>,
     signal: Option<usize>,
     untrusted_macro: Option<usize>,
     placeholders: Vec<(usize, usize)>,
@@ -2298,10 +2299,7 @@ impl DocumentRegions {
         if let Some(at) = self.any_at {
             note(Cause::Include, at, "document");
         }
-        if let Some(at) = self.text_at {
-            note(Cause::MacroText, at, "document");
-        }
-        for region in &self.regions {
+        for region in self.regions.iter().chain(&self.whole) {
             let start = region.start;
             let Some(masks) = &region.masks else {
                 if let Some(at) =
@@ -2311,14 +2309,19 @@ impl DocumentRegions {
                 }
                 continue;
             };
-            let kind = region_kind(&region.bytes);
+            let kind = if self.whole.is_some() {
+                "document"
+            } else {
+                region_kind(&region.bytes)
+            };
             // One pass over the kept literals, and one over the code without them: each
             // spelling in code is `name` (or `alias`) whatever a literal spells before it.
             let mut code = masks.calls.clone();
-            for &(from, to) in &masks.kept {
+            for &(from, to, text) in &masks.kept {
                 *steps += 1;
                 let body = &masks.calls[from..to];
-                if let Some(at) = literal_spelling(body, &self.language, name) {
+                let text = text.map(|(open, close)| &masks.calls[open..close]);
+                if let Some(at) = literal_spelling(body, text, &self.language, name) {
                     note(Cause::Literal, start + from + at, kind);
                 }
                 code[from..to].fill(b' ');
@@ -2391,7 +2394,7 @@ impl DocumentRegions {
         if self.unread {
             return Some(0);
         }
-        let found = self.regions.iter().find_map(|region| {
+        let region_first = |region: &Region| {
             let start = region.start;
             let bytes = match (probe, &region.masks) {
                 (Probe::Name(_) | Probe::CallWithin(..), Some(masks)) => &masks.calls,
@@ -2453,9 +2456,13 @@ impl DocumentRegions {
                 Probe::Contains(_) | Probe::Within(..) => None,
             };
             min(found, code)
-        });
+        };
+        let found = min(
+            self.regions.iter().find_map(region_first),
+            self.whole.as_ref().and_then(region_first),
+        );
         // A place that holds any name counts for a probe only inside the probe's range.
-        let any = min(self.any_at, self.text_at).filter(|&at| match probe {
+        let any = self.any_at.filter(|&at| match probe {
             Probe::CallWithin(from, to) | Probe::Within(from, to) => from <= at && at < to,
             Probe::Name(_) | Probe::Reference(_) => true,
             // Find reads no include (#1738), and its probe is unchanged.
@@ -2672,7 +2679,7 @@ fn read_region_bytes<'b>(
         SelectedIntegrity("store_unavailable: unmeasured source length".into())
     );
     let rust_opaque = key.language == "rust" && recorded;
-    let (regions, (any_at, text_at)) = if rust_opaque {
+    let (regions, whole) = if rust_opaque {
         // The whole text says which macro names the document defines or imports.
         let mut document = vec![0; length];
         handle.read_at_exact(&mut document, 0)?;
@@ -2714,7 +2721,7 @@ fn read_region_bytes<'b>(
                 masks.includes[index].1 = include;
             }
         }
-        (regions, (None, None))
+        (regions, None)
     } else {
         let regions = ranges
             .into_iter()
@@ -2730,14 +2737,14 @@ fn read_region_bytes<'b>(
             .collect::<Result<Vec<_>>>()?;
         // #1802: a Rust document unmeasured whole (parser recovery, walk bounds, a kept file
         // module, a failed tuple) is matched by name over its raw text, which sees no
-        // include-capable construct. Its tokens are scanned for them too, so one there holds any
-        // name: a kept literal, an `include!`, a `mod` in a macro, or any #1802 signal.
-        let places = (key.language == "rust")
+        // include-capable construct. Its tokens are scanned for them too, as one recorded
+        // region (#1795: with the same causes and disclosure).
+        let whole = (key.language == "rust")
             .then(|| regions.iter().find(|region| region.start == 0))
             .flatten()
             .filter(|region| region.bytes.len() == length)
-            .map_or((None, None), |region| whole_rust_places(&region.bytes));
-        (regions, places)
+            .map(|region| whole_region(&region.bytes, &key.path));
+        (regions, whole)
     };
     Ok(DocumentRegions {
         vid,
@@ -2746,23 +2753,19 @@ fn read_region_bytes<'b>(
         language: key.language.clone(),
         rust_opaque,
         regions,
-        any_at,
-        text_at,
+        any_at: None,
+        whole,
         searched: true,
     })
 }
 
-/// #1802, #1795: where a Rust document unmeasured whole could hold any name, by a scan of its
-/// tokens: the first include-capable construct (a kept literal, an `include!`, a `mod` in a
-/// macro, or any #1802 signal), then the first `${…}` metavariable expression (`macroText`).
-fn whole_rust_places(text: &[u8]) -> (Option<usize>, Option<usize>) {
+/// A Rust document read whole, as one recorded region under its own identity. Its includes
+/// are not followed: a path is an `include` gap.
+fn whole_region(text: &[u8], path: &str) -> Region {
     let identity = Identity::of(text);
-    let scan = rust_masks(text, 0, &identity, true);
-    let any = min(
-        min(scan.code_string, scan.signal),
-        scan.includes.iter().map(|&(at, _)| at).min(),
-    );
-    (any, metavariable_expr(&scan.calls))
+    rust_regions(vec![(0, text.to_vec())], path, &identity)
+        .pop()
+        .expect("one region in, one out")
 }
 
 /// #1802: a selected Rust document of the revision that could hand any name to a name or
@@ -2909,8 +2912,12 @@ fn rust_blockers(
 
 impl Blocker {
     /// The document a blocker stands for when no answer probe reads it: no regions, and every
-    /// probe matching at the blocker's place.
-    fn document(&self, key: &crate::native_records::DocumentKey) -> DocumentRegions {
+    /// probe matching at the blocker's place. `searched` says whether the answer searches it.
+    fn document(
+        &self,
+        key: &crate::native_records::DocumentKey,
+        searched: bool,
+    ) -> DocumentRegions {
         DocumentRegions {
             vid: self.vid,
             unread: self.unread,
@@ -2919,8 +2926,8 @@ impl Blocker {
             rust_opaque: false,
             regions: Vec::new(),
             any_at: Some(self.at),
-            text_at: None,
-            searched: false,
+            whole: None,
+            searched,
         }
     }
 }
@@ -3014,7 +3021,7 @@ impl EvidenceResponse {
             }
         }
         if matches!(cause, Cause::Unread | Cause::Include | Cause::Bounds) {
-            if !document.searched {
+            if cause == Cause::Include && !document.searched {
                 textual.outside += 1;
             }
             if !textual.blocking_full && textual.blocking.len() < SAMPLES {
@@ -3192,14 +3199,35 @@ impl EvidenceResponse {
             (*check)()
         };
         let scope = follow.then(|| IncludeScope::new(&selected.key, &tick, Some(keep)));
-        let mut found = if blockers {
+        let found = if blockers {
             rust_blockers(&self.db, selected, &tick)?
         } else {
             BTreeMap::new()
         };
+        // A blocker of a visited document joins it; the rest are visited between the
+        // documents, so every document is visited in the same path order.
+        let order = |key: &crate::native_records::DocumentKey| {
+            (
+                key.path.clone(),
+                key.language.clone(),
+                key.source_set_id.clone(),
+            )
+        };
+        let visited: BTreeSet<_> = documents.iter().map(|(key, ..)| key.clone()).collect();
+        let (mut found, rest): (BTreeMap<_, _>, BTreeMap<_, _>) = found
+            .into_iter()
+            .partition(|(key, _)| visited.contains(key));
+        let mut rest: Vec<_> = rest.into_iter().collect();
+        rest.sort_by_cached_key(|(key, _)| order(key));
+        let mut rest = rest.into_iter().peekable();
         let mut blob = None;
         for (key, vid, length, recorded, unread) in documents {
             tick()?;
+            while let Some((other, blocker)) = rest.next_if(|(other, _)| order(other) < order(&key))
+            {
+                visit(&other, &blocker.document(&other, keep(&other)))?;
+                tick()?;
+            }
             let mut document_gaps = gaps.remove(&vid).unwrap_or_default();
             document_gaps.sort_unstable();
             let mut regions = read_regions(
@@ -3218,9 +3246,9 @@ impl EvidenceResponse {
             }
             visit(&key, &regions)?;
         }
-        for (key, blocker) in found {
+        for (key, blocker) in rest {
             tick()?;
-            visit(&key, &blocker.document(&key))?;
+            visit(&key, &blocker.document(&key, keep(&key)))?;
         }
         Ok(())
     }
@@ -3415,7 +3443,7 @@ impl EvidenceResponse {
         }
         for (key, blocker) in found {
             tick()?;
-            self.mcp_probe_any(&blocker.document(&key), &[ANY], &mut unmeasured)?;
+            self.mcp_probe_any(&blocker.document(&key, false), &[ANY], &mut unmeasured)?;
         }
         Ok(unmeasured)
     }
@@ -3871,7 +3899,7 @@ mod tests {
                 ),
             ),
             any_at: None,
-            text_at: None,
+            whole: None,
             searched: true,
         }
     }
@@ -4002,7 +4030,7 @@ mod tests {
                 masks: None,
             }],
             any_at: None,
-            text_at: None,
+            whole: None,
             searched: true,
         };
         let class = whole.classify("open_store").unwrap();
@@ -4014,29 +4042,10 @@ mod tests {
     /// probe and the reference probe all count it, as `macroText`.
     #[test]
     fn a_recovered_documents_metavariable_expression_holds_any_name() {
+        // `capture_partial_files_tests` checks that the pinned grammar recovers on it.
         let text = "macro_rules! build { () => { crate::defs::${concat(open_, store)}() }; }\n";
-        let mut parser = crate::measured_parse::parser();
-        parser
-            .set_language(&tree_sitter_rust::LANGUAGE.into())
-            .unwrap();
-        assert!(parser.parse(text, None).unwrap().root_node().has_error());
-        let (any_at, text_at) = whole_rust_places(text.as_bytes());
-        assert_eq!((any_at, text_at), (None, at(text, "${")));
-        let whole = DocumentRegions {
-            vid: 0,
-            unread: false,
-            path: "src/a.rs".into(),
-            language: "rust".into(),
-            rust_opaque: false,
-            regions: vec![Region {
-                start: 0,
-                bytes: text.as_bytes().to_vec(),
-                masks: None,
-            }],
-            any_at,
-            text_at,
-            searched: true,
-        };
+        let whole = whole(text);
+        let text_at = at(text, "${");
         let class = whole.classify("open_store").unwrap();
         assert_eq!((class.cause, class.region), (Cause::MacroText, "document"));
         assert_eq!(whole.first(Probe::Name("open_store")), text_at);
@@ -4049,6 +4058,96 @@ mod tests {
                 .map(|class| (class.cause, class.at)),
             Some((Cause::MacroText, text.find("${").unwrap()))
         );
+    }
+
+    /// A Rust document unmeasured whole (parser recovery), as [`read_region_bytes`] reads it.
+    fn whole(text: &str) -> DocumentRegions {
+        DocumentRegions {
+            vid: 0,
+            unread: false,
+            path: "src/a.rs".into(),
+            language: "rust".into(),
+            rust_opaque: false,
+            regions: vec![Region {
+                start: 0,
+                bytes: text.as_bytes().to_vec(),
+                masks: None,
+            }],
+            any_at: None,
+            whole: Some(whole_region(text.as_bytes(), "src/a.rs")),
+            searched: true,
+        }
+    }
+
+    /// #1795, Prime's second #1810 controls: a document read whole after parser recovery and
+    /// the same bytes read as a recorded region get the same cause and the same independent
+    /// `OUT_DIR` disclosure. The comment-separated `$ x` makes the pinned grammar recover.
+    #[test]
+    fn whole_and_recorded_scans_agree_on_cause_and_disclosure() {
+        use Cause::*;
+        let pass = "macro_rules! pass { ($x:tt) => { $ /*c*/ x }; }\n";
+        for (body, cause, unverified) in [
+            (
+                "pub fn f() { let _ = include!(concat!(env!(\"OUT_DIR\"), \"/piece.inc\")); }\n",
+                UnverifiedInclude,
+                true,
+            ),
+            (
+                "pub fn f() { let _ = include!(concat!(env!(\"OUT_DIR\"), \"/piece.inc\")); let _ = relay!(\"x\"); }\n",
+                UnverifiedInclude,
+                true,
+            ),
+            (
+                "pub fn f() { let _ = include!(concat!(env!(\"OUT_DIR\"), \"/piece.inc\")); let _ = include!(\"x.rs\"); }\n",
+                Include,
+                true,
+            ),
+            (
+                "pub fn g() { paste! { [<open _store>]() }; }\n",
+                MacroText,
+                false,
+            ),
+            (
+                "pub fn g() { concat_idents!(open_, store)(); }\n",
+                MacroText,
+                false,
+            ),
+        ] {
+            let text = format!("{pass}{body}");
+            for document in [whole(&text), opaque(&text)] {
+                let class = document.classify("open_store").unwrap();
+                assert_eq!(
+                    (class.cause, class.unverified.is_some()),
+                    (cause, unverified),
+                    "{text}"
+                );
+                assert!(document.first(Probe::Name("open_store")).is_some());
+            }
+        }
+    }
+
+    /// #1795, Prime's second #1810 control: only a literal that is not raw has escapes; Rust
+    /// decodes none in `r"…"`, `r#"…"#`, `br"…"` or `br#"…"#`.
+    #[test]
+    fn raw_literals_are_read_verbatim() {
+        for (literal, cause) in [
+            (r#""op\x65n_store""#, Cause::Literal),
+            (r#"b"op\x65n_store""#, Cause::Literal),
+            (r#"r"op\x65n_store""#, Cause::MacroText),
+            (r##"r#"op\x65n_store"#"##, Cause::MacroText),
+            (r#"br"op\x65n_store""#, Cause::MacroText),
+            (r##"br#"op\x65n_store"#"##, Cause::MacroText),
+            (r##"r#"open_store"#"##, Cause::Literal),
+        ] {
+            let text = format!("let _ = relay!({literal});");
+            assert_eq!(
+                opaque(&text)
+                    .classify("open_store")
+                    .map(|class| class.cause),
+                Some(cause),
+                "{text}"
+            );
+        }
     }
 
     /// #1795, Prime's #1810 control: a spelling of the name in code is `name`, though a kept
@@ -4824,7 +4923,7 @@ mod tests {
                 &Identity::of(document.as_bytes()),
             ),
             any_at: None,
-            text_at: None,
+            whole: None,
             searched: true,
         };
         let literal = Some(start + gap.find('"').unwrap());
