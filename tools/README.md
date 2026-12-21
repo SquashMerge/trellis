@@ -39,8 +39,11 @@ names its tier in `MIMIR_HEAVY_TIER`:
   small CPU priority and limits but not the time cap.
 
 Waiting jobs queue first in, first out, so later medium jobs can't starve a large
-one. A large job at the head of the queue keeps the slot it gets while it waits
-for the other.
+one. A large job at the head of the queue captures each main slot as it frees
+and keeps it while it waits for the rest; nothing passes it there. A medium job
+that can run now takes a free slot past waiters that can't use it: mediums
+blocked by their exclusivity class or by a slot count that can't reach the free
+slot, and large jobs not yet at the head. Those waiters keep their places.
 
 A medium job can name an exclusivity class in `MIMIR_HEAVY_EXCLUSIVE_CLASS`.
 Medium jobs with the same class don't share the main slots: the later one waits,
@@ -76,19 +79,22 @@ security boundary.
 
 `heavy_run.sh` and `heavy_run.py` are copies of `scripts/heavy_run.sh` and
 `scripts/heavy_run.py` from the public SquashMerge/mimir repository at commit
-`1d083d2e2` (tag `v1.0.0rc37`). Since rc33 it adds exclusivity classes for medium
-jobs (`MIMIR_HEAVY_EXCLUSIVE_CLASS`, mimir #503) and an optional host-memory gate
-on small-tier admission (`MIMIR_HEAVY_SMALL_MIN_FREE_GIB`, off by default, mimir
-#496), and passes the class through the Worklink relay. `heavy_run.sh` is
-unmodified.
+`132fa304d` (tag `v1.0.0rc38`). Since rc37 it adds the backfill above: a runnable
+medium takes a free slot past class-blocked waiters, waiters whose slot count
+can't use it and non-head large jobs, tickets record their `main_slots`, and a
+large job at the head captures slots as they free (mimir #527). Before that,
+rc34 to rc37 added exclusivity classes for medium jobs
+(`MIMIR_HEAVY_EXCLUSIVE_CLASS`, mimir #503), an optional host-memory gate on
+small-tier admission (`MIMIR_HEAVY_SMALL_MIN_FREE_GIB`, off by default, mimir
+#496) and the class in the Worklink relay. `heavy_run.sh` is unmodified.
 `heavy_run.py` has one Trellis change: when `MIMIR_HEAVY_LOCK_HELD` is non-empty,
 `run()` runs the command directly, as `heavy_run.sh` does. Every participant must
 run the same protocol, so don't change it here: change it in mimir, copy the new
 files over and keep that one change. The SHA-256 hashes of the mimir files:
 
 ```
-7102a30402ec9651d222f73ccdfea2a39140d6a37a53d0722230c2064b578e6e  heavy_run.sh
-aa59edac0db7f8ca7ee11e51e260b81bf70067620b50132c1041ee22bbb9af8a  heavy_run.py
+fdec13abb4828b0f72b4865fb0782a867c602a17a2a85e2ab5f50aac996a979d  heavy_run.sh
+7d6cbb09dbba29184344002c57635227cc1de203222e05fb8c88a9b2a14e911f  heavy_run.py
 ```
 
 `heavy_run.sh` runs the `heavy_run.py` beside it, so the copies need no path
