@@ -3155,3 +3155,50 @@ fn list_markers_are_smaller_than_the_sentences_they_replace() {
         [117, 77, 69]
     );
 }
+
+/// #1802 (trellisbot on #1805): the revision-wide rename scan checks the deadline between
+/// documents, so a deadline that passes during a scan that finds nothing still stops it,
+/// typed, rather than after one SQLite step has searched every document.
+#[test]
+fn the_rename_scan_stops_at_the_deadline_while_it_finds_nothing() {
+    let files: Vec<(String, String)> = (0..8)
+        .map(|n| (format!("src/m{n}.rs"), format!("pub fn f{n}() {{}}\n")))
+        .collect();
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let fixture = PublishedFixture::new(&files, &[]);
+    let read = fixture.store.evidence_response().unwrap();
+    let selected = read.selected(Some(fixture.pin)).unwrap();
+    // The scope read checks once on entry and once as the scan starts; the next check is
+    // inside the scan, between its documents.
+    for (limit, stopped) in [(2, true), (usize::MAX, false)] {
+        let mut checks = 0;
+        let mut check = || {
+            checks += 1;
+            if checks > limit {
+                anyhow::bail!("deadline_exceeded: test deadline");
+            }
+            Ok(())
+        };
+        let result = read.mcp_scope_each(
+            &selected,
+            &|_: &crate::native_records::DocumentKey| false,
+            true,
+            true,
+            &mut check,
+            &mut |_, _| Ok(()),
+        );
+        match result {
+            Err(error) => {
+                assert!(stopped, "{error}");
+                assert!(
+                    error.to_string().starts_with("deadline_exceeded"),
+                    "{error}"
+                );
+            }
+            Ok(()) => assert!(!stopped),
+        }
+    }
+}

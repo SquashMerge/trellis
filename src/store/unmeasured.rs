@@ -2268,10 +2268,11 @@ fn include_rename(text: &[u8]) -> Option<usize> {
     (lexer.uncertain && occurrences(&text[read..], b"include").next().is_some()).then_some(read)
 }
 
-/// #1802: every [`Blocker`] of the revision, by document. One grouped read finds the selected
-/// Rust documents whose bytes hold `include`, or that were admitted without their text; only
-/// the former are then read, one at a time, and scanned by [`include_rename`]. `check` runs
-/// every [`CHECK_ROWS`] grouped rows and before each read.
+/// #1802: every [`Blocker`] of the revision, by document. One grouped read lists the selected
+/// Rust documents; then, one at a time and after a deadline check, an unread one counts as is,
+/// and any other is searched for the bytes `include` in its own statement, and read and scanned
+/// by [`include_rename`] only when it holds them. `check` runs every [`CHECK_ROWS`] grouped rows
+/// and before each document, so the deadline bounds the scan between documents.
 fn rust_blockers(
     db: &Connection,
     selected: &ReadRevision,
@@ -2281,16 +2282,15 @@ fn rust_blockers(
     let mut candidates = Vec::new();
     {
         let mut statement = db.prepare_cached(
-            "SELECT s.id,m.path,m.vid,d.byte_length,m.coverage_diagnostic,instr(d.source_bytes,?2)>0
+            "SELECT s.id,m.path,m.vid,d.byte_length,m.coverage_diagnostic
              FROM revision_documents m
              JOIN native_revisions r ON r.id=m.revision_id
              JOIN native_source_sets s ON s.id=r.source_set_id
              JOIN document_versions d ON d.vid=m.vid AND d.language=m.language AND d.path=m.path
              WHERE m.revision_id=?1 AND m.coverage_selected=1 AND m.language='rust'
-               AND (m.coverage_diagnostic IS NOT NULL OR instr(d.source_bytes,?2)>0)
              ORDER BY m.path,s.id",
         )?;
-        let mut rows = statement.query(params![selected.key, b"include".as_slice()])?;
+        let mut rows = statement.query(params![selected.key])?;
         let mut read = 0_usize;
         while let Some(row) = rows.next()? {
             read += 1;
@@ -2304,10 +2304,6 @@ fn rust_blockers(
             };
             let diagnostic: Option<String> = row.get(4)?;
             let unread = unread(diagnostic.as_deref());
-            // Only a document whose bytes hold `include` is read; an unread one counts as is.
-            if !unread && !row.get::<_, bool>(5)? {
-                continue;
-            }
             candidates.push((
                 key,
                 row.get::<_, i64>(2)?,
@@ -2318,8 +2314,19 @@ fn rust_blockers(
     }
     let mut blockers = BTreeMap::new();
     let mut blob: Option<rusqlite::blob::Blob<'_>> = None;
+    // Each document's bytes are searched in a statement of their own, after a deadline check,
+    // so no one SQLite step scans the whole inventory (trellisbot on #1805).
+    let mut holds =
+        db.prepare_cached("SELECT instr(source_bytes,?2)>0 FROM document_versions WHERE vid=?1")?;
     for (key, vid, length, unread) in candidates {
         check()?;
+        if !unread
+            && !holds.query_row(params![vid, b"include".as_slice()], |row| {
+                row.get::<_, bool>(0)
+            })?
+        {
+            continue;
+        }
         if unread {
             blockers.insert(
                 key,
@@ -2613,7 +2620,11 @@ impl EvidenceResponse {
                 && scope.documents.is_none_or(|keys| keys.contains(key))
         };
         let include_scope = (direction == GraphDirection::Callers).then(|| {
-            IncludeScope::new(&selected.key, &tick, Some(&searched as &dyn Fn(&_) -> bool))
+            IncludeScope::new(
+                &selected.key,
+                &tick,
+                Some(&searched as &dyn Fn(&crate::native_records::DocumentKey) -> bool),
+            )
         });
         // #1802: every blocker of the revision counts for a Rust name, whatever is searched.
         let mut found = if names.keys().any(|(_, language)| *language == "rust") {
