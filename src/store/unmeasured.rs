@@ -118,6 +118,9 @@ pub enum Probe<'a> {
     Within(usize, usize),
 }
 
+/// A probe that matches anything, for a [`Blocker`] no answer probe reads.
+const ANY: Probe<'static> = Probe::Within(0, usize::MAX);
+
 /// The coverage diagnostic of a document whose only unmeasured source is its recorded opaque
 /// Rust token-tree gaps, exactly as native extraction (`src/native_evidence/extract.rs`)
 /// writes it. It is repeated here, not exported from there, so the hashed extractor inputs
@@ -436,6 +439,8 @@ struct Lexer<'t> {
     text: &'t [u8],
     at: usize,
     uncertain: bool,
+    /// Where the tokenizer stopped unsure, when it did (#1802).
+    stopped: Option<usize>,
 }
 
 impl<'t> Lexer<'t> {
@@ -444,11 +449,13 @@ impl<'t> Lexer<'t> {
             text,
             at: 0,
             uncertain: false,
+            stopped: None,
         }
     }
 
     fn stop(&mut self) -> Option<(usize, usize, Lexeme)> {
         self.uncertain = true;
+        self.stopped = Some(self.at);
         self.at = self.text.len();
         None
     }
@@ -632,7 +639,10 @@ struct Scan {
     /// a `mod` token in a macro's tokens or an invocation of a macro whose body has one.
     code_string: Option<usize>,
     untrusted_macro: Option<usize>,
-    includes: Vec<usize>,
+    /// The offset of each built-in `include!`'s name, and whether it is written inside another
+    /// macro's tokens or a `macro_rules!` body (#1802), where it resolves from wherever the
+    /// macro is invoked, so its path proves nothing.
+    includes: Vec<(usize, bool)>,
     /// The range of each placeholder written into `references`, which starts at its `{`.
     placeholders: Vec<(usize, usize)>,
 }
@@ -661,6 +671,12 @@ struct Scan {
 /// - **A `mod` token in any macro's tokens** (#1788 C4) could load a file this reader never
 ///   captured, so the region could hold any name there; so could an invocation of a macro
 ///   whose `macro_rules!` body has one ([`Identity::module_macros`]).
+/// - **Include-capable tokens** (#1802) could bring in source this reader never captured, so
+///   the region could hold any name there: the word `include` inside a user or inert macro's
+///   tokens or a `macro_rules!` body (`invoke!(include)` with `$m!(…)`), a macro named
+///   `include` that is not the proved built-in (`facade::include!`), and a macro invoked
+///   through a metavariable (`$m!`). A built-in `include!` inside another macro's tokens or a
+///   `macro_rules!` body is recorded as nested: its path resolves from the invocation.
 /// - **Everything else is code**, including the name of a `name = value` format argument: a
 ///   bare `format!` may be a user macro that calls it.
 ///
@@ -718,14 +734,25 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
     let mut colons = 0_u8;
     let mut bang = false;
     let mut defining = false;
+    // #1802: whether the last token was `$`, and whether the path being read starts with a
+    // metavariable (`$m`).
+    let mut dollar = false;
+    let mut metavariable = false;
     // The end of the previous token: the bytes between two tokens are Rust whitespace.
     let mut separated = 0;
-    for (at, end, lexeme) in Lexer::new(text) {
+    let mut lexer = Lexer::new(text);
+    for (at, end, lexeme) in lexer.by_ref() {
         // Only separators are written as ASCII spaces; a literal or comment keeps its bytes,
         // so an `include!` path is looked up as written.
         blank_rust_spaces(&mut scan.calls[separated..at]);
         blank_rust_spaces(&mut scan.references[separated..at]);
         separated = end;
+        // A comment between `$` and its name keeps the `$` pending (`$ /* … */ m!`).
+        let after_dollar = if lexeme == Lexeme::Comment {
+            dollar
+        } else {
+            std::mem::take(&mut dollar)
+        };
         let token = match lexeme {
             Lexeme::Quote => {
                 path.clear();
@@ -738,12 +765,21 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
                 if word == b"mod" && groups.iter().any(|group| *group != Group::Plain) {
                     scan.code_string.get_or_insert(at);
                 }
+                // #1802: `include` handed to a macro that could invoke it with any tokens.
+                if stripped(word) == b"include"
+                    && groups.iter().any(|group| {
+                        matches!(group, Group::Untrusted | Group::Inert | Group::Definition)
+                    })
+                {
+                    scan.code_string.get_or_insert(at);
+                }
                 defining = bang
                     && matches!(path.as_slice(), [(from, to)] if stripped(&text[*from..*to]) == b"macro_rules");
                 if colons == 2 && !bang {
                     path.push((at, end));
                 } else {
                     path = vec![(at, end)];
+                    metavariable = after_dollar;
                 }
                 (colons, bang) = (0, false);
                 continue;
@@ -751,11 +787,19 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
             Lexeme::Punct => {
                 let byte = text[at];
                 // C1: a keyword before `!` is the operator, not a macro name.
-                let operator =
-                    matches!(path.as_slice(), [(from, to)] if keyword(&text[*from..*to]));
+                // A metavariable named like a keyword (`$if !`) is never the operator.
+                let operator = !metavariable
+                    && matches!(path.as_slice(), [(from, to)] if keyword(&text[*from..*to]));
                 match byte {
                     b':' if !bang && colons < 2 => colons += 1,
-                    b'!' if !path.is_empty() && colons == 0 && !bang && !operator => bang = true,
+                    b'!' if !path.is_empty() && colons == 0 && !bang && !operator => {
+                        // #1802: `$m !` invokes whatever `$m` names, `include` included,
+                        // whatever its tokens are (`$m ! $args` too).
+                        if metavariable && path.len() == 1 {
+                            scan.code_string.get_or_insert(path[0].0);
+                        }
+                        bang = true;
+                    }
                     b'(' | b'[' | b'{' => {
                         let group = if defining {
                             Group::Definition
@@ -770,7 +814,18 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
                         if group == Group::Include
                             && let Some(&(_, to)) = path.last()
                         {
-                            scan.includes.push(to - b"include".len());
+                            let nested = groups.iter().any(|group| *group != Group::Plain);
+                            scan.includes.push((to - b"include".len(), nested));
+                        }
+                        if bang
+                            && let Some(&(from, to)) = path.last()
+                            && group != Group::Include
+                            && (stripped(&text[from..to]) == b"include"
+                                || (metavariable && path.len() == 1))
+                        {
+                            // #1802: a macro named `include` that is not the proved built-in,
+                            // or one invoked through a metavariable, could be `include!`.
+                            scan.code_string.get_or_insert(path[0].0);
                         }
                         if bang
                             && let Some(&(from, to)) = path.last()
@@ -791,6 +846,7 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
                     _ => {
                         path.clear();
                         (colons, bang) = (0, false);
+                        dollar = byte == b'$';
                     }
                 }
                 defining = false;
@@ -830,6 +886,12 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
             }
         }
     }
+    // #1802: past a token boundary the scan cannot read, a name or reference probe cannot see
+    // what the rest holds (an include-capable construct included), so the region holds any
+    // name from there. Its text also stays code, so a call probe still matches by its `(`.
+    if let Some(at) = lexer.stopped {
+        scan.code_string = min(scan.code_string, Some(at));
+    }
     scan
 }
 
@@ -857,12 +919,18 @@ fn rust_regions(regions: Vec<(usize, Vec<u8>)>, path: &str, identity: &Identity)
             let includes = scan
                 .includes
                 .iter()
-                .map(|&at| {
-                    let include = include_literal(&scan.calls, at)
+                .map(|&(at, nested)| {
+                    // #1802: only a direct `include!` resolves from this document.
+                    let include = (!nested)
+                        .then(|| include_literal(&scan.calls, at))
+                        .flatten()
                         .and_then(|(from, to)| {
-                            include_path(path, &scan.calls[from..to]).map(|path| Include::Path {
-                                path,
-                                literal: (from, to),
+                            include_path(path, &scan.calls[from..to]).map(|(path, parent)| {
+                                Include::Path {
+                                    path,
+                                    literal: (from, to),
+                                    parent,
+                                }
                             })
                         })
                         .unwrap_or(Include::Gap);
@@ -1305,24 +1373,35 @@ fn include_literal(code: &[u8], at: usize) -> Option<(usize, usize)> {
 }
 
 /// The checkout path `include!(literal)` in the document at `path` names, joined to the
-/// document's directory, or `None` when it is absolute, not UTF-8, or has a `..` segment:
-/// rustc resolves `..` through the file system, where a symbolic link may lead elsewhere than
-/// the lexical path, so only a path that only descends is looked up.
-fn include_path(path: &str, literal: &[u8]) -> Option<String> {
+/// document's directory, and whether it starts with `..` segments; or `None` when it is
+/// absolute, not UTF-8, climbs above the checkout root, or has a `..` after a name. rustc
+/// resolves `..` through the file system, where a symbolic link may lead elsewhere than the
+/// lexical path. A captured document's directory is a real directory, though (capture never
+/// walks a symbolic link), so `..` segments before any name step to its real parents (#1802);
+/// the rest must only descend.
+fn include_path(path: &str, literal: &[u8]) -> Option<(String, bool)> {
     let literal = std::str::from_utf8(literal).ok()?;
     if literal.is_empty() || literal.starts_with('/') || literal.contains(['\\', '\0', ':']) {
         return None;
     }
     let mut parts: Vec<&str> = path.split('/').collect();
     parts.pop();
+    let (mut parent, mut named) = (false, false);
     for part in literal.split('/') {
         match part {
             "" | "." => {}
+            ".." if !named => {
+                parts.pop()?;
+                parent = true;
+            }
             ".." => return None,
-            part => parts.push(part),
+            part => {
+                named = true;
+                parts.push(part);
+            }
         }
     }
-    (!parts.is_empty()).then(|| parts.join("/"))
+    (!parts.is_empty()).then(|| (parts.join("/"), parent))
 }
 
 /// Whether `code` holds a `${concat` metavariable expression.
@@ -1421,12 +1500,12 @@ fn string_end(text: &[u8], open: usize) -> Option<usize> {
 enum Quote {
     /// A character or byte literal, ending at this offset past its closing quote.
     Char(usize),
-    /// A lifetime or label: `'` and an ASCII identifier with no closing quote.
+    /// A lifetime or label: `'` and an identifier with no closing quote.
     Lifetime,
 }
 
 /// What the `'` at `at` starts, or `None` when it is neither a well-formed character literal
-/// nor an ASCII lifetime.
+/// nor a lifetime.
 fn char_end(text: &[u8], at: usize) -> Option<Quote> {
     let closed = |end: usize| (text.get(end) == Some(&b'\'')).then_some(Quote::Char(end + 1));
     let first = *text.get(at + 1)?;
@@ -1459,7 +1538,13 @@ fn char_end(text: &[u8], at: usize) -> Option<Quote> {
     if let Some(quote) = closed(at + 1 + width) {
         return Some(quote);
     }
-    (first.is_ascii_alphabetic() || first == b'_').then_some(Quote::Lifetime)
+    // #1802: a lifetime or label starts with an identifier character, Unicode ones included
+    // (`'α`), as rustc reads it (XID_Start or `_`).
+    let start = text
+        .get(at + 1..at + 1 + width)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|text| text.chars().next())?;
+    (start == '_' || unicode_ident::is_xid_start(start)).then_some(Quote::Lifetime)
 }
 
 /// Restore into a string literal's blanked text the inside of each `{…}` placeholder of its
@@ -1575,6 +1660,9 @@ pub(crate) struct DocumentRegions {
     language: String,
     rust_opaque: bool,
     regions: Vec<Region>,
+    /// #1802: the document renames the built-in `include` (or is an unread Rust document of the
+    /// revision), so every probe matches here, whether or not its regions do.
+    any_at: Option<usize>,
 }
 
 /// One merged region: its absolute start, its bytes and, in an opaque Rust document, its
@@ -1605,10 +1693,13 @@ enum Include {
     /// document. It could hold any site.
     Gap,
     /// A checkout path, with its literal's range in the region, not yet looked up (outside a
-    /// store read, or for a probe that does not follow includes, it stays a gap).
+    /// store read, or for a probe that does not follow includes, it stays a gap). `parent`: the
+    /// literal starts with `..` segments, so it is followed only from the probed document
+    /// itself, to a document the answer searches (#1802).
     Path {
         path: String,
         literal: (usize, usize),
+        parent: bool,
     },
     /// The captured text at that path in the same revision, scanned whole, measured parts
     /// included, with these same rules: the included occurrence's owner, role and count may
@@ -1737,6 +1828,9 @@ impl Include {
 pub(crate) struct IncludeScope<'a> {
     revision: &'a str,
     check: &'a dyn Fn() -> Result<()>,
+    /// The documents the answer searches: the only targets a leading-`..` path may name
+    /// (#1802). `None` follows no such path.
+    searched: Option<&'a dyn Fn(&crate::native_records::DocumentKey) -> bool>,
     depth: std::cell::Cell<usize>,
     /// The document being read is included from one that does not prove every name it could
     /// use: an included file is expanded in its includer's scope, so nothing in it is proved.
@@ -1756,10 +1850,15 @@ struct IncludeWalk {
 }
 
 impl<'a> IncludeScope<'a> {
-    fn new(revision: &'a str, check: &'a dyn Fn() -> Result<()>) -> Self {
+    fn new(
+        revision: &'a str,
+        check: &'a dyn Fn() -> Result<()>,
+        searched: Option<&'a dyn Fn(&crate::native_records::DocumentKey) -> bool>,
+    ) -> Self {
         Self {
             revision,
             check,
+            searched,
             depth: std::cell::Cell::new(INCLUDE_DEPTH),
             inherited: std::cell::Cell::new(false),
             walk: Default::default(),
@@ -1782,7 +1881,7 @@ impl DocumentRegions {
         if self.unread {
             return Some(0);
         }
-        self.regions.iter().find_map(|region| {
+        let found = self.regions.iter().find_map(|region| {
             let start = region.start;
             let bytes = match (probe, &region.masks) {
                 (Probe::Name(_) | Probe::CallWithin(..), Some(masks)) => &masks.calls,
@@ -1844,7 +1943,15 @@ impl DocumentRegions {
                 Probe::Contains(_) | Probe::Within(..) => None,
             };
             min(found, code)
-        })
+        });
+        // A place that holds any name counts for a probe only inside the probe's range.
+        let any = self.any_at.filter(|&at| match probe {
+            Probe::CallWithin(from, to) | Probe::Within(from, to) => from <= at && at < to,
+            Probe::Name(_) | Probe::Reference(_) => true,
+            // Find reads no include (#1738), and its probe is unchanged.
+            Probe::Contains(_) => false,
+        });
+        min(found, any)
     }
 }
 
@@ -1914,6 +2021,7 @@ fn included(
     db: &Connection,
     key: &crate::native_records::DocumentKey,
     path: String,
+    parent: bool,
     scope: &IncludeScope<'_>,
     inherited: bool,
 ) -> Result<Include> {
@@ -1922,6 +2030,18 @@ fn included(
     let depth = scope.depth.get();
     if depth == 0 {
         return Ok(Include::Gap);
+    }
+    // #1802: a leading `..` is anchored only in the probed document's own captured directory,
+    // and is followed only to a document the answer searches.
+    if parent {
+        let target = crate::native_records::DocumentKey {
+            source_set_id: key.source_set_id.clone(),
+            language: key.language.clone(),
+            path: path.clone(),
+        };
+        if depth != INCLUDE_DEPTH || !scope.searched.is_some_and(|searched| searched(&target)) {
+            return Ok(Include::Gap);
+        }
     }
     let seen = (key.source_set_id.clone(), path, depth, inherited);
     {
@@ -2039,7 +2159,7 @@ fn read_region_bytes<'b>(
         SelectedIntegrity("store_unavailable: unmeasured source length".into())
     );
     let rust_opaque = key.language == "rust" && recorded;
-    let regions = if rust_opaque {
+    let (regions, any_at) = if rust_opaque {
         // The whole text says which macro names the document defines or imports.
         let mut document = vec![0; length];
         handle.read_at_exact(&mut document, 0)?;
@@ -2060,12 +2180,17 @@ fn read_region_bytes<'b>(
             .filter_map(|region| region.masks.as_mut())
         {
             for index in 0..masks.includes.len() {
-                let Include::Path { path, literal } = &mut masks.includes[index].1 else {
+                let Include::Path {
+                    path,
+                    literal,
+                    parent,
+                } = &mut masks.includes[index].1
+                else {
                     continue;
                 };
-                let (path, (from, to)) = (std::mem::take(path), *literal);
+                let (path, (from, to), parent) = (std::mem::take(path), *literal, *parent);
                 let include = match scope {
-                    Some(scope) => included(db, key, path, scope, !identity.clean())?,
+                    Some(scope) => included(db, key, path, parent, scope, !identity.clean())?,
                     None => Include::Gap,
                 };
                 if matches!(include, Include::Text(_)) {
@@ -2076,9 +2201,9 @@ fn read_region_bytes<'b>(
                 masks.includes[index].1 = include;
             }
         }
-        regions
+        (regions, None)
     } else {
-        ranges
+        let regions = ranges
             .into_iter()
             .map(|(start, end)| {
                 let mut bytes = vec![0; end - start];
@@ -2089,7 +2214,24 @@ fn read_region_bytes<'b>(
                     masks: None,
                 })
             })
-            .collect::<Result<Vec<_>>>()?
+            .collect::<Result<Vec<_>>>()?;
+        // #1802: a Rust document unmeasured whole (parser recovery, walk bounds, a kept file
+        // module, a failed tuple) is matched by name over its raw text, which sees no
+        // include-capable construct. Its tokens are scanned for them too, so one there holds any
+        // name: a kept literal, an `include!`, a `mod` in a macro, or any #1802 signal.
+        let signal = (key.language == "rust")
+            .then(|| regions.iter().find(|region| region.start == 0))
+            .flatten()
+            .filter(|region| region.bytes.len() == length)
+            .and_then(|region| {
+                let identity = Identity::of(&region.bytes);
+                let scan = rust_masks(&region.bytes, 0, &identity, true);
+                min(
+                    scan.code_string,
+                    scan.includes.iter().map(|&(at, _)| at).min(),
+                )
+            });
+        (regions, signal)
     };
     Ok(DocumentRegions {
         vid,
@@ -2098,7 +2240,166 @@ fn read_region_bytes<'b>(
         language: key.language.clone(),
         rust_opaque,
         regions,
+        any_at,
     })
+}
+
+/// #1802: a selected Rust document of the revision that could hand any name to a name or
+/// reference answer, whatever that answer searches: at `at`, it renames the built-in `include`
+/// (`pub use std::include as inc;`), which another document can then invoke with no literal
+/// and no `include` token of its own (`facade::inc!(stringify!(piece))`); or (`unread`) it
+/// was admitted without its text (#576), so it could hold such a rename anywhere.
+struct Blocker {
+    vid: i64,
+    at: usize,
+    unread: bool,
+}
+
+/// The first place in Rust `text` that renames `include`: the token run `include` `as` name,
+/// outside comments and literals (a `use` leaf, a grouped `use` tree, or the same run in a
+/// macro's tokens). A raw `r#include` counts too. Where the tokenizer stops unsure of a
+/// boundary, the rest of the text is unread, so an `include` there counts at that place.
+fn include_rename(text: &[u8]) -> Option<usize> {
+    let mut lexer = Lexer::new(text);
+    let mut window: [Option<(usize, usize, Lexeme)>; 2] = [None, None];
+    let mut read = 0;
+    for (at, end, lexeme) in lexer.by_ref() {
+        read = end;
+        if lexeme == Lexeme::Comment {
+            continue;
+        }
+        if lexeme == Lexeme::Word
+            && let [
+                Some((first, first_end, Lexeme::Word)),
+                Some((second, second_end, Lexeme::Word)),
+            ] = window
+            && stripped(&text[first..first_end]) == b"include"
+            && &text[second..second_end] == b"as"
+        {
+            return Some(first);
+        }
+        window = [window[1], Some((at, end, lexeme))];
+    }
+    (lexer.uncertain && occurrences(&text[read..], b"include").next().is_some()).then_some(read)
+}
+
+/// #1802: every [`Blocker`] of the revision, by document. One grouped read lists the selected
+/// Rust documents; then, one at a time and after a deadline check, an unread one counts as is,
+/// and any other is searched for the bytes `include` in its own statement, and read and scanned
+/// by [`include_rename`] only when it holds them. `check` runs every [`CHECK_ROWS`] grouped rows
+/// and before each document, so the deadline bounds the scan between documents.
+fn rust_blockers(
+    db: &Connection,
+    selected: &ReadRevision,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<BTreeMap<crate::native_records::DocumentKey, Blocker>> {
+    check()?;
+    let mut candidates = Vec::new();
+    {
+        let mut statement = db.prepare_cached(
+            "SELECT s.id,m.path,m.vid,d.byte_length,m.coverage_diagnostic
+             FROM revision_documents m
+             JOIN native_revisions r ON r.id=m.revision_id
+             JOIN native_source_sets s ON s.id=r.source_set_id
+             JOIN document_versions d ON d.vid=m.vid AND d.language=m.language AND d.path=m.path
+             WHERE m.revision_id=?1 AND m.coverage_selected=1 AND m.language='rust'
+             ORDER BY m.path,s.id",
+        )?;
+        let mut rows = statement.query(params![selected.key])?;
+        let mut read = 0_usize;
+        while let Some(row) = rows.next()? {
+            read += 1;
+            if read.is_multiple_of(CHECK_ROWS) {
+                check()?;
+            }
+            let key = crate::native_records::DocumentKey {
+                source_set_id: row.get(0)?,
+                language: "rust".into(),
+                path: row.get(1)?,
+            };
+            let diagnostic: Option<String> = row.get(4)?;
+            let unread = unread(diagnostic.as_deref());
+            candidates.push((
+                key,
+                row.get::<_, i64>(2)?,
+                usize::try_from(row.get::<_, i64>(3)?)?,
+                unread,
+            ));
+        }
+    }
+    let mut blockers = BTreeMap::new();
+    let mut blob: Option<rusqlite::blob::Blob<'_>> = None;
+    // Each document's bytes are searched in a statement of their own, after a deadline check,
+    // so no one SQLite step scans the whole inventory (trellisbot on #1805).
+    let mut holds =
+        db.prepare_cached("SELECT instr(source_bytes,?2)>0 FROM document_versions WHERE vid=?1")?;
+    for (key, vid, length, unread) in candidates {
+        check()?;
+        if !unread
+            && !holds.query_row(params![vid, b"include".as_slice()], |row| {
+                row.get::<_, bool>(0)
+            })?
+        {
+            continue;
+        }
+        if unread {
+            blockers.insert(
+                key,
+                Blocker {
+                    vid,
+                    at: 0,
+                    unread: true,
+                },
+            );
+            continue;
+        }
+        let handle = match &mut blob {
+            Some(handle) => {
+                handle.reopen(vid)?;
+                handle
+            }
+            None => blob.insert(db.blob_open(
+                rusqlite::MAIN_DB,
+                "document_versions",
+                "source_bytes",
+                vid,
+                true,
+            )?),
+        };
+        ensure!(
+            handle.len() == length,
+            SelectedIntegrity("store_unavailable: unmeasured source length".into())
+        );
+        let mut text = vec![0; length];
+        handle.read_at_exact(&mut text, 0)?;
+        if let Some(at) = include_rename(&text) {
+            blockers.insert(
+                key,
+                Blocker {
+                    vid,
+                    at,
+                    unread: false,
+                },
+            );
+        }
+    }
+    Ok(blockers)
+}
+
+impl Blocker {
+    /// The document a blocker stands for when no answer probe reads it: no regions, and every
+    /// probe matching at the blocker's place.
+    fn document(&self, key: &crate::native_records::DocumentKey) -> DocumentRegions {
+        DocumentRegions {
+            vid: self.vid,
+            unread: self.unread,
+            path: key.path.clone(),
+            language: key.language.clone(),
+            rust_opaque: false,
+            regions: Vec::new(),
+            any_at: Some(self.at),
+        }
+    }
 }
 
 impl EvidenceResponse {
@@ -2144,11 +2445,14 @@ impl EvidenceResponse {
     /// document's source is held. `check` runs every [`CHECK_ROWS`] grouped rows and before
     /// each document, so the call's deadline bounds all of it. With `follow`, for name and
     /// reference probes, each `include!` target is read too, within [`IncludeScope`]'s bounds.
+    /// With `blockers`, for a probe of Rust names, every [`Blocker`] of the revision is visited
+    /// as well, kept or not, matching every probe at its place (#1802).
     pub(crate) fn mcp_scope_each(
         &self,
         selected: &ReadRevision,
         keep: &dyn Fn(&crate::native_records::DocumentKey) -> bool,
         follow: bool,
+        blockers: bool,
         check: &mut dyn FnMut() -> Result<()>,
         visit: &mut dyn FnMut(&crate::native_records::DocumentKey, &DocumentRegions) -> Result<()>,
     ) -> Result<()> {
@@ -2221,7 +2525,12 @@ impl EvidenceResponse {
             let mut check = check.borrow_mut();
             (*check)()
         };
-        let scope = follow.then(|| IncludeScope::new(&selected.key, &tick));
+        let scope = follow.then(|| IncludeScope::new(&selected.key, &tick, Some(keep)));
+        let mut found = if blockers {
+            rust_blockers(&self.db, selected, &tick)?
+        } else {
+            BTreeMap::new()
+        };
         let mut blob = None;
         for (key, vid, length, recorded, unread) in documents {
             tick()?;
@@ -2238,7 +2547,14 @@ impl EvidenceResponse {
                 scope.as_ref(),
             )?;
             regions.unread = unread;
+            if let Some(blocker) = found.remove(&key) {
+                regions.any_at = min(regions.any_at, Some(blocker.at));
+            }
             visit(&key, &regions)?;
+        }
+        for (key, blocker) in found {
+            tick()?;
+            visit(&key, &blocker.document(&key))?;
         }
         Ok(())
     }
@@ -2314,8 +2630,23 @@ impl EvidenceResponse {
             let mut check = check.borrow_mut();
             (*check)()
         };
-        let include_scope =
-            (direction == GraphDirection::Callers).then(|| IncludeScope::new(&selected.key, &tick));
+        let searched = |key: &crate::native_records::DocumentKey| {
+            names.contains_key(&(key.source_set_id.as_str(), key.language.as_str()))
+                && scope.documents.is_none_or(|keys| keys.contains(key))
+        };
+        let include_scope = (direction == GraphDirection::Callers).then(|| {
+            IncludeScope::new(
+                &selected.key,
+                &tick,
+                Some(&searched as &dyn Fn(&crate::native_records::DocumentKey) -> bool),
+            )
+        });
+        // #1802: every blocker of the revision counts for a Rust name, whatever is searched.
+        let mut found = if names.keys().any(|(_, language)| *language == "rust") {
+            rust_blockers(&self.db, selected, &tick)?
+        } else {
+            BTreeMap::new()
+        };
         let mut statement = self.db.prepare_cached(
             "SELECT n.source_set_id,m.language,m.path,m.vid,v.byte_length,m.coverage_state,
                     m.coverage_diagnostic,f.available,
@@ -2396,7 +2727,8 @@ impl EvidenceResponse {
             }
             let Some(probes) = probes else { continue };
             let unread = unread(diagnostic.as_deref());
-            let regions = if recorded && gaps.is_empty() && !unread {
+            let blocker = found.remove(&key);
+            let regions = if recorded && gaps.is_empty() && !unread && blocker.is_none() {
                 continue;
             } else {
                 ranges(recorded, length, &gaps)?
@@ -2412,7 +2744,12 @@ impl EvidenceResponse {
                 include_scope.as_ref(),
             )?;
             document.unread = unread;
+            document.any_at = min(document.any_at, blocker.map(|blocker| blocker.at));
             self.mcp_probe_any(&document, probes, &mut unmeasured)?;
+        }
+        for (key, blocker) in found {
+            tick()?;
+            self.mcp_probe_any(&blocker.document(&key), &[ANY], &mut unmeasured)?;
         }
         Ok(unmeasured)
     }
@@ -2613,7 +2950,7 @@ impl EvidenceResponse {
             Probe::Contains(query)
         };
         let mut unmeasured = Unmeasured::default();
-        self.mcp_scope_each(&selected, &keep, false, check, &mut |_, document| {
+        self.mcp_scope_each(&selected, &keep, false, false, check, &mut |_, document| {
             self.mcp_probe_unmeasured(document, probe, &mut unmeasured)
         })?;
         Ok(unmeasured)
@@ -2733,8 +3070,12 @@ impl EvidenceResponse {
                     by_scope.contains_key(&(key.source_set_id.clone(), key.language.clone()))
                         && app.is_none_or(|files| files.contains(&key.path))
                 };
-                self.mcp_scope_each(&selected, &keep, true, check, &mut |key, document| {
-                    let probes = &by_scope[&(key.source_set_id.clone(), key.language.clone())];
+                let rust = by_scope.keys().any(|(_, language)| language == "rust");
+                self.mcp_scope_each(&selected, &keep, true, rust, check, &mut |key, document| {
+                    // A blocker outside the probed scopes matches any probe.
+                    let probes = by_scope
+                        .get(&(key.source_set_id.clone(), key.language.clone()))
+                        .map_or(&[ANY][..], Vec::as_slice);
                     self.mcp_probe_any(document, probes, &mut unmeasured)
                 })?;
             }
@@ -2863,12 +3204,199 @@ mod tests {
                         .as_bytes(),
                 ),
             ),
+            any_at: None,
         }
     }
 
     /// `Some(offset of needle in text)`, so expectations need no counting.
     fn at(text: &str, needle: &str) -> Option<usize> {
         Some(text.find(needle).unwrap())
+    }
+
+    /// #1802: tokens that could invoke `include!` with text this reader never captured make
+    /// the region hold any name, though they spell neither the name nor a literal. An
+    /// expression named `include` inside a proved list macro's tokens does not.
+    #[test]
+    fn include_capable_tokens_could_hold_any_name() {
+        for (text, needle) in [
+            // Prime's compiled control, both halves.
+            ("invoke!(include)", "include"),
+            (
+                "macro_rules! invoke { ($m:ident) => { $m!(stringify!(piece)) }; }",
+                "m!",
+            ),
+            ("facade::include!(stringify!(piece))", "facade"),
+            (
+                "macro_rules! fwd { () => { $crate::include!(\"p\") }; }",
+                "include",
+            ),
+            ("relay! { r#include }", "r#include"),
+        ] {
+            assert_eq!(
+                opaque(text).first(Probe::Name("target")),
+                at(text, needle),
+                "{text}"
+            );
+            assert_eq!(
+                opaque(text).first(Probe::Reference("target")),
+                at(text, needle),
+                "{text}"
+            );
+        }
+        for text in [
+            "assert_eq!(include, 1)",
+            "vec![include, 2]",
+            "json!({\"include\": 1})",
+            "#[cfg(include)]",
+        ] {
+            assert_eq!(opaque(text).first(Probe::Name("target")), None, "{text}");
+        }
+    }
+
+    /// #1802 (Prime at `c6f9a370`): a metavariable in macro-name position is a signal however
+    /// it is spelled: with comments between `$` and its name (line, block and nested block),
+    /// and with a keyword as its name, which is never the `!` operator after `$`. Each
+    /// definition is probed alone, so no invocation text can mask a miss.
+    #[test]
+    fn a_metavariable_macro_name_is_a_signal_in_every_spelling() {
+        for (definition, needle) in [
+            (
+                "macro_rules! i { ($m:ident) => { $m!(stringify!(piece)) }; }",
+                "m!(",
+            ),
+            (
+                "macro_rules! i { ($m:ident) => { $ /* comment */ m!(stringify!(piece)) }; }",
+                "m!(",
+            ),
+            (
+                "macro_rules! i { ($m:ident) => { $ /* a /* nested */ b */ m ! (stringify!(piece)) }; }",
+                "m ! (",
+            ),
+            (
+                "macro_rules! i { ($m:ident) => { $ // comment\n m!(stringify!(piece)) }; }",
+                "m!(",
+            ),
+            (
+                "macro_rules! i { ($if:ident, $args:tt) => { $if ! $args }; }",
+                "if ! $args",
+            ),
+            (
+                "macro_rules! i { ($match:ident) => { $match!(stringify!(piece)) }; }",
+                "match!(",
+            ),
+            (
+                "macro_rules! i { ($loop:ident, $a:tt) => { $loop ! $a }; }",
+                "loop ! $a",
+            ),
+            (
+                "macro_rules! i { ($fn:ident) => { $ /* c */ fn![stringify!(piece)] }; }",
+                "fn![",
+            ),
+            (
+                "macro_rules! i { ($while:ident) => { $while!{ stringify!(piece) } }; }",
+                "while!{",
+            ),
+        ] {
+            assert_eq!(
+                opaque(definition).first(Probe::Name("open_store")),
+                at(definition, needle),
+                "{definition}"
+            );
+            assert_eq!(
+                opaque(definition).first(Probe::Reference("open_store")),
+                at(definition, needle),
+                "{definition}"
+            );
+        }
+        // Prime at `5a3c197a`: a Unicode lifetime before the forwarder is a lifetime, so the
+        // scan reads on to the forwarder, as it does after an ASCII one.
+        for lifetime in ["a", "\u{3b1}"] {
+            let text = format!(
+                "pub fn helper<'{lifetime}>(_: &'{lifetime} ()) {{}}\nmacro_rules! i {{ ($m:ident) => {{ $ /* c */ m!(stringify!(piece)) }}; }}"
+            );
+            assert_eq!(
+                opaque(&text).first(Probe::Name("open_store")),
+                at(&text, "m!("),
+                "{text}"
+            );
+        }
+        // Past a token boundary the scan cannot read, the region holds any name.
+        let text = "let _ = relay!(1); x\"y\"; let _ = 2;";
+        assert_eq!(
+            opaque(text).first(Probe::Name("open_store")),
+            at(text, "x\"")
+        );
+        // A bare keyword before `!` stays the operator, and a comment alone keeps no `$`.
+        for text in [
+            "let _ = vec![if !x { 1 } else { 2 }];",
+            "macro_rules! i { ($x:expr) => { if !$x { 1 } else { 2 } }; }",
+            "macro_rules! i { ($x:expr) => { $x /* c */ + m!(1) }; }",
+        ] {
+            assert_eq!(
+                opaque(text).first(Probe::Name("open_store")),
+                None,
+                "{text}"
+            );
+        }
+    }
+
+    /// #1802: a built-in `include!` inside another macro's tokens or a `macro_rules!` body
+    /// resolves from wherever the macro is invoked, so its literal is never looked up; a direct
+    /// one is.
+    #[test]
+    fn only_a_direct_include_is_looked_up() {
+        let looked_up = |text: &str| {
+            opaque(text)
+                .regions
+                .into_iter()
+                .flat_map(|region| region.masks.unwrap().includes)
+                .any(|(_, include)| matches!(include, Include::Path { .. }))
+        };
+        // #1788 C3: an `include!` in statement position could bind, so these are expressions.
+        assert!(looked_up("let _ = include!(\"piece.rs\");"));
+        assert!(looked_up("let _ = include!(\"../piece.rs\");"));
+        for text in [
+            "macro_rules! relay { () => { include!(\"piece.rs\") }; }",
+            "let _ = vec![include!(\"piece.rs\")];",
+            "let _ = relay! { include!(\"piece.rs\") };",
+        ] {
+            assert!(!looked_up(text), "{text}");
+            assert!(
+                opaque(text).first(Probe::Name("target")).is_some(),
+                "{text}"
+            );
+        }
+    }
+
+    /// #1802: a rename of the built-in `include` lets another document invoke it with no
+    /// literal and no `include` token of its own, so it is found wherever it is written,
+    /// outside comments and literals.
+    #[test]
+    fn an_include_rename_is_found_where_it_is_written() {
+        for (text, needle) in [
+            ("pub use std::include as inc;\npub fn f() {}\n", "include"),
+            ("use core::{line, include as i};", "include"),
+            ("use std::r#include as inc;", "r#include"),
+            ("use std::include /* why */ as inc;", "include"),
+            ("relay! { use std::include as _; }", "include"),
+        ] {
+            assert_eq!(include_rename(text.as_bytes()), at(text, needle), "{text}");
+        }
+        for text in [
+            "// use std::include as inc;\n",
+            "const S: &str = \"include as inc\";",
+            "use std::include;\nuse std::include_str as s;\n",
+            "let include = 1; let x = include;",
+        ] {
+            assert_eq!(include_rename(text.as_bytes()), None, "{text}");
+        }
+        // Past a token boundary the scan cannot read, any `include` counts there.
+        let text = "fn f() { x\"y\" }\nuse std::include;\n";
+        assert_eq!(
+            include_rename(text.as_bytes()),
+            Some(text.find('{').unwrap() + 1)
+        );
+        assert_eq!(include_rename(b"fn f() { x\"y\" }\n"), None);
     }
 
     /// #1738: in a known macro, string literals (so format strings) and comments cannot hold a
@@ -2968,13 +3496,14 @@ mod tests {
         ] {
             assert_eq!(call(text), at(text, "foo"), "{text}");
         }
-        // Unterminated: the rest stays code.
+        // Unterminated: the rest stays code, and (#1802) the region holds any name from where
+        // the scan stopped, since an include-capable construct could be in the unread rest.
         for text in [
             r#"format!("open foo()"#,
             "format!(/* foo()",
             r##"format!(r#"foo()"##,
         ] {
-            assert_eq!(call(text), at(text, "foo"), "{text}");
+            assert_eq!(call(text), Some("format!(".len()), "{text}");
         }
         // Outgoing calls: a `(` outside skipped literals and comments, or any user macro,
         // which may emit a call with neither (`relay! { target }`).
@@ -3096,14 +3625,15 @@ mod tests {
         ] {
             assert_eq!(opaque(text).first(Probe::Name("target")), None, "{text}");
         }
-        // A qualified or shadowed `include!` is a user macro: its literal could hold any name.
+        // A qualified or shadowed `include!` is a user macro: its literal could hold any name,
+        // and (#1802) so could the macro itself, from its first token.
         let text = r#"helper::include!("generated.inc")"#;
-        assert_eq!(opaque(text).first(Probe::Name("target")), at(text, "\""));
+        assert_eq!(opaque(text).first(Probe::Name("target")), Some(0));
         let shadowed = regions(&[
             (0, "macro_rules! include { ($f:literal) => {}; }"),
             (100, r#"include!("a.rs")"#),
         ]);
-        assert_eq!(shadowed.first(Probe::Name("target")), Some(109));
+        assert_eq!(shadowed.first(Probe::Name("target")), Some(100));
     }
 
     /// #1738: an `include!` is looked up only when its whole argument is one plain literal
@@ -3133,13 +3663,21 @@ mod tests {
             assert_eq!(literal(text), None, "{text}");
         }
         let path = |document, literal: &str| include_path(document, literal.as_bytes());
+        let named = |path: &str, parent| Some((path.to_string(), parent));
         assert_eq!(
-            path("build.rs", "build/extractor_inputs.rs").as_deref(),
-            Some("build/extractor_inputs.rs")
+            path("build.rs", "build/extractor_inputs.rs"),
+            named("build/extractor_inputs.rs", false)
         );
-        assert_eq!(path("src/a.rs", "./b/c.rs").as_deref(), Some("src/b/c.rs"));
+        assert_eq!(path("src/a.rs", "./b/c.rs"), named("src/b/c.rs", false));
+        // #1802: leading `..` segments step out of the document's real directory, no higher
+        // than the checkout root.
+        assert_eq!(
+            path("src/a.rs", "../build/extractor_inputs.rs"),
+            named("build/extractor_inputs.rs", true)
+        );
+        assert_eq!(path("src/x/a.rs", "./../../b.rs"), named("b.rs", true));
         for literal in [
-            "../build/extractor_inputs.rs",
+            "../../b.rs",
             "link/../piece.rs",
             "./b/../c.rs",
             "/etc/x.rs",
@@ -3333,6 +3871,7 @@ mod tests {
                 "src/lib.rs",
                 &Identity::of(document.as_bytes()),
             ),
+            any_at: None,
         };
         let literal = Some(start + gap.find('"').unwrap());
         assert_eq!(regions.first(Probe::Name("target")), literal);
