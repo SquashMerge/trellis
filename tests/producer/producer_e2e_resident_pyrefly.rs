@@ -166,7 +166,7 @@ fn evidence(value: &Value) -> Value {
     }
 }
 
-/// The semantic answers about `name`: its outgoing calls and its references.
+/// The semantic answers about `name`, its outgoing calls, and the references of its package.
 fn answers(mcp: &mut Mcp, name: &str) -> Value {
     let mut symbol = Value::Null;
     trellis::testing::wait_until("the symbol is indexed", || {
@@ -183,7 +183,7 @@ fn answers(mcp: &mut Mcp, name: &str) -> Value {
     );
     let references = mcp.tool(
         "trellis_references",
-        json!({"schemaVersion": 1, "symbolId": symbol, "limit": 50}),
+        json!({"schemaVersion": 1, "paths": ["pkg/**"], "limit": 50}),
     );
     json!({"calls": evidence(&calls["data"]), "references": evidence(&references["data"])})
 }
