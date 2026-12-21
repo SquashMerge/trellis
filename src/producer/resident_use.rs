@@ -44,6 +44,9 @@ pub const DRIVER_RUNTIME: &str = "trellis-scip-typescript-driver";
 pub const MAX_LINE: usize = 1024 * 1024;
 /// The protocol version of every line.
 const PROTOCOL: u64 = 1;
+/// rust-analyzer's protocol (#1690 A2): each request also names an expansion sidecar, `ready`
+/// announces its format, and `done` echoes its length and SHA-256.
+pub const EXPANSIONS_PROTOCOL: u64 = 2;
 
 /// The run record's note when a checkout's project references keep the run on its batch
 /// command (owner ruling, #1417 question 6).
@@ -123,6 +126,21 @@ impl Driver {
     /// (#1419 Q7), and echoes the hash of every text it analysed.
     pub fn is_native(&self) -> bool {
         matches!(self, Self::Native { .. })
+    }
+
+    /// The protocol the driver speaks: rust-analyzer's is 2, which writes an expansion
+    /// sidecar beside each artifact (#1690); every other driver's is 1.
+    pub fn protocol(&self) -> u64 {
+        if self.writes_expansions() {
+            EXPANSIONS_PROTOCOL
+        } else {
+            PROTOCOL
+        }
+    }
+
+    /// rust-analyzer's driver writes an expansion sidecar beside each artifact (#1690).
+    pub fn writes_expansions(&self) -> bool {
+        self.native() == Some(NativeDriver::RustAnalyzer)
     }
 
     /// The native driver's kind.
@@ -754,10 +772,19 @@ pub fn check_native_ready(
     let value: Value = serde_json::from_str(line).map_err(|_| malformed())?;
     let object = value.as_object().ok_or_else(malformed)?;
     let key = kind.engine_key();
+    // rust-analyzer's protocol 2 announces its sidecar format too (#1690 A2). A protocol-1
+    // driver is never run against this reader (D5).
+    let expansions = kind == NativeDriver::RustAnalyzer;
+    let (protocol, fields) = if expansions {
+        (EXPANSIONS_PROTOCOL, 5)
+    } else {
+        (PROTOCOL, 4)
+    };
     ensure!(
-        object.len() == 4
-            && object.get("v") == Some(&json!(PROTOCOL))
-            && object.get("type") == Some(&json!("ready")),
+        object.len() == fields
+            && object.get("v") == Some(&json!(protocol))
+            && object.get("type") == Some(&json!("ready"))
+            && (!expansions || object.get("expansions") == Some(&json!(crate::expansions::FORMAT))),
         "resident: malformed ready line"
     );
     let text = |name: &str| object.get(name).and_then(Value::as_str).map(str::to_owned);
@@ -848,8 +875,20 @@ pub struct Step<'a> {
 /// documents, which a full emission re-reads as well (rust-analyzer's driver keeps the
 /// worktree's text in memory).
 pub fn request(id: &str, revision: &str, project_root: &str, op: &Op, step: Step<'_>) -> Value {
+    request_in(PROTOCOL, id, revision, project_root, op, step)
+}
+
+/// [`request`] in `protocol`: protocol 2 also names the expansion sidecar (#1690 A2).
+pub fn request_in(
+    protocol: u64,
+    id: &str,
+    revision: &str,
+    project_root: &str,
+    op: &Op,
+    step: Step<'_>,
+) -> Value {
     let mut value = json!({
-        "v": PROTOCOL,
+        "v": protocol,
         "id": id,
         "revision": revision,
         "projectRoot": project_root,
@@ -859,6 +898,9 @@ pub fn request(id: &str, revision: &str, project_root: &str, op: &Op, step: Step
         "deleted": step.deleted,
         "others": step.others,
     });
+    if protocol == EXPANSIONS_PROTOCOL {
+        value["expansions"] = json!(expansions_path(id));
+    }
     match op {
         Op::Full => value["op"] = json!("full"),
         Op::Delta {
@@ -879,12 +921,30 @@ pub fn request(id: &str, revision: &str, project_root: &str, op: &Op, step: Step
 
 /// The in-band cancel of request `id` (A2).
 pub fn cancel_request(id: &str) -> Value {
-    json!({"v": PROTOCOL, "op": "cancel", "id": id})
+    cancel_request_in(PROTOCOL, id)
+}
+
+/// [`cancel_request`] in `protocol`.
+pub fn cancel_request_in(protocol: u64, id: &str) -> Value {
+    json!({"v": protocol, "op": "cancel", "id": id})
 }
 
 /// A use's output, relative to the server directory.
 pub fn output_path(id: &str) -> String {
     format!("out/{id}.scip")
+}
+
+/// A protocol-2 use's expansion sidecar, relative to the server directory (#1690 A2).
+pub fn expansions_path(id: &str) -> String {
+    format!("out/{id}.rax.json")
+}
+
+/// The sidecar a protocol-2 driver says it wrote: its length and SHA-256 (#1690 A2).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Echo {
+    pub bytes: u64,
+    pub sha256: String,
 }
 
 /// How a use ended, as the driver replied. `engine` is the analysis engine's version the
@@ -898,6 +958,8 @@ pub enum Reply {
         reason: Option<String>,
         engine: String,
         documents: Option<Vec<(String, String)>>,
+        /// A protocol-2 driver's sidecar (#1690).
+        expansions: Option<Echo>,
     },
     /// A closed delta: `reemitted` documents' output can differ from the base's; `emitted` are
     /// the ones the artifact holds.
@@ -906,6 +968,8 @@ pub enum Reply {
         reemitted: BTreeSet<String>,
         emitted: BTreeSet<String>,
         documents: Option<Vec<(String, String)>>,
+        /// A protocol-2 driver's sidecar (#1690).
+        expansions: Option<Echo>,
     },
     /// The driver is not at the `from` revision: the run asks for a full emission instead.
     StateMismatch,
@@ -949,6 +1013,7 @@ struct RawReply {
     reemitted: Option<Vec<String>>,
     emitted: Option<Vec<String>>,
     documents: Option<Vec<EchoedDocument>>,
+    expansions: Option<Echo>,
     revision: Option<Value>,
     code: Option<String>,
     message: Option<String>,
@@ -957,9 +1022,20 @@ struct RawReply {
 /// Parse a reply to request `id`. An `error` reply, a reply to another request, and anything
 /// malformed are errors; the lease then fails.
 pub fn parse_reply(line: &str, id: &str) -> Result<Reply> {
+    parse_reply_in(PROTOCOL, line, id)
+}
+
+/// [`parse_reply`] in `protocol`: a protocol-2 `done` reply carries its sidecar's echo, and
+/// only it does (#1690 A2).
+pub fn parse_reply_in(protocol: u64, line: &str, id: &str) -> Result<Reply> {
     let raw: RawReply =
         serde_json::from_str(line).map_err(|_| anyhow!("resident: malformed reply"))?;
-    ensure!(raw.v == PROTOCOL, "resident: malformed reply");
+    ensure!(raw.v == protocol, "resident: malformed reply");
+    // Only a protocol-2 `done` reply may echo a sidecar. One without its echo parses, so the
+    // run refuses the use as `extension_invalid` and falls back once (#1690 B2).
+    let expansions = raw.expansions;
+    let echoes = protocol == EXPANSIONS_PROTOCOL && raw.kind == "done";
+    ensure!(expansions.is_none() || echoes, "resident: malformed reply");
     if raw.kind == "error" {
         let code: String = raw
             .code
@@ -1024,6 +1100,7 @@ pub fn parse_reply(line: &str, id: &str) -> Result<Reply> {
             reason: raw.reason.map(|reason| reason.chars().take(64).collect()),
             engine,
             documents,
+            expansions,
         }),
         ("done", Some("delta")) => {
             let (Some(reemitted), Some(emitted)) = (raw.reemitted, raw.emitted) else {
@@ -1040,6 +1117,7 @@ pub fn parse_reply(line: &str, id: &str) -> Result<Reply> {
                 reemitted,
                 emitted,
                 documents,
+                expansions,
             })
         }
         _ => bail!("resident: malformed reply"),
@@ -1059,8 +1137,8 @@ pub fn send(io: &mut ServerIo, request: &Value) -> Result<()> {
 }
 
 /// Write the in-band cancel of request `id` (A2).
-pub fn send_cancel(input: &mut (dyn Write + Send), id: &str) -> Result<()> {
-    let mut bytes = serde_json::to_vec(&cancel_request(id))?;
+pub fn send_cancel(input: &mut (dyn Write + Send), id: &str, protocol: u64) -> Result<()> {
+    let mut bytes = serde_json::to_vec(&cancel_request_in(protocol, id))?;
     bytes.push(b'\n');
     input
         .write_all(&bytes)
@@ -1069,9 +1147,9 @@ pub fn send_cancel(input: &mut (dyn Write + Send), id: &str) -> Result<()> {
 }
 
 /// Read the reply to request `id`.
-pub fn receive(output: &mut dyn BufRead, id: &str) -> Result<Reply> {
+pub fn receive(output: &mut dyn BufRead, id: &str, protocol: u64) -> Result<Reply> {
     let line = read_line(output)?;
-    parse_reply(&line, id)
+    parse_reply_in(protocol, &line, id)
 }
 
 /// Check a native driver's echoed hashes: the reply has them, they cover every document of the
@@ -1100,6 +1178,83 @@ pub fn check_documents(
     Ok(())
 }
 
+/// The typed error class of a protocol-2 use whose sidecar is not accepted (#1690 B2): the run
+/// falls back to its batch command once, as for any resident failure.
+pub const EXTENSION_INVALID: &str = "extension_invalid";
+
+/// The texts a resident use analysed, by their echo: the hash the driver echoed for each, and
+/// the text in the server's worktree, read only when it still has that hash.
+struct EchoedTexts<'a> {
+    worktree: PathBuf,
+    echoed: std::collections::BTreeMap<&'a str, &'a str>,
+}
+
+impl crate::expansions::Documents for EchoedTexts<'_> {
+    fn hash(&mut self, path: &str) -> Result<Option<String>> {
+        Ok(self.echoed.get(path).map(|sha| (*sha).to_owned()))
+    }
+
+    fn text(&mut self, path: &str) -> Result<Vec<u8>> {
+        let bytes = super::batch::read_bounded(
+            &self.worktree.join(path),
+            crate::semantic_batch::BatchLimits::PRODUCTION.artifact_bytes,
+        )
+        .context("resident: read an analysed text")?;
+        ensure!(
+            self.echoed.get(path).copied() == Some(hex::encode(Sha256::digest(&bytes)).as_str()),
+            "resident: analysed text changed"
+        );
+        Ok(bytes)
+    }
+}
+
+/// Read and validate the sidecar a protocol-2 use wrote beside `scip`, its artifact, under the
+/// server directory `server` (#1690 B2, point 1): the bytes the driver echoed, within what the
+/// run's expansion budget has left, describing exactly that artifact's documents at the texts
+/// it echoed. On success the budget keeps the sidecar's bytes and records charged, and the
+/// validated handoff is the proof that the part is resident (B1a). A sidecar that is missing,
+/// has no echo, differs from its echo or fails validation is [`EXTENSION_INVALID`]; one over
+/// what is left is `limit_exceeded`. A refused sidecar charges nothing.
+pub fn check_expansions(
+    server: &Path,
+    id: &str,
+    echo: Option<&Echo>,
+    scip: &[u8],
+    documents: Option<&[(String, String)]>,
+    budget: &mut crate::expansions::Budget,
+) -> Result<crate::expansions::ValidatedSidecar> {
+    let invalid = |detail: &str| anyhow!("{EXTENSION_INVALID}: {detail}");
+    let path = server.join(expansions_path(id));
+    let read = (|| {
+        let echo = echo.ok_or_else(|| invalid("no echo"))?;
+        if echo.bytes > budget.bytes {
+            return Err(anyhow!("limit_exceeded: extension bytes"));
+        }
+        let bytes =
+            super::batch::read_bounded(&path, echo.bytes).map_err(|_| invalid("unreadable"))?;
+        if bytes.len() as u64 != echo.bytes || hex::encode(Sha256::digest(&bytes)) != echo.sha256 {
+            return Err(invalid("echo mismatch"));
+        }
+        Ok(bytes)
+    })();
+    let _ = fs::remove_file(&path);
+    let bytes = read?;
+    let mut texts = EchoedTexts {
+        worktree: server.join("worktree"),
+        echoed: documents
+            .unwrap_or_default()
+            .iter()
+            .map(|(path, sha)| (path.as_str(), sha.as_str()))
+            .collect(),
+    };
+    match crate::expansions::validate_driver(scip, bytes, &mut texts, budget) {
+        Ok(validated) => Ok(validated),
+        Err(crate::expansions::Failure::Fault(error)) => Err(error),
+        Err(crate::expansions::Failure::Limit(limit)) => Err(anyhow!("limit_exceeded: {limit}")),
+        Err(failure) => Err(invalid(&failure.to_string())),
+    }
+}
+
 // --- Mode ---
 
 /// The base of the producer's selection at the head, as a use's mode decision sees it.
@@ -1121,6 +1276,9 @@ pub struct Ours {
     pub settings_sha256: String,
     pub components: DescriptorComponents,
     pub source_set_id: String,
+    /// This run's driver writes an expansion sidecar (#1690): a base without one cannot serve
+    /// its delta.
+    pub expansions: bool,
 }
 
 /// Everything a use's mode depends on (design §4).
@@ -1195,6 +1353,10 @@ pub fn decide(facts: &ModeFacts<'_>) -> Mode {
     }
     if descriptor.components != ours.components || descriptor.source_set.id != ours.source_set_id {
         return Mode::Full("base components");
+    }
+    // A delta's inherited documents take the base's stored sidecar entries (#1690 B3).
+    if ours.expansions && descriptor.extensions.is_none() {
+        return Mode::Full("base has no expansions");
     }
     Mode::Delta {
         from: from.to_owned(),

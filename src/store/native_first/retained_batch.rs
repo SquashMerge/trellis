@@ -38,6 +38,8 @@ pub(crate) struct CaptureKey<'r> {
     pub captured_revision: &'r str,
     pub decoder_version: &'r str,
     pub byte_length: i64,
+    /// The SHA-256 of the expansion sidecar the descriptor pairs with the artifact (#1690).
+    pub expansions_sha256: Option<&'r str>,
 }
 
 /// One retained document accelerator row.
@@ -211,9 +213,10 @@ impl RetainedBatchRows<'_> {
 
     /// The capture that records exactly `key`.
     pub(crate) fn capture_id(&self, key: &CaptureKey<'_>) -> Result<Option<i64>> {
-        Ok(self.db.prepare_cached("SELECT capture_id FROM semantic_raw_captures WHERE batch_id=?1 AND ordinal=?2 AND languages=?3 AND producer_id=?4 AND artifact_hash=?5 AND source_set_id=?6 AND captured_revision=?7 AND decoder_version=?8 AND length(binary_bytes)=?9")?.query_row(
+        Ok(self.db.prepare_cached("SELECT capture_id FROM semantic_raw_captures WHERE batch_id=?1 AND ordinal=?2 AND languages=?3 AND producer_id=?4 AND artifact_hash=?5 AND source_set_id=?6 AND captured_revision=?7 AND decoder_version=?8 AND length(binary_bytes)=?9 AND expansions_sha256 IS ?10")?.query_row(
             params![self.batch_id, key.ordinal, key.languages_json, key.producer_id, key.artifact_hash,
-                key.source_set_id, key.captured_revision, key.decoder_version, key.byte_length], |row| row.get(0),
+                key.source_set_id, key.captured_revision, key.decoder_version, key.byte_length,
+                key.expansions_sha256], |row| row.get(0),
         ).optional()?)
     }
 

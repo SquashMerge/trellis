@@ -4,10 +4,11 @@
 //! and the captured revision are in `crate::batch_descriptor`, re-exported here.
 pub use crate::batch_descriptor::{
     ArtifactEntry, CoverageRow, DeltaBase, Descriptor, DescriptorComponents, DescriptorMetadata,
-    DescriptorProducer, DescriptorSourceSet, Disposition, ExclusionReason, FORMAT_VERSION,
-    Generation, GenerationComponent, GenerationOrigin, GenerationRuntime, GenerationTrust,
-    IdentityKind, ImportOrigin, Page, PageEntry, PageKind, ProducerManifestHasher, RowOrder,
-    SourceManifestHasher, SourceRow, Totals, basis_artifact_ordinal, check_page_bytes, parse_page,
+    DescriptorProducer, DescriptorSourceSet, Disposition, ExclusionReason, ExtensionEntry,
+    FORMAT_VERSION, Generation, GenerationComponent, GenerationOrigin, GenerationRuntime,
+    GenerationTrust, IdentityKind, ImportOrigin, Page, PageEntry, PageKind, ProducerManifestHasher,
+    RowOrder, SourceManifestHasher, SourceRow, Totals, basis_artifact_ordinal, check_page_bytes,
+    parse_page,
 };
 use crate::{
     scip_admission::{admission, validate_selected_role},
@@ -50,6 +51,12 @@ impl Descriptor {
                 self.artifacts
                     .iter()
                     .map(|artifact| artifact.relative_path.as_str()),
+            )
+            .chain(
+                self.extensions
+                    .iter()
+                    .flatten()
+                    .map(|extension| extension.relative_path.as_str()),
             );
         for relative in paths {
             validate_selected_role(root, &root.join(relative))?;

@@ -2630,6 +2630,7 @@ impl ReferenceCheckout {
                                 snapshot: false,
                                 delta: None,
                                 nested: None,
+                                expansions: None,
                             },
                         )
                     })

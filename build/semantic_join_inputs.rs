@@ -32,6 +32,8 @@
 ///   destination check, moved out of `semantic_batch`.
 /// - `batch_descriptor`: the batch descriptor and page grammar and the source-manifest hash,
 ///   moved out of `semantic_batch`.
+/// - `expansions`: the rust-analyzer expansion sidecar and its validator (#1690), which staged
+///   admission runs and whose accepted records the slices after the reader settle.
 /// - `producer_pin`: the checked-in producer pin and its registry, whose identity the stored
 ///   basis records, moved out of `scip_admission`.
 /// - `native_ids`: canonical JSON, digests and the rejoined ID derivation.
@@ -46,6 +48,7 @@
 /// selection).
 pub const JOIN_MODULES: &[&str] = &[
     "src/batch_descriptor.rs",
+    "src/expansions.rs",
     "src/indexer_ts.rs",
     "src/measured_parse.rs",
     "src/native_ids.rs",

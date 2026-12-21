@@ -230,6 +230,8 @@ Captured SCIP evidence is admitted only through a closed, versioned batch: one d
 
 *Amended by [#1417: scip-typescript deltas replay emission order](../amendments/contract-v1/1417-order-replay.md): the resident scip-typescript driver's dependents set also replays emission order.*
 
+*Amended by [#1690: the descriptor's expansion extensions](../amendments/contract-v1/1690-producer-calls-and-expansions.md): an optional `extensions` field pairs a validated rust-analyzer expansion sidecar with an artifact.*
+
 *Amended by [#1419: rust-analyzer's deltas are body-only](../amendments/contract-v1/1419-rust-dependents.md): the resident rust-analyzer driver re-emits only documents whose edits keep their shape.*
 
 *Amended by [#1508: the dependents attestation is about admitted evidence](../amendments/contract-v1/1508-dependents-admitted-evidence.md): a delta attests every document whose admitted evidence would differ.*

@@ -54,3 +54,14 @@ pub fn traced_alt(_attr: TokenStream, item: TokenStream) -> TokenStream {
     );
     out
 }
+
+/// The item twice, spans kept: once as it is, once inside `const _: () = { ... };`.
+#[proc_macro_attribute]
+pub fn duplicated(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    use proc_macro::{Delimiter, Group, TokenTree};
+    let mut out = item.clone();
+    out.extend("const _: () =".parse::<TokenStream>().unwrap());
+    out.extend([TokenTree::Group(Group::new(Delimiter::Brace, item))]);
+    out.extend(";".parse::<TokenStream>().unwrap());
+    out
+}

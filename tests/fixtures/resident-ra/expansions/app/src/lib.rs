@@ -1,6 +1,7 @@
 //! The expansion sidecar fixture (#1690): one example of each trigger kind, origin, call shape
 //! and generated member.
 
+mod bounded;
 mod defs;
 pub mod errors;
 
