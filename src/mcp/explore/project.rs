@@ -1403,6 +1403,82 @@ mod tests {
         }
     }
 
+    /// #1795 P1: an Explore `callers` section carries the incoming answer's `textual` status
+    /// in its header and on its first native call, in both detail modes.
+    #[test]
+    fn explore_callers_carry_the_textual_status() {
+        let fixture = PublishedFixture::new(
+            &[
+                (
+                    "src/lib.rs",
+                    "pub fn open_store() {}\npub fn caller() { open_store(); }\n",
+                ),
+                (
+                    "src/a.rs",
+                    "pub fn a() {\n    let _ = relay!(\"read failed\");\n}\n",
+                ),
+            ],
+            &[],
+        );
+        let read = fixture.store.evidence_response().unwrap();
+        let root = fixture.declaration("src/lib.rs", "open_store");
+        let producer = Some(crate::store::mcp_read::explore_semantic_tests::PRODUCER);
+        for compact in [false, true] {
+            let facts = read
+                .mcp_native_incoming(
+                    &root.syntax_id,
+                    Some(fixture.pin),
+                    producer,
+                    None,
+                    &mut || Ok(()),
+                )
+                .unwrap()
+                .unwrap();
+            let semantic = read
+                .mcp_native_call_semantics(
+                    producer,
+                    &root.document,
+                    facts.relation.calls.iter().map(|call| &call.call),
+                    std::iter::empty(),
+                    &mut || Ok(()),
+                )
+                .unwrap();
+            let section = Section {
+                aspect: "callers",
+                rows: Rows::Incoming {
+                    facts: Box::new(facts),
+                    semantic,
+                    keys: BTreeMap::new(),
+                    references: McpReferenceRelation {
+                        groups: Vec::new(),
+                        totals: Vec::new(),
+                        offset: 0,
+                        unmeasured: Default::default(),
+                    },
+                },
+                meta: meta(),
+                compact,
+                offset: 0,
+                limit: 10,
+                architecture: false,
+            };
+            let page = section.project(1, &Default::default(), 0).unwrap();
+            let completeness = &page["meta"]["native"]["incoming"]["completeness"];
+            assert_eq!(completeness["status"], "textual", "{page}");
+            assert_eq!(
+                completeness["causes"],
+                json!([{"cause":"macroText","count":1}]),
+                "{page}"
+            );
+            assert_eq!(page["meta"]["labels"]["partial"], true, "{page}");
+            assert_eq!(
+                page["rows"][0]["row"]["list"],
+                json!({"scope":"nativeCalls","status":"textual","gapDocuments":1}),
+                "{page}"
+            );
+        }
+    }
+
     /// #1790: a page marks the first row of each completeness-bearing relation, inside its
     /// `row`, and nothing else: the first native call (never a producer reference, whose
     /// coverage is not the native status), the first row of each reference view from that

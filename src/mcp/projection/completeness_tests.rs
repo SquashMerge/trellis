@@ -68,7 +68,8 @@ fn incoming_page(
             found.calls.iter().map(|call| &call.call),
         )
         .unwrap();
-    let page = incoming(
+    let places = first_places(&found.unmeasured);
+    let mut page = incoming(
         &json!(1),
         found,
         &semantic,
@@ -81,7 +82,21 @@ fn incoming_page(
     .unwrap()
     .unwrap();
     super::size_tests::assert_catalog_valid("trellis_incoming_calls", &[&page]);
+    // #1795: `gaps` now samples only the blocking documents without a candidate row. These
+    // #1674, #1738 and #1788 regressions check which documents could hold a site, and where
+    // first, so they read each gap document's first place (#1674's sample) instead; the
+    // #1795 tests read the summary as emitted (`textual_page_at`).
+    page["data"]["completeness"]["gaps"] = places;
     page
+}
+
+/// The first three gap documents' first places, as #1674 sampled them.
+fn first_places(unmeasured: &crate::store::unmeasured::Unmeasured) -> Value {
+    unmeasured
+        .samples
+        .iter()
+        .map(|place| json!({"path":place.path,"line":place.line}))
+        .collect()
 }
 
 fn outgoing_page(fixture: &PublishedFixture, path: &str, name: &str, compact: bool) -> Value {
@@ -241,7 +256,8 @@ fn a_macro_gap_spelling_the_name_makes_the_answer_partial() {
         page["warnings"][0]["message"]
             .as_str()
             .unwrap()
-            .ends_with("first at src/hidden.rs:3"),
+            // #1795: an incoming warning names no path or name; the place is a candidate.
+            .ends_with("could hold a site of this answer (name 1); see completeness.gaps and gapCandidates."),
         "{page}"
     );
 }
@@ -351,8 +367,15 @@ fn a_javascript_unicode_escape_could_spell_the_name() {
     // A call after U+00A0, a JavaScript separator, counts too.
     let completeness = &page["data"]["completeness"];
     assert_eq!(completeness["gapDocuments"], 2, "{page}");
+    // #1795: a whole-document spelling is a `name` candidate.
+    let places: Vec<_> = completeness["gapCandidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| json!({"path":row["path"],"line":row["line"]}))
+        .collect();
     assert_eq!(
-        completeness["gaps"],
+        json!(places),
         json!([{"path":"src/escaped.js","line":1},{"path":"src/nbsp.js","line":2}]),
         "{page}"
     );
@@ -394,7 +417,8 @@ fn a_cut_or_unproven_answer_is_partial_with_the_reason() {
     assert_eq!(completeness["truncated"], false, "{page}");
     assert_eq!(completeness["boundSites"], 2, "{page}");
     assert_eq!(completeness["unprovenSites"], 1, "{page}");
-    assert_eq!(completeness["status"], "partial", "{page}");
+    // #1795: the whole relation, listed, with no gap: `textual`, not `complete`.
+    assert_eq!(completeness["status"], "textual", "{page}");
     assert!(
         completeness["note"]
             .as_str()
@@ -830,7 +854,8 @@ fn native_incoming(
             found.calls.iter().map(|call| &call.call),
         )
         .unwrap();
-    let page = incoming(
+    let places = first_places(&found.unmeasured);
+    let mut page = incoming(
         &json!(1),
         found,
         &semantic,
@@ -843,6 +868,7 @@ fn native_incoming(
     .unwrap()
     .unwrap();
     super::size_tests::assert_catalog_valid("trellis_incoming_calls", &[&page]);
+    page["data"]["completeness"]["gaps"] = places;
     page
 }
 
@@ -1437,7 +1463,7 @@ fn literals_in_user_or_shadowed_macros_could_hold_a_call() {
         let fixture = PublishedFixture::new(&files, &[]);
         let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
         let completeness = &page["data"]["completeness"];
-        assert_eq!(completeness["status"], "partial", "{page}");
+        assert_ne!(completeness["status"], "complete", "{page}");
         assert_eq!(completeness["gapDocuments"], 1, "{page}");
         assert_eq!(
             completeness["gaps"],
@@ -1458,10 +1484,12 @@ fn an_include_of_a_captured_document_could_hold_only_what_its_text_could() {
     let lib =
         "pub fn target() -> i32 { 1 }\npub fn caller() { let _ = include!(\"inputs.rs\"); }\n";
     for (lib, inputs, gaps) in [
+        // #1795, the C3 carve-out: an `include!` in statement position does not count against
+        // its own identity, so it is followed; the document stays binding-open for the rest.
         (
             "pub fn target() -> i32 { 1 }\npub fn caller() { include!(\"inputs.rs\"); }\n",
             "pub fn helper() -> i32 { 2 }\n",
-            json!([{"path":"src/lib.rs","line":2}]),
+            json!([]),
         ),
         (lib, "pub fn helper() -> i32 { 2 }\n", json!([])),
         (lib, "pub fn helper() { wrap!(other()); }\n", json!([])),
@@ -1663,7 +1691,7 @@ fn user_macros_could_hold_a_site_whatever_their_arguments() {
         let fixture = PublishedFixture::new(&[("src/lib.rs", lib)], &[]);
         let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
         assert_eq!(
-            page["data"]["completeness"]["status"] == "partial",
+            page["data"]["completeness"]["status"] != "complete",
             incoming,
             "{lib} {page}"
         );
@@ -2281,7 +2309,8 @@ fn literals_a_macro_could_forward_stay_partial() {
         ];
         files.extend(extra);
         let completeness = target_completeness(&files);
-        assert_eq!(completeness["status"], "partial", "{lib} {completeness}");
+        // #1795: a kept literal alone leaves the answer `textual`; never `complete`.
+        assert_ne!(completeness["status"], "complete", "{lib} {completeness}");
         let line = sampled_line(&lib, line_of(&lib, first));
         assert!(
             completeness["gaps"]
@@ -2356,7 +2385,8 @@ fn prime2s_four_fallback_holes_stay_partial() {
         ];
         files.extend(extra.iter().copied());
         let completeness = target_completeness(&files);
-        assert_eq!(completeness["status"], "partial", "{lib} {completeness}");
+        // #1795: a kept literal alone leaves the answer `textual`; never `complete`.
+        assert_ne!(completeness["status"], "complete", "{lib} {completeness}");
         // Edition 2015's macro names may not parse as Rust 2024 here, so for N17 only the
         // status is pinned.
         if extra.is_empty() || extra[0].0 != "Cargo.toml" {
@@ -2472,7 +2502,9 @@ fn generated_bindings_and_module_loads_stay_partial() {
                     "mod serde_json { pub use crate::json; }\npub fn defs() {}\n",
                 ),
             ],
-            "include!(\"defs.rs\")",
+            // #1795: the C3 carve-out proves the include itself; the document stays
+            // binding-open, so the kept literal is its first place.
+            "serde_json::json!",
         ),
         // N22, keywords through captures, and the variants.
         (
@@ -2510,7 +2542,8 @@ fn generated_bindings_and_module_loads_stay_partial() {
         ];
         files.extend(extra);
         let completeness = target_completeness(&files);
-        assert_eq!(completeness["status"], "partial", "{lib} {completeness}");
+        // #1795: a kept literal alone leaves the answer `textual`; never `complete`.
+        assert_ne!(completeness["status"], "complete", "{lib} {completeness}");
         let line = sampled_line(&lib, line_of(&lib, first));
         assert!(
             completeness["gaps"]
@@ -2541,7 +2574,8 @@ fn included_local_macros_follow_the_includer() {
             ("src/inputs.rs", inputs),
             ("src/code parts/piece.inc", "target()\n"),
         ]);
-        assert_eq!(completeness["status"], "partial", "{lib} {completeness}");
+        // #1795: a kept literal alone leaves the answer `textual`; never `complete`.
+        assert_ne!(completeness["status"], "complete", "{lib} {completeness}");
         assert!(
             completeness["gaps"]
                 .as_array()
@@ -2732,7 +2766,8 @@ fn an_invisible_separator_does_not_hide_a_binding_word() {
                 "pub(crate) use crate::select;\npub fn helper() {}\n",
             ),
         ]);
-        assert_eq!(completeness["status"], "partial", "{lib} {completeness}");
+        // #1795: a kept literal alone leaves the answer `textual`; never `complete`.
+        assert_ne!(completeness["status"], "complete", "{lib} {completeness}");
         assert!(
             completeness["gaps"]
                 .as_array()
@@ -2866,7 +2901,9 @@ fn include_capable_constructs_are_gaps() {
         let fixture = PublishedFixture::new(&files, &[]);
         let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
         let completeness = &page["data"]["completeness"];
-        assert_eq!(completeness["status"], "partial", "{name}: {page}");
+        // #1795: the plain `OUT_DIR` shape is an unverified include, `textual`; every control
+        // is never `complete`.
+        assert_ne!(completeness["status"], "complete", "{name}: {page}");
         let gaps = gap_places(completeness);
         for (path, line) in place {
             assert!(
@@ -3227,4 +3264,704 @@ fn an_include_path_keeps_its_whitespace_characters() {
             .retain(|gap| gap["path"] != "src/piece   .rs");
         assert_eq!(gaps_seen, gaps, "{exact:?} {completeness}");
     }
+}
+
+/// #1795: the standalone incoming page of `open_store` in `src/lib.rs`, from `offset`, with
+/// `limit` callers, its envelope valid against the catalog.
+fn textual_page_at(fixture: &PublishedFixture, offset: usize, limit: usize) -> Value {
+    let read = fixture.store.evidence_response().unwrap();
+    let root = fixture.declaration("src/lib.rs", "open_store");
+    let found = read
+        .mcp_incoming_excluding_bound_elsewhere(
+            &root.syntax_id,
+            offset,
+            limit,
+            Some(fixture.pin),
+            Some(PRODUCER),
+            false,
+            &mut || Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+    let semantic = read
+        .mcp_call_semantics(
+            Some(PRODUCER),
+            &root.document,
+            found.calls.iter().map(|call| &call.call),
+        )
+        .unwrap();
+    let page = super::incoming_page(
+        &json!(1),
+        found,
+        &semantic,
+        &Default::default(),
+        false,
+        Paging::Standalone {
+            offset,
+            caller_keys: None,
+            arguments: None,
+            stream: None,
+        },
+        std::path::Path::new("/workspace"),
+        false,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    super::size_tests::assert_catalog_valid("trellis_incoming_calls", &[&page]);
+    page
+}
+
+/// #1795: `files` plus `src/lib.rs`, which declares `open_store` and calls it once.
+fn textual_fixture(files: &[(&str, &str)]) -> PublishedFixture {
+    let mut all = vec![(
+        "src/lib.rs",
+        "pub fn open_store() {}\npub fn caller() { open_store(); }\n",
+    )];
+    all.extend_from_slice(files);
+    PublishedFixture::new(&all, &[])
+}
+
+/// The `coverageIncomplete` message of an envelope, if it has one.
+fn coverage_message(page: &Value) -> Option<String> {
+    page["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|warning| warning["code"] == "coverageIncomplete")
+        .map(|warning| warning["message"].as_str().unwrap().to_owned())
+}
+
+/// #1795 P1: a user macro's literal that does not spell the name is `macroText`: the answer
+/// is `textual`, names no place, and says what no text search can see. The marker carries the
+/// status.
+#[test]
+fn a_floor_document_leaves_the_answer_textual() {
+    let fixture = textual_fixture(&[(
+        "src/a.rs",
+        "pub fn a() {\n    let _ = relay!(\"read failed\");\n}\n",
+    )]);
+    let page = textual_page_at(&fixture, 0, 50);
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(completeness["status"], "textual", "{page}");
+    assert_eq!(completeness["gapDocuments"], 1, "{page}");
+    assert_eq!(
+        completeness["causes"],
+        json!([{"cause":"macroText","count":1}]),
+        "{page}"
+    );
+    assert_eq!(completeness["gaps"], json!([]), "{page}");
+    assert_eq!(completeness["gapCandidates"], json!([]), "{page}");
+    assert_eq!(completeness["unverifiedIncludes"], 0, "{page}");
+    let note = completeness["note"].as_str().unwrap();
+    assert!(
+        note.contains("searched documents at this basis, no unmeasured code spells the name"),
+        "{note}"
+    );
+    assert!(
+        note.contains("not seen: names that macros in 1 document could build"),
+        "{note}"
+    );
+    assert!(!note.contains("open_store"), "{note}");
+    assert_eq!(
+        coverage_message(&page).as_deref(),
+        Some("Unmeasured source in 1 document; none spells the name in code.")
+    );
+    assert_eq!(page["partial"], true, "{page}");
+    assert_eq!(
+        page["data"]["callers"][0]["list"],
+        json!({"scope":"nativeCalls","status":"textual","gapDocuments":1}),
+        "{page}"
+    );
+}
+
+/// #1795 P2: a document whose user-macro literals spell the name is named once, at its first
+/// such line, as an unverified `literal` candidate; the answer stays `textual`. A literal that
+/// spells it only once decoded is a candidate too.
+#[test]
+fn literal_candidates_name_their_document_once() {
+    for literal in ["open_store", "op\\x65n_store"] {
+        let a = format!(
+            "pub fn a() {{\n    let _ = relay!(\"{literal}\");\n    let _ = relay!(\"{literal}\");\n}}\n"
+        );
+        let fixture = textual_fixture(&[("src/a.rs", a.as_str())]);
+        let page = textual_page_at(&fixture, 0, 50);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["status"], "textual", "{page}");
+        assert_eq!(
+            completeness["gapCandidates"],
+            json!([{"path":"src/a.rs","line":2,"cause":"literal","region":"macro","unverified":true}]),
+            "{page}"
+        );
+        assert_eq!(
+            completeness["causes"],
+            json!([{"cause":"literal","count":1}]),
+            "{page}"
+        );
+        assert!(
+            completeness["note"]
+                .as_str()
+                .unwrap()
+                .contains("only in the macro strings of 1 document (gapCandidates)"),
+            "{page}"
+        );
+    }
+}
+
+/// #1795 P3: with no producer binding, every caller is listed unproven and nothing is a gap:
+/// the answer is `textual`, not `complete`.
+#[test]
+fn listed_unproven_callers_are_textual() {
+    let fixture = textual_fixture(&[("src/b.rs", "pub fn b() { crate::open_store(); }\n")]);
+    let page = textual_page_at(&fixture, 0, 50);
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(completeness["status"], "textual", "{page}");
+    assert_eq!(completeness["gapDocuments"], 0, "{page}");
+    assert_eq!(
+        completeness["unprovenSites"],
+        page["data"]["callers"].as_array().unwrap().len(),
+        "{page}"
+    );
+    assert!(coverage_message(&page).is_none(), "{page}");
+}
+
+/// #1795 P5: a direct leading `..` include of a searched document accounts for its text: one
+/// that does not spell the name is no gap, and one that does is `included`, listed from the
+/// included document, and the answer is `textual`.
+#[test]
+fn a_followed_parent_include_accounts_for_its_text() {
+    let tests = "pub fn t() -> i32 { let _ = include!(\"../inputs.rs\"); 0 }\n";
+    let fixture = textual_fixture(&[
+        ("src/sub/tests.rs", tests),
+        ("src/inputs.rs", "pub fn helper() -> i32 { 2 }\n"),
+    ]);
+    let page = textual_page_at(&fixture, 0, 50);
+    assert_eq!(page["data"]["completeness"]["gapDocuments"], 0, "{page}");
+    let fixture = textual_fixture(&[
+        ("src/sub/tests.rs", tests),
+        ("src/inputs.rs", "pub fn helper() { open_store(); }\n"),
+    ]);
+    let page = textual_page_at(&fixture, 0, 50);
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(completeness["status"], "textual", "{page}");
+    assert_eq!(
+        completeness["causes"],
+        json!([{"cause":"included","count":1}]),
+        "{page}"
+    );
+    assert!(
+        page["data"]["callers"]
+            .to_string()
+            .contains("src/inputs.rs"),
+        "{page}"
+    );
+}
+
+/// #1795 P6 and N6: a pinned last page of a `textual` relation is `textual` and says its counts
+/// cover the relation; the page before it is `partial`, cut, and its warning says the page
+/// does not cover the relation. A producer page is never `textual`.
+#[test]
+fn pages_are_textual_only_when_they_cover_the_relation() {
+    let fixture = textual_fixture(&[
+        (
+            "src/a.rs",
+            "pub fn a() {\n    let _ = relay!(\"read failed\");\n}\n",
+        ),
+        ("src/b.rs", "pub fn b() { crate::open_store(); }\n"),
+    ]);
+    let first = textual_page_at(&fixture, 0, 1);
+    assert_eq!(
+        first["data"]["completeness"]["status"], "partial",
+        "{first}"
+    );
+    assert!(
+        coverage_message(&first)
+            .unwrap()
+            .ends_with("this page does not cover the whole relation (see note)."),
+        "{first}"
+    );
+    let last = textual_page_at(&fixture, 1, 1);
+    let completeness = &last["data"]["completeness"];
+    assert_eq!(completeness["status"], "textual", "{last}");
+    assert!(
+        completeness["note"]
+            .as_str()
+            .unwrap()
+            .contains("counts cover the whole relation at the pinned basis"),
+        "{last}"
+    );
+    let read = fixture.store.evidence_response().unwrap();
+    let root = fixture.declaration("src/lib.rs", "open_store");
+    let found = read
+        .mcp_incoming_producer_page(&root.syntax_id, Some(fixture.pin))
+        .unwrap()
+        .unwrap();
+    let semantic = read
+        .mcp_call_semantics(Some(PRODUCER), &root.document, std::iter::empty())
+        .unwrap();
+    let page = super::incoming_page(
+        &json!(1),
+        found,
+        &semantic,
+        &Default::default(),
+        false,
+        Paging::Standalone {
+            offset: 0,
+            caller_keys: None,
+            arguments: None,
+            stream: Some(Stream {
+                native: false,
+                references: &crate::store::mcp_read::McpReferenceRelation {
+                    groups: Vec::new(),
+                    totals: Vec::new(),
+                    offset: 0,
+                    unmeasured: Default::default(),
+                },
+                emitted: 0,
+            }),
+        },
+        std::path::Path::new("/workspace"),
+        false,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(page["data"]["completeness"]["status"], "partial", "{page}");
+}
+
+/// #1795 P8: a direct, plain `OUT_DIR` include is an unverified include: the answer is
+/// `textual`, disclosed in `unverifiedIncludes`, a `gaps` sample, the note and the warning, and
+/// never `complete`. Beside a literal candidate, the disclosure survives the histogram; beside
+/// a blocking include, the answer is `partial` and the count still says 1, where a
+/// blocker-only document says 0.
+#[test]
+fn an_unverified_out_dir_include_is_disclosed_whatever_wins() {
+    let shape = "    let _ = include!(concat!(env!(\"OUT_DIR\"), \"/piece.inc\"));\n";
+    let computed = "    let _ = include!(concat!(\"a\", \"b\"));\n";
+    let literal = "    let _ = helper::relay!(\"open_store\");\n";
+    let page_of = |body: String| {
+        let text = format!("pub fn g() {{\n{body}}}\n");
+        let fixture = textual_fixture(&[("src/g.rs", text.as_str())]);
+        textual_page_at(&fixture, 0, 50)
+    };
+    let alone = page_of(shape.to_owned());
+    let completeness = &alone["data"]["completeness"];
+    assert_eq!(completeness["status"], "textual", "{alone}");
+    assert_eq!(
+        completeness["causes"],
+        json!([{"cause":"unverifiedInclude","count":1}])
+    );
+    assert_eq!(completeness["unverifiedIncludes"], 1);
+    assert_eq!(
+        completeness["gaps"],
+        json!([{"path":"src/g.rs","line":2,"cause":"unverifiedInclude"}])
+    );
+    assert!(
+        completeness["note"]
+            .as_str()
+            .unwrap()
+            .contains("1 unverified OUT_DIR include is beyond this claim (see gaps)")
+    );
+    let message = coverage_message(&alone).unwrap();
+    assert!(message.contains("beyond this claim"), "{message}");
+    assert!(!alone.to_string().contains("generated"), "{alone}");
+    let mixed = page_of(format!("{shape}{literal}"));
+    let completeness = &mixed["data"]["completeness"];
+    assert_eq!(completeness["status"], "textual", "{mixed}");
+    assert_eq!(
+        completeness["causes"],
+        json!([{"cause":"literal","count":1}])
+    );
+    assert_eq!(completeness["unverifiedIncludes"], 1);
+    assert_eq!(completeness["gapCandidates"][0]["line"], 3);
+    assert_eq!(completeness["gaps"][0]["cause"], "unverifiedInclude");
+    let blocked = page_of(format!("{shape}{computed}"));
+    let completeness = &blocked["data"]["completeness"];
+    assert_eq!(completeness["status"], "partial", "{blocked}");
+    assert_eq!(
+        completeness["causes"],
+        json!([{"cause":"include","count":1}])
+    );
+    assert_eq!(completeness["unverifiedIncludes"], 1);
+    assert_eq!(
+        completeness["gaps"],
+        json!([
+            {"path":"src/g.rs","line":3,"cause":"include"},
+            {"path":"src/g.rs","line":2,"cause":"unverifiedInclude"}
+        ])
+    );
+    assert!(
+        !completeness["note"]
+            .as_str()
+            .unwrap()
+            .contains("beyond this claim")
+    );
+    let blocker = page_of(computed.to_owned());
+    let completeness = &blocker["data"]["completeness"];
+    assert_eq!(
+        completeness["causes"],
+        json!([{"cause":"include","count":1}])
+    );
+    assert_eq!(completeness["unverifiedIncludes"], 0);
+    // A user macro's code spelling of the name is not swallowed: `name`, `partial`.
+    let named = page_of(format!("{shape}    let _ = relay! {{ open_store }};\n"));
+    assert_eq!(named["data"]["completeness"]["status"], "partial");
+    assert_eq!(
+        named["data"]["completeness"]["gapCandidates"][0]["cause"],
+        "name"
+    );
+}
+
+/// #1795 P8: the C3 carve-out's premise. An item-level `include!` whose output would re-bind
+/// `include`, `concat` or `env` for that same include is rejected by stable rustc with E0659,
+/// so the include's own identity holds. If rustc ever accepts it, the carve-out must go.
+#[test]
+fn rustc_rejects_an_include_that_rebinds_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(
+        out.join("piece.rs"),
+        "pub(crate) use crate::helper::relay as include;\n",
+    )
+    .unwrap();
+    let lib = dir.path().join("lib.rs");
+    std::fs::write(
+        &lib,
+        "mod helper { macro_rules! relay { ($($t:tt)*) => {}; } pub(crate) use relay; }\ninclude!(concat!(env!(\"OUT_DIR\"), \"/piece.rs\"));\n",
+    )
+    .unwrap();
+    let output = std::process::Command::new("rustc")
+        .args([
+            "--edition",
+            "2021",
+            "--crate-type",
+            "lib",
+            "--emit",
+            "metadata",
+            "-o",
+        ])
+        .arg(dir.path().join("lib.rmeta"))
+        .arg(&lib)
+        .env("OUT_DIR", &out)
+        .output()
+        .expect("rustc runs the C3 carve-out control");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "rustc accepted the control: {stderr}"
+    );
+    assert!(stderr.contains("E0659"), "{stderr}");
+}
+
+/// #1795 P9: identifiers a macro builds are `macroText`: no text search finds them, and the
+/// answer is `textual` with the "Not seen" clause, never `complete`.
+#[test]
+fn built_identifiers_are_not_promised() {
+    for body in [
+        "    concat_idents!(open_, store)();\n",
+        "    paste! { [<open _store>]() };\n",
+    ] {
+        let text = format!("pub fn g() {{\n{body}}}\n");
+        let fixture = textual_fixture(&[("src/g.rs", text.as_str())]);
+        let page = textual_page_at(&fixture, 0, 50);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["status"], "textual", "{page}");
+        assert_eq!(
+            completeness["causes"],
+            json!([{"cause":"macroText","count":1}]),
+            "{page}"
+        );
+        assert!(
+            completeness["note"].as_str().unwrap().contains("not seen"),
+            "{page}"
+        );
+    }
+}
+
+/// #1795 N1–N5: each blocking cause keeps the answer `partial`, at its place: a candidate row
+/// for a spelling in code, a gap sample otherwise.
+#[test]
+fn blocking_causes_keep_the_answer_partial() {
+    for (files, cause, candidate) in [
+        (
+            vec![(
+                "src/g.rs",
+                "pub fn g() {\n    let _ = relay! { open_store };\n}\n",
+            )],
+            "name",
+            Some((2, "macro")),
+        ),
+        (
+            vec![(
+                "src/g.rs",
+                "macro_rules! relay { ($x:literal) => { open_store() + $x }; }\npub fn g() {}\n",
+            )],
+            "name",
+            Some((1, "macroRules")),
+        ),
+        (
+            vec![(
+                "src/g.rs",
+                "pub fn g() {\n    let _ = relay! { use crate::open_store as open; };\n}\n",
+            )],
+            "alias",
+            Some((2, "macro")),
+        ),
+        (
+            vec![(
+                "src/g.rs",
+                "pub fn g() {\n    let _ = invoke!(include);\n}\n",
+            )],
+            "include",
+            None,
+        ),
+        (
+            vec![("src/g.rs", "pub use std::include as inc;\npub fn g() {}\n")],
+            "include",
+            None,
+        ),
+        (
+            vec![(
+                "src/g.rs",
+                "pub fn g() {\n    let _ = include!(concat!(env!(\"OUT_DIR\"), \"/../../src/piece.inc\"));\n}\n",
+            )],
+            "include",
+            None,
+        ),
+        (
+            vec![("src/g.rs", "// open_store\npub fn g() {}\nfn c( {\n")],
+            "name",
+            Some((1, "document")),
+        ),
+    ] {
+        let fixture = textual_fixture(&files);
+        let page = textual_page_at(&fixture, 0, 50);
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["status"], "partial", "{page}");
+        assert_eq!(
+            completeness["causes"],
+            json!([{"cause":cause,"count":1}]),
+            "{page}"
+        );
+        match candidate {
+            Some((line, region)) => assert_eq!(
+                completeness["gapCandidates"],
+                json!([{"path":"src/g.rs","line":line,"cause":cause,"region":region,
+                    "unverified":true}]),
+                "{page}"
+            ),
+            None => {
+                assert_eq!(completeness["gapCandidates"], json!([]), "{page}");
+                assert_eq!(completeness["gaps"][0]["cause"], cause, "{page}");
+            }
+        }
+        let message = coverage_message(&page).unwrap();
+        assert!(message.contains(&format!("({cause} 1)")), "{message}");
+        assert!(
+            !message.contains("open_store") && !message.contains("src/"),
+            "{message}"
+        );
+    }
+}
+
+/// #1795 P7 and N7: candidate rows are filled in path order while eight fit in 2,048 encoded
+/// bytes. A `literal` document whose row does not fit is `bounds`, sampled in `gaps`, and the
+/// answer is `partial`.
+#[test]
+fn candidates_that_do_not_fit_are_bounds() {
+    let row = |path: &str| {
+        json!({"path":path,"line":2,"cause":"literal","region":"macro","unverified":true})
+            .to_string()
+            .len()
+    };
+    let body = "pub fn a() {\n    let _ = relay!(\"open_store\");\n}\n";
+    // Eight paths whose rows encode to exactly 2,048 bytes, then one byte more.
+    let fill = |extra: usize| -> Vec<String> {
+        let base = row("src/a0.rs");
+        let room = 2048 - 2 - 7 - 8 * base;
+        (0..8)
+            .map(|n| {
+                let pad = room / 8 + usize::from(n < room % 8) + usize::from(n == 0) * extra;
+                format!("src/a{n}{}.rs", "x".repeat(pad))
+            })
+            .collect()
+    };
+    for (paths, rows, bounds) in [
+        (fill(0), 8, 0),
+        (fill(1), 7, 1),
+        ((0..9).map(|n| format!("src/a{n}.rs")).collect(), 8, 1),
+    ] {
+        let files: Vec<(&str, &str)> = paths.iter().map(|path| (path.as_str(), body)).collect();
+        let fixture = textual_fixture(&files);
+        let page = textual_page_at(&fixture, 0, 50);
+        let completeness = &page["data"]["completeness"];
+        let listed = completeness["gapCandidates"].as_array().unwrap();
+        assert_eq!(listed.len(), rows, "{page}");
+        assert!(
+            completeness["gapCandidates"].to_string().len() <= 2048,
+            "{page}"
+        );
+        let causes = completeness["causes"].as_array().unwrap();
+        let bounded = causes
+            .iter()
+            .find(|cause| cause["cause"] == "bounds")
+            .map_or(0, |cause| cause["count"].as_u64().unwrap());
+        assert_eq!(bounded, bounds, "{page}");
+        assert_eq!(
+            completeness["status"],
+            if bounds == 0 { "textual" } else { "partial" },
+            "{page}"
+        );
+    }
+}
+
+/// #1795 N7a: the summary's parts stay within their caps whatever the counts: the note within
+/// 640 bytes, the warning object within 256 and with no path or name, and the whole summary
+/// within 4,608.
+#[test]
+fn the_textual_summary_is_bounded() {
+    use crate::store::unmeasured::{Candidate, Textual, TextualGap};
+    let max = (1_u64 << 53) - 1;
+    let long = "\u{1}".repeat(1510);
+    let mut textual = Textual {
+        searched: max,
+        unverified_includes: max,
+        outside: max,
+        ..Default::default()
+    };
+    for code in crate::store::unmeasured::CAUSES {
+        textual.causes.insert(code, max);
+    }
+    // As filled: at most 8 candidates within 2,048 bytes and 3 samples within 1,024.
+    while textual.candidates.len() < 8 {
+        textual.candidates.push(Candidate {
+            path: format!("src/{}.rs", textual.candidates.len()),
+            line: max,
+            cause: "literal",
+            region: "macroRules",
+        });
+    }
+    textual.blocking = (0..3)
+        .map(|n| TextualGap {
+            path: format!("src/{n}{}.rs", "x".repeat(200)),
+            line: max,
+            cause: "unverifiedInclude",
+        })
+        .collect();
+    textual.unverified = vec![TextualGap {
+        path: long,
+        line: max,
+        cause: "unverifiedInclude",
+    }];
+    let unmeasured = crate::store::unmeasured::Unmeasured {
+        documents: max,
+        samples: Vec::new(),
+        textual: Some(textual),
+    };
+    for (more, offset, pinned) in [
+        (completeness::More::None, 0, true),
+        (
+            completeness::More::Offset(max as usize),
+            max as usize,
+            false,
+        ),
+    ] {
+        let sites = completeness::Sites {
+            relation: completeness::Relation::Callers,
+            bound: max,
+            unproven: max,
+            unmeasured: &unmeasured,
+            more,
+            offset,
+            graph: None,
+            producer_only: false,
+            pinned,
+            omitted_unproven: max,
+        };
+        let value = sites.value();
+        // P4: callers left out by #1638 whose binding is not fresh are named, with the opt-in.
+        assert!(
+            value["note"]
+                .as_str()
+                .unwrap()
+                .contains("pointing elsewhere are unproven; includeElsewhere:true lists them"),
+            "{value}"
+        );
+        assert!(value["gapCandidates"].to_string().len() <= 2048, "{value}");
+        assert!(value["gaps"].to_string().len() <= 1024, "{value}");
+        assert!(value["note"].to_string().len() <= 640, "{}", value["note"]);
+        assert!(
+            value.to_string().len() <= 4608,
+            "{}",
+            value.to_string().len()
+        );
+        let warning = sites.warning().unwrap();
+        assert!(warning.to_string().len() <= 256, "{warning}");
+        assert!(!warning.to_string().contains("src/"), "{warning}");
+    }
+}
+
+/// #1795 N9: a caller graph over a floor document stays `partial`, as does a callee graph:
+/// graphs have no `textual`.
+#[test]
+fn call_graphs_are_never_textual() {
+    let fixture = textual_fixture(&[(
+        "src/a.rs",
+        "pub fn a() {\n    let _ = relay!(\"read failed\");\n}\n",
+    )]);
+    for callers in [true, false] {
+        let root = if callers {
+            ("src/lib.rs", "open_store")
+        } else {
+            ("src/lib.rs", "caller")
+        };
+        let page = graph_page(&fixture, root, callers);
+        assert_ne!(page["data"]["completeness"]["status"], "textual", "{page}");
+    }
+}
+
+/// #1795 N7a: the incoming header's new fields cost at most 5,120 bytes over the same answer
+/// without them: the summary within 4,608, two warning objects within 256 each.
+#[test]
+fn the_incoming_header_exception_is_bounded() {
+    let fixture = textual_fixture(&[(
+        "src/a.rs",
+        "pub fn a() {\n    let _ = relay!(\"open_store\");\n}\n",
+    )]);
+    let page = textual_page_at(&fixture, 0, 50);
+    let mut stripped = page.clone();
+    let completeness = stripped["data"]["completeness"].as_object_mut().unwrap();
+    for key in ["causes", "gapCandidates", "unverifiedIncludes"] {
+        completeness.remove(key);
+    }
+    completeness.insert("gaps".into(), json!([]));
+    stripped["warnings"] = json!([]);
+    let grown = page.to_string().len() - stripped.to_string().len();
+    assert!(grown <= 5120, "{grown}");
+    assert!(
+        page["data"]["completeness"].to_string().len() <= 4608,
+        "{page}"
+    );
+}
+
+/// #1795 N9: only incoming calls carry `textual`: outgoing calls, call graphs and every
+/// references schema keep `complete` and `partial`.
+#[test]
+fn only_incoming_calls_advertise_textual() {
+    for entry in crate::mcp::catalog::authored() {
+        let name = entry["name"].as_str().unwrap();
+        let text = entry["outputSchema"].to_string();
+        assert_eq!(
+            text.contains("\"textual\""),
+            name == "trellis_incoming_calls",
+            "{name}"
+        );
+    }
+    let fixture = textual_fixture(&[(
+        "src/a.rs",
+        "pub fn a() {\n    let _ = relay!(\"read failed\");\n}\n",
+    )]);
+    let page = outgoing_page(&fixture, "src/lib.rs", "caller", false);
+    assert_ne!(page["data"]["completeness"]["status"], "textual", "{page}");
 }

@@ -736,7 +736,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 74
+                  "const": 75
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -7446,9 +7446,87 @@
         },
         "Completeness": {
           "additionalProperties": false,
+          "description": "complete: proved. textual: every site Trellis can bind is listed, and a token search for the name over the searched documents' captured text at this basis finds nothing in unmeasured source outside gapCandidates' documents. partial: neither.",
           "properties": {
             "boundSites": {
               "$ref": "#/$defs/UInt"
+            },
+            "causes": {
+              "description": "Gap documents by cause; the counts sum to gapDocuments.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "cause": {
+                    "enum": [
+                      "unread",
+                      "include",
+                      "alias",
+                      "name",
+                      "bounds",
+                      "literal",
+                      "unverifiedInclude",
+                      "included",
+                      "macroText"
+                    ]
+                  },
+                  "count": {
+                    "$ref": "#/$defs/UInt"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "count"
+                ],
+                "type": "object"
+              },
+              "maxItems": 9,
+              "type": "array"
+            },
+            "gapCandidates": {
+              "description": "Each document whose unmeasured source spells the name, at its first place. Not a caller.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "cause": {
+                    "enum": [
+                      "name",
+                      "alias",
+                      "literal"
+                    ]
+                  },
+                  "line": {
+                    "maximum": 9007199254740991,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "path": {
+                    "$ref": "#/$defs/Path"
+                  },
+                  "region": {
+                    "enum": [
+                      "macro",
+                      "attribute",
+                      "macroRules",
+                      "format",
+                      "include",
+                      "document"
+                    ]
+                  },
+                  "unverified": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "path",
+                  "line",
+                  "cause",
+                  "region",
+                  "unverified"
+                ],
+                "type": "object"
+              },
+              "maxItems": 8,
+              "type": "array"
             },
             "gapDocuments": {
               "$ref": "#/$defs/UInt"
@@ -7457,6 +7535,14 @@
               "items": {
                 "additionalProperties": false,
                 "properties": {
+                  "cause": {
+                    "enum": [
+                      "unread",
+                      "include",
+                      "bounds",
+                      "unverifiedInclude"
+                    ]
+                  },
                   "line": {
                     "maximum": 9007199254740991,
                     "minimum": 1,
@@ -7468,7 +7554,8 @@
                 },
                 "required": [
                   "path",
-                  "line"
+                  "line",
+                  "cause"
                 ],
                 "type": "object"
               },
@@ -7495,6 +7582,7 @@
             "status": {
               "enum": [
                 "complete",
+                "textual",
                 "partial"
               ]
             },
@@ -7503,6 +7591,10 @@
             },
             "unprovenSites": {
               "$ref": "#/$defs/UInt"
+            },
+            "unverifiedIncludes": {
+              "$ref": "#/$defs/UInt",
+              "description": "Documents with an unverified OUT_DIR include, beyond the textual claim."
             }
           },
           "required": [
@@ -7513,7 +7605,10 @@
             "gapDocuments",
             "gaps",
             "limits",
-            "note"
+            "note",
+            "causes",
+            "gapCandidates",
+            "unverifiedIncludes"
           ],
           "type": "object"
         },
@@ -7868,6 +7963,7 @@
             "status": {
               "enum": [
                 "complete",
+                "textual",
                 "partial"
               ]
             }

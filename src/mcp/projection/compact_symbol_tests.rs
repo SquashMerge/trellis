@@ -89,6 +89,7 @@ fn root() -> &'static std::path::Path {
 /// unmeasured source could hold a matching name.
 fn rust_gap() -> crate::store::unmeasured::Unmeasured {
     crate::store::unmeasured::Unmeasured {
+        textual: None,
         documents: 1,
         samples: vec![crate::store::unmeasured::UnmeasuredPlace {
             path: "src/store.rs".into(),
@@ -399,6 +400,7 @@ fn a_large_unrelated_scope_row_does_not_reject_a_fitting_hit() {
     for compact in [false, true] {
         // #1674: find is partial where unmeasured Rust source could hold a matching name.
         let unmeasured = crate::store::unmeasured::Unmeasured {
+            textual: None,
             documents: 1,
             samples: vec![crate::store::unmeasured::UnmeasuredPlace {
                 path: "src/lib.rs".into(),

@@ -141,6 +141,8 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
   limit: their token trees are probed.
   *Amended by [#1790: the note no longer ends with the limits sentence, and a list's first row carries its status](1790-list-status-on-first-row.md#notes).*
 
+*Amended by [#1795: a `textual` status for incoming calls](1795-textual-completeness.md).*
+
 *Amended by [#1684: report reference coverage apart from native call completeness](1684-producer-references-in-native-gaps.md#reference-coverage).*
 *Amended by [#1701: call graphs answer what they built by the deadline, and name what is unproven](1701-call-graph-partial-on-deadline.md).*
 
@@ -173,6 +175,8 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
   `coverage` tables, architecture answers (`trellis_references`, rules and endpoints, which
   stay `partial:true` by their own contract), and every bound and budget.
   *Amended by [#1688: file-level references report their own completeness](1688-reference-completeness.md).*
+
+*Amended by [#1795: a `textual` status for incoming calls](1795-textual-completeness.md).*
 
 *Amended by [#1687: a graph answer's `partial` and `coverageIncomplete` follow its own sites](../contract-v1/1687-graph-partial-scope.md).*
 

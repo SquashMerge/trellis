@@ -18,6 +18,171 @@ pub struct Unmeasured {
     /// The first [`SAMPLES`] of them, in the order they were added, each with the line of
     /// its first such place.
     pub samples: Vec<UnmeasuredPlace>,
+    /// #1795: an incoming-calls answer's gap documents as `textual` reads them; `None` for
+    /// every other answer.
+    pub textual: Option<Textual>,
+}
+
+/// #1795: why one gap document keeps an incoming-calls answer from `complete`, in the order a
+/// document's several causes are ranked: the first that applies is its cause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Cause {
+    /// Admitted without its text (#576).
+    Unread,
+    /// An include-capable signal (#1802): text Trellis did not read.
+    Include,
+    /// The name in code, as the source of an `as` rename.
+    Alias,
+    /// The name in code.
+    Name,
+    /// The name only in literals a user macro keeps, but its candidate row did not fit.
+    Bounds,
+    /// The name only in literals a user macro keeps.
+    Literal,
+    /// Owner ruling 10: an unverified `OUT_DIR` include, and nothing above.
+    UnverifiedInclude,
+    /// A followed include of a searched document whose own text spells the name.
+    Included,
+    /// Anything else: literals a user macro keeps, none spelling the name.
+    MacroText,
+}
+
+impl Cause {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Unread => "unread",
+            Self::Include => "include",
+            Self::Alias => "alias",
+            Self::Name => "name",
+            Self::Bounds => "bounds",
+            Self::Literal => "literal",
+            Self::UnverifiedInclude => "unverifiedInclude",
+            Self::Included => "included",
+            Self::MacroText => "macroText",
+        }
+    }
+
+    /// Whether this cause keeps the answer `partial`.
+    pub fn blocks(self) -> bool {
+        self <= Self::Bounds
+    }
+}
+
+/// #1795: every cause code, closed, in rank order.
+pub const CAUSES: [&str; 9] = [
+    "unread",
+    "include",
+    "alias",
+    "name",
+    "bounds",
+    "literal",
+    "unverifiedInclude",
+    "included",
+    "macroText",
+];
+
+/// #1795: how many candidate rows a summary lists, and their encoded bytes.
+pub const CANDIDATES: usize = 8;
+pub const CANDIDATE_BYTES: usize = 2048;
+/// #1795: how many gap samples a `textual`-capable summary lists, and their encoded bytes.
+pub const GAP_SAMPLE_BYTES: usize = 1024;
+
+/// #1795: one in-gap occurrence of an incoming-calls answer's name, unverified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub path: String,
+    pub line: u64,
+    pub cause: &'static str,
+    pub region: &'static str,
+}
+
+impl Candidate {
+    pub fn value(&self) -> serde_json::Value {
+        serde_json::json!({"path":self.path,"line":self.line,"cause":self.cause,
+            "region":self.region,"unverified":true})
+    }
+}
+
+/// #1795: one sampled gap document, with its cause.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextualGap {
+    pub path: String,
+    pub line: u64,
+    pub cause: &'static str,
+}
+
+impl TextualGap {
+    pub fn value(&self) -> serde_json::Value {
+        serde_json::json!({"path":self.path,"line":self.line,"cause":self.cause})
+    }
+}
+
+/// The encoded bytes of a JSON array holding `rows` of these encoded sizes.
+fn list_bytes(rows: impl IntoIterator<Item = usize>) -> usize {
+    let mut bytes = 2;
+    for (index, row) in rows.into_iter().enumerate() {
+        bytes += row + usize::from(index > 0);
+    }
+    bytes
+}
+
+fn encoded(value: &serde_json::Value) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+/// #1795: an incoming-calls answer's gap documents by cause, and the candidate rows and gap
+/// samples that fit their byte caps, filled in path order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Textual {
+    /// Documents per cause code.
+    pub causes: BTreeMap<&'static str, u64>,
+    /// One row per `name`, `alias` or `literal` document, at most [`CANDIDATES`] within
+    /// [`CANDIDATE_BYTES`].
+    pub candidates: Vec<Candidate>,
+    /// The blocking documents with no candidate row (`unread`, `include`, `bounds`), at most
+    /// [`SAMPLES`] within [`GAP_SAMPLE_BYTES`].
+    pub blocking: Vec<TextualGap>,
+    /// The first documents holding an unverified `OUT_DIR` include, at it, whatever their
+    /// cause; the summary samples them after the blocking ones, as they fit.
+    pub unverified: Vec<TextualGap>,
+    /// Owner ruling 10: the documents holding an unverified `OUT_DIR` include, whatever their
+    /// cause.
+    pub unverified_includes: u64,
+    /// The `include` or `unread` documents outside the searched documents.
+    pub outside: u64,
+    /// The documents the answer searches.
+    pub searched: u64,
+}
+
+impl Textual {
+    pub fn count(&self, cause: Cause) -> u64 {
+        self.causes.get(cause.code()).copied().unwrap_or(0)
+    }
+
+    /// Whether no gap document keeps the answer `partial`.
+    pub fn clear(&self) -> bool {
+        CAUSES
+            .iter()
+            .zip([true, true, true, true, true, false, false, false, false])
+            .all(|(code, blocks)| !blocks || self.causes.get(code).copied().unwrap_or(0) == 0)
+    }
+
+    /// The gap samples: the blocking ones, then the unverified includes that still fit.
+    pub fn gaps(&self) -> Vec<TextualGap> {
+        let mut gaps = self.blocking.clone();
+        let mut sizes: Vec<usize> = gaps.iter().map(|gap| encoded(&gap.value())).collect();
+        for gap in &self.unverified {
+            if gaps.len() >= SAMPLES {
+                break;
+            }
+            let size = encoded(&gap.value());
+            if list_bytes(sizes.iter().copied().chain([size])) <= GAP_SAMPLE_BYTES {
+                sizes.push(size);
+                gaps.push(gap.clone());
+            }
+        }
+        gaps
+    }
 }
 
 /// One document's first unmeasured place that could hold a site.
@@ -635,9 +800,15 @@ struct Scan {
     calls: Vec<u8>,
     references: Vec<u8>,
     code_literal: Option<usize>,
-    /// The first place that could hold any name: a string literal kept as code, or (#1788 C4)
-    /// a `mod` token in a macro's tokens or an invocation of a macro whose body has one.
+    /// The first string literal kept as code: it could hold any name.
     code_string: Option<usize>,
+    /// The range of each string literal kept as code (#1795: a name there is a `literal`).
+    kept: Vec<(usize, usize)>,
+    /// The first include-capable signal, which could hold any name: (#1788 C4) a `mod` token in
+    /// a macro's tokens or an invocation of a macro whose body has one, (#1802) the word
+    /// `include` handed to a macro, a macro named `include` that is not the built-in, `$m!`,
+    /// or a token boundary the scan could not read.
+    signal: Option<usize>,
     untrusted_macro: Option<usize>,
     /// The offset of each built-in `include!`'s name, and whether it is written inside another
     /// macro's tokens or a `macro_rules!` body (#1802), where it resolves from wherever the
@@ -696,6 +867,11 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
         if qualifiers.is_empty() && identity.inert.contains(&(start + path[0].0)) {
             return Group::Inert;
         }
+        // #1795: the C3 carve-out proves the built-in `include!` in a document that is
+        // binding-open only because of its includes.
+        if qualifiers.is_empty() && *name == b"include" && identity.include_proved {
+            return Group::Include;
+        }
         if identity.poisoned {
             return Group::Untrusted;
         }
@@ -723,6 +899,8 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
         references: text.to_vec(),
         code_literal: None,
         code_string: None,
+        kept: Vec::new(),
+        signal: None,
         untrusted_macro: None,
         includes: Vec::new(),
         placeholders: Vec::new(),
@@ -763,7 +941,7 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
                 let word = &text[at..end];
                 // C4: a module item a macro could emit.
                 if word == b"mod" && groups.iter().any(|group| *group != Group::Plain) {
-                    scan.code_string.get_or_insert(at);
+                    scan.signal.get_or_insert(at);
                 }
                 // #1802: `include` handed to a macro that could invoke it with any tokens.
                 if stripped(word) == b"include"
@@ -771,7 +949,7 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
                         matches!(group, Group::Untrusted | Group::Inert | Group::Definition)
                     })
                 {
-                    scan.code_string.get_or_insert(at);
+                    scan.signal.get_or_insert(at);
                 }
                 defining = bang
                     && matches!(path.as_slice(), [(from, to)] if stripped(&text[*from..*to]) == b"macro_rules");
@@ -796,7 +974,7 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
                         // #1802: `$m !` invokes whatever `$m` names, `include` included,
                         // whatever its tokens are (`$m ! $args` too).
                         if metavariable && path.len() == 1 {
-                            scan.code_string.get_or_insert(path[0].0);
+                            scan.signal.get_or_insert(path[0].0);
                         }
                         bang = true;
                     }
@@ -825,6 +1003,14 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
                         {
                             // #1802: a macro named `include` that is not the proved built-in,
                             // or one invoked through a metavariable, could be `include!`.
+                            scan.signal.get_or_insert(path[0].0);
+                        }
+                        if bang
+                            && let Some(&(from, to)) = path.last()
+                            && matches!(stripped(&text[from..to]), b"concat_idents" | b"paste")
+                        {
+                            // #1795: these build identifiers from their tokens, so the region
+                            // could hold any name a text search cannot find (`macroText`).
                             scan.code_string.get_or_insert(path[0].0);
                         }
                         if bang
@@ -832,7 +1018,7 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
                             && identity.module_macros.contains(stripped(&text[from..to]))
                         {
                             // C4: the macro's body could load a module file here.
-                            scan.code_string.get_or_insert(path[0].0);
+                            scan.signal.get_or_insert(path[0].0);
                         }
                         groups.push(group);
                         path.clear();
@@ -863,12 +1049,13 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
                 let skip = trust
                     && groups.iter().all(|group| group.keeps_literals())
                     && !(bare && identity.format_untrusted);
-                let innermost = groups.iter().rev().find(|group| **group != Group::Plain);
-                // A built-in `include!`'s own argument is judged as an include.
-                if !skip && innermost != Some(&Group::Include) {
+                // A built-in `include!`'s own argument, its `concat!` and `env!` included, is
+                // judged as an include.
+                if !skip && !groups.contains(&Group::Include) {
                     scan.code_literal.get_or_insert(at);
                     if matches!(token, Lexeme::Str(..)) {
                         scan.code_string.get_or_insert(at);
+                        scan.kept.push((at, end));
                     }
                 }
                 skip
@@ -890,7 +1077,7 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
     // what the rest holds (an include-capable construct included), so the region holds any
     // name from there. Its text also stays code, so a call probe still matches by its `(`.
     if let Some(at) = lexer.stopped {
-        scan.code_string = min(scan.code_string, Some(at));
+        scan.signal = min(scan.signal, Some(at));
     }
     scan
 }
@@ -915,11 +1102,19 @@ fn rust_regions(regions: Vec<(usize, Vec<u8>)>, path: &str, identity: &Identity)
     regions
         .into_iter()
         .map(|(start, bytes)| {
-            let scan = rust_masks(&bytes, start, identity, !concat);
+            let mut scan = rust_masks(&bytes, start, identity, !concat);
+            // #1795: `${concat(…)}` builds an identifier from tokens and literals.
+            if concat_expr(&scan.calls) {
+                scan.code_string = Some(0);
+            }
             let includes = scan
                 .includes
                 .iter()
                 .map(|&(at, nested)| {
+                    // #1795 (owner ruling 10): the one unverified build-output shape.
+                    if !nested && identity.include_proved && out_dir_include(&scan.calls, at) {
+                        return (at, Include::OutDir);
+                    }
                     // #1802: only a direct `include!` resolves from this document.
                     let include = (!nested)
                         .then(|| include_literal(&scan.calls, at))
@@ -945,6 +1140,8 @@ fn rust_regions(regions: Vec<(usize, Vec<u8>)>, path: &str, identity: &Identity)
                     includes,
                     code_literal: scan.code_literal,
                     code_string: scan.code_string,
+                    kept: scan.kept,
+                    signal: scan.signal,
                     untrusted_macro: scan.untrusted_macro,
                     placeholders: scan.placeholders,
                 }),
@@ -972,6 +1169,12 @@ struct Identity {
     inert: BTreeSet<usize>,
     /// #1788 C4: the macros whose `macro_rules!` body holds a `mod` token, whatever the scope.
     module_macros: BTreeSet<Vec<u8>>,
+    /// #1795, the C3 carve-out: an unqualified `include!`, `concat!` and `env!` here are the
+    /// built-ins, though the document may be binding-open because of its own `include!`s. Its
+    /// rebindings prove them unproved, and so does any binding-open trigger other than an
+    /// `include!`: an include's expansion cannot re-resolve its own path or its eagerly
+    /// expanded arguments without rustc's E0659 ambiguity error.
+    include_proved: bool,
 }
 
 impl Identity {
@@ -1107,14 +1310,23 @@ impl Identity {
             poisoned,
             inert: BTreeSet::new(),
             module_macros,
+            include_proved: false,
         };
         let inert = macros.inert(&identity);
         // C3: `${concat}` and `concat_idents!` build identifiers, so bindings too.
         let concat = macro_call(&code, b"concat_idents").is_some() || concat_expr(&code);
+        let include_proved = !concat
+            && [b"include".as_slice(), b"concat", b"env"]
+                .iter()
+                .all(|name| !identity.untrusted.contains(*name))
+            && !macros.binding_open_but(&identity, &inert, true);
         if concat || macros.binding_open(&identity, &inert) {
-            return Self::poisoned(identity.module_macros);
+            let mut poisoned = Self::poisoned(identity.module_macros);
+            poisoned.include_proved = include_proved;
+            return poisoned;
         }
         identity.inert = inert;
+        identity.include_proved = include_proved;
         identity
     }
 
@@ -1137,6 +1349,7 @@ impl Identity {
             poisoned: true,
             inert: BTreeSet::new(),
             module_macros,
+            include_proved: false,
         }
     }
 
@@ -1370,6 +1583,80 @@ fn include_literal(code: &[u8], at: usize) -> Option<(usize, usize)> {
         after = skip(after + 1);
     }
     (code.get(after) == Some(&close)).then_some((text, end))
+}
+
+/// #1795 (owner ruling 10): whether the `include!` at `at` in `code` (comments blank) is exactly
+/// `include!(concat!(env!("OUT_DIR"), "/a/b.rs"))`: an unqualified `concat!` and `env!` with
+/// parentheses, `"OUT_DIR"`, and a suffix literal with no escape that starts with `/` and whose
+/// segments are all plain names (no `.`, `..` or empty one). Optional trailing commas are
+/// allowed, and the `include!` may use any delimiter. Anything else is not the shape.
+fn out_dir_include(code: &[u8], at: usize) -> bool {
+    let mut at = at;
+    let skip = |at: &mut usize| {
+        while code.get(*at).is_some_and(u8::is_ascii_whitespace) {
+            *at += 1;
+        }
+    };
+    let token = |at: &mut usize, want: &[u8]| {
+        skip(at);
+        let found = code[*at..].starts_with(want)
+            && (!want[0].is_ascii_alphanumeric()
+                || code
+                    .get(*at + want.len())
+                    .is_none_or(|&byte| !identifier_byte(byte)));
+        if found {
+            *at += want.len();
+        }
+        found
+    };
+    let literal = |at: &mut usize| -> Option<&[u8]> {
+        skip(at);
+        (code.get(*at) == Some(&b'"')).then_some(())?;
+        let from = *at + 1;
+        let to = from + code[from..].iter().position(|&byte| byte == b'"')?;
+        let text = &code[from..to];
+        (!text.contains(&b'\\')).then_some(())?;
+        *at = to + 1;
+        Some(text)
+    };
+    if !token(&mut at, b"include") || !token(&mut at, b"!") {
+        return false;
+    }
+    skip(&mut at);
+    let close = match code.get(at) {
+        Some(b'(') => b")",
+        Some(b'[') => b"]",
+        Some(b'{') => b"}",
+        _ => return false,
+    };
+    at += 1;
+    if !(token(&mut at, b"concat")
+        && token(&mut at, b"!")
+        && token(&mut at, b"(")
+        && token(&mut at, b"env")
+        && token(&mut at, b"!")
+        && token(&mut at, b"(")
+        && literal(&mut at) == Some(b"OUT_DIR".as_slice()))
+    {
+        return false;
+    }
+    token(&mut at, b",");
+    if !token(&mut at, b")") || !token(&mut at, b",") {
+        return false;
+    }
+    let Some(suffix) = literal(&mut at) else {
+        return false;
+    };
+    let plain = suffix.first() == Some(&b'/')
+        && suffix[1..]
+            .split(|&byte| byte == b'/')
+            .all(|segment| !segment.is_empty() && segment != b"." && segment != b"..");
+    token(&mut at, b",");
+    if !plain || !token(&mut at, b")") {
+        return false;
+    }
+    token(&mut at, b",");
+    token(&mut at, close)
 }
 
 /// The checkout path `include!(literal)` in the document at `path` names, joined to the
@@ -1663,6 +1950,72 @@ pub(crate) struct DocumentRegions {
     /// #1802: the document renames the built-in `include` (or is an unread Rust document of the
     /// revision), so every probe matches here, whether or not its regions do.
     any_at: Option<usize>,
+    /// Whether the answer searches this document: false for a revision-wide blocker it does
+    /// not (#1795).
+    searched: bool,
+}
+
+/// #1795: one gap document's cause, its first place, the kind of region that holds it, and
+/// its first unverified `OUT_DIR` include, kept apart from the cause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Class {
+    cause: Cause,
+    at: usize,
+    region: &'static str,
+    unverified: Option<usize>,
+}
+
+/// The kind of a gap region, from its leading tokens (#1795).
+fn region_kind(bytes: &[u8]) -> &'static str {
+    let from = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let text = &bytes[from..];
+    if text.starts_with(b"#") {
+        return "attribute";
+    }
+    if text.starts_with(b"macro_rules") {
+        return "macroRules";
+    }
+    let mut tokens = Lexer::new(text).filter(|(_, _, lexeme)| *lexeme != Lexeme::Comment);
+    match (tokens.next(), tokens.next()) {
+        (Some((_, _, Lexeme::Str(..))), None) => "format",
+        _ => "macro",
+    }
+}
+
+/// Every place in `text` where `name` could be spelled, as [`first_match`] matches it: each
+/// whole-identifier occurrence, and the first other spelling.
+fn name_places(text: &[u8], language: &str, name: &str) -> Vec<usize> {
+    let needle = name.as_bytes();
+    let mut places: Vec<usize> = if needle.is_empty() {
+        Vec::new()
+    } else {
+        occurrences(text, needle)
+            .filter(|&at| {
+                (at == 0 || !identifier_byte(text[at - 1]))
+                    && text
+                        .get(at + needle.len())
+                        .is_none_or(|&byte| !identifier_byte(byte))
+            })
+            .collect()
+    };
+    places.extend(other_spelling(text, language, name, false));
+    places
+}
+
+/// Whether the word after `at` in `code` (comments blank) is `as`.
+fn followed_by_as(code: &[u8], at: usize) -> bool {
+    let from = at
+        + code[at..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_whitespace())
+            .count();
+    code[from..].starts_with(b"as")
+        && code
+            .get(from + 2)
+            .is_none_or(|&byte| !identifier_byte(byte))
 }
 
 /// One merged region: its absolute start, its bytes and, in an opaque Rust document, its
@@ -1682,6 +2035,8 @@ struct Masks {
     includes: Vec<(usize, Include)>,
     code_literal: Option<usize>,
     code_string: Option<usize>,
+    kept: Vec<(usize, usize)>,
+    signal: Option<usize>,
     untrusted_macro: Option<usize>,
     placeholders: Vec<(usize, usize)>,
 }
@@ -1692,6 +2047,11 @@ enum Include {
     /// Unknown: the argument is not one plain literal, or its path does not name a captured
     /// document. It could hold any site.
     Gap,
+    /// #1795 (owner ruling 10): a direct, proved-built-in
+    /// `include!(concat!(env!("OUT_DIR"), "/a/b.rs"))` whose suffix only descends. Its bytes are
+    /// unverified build output: it could hold any site, as a gap could, and `textual` names it
+    /// as an unverified include beyond its claim.
+    OutDir,
     /// A checkout path, with its literal's range in the region, not yet looked up (outside a
     /// store read, or for a probe that does not follow includes, it stays a gap). `parent`: the
     /// literal starts with `..` segments, so it is followed only from the probed document
@@ -1704,17 +2064,19 @@ enum Include {
     /// The captured text at that path in the same revision, scanned whole, measured parts
     /// included, with these same rules: the included occurrence's owner, role and count may
     /// differ from the document's own, so only what the text could spell counts.
-    Text(Arc<Spelled>),
+    Text(Arc<Spelled>, bool),
 }
 
 /// What a text could spell, with its own `include!`s merged in, for a name or reference probe:
 /// every identifier of its calls and references masks, whether those hold a non-ASCII byte or
-/// the Kelvin sign (the other Rust spellings), and whether anything in it could hold any name
-/// (`any`: an `include!` that is a gap, or a string literal kept as code). Built once per
-/// target, so a probe never walks an include tree.
+/// the Kelvin sign (the other Rust spellings), and whether anything in it could hold any name:
+/// an include-capable signal, an `include!` that is a gap, or an unread or overlong text
+/// (`unknown`); or a string literal kept as code (`literal`). Built once per target, so a probe
+/// never walks an include tree.
 #[derive(Default)]
 struct Spelled {
-    any: bool,
+    unknown: bool,
+    literal: bool,
     calls: Words,
     references: Words,
 }
@@ -1765,33 +2127,36 @@ impl Spelled {
     /// the deadline; past the bound the text could spell anything.
     fn of(document: &DocumentRegions, scope: &IncludeScope<'_>) -> Result<Self> {
         let mut spelled = Spelled {
-            any: document.unread,
+            unknown: document.unread || document.any_at.is_some(),
             ..Default::default()
         };
         let mut merged = BTreeSet::new();
         for region in &document.regions {
             let Some(masks) = &region.masks else {
-                spelled.any = true;
+                spelled.unknown = true;
                 continue;
             };
             spelled.calls.add(&masks.calls);
             spelled.references.add(&masks.references);
-            spelled.any |= masks.code_string.is_some();
+            spelled.literal |= masks.code_string.is_some();
+            spelled.unknown |= masks.signal.is_some();
             for (_, include) in &masks.includes {
                 match include {
-                    Include::Gap | Include::Path { .. } => spelled.any = true,
-                    Include::Text(inner) => {
+                    // An unverified output in included text is an include like any other.
+                    Include::Gap | Include::OutDir | Include::Path { .. } => spelled.unknown = true,
+                    Include::Text(inner, _) => {
                         if !merged.insert(Arc::as_ptr(inner) as usize) {
                             continue;
                         }
                         (scope.check)()?;
-                        spelled.any |= inner.any;
+                        spelled.unknown |= inner.unknown;
+                        spelled.literal |= inner.literal;
                         let mut walk = scope.walk.borrow_mut();
                         walk.words = walk
                             .words
                             .saturating_add(inner.calls.words.len() + inner.references.words.len());
                         if walk.words > INCLUDE_WORDS {
-                            spelled.any = true;
+                            spelled.unknown = true;
                             continue;
                         }
                         spelled.calls.merge(&inner.calls);
@@ -1808,9 +2173,10 @@ impl Include {
     /// Whether the included text could hold a site of a name or reference probe.
     fn could_hold(&self, probe: Probe<'_>) -> bool {
         match self {
-            Include::Gap | Include::Path { .. } => true,
-            Include::Text(text) => {
-                text.any
+            Include::Gap | Include::OutDir | Include::Path { .. } => true,
+            Include::Text(text, _) => {
+                text.unknown
+                    || text.literal
                     || match probe {
                         Probe::Name(name) => text.calls.could_spell(name),
                         Probe::Reference(name) => text.references.could_spell(name),
@@ -1876,6 +2242,116 @@ const INCLUDE_BYTES: usize = 8 << 20;
 const INCLUDE_WORDS: usize = 1 << 14;
 
 impl DocumentRegions {
+    /// #1795: why this document could hold a call spelled `name`, as [`Self::first`] finds it
+    /// could: `Some` exactly when `first(Probe::Name(name))` is.
+    fn classify(&self, name: &str) -> Option<Class> {
+        if self.unread {
+            return Some(Class {
+                cause: Cause::Unread,
+                at: 0,
+                region: "document",
+                unverified: None,
+            });
+        }
+        let mut best: Option<(Cause, usize, &'static str)> = None;
+        let mut unverified = None;
+        let mut note = |cause: Cause, at: usize, region: &'static str| {
+            if best.is_none_or(|(c, a, _)| (cause, at) < (c, a)) {
+                best = Some((cause, at, region));
+            }
+        };
+        if let Some(at) = self.any_at {
+            note(Cause::Include, at, "document");
+        }
+        for region in &self.regions {
+            let start = region.start;
+            let Some(masks) = &region.masks else {
+                if let Some(at) =
+                    first_match(&region.bytes, &self.language, false, Probe::Name(name))
+                {
+                    note(Cause::Name, start + at, "document");
+                }
+                continue;
+            };
+            let kind = region_kind(&region.bytes);
+            // A literal with escapes is also judged by its decoded value.
+            for &(from, to) in &masks.kept {
+                let body = &masks.calls[from..to];
+                let (Some(open), Some(close)) = (
+                    body.iter().position(|&byte| byte == b'"'),
+                    body.iter().rposition(|&byte| byte == b'"'),
+                ) else {
+                    continue;
+                };
+                if open < close
+                    && body[open..close].contains(&b'\\')
+                    && let Some((decoded, _)) = unescape(&body[open + 1..close])
+                    && !name_places(&decoded, &self.language, name).is_empty()
+                {
+                    note(Cause::Literal, start + from, kind);
+                }
+            }
+            for at in name_places(&masks.calls, &self.language, name) {
+                let cause = if masks.kept.iter().any(|&(from, to)| from <= at && at < to) {
+                    Cause::Literal
+                } else if followed_by_as(&masks.calls, at + name.len()) {
+                    Cause::Alias
+                } else {
+                    Cause::Name
+                };
+                note(cause, start + at, kind);
+            }
+            for (at, include) in &masks.includes {
+                let at = start + at;
+                match include {
+                    Include::OutDir => unverified = min(unverified, Some(at)),
+                    Include::Gap | Include::Path { .. } => note(Cause::Include, at, "include"),
+                    Include::Text(text, searched) => {
+                        if text.unknown {
+                            note(Cause::Include, at, "include");
+                        } else if text.calls.could_spell(name) {
+                            let cause = if *searched {
+                                Cause::Included
+                            } else {
+                                Cause::Include
+                            };
+                            note(cause, at, "include");
+                        } else if text.literal {
+                            note(Cause::MacroText, at, "include");
+                        }
+                    }
+                }
+            }
+            if let Some(at) = masks.signal {
+                note(Cause::Include, start + at, kind);
+            }
+            if let Some(at) = masks.code_string {
+                note(Cause::MacroText, start + at, kind);
+            }
+        }
+        match (best, unverified) {
+            (Some((cause, at, region)), _) if cause < Cause::UnverifiedInclude => Some(Class {
+                cause,
+                at,
+                region,
+                unverified,
+            }),
+            (_, Some(at)) => Some(Class {
+                cause: Cause::UnverifiedInclude,
+                at,
+                region: "include",
+                unverified,
+            }),
+            (Some((cause, at, region)), None) => Some(Class {
+                cause,
+                at,
+                region,
+                unverified,
+            }),
+            (None, None) => None,
+        }
+    }
+
     /// The first byte offset where `probe` could match, conservatively.
     fn first(&self, probe: Probe<'_>) -> Option<usize> {
         if self.unread {
@@ -1926,7 +2402,7 @@ impl DocumentRegions {
                         .filter(|(_, include)| include.could_hold(probe))
                         .map(|(at, _)| start + at)
                         .min(),
-                    masks.code_string.map(|at| start + at),
+                    min(masks.code_string, masks.signal).map(|at| start + at),
                 ),
                 // A call in included text is never attributed to the declaration that
                 // includes it; a user macro may emit any call, or build one from a literal.
@@ -2109,7 +2585,10 @@ fn included(
     );
     scope.depth.set(depth);
     scope.inherited.set(outer);
-    let include = Include::Text(Arc::new(Spelled::of(&text?, scope)?));
+    // #1795: whether the answer searches the included document, whose own text then accounts
+    // for what it spells.
+    let searched = scope.searched.is_some_and(|searched| searched(&target));
+    let include = Include::Text(Arc::new(Spelled::of(&text?, scope)?), searched);
     scope.walk.borrow_mut().seen.insert(seen, include.clone());
     Ok(include)
 }
@@ -2193,7 +2672,7 @@ fn read_region_bytes<'b>(
                     Some(scope) => included(db, key, path, parent, scope, !identity.clean())?,
                     None => Include::Gap,
                 };
-                if matches!(include, Include::Text(_)) {
+                if matches!(include, Include::Text(..)) {
                     // A resolved path names a file, not a site.
                     masks.calls[from..to].fill(b' ');
                     masks.references[from..to].fill(b' ');
@@ -2227,7 +2706,7 @@ fn read_region_bytes<'b>(
                 let identity = Identity::of(&region.bytes);
                 let scan = rust_masks(&region.bytes, 0, &identity, true);
                 min(
-                    scan.code_string,
+                    min(scan.code_string, scan.signal),
                     scan.includes.iter().map(|&(at, _)| at).min(),
                 )
             });
@@ -2241,6 +2720,7 @@ fn read_region_bytes<'b>(
         rust_opaque,
         regions,
         any_at,
+        searched: true,
     })
 }
 
@@ -2398,6 +2878,7 @@ impl Blocker {
             rust_opaque: false,
             regions: Vec::new(),
             any_at: Some(self.at),
+            searched: false,
         }
     }
 }
@@ -2412,6 +2893,135 @@ impl EvidenceResponse {
         unmeasured: &mut Unmeasured,
     ) -> Result<()> {
         self.mcp_probe_any(document, &[probe], unmeasured)
+    }
+
+    /// #1795: add `document` to `unmeasured` when it could hold a call spelled `name`, with its
+    /// cause, and its candidate row or gap sample while they fit their caps, in path order.
+    /// `unmeasured.textual` must be set. A `literal` document whose row does not fit is
+    /// `bounds`. Only a listed or sampled place's line is counted, from its leading bytes.
+    pub(crate) fn mcp_classify_unmeasured(
+        &self,
+        document: &DocumentRegions,
+        name: &str,
+        unmeasured: &mut Unmeasured,
+    ) -> Result<()> {
+        let Some(class) = document.classify(name) else {
+            return Ok(());
+        };
+        let line = |at: usize| -> Result<u64> {
+            let blob = self.db.blob_open(
+                rusqlite::MAIN_DB,
+                "document_versions",
+                "source_bytes",
+                document.vid,
+                true,
+            )?;
+            let at = at.min(blob.len());
+            let mut prefix = vec![0; at];
+            blob.read_at_exact(&mut prefix, 0)?;
+            Ok(u64::try_from(prefix.iter().filter(|&&byte| byte == b'\n').count())? + 1)
+        };
+        unmeasured.documents += 1;
+        // The first places #1674 samples, kept for the readers that still want them.
+        if unmeasured.samples.len() < SAMPLES
+            && let Some(at) = document.first(Probe::Name(name))
+        {
+            unmeasured.samples.push(UnmeasuredPlace {
+                path: document.path.clone(),
+                line: line(at)?,
+            });
+        }
+        let textual = unmeasured
+            .textual
+            .as_mut()
+            .expect("a classified scope keeps a textual summary");
+        let mut cause = class.cause;
+        if matches!(cause, Cause::Name | Cause::Alias | Cause::Literal) {
+            let mut fitted = false;
+            if textual.candidates.len() < CANDIDATES {
+                let row = Candidate {
+                    path: document.path.clone(),
+                    line: line(class.at)?,
+                    cause: cause.code(),
+                    region: class.region,
+                };
+                let sizes = textual
+                    .candidates
+                    .iter()
+                    .map(|row| encoded(&row.value()))
+                    .chain([encoded(&row.value())]);
+                if list_bytes(sizes) <= CANDIDATE_BYTES {
+                    textual.candidates.push(row);
+                    fitted = true;
+                }
+            }
+            if !fitted && cause == Cause::Literal {
+                cause = Cause::Bounds;
+            }
+        }
+        if matches!(cause, Cause::Unread | Cause::Include | Cause::Bounds) {
+            if !document.searched {
+                textual.outside += 1;
+            }
+            if textual.blocking.len() < SAMPLES {
+                let gap = TextualGap {
+                    path: document.path.clone(),
+                    line: line(class.at)?,
+                    cause: cause.code(),
+                };
+                let sizes = textual
+                    .blocking
+                    .iter()
+                    .map(|gap| encoded(&gap.value()))
+                    .chain([encoded(&gap.value())]);
+                if list_bytes(sizes) <= GAP_SAMPLE_BYTES {
+                    textual.blocking.push(gap);
+                }
+            }
+        }
+        if let Some(at) = class.unverified {
+            textual.unverified_includes += 1;
+            if textual.unverified.len() < SAMPLES {
+                textual.unverified.push(TextualGap {
+                    path: document.path.clone(),
+                    line: line(at)?,
+                    cause: Cause::UnverifiedInclude.code(),
+                });
+            }
+        }
+        *textual.causes.entry(cause.code()).or_default() += 1;
+        Ok(())
+    }
+
+    /// #1795: how many selected documents of the head `keep` accepts: the documents an answer
+    /// searches. One grouped read, checked every [`CHECK_ROWS`] rows.
+    pub(crate) fn mcp_searched_documents(
+        &self,
+        selected: &ReadRevision,
+        keep: &dyn Fn(&crate::native_records::DocumentKey) -> bool,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<u64> {
+        let mut statement = self.db.prepare_cached(
+            "SELECT s.id,m.language,m.path FROM revision_documents m
+             JOIN native_revisions r ON r.id=m.revision_id
+             JOIN native_source_sets s ON s.id=r.source_set_id
+             WHERE m.revision_id=?1 AND m.coverage_selected=1",
+        )?;
+        let mut rows = statement.query([&selected.key])?;
+        let (mut read, mut searched) = (0_usize, 0_u64);
+        while let Some(row) = rows.next()? {
+            read += 1;
+            if read.is_multiple_of(CHECK_ROWS) {
+                check()?;
+            }
+            let key = crate::native_records::DocumentKey {
+                source_set_id: row.get(0)?,
+                language: row.get(1)?,
+                path: row.get(2)?,
+            };
+            searched += u64::from(keep(&key));
+        }
+        Ok(searched)
     }
 
     /// [`probe_any`] over this response's snapshot.
@@ -3205,12 +3815,212 @@ mod tests {
                 ),
             ),
             any_at: None,
+            searched: true,
         }
     }
 
     /// `Some(offset of needle in text)`, so expectations need no counting.
     fn at(text: &str, needle: &str) -> Option<usize> {
         Some(text.find(needle).unwrap())
+    }
+
+    /// #1795: each document's cause, as the classifier reads it, and its unverified `OUT_DIR`
+    /// include apart from the cause. `Some` exactly when [`DocumentRegions::first`] matches.
+    #[test]
+    fn the_classifier_names_each_documents_cause() {
+        use Cause::*;
+        let shape = r#"let _ = include!(concat!(env!("OUT_DIR"), "/piece.inc"));"#;
+        let cases: Vec<(String, Option<Cause>, bool)> = vec![
+            (
+                "let _ = relay!(\"read failed\");".into(),
+                Some(MacroText),
+                false,
+            ),
+            (
+                "let _ = relay!(\"open_store\");".into(),
+                Some(Literal),
+                false,
+            ),
+            (
+                "let _ = relay!(\"op\\x65n_store\");".into(),
+                Some(Literal),
+                false,
+            ),
+            ("relay! { open_store }".into(), Some(Name), false),
+            (
+                "relay! { use crate::store::open_store as open; }".into(),
+                Some(Alias),
+                false,
+            ),
+            ("invoke!(include)".into(), Some(Include), false),
+            (
+                "let _ = include!(concat!(\"a\", \"b\"));".into(),
+                Some(Include),
+                false,
+            ),
+            (
+                "concat_idents!(open_, store)()".into(),
+                Some(MacroText),
+                false,
+            ),
+            (
+                "paste! { [<open _store>]() }".into(),
+                Some(MacroText),
+                false,
+            ),
+            ("let _ = assert_eq!(1, 1);".into(), None, false),
+            (shape.into(), Some(UnverifiedInclude), true),
+            // The C3 carve-out: an item-level include does not count against itself.
+            (
+                r#"include!(concat!(env!("OUT_DIR"), "/piece.inc"));"#.into(),
+                Some(UnverifiedInclude),
+                true,
+            ),
+            // Mixed: a literal wins the histogram, and the include is still disclosed.
+            (
+                format!("{shape} let _ = helper::relay!(\"open_store\");"),
+                Some(Literal),
+                true,
+            ),
+            // Mixed with a blocker: `include` wins, and the include is still disclosed.
+            (
+                format!("{shape} let _ = include!(concat!(\"a\", \"b\"));"),
+                Some(Include),
+                true,
+            ),
+        ];
+        let mut cases = cases;
+        // Not the shape: each is an `include`.
+        for text in [
+            r#"let _ = include!(concat!(env!("OUT_DIR"), "/../src/piece.inc"));"#,
+            r#"let _ = include!(concat!(env!("OUT_DIR"), "/./piece.inc"));"#,
+            r#"let _ = include!(concat!(env!("OUT_DIR"), "//piece.inc"));"#,
+            r#"let _ = include!(concat!(env!("OUT_DIR"), "/pie\x63e.inc"));"#,
+            r#"let _ = include!(helper::concat!(env!("OUT_DIR"), "/piece.inc"));"#,
+            r#"let _ = include!(concat!(helper::env!("OUT_DIR"), "/piece.inc"));"#,
+            r#"let _ = relay!(include!(concat!(env!("OUT_DIR"), "/piece.inc")));"#,
+            r#"let _ = include!(concat!(env!("CARGO_MANIFEST_DIR"), "/piece.inc"));"#,
+            "other!(x);\ninclude!(concat!(env!(\"OUT_DIR\"), \"/piece.inc\"));",
+        ] {
+            cases.push((text.into(), Some(Include), false));
+        }
+        for (text, cause, unverified) in &cases {
+            let document = opaque(text);
+            let class = document.classify("open_store");
+            assert_eq!(class.map(|class| class.cause), *cause, "{text}");
+            assert_eq!(
+                class.is_some_and(|class| class.unverified.is_some()),
+                *unverified,
+                "{text}"
+            );
+            assert_eq!(
+                class.is_some(),
+                document.first(Probe::Name("open_store")).is_some(),
+                "{text}"
+            );
+        }
+        // A shadowing `env!` proves no built-in shape.
+        let shadowed = regions(&[
+            (0, "macro_rules! env { ($s:literal) => { $s }; }"),
+            (100, shape),
+        ]);
+        assert_eq!(
+            shadowed.classify("open_store").map(|class| class.cause),
+            Some(Include)
+        );
+        // An unread document is `unread`; a whole-document gap's spelling is `name`.
+        let mut unread = opaque("let _ = 1;");
+        unread.unread = true;
+        assert_eq!(unread.classify("x").map(|class| class.cause), Some(Unread));
+        let whole = DocumentRegions {
+            vid: 0,
+            unread: false,
+            path: "src/a.rs".into(),
+            language: "rust".into(),
+            rust_opaque: false,
+            regions: vec![Region {
+                start: 0,
+                bytes: b"// open_store\nfn c( {\n".to_vec(),
+                masks: None,
+            }],
+            any_at: None,
+            searched: true,
+        };
+        let class = whole.classify("open_store").unwrap();
+        assert_eq!((class.cause, class.region), (Name, "document"));
+    }
+
+    /// #1795: the region a candidate is reported in, from the gap's leading tokens.
+    #[test]
+    fn a_regions_kind_is_read_from_its_leading_tokens() {
+        assert_eq!(region_kind(b"#[cfg(x)]"), "attribute");
+        assert_eq!(region_kind(b"macro_rules! m { () => {} }"), "macroRules");
+        assert_eq!(region_kind(b"\"{open_store}\""), "format");
+        assert_eq!(region_kind(b"relay!(x)"), "macro");
+    }
+
+    /// #1795: a cause blocks exactly when it keeps the answer `partial`, and removing a gap
+    /// document never turns a `textual` set of causes `partial`.
+    #[test]
+    fn textual_is_monotone_in_its_gap_documents() {
+        let causes = [
+            Cause::Unread,
+            Cause::Include,
+            Cause::Alias,
+            Cause::Name,
+            Cause::Bounds,
+            Cause::Literal,
+            Cause::UnverifiedInclude,
+            Cause::Included,
+            Cause::MacroText,
+        ];
+        assert_eq!(
+            causes.map(Cause::code),
+            CAUSES,
+            "the codes are in rank order"
+        );
+        let textual = |set: u32| {
+            let mut textual = Textual::default();
+            for (index, cause) in causes.iter().enumerate() {
+                if set & (1 << index) != 0 {
+                    textual.causes.insert(cause.code(), 1);
+                }
+            }
+            textual.clear()
+        };
+        for cause in causes {
+            let index = causes.iter().position(|c| *c == cause).unwrap();
+            assert_eq!(textual(1 << index), !cause.blocks(), "{cause:?}");
+        }
+        for set in 0..(1_u32 << causes.len()) {
+            for removed in 0..causes.len() {
+                if textual(set) {
+                    assert!(textual(set & !(1 << removed)), "{set:b} {removed}");
+                }
+            }
+        }
+    }
+
+    /// #1795: the unverified `OUT_DIR` shape, exactly.
+    #[test]
+    fn only_the_plain_out_dir_shape_is_unverified_output() {
+        let shape = |text: &str| out_dir_include(text.as_bytes(), 0);
+        assert!(shape(r#"include!(concat!(env!("OUT_DIR"), "/piece.inc"))"#));
+        assert!(shape(
+            r#"include! { concat!( env!( "OUT_DIR" , ) , "/a/b.rs" , ) , }"#
+        ));
+        for text in [
+            r#"include!(concat!(env!("OUT_DIR"), "piece.inc"))"#,
+            r#"include!(concat!(env!("OUT_DIR"), "/a/../b.rs"))"#,
+            r#"include!(concat!(env!("OUT_DIR"), "/a/"))"#,
+            r#"include!(concat!(env!("OUT_DIR"), r"/a.rs"))"#,
+            r#"include!(concat!(env!("OUT_DIR"), "/a.rs", "/b.rs"))"#,
+            r#"include!(concat!(env!("OUT_DIRS"), "/a.rs"))"#,
+            r#"include!(concat![env!("OUT_DIR"), "/a.rs"])"#,
+            r#"include!("/a.rs")"#,
+        ] {
+            assert!(!shape(text), "{text}");
+        }
     }
 
     /// #1802: tokens that could invoke `include!` with text this reader never captured make
@@ -3872,6 +4682,7 @@ mod tests {
                 &Identity::of(document.as_bytes()),
             ),
             any_at: None,
+            searched: true,
         };
         let literal = Some(start + gap.find('"').unwrap());
         assert_eq!(regions.first(Probe::Name("target")), literal);
@@ -3894,9 +4705,25 @@ mod tests {
             "json!(concat_idents!(a, b))",
         ] {
             let document = regions(&[(0, definition), (200, invocation)]);
+            // #1795: the identifier-building region itself also holds any name, from its start
+            // (`macroText`), so it is the first place; the invocation's literal is kept too.
             assert_eq!(
                 document.first(Probe::Name("target")),
-                Some(200 + invocation.find('"').unwrap()),
+                Some(definition.find("concat_idents").unwrap_or(0)),
+                "{definition}"
+            );
+            assert_eq!(
+                regions(&[(200, invocation)]).first(Probe::Name("target")),
+                None,
+                "{definition}"
+            );
+            assert!(
+                document.regions[1]
+                    .masks
+                    .as_ref()
+                    .unwrap()
+                    .code_string
+                    .is_some(),
                 "{definition}"
             );
         }
