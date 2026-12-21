@@ -587,19 +587,6 @@ impl<'t> Document<'t> {
     /// C3: whether a macro could generate a binding in this document, given the proved names
     /// (`identity`) and the inert invocations (`inert`).
     pub(super) fn binding_open(&self, identity: &Identity, inert: &BTreeSet<usize>) -> bool {
-        self.binding_open_but(identity, inert, false)
-    }
-
-    /// [`Self::binding_open`], with `skip_include` leaving out every unqualified `include!`
-    /// invocation (#1795, the C3 carve-out): an include's own expansion cannot re-resolve its
-    /// own path or its eagerly expanded arguments without rustc's E0659 ambiguity error, so it
-    /// does not count against its own identity. Every other trigger still counts.
-    pub(super) fn binding_open_but(
-        &self,
-        identity: &Identity,
-        inert: &BTreeSet<usize>,
-        skip_include: bool,
-    ) -> bool {
         // A text not read whole could hide any of these past where the scan stopped.
         if !self.whole || self.definitions.iter().any(|definition| definition.binding) {
             return true;
@@ -611,9 +598,6 @@ impl<'t> Document<'t> {
                 continue;
             }
             let (qualifiers, name) = self.invocation_names(invocation);
-            if skip_include && qualifiers.is_empty() && name == b"include" {
-                continue;
-            }
             let proved = self.proved(identity, &qualifiers, name);
             // (a) A binding word where a macro other than a proved one could emit it.
             if invocation.binding && !proved {

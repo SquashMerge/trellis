@@ -97,15 +97,21 @@ For the same retained rows and hints, a response may exceed its pre-#1740 shape 
 
 ## Built with it
 
-These follow from the rules above, and the design note records them:
+These follow from the rules above:
 
-- **The C3 carve-out** (design note, signal 2). An unqualified `include!` is the built-in even in
-  a document that #1788's C3 makes binding-open, when only its own `include!`s make it so and it
-  rebinds none of `include`, `concat` and `env`. Its expansion cannot re-resolve its own path or
-  its eagerly expanded arguments: stable rustc rejects that with E0659, and a compiled control
-  keeps the premise. Every other invocation in the document stays unproved.
+- **No C3 carve-out.** The design note's carve-out (signal 2) is not built. E0659 rules out
+  only an include's own expansion re-binding its path; it does not rule out a `macro_rules!
+  include` bound beforehand from a file this reader never captured (`#[macro_use] mod …;`).
+  So an `include!` in a document that #1788's C3 makes binding-open stays unproved, as #1802 left it: an
+  item-level include, `OUT_DIR` shape or not, is an `include` blocker.
 - **Built identifiers** (P9). `concat_idents!`, `paste!` and `${concat(…)}` build identifiers
   that no text search finds. A region holding one could hold any name, for `complete` too, and
-  for `textual` it is `macroText`, which is not promised.
+  for `textual` it is `macroText`, which is not promised. Any `${…}` metavariable expression
+  is `macroText` at its place, in a document unmeasured whole (parser recovery) too.
 - **Decoded literals.** A kept literal with escapes is also judged by its decoded value, so
   `"op\x65n_store"` is a `literal` candidate.
+- **Code wins over literals.** A spelling of the name in code, an alternate one included (a
+  Kelvin sign for `K`), is `name` whatever a kept literal spells earlier in the document.
+- **Bounded classification.** Each document is classified in one pass over its kept literals
+  and one over its code. Once a candidate row or a gap sample does not fit its byte cap, no
+  later document's row is tried, so an answer reads at most 19 line prefixes.

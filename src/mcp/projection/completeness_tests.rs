@@ -1438,7 +1438,7 @@ fn an_included_fragment_could_hold_a_call() {
 /// name that the document shadows with its own `macro_rules!` loses its place on the list.
 #[test]
 fn literals_in_user_or_shadowed_macros_could_hold_a_call() {
-    for (files, line) in [
+    for (files, gaps) in [
         (
             vec![
                 (
@@ -1450,26 +1450,28 @@ fn literals_in_user_or_shadowed_macros_could_hold_a_call() {
                     "pub fn target() {}\npub fn caller() { invoke!(\"target\") }\n",
                 ),
             ],
-            2,
+            // #1795: the parser recovers from `${…}`, so the definition's document is
+            // unmeasured whole, and its expression holds any name too.
+            json!([{"path":"src/lib.rs","line":2},{"path":"src/macros.rs","line":1}]),
         ),
         (
             vec![(
                 "src/lib.rs",
                 "macro_rules! format { ($s:literal) => { $s }; }\npub fn target() {}\npub fn caller() { let _ = format!(\"{target}\"); }\n",
             )],
-            3,
+            json!([{"path":"src/lib.rs","line":3}]),
         ),
     ] {
         let fixture = PublishedFixture::new(&files, &[]);
         let page = incoming_page(&fixture, ("src/lib.rs", "target"), 50, false);
         let completeness = &page["data"]["completeness"];
         assert_ne!(completeness["status"], "complete", "{page}");
-        assert_eq!(completeness["gapDocuments"], 1, "{page}");
         assert_eq!(
-            completeness["gaps"],
-            json!([{"path":"src/lib.rs","line":line}]),
+            completeness["gapDocuments"],
+            gaps.as_array().unwrap().len(),
             "{page}"
         );
+        assert_eq!(completeness["gaps"], gaps, "{page}");
     }
 }
 
@@ -1484,12 +1486,10 @@ fn an_include_of_a_captured_document_could_hold_only_what_its_text_could() {
     let lib =
         "pub fn target() -> i32 { 1 }\npub fn caller() { let _ = include!(\"inputs.rs\"); }\n";
     for (lib, inputs, gaps) in [
-        // #1795, the C3 carve-out: an `include!` in statement position does not count against
-        // its own identity, so it is followed; the document stays binding-open for the rest.
         (
             "pub fn target() -> i32 { 1 }\npub fn caller() { include!(\"inputs.rs\"); }\n",
             "pub fn helper() -> i32 { 2 }\n",
-            json!([]),
+            json!([{"path":"src/lib.rs","line":2}]),
         ),
         (lib, "pub fn helper() -> i32 { 2 }\n", json!([])),
         (lib, "pub fn helper() { wrap!(other()); }\n", json!([])),
@@ -2502,9 +2502,7 @@ fn generated_bindings_and_module_loads_stay_partial() {
                     "mod serde_json { pub use crate::json; }\npub fn defs() {}\n",
                 ),
             ],
-            // #1795: the C3 carve-out proves the include itself; the document stays
-            // binding-open, so the kept literal is its first place.
-            "serde_json::json!",
+            "include!(\"defs.rs\")",
         ),
         // N22, keywords through captures, and the variants.
         (
@@ -3612,48 +3610,6 @@ fn an_unverified_out_dir_include_is_disclosed_whatever_wins() {
     );
 }
 
-/// #1795 P8: the C3 carve-out's premise. An item-level `include!` whose output would re-bind
-/// `include`, `concat` or `env` for that same include is rejected by stable rustc with E0659,
-/// so the include's own identity holds. If rustc ever accepts it, the carve-out must go.
-#[test]
-fn rustc_rejects_an_include_that_rebinds_itself() {
-    let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("out");
-    std::fs::create_dir(&out).unwrap();
-    std::fs::write(
-        out.join("piece.rs"),
-        "pub(crate) use crate::helper::relay as include;\n",
-    )
-    .unwrap();
-    let lib = dir.path().join("lib.rs");
-    std::fs::write(
-        &lib,
-        "mod helper { macro_rules! relay { ($($t:tt)*) => {}; } pub(crate) use relay; }\ninclude!(concat!(env!(\"OUT_DIR\"), \"/piece.rs\"));\n",
-    )
-    .unwrap();
-    let output = std::process::Command::new("rustc")
-        .args([
-            "--edition",
-            "2021",
-            "--crate-type",
-            "lib",
-            "--emit",
-            "metadata",
-            "-o",
-        ])
-        .arg(dir.path().join("lib.rmeta"))
-        .arg(&lib)
-        .env("OUT_DIR", &out)
-        .output()
-        .expect("rustc runs the C3 carve-out control");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !output.status.success(),
-        "rustc accepted the control: {stderr}"
-    );
-    assert!(stderr.contains("E0659"), "{stderr}");
-}
-
 /// #1795 P9: identifiers a macro builds are `macroText`: no text search finds them, and the
 /// answer is `textual` with the "Not seen" clause, never `complete`.
 #[test]
@@ -3677,6 +3633,24 @@ fn built_identifiers_are_not_promised() {
             "{page}"
         );
     }
+}
+
+/// #1795, Prime's #1810 control: a `${concat(…)}` in a document the parser recovered from
+/// builds the name no text search finds. The answer is never `complete`, and the document is
+/// `macroText` at the expression.
+#[test]
+fn a_recovered_documents_built_identifier_is_not_promised() {
+    let text =
+        "macro_rules! build { () => { crate::defs::${concat(open_, store)}() }; }\npub fn g() {}\n";
+    let fixture = textual_fixture(&[("src/g.rs", text)]);
+    let page = textual_page_at(&fixture, 0, 50);
+    let completeness = &page["data"]["completeness"];
+    assert_eq!(completeness["status"], "textual", "{page}");
+    assert_eq!(
+        completeness["causes"],
+        json!([{"cause":"macroText","count":1}]),
+        "{page}"
+    );
 }
 
 /// #1795 N1–N5: each blocking cause keeps the answer `partial`, at its place: a candidate row

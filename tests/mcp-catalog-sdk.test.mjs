@@ -415,8 +415,12 @@ test("call lists accept offset and validate slim compact rows and the page", () 
     // with no cursor; the page is a cursor only.
     const list = { scope: "nativeCalls", status: "partial", gapDocuments: 27 };
     assert.ok(item({ ...slim, list }), JSON.stringify(item.errors));
+    // #1795: only incoming calls may be `textual`.
+    const textual = { ...list, status: "textual" };
+    if (name === "trellis_incoming_calls") assert.ok(item({ ...slim, list: textual }), JSON.stringify(item.errors));
     for (const invalid of [{ ...list, nextOffset: 50 }, (({ scope, ...rest }) => rest)(list),
-      { ...list, scope: "calls" }, { ...list, status: "textual" }, (({ gapDocuments, ...rest }) => rest)(list)]) {
+      { ...list, scope: "calls" }, (({ gapDocuments, ...rest }) => rest)(list),
+      ...(name === "trellis_incoming_calls" ? [{ ...list, status: "textual-ish" }] : [textual])]) {
       assert.equal(item({ ...slim, list: invalid }), false, JSON.stringify(invalid));
     }
     const page = ajv.compile({ $defs: tool.outputSchema.$defs, ...data.properties.page });

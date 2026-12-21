@@ -339,7 +339,9 @@ Signal 6 is read across the whole revision.
      `concat` or `env` for that include is rejected with E0659. The build keeps the compiled
      control as a test (P8). Every other binding-open or poisoning trigger in the document
      still applies. If a later stable rustc accepts the control, the carve-out is dropped and
-     the shape is `include`;
+     the shape is `include`. **Not built (#1810 review):** E0659 does not rule out a
+     `macro_rules! include` bound beforehand from an uncaptured `#[macro_use]` module, so the
+     build keeps #1802's blocking and the item-level shape is `include`;
    - a literal that starts with `/` and whose segments are all plain names (no `.`, no `..`,
      no empty segment);
    - no escapes in the literal.

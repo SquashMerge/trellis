@@ -152,6 +152,11 @@ pub struct Textual {
     pub outside: u64,
     /// The documents the answer searches.
     pub searched: u64,
+    /// A candidate row, or a blocking sample, did not fit its byte cap: no later document's
+    /// row is tried, so each answer reads at most [`CANDIDATES`] + 1 candidate lines and
+    /// [`SAMPLES`] + 1 blocking ones.
+    pub candidates_full: bool,
+    pub blocking_full: bool,
 }
 
 impl Textual {
@@ -867,11 +872,6 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
         if qualifiers.is_empty() && identity.inert.contains(&(start + path[0].0)) {
             return Group::Inert;
         }
-        // #1795: the C3 carve-out proves the built-in `include!` in a document that is
-        // binding-open only because of its includes.
-        if qualifiers.is_empty() && *name == b"include" && identity.include_proved {
-            return Group::Include;
-        }
         if identity.poisoned {
             return Group::Untrusted;
         }
@@ -1103,16 +1103,24 @@ fn rust_regions(regions: Vec<(usize, Vec<u8>)>, path: &str, identity: &Identity)
         .into_iter()
         .map(|(start, bytes)| {
             let mut scan = rust_masks(&bytes, start, identity, !concat);
-            // #1795: `${concat(…)}` builds an identifier from tokens and literals.
-            if concat_expr(&scan.calls) {
-                scan.code_string = Some(0);
+            // #1795: a `${…}` metavariable expression (`${concat(…)}`) can build an
+            // identifier from tokens and literals.
+            if let Some(at) = metavariable_expr(&scan.calls) {
+                scan.code_string = min(scan.code_string, Some(at));
             }
             let includes = scan
                 .includes
                 .iter()
                 .map(|&(at, nested)| {
                     // #1795 (owner ruling 10): the one unverified build-output shape.
-                    if !nested && identity.include_proved && out_dir_include(&scan.calls, at) {
+                    // A direct include is the proved built-in; so must `concat!` and `env!`
+                    // be.
+                    if !nested
+                        && !identity.poisoned
+                        && !identity.untrusted.contains(b"concat".as_slice())
+                        && !identity.untrusted.contains(b"env".as_slice())
+                        && out_dir_include(&scan.calls, at)
+                    {
                         return (at, Include::OutDir);
                     }
                     // #1802: only a direct `include!` resolves from this document.
@@ -1169,12 +1177,6 @@ struct Identity {
     inert: BTreeSet<usize>,
     /// #1788 C4: the macros whose `macro_rules!` body holds a `mod` token, whatever the scope.
     module_macros: BTreeSet<Vec<u8>>,
-    /// #1795, the C3 carve-out: an unqualified `include!`, `concat!` and `env!` here are the
-    /// built-ins, though the document may be binding-open because of its own `include!`s. Its
-    /// rebindings prove them unproved, and so does any binding-open trigger other than an
-    /// `include!`: an include's expansion cannot re-resolve its own path or its eagerly
-    /// expanded arguments without rustc's E0659 ambiguity error.
-    include_proved: bool,
 }
 
 impl Identity {
@@ -1310,23 +1312,14 @@ impl Identity {
             poisoned,
             inert: BTreeSet::new(),
             module_macros,
-            include_proved: false,
         };
         let inert = macros.inert(&identity);
         // C3: `${concat}` and `concat_idents!` build identifiers, so bindings too.
         let concat = macro_call(&code, b"concat_idents").is_some() || concat_expr(&code);
-        let include_proved = !concat
-            && [b"include".as_slice(), b"concat", b"env"]
-                .iter()
-                .all(|name| !identity.untrusted.contains(*name))
-            && !macros.binding_open_but(&identity, &inert, true);
         if concat || macros.binding_open(&identity, &inert) {
-            let mut poisoned = Self::poisoned(identity.module_macros);
-            poisoned.include_proved = include_proved;
-            return poisoned;
+            return Self::poisoned(identity.module_macros);
         }
         identity.inert = inert;
-        identity.include_proved = include_proved;
         identity
     }
 
@@ -1349,7 +1342,6 @@ impl Identity {
             poisoned: true,
             inert: BTreeSet::new(),
             module_macros,
-            include_proved: false,
         }
     }
 
@@ -1691,6 +1683,22 @@ fn include_path(path: &str, literal: &[u8]) -> Option<(String, bool)> {
     (!parts.is_empty()).then(|| (parts.join("/"), parent))
 }
 
+/// The first `${…}` metavariable expression in `code`: `$`, then `{` after any whitespace.
+fn metavariable_expr(code: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    while let Some(offset) = code[at..].iter().position(|&byte| byte == b'$') {
+        let dollar = at + offset;
+        let next = code[dollar + 1..]
+            .iter()
+            .position(|byte| !byte.is_ascii_whitespace());
+        if next.is_some_and(|next| code[dollar + 1 + next] == b'{') {
+            return Some(dollar);
+        }
+        at = dollar + 1;
+    }
+    None
+}
+
 /// Whether `code` holds a `${concat` metavariable expression.
 fn concat_expr(code: &[u8]) -> bool {
     let before = |at: usize| {
@@ -1950,6 +1958,10 @@ pub(crate) struct DocumentRegions {
     /// #1802: the document renames the built-in `include` (or is an unread Rust document of the
     /// revision), so every probe matches here, whether or not its regions do.
     any_at: Option<usize>,
+    /// #1795: a Rust document unmeasured whole holds a `${…}` metavariable expression here, which
+    /// can build any identifier from tokens (`${concat(open_, store)}`): every name or reference
+    /// probe matches here, as `macroText`.
+    text_at: Option<usize>,
     /// Whether the answer searches this document: false for a revision-wide blocker it does
     /// not (#1795).
     searched: bool,
@@ -1985,24 +1997,41 @@ fn region_kind(bytes: &[u8]) -> &'static str {
     }
 }
 
-/// Every place in `text` where `name` could be spelled, as [`first_match`] matches it: each
-/// whole-identifier occurrence, and the first other spelling.
-fn name_places(text: &[u8], language: &str, name: &str) -> Vec<usize> {
+/// Every whole-identifier occurrence of `name` in `text`, as [`first_match`] matches one.
+fn exact_places<'t>(text: &'t [u8], name: &'t str) -> impl Iterator<Item = usize> + 't {
     let needle = name.as_bytes();
-    let mut places: Vec<usize> = if needle.is_empty() {
-        Vec::new()
-    } else {
-        occurrences(text, needle)
-            .filter(|&at| {
-                (at == 0 || !identifier_byte(text[at - 1]))
-                    && text
-                        .get(at + needle.len())
-                        .is_none_or(|&byte| !identifier_byte(byte))
-            })
-            .collect()
+    (!needle.is_empty())
+        .then(|| occurrences(text, needle))
+        .into_iter()
+        .flatten()
+        .filter(move |&at| {
+            (at == 0 || !identifier_byte(text[at - 1]))
+                && text
+                    .get(at + needle.len())
+                    .is_none_or(|&byte| !identifier_byte(byte))
+        })
+}
+
+/// The first offset in a kept literal's tokens `body` where it spells `name`, as written or,
+/// with escapes, decoded (at its start).
+fn literal_spelling(body: &[u8], language: &str, name: &str) -> Option<usize> {
+    let written = first_match(body, language, false, Probe::Name(name));
+    let decoded = match (
+        body.iter().position(|&byte| byte == b'"'),
+        body.iter().rposition(|&byte| byte == b'"'),
+    ) {
+        (Some(open), Some(close))
+            if open < close
+                && body[open..close].contains(&b'\\')
+                && unescape(&body[open + 1..close]).is_some_and(|(decoded, _)| {
+                    first_match(&decoded, language, false, Probe::Name(name)).is_some()
+                }) =>
+        {
+            Some(0)
+        }
+        _ => None,
     };
-    places.extend(other_spelling(text, language, name, false));
-    places
+    min(written, decoded)
 }
 
 /// Whether the word after `at` in `code` (comments blank) is `as`.
@@ -2245,6 +2274,12 @@ impl DocumentRegions {
     /// #1795: why this document could hold a call spelled `name`, as [`Self::first`] finds it
     /// could: `Some` exactly when `first(Probe::Name(name))` is.
     fn classify(&self, name: &str) -> Option<Class> {
+        self.classify_counted(name, &mut 0)
+    }
+
+    /// [`Self::classify`], adding to `steps` one per kept literal and per exact place it
+    /// visits: linear in the region, whatever the literals repeat.
+    fn classify_counted(&self, name: &str, steps: &mut usize) -> Option<Class> {
         if self.unread {
             return Some(Class {
                 cause: Cause::Unread,
@@ -2263,6 +2298,9 @@ impl DocumentRegions {
         if let Some(at) = self.any_at {
             note(Cause::Include, at, "document");
         }
+        if let Some(at) = self.text_at {
+            note(Cause::MacroText, at, "document");
+        }
         for region in &self.regions {
             let start = region.start;
             let Some(masks) = &region.masks else {
@@ -2274,32 +2312,28 @@ impl DocumentRegions {
                 continue;
             };
             let kind = region_kind(&region.bytes);
-            // A literal with escapes is also judged by its decoded value.
+            // One pass over the kept literals, and one over the code without them: each
+            // spelling in code is `name` (or `alias`) whatever a literal spells before it.
+            let mut code = masks.calls.clone();
             for &(from, to) in &masks.kept {
+                *steps += 1;
                 let body = &masks.calls[from..to];
-                let (Some(open), Some(close)) = (
-                    body.iter().position(|&byte| byte == b'"'),
-                    body.iter().rposition(|&byte| byte == b'"'),
-                ) else {
-                    continue;
-                };
-                if open < close
-                    && body[open..close].contains(&b'\\')
-                    && let Some((decoded, _)) = unescape(&body[open + 1..close])
-                    && !name_places(&decoded, &self.language, name).is_empty()
-                {
-                    note(Cause::Literal, start + from, kind);
+                if let Some(at) = literal_spelling(body, &self.language, name) {
+                    note(Cause::Literal, start + from + at, kind);
                 }
+                code[from..to].fill(b' ');
             }
-            for at in name_places(&masks.calls, &self.language, name) {
-                let cause = if masks.kept.iter().any(|&(from, to)| from <= at && at < to) {
-                    Cause::Literal
-                } else if followed_by_as(&masks.calls, at + name.len()) {
+            for at in exact_places(&code, name) {
+                *steps += 1;
+                let cause = if followed_by_as(&code, at + name.len()) {
                     Cause::Alias
                 } else {
                     Cause::Name
                 };
                 note(cause, start + at, kind);
+            }
+            if let Some(at) = other_spelling(&code, &self.language, name, false) {
+                note(Cause::Name, start + at, kind);
             }
             for (at, include) in &masks.includes {
                 let at = start + at;
@@ -2421,7 +2455,7 @@ impl DocumentRegions {
             min(found, code)
         });
         // A place that holds any name counts for a probe only inside the probe's range.
-        let any = self.any_at.filter(|&at| match probe {
+        let any = min(self.any_at, self.text_at).filter(|&at| match probe {
             Probe::CallWithin(from, to) | Probe::Within(from, to) => from <= at && at < to,
             Probe::Name(_) | Probe::Reference(_) => true,
             // Find reads no include (#1738), and its probe is unchanged.
@@ -2638,7 +2672,7 @@ fn read_region_bytes<'b>(
         SelectedIntegrity("store_unavailable: unmeasured source length".into())
     );
     let rust_opaque = key.language == "rust" && recorded;
-    let (regions, any_at) = if rust_opaque {
+    let (regions, (any_at, text_at)) = if rust_opaque {
         // The whole text says which macro names the document defines or imports.
         let mut document = vec![0; length];
         handle.read_at_exact(&mut document, 0)?;
@@ -2680,7 +2714,7 @@ fn read_region_bytes<'b>(
                 masks.includes[index].1 = include;
             }
         }
-        (regions, None)
+        (regions, (None, None))
     } else {
         let regions = ranges
             .into_iter()
@@ -2698,19 +2732,12 @@ fn read_region_bytes<'b>(
         // module, a failed tuple) is matched by name over its raw text, which sees no
         // include-capable construct. Its tokens are scanned for them too, so one there holds any
         // name: a kept literal, an `include!`, a `mod` in a macro, or any #1802 signal.
-        let signal = (key.language == "rust")
+        let places = (key.language == "rust")
             .then(|| regions.iter().find(|region| region.start == 0))
             .flatten()
             .filter(|region| region.bytes.len() == length)
-            .and_then(|region| {
-                let identity = Identity::of(&region.bytes);
-                let scan = rust_masks(&region.bytes, 0, &identity, true);
-                min(
-                    min(scan.code_string, scan.signal),
-                    scan.includes.iter().map(|&(at, _)| at).min(),
-                )
-            });
-        (regions, signal)
+            .map_or((None, None), |region| whole_rust_places(&region.bytes));
+        (regions, places)
     };
     Ok(DocumentRegions {
         vid,
@@ -2720,8 +2747,22 @@ fn read_region_bytes<'b>(
         rust_opaque,
         regions,
         any_at,
+        text_at,
         searched: true,
     })
+}
+
+/// #1802, #1795: where a Rust document unmeasured whole could hold any name, by a scan of its
+/// tokens: the first include-capable construct (a kept literal, an `include!`, a `mod` in a
+/// macro, or any #1802 signal), then the first `${…}` metavariable expression (`macroText`).
+fn whole_rust_places(text: &[u8]) -> (Option<usize>, Option<usize>) {
+    let identity = Identity::of(text);
+    let scan = rust_masks(text, 0, &identity, true);
+    let any = min(
+        min(scan.code_string, scan.signal),
+        scan.includes.iter().map(|&(at, _)| at).min(),
+    );
+    (any, metavariable_expr(&scan.calls))
 }
 
 /// #1802: a selected Rust document of the revision that could hand any name to a name or
@@ -2878,6 +2919,7 @@ impl Blocker {
             rust_opaque: false,
             regions: Vec::new(),
             any_at: Some(self.at),
+            text_at: None,
             searched: false,
         }
     }
@@ -2936,12 +2978,22 @@ impl EvidenceResponse {
             .as_mut()
             .expect("a classified scope keeps a textual summary");
         let mut cause = class.cause;
+        // The cause's line, read at most once.
+        let mut at_line = None;
+        let cause_line = |at_line: &mut Option<u64>| -> Result<u64> {
+            if let Some(line) = *at_line {
+                return Ok(line);
+            }
+            let found = line(class.at)?;
+            *at_line = Some(found);
+            Ok(found)
+        };
         if matches!(cause, Cause::Name | Cause::Alias | Cause::Literal) {
             let mut fitted = false;
-            if textual.candidates.len() < CANDIDATES {
+            if !textual.candidates_full && textual.candidates.len() < CANDIDATES {
                 let row = Candidate {
                     path: document.path.clone(),
-                    line: line(class.at)?,
+                    line: cause_line(&mut at_line)?,
                     cause: cause.code(),
                     region: class.region,
                 };
@@ -2953,6 +3005,8 @@ impl EvidenceResponse {
                 if list_bytes(sizes) <= CANDIDATE_BYTES {
                     textual.candidates.push(row);
                     fitted = true;
+                } else {
+                    textual.candidates_full = true;
                 }
             }
             if !fitted && cause == Cause::Literal {
@@ -2963,10 +3017,10 @@ impl EvidenceResponse {
             if !document.searched {
                 textual.outside += 1;
             }
-            if textual.blocking.len() < SAMPLES {
+            if !textual.blocking_full && textual.blocking.len() < SAMPLES {
                 let gap = TextualGap {
                     path: document.path.clone(),
-                    line: line(class.at)?,
+                    line: cause_line(&mut at_line)?,
                     cause: cause.code(),
                 };
                 let sizes = textual
@@ -2976,6 +3030,8 @@ impl EvidenceResponse {
                     .chain([encoded(&gap.value())]);
                 if list_bytes(sizes) <= GAP_SAMPLE_BYTES {
                     textual.blocking.push(gap);
+                } else {
+                    textual.blocking_full = true;
                 }
             }
         }
@@ -3815,6 +3871,7 @@ mod tests {
                 ),
             ),
             any_at: None,
+            text_at: None,
             searched: true,
         }
     }
@@ -3870,11 +3927,12 @@ mod tests {
             ),
             ("let _ = assert_eq!(1, 1);".into(), None, false),
             (shape.into(), Some(UnverifiedInclude), true),
-            // The C3 carve-out: an item-level include does not count against itself.
+            // #1788 C3: an item-level include could bind in its own document, so it is not
+            // the proved built-in there.
             (
                 r#"include!(concat!(env!("OUT_DIR"), "/piece.inc"));"#.into(),
-                Some(UnverifiedInclude),
-                true,
+                Some(Include),
+                false,
             ),
             // Mixed: a literal wins the histogram, and the include is still disclosed.
             (
@@ -3944,10 +4002,94 @@ mod tests {
                 masks: None,
             }],
             any_at: None,
+            text_at: None,
             searched: true,
         };
         let class = whole.classify("open_store").unwrap();
         assert_eq!((class.cause, class.region), (Name, "document"));
+    }
+
+    /// #1795, Prime's #1810 control: a `${concat(…)}` in a document the pinned grammar recovers
+    /// from (so unmeasured whole) builds a name no text search finds. The classifier, the name
+    /// probe and the reference probe all count it, as `macroText`.
+    #[test]
+    fn a_recovered_documents_metavariable_expression_holds_any_name() {
+        let text = "macro_rules! build { () => { crate::defs::${concat(open_, store)}() }; }\n";
+        let mut parser = crate::measured_parse::parser();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        assert!(parser.parse(text, None).unwrap().root_node().has_error());
+        let (any_at, text_at) = whole_rust_places(text.as_bytes());
+        assert_eq!((any_at, text_at), (None, at(text, "${")));
+        let whole = DocumentRegions {
+            vid: 0,
+            unread: false,
+            path: "src/a.rs".into(),
+            language: "rust".into(),
+            rust_opaque: false,
+            regions: vec![Region {
+                start: 0,
+                bytes: text.as_bytes().to_vec(),
+                masks: None,
+            }],
+            any_at,
+            text_at,
+            searched: true,
+        };
+        let class = whole.classify("open_store").unwrap();
+        assert_eq!((class.cause, class.region), (Cause::MacroText, "document"));
+        assert_eq!(whole.first(Probe::Name("open_store")), text_at);
+        assert_eq!(whole.first(Probe::Reference("open_store")), text_at);
+        // A recorded region holding the same expression is `macroText` at it too.
+        let region = opaque(text);
+        assert_eq!(
+            region
+                .classify("open_store")
+                .map(|class| (class.cause, class.at)),
+            Some((Cause::MacroText, text.find("${").unwrap()))
+        );
+    }
+
+    /// #1795, Prime's #1810 control: a spelling of the name in code is `name`, though a kept
+    /// literal spells it earlier, as written or in another spelling (a Kelvin sign for `K`).
+    #[test]
+    fn a_code_spelling_wins_over_an_earlier_literal() {
+        for text in [
+            "let _ = relay!(\"\u{212A}elvin\", \u{212A}elvin());",
+            "let _ = relay!(\"Kelvin\", \u{212A}elvin());",
+            "let _ = relay!(\"\u{212A}elvin\", Kelvin());",
+            "let _ = relay!(\"Kelvin\", Kelvin());",
+        ] {
+            let class = opaque(text).classify("Kelvin").unwrap();
+            assert_eq!(class.cause, Cause::Name, "{text}");
+            assert!(class.at > text.find('"').unwrap() + 1, "{text}");
+        }
+        // The literal alone is `literal`.
+        assert_eq!(
+            opaque("let _ = relay!(\"\u{212A}elvin\");")
+                .classify("Kelvin")
+                .map(|class| class.cause),
+            Some(Cause::Literal)
+        );
+    }
+
+    /// #1795: classifying a region is linear in its kept literals and name places, however
+    /// many literals spell the name (Prime measured the earlier walk as quadratic).
+    #[test]
+    fn classification_is_linear_in_repeated_literals() {
+        for count in [2_000, 8_000] {
+            let text = format!(
+                "let _ = relay!({}open_store);",
+                "\"open_store\", ".repeat(count)
+            );
+            let document = opaque(&text);
+            let mut steps = 0;
+            let class = document.classify_counted("open_store", &mut steps).unwrap();
+            assert_eq!(class.cause, Cause::Name);
+            // One step per kept literal, and one for the code place.
+            assert_eq!(steps, count + 1);
+        }
     }
 
     /// #1795: the region a candidate is reported in, from the gap's leading tokens.
@@ -4682,6 +4824,7 @@ mod tests {
                 &Identity::of(document.as_bytes()),
             ),
             any_at: None,
+            text_at: None,
             searched: true,
         };
         let literal = Some(start + gap.find('"').unwrap());
@@ -4705,11 +4848,15 @@ mod tests {
             "json!(concat_idents!(a, b))",
         ] {
             let document = regions(&[(0, definition), (200, invocation)]);
-            // #1795: the identifier-building region itself also holds any name, from its start
-            // (`macroText`), so it is the first place; the invocation's literal is kept too.
+            // #1795: the identifier-building region itself also holds any name, at its
+            // builder (`macroText`), so it is the first place; the invocation's literal is kept
+            // too.
+            let builder = ["concat_idents", "${", "$ {"]
+                .iter()
+                .find_map(|builder| definition.find(builder));
             assert_eq!(
                 document.first(Probe::Name("target")),
-                Some(definition.find("concat_idents").unwrap_or(0)),
+                builder,
                 "{definition}"
             );
             assert_eq!(
