@@ -653,6 +653,7 @@ these must hold:
 7. **Nothing blocks the region.** No located skip intersects G, and no unlocated skip blocks
    the document.
 8. **The references are covered too.** Phase 1's reference credit holds for the same region.
+   *Amended by [#1793: Rust gaps earn no reference credit, so no Rust call gap passes C5 until R1](../amendments/mcp-readonly-pilot-contract/1793-no-rust-gap-reference-credit.md).*
 
 **What credit does.**
 - **Zero calls can earn it.** A positively proved region with zero calls earns credit.
