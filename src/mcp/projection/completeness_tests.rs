@@ -3036,16 +3036,27 @@ fn a_direct_leading_parent_include_is_followed_to_a_searched_document() {
 /// so it cannot mask a miss in the definition.
 #[test]
 fn a_metavariable_forwarder_is_a_gap_in_its_own_document() {
-    for (name, body) in [
+    for (case, prefix) in [
         ("m", "$m!(stringify!(piece))"),
         ("m", "$ /* comment */ m!(stringify!(piece))"),
         ("m", "$ /* a /* nested */ b */ m ! (stringify!(piece))"),
         ("m", "$ // comment\n    m!(stringify!(piece))"),
         ("if", "$if ! (stringify!(piece))"),
         ("match", "$match!(stringify!(piece))"),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|case| {
+        // Prime at `5a3c197a`: an ASCII or Unicode lifetime earlier in the document.
+        [
+            "",
+            "pub fn helper2<'a>(_: &'a ()) {}\n",
+            "pub fn helper2<'\u{3b1}>(_: &'\u{3b1} ()) {}\n",
+        ]
+        .map(move |prefix| (case, prefix))
+    }) {
+        let (name, body) = case;
         let macros = format!(
-            "macro_rules! invoke {{ (${name}:ident) => {{\n    {body}\n}}; }}\npub fn helper() {{}}\n"
+            "{prefix}macro_rules! invoke {{ (${name}:ident) => {{\n    {body}\n}}; }}\npub fn helper() {{}}\n"
         );
         let fixture = PublishedFixture::new(
             &[

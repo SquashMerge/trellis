@@ -439,6 +439,8 @@ struct Lexer<'t> {
     text: &'t [u8],
     at: usize,
     uncertain: bool,
+    /// Where the tokenizer stopped unsure, when it did (#1802).
+    stopped: Option<usize>,
 }
 
 impl<'t> Lexer<'t> {
@@ -447,11 +449,13 @@ impl<'t> Lexer<'t> {
             text,
             at: 0,
             uncertain: false,
+            stopped: None,
         }
     }
 
     fn stop(&mut self) -> Option<(usize, usize, Lexeme)> {
         self.uncertain = true;
+        self.stopped = Some(self.at);
         self.at = self.text.len();
         None
     }
@@ -734,7 +738,8 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
     // metavariable (`$m`).
     let mut dollar = false;
     let mut metavariable = false;
-    for (at, end, lexeme) in Lexer::new(text) {
+    let mut lexer = Lexer::new(text);
+    for (at, end, lexeme) in lexer.by_ref() {
         // A comment between `$` and its name keeps the `$` pending (`$ /* … */ m!`).
         let after_dollar = if lexeme == Lexeme::Comment {
             dollar
@@ -873,6 +878,12 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
                 }
             }
         }
+    }
+    // #1802: past a token boundary the scan cannot read, a name or reference probe cannot see
+    // what the rest holds (an include-capable construct included), so the region holds any
+    // name from there. Its text also stays code, so a call probe still matches by its `(`.
+    if let Some(at) = lexer.stopped {
+        scan.code_string = min(scan.code_string, Some(at));
     }
     blank_rust_spaces(&mut scan.calls);
     blank_rust_spaces(&mut scan.references);
@@ -1474,12 +1485,12 @@ fn string_end(text: &[u8], open: usize) -> Option<usize> {
 enum Quote {
     /// A character or byte literal, ending at this offset past its closing quote.
     Char(usize),
-    /// A lifetime or label: `'` and an ASCII identifier with no closing quote.
+    /// A lifetime or label: `'` and an identifier with no closing quote.
     Lifetime,
 }
 
 /// What the `'` at `at` starts, or `None` when it is neither a well-formed character literal
-/// nor an ASCII lifetime.
+/// nor a lifetime.
 fn char_end(text: &[u8], at: usize) -> Option<Quote> {
     let closed = |end: usize| (text.get(end) == Some(&b'\'')).then_some(Quote::Char(end + 1));
     let first = *text.get(at + 1)?;
@@ -1512,7 +1523,13 @@ fn char_end(text: &[u8], at: usize) -> Option<Quote> {
     if let Some(quote) = closed(at + 1 + width) {
         return Some(quote);
     }
-    (first.is_ascii_alphabetic() || first == b'_').then_some(Quote::Lifetime)
+    // #1802: a lifetime or label starts with an identifier character, Unicode ones included
+    // (`'α`), as rustc reads it (XID_Start or `_`).
+    let start = text
+        .get(at + 1..at + 1 + width)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|text| text.chars().next())?;
+    (start == '_' || unicode_ident::is_xid_start(start)).then_some(Quote::Lifetime)
 }
 
 /// Restore into a string literal's blanked text the inside of each `{…}` placeholder of its
@@ -3260,6 +3277,24 @@ mod tests {
                 "{definition}"
             );
         }
+        // Prime at `5a3c197a`: a Unicode lifetime before the forwarder is a lifetime, so the
+        // scan reads on to the forwarder, as it does after an ASCII one.
+        for lifetime in ["a", "\u{3b1}"] {
+            let text = format!(
+                "pub fn helper<'{lifetime}>(_: &'{lifetime} ()) {{}}\nmacro_rules! i {{ ($m:ident) => {{ $ /* c */ m!(stringify!(piece)) }}; }}"
+            );
+            assert_eq!(
+                opaque(&text).first(Probe::Name("open_store")),
+                at(&text, "m!("),
+                "{text}"
+            );
+        }
+        // Past a token boundary the scan cannot read, the region holds any name.
+        let text = "let _ = relay!(1); x\"y\"; let _ = 2;";
+        assert_eq!(
+            opaque(text).first(Probe::Name("open_store")),
+            at(text, "x\"")
+        );
         // A bare keyword before `!` stays the operator, and a comment alone keeps no `$`.
         for text in [
             "let _ = vec![if !x { 1 } else { 2 }];",
