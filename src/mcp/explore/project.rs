@@ -4,7 +4,7 @@ use crate::mcp::{architecture, projection, tools, wire};
 use crate::store::mcp_read::{
     McpDeclarationWithLines, McpNativeIncoming, McpOutgoingWithLines, McpReferenceRelation,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -134,10 +134,10 @@ impl Rows {
             Self::Source(source) => source.as_ref().map_or(0, |source| source.total_lines()),
             Self::Incoming {
                 facts, references, ..
-            } => facts.relation.calls.len() + reference_rows(references).len(),
+            } => facts.relation.calls.len() + reference_total(references),
             Self::Outgoing {
                 facts, references, ..
-            } => facts.calls.len() + reference_rows(references).len(),
+            } => facts.calls.len() + reference_total(references),
         }
     }
 }
@@ -217,10 +217,9 @@ fn native_meta(data: &Value, incoming: bool) -> Value {
         "outgoing":if incoming {Value::Null}else{direction}})
 }
 
-fn reference_rows(
-    relation: &McpReferenceRelation,
-) -> &[crate::store::mcp_read::McpProducerReference] {
-    relation.groups.first().map_or(&[], Vec::as_slice)
+/// #1690: the section's whole reference segment, counted on every read.
+fn reference_total(relation: &McpReferenceRelation) -> usize {
+    relation.totals.first().copied().unwrap_or(0)
 }
 
 fn native_window(range: &std::ops::Range<usize>, calls: usize) -> std::ops::Range<usize> {
@@ -234,9 +233,25 @@ fn append_references(
     calls: usize,
     references: &McpReferenceRelation,
 ) -> Result<()> {
-    let requested = range.start.saturating_sub(calls)..range.end.saturating_sub(calls);
+    // #1690: the read holds only the page's window of the segment, from `offset`.
+    let window = references.groups.first().map_or(&[][..], Vec::as_slice);
+    let requested = range
+        .start
+        .saturating_sub(calls)
+        .saturating_sub(references.offset)
+        ..range
+            .end
+            .saturating_sub(calls)
+            .saturating_sub(references.offset);
+    let listed = if requested.is_empty() {
+        &[][..]
+    } else {
+        window
+            .get(requested)
+            .context("store_unavailable: reference rows outside the read window")?
+    };
     let mut page = projection::ReferencePage::default();
-    for reference in &reference_rows(references)[requested] {
+    for reference in listed {
         page.push(reference, None).map_err(anyhow::Error::msg)?;
     }
     rows.extend(page.items.into_iter().map(|row| tagged("references", row)));
@@ -507,8 +522,15 @@ impl Section {
         if self.compact {
             super::compact::page(&mut rows, &mut meta)?;
         }
-        Ok(json!({"aspect":self.aspect,"rows":rows,"meta":meta,
-            "page":{"offset":range.start,"nextOffset":next,"total":self.total()}}))
+        let mut page = json!({"offset":range.start,"nextOffset":next,"total":self.total()});
+        // #1740: a page of a native call relation repeats its completeness, for projections
+        // that keep `page` and drop `meta`. Structural endpoint callers have none to repeat.
+        if let Some(summary) = ["incoming", "outgoing"].iter().find_map(|direction| {
+            projection::completeness::page_summary(&meta["native"][*direction]["completeness"])
+        }) {
+            page["completeness"] = summary;
+        }
+        Ok(json!({"aspect":self.aspect,"rows":rows,"meta":meta,"page":page}))
     }
 
     fn allows(&self, count: usize) -> bool {
@@ -942,10 +964,7 @@ mod tests {
                 rows: Rows::Outgoing {
                     facts: Box::new(facts.clone()),
                     semantic,
-                    references: McpReferenceRelation {
-                        groups: relation.groups.clone(),
-                        unmeasured: relation.unmeasured.clone(),
-                    },
+                    references: relation.clone(),
                 },
                 meta: meta(),
                 compact,
@@ -1049,10 +1068,7 @@ mod tests {
                 rows: Rows::Outgoing {
                     facts: Box::new(facts.clone()),
                     semantic,
-                    references: McpReferenceRelation {
-                        groups: references.groups.clone(),
-                        unmeasured: references.unmeasured.clone(),
-                    },
+                    references: references.clone(),
                 },
                 meta: meta(),
                 compact,
@@ -1084,6 +1100,7 @@ mod tests {
                 second.provenance.id.push_str("-second");
                 second.fact.provenance_id.push_str("-second");
                 references.groups[0].push(second);
+                references.totals[0] += 1;
             }
             references.groups[0][0]
                 .provenance
@@ -1226,6 +1243,8 @@ mod tests {
                 keys: BTreeMap::new(),
                 references: McpReferenceRelation {
                     groups: Vec::new(),
+                    totals: Vec::new(),
+                    offset: 0,
                     unmeasured: Default::default(),
                 },
             },
@@ -1297,6 +1316,8 @@ mod tests {
                     keys: BTreeMap::new(),
                     references: McpReferenceRelation {
                         groups: Vec::new(),
+                        totals: Vec::new(),
+                        offset: 0,
                         unmeasured: Default::default(),
                     },
                 },

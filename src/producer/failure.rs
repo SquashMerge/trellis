@@ -1,5 +1,6 @@
 //! Why a run failed, in a few bounded lines (#967, owner ruling 2026-11-12): the exit, the peak
-//! resident set, the last stderr lines and, where recognizable, a typed reason. It is derived
+//! resident set, the last stderr lines, the last stdout lines (#1755) and, where recognizable,
+//! a typed reason. It is derived
 //! from the run's diagnostics and stored with the record. It reads data only and reaches no
 //! producer module that executes.
 
@@ -11,7 +12,7 @@ pub const NODE_HEAP_EXHAUSTED: &str = "node_heap_exhausted";
 /// The reason for a build in the checkout (#1528) that another build of the same checkout held
 /// the build tool's locks against: Gradle waits for the project's `.gradle/` caches, then fails.
 pub const BUILD_TOOL_BUSY: &str = "build_tool_busy";
-/// At most this many stderr lines are kept.
+/// At most this many stderr lines, and as many stdout lines, are kept.
 pub const MAX_LINES: usize = 10;
 /// Each kept line is cut to at most this many bytes, on a character boundary.
 pub const MAX_LINE_BYTES: usize = 512;
@@ -71,7 +72,7 @@ fn cut(line: &str) -> String {
     line[..end].to_owned()
 }
 
-/// The last `MAX_LINES` non-empty lines of a stderr tail, each cut to `MAX_LINE_BYTES`.
+/// The last `MAX_LINES` non-empty lines of a stream tail, each cut to `MAX_LINE_BYTES`.
 pub fn last_lines(tail: &str) -> Vec<String> {
     let lines: Vec<&str> = tail
         .lines()
@@ -126,6 +127,7 @@ pub fn summarize(
         exit: exit_text(diagnostics),
         peak_rss_bytes: diagnostics.peak_rss_bytes,
         stderr_lines: kept.iter().map(|line| cut(line)).collect(),
+        stdout_lines: last_lines(&diagnostics.stdout_tail),
     })
 }
 

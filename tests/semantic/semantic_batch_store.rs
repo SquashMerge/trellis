@@ -11168,6 +11168,7 @@ fn generated_delta_resettles_an_inherited_gap_with_no_selected_reference_evidenc
                         snapshot: false,
                         delta,
                         nested: None,
+                        expansions: None,
                     },
                 )
             })
@@ -11265,6 +11266,7 @@ fn generated_delta_resettles_an_inherited_gap_with_no_selected_reference_evidenc
                 base_source_revision,
             },
             reemitted: ["src/unrelated.rs".to_owned()].into(),
+            base_expansions: false,
         }),
     );
     testing::set_delta_scan_allowance(Some(0));

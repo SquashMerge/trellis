@@ -70,6 +70,9 @@ pub struct Sites<'a> {
     pub offset: usize,
     /// #1701: a call graph's named unproven sites and unexpanded nodes; `None` elsewhere.
     pub graph: Option<GraphDetail>,
+    /// #1690: a `segment:"producer"` page, which lists no native call: its counts never
+    /// prove the native relation.
+    pub producer_only: bool,
 }
 
 /// How many unproven groups and unexpanded nodes a call graph's completeness names.
@@ -119,6 +122,7 @@ const CALLEE_LIMITS: [&str; 3] = ["dynamicDispatch", "implicitCalls", "procMacro
 impl Sites<'_> {
     pub fn complete(&self) -> bool {
         self.more == More::None
+            && !self.producer_only
             && self.offset == 0
             && self.unproven == 0
             && self.unmeasured.documents == 0
@@ -152,6 +156,9 @@ impl Sites<'_> {
                 ),
             });
         } else {
+            if self.producer_only {
+                clauses.push("native calls are not listed with segment \"producer\"".into());
+            }
             if self.unproven > 0 {
                 clauses.push(format!(
                     "{} unproven {}",
@@ -245,6 +252,32 @@ impl Sites<'_> {
     pub fn warning(&self) -> Option<Value> {
         unmeasured_warning(self.unmeasured, "a site of this answer")
     }
+}
+
+/// #1740: the fields of an answer's `completeness` that its `page` repeats.
+pub const PAGE_FIELDS: [&str; 5] = [
+    "status",
+    "truncated",
+    "boundSites",
+    "unprovenSites",
+    "gapDocuments",
+];
+
+/// #1740: the compact copy of an answer's `completeness` that its `page` carries, so that a
+/// code-mode projection keeping `page` keeps it: the status, the cut and the counts, without
+/// the gaps, limits or note. `gapDocuments > 0` is exactly when `coverageIncomplete` is warned.
+/// `None` when the answer has no completeness.
+pub fn page_summary(completeness: &Value) -> Option<Value> {
+    let completeness = completeness.as_object()?;
+    Some(Value::Object(
+        PAGE_FIELDS
+            .iter()
+            .filter_map(|field| {
+                let value = completeness.get(*field)?;
+                Some(((*field).to_owned(), value.clone()))
+            })
+            .collect(),
+    ))
 }
 
 /// `coverageIncomplete`, scoped to the documents whose unmeasured source could hold `what`.

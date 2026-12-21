@@ -865,3 +865,278 @@ fn install_scip_java_creates_the_local_bin_it_names() {
         "{hint}"
     );
 }
+
+/// A fake `bash` that reports `version` as `bash --version` does.
+fn fake_bash(dir: &Path, version: &str) {
+    write_exe(
+        &dir.join("bash"),
+        format!("#!/bin/sh\necho 'GNU bash, version {version}(1)-release (fake)'\n").as_bytes(),
+    );
+}
+
+fn build_warning(host: &Host) -> Value {
+    entry(&host.doctor(), "scip-java")["buildWarning"].clone()
+}
+
+/// #1755: a Maven checkout whose trusted scip-java build would run the javac wrapper under a
+/// bash older than 4 gets `scip_java_bash_unsupported`, naming upstream #987 and the
+/// `.mvn/maven.config` workaround, in the JSON and the text report. The bash is the first on
+/// the run's child `PATH`: here the declared `mvn`'s directory, as the checkout has no `mvnw`.
+#[test]
+fn maven_on_bash_3_warns_with_the_workaround() {
+    let host = Host::new(&["pom.xml", "src/main/java/A.java"]);
+    host.jdk();
+    write_exe(&host.bin().join("mvn"), b"#!/bin/sh\n");
+    fake_bash(&host.bin(), "3.2.57");
+    let warning = build_warning(&host);
+    assert_eq!(warning["code"], "scip_java_bash_unsupported", "{warning}");
+    let message = warning["message"].as_str().unwrap();
+    for part in [
+        host.bin().join("bash").display().to_string().as_str(),
+        "(bash 3)",
+        "LAUNCHER_ARGS[@]: unbound variable",
+        "scip-code/scip-java#987",
+        "-Dmaven.compiler.maxmem=1024m",
+        ".mvn/maven.config",
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    let output = host.cli(&["producer", "doctor"]);
+    assert!(
+        text(&output.stdout).contains("  warning: scip_java_bash_unsupported: "),
+        "{}",
+        text(&output.stdout)
+    );
+}
+
+/// #1755: no warning once `.mvn/maven.config` sets the compiler's `maxmem` or `meminitial` to a
+/// value in megabytes, or when the run's bash is 4 or newer.
+#[test]
+fn maven_warning_is_suppressed_by_the_workaround_or_a_newer_bash() {
+    let host = Host::new(&["pom.xml", "src/main/java/A.java"]);
+    host.jdk();
+    write_exe(&host.bin().join("mvn"), b"#!/bin/sh\n");
+    fake_bash(&host.bin(), "3.2.57");
+    assert_eq!(build_warning(&host)["code"], "scip_java_bash_unsupported");
+    let config = host.checkout().join(".mvn/maven.config");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    for option in [
+        "-Dmaven.compiler.maxmem=1024m\n",
+        "-T\n1C\n-Dmaven.compiler.meminitial=64m\n",
+    ] {
+        fs::write(&config, option).unwrap();
+        assert_eq!(build_warning(&host), Value::Null, "{option}");
+    }
+    // A commented-out key, an unrelated property that mentions one, or a value the compiler
+    // plugin ignores (a bare key's `true`, `1g`) configures nothing.
+    for option in [
+        "-T 1C\n",
+        "# -Dmaven.compiler.maxmem=1024m\n",
+        "-Dfoo=meminitial -Dbar=maven.compiler.maxmem\n",
+        "-Dmaven.compiler.maxmem=\n",
+        "-Dexample=some text -Dmaven.compiler.maxmem=1024m\n",
+        "-Dmaven.compiler.maxmem=1024m\n-Dmaven.compiler.maxmem=\n",
+        "-Dmaven.compiler.maxmem\n",
+        "-Dmaven.compiler.maxmem=1g\n",
+    ] {
+        fs::write(&config, option).unwrap();
+        assert_eq!(
+            build_warning(&host)["code"],
+            "scip_java_bash_unsupported",
+            "{option}"
+        );
+    }
+    fs::write(&config, "-T 1C\n-D maven.compiler.maxmem=1024m\n").unwrap();
+    assert_eq!(build_warning(&host), Value::Null);
+    fs::write(&config, "-T 1C\n").unwrap();
+    fake_bash(&host.bin(), "5.2.37");
+    assert_eq!(build_warning(&host), Value::Null);
+}
+
+/// #1755: a Gradle checkout runs no javac wrapper script, so it gets no warning on bash 3.
+#[test]
+fn gradle_gets_no_bash_warning() {
+    let host = Host::new(&["build.gradle", "src/main/java/A.java"]);
+    host.jdk();
+    write_exe(&host.bin().join("gradle"), b"#!/bin/sh\n");
+    write_exe(&host.bin().join("mvn"), b"#!/bin/sh\n");
+    fake_bash(&host.bin(), "3.2.57");
+    assert_eq!(build_warning(&host), Value::Null);
+}
+
+/// #1755: Maven 3.9 reads `.mvn/maven.config` one argument per line, skipping blank and `#`
+/// lines, and the last definition of a key wins. Only an effective `maxmem` or `meminitial`
+/// that maven-compiler-plugin 3.13.0 accepts counts: digits, optionally followed by `m` or `M`.
+/// Prime2's Maven 3.9.12 cases: a property value holding the text `-Dmaven.compiler.maxmem=...`
+/// defines only its own key; a later empty definition leaves the effective value empty; and
+/// the plugin ignores `1g` and a bare key's `true`, so javac still gets no `-J` option.
+#[test]
+fn maven_config_workaround_needs_a_defined_compiler_memory_key() {
+    for (config, set) in [
+        ("-Dmaven.compiler.maxmem=1024m", true),
+        ("-Dmaven.compiler.maxmem=2048M", true),
+        ("-Dmaven.compiler.maxmem=1024", true),
+        ("-T\n1C\n  -Dmaven.compiler.meminitial=64m  ", true),
+        ("-D maven.compiler.maxmem=1024m", true),
+        ("-D\nmaven.compiler.maxmem=1024m", true),
+        ("--define\nmaven.compiler.meminitial=64m", true),
+        ("--define=maven.compiler.maxmem=2048m", true),
+        (
+            "-Dmaven.compiler.maxmem=\n-Dmaven.compiler.maxmem=1024m",
+            true,
+        ),
+        (
+            "-Dmaven.compiler.maxmem=1g\n-Dmaven.compiler.meminitial=64m",
+            true,
+        ),
+        ("", false),
+        ("# -Dmaven.compiler.maxmem=1024m", false),
+        ("  # -Dmaven.compiler.meminitial=64m", false),
+        ("-Dfoo=meminitial", false),
+        ("-Dfoo=maven.compiler.maxmem", false),
+        ("-Dexample=some text -Dmaven.compiler.maxmem=1024m", false),
+        (
+            "-Dmaven.compiler.maxmem=1024m\n-Dmaven.compiler.maxmem=",
+            false,
+        ),
+        ("-Dmaven.compiler.maxmem=", false),
+        // Maven defines a bare key as `true`, which the plugin ignores, as it does `1g`.
+        ("-Dmaven.compiler.maxmem", false),
+        ("-Dmaven.compiler.maxmem=true", false),
+        ("-Dmaven.compiler.maxmem=1g", false),
+        ("-Dmaven.compiler.meminitial=2G", false),
+        ("-Dmaven.compiler.maxmem=1024k", false),
+        // A suffix without digits: javac rejects `-J-Xmxm`.
+        ("-Dmaven.compiler.maxmem=m", false),
+        ("-Dmaven.compiler.meminitial=M", false),
+        ("-Dmaven.compiler.maxmem=mm", false),
+        (
+            "-Dmaven.compiler.maxmem=1024m\n-Dmaven.compiler.maxmem=1g",
+            false,
+        ),
+        ("maven.compiler.maxmem=1024m", false),
+        ("-Dmaven.compiler.maxmemory=1024m", false),
+        ("-D", false),
+    ] {
+        assert_eq!(
+            doctor::maven_config_sets_compiler_memory(config),
+            set,
+            "{config:?}"
+        );
+    }
+}
+
+/// The processes still alive (not zombies) in process group `pgid`.
+fn live_in_group(pgid: &str) -> Vec<String> {
+    let output = Command::new("/bin/ps")
+        .args(["-A", "-o", "pid=,pgid=,stat="])
+        .output()
+        .unwrap();
+    text(&output.stdout)
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .filter(|fields| fields.len() == 3 && fields[1] == pgid && !fields[2].starts_with('Z'))
+        .map(|fields| fields.join(" "))
+        .collect()
+}
+
+/// #1755: one deadline bounds the bash probe's output as well as its exit. A wrapper that
+/// prints a version and exits 0, but leaves a descendant holding its stdout, never reaches end
+/// of output: the probe kills its process group at the deadline, reports no version, and
+/// doctor gives no warning, where an unbounded read would wait out the 120-second descendant
+/// and then warn.
+#[test]
+fn a_probe_whose_descendant_holds_stdout_is_bounded_and_unknown() {
+    let host = Host::new(&["pom.xml", "src/main/java/A.java"]);
+    host.jdk();
+    write_exe(&host.bin().join("mvn"), b"#!/bin/sh\n");
+    write_exe(
+        &host.bin().join("bash"),
+        format!(
+            "#!/bin/sh\necho $$ > '{group}'\n/bin/sleep 120 &\necho 'GNU bash, version 3.2.57(1)-release (fake)'\n",
+            group = host.record().display()
+        )
+        .as_bytes(),
+    );
+    // Unbounded, the probe would read to end of output, find bash 3 and warn.
+    assert_eq!(build_warning(&host), Value::Null);
+    let group = host.recorded().unwrap();
+    assert_eq!(live_in_group(group.trim()), Vec::<String>::new());
+}
+
+/// #1755: a wrapper that prints a version, closes its stdout and then waits for a descendant
+/// whose output goes elsewhere reaches end of output, but its leader is still running at the
+/// deadline. The probe kills the whole group there too: no process of the group survives
+/// doctor, and the version is unknown, so there is no warning.
+#[test]
+fn a_probe_whose_leader_outlives_its_output_is_group_killed() {
+    let host = Host::new(&["pom.xml", "src/main/java/A.java"]);
+    host.jdk();
+    write_exe(&host.bin().join("mvn"), b"#!/bin/sh\n");
+    write_exe(
+        &host.bin().join("bash"),
+        format!(
+            "#!/bin/sh\necho $$ > '{group}'\n/bin/sleep 120 >/dev/null 2>&1 &\n\
+             echo 'GNU bash, version 3.2.57(1)-release (fake)'\nexec >&-\nwait\n",
+            group = host.record().display()
+        )
+        .as_bytes(),
+    );
+    assert_eq!(build_warning(&host), Value::Null);
+    let group = host.recorded().unwrap();
+    assert_eq!(live_in_group(group.trim()), Vec::<String>::new());
+}
+
+/// #1755: a bash whose `--version` exits unsuccessfully has no known version, so no warning.
+#[test]
+fn a_failing_version_probe_gives_no_warning() {
+    let host = Host::new(&["pom.xml", "src/main/java/A.java"]);
+    host.jdk();
+    write_exe(&host.bin().join("mvn"), b"#!/bin/sh\n");
+    write_exe(
+        &host.bin().join("bash"),
+        b"#!/bin/sh\necho 'GNU bash, version 3.2.57(1)-release (fake)'\nexit 2\n",
+    );
+    assert_eq!(build_warning(&host), Value::Null);
+}
+
+/// #1755: doctor reads at most 64 KiB of `.mvn/maven.config` and suppresses the warning only
+/// when the whole file fits. A file exactly at the bound with a valid value suppresses it; one
+/// past the bound warns, whether or not an override follows the bound (Prime2's 67,555-byte case:
+/// `1024m` at the top, an empty override after 64 KiB).
+#[test]
+fn an_oversized_maven_config_never_suppresses_the_warning() {
+    const BOUND: usize = 64 * 1024;
+    let host = Host::new(&["pom.xml", "src/main/java/A.java"]);
+    host.jdk();
+    write_exe(&host.bin().join("mvn"), b"#!/bin/sh\n");
+    fake_bash(&host.bin(), "3.2.57");
+    let config = host.checkout().join(".mvn/maven.config");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    // `-Dmaven.compiler.maxmem=1024m`, then comment lines to `len` bytes, then `tail`.
+    let padded = |len: usize, tail: &str| {
+        let mut text = String::from("-Dmaven.compiler.maxmem=1024m\n");
+        while text.len() + tail.len() < len {
+            let line = (len - tail.len() - text.len()).min(80);
+            text.push_str(&"#".repeat(line - 1));
+            text.push('\n');
+        }
+        text.push_str(tail);
+        assert_eq!(text.len(), len);
+        text
+    };
+    fs::write(&config, padded(BOUND, "")).unwrap();
+    assert_eq!(build_warning(&host), Value::Null);
+    let override_line = "-Dmaven.compiler.maxmem=\n";
+    fs::write(&config, padded(BOUND, override_line)).unwrap();
+    assert_eq!(build_warning(&host)["code"], "scip_java_bash_unsupported");
+    for config_text in [padded(67_555, override_line), padded(BOUND + 1, "")] {
+        fs::write(&config, &config_text).unwrap();
+        assert_eq!(
+            build_warning(&host)["code"],
+            "scip_java_bash_unsupported",
+            "{} bytes",
+            config_text.len()
+        );
+    }
+}

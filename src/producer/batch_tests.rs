@@ -317,11 +317,147 @@ mod with_store {
                     snapshot: false,
                     delta: None,
                     nested: None,
+                    expansions: None,
                 },
             )
         })?;
         let descriptor = Descriptor::parse(&fs::read(&written.descriptor).unwrap()).unwrap();
         Ok((dir, descriptor))
+    }
+
+    /// Writes the batch for `bytes` with a run's handoff: the root's validated `sidecar` and
+    /// what the run's expansion budget has left (#1690).
+    fn write_with_handoff(
+        world: &World,
+        bytes: &[u8],
+        sidecar: &crate::expansions::ValidatedSidecar,
+        budget: crate::expansions::Budget,
+    ) -> anyhow::Result<(PathBuf, Descriptor)> {
+        let dir = world._state.path().join(format!("run-{ID}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::write(dir.join(batch::ARTIFACT_PATH), bytes).unwrap();
+        let (pin, languages) = batch::pickup_target("scip-typescript").unwrap();
+        let head = world.store.index_baseline().unwrap();
+        let written = world.store.with_native_reader(head, |reader| {
+            batch::write_batch(
+                reader,
+                &BatchSpec {
+                    pin: &pin,
+                    languages,
+                    workspace: &world.root,
+                    dir: &dir,
+                    generation: batch::pickup_generation(ID),
+                    snapshot: false,
+                    delta: None,
+                    nested: None,
+                    expansions: Some(batch::Expansions {
+                        root: Some(sidecar),
+                        budget,
+                    }),
+                },
+            )
+        })?;
+        let descriptor = Descriptor::parse(&fs::read(&written.descriptor).unwrap()).unwrap();
+        Ok((dir, descriptor))
+    }
+
+    /// The writer composes the batch's sidecar within what the run's expansion budget has left
+    /// (#1690 B2): its decode of the root's entries and its output are reserved first, so a
+    /// budget that cannot hold them fails the batch, typed, before anything is written.
+    #[test]
+    fn the_writer_reserves_its_decode_and_output_from_the_run_budget() {
+        let world = world(&js(&["a", "b"]));
+        let artifact = artifact("", &["src/a.js", "src/b.js"]);
+        let entry = |path: &str| {
+            let text = fs::read(world.root.join(path)).unwrap();
+            serde_json::json!({"path": path, "sha256": crate::scip_raw::sha(&text),
+                "status": "complete", "triggers": [], "uses": [], "generated": [], "members": []})
+        };
+        let sidecar = serde_json::to_vec(
+            &serde_json::json!({"v": 1, "documents": [entry("src/a.js"), entry("src/b.js")]}),
+        )
+        .unwrap();
+        let charge = crate::expansions::charge_of(&sidecar);
+        let validated = crate::expansions::ValidatedSidecar::assume_validated(sidecar);
+        let budget = |memory: u64| crate::expansions::Budget {
+            bytes: 1 << 20,
+            rows: 1000,
+            memory,
+        };
+        // The root's decode alone does not fit.
+        let error = write_with_handoff(&world, &artifact, &validated, budget(charge.memory - 1))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("limit_exceeded: extension memory"),
+            "{error:#}"
+        );
+        // The decode fits, the output does not.
+        let error = write_with_handoff(&world, &artifact, &validated, budget(charge.memory + 10))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("limit_exceeded: extension memory"),
+            "{error:#}"
+        );
+        // With room for both, the sidecar names the root's entries `resident`.
+        let (dir, descriptor) =
+            write_with_handoff(&world, &artifact, &validated, budget(1 << 20)).unwrap();
+        let extension = &descriptor.extensions.as_ref().unwrap()[0];
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join(&extension.relative_path)).unwrap()).unwrap();
+        let sources: Vec<&str> = written["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["source"].as_str().unwrap())
+            .collect();
+        assert_eq!(sources, ["resident", "resident"]);
+    }
+
+    /// The omission retry (#1636) drops the nested roots' entries; the run returns the live
+    /// memory they held before writing again (#1690 B2), while their bytes and records stay
+    /// charged, so a root-only sidecar that fits by itself is written even when it did not fit
+    /// beside them.
+    #[test]
+    fn the_omission_retry_writes_a_root_only_sidecar_with_the_dropped_entries_given_back() {
+        let world = world(&js(&["a", "b"]));
+        let artifact = artifact("", &["src/a.js", "src/b.js"]);
+        let entry = |path: &str| {
+            let text = fs::read(world.root.join(path)).unwrap();
+            serde_json::json!({"path": path, "sha256": crate::scip_raw::sha(&text),
+                "status": "complete", "triggers": [], "uses": [], "generated": [], "members": []})
+        };
+        let sidecar = serde_json::to_vec(
+            &serde_json::json!({"v": 1, "documents": [entry("src/a.js"), entry("src/b.js")]}),
+        )
+        .unwrap();
+        let root = crate::expansions::charge_of(&sidecar);
+        let validated = crate::expansions::ValidatedSidecar::assume_validated(sidecar);
+        // What the run had left once the nested roots' kept entries took their charge: enough
+        // for the root-only sidecar (its decode and its output) only with that charge back.
+        let nested_charge = crate::expansions::Budget {
+            bytes: 200,
+            rows: 4,
+            memory: 4_000,
+        };
+        let mut left = crate::expansions::Budget {
+            bytes: 1 << 20,
+            rows: 1000,
+            memory: root.memory + root.bytes + 2 * nested_charge.memory,
+        };
+        left.memory -= nested_charge.memory + nested_charge.memory;
+        let stale = write_with_handoff(&world, &artifact, &validated, left).unwrap_err();
+        assert!(
+            format!("{stale:#}").contains("limit_exceeded: extension memory"),
+            "{stale:#}"
+        );
+        let before = left;
+        left.release(nested_charge);
+        left.release(nested_charge);
+        assert_eq!((left.bytes, left.rows), (before.bytes, before.rows));
+        assert_eq!(left.memory, before.memory + 2 * nested_charge.memory);
+        let (_, descriptor) = write_with_handoff(&world, &artifact, &validated, left).unwrap();
+        assert!(descriptor.extensions.is_some());
     }
 
     fn rows(
@@ -474,6 +610,7 @@ mod with_store {
                         snapshot: false,
                         delta: None,
                         nested: None,
+                        expansions: None,
                     },
                 )
             })
@@ -516,6 +653,7 @@ mod with_store {
                     snapshot: false,
                     delta: None,
                     nested: None,
+                    expansions: None,
                 },
             )
         })?;
@@ -708,6 +846,7 @@ mod with_store {
                         snapshot: false,
                         delta: None,
                         nested: None,
+                        expansions: None,
                     },
                 )
             })
@@ -764,6 +903,7 @@ mod with_store {
                         snapshot: false,
                         delta: None,
                         nested: None,
+                        expansions: None,
                     },
                 );
                 Ok(error.map(|written| written.build_output_omitted))

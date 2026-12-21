@@ -74,6 +74,7 @@ Whether unmeasured source could hold a site is conservative:
 - **A call inside a declaration** (outgoing calls, callee graphs): an opaque Rust region
   that overlaps the declaration and holds a `(`, since a Rust call always has one. Any other
   unmeasured region that overlaps it matches.
+  *Amended by [#1738: call probes skip literals and comments in opaque Rust regions](1738-probes-skip-literals.md).*
 - **A declaration name** (find): the region holds the query, ignoring ASCII case, with the
   same other-spelling rule. W2 also matches literal substrings of syntax IDs, which a
   declaration hidden in unmeasured source would have but no source spells. So a query that
@@ -95,6 +96,8 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
   limits:[code], note:Text}
 ```
 
+*Amended by [#1740: a call list's `page` repeats its completeness](1740-page-completeness.md).*
+
 - **`status`** is `complete` exactly when `truncated` is false, `unprovenSites` is 0 and
   `gapDocuments` is 0. It means the answer is the whole relation and every site in it is
   proven.
@@ -102,6 +105,7 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
   rest: raise `limit`, ask with `compact:true` (response bytes), page an Explore section from
   its `nextOffset`, or see a graph's `frontier`.
   *Amended by [#1700: completeness of a page](1700-call-list-paging.md#completeness-of-a-page): call lists page with `offset`, and a pinned last page counts the whole relation.*
+  *Amended by [#1690: a call list's `truncated` also covers its producer references](1690-producer-calls-and-paging.md#standalone-call-lists).*
 - **Incoming calls.** `boundSites` counts the listed `boundHere` callers. `unprovenSites`
   counts the listed `pointsHere` and `noTarget` callers, plus the `pointsElsewhere` callers,
   listed or left out by #1638, whose binding does not prove another target: a dispatch or

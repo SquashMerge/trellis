@@ -160,7 +160,7 @@ fn maintenance_error_class(error: &anyhow::Error) -> (&'static str, i32) {
     for cause in error.chain() {
         if let Some(sqlite) = cause.downcast_ref::<rusqlite::Error>() {
             return match sqlite {
-                rusqlite::Error::SqliteFailure(code, _) => ("sqlite", code.extended_code),
+                rusqlite::Error::SqliteFailure(code, _) => ("sqlite", code.extended_code.get()),
                 _ => ("sqlite", 0),
             };
         }

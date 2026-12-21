@@ -365,18 +365,18 @@
       "runtime": "Rust 1.99.1 toolchain",
       "positionEncoding": "utf8",
       "deltaMode": {
-        "driverSourceSha256": "e47e1971f1b3de119e2bb259998afaeb9b0b1d893dd94edc21bf53fb1df204a1",
+        "driverSourceSha256": "fbfc9b88f77b5324fb1584b3c9b3c68663109cb5ce3b35a9c623707d46a63573",
         "driverSha256": {
-          "aarch64-apple-darwin": "47edc4cc35e916abdd2df3782b8d7232efe10e1ff4348bddc6eec9be0c4e245f",
-          "aarch64-unknown-linux-gnu": "10b47525ce042f2db315204f9ea82840d8a5b2b4f482fb3ea7c3994133d06b95",
-          "x86_64-unknown-linux-gnu": "8fa86f6ad30611feb2e7f510ab849d345d0a1e6b77aacdf5ee8a25ab95169dd8"
+          "aarch64-apple-darwin": "7237d7affee85e0dd345caffba835588ba5d12ce06534c780199ec3d47335e09",
+          "aarch64-unknown-linux-gnu": "c7387309f7b1ea948bfd6f9103aa098730cb42144ee026fc527b0b5cf2ac14ac",
+          "x86_64-unknown-linux-gnu": "846b399801238364136d7eb6f45ab5202e99b9589ac24d7b645dd0af2e4a355b"
         },
         "rustAnalyzerVersion": "1.99.1 (58cf8f9c 2026-10-13)",
         "qualification": {
-          "harnessVersion": 3,
-          "recordedOn": "2026-12-05",
-          "corpora": ["targets", "packages", "dispatch", "inheritance", "build-inputs", "scip-rust-analyzer", "partial-calls", "producers-rust", "trellis"],
-          "steps": 49,
+          "harnessVersion": 4,
+          "recordedOn": "2026-12-20",
+          "corpora": ["targets", "packages", "dispatch", "inheritance", "build-inputs", "expansions", "scip-rust-analyzer", "partial-calls", "producers-rust", "trellis"],
+          "steps": 53,
           "result": "passed"
         }
       }

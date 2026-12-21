@@ -24,6 +24,7 @@ pub mod class_diagram;
 mod class_read;
 pub mod classes;
 pub mod daemon;
+pub mod decider;
 pub mod dependencies;
 pub mod dependency_links;
 mod dependency_rust;
@@ -31,6 +32,7 @@ pub mod dependency_rust_symbols;
 pub(crate) mod diagnostic_markers;
 pub(crate) mod evidence_budget;
 pub(crate) mod evidence_limits;
+pub mod expansions;
 #[cfg(test)]
 mod extractor_inputs_tests;
 pub mod file_tree;

@@ -1774,6 +1774,8 @@ carry no separate current-target flag); its module is the declaration's file.
   structural result.
 
   *Amended by [#1493: the `self` leaf of a Rust use list is a reference candidate](amendments/contract-v1/1493-use-list-self-leaf.md): a `path as _` import site is bound by the binding where its path ends.*
+
+  *Amended by [#1741: Rust glob imports are bound where their path ends](amendments/rules/1741-glob-imports-bound-where-path-ends.md): a `path::*` glob site, at the top of a `use` or in a group, is bound by the binding where its path ends.*
 - A measured call with a resolved internal binding that no structural site covers
   (a method call, say) becomes a `call` site, and a resolved internal `type`
   reference likewise a `type` site; one site per range, a call first. A target in

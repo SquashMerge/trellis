@@ -40,6 +40,7 @@ reference cursor nor reuse of a native continuation fetches omitted references.
 Explore provides continuation for its declaration callers/callees instead.
 [#1700](1700-call-list-paging.md)'s `offset` pages the native calls of the standalone
 lists only: every page carries the same bounded reference sample and coverage.
+*Amended by [#1690: references page with the native calls in one stream, and a graph hands its subjects off to it](1690-producer-calls-and-paging.md#one-stream-per-relation): this limit no longer holds.*
 
 ## Explore and architecture display
 
@@ -54,6 +55,7 @@ required row and proof cannot fit even alone, not a zero-progress success.
 in both detail modes. This proof table is not the native provenance removed by compact
 projection. Native labels still describe the native subset and native scope; a
 reference-only continuation does not signal call truncation.
+*Amended by [#1690: reference rows follow the segment order, and a section reads only its page's rows](1690-producer-calls-and-paging.md#explore).*
 
 The MCP and CLI architecture reference views, Explore inbound/outbound references and
 observed users opt into the same display-only merge after structural site matching.
@@ -89,6 +91,7 @@ name test for incoming references and owner/range overlap for outgoing reference
 without the call-specific `(` test. Keep the unread or whole-document fallback and
 refuse credit when the inventory cannot be proved. A graph counts the union of
 uncovered documents for its retained expanded subjects.
+*Amended by [#1738: the name test for references keeps format placeholders and skips other literal text and comments](1738-probes-skip-literals.md).*
 
 ## Shared status and catalog
 
@@ -114,3 +117,4 @@ do, even on an empty or terminal page, and an endpoint's HTTP callers never do.
 other changes took). Whichever of the in-flight catalog changes merges later takes the
 next free version and re-blesses the catalog fixtures. The schema version binds
 separately at merge.
+*Amended by [#1690: the call tools add `segment` and the graph `producerHandoff`](1690-producer-calls-and-paging.md#catalog).*

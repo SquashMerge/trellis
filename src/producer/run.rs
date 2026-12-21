@@ -469,6 +469,9 @@ struct Run<'a> {
     /// Each nested root's build scripts its last resident session ran without recording their
     /// output, by root directory (#1651).
     nested_build_scripts: std::collections::BTreeMap<String, resident_use::BuildScriptScan>,
+    /// What the run's expansion sidecars may still take, all parts together (#1690 B2): each
+    /// part is charged before it is kept.
+    expansions: crate::expansions::Budget,
 }
 
 /// What a producer phase handed to batch writing.
@@ -482,6 +485,9 @@ struct Produced {
     delta: Option<batch::DeltaSpec>,
     /// The nested roots' output, appended to the artifact (#1636).
     nested: Option<nested_run::NestedOutput>,
+    /// The producer's own artifact's validated sidecar, when a resident protocol-2 use handed
+    /// one off (#1690 B1a): the only proof that its entries are `resident`.
+    expansions: Option<crate::expansions::ValidatedSidecar>,
 }
 
 /// How a resident attempt ended.
@@ -1050,6 +1056,7 @@ impl Run<'_> {
             driver: None,
             delta,
             nested: None,
+            expansions: None,
         };
         if let Err(error) = self.attach_nested(&mut produced, None) {
             return Ok(self.finish_from_error(&error, produced.diagnostics.as_ref()));
@@ -1537,6 +1544,7 @@ impl Run<'_> {
                 dependency_hash: prepared.basis.dependency_hash.clone(),
             },
             source_set_id: prepared.basis.source_set_id.clone(),
+            expansions: driver.writes_expansions(),
         };
         let mut mode = resident_use::decide(&resident_use::ModeFacts {
             qualified: qualified.as_deref(),
@@ -1648,9 +1656,14 @@ impl Run<'_> {
             let mut manifest = synced.manifest;
             manifest.emitted = at.clone().filter(|at| *at == revision);
             resident_use::write_manifest(&server, &manifest)?;
-            let leftover = server.join(resident_use::output_path(&use_id));
-            if fs::symlink_metadata(&leftover).is_ok() {
-                fs::remove_file(&leftover).context("resident: remove a cancelled output")?;
+            for leftover in [
+                resident_use::output_path(&use_id),
+                resident_use::expansions_path(&use_id),
+            ] {
+                let leftover = server.join(leftover);
+                if fs::symlink_metadata(&leftover).is_ok() {
+                    fs::remove_file(&leftover).context("resident: remove a cancelled output")?;
+                }
             }
             return Ok(Driven::Cancelled { kept: true });
         }
@@ -1663,15 +1676,24 @@ impl Run<'_> {
                 "producer run {}: {STALE_DURING} ({path})",
                 self.active.run_id
             ));
-            let leftover = server.join(resident_use::output_path(&use_id));
-            if fs::symlink_metadata(&leftover).is_ok() {
-                fs::remove_file(&leftover).context("resident: remove a stale output")?;
+            for leftover in [
+                resident_use::output_path(&use_id),
+                resident_use::expansions_path(&use_id),
+            ] {
+                let leftover = server.join(leftover);
+                if fs::symlink_metadata(&leftover).is_ok() {
+                    fs::remove_file(&leftover).context("resident: remove a stale output")?;
+                }
             }
             let mut manifest = synced.manifest;
             manifest.emitted = None;
             resident_use::write_manifest(&server, &manifest)?;
             return Ok(Driven::Kept(anyhow::anyhow!("{STALE_DURING}"), None));
         }
+        // A delta on a base with a sidecar carries one too (#1690 B3).
+        let base_expansions = base
+            .as_ref()
+            .is_some_and(|base| base.descriptor.extensions.is_some());
         let delta = match (&reply, &mode) {
             (
                 Reply::Delta {
@@ -1702,6 +1724,7 @@ impl Run<'_> {
                 Some(batch::DeltaSpec {
                     base: base.clone(),
                     reemitted,
+                    base_expansions,
                 })
             }
             (Reply::Delta { .. }, Mode::Full(_)) => anyhow::bail!("resident: unrequested delta"),
@@ -1719,14 +1742,39 @@ impl Run<'_> {
             "limit_exceeded: producer artifact bytes"
         );
         // A native driver analysed exactly the captured revision's texts, and echoed one for
-        // every document of its artifact (#1419, #1508).
-        if let Reply::Full { documents, .. } | Reply::Delta { documents, .. } = &reply
+        // every document of its artifact (#1419, #1508). rust-analyzer's sidecar describes
+        // exactly that artifact at those texts (#1690 B2): it is validated before the use is
+        // accepted, so a sidecar the reader refuses sends the run to its batch command once.
+        // The sidecar is validated on a copy of the run's expansion budget, which is committed
+        // only when the use hands its output off (#1690 B2): a use that fails after
+        // validation, and falls back, charges nothing.
+        let mut sidecar = None;
+        let mut trial = self.expansions;
+        if let Reply::Full {
+            documents,
+            expansions,
+            ..
+        }
+        | Reply::Delta {
+            documents,
+            expansions,
+            ..
+        } = &reply
             && driver.is_native()
         {
-            let emitted =
-                batch::scan_artifact(&fs::read(&artifact).context("resident: read artifact")?)?
-                    .documents;
+            let bytes = fs::read(&artifact).context("resident: read artifact")?;
+            let emitted = batch::scan_artifact(&bytes)?.documents;
             resident_use::check_documents(documents.as_deref(), &emitted, &synced.manifest)?;
+            if driver.writes_expansions() {
+                sidecar = Some(resident_use::check_expansions(
+                    &server,
+                    &use_id,
+                    expansions.as_ref(),
+                    &bytes,
+                    documents.as_deref(),
+                    &mut trial,
+                )?);
+            }
         }
         let mut manifest = synced.manifest;
         manifest.emitted = Some(revision);
@@ -1743,12 +1791,14 @@ impl Run<'_> {
         let note = resident_use::note(&reply, &mode);
         self.recorder
             .update(|record| record.resident = Some(note))?;
+        self.expansions = trial;
         Ok(Driven::Produced(Box::new(Produced {
             diagnostics: None,
             frozen: false,
             driver: Some(driver.clone()),
             delta,
             nested: None,
+            expansions: sidecar,
         })))
     }
 
@@ -1767,7 +1817,8 @@ impl Run<'_> {
         op: &Op,
         step: resident_use::Step<'_>,
     ) -> Result<Exchanged> {
-        let request = resident_use::request(id, revision, project_root, op, step);
+        let protocol = driver.protocol();
+        let request = resident_use::request_in(protocol, id, revision, project_root, op, step);
         test_hook("TRELLIS_TEST_PRODUCER_RESIDENT_USE_SOCKET");
         if self.cancelled() {
             return Ok(Exchanged::NotSent);
@@ -1781,7 +1832,7 @@ impl Run<'_> {
         let (sender, receiver) = std::sync::mpsc::channel();
         let reply = std::thread::scope(|scope| {
             scope.spawn(move || {
-                let _ = sender.send(resident_use::receive(&mut **output, id));
+                let _ = sender.send(resident_use::receive(&mut **output, id, protocol));
             });
             let mut stopped = false;
             let mut cancelled_at: Option<std::time::Instant> = None;
@@ -1794,7 +1845,7 @@ impl Run<'_> {
                         }
                         match cancelled_at {
                             None if in_band => {
-                                let sent = resident_use::send_cancel(&mut **input, id);
+                                let sent = resident_use::send_cancel(&mut **input, id, protocol);
                                 cancelled_at = Some(std::time::Instant::now());
                                 if sent.is_err() {
                                     stopper.stop("stopped: use cancelled");
@@ -1853,6 +1904,10 @@ impl Run<'_> {
             Refused::Import => "import_refused",
             _ => "batch_refused",
         };
+        // The dropped entries no longer hold live memory, which goes back to the run's
+        // expansion budget (#1690 B2). Their bytes and records stay charged: they bound work
+        // already done on input read and validated, and the retry admits no new nested input.
+        self.expansions.release(nested.part.charge);
         produced.nested = Some(nested.without_documents(&format!("{label} ({class})")));
         // The refused request is terminal: it is retired before anything else, so a retry that
         // fails, or a second submission that is rejected, ends the run with its own terminal
@@ -1937,6 +1992,10 @@ impl Run<'_> {
                     snapshot: frozen,
                     delta,
                     nested: produced.nested.as_ref().map(|nested| &nested.part),
+                    expansions: Some(batch::Expansions {
+                        root: produced.expansions.as_ref(),
+                        budget: self.expansions,
+                    }),
                 },
             )
         });
@@ -2305,6 +2364,11 @@ impl ProducerOwner {
             },
             nested: None,
             nested_build_scripts: Default::default(),
+            expansions: crate::expansions::Budget::of(
+                &ctx.store
+                    .batch_limits()
+                    .unwrap_or(crate::semantic_batch::BatchLimits::PRODUCTION),
+            ),
         };
         let finish = match run.execute() {
             Ok(finish) => finish,
@@ -2430,6 +2494,10 @@ fn typescript_config(settings: &[super::settings::Setting]) -> String {
 /// The run record's note for a failed use: `resident: failed (<code>)`.
 fn resident_failed(error: &anyhow::Error) -> String {
     let line = typed_code(error).1;
+    // A sidecar the pre-acceptance validator refused (#1690 B2): the run uses its batch command.
+    if let Some(detail) = line.strip_prefix(&format!("{}: ", resident_use::EXTENSION_INVALID)) {
+        return format!("resident: extensions invalid ({detail})");
+    }
     let code = line.strip_prefix("resident: ").unwrap_or(&line);
     format!("resident: failed ({code})")
 }
@@ -2498,6 +2566,8 @@ fn stub_delta(store: &Store, dir: &Path, producer: &str) -> Option<batch::DeltaS
             base_source_revision: revision,
         },
         reemitted: request.reemitted,
+        // The stand-in's batch command writes no sidecar.
+        base_expansions: false,
     })
 }
 

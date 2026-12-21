@@ -97,6 +97,9 @@ paths = [
   # are the query layer and the HTTP entry. It parses with the indexing layer's grammars and
   # macro expansions, which is a downward read from here.
   "src/files_view.rs",
+  # The Strands decider's packet builder (#1727 slice 1): method text, candidate blocks, syntax
+  # evidence and request rendering, parsed with the indexing grammars. Query code by its users.
+  "src/decider/**",
 ]
 
 [layers.indexing]
@@ -117,6 +120,9 @@ paths = [
   "src/native_rust_macros_tests.rs", "src/extractor_inputs_tests.rs", "src/indexer_projection_vectors_tests.rs",
   "src/semantic_import_complexity_tests.rs", "src/semantic_import_reservation_tests.rs", "src/native_rust_macros.rs", "src/producer/**", "src/evidence_budget.rs", "src/semantic_batch.rs", "src/semantic_batch/**", "src/semantic_catchup.rs",
   "src/semantic_import/**",
+  # The resident rust-analyzer driver's expansion sidecar and its one validator (#1690), which
+  # the producer run and staged admission share.
+  "src/expansions.rs", "src/expansions_tests.rs",
   "src/language_set_tests.rs", "src/native_typescript_tests.rs", "src/semantic_join_inputs_tests.rs",
   # In-file test modules moved out of src/native_evidence.rs (R1, #1004).
   "src/native_evidence_cached_executable_digest_tests.rs",

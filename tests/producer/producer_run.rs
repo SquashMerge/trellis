@@ -615,6 +615,7 @@ fn other_failures_have_a_summary_without_a_reason() {
     assert_eq!(lines[0], "plain line 2");
     assert_eq!(lines[8], "plain line 10");
     assert_eq!(lines[9], "é".repeat(256));
+    assert_eq!(failure["stdoutLines"], json!([]), "{failure}");
     assert_eq!(
         world.record(reply["runId"].as_str().unwrap())["failure"],
         *failure
@@ -627,6 +628,48 @@ fn other_failures_have_a_summary_without_a_reason() {
     assert_eq!(summary.len(), 1, "{text}");
     assert!(summary[0].starts_with("producer run failed: producer_failed (code 3, peak RSS "));
     assert!(!summary[0].contains("--memory-mib"));
+}
+
+/// A build tool that prints its failure on stdout, with nothing on stderr, as Maven prints a
+/// failed compiler's error (#1755): `stdoutLines` holds the last ten non-empty stdout lines,
+/// each at most 512 bytes, beside the empty `stderrLines`, in the reply, the record, `lastRun`
+/// and `status --run`.
+#[test]
+fn a_stdout_only_failure_has_its_stdout_lines() {
+    let world = World::new();
+    let long = "é".repeat(400);
+    let mut text = String::new();
+    for line in 0..11 {
+        text.push_str(&format!("[INFO] line {line}\n\n"));
+    }
+    text.push_str("[ERROR] custom-javac.sh: line 38: LAUNCHER_ARGS[@]: unbound variable\n");
+    text.push_str(&long);
+    text.push('\n');
+    world.mode(json!({"stdoutText": text, "exit": 1}));
+    let output = world.run(&[]);
+    let reply = reply(&output);
+    assert_eq!(reply["errorCode"], "producer_failed");
+    let failure = &reply["failure"];
+    assert_eq!(failure["stderrLines"], json!([]), "{failure}");
+    let lines: Vec<&str> = failure["stdoutLines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap())
+        .collect();
+    assert_eq!(lines.len(), 10, "{failure}");
+    assert_eq!(lines[0], "[INFO] line 3");
+    assert_eq!(
+        lines[8],
+        "[ERROR] custom-javac.sh: line 38: LAUNCHER_ARGS[@]: unbound variable"
+    );
+    assert_eq!(lines[9], "é".repeat(256));
+    let run_id = reply["runId"].as_str().unwrap();
+    assert_eq!(world.record(run_id)["failure"], *failure);
+    assert_eq!(world.stub_entry()["lastRun"]["failure"], *failure);
+    let status = world.producer("status", &["--run", run_id]);
+    let status = crate::child::cli_json_with(&status, "producer status --run", None);
+    assert_eq!(status["run"]["failure"], *failure);
 }
 
 fn reply_of(output: &Output) -> Value {
