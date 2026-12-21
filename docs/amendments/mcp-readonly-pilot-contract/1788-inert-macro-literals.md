@@ -3,7 +3,7 @@
 - **Issue:** [#1788](https://github.com/SquashMerge/trellis/issues/1788)
 - **Owner ruling:** the owner's 2026-12-17 direction to fill partial gaps; the owner approved building rules A–C of the design note [`docs/design/1788-inert-macro-literals.md`](../../design/1788-inert-macro-literals.md) on 2026-12-20, and on 2026-12-20 accepted the two-part acceptance (section 9) and deferred the cross-document resolver (D)
 - **Date:** 2026-12-20
-- **Ratification:** supervisor, under the owner's amendment-ratification delegation (2026-11-08): it adds proofs within the "sound probe" direction ratified for #1738, trusts no name by spelling alone, and changes no stated limit. `std::thread_local!` was ratified by the supervisor on 2026-12-20
+- **Ratification:** Ratified by the supervisor on 2026-12-21, under the owner's amendment-ratification delegation (2026-11-08), after Prime2's source clearance at e4a09617: it adds proofs within the "sound probe" direction ratified for #1738, trusts no name by spelling alone, and changes no stated limit. `std::thread_local!` was ratified by the supervisor on 2026-12-20
 - **Amends:** [#1738 opaque Rust regions](1738-probes-skip-literals.md#what-a-probe-reads-in-an-opaque-rust-region)
 
 These rules read only the regions that producer evidence doesn't settle. A `callee` gap that
