@@ -7848,7 +7848,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 72,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 74,
             "{reply}"
         );
     }
@@ -13162,6 +13162,33 @@ async fn references_filtered_closure_fits_large_snapshot_and_selected_overflow_i
 
 /// #775: `groupBy` directory and package rows sum the file answer's edges and unresolved
 /// sites at the same pin, through MCP, and every answer fits the catalog schema.
+/// #1790: a references page marks the first row of each non-empty paged array with the
+/// answer's status. These tests compare rows across pages and groupings, so they check the
+/// markers and then compare an unmarked copy; the schema validates the wire envelope, markers
+/// included. Other answers come back unchanged.
+fn unmarked_references(envelope: &Value) -> Value {
+    let mut envelope = envelope.clone();
+    if envelope["data"].get("groupBy").is_none() {
+        return envelope;
+    }
+    crate::list_status::assert_references_marked(&envelope);
+    for field in [
+        "modules",
+        "externalPackages",
+        "production",
+        "tests",
+        "unresolved",
+        "groups",
+    ] {
+        for row in envelope["data"][field].as_array_mut().into_iter().flatten() {
+            if let Some(row) = row.as_object_mut() {
+                row.remove("list");
+            }
+        }
+    }
+    envelope
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn references_group_by_directory_and_package_sum_the_file_answer() {
     use trellis::daemon::registry::CheckoutRegistry;
@@ -13197,7 +13224,12 @@ async fn references_group_by_directory_and_package_sum_the_file_answer() {
     };
     let file = ask(1, json!({"schemaVersion":1}));
     tool(&file, None, true);
-    let file = file["result"]["structuredContent"].clone();
+    // #1790: the wire envelope, markers included, is what the schema validates; the rows are
+    // compared without them.
+    let mut structured = vec![
+        json!({"name":"trellis_references","structuredContent":file["result"]["structuredContent"]}),
+    ];
+    let file = unmarked_references(&file["result"]["structuredContent"]);
     let basis = file["evidenceBasis"].clone();
     let data = &file["data"];
     assert_eq!(data["groupBy"], "file");
@@ -13210,14 +13242,13 @@ async fn references_group_by_directory_and_package_sum_the_file_answer() {
         .sum();
     assert_eq!(production, 3);
     assert_eq!(data["counts"]["unresolvedSites"], 2);
-    let mut structured = vec![json!({"name":"trellis_references","structuredContent":file})];
     let mut grouped = |id: i32, arguments: Value| {
         let reply = ask(id, arguments);
         tool(&reply, None, true);
         let envelope = reply["result"]["structuredContent"].clone();
         assert_eq!(envelope["evidenceBasis"], basis, "same pin");
         structured.push(json!({"name":"trellis_references","structuredContent":envelope}));
-        envelope["data"].clone()
+        unmarked_references(&envelope)["data"].clone()
     };
     let directory = grouped(
         2,
@@ -13345,7 +13376,8 @@ async fn references_group_by_app_and_select_sources_under_a_prefix() {
         tool(&reply, code, true);
         let envelope = reply["result"]["structuredContent"].clone();
         structured.push(json!({"name":"trellis_references","structuredContent":envelope}));
-        envelope
+        // #1790: the schema saw the wire envelope; the rows are compared without markers.
+        unmarked_references(&envelope)
     };
     let row = |source: &str, target: &str, sites: u64| json!({"source":source,"target":target,"sites":sites,"production":sites,"test":0});
     // Without a rules file every manifest is an app, and a file belongs to the app whose
@@ -13626,7 +13658,8 @@ async fn package_groups_lead_the_page_when_many_external_crates_are_used() {
         tool(&reply, None, true);
         let envelope = reply["result"]["structuredContent"].clone();
         structured.push(json!({"name":"trellis_references","structuredContent":envelope}));
-        envelope
+        // #1790: the schema saw the wire envelope; the rows are compared without markers.
+        unmarked_references(&envelope)
     };
     let file = ask(1, json!({"schemaVersion":1}));
     let basis = file["evidenceBasis"].clone();
@@ -13769,7 +13802,8 @@ async fn package_groups_reject_rules_that_check_rejects_outside_the_selection() 
         tool(&reply, code, true);
         let envelope = reply["result"]["structuredContent"].clone();
         structured.push(json!({"name":name,"structuredContent":envelope}));
-        envelope
+        // #1790: the schema saw the wire envelope; the rows are compared without markers.
+        unmarked_references(&envelope)
     };
     ask(
         1,
@@ -13856,7 +13890,8 @@ async fn package_groups_use_authored_apps() {
         tool(&reply, None, true);
         let envelope = reply["result"]["structuredContent"].clone();
         structured.push(json!({"name":name,"structuredContent":envelope}));
-        envelope
+        // #1790: the schema saw the wire envelope; the rows are compared without markers.
+        unmarked_references(&envelope)
     };
     let row = |source: &str, target: &str, sites: u64| json!({"source":source,"target":target,"sites":sites,"production":sites,"test":0});
     let package = ask(
@@ -21520,9 +21555,8 @@ async fn call_graph_oversized_answer_is_byte_reduced_and_valid() {
             let sites = if unproven == 1 { "site" } else { "sites" };
             format!("{unproven} unproven {sites}; {bound_note}")
         };
-        candidate["data"]["completeness"]["note"] = json!(format!(
-            "{note}. Not seen: dynamic dispatch targets, implicit calls, procedural macro output."
-        ));
+        // #1790: the note no longer repeats the limits.
+        candidate["data"]["completeness"]["note"] = json!(format!("{note}."));
         if count == k {
             assert_eq!(
                 candidate["data"]["completeness"],

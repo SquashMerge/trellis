@@ -139,6 +139,7 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
   `implicitCalls`, `procMacros`. The note ends with one fixed sentence that names them.
   `match.limitations` on incoming calls is unchanged. Opaque macros are no longer a blind
   limit: their token trees are probed.
+  *Amended by [#1790: the note no longer ends with the limits sentence, and a list's first row carries its status](1790-list-status-on-first-row.md#notes).*
 
 *Amended by [#1684: report reference coverage apart from native call completeness](1684-producer-references-in-native-gaps.md#reference-coverage).*
 *Amended by [#1701: call graphs answer what they built by the deadline, and name what is unproven](1701-call-graph-partial-on-deadline.md).*

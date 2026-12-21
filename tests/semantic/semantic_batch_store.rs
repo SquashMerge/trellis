@@ -12841,18 +12841,25 @@ forbid = [{{ calls = "helper" }}]
                     } else {
                         &["instances", "testOnly", "unassigned", "externalPackages"]
                     };
-                    let flatten = |reply: &Value| -> Vec<Value> {
-                        fields
-                            .iter()
-                            .flat_map(|field| {
-                                reply["data"][*field]
-                                    .as_array()
-                                    .unwrap()
-                                    .iter()
-                                    .map(move |item| json!([field, item]))
-                            })
-                            .collect()
-                    };
+                    let flatten =
+                        |reply: &Value| -> Vec<Value> {
+                            fields
+                                .iter()
+                                .flat_map(|field| {
+                                    reply["data"][*field].as_array().unwrap().iter().map(
+                                        move |item| {
+                                            // #1790: a page marks the first row of each array
+                                            // with the answer's status, wherever the page starts.
+                                            let mut item = item.clone();
+                                            if let Some(row) = item.as_object_mut() {
+                                                row.remove("list");
+                                            }
+                                            json!([field, item])
+                                        },
+                                    )
+                                })
+                                .collect()
+                        };
                     for scoped in [false, true] {
                         let assert_rule_scope = |reply: &Value| {
                             if name != "trellis_rules_check" || !scoped {
