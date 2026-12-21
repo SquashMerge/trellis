@@ -369,7 +369,7 @@ impl Sites<'_> {
     fn textual_clauses(&self, textual: &Textual, clauses: &mut Vec<String>) {
         if self.pinned {
             clauses.push(
-                "counts cover the whole relation at the pinned basis; earlier pages hold the other rows"
+                "counts cover the whole relation at the pinned basis; previous pages hold its other rows"
                     .into(),
             );
         }

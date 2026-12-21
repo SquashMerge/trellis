@@ -3487,7 +3487,7 @@ fn pages_are_textual_only_when_they_cover_the_relation() {
         completeness["note"]
             .as_str()
             .unwrap()
-            .contains("counts cover the whole relation at the pinned basis"),
+            .contains("counts cover the whole relation at the pinned basis; previous pages"),
         "{last}"
     );
     let read = fixture.store.evidence_response().unwrap();
