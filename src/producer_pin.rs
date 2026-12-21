@@ -625,6 +625,12 @@ mod tests {
     use super::*;
     use crate::scip_raw;
     use serde_json::Value;
+    /// The targets Trellis releases.
+    const RELEASE_TARGETS: [&str; 3] = [
+        "aarch64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+    ];
     fn declared(pinned: &PinnedProducer) -> DescriptorProducer {
         DescriptorProducer {
             name: pinned.name.clone(),
@@ -777,12 +783,14 @@ mod tests {
         assert!(serde_json::from_value::<DeltaMode>(record).is_err());
     }
 
-    /// The harness qualified scip-typescript's delta mode on Apple Silicon macOS (#1558): a
-    /// build for that target may submit deltas.
+    /// The harness qualified scip-typescript's delta mode on every release target (#1558,
+    /// #1554): a build for one may submit deltas.
     #[test]
     fn scip_typescript_deltas_are_qualified_on_a_recorded_target() {
         let pin = pinned_producer_by_id("scip-typescript").unwrap();
-        assert!(delta_qualified_on(&pin, "aarch64-apple-darwin"));
+        for target in RELEASE_TARGETS {
+            assert!(delta_qualified_on(&pin, target), "{target}");
+        }
     }
 
     /// A build for a target the record does not name has no qualified delta mode (#1558).
@@ -846,13 +854,73 @@ mod tests {
         );
     }
 
-    /// The harness qualified scip-java's delta mode on Apple Silicon macOS (#1558): a build for
-    /// that target may submit deltas, and a build for a target the record does not name may not.
+    /// The harness qualified scip-java's delta mode on every release target (#1558, #1554): a
+    /// build for one may submit deltas, and a build for a target the record does not name may
+    /// not.
     #[test]
     fn scip_java_deltas_are_qualified_on_a_recorded_target_only() {
         let pin = pinned_producer_by_id("scip-java").unwrap();
-        assert!(delta_qualified_on(&pin, "aarch64-apple-darwin"));
+        for target in RELEASE_TARGETS {
+            assert!(delta_qualified_on(&pin, target), "{target}");
+        }
         assert!(!delta_qualified_on(&pin, "unrecorded-test-target"));
+    }
+
+    /// A Linux target is qualified by its own checked-in harness record, never by the macOS run
+    /// (#1554): the record passed on that target, for the driver the pin names there, with the
+    /// harness version, corpora and step count the pin's one `qualification` states.
+    #[test]
+    fn a_linux_target_has_its_own_harness_record() {
+        let pin = |name| pinned_producer_by_id(name).unwrap();
+        let typescript = delta_mode(&pin("scip-typescript")).unwrap();
+        let java = java_delta_mode(&pin("scip-java")).unwrap();
+        let pyrefly = native_delta_mode_of(&pin("pyrefly")).unwrap();
+        let pyrefly_record = format!(
+            "tools/resident-pyrefly/qualification-pyrefly-driver-{}",
+            &pyrefly.driver_source_sha256[..12]
+        );
+        for (record, drivers, qualification) in [
+            (
+                "tools/resident-ts/qualification-v3",
+                &typescript.driver_sha256,
+                &typescript.qualification,
+            ),
+            (
+                "tools/resident-java/qualification-v1",
+                &java.driver_sha256,
+                &java.qualification,
+            ),
+            (
+                &pyrefly_record,
+                &pyrefly.driver_sha256,
+                &pyrefly.qualification,
+            ),
+        ] {
+            for target in &RELEASE_TARGETS[1..] {
+                let path = format!("{record}-{target}.json");
+                let text = std::fs::read_to_string(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(&path),
+                )
+                .unwrap_or_else(|error| panic!("{path}: {error}"));
+                let run: serde_json::Value = serde_json::from_str(&text).unwrap();
+                // scip-java's harness lists each corpus's whole result; the others, its name.
+                let corpora: Vec<&str> = run["corpora"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|corpus| corpus.as_str().or(corpus["name"].as_str()).unwrap())
+                    .collect();
+                assert_eq!(run["target"], *target, "{path}");
+                assert_eq!(run["result"], "passed", "{path}");
+                assert_eq!(run["driverSha256"], drivers[*target], "{path}");
+                assert_eq!(
+                    run["harnessVersion"], qualification.harness_version,
+                    "{path}"
+                );
+                assert_eq!(corpora, qualification.corpora, "{path}");
+                assert_eq!(run["steps"], qualification.steps, "{path}");
+            }
+        }
     }
 
     /// A native driver change ships only with a new harness record (#1419 A4, #1508 A4): a

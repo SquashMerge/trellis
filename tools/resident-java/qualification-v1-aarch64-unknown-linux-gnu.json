@@ -1,0 +1,620 @@
+{
+ "target": "aarch64-unknown-linux-gnu",
+ "commit": "c8f89bcd4fa4b5a7c90ad78b35fa8dfd045068e6",
+ "harnessVersion": 1,
+ "driverSha256": "2cf4ef3acac2b26b38e53842940d56fc9bc3172896084eb80929fc2a8f534eea",
+ "launcherSha256": "6620a8f2af822ccfa23fbf8a852560edd05c3834dc8cf779ca507abce71586dc",
+ "recordedOn": "2026-12-21",
+ "excludedTasks": [],
+ "corpora": [
+  {
+   "name": "java-gradle-probe",
+   "steps": [
+    {
+     "id": "body-A",
+     "kind": "body",
+     "secs": 0.96,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 1,
+     "reemittedHandWritten": 1,
+     "touched": 1,
+     "oracleSecs": 5.19,
+     "compare": {
+      "documents": [
+       24,
+       24
+      ],
+      "bytesEqual": 21,
+      "admittedEqual": 21,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 21
+    },
+    {
+     "id": "body-Outer-lambda",
+     "kind": "body",
+     "secs": 0.91,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 2,
+     "reemittedHandWritten": 2,
+     "touched": 1,
+     "oracleSecs": 6.25,
+     "compare": {
+      "documents": [
+       24,
+       24
+      ],
+      "bytesEqual": 21,
+      "admittedEqual": 21,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 21
+    },
+    {
+     "id": "private-sig-Generic",
+     "kind": "private-signature",
+     "secs": 0.91,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 3,
+     "reemittedHandWritten": 3,
+     "touched": 1,
+     "oracleSecs": 5.09,
+     "compare": {
+      "documents": [
+       24,
+       24
+      ],
+      "bytesEqual": 21,
+      "admittedEqual": 21,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 21
+    },
+    {
+     "id": "sig-A-return",
+     "kind": "signature",
+     "secs": 0.9,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 4,
+     "reemittedHandWritten": 4,
+     "touched": 2,
+     "oracleSecs": 4.99,
+     "compare": {
+      "documents": [
+       24,
+       24
+      ],
+      "bytesEqual": 21,
+      "admittedEqual": 21,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 21
+    },
+    {
+     "id": "sig-overload-insert",
+     "kind": "signature",
+     "secs": 0.85,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 6,
+     "reemittedHandWritten": 6,
+     "touched": 1,
+     "oracleSecs": 4.99,
+     "compare": {
+      "documents": [
+       24,
+       24
+      ],
+      "bytesEqual": 21,
+      "admittedEqual": 21,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 21
+    },
+    {
+     "id": "const-K",
+     "kind": "constant",
+     "secs": 0.96,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 7,
+     "reemittedHandWritten": 7,
+     "touched": 1,
+     "oracleSecs": 4.99,
+     "compare": {
+      "documents": [
+       24,
+       24
+      ],
+      "bytesEqual": 21,
+      "admittedEqual": 21,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 21
+    },
+    {
+     "id": "override-added-Square",
+     "kind": "signature",
+     "secs": 0.91,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 9,
+     "reemittedHandWritten": 9,
+     "touched": 1,
+     "oracleSecs": 4.98,
+     "compare": {
+      "documents": [
+       24,
+       24
+      ],
+      "bytesEqual": 21,
+      "admittedEqual": 21,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 21
+    },
+    {
+     "id": "override-added-cross-module",
+     "kind": "signature",
+     "secs": 0.85,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 11,
+     "reemittedHandWritten": 11,
+     "touched": 1,
+     "oracleSecs": 5.0,
+     "compare": {
+      "documents": [
+       24,
+       24
+      ],
+      "bytesEqual": 21,
+      "admittedEqual": 21,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 21
+    },
+    {
+     "id": "lib-sig-Helper",
+     "kind": "signature",
+     "secs": 0.86,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 12,
+     "reemittedHandWritten": 12,
+     "touched": 2,
+     "oracleSecs": 5.04,
+     "compare": {
+      "documents": [
+       24,
+       24
+      ],
+      "bytesEqual": 21,
+      "admittedEqual": 21,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 21
+    },
+    {
+     "id": "lib-body-Base",
+     "kind": "body",
+     "secs": 0.85,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 12,
+     "reemittedHandWritten": 12,
+     "touched": 1,
+     "oracleSecs": 5.04,
+     "compare": {
+      "documents": [
+       24,
+       24
+      ],
+      "bytesEqual": 21,
+      "admittedEqual": 21,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 21
+    },
+    {
+     "id": "lombok-field",
+     "kind": "signature",
+     "secs": 0.9,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 14,
+     "reemittedHandWritten": 14,
+     "touched": 2,
+     "oracleSecs": 5.04,
+     "compare": {
+      "documents": [
+       24,
+       24
+      ],
+      "bytesEqual": 21,
+      "admittedEqual": 21,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 21
+    },
+    {
+     "id": "lombok-body-only",
+     "kind": "body",
+     "secs": 0.85,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 14,
+     "reemittedHandWritten": 14,
+     "touched": 1,
+     "oracleSecs": 4.89,
+     "compare": {
+      "documents": [
+       24,
+       24
+      ],
+      "bytesEqual": 21,
+      "admittedEqual": 21,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 21
+    },
+    {
+     "id": "add-file",
+     "kind": "file-set",
+     "secs": 0.81,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 15,
+     "reemittedHandWritten": 15,
+     "touched": 2,
+     "oracleSecs": 4.94,
+     "compare": {
+      "documents": [
+       25,
+       25
+      ],
+      "bytesEqual": 22,
+      "admittedEqual": 22,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 22
+    },
+    {
+     "id": "delete-file",
+     "kind": "file-set",
+     "secs": 0.7,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 15,
+     "reemittedHandWritten": 15,
+     "touched": 0,
+     "oracleSecs": 4.89,
+     "compare": {
+      "documents": [
+       24,
+       24
+      ],
+      "bytesEqual": 21,
+      "admittedEqual": 21,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 21
+    },
+    {
+     "id": "rename-method-Generic",
+     "kind": "signature",
+     "secs": 0.86,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 16,
+     "reemittedHandWritten": 16,
+     "touched": 2,
+     "oracleSecs": 4.89,
+     "compare": {
+      "documents": [
+       24,
+       24
+      ],
+      "bytesEqual": 21,
+      "admittedEqual": 21,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 21
+    },
+    {
+     "id": "javadoc-only",
+     "kind": "doc",
+     "secs": 0.8,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 16,
+     "reemittedHandWritten": 16,
+     "touched": 1,
+     "oracleSecs": 4.93,
+     "compare": {
+      "documents": [
+       24,
+       24
+      ],
+      "bytesEqual": 21,
+      "admittedEqual": 21,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 21
+    },
+    {
+     "id": "test-body",
+     "kind": "body",
+     "secs": 0.7,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 17,
+     "reemittedHandWritten": 17,
+     "touched": 1,
+     "oracleSecs": 4.94,
+     "compare": {
+      "documents": [
+       24,
+       24
+      ],
+      "bytesEqual": 21,
+      "admittedEqual": 21,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 21
+    },
+    {
+     "id": "enum-constant-added",
+     "kind": "signature",
+     "secs": 0.86,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 18,
+     "reemittedHandWritten": 18,
+     "touched": 1,
+     "oracleSecs": 5.04,
+     "compare": {
+      "documents": [
+       24,
+       24
+      ],
+      "bytesEqual": 21,
+      "admittedEqual": 21,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 21
+    },
+    {
+     "id": "override-removed-Square",
+     "kind": "signature",
+     "secs": 0.8,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 18,
+     "reemittedHandWritten": 18,
+     "touched": 1,
+     "oracleSecs": 5.04,
+     "compare": {
+      "documents": [
+       24,
+       24
+      ],
+      "bytesEqual": 21,
+      "admittedEqual": 21,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 21
+    },
+    {
+     "id": "comment-tail",
+     "kind": "comment",
+     "secs": 0.8,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 18,
+     "reemittedHandWritten": 18,
+     "touched": 1,
+     "oracleSecs": 5.09,
+     "compare": {
+      "documents": [
+       24,
+       24
+      ],
+      "bytesEqual": 21,
+      "admittedEqual": 21,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 21
+    },
+    {
+     "id": "revert-test-body",
+     "kind": "revert",
+     "secs": 0.75,
+     "type": "done",
+     "mode": "delta",
+     "reason": null,
+     "reemitted": 18,
+     "reemittedHandWritten": 18,
+     "touched": 1,
+     "oracleSecs": 5.09,
+     "compare": {
+      "documents": [
+       24,
+       24
+      ],
+      "bytesEqual": 21,
+      "admittedEqual": 21,
+      "onlyOurs": [],
+      "onlyOracle": [],
+      "handWritten": [],
+      "generated": 3,
+      "generatedDiffer": 0,
+      "equal": true
+     },
+     "bytesEqual": 21
+    }
+   ],
+   "result": "passed",
+   "oracleBaseSecs": 15.99,
+   "readySecs": 0.16,
+   "scipJava": "0.0.0-SNAPSHOT",
+   "full": {
+    "documents": [
+     24,
+     24
+    ],
+    "bytesEqual": 21,
+    "admittedEqual": 21,
+    "onlyOurs": [],
+    "onlyOracle": [],
+    "handWritten": [],
+    "generated": 3,
+    "generatedDiffer": 0,
+    "equal": true,
+    "secs": 11.05,
+    "handWrittenBytesEqual": true
+   },
+   "daemons": 1,
+   "groupRssMiBAfterFull": 16.9,
+   "daemonRssMiBAfterFull": 611.0,
+   "groupRssMiBAtEnd": 17.7,
+   "daemonRssMiBAtEnd": 715.3,
+   "deltaSecs": {
+    "p50": 0.85,
+    "max": 0.96,
+    "n": 21
+   },
+   "fullEscalations": [],
+   "groupEmptyAfterEnd": true,
+   "daemonsStoppedAfterEnd": true
+  }
+ ],
+ "result": "passed",
+ "jdk": "25.0.3",
+ "steps": 21,
+ "failures": []
+}
