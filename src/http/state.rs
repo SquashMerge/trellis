@@ -1398,12 +1398,16 @@ impl DaemonState {
             && session.verify().is_ok()
         {
             #[cfg(all(feature = "test-support", unix))]
-            if let Some(path) = std::env::var_os("TRELLIS_TEST_RETAINED_AFTER_STARTUP_SOCKET") {
-                let path = std::path::PathBuf::from(path);
-                if !path.exists() {
-                    let listener = std::os::unix::net::UnixListener::bind(&path)?;
-                    std::fs::write(path.with_extension("ready"), [])?;
-                    let (_stream, _) = listener.accept()?;
+            if let Some(dir) = std::env::var_os("TRELLIS_TEST_RETAINED_AFTER_STARTUP_DIR") {
+                let dir = std::path::PathBuf::from(dir);
+                // Keep the hook one-shot after the owner drops the socket.
+                let ready = dir.join("ready");
+                if !ready.exists() {
+                    let paths = crate::daemon::SocketPaths::new(&dir);
+                    let owner = crate::daemon::SocketOwner::acquire(&paths)?
+                        .ok_or_else(|| std::io::Error::other("retained startup hook is busy"))?;
+                    std::fs::write(ready, [])?;
+                    let (_stream, _) = owner.listener().accept()?;
                 }
             }
             crate::index_coordinator::enqueue_retained_runs(&self.store)?;
