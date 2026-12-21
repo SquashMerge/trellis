@@ -339,6 +339,7 @@ fn admit(
         descriptor.bind_header(&[file_uri(root)?], source_set, revision)?;
         descriptor.check_pages(&limits)?;
         descriptor.check_artifacts(&limits)?;
+        descriptor.check_extensions(&limits)?;
         for relative in descriptor
             .pages
             .iter()
@@ -363,6 +364,7 @@ fn admit(
             budget: stage.budget(&limits),
             module_roots: &module_roots,
             native_config,
+            expansions: std::cell::Cell::new(crate::expansions::Budget::of(&limits)),
         };
         let mut inputs = MemoryInputs {
             pages,

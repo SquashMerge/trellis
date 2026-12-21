@@ -268,7 +268,7 @@ fn compute_symbol_info(
     }
 }
 
-fn text_range_to_scip_range(line_index: &LineIndex, range: TextRange) -> Vec<i32> {
+pub(crate) fn text_range_to_scip_range(line_index: &LineIndex, range: TextRange) -> Vec<i32> {
     let LineCol {
         line: start_line,
         col: start_col,
@@ -390,7 +390,7 @@ impl SymbolGenerator {
     }
 }
 
-fn moniker_to_symbol(moniker: &Moniker) -> scip_types::Symbol {
+pub(crate) fn moniker_to_symbol(moniker: &Moniker) -> scip_types::Symbol {
     scip_types::Symbol {
         scheme: "rust-analyzer".into(),
         package: Some(scip_types::Package {

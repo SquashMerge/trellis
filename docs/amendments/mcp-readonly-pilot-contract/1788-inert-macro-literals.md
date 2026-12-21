@@ -3,7 +3,7 @@
 - **Issue:** [#1788](https://github.com/SquashMerge/trellis/issues/1788)
 - **Owner ruling:** the owner's 2026-12-17 direction to fill partial gaps; the owner approved building rules A–C of the design note [`docs/design/1788-inert-macro-literals.md`](../../design/1788-inert-macro-literals.md) on 2026-12-20, and on 2026-12-20 accepted the two-part acceptance (section 9) and deferred the cross-document resolver (D)
 - **Date:** 2026-12-20
-- **Ratification:** supervisor, under the owner's amendment-ratification delegation (2026-11-08): it adds proofs within the "sound probe" direction ratified for #1738, trusts no name by spelling alone, and changes no stated limit. `std::thread_local!` was ratified by the supervisor on 2026-12-20
+- **Ratification:** Ratified by the supervisor on 2026-12-21, under the owner's amendment-ratification delegation (2026-11-08), after Prime2's source clearance at e4a09617: it adds proofs within the "sound probe" direction ratified for #1738, trusts no name by spelling alone, and changes no stated limit. `std::thread_local!` was ratified by the supervisor on 2026-12-20
 - **Amends:** [#1738 opaque Rust regions](1738-probes-skip-literals.md#what-a-probe-reads-in-an-opaque-rust-region)
 
 These rules read only the regions that producer evidence doesn't settle. A `callee` gap that
@@ -52,7 +52,8 @@ reference gap.
 - **Keywords and `macro_use`.** A keyword of every edition (2015's strict and reserved
   keywords; not `async`, `await`, `dyn`, `try` or `gen`) before `!` is the operator, not a
   macro. `macro_use` is read as the attribute only inside an attribute's brackets or a
-  macro's tokens.
+  macro's tokens, and `use` followed by `<` is a precise-capturing bound
+  (`impl Trait + use<'a>`), not a `use` item.
 - **Generated bindings.** A document proves no listed, ecosystem, `include!` or local
   macro when any of these holds:
   - a `mod`, `use`, `extern`, `macro` or `macro_rules` token appears in a `macro_rules!`

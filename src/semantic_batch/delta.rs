@@ -95,6 +95,12 @@ pub(crate) fn admit_base(
     if settings(&base_generation.generation_id) != Some(delta_settings) {
         return Err(delta_base());
     }
+    // A sidecar-bearing delta's inherited documents take the base's stored entries, so its base
+    // has them too, and a delta of a driver that writes none has a base without them (#1690
+    // B3).
+    if base_descriptor.extensions.is_some() != descriptor.extensions.is_some() {
+        return Err(delta_base());
+    }
     // Rule 3: equal source set, toolchain, config and dependency hashes at C and N.
     if base_descriptor.components != descriptor.components
         || base_descriptor.source_set != descriptor.source_set
@@ -246,6 +252,20 @@ pub(crate) fn base_artifact_pass(
         }
         passes.budget.check()?;
         passes.decode(side, &dest, conn, native, cargo_targets, counters)?;
+        // Each inherited document takes the base capture's stored sidecar entry, re-decoded
+        // under the base identity and charged to the batch's budget (#1690 B3).
+        if let Some(extension) = base.descriptor.extension(entry.ordinal) {
+            let (sidecar, sha256) = store
+                .read_raw_capture_expansions(base.batch_id, entry.ordinal)?
+                .ok_or_else(delta_base)?;
+            if sidecar.len() as u64 != extension.byte_length
+                || sha256 != extension.sha256
+                || crate::scip_raw::sha(&sidecar) != sha256
+            {
+                return Err(delta_base());
+            }
+            passes.check_extension(side, &dest, &sidecar, conn, native)?;
+        }
     }
     // Every skipped base copy's presence is read, unless the analysis gave up.
     crate::store::staging::scratch_write(conn, || {

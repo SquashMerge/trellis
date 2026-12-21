@@ -738,8 +738,15 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
     // metavariable (`$m`).
     let mut dollar = false;
     let mut metavariable = false;
+    // The end of the previous token: the bytes between two tokens are Rust whitespace.
+    let mut separated = 0;
     let mut lexer = Lexer::new(text);
     for (at, end, lexeme) in lexer.by_ref() {
+        // Only separators are written as ASCII spaces; a literal or comment keeps its bytes,
+        // so an `include!` path is looked up as written.
+        blank_rust_spaces(&mut scan.calls[separated..at]);
+        blank_rust_spaces(&mut scan.references[separated..at]);
+        separated = end;
         // A comment between `$` and its name keeps the `$` pending (`$ /* … */ m!`).
         let after_dollar = if lexeme == Lexeme::Comment {
             dollar
@@ -885,8 +892,6 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
     if let Some(at) = lexer.stopped {
         scan.code_string = min(scan.code_string, Some(at));
     }
-    blank_rust_spaces(&mut scan.calls);
-    blank_rust_spaces(&mut scan.references);
     scan
 }
 
@@ -1038,6 +1043,15 @@ impl Identity {
                     KNOWN_CRATES.contains(&word) || listed(word)
                 });
         for at in occurrences(&code, b"use").filter(|&at| boundary(at, 3)) {
+            // #1788: `use<…>` is a precise-capturing bound (`impl Trait + use<'a>`), never a
+            // `use` item, whose tree cannot start with `<`.
+            if code[at + 3..]
+                .iter()
+                .find(|byte| !byte.is_ascii_whitespace())
+                == Some(&b'<')
+            {
+                continue;
+            }
             let tail = &code[at + 3..code.len().min(at + 3 + 4096)];
             // An item this scan cannot read whole proves nothing in the document.
             let Some(end) = tail.iter().position(|&byte| byte == b';') else {
@@ -1430,8 +1444,9 @@ fn word_end(text: &[u8], from: usize) -> usize {
     at
 }
 
-/// Write every non-ASCII or vertical-tab Rust whitespace character in `mask` as ASCII spaces,
-/// so the byte-level readers of a mask see it as whitespace. Offsets are kept.
+/// Write every non-ASCII or vertical-tab Rust whitespace character in `mask`, a run of token
+/// separators, as ASCII spaces, so the byte-level readers of a mask see it as whitespace.
+/// Offsets are kept.
 fn blank_rust_spaces(mask: &mut [u8]) {
     let mut at = 0;
     while at < mask.len() {

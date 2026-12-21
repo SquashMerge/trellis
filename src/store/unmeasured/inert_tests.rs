@@ -481,6 +481,13 @@ fn macro_use_outside_an_attribute_is_an_identifier() {
     ] {
         assert!(identity(document).clean(), "{document}");
     }
+    // A precise-capturing bound is not a `use` item either.
+    for document in [
+        "pub fn f<'a>(x: &'a u8) -> impl Sized + use<'a> { x }\n",
+        "pub fn g() -> impl Fn() + use <> { || () }\n",
+    ] {
+        assert!(identity(document).clean(), "{document}");
+    }
     for document in [
         "#[cfg_attr(all(), macro_use)]\nextern crate helper;\n",
         "#[macro_use]\nfn f() {}\n",
@@ -703,5 +710,51 @@ fn nested_repetitions_are_bounded_in_steps() {
     for deep in [groups.as_str(), document.as_str()] {
         let both = format!("{deep}{shallow}");
         assert!(!inert(&both, "flat!(\"piece\")"), "{both}");
+    }
+}
+
+/// Rust whitespace is written as ASCII spaces only between tokens: a literal keeps its bytes,
+/// so an `include!` path holding U+200E or a vertical tab is looked up exactly as written
+/// (Prime2 on #1799).
+#[test]
+fn a_literal_keeps_its_whitespace_bytes() {
+    for name in ["piece\u{200E}.rs", "piece\u{000B}.rs", "piece\u{2028}x.rs"] {
+        let gap = format!("include!(\"{name}\")");
+        let document = format!("pub fn caller() {{ let _ = {gap}; }}\n");
+        let start = document.rfind(&gap).unwrap();
+        let regions = rust_regions(
+            vec![(start, gap.as_bytes().to_vec())],
+            "src/lib.rs",
+            &identity(&document),
+        );
+        let masks = regions[0].masks.as_ref().unwrap();
+        let expected = format!("src/{name}");
+        assert!(
+            matches!(
+                masks.includes.as_slice(),
+                [(_, Include::Path { path, .. })] if *path == expected
+            ),
+            "{name:?}"
+        );
+        // A separator of the same characters still separates tokens.
+        let spaced = format!(
+            "pub fn caller() {{ let _ = include{}!(\"{name}\"); }}\n",
+            '\u{200E}'
+        );
+        let gap = &spaced[spaced.find("include").unwrap()..spaced.rfind(';').unwrap()];
+        let start = spaced.find(gap).unwrap();
+        let regions = rust_regions(
+            vec![(start, gap.as_bytes().to_vec())],
+            "src/lib.rs",
+            &identity(&spaced),
+        );
+        let masks = regions[0].masks.as_ref().unwrap();
+        assert!(
+            matches!(
+                masks.includes.as_slice(),
+                [(_, Include::Path { path, .. })] if *path == expected
+            ),
+            "{name:?} separated"
+        );
     }
 }
