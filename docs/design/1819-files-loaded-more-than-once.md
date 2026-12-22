@@ -1,6 +1,11 @@
 # Design note: Rust files that several modules load ([#1819](https://github.com/SquashMerge/trellis/issues/1819))
 
-**Status:** Proposed, for design review. Docs only: no product code until it is reviewed.
+**Status:** On hold. Nothing here is approved, and no product code should be built from it.
+
+**The narrower rule in section 2 is disproved.** Two inline modules in one `lib.rs` can each load `shared.rs` and define their
+own `selected`. Both `super` paths then lead to the same file, but the calls differ. So the counts "0 found" lost and 831 gained
+are only candidates. See the
+[review, with compiled counterexamples](https://github.com/SquashMerge/trellis/pull/1828#issuecomment-7958628427). The text below is unrevised.
 
 **The problem.** rust-analyzer analyses a file once, in the first module that loads it. When
 another module loads the same file, two things go wrong:
