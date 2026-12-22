@@ -634,6 +634,40 @@ async fn a_candidate_is_marked_by_its_exact_place_on_the_line() {
     }
 }
 
+/// rust-analyzer resolves a call that an inactive `#[cfg]` takes out of a macro's argument or
+/// body, and its sidecar doesn't say so (#1690). The row is listed, and it settles nothing: no
+/// native call is added, the answer stays partial, and its place stays unverified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_an_inactive_cfg_strips_is_listed_and_settles_nothing() {
+    let before = "    passthrough!({ #[cfg(any())] { ";
+    let text = format!("{before}target(); }} 0 }});\n");
+    for from_body in [false, true] {
+        let world = published_from(ReferenceCheckout::publish_expanded_line(&MacroLine {
+            from_body,
+            text: &text,
+            at: before.len() as i32,
+            callee: "target",
+            name: "target",
+        }))
+        .await;
+        let mut session = world.checkout.session(ToolSet::Default);
+        let answer = ask(
+            &mut session,
+            "trellis_incoming_calls",
+            json!({"schemaVersion":1,"symbolId":world.target,"compact":true}),
+        );
+        let data = &answer["data"];
+        assert_eq!(producer_calls(&data["callers"]).len(), 1, "{data}");
+        assert_eq!(data["callers"].as_array().unwrap().len(), 2, "{data}");
+        assert_eq!(data["completeness"]["status"], "partial", "{data}");
+        let candidates = gap_candidates(&answer);
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        assert_eq!(candidates[0]["unverified"], true, "{candidates:?}");
+        // Only a call written in the source can be the candidate.
+        assert_eq!(candidates[0]["producerCall"] == true, !from_body);
+    }
+}
+
 /// The first `gapCandidates` in an answer.
 fn gap_candidates(answer: &Value) -> Vec<Value> {
     match answer {
