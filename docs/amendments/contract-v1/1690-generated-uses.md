@@ -36,6 +36,9 @@ lists these as `generated` records.
 - **One row.** Rows are still one per document version, range and target. A generated use and
   another proof of the same row follow the existing order: a call first, then the origin, then
   the smallest fact digest and captured proof ID.
+- **An included file.** A call in a file brought in by `include!` can be listed twice: as a
+  native call in that file, and as a producer call at the `include!`. The producer call is not
+  counted.
 
 ## Skips
 
