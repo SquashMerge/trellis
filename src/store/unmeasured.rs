@@ -3356,6 +3356,41 @@ impl EvidenceResponse {
     }
 }
 
+/// The reference gaps of revision `?1`, for the selected producers `?2` and, when not null,
+/// only the documents in the JSON array `?3`. That list is read once: a subquery that names
+/// an outer column would parse it again for every document (#1820).
+const REFERENCE_GAPS: &str = "SELECT n.source_set_id,m.language,m.path,m.vid,v.byte_length,m.coverage_state,
+                    m.coverage_diagnostic,f.available,
+                    EXISTS(SELECT 1 FROM native_version_capability_gaps known WHERE known.vid=m.vid),
+                    g.start_byte,g.end_byte,proof.start_byte IS NOT NULL
+             FROM revision_documents m
+             JOIN native_revisions n ON n.id=m.revision_id
+             JOIN document_versions v ON v.vid=m.vid
+             LEFT JOIN native_version_capability_families f ON f.vid=m.vid AND f.kind='reference'
+             LEFT JOIN native_version_capability_gaps g ON g.vid=m.vid AND g.kind='reference'
+             LEFT JOIN json_each(?2) producer ON producer.key=m.language
+             LEFT JOIN semantic_coverage c ON c.revision_id=m.revision_id AND c.producer_id=producer.value
+                AND c.language=m.language AND c.path=m.path AND c.requested=1 AND c.selected=1
+                AND c.state IN ('complete','partial')
+             LEFT JOIN semantic_payloads p ON p.payload_id=c.payload_id AND p.version_id=v.id
+             LEFT JOIN semantic_reference_regions proof ON proof.payload_id=p.payload_id
+                AND proof.start_byte=g.start_byte AND proof.end_byte=g.end_byte
+                AND m.language<>'rust'
+                AND NOT EXISTS (
+                    SELECT 1 FROM semantic_projection_origins o
+                    WHERE o.revision_id=c.revision_id AND o.producer_id=c.producer_id
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM semantic_coverage_freshness cf
+                    WHERE cf.revision_id=c.revision_id AND cf.tuple_id=c.tuple_id AND cf.freshness<>'fresh'
+                )
+             WHERE m.revision_id=?1 AND m.coverage_selected=1
+               AND (m.coverage_state IN ('partial','failed') OR f.available IS NOT 1 OR g.vid IS NOT NULL)
+               AND (?3 IS NULL OR (n.source_set_id,m.language,m.path) IN
+                   (SELECT value->>'sourceSetId',value->>'language',value->>'path'
+                    FROM json_each(?3)))
+             ORDER BY m.path,m.language,g.start_byte,g.end_byte";
+
 impl EvidenceResponse {
     /// Probe the union of reference-relevant documents for the subjects actually retained
     /// by the display. A single subject uses exactly the same inventory and proof read.
@@ -3443,39 +3478,7 @@ impl EvidenceResponse {
         } else {
             BTreeMap::new()
         };
-        let mut statement = self.db.prepare_cached(
-            "SELECT n.source_set_id,m.language,m.path,m.vid,v.byte_length,m.coverage_state,
-                    m.coverage_diagnostic,f.available,
-                    EXISTS(SELECT 1 FROM native_version_capability_gaps known WHERE known.vid=m.vid),
-                    g.start_byte,g.end_byte,proof.start_byte IS NOT NULL
-             FROM revision_documents m
-             JOIN native_revisions n ON n.id=m.revision_id
-             JOIN document_versions v ON v.vid=m.vid
-             LEFT JOIN native_version_capability_families f ON f.vid=m.vid AND f.kind='reference'
-             LEFT JOIN native_version_capability_gaps g ON g.vid=m.vid AND g.kind='reference'
-             LEFT JOIN json_each(?2) producer ON producer.key=m.language
-             LEFT JOIN semantic_coverage c ON c.revision_id=m.revision_id AND c.producer_id=producer.value
-                AND c.language=m.language AND c.path=m.path AND c.requested=1 AND c.selected=1
-                AND c.state IN ('complete','partial')
-             LEFT JOIN semantic_payloads p ON p.payload_id=c.payload_id AND p.version_id=v.id
-             LEFT JOIN semantic_reference_regions proof ON proof.payload_id=p.payload_id
-                AND proof.start_byte=g.start_byte AND proof.end_byte=g.end_byte
-                AND m.language<>'rust'
-                AND NOT EXISTS (
-                    SELECT 1 FROM semantic_projection_origins o
-                    WHERE o.revision_id=c.revision_id AND o.producer_id=c.producer_id
-                )
-                AND NOT EXISTS (
-                    SELECT 1 FROM semantic_coverage_freshness cf
-                    WHERE cf.revision_id=c.revision_id AND cf.tuple_id=c.tuple_id AND cf.freshness<>'fresh'
-                )
-             WHERE m.revision_id=?1 AND m.coverage_selected=1
-               AND (m.coverage_state IN ('partial','failed') OR f.available IS NOT 1 OR g.vid IS NOT NULL)
-               AND (?3 IS NULL OR (m.language,m.path) IN
-                   (SELECT value->>'language',value->>'path' FROM json_each(?3)
-                    WHERE value->>'sourceSetId'=n.source_set_id))
-             ORDER BY m.path,m.language,g.start_byte,g.end_byte",
-        )?;
+        let mut statement = self.db.prepare_cached(REFERENCE_GAPS)?;
         let mut rows = statement.query(params![selected.key, producers, candidates])?;
         let mut next = rows.next()?;
         let mut blob = None;
@@ -3938,6 +3941,28 @@ mod tests {
         assert_eq!(
             first_match("é".as_bytes(), "rust", true, Probe::Name("é")),
             Some(0)
+        );
+    }
+
+    /// #1820: a list of searched documents is read once, not once for every document.
+    #[test]
+    fn a_document_list_is_read_once() {
+        use crate::store::mcp_read::explore_semantic_tests::PublishedFixture;
+        let fixture = PublishedFixture::new(&[("src/a.rs", "fn A() {}\n")], &[]);
+        let read = fixture.store.evidence_response().unwrap();
+        let plan: Vec<String> = read
+            .db
+            .prepare(&format!("EXPLAIN QUERY PLAN {REFERENCE_GAPS}"))
+            .unwrap()
+            .query_map(params!["", "{}", "[]"], |row| row.get(3))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        let lists: Vec<_> = plan.iter().filter(|step| step.contains("LIST")).collect();
+        assert!(!lists.is_empty(), "{plan:?}");
+        assert!(
+            lists.iter().all(|step| !step.contains("CORRELATED")),
+            "{plan:?}"
         );
     }
 
