@@ -3,7 +3,7 @@
 - **Issue:** [#1744](https://github.com/SquashMerge/trellis/issues/1744), [#1775](https://github.com/SquashMerge/trellis/issues/1775)
 - **Owner ruling:** The owner-approved [Explore-first design §2.1](../../design/1744-explore-first-surface.md#21-the-workspace-kind) adds workspace declaration, checkout rules and endpoints. The approved #1775 brief records the fixed-prefix cursor and published-core work-bound decisions of 2026-12-18.
 - **Date:** 2026-12-18
-- **Ratification:** proposed; t6 ratifies at Pre-PR
+- **Ratification:** Ratified by the supervisor on 2026-12-22 under the owner's amendment-ratification delegation (2026-11-08).
 - **Amends:** [#1584 input and resolution](1584-explore.md#session-selection-and-input), [#1584 applicability](1584-explore.md#applicability-and-defaults), [#1584 rows](1584-explore.md#closed-output-and-rows), [#1584 metadata](1584-explore.md#exact-metadata-and-closure), [#1584 source scope](1584-explore.md#source-scope), [#1584 admission and fit](1584-explore.md#admission-hints-and-fit), [#1639 lookup failures](1639-explore-lookup-failures.md#lookup-failures), [#1705 kind order](1705-explore-rule-targets.md#rule-targets), [#1705 lookup](1705-explore-rule-targets.md#lookup-failures), [W1 describe](../../mcp-readonly-pilot-contract.md#trellis_workspace_describe-w1), [#780 coverage documents](../../mcp-readonly-pilot-contract.md#amendment-780-describe-pages-the-failed-and-partial-semantic-documents)
 
 `toolVersion` is **76** (after #1795 takes 75), once for the
@@ -83,12 +83,13 @@ section is structurally partial. Applicable hints use pinned Explore rule
 targets. Missing/invalid rules, building, bounded work, deadlines and revision
 conflicts are typed failures; an attempted failure fails the whole call.
 
-**Approved parity boundary, outside N1–N7:** classic `rules_check(paths)`
+**Known parity gap, outside N1-N7:** classic `rules_check(paths)`
 can succeed by scoped fallback after whole-core `bounded_work`. Explore
 returns typed `bounded_work` in that case. Where both succeed, rows, order,
 headers and path selection are equal. The named
-`explore_workspace_1775_bounded_core` test records this gap. Carry it into the
-design slices 8–9 removal decision; it is not an unqualified parity claim.
+`explore_workspace_1775_bounded_core` test records this gap. Nothing is lost
+while the classic tool remains. Removing it (design slices 8-9) needs the
+owner's own approval of this gap.
 
 Endpoints reuse the complete unfiltered #851 extraction order and header.
 They retain matched, serverOnly, clientOnly and duplicate routes. With

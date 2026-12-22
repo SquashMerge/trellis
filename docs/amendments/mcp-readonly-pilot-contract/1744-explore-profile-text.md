@@ -3,7 +3,7 @@
 - **Issue:** [#1744](https://github.com/SquashMerge/trellis/issues/1744), [#1775](https://github.com/SquashMerge/trellis/issues/1775)
 - **Owner ruling:** The owner-approved [Explore-first design §5](../../design/1744-explore-first-surface.md#5-install-skills-and-other-text-per-profile-and-stage) requires guidance to name only tools available in its profile. The approved #1775 brief records t6's 2026-12-18 approval of explicit optional hook rendering selection.
 - **Date:** 2026-12-18
-- **Ratification:** proposed; t6 ratifies all three #1775 amendments at Pre-PR
+- **Ratification:** Ratified by the supervisor on 2026-12-22 under the owner's amendment-ratification delegation (2026-11-08).
 - **Amends:** [#1437 skill serving and lookup](1437-usage-skills.md#skill-serving-and-lookup), [#1437 composed prompt](1437-usage-skills.md#composed-proposal-prompt), [#1456 event descriptions](1456-events-extension.md#event-descriptions), [#1463 command](1463-events-prompt-hook.md#command), [#1463 output](1463-events-prompt-hook.md#output), [#1463 daemon protocol](1463-events-prompt-hook.md#daemon-protocol), [#1705 hints and guidance](1705-explore-rule-targets.md#rule-targets)
 
 `toolVersion` is **76** (after #1795 takes 75), once for the

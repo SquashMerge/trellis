@@ -3,7 +3,7 @@
 - **Issue:** [#1744](https://github.com/SquashMerge/trellis/issues/1744), [#1775](https://github.com/SquashMerge/trellis/issues/1775)
 - **Owner ruling:** The owner-approved [Explore-first design §2.2](../../design/1744-explore-first-surface.md#22-the-metrics-aspect), [applicability](../../design/1744-explore-first-surface.md#25-applicability-after-this-design) and [labels](../../design/1744-explore-first-surface.md#26-completeness-and-labels-per-new-answer) add measured callable rankings to Explore, with the approved one-app and cross-source-set directory populations.
 - **Date:** 2026-12-18
-- **Ratification:** proposed; t6 ratifies at Pre-PR
+- **Ratification:** Ratified by the supervisor on 2026-12-22 under the owner's amendment-ratification delegation (2026-11-08).
 - **Amends:** [#1584 input](1584-explore.md#session-selection-and-input), [#1584 applicability](1584-explore.md#applicability-and-defaults), [#1584 rows](1584-explore.md#closed-output-and-rows), [#1584 metadata](1584-explore.md#exact-metadata-and-closure), [#1584 source scope](1584-explore.md#source-scope), [#1584 admission and fit](1584-explore.md#admission-hints-and-fit), [#989 population](989-ranked-callable-metrics.md#query-and-population), [#989 lifecycle](989-ranked-callable-metrics.md#result-and-lifecycle), [metrics population](../../metrics.md#aggregation-and-unavailability), [metrics read reuse](../../metrics.md#rows-shared-with-architecture-556)
 
 `toolVersion` is **76**, assigned once for the #1775 batch after
