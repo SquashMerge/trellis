@@ -1,6 +1,6 @@
 # Design note: rust-analyzer settles Rust call gaps, calls first (#1789)
 
-**Status:** Proposed, third revision, for design review and owner ratification before any
+**Status:** Proposed, fourth revision, for design review and owner ratification before any
 product code. This is a docs-only change. The amendment texts in
 [section 12](#12-draft-amendment-texts) are drafts.
 
@@ -16,7 +16,9 @@ design for references.
 review](https://github.com/SquashMerge/trellis/pull/1814#issuecomment-7938409133) cleared the
 checker (slice 1) and held the rest. The principle now is: **where a case is hard to prove, give no
 credit, rather than add a mechanism.** Source loaded more than once, code behind a `cfg`,
-files loaded by a macro and `OUT_DIR` all lose their credit.
+files loaded by a macro and `OUT_DIR` all lose their credit. [The third
+review](https://github.com/SquashMerge/trellis/pull/1814#issuecomment-7939113142) cleared an
+unreleased prototype (slice 2a) and asked for the corrections in this fourth revision.
 
 ## Summary
 
@@ -122,8 +124,12 @@ then classifies each call by **what it resolves to, not by how it is written**:
 | `indirect` | Proved to be a closure, a function pointer or an `Fn` value | None: the `functionValues` limit |
 | `open` | Everything else | The gap stays open |
 
-- **An exact function item is recorded however it is written.** `({ chosen })()` and `(chosen)()` both
-  name `chosen`. `let f: fn() = chosen; f()` is `indirect`.
+- **Exact resolution comes first.** A callee whose type is one exact function item is recorded, whatever its
+  spelling: `({ chosen })()`, `(chosen)()`, and `let f = crate::chosen; f()`, which `rustc` compiles to a direct
+  call. `let f: fn() = crate::chosen; f()` goes through a pointer, so it is `indirect`.
+- **`dispatch` holds the trait slot's own name,** from its declaration, not the name at the call. `let f = T::r#type;
+  f(v)` adds `type`. Names are normalized as the query's are. If the slot or its name isn't certain, the call is
+  `open`. An entry that counts dispatch calls but lacks their names is rejected.
 - **The arguments and bodies are still walked.** Calls inside a closure are counted like any others.
 - **"Outside" means outside the checkout, not outside the crate.** A function of this checkout in a
   file the run didn't emit is `open`.
@@ -152,13 +158,15 @@ then classifies each call by **what it resolves to, not by how it is written**:
 
 `instances` counts **every place** that brings the file into the run, not the crates it is in:
 
-- each target root;
-- each module in each crate's module tree whose source is that file, so `#[path = "../shared.rs"]` in two
-  modules counts 2;
-- each `include!` of the file, wherever it is written.
+- each module in each crate's module tree whose source is that file, a crate's root module included, so
+  `#[path = "../shared.rs"]` in two modules counts 2;
+- each *expansion* of an `include!` of the file. One written `include!` that a macro repeats counts each time.
 
 A `mod name;` inside a function body, or written by a macro, isn't in that inventory for certain, so
-the file it loads counts as unknown. Trellis adds up the counts from every credited workspace.
+the file it loads counts as unknown. **If a load's destination isn't known,** any file of that workspace could be
+loaded again, so the whole workspace gets no credit. A load that is known to go to `OUT_DIR` or outside the
+checkout doesn't have that effect. Trellis adds up the counts from every credited workspace. A workspace
+that failed or is missing is named in the answer's coverage, never dropped in silence.
 
 **Any count but 1 means no credit:** the file's gaps stay open, its call sites stay unproven, and a
 function declared in it can't be `complete`. So two definitions never share one position key.
@@ -186,7 +194,9 @@ would load each once. So would a later driver that merges every instance. Neithe
    dispatch calls, and every `n` is positive.
 4. **The closure:** each trigger in `needs`, followed to the end, exists and passes. A missing, repeated,
    cyclic or capped one fails.
-5. **The records:** each key is unique, each place is an active range of the document, and each target is a
+5. **The blockers:** a `dispatch` name blocks even when no row could be shown for its call. A record whose target
+   Trellis can't identify opens its trigger, since there is no target to block.
+6. **The records:** each key is unique, each place is an active range of the document, and each target is a
    function Trellis has at that exact position, in a document with one instance.
 
 A failure leaves those gaps open. **Trellis can't detect a call the driver left out or put in the wrong
@@ -239,8 +249,9 @@ A Rust `callee` gap G in document D is settled when **all** of these hold:
 trigger; and anything Trellis's own inventory lists that the driver didn't report.
 
 **A direct `include!("file.rs")`** in source, resolved to the compiler's own macro and naming a captured
-document, needs no credit of its own. #1738 already follows it, and that document answers for its text,
-under its own instance count.
+document, needs no credit of its own: #1738 already follows it and searches that document's text. That is the existing textual
+rule with its existing fallbacks. It isn't a proof about the calls in the included file, which needs that file's own
+credit and an instance count of 1.
 
 **Trait dispatch blocks by name.** Keeping the whole gap open would leave 4,802 more gaps open and give 0
 answers, because `format!`, `assert_eq!` and `json!` all make trait calls. Instead, a `dispatch` name N in a gap
@@ -257,8 +268,9 @@ question.
 
 **Built-in derives** aren't expanded by rust-analyzer. The driver accepts only the compiler's own `Clone`,
 `Copy`, `Debug`, `Default`, `Eq`, `Hash`, `Ord`, `PartialEq` and `PartialOrd`, by definition. Each
-adds a fixed set of `dispatch` names, and the checker must confirm those sets against `rustc`'s expansion on the
-pinned toolchain. Any other unexpanded derive is `open`.
+adds a fixed set of `dispatch` names, larger than it needs. That is allowed only if the compiler's own expansion
+code, at the pinned toolchain, is shown to make no other call to a function of the checkout. A passing fixture isn't
+that proof. A derive without it, and any other unexpanded derive, is `open`.
 
 **Where indirect calls stop blocking.** Old C5 clause 6 kept a gap open for any call without a name. Now a call
 *proved* `indirect` doesn't, because the published `functionValues` limit already says that Trellis doesn't follow
@@ -266,10 +278,9 @@ it. That is a limit of the answer, not proof that the call can't reach X. An unp
 
 ## 4. What the answer claims
 
-**It is rust-analyzer's test-enabled analysis, not a Cargo build.** rust-analyzer 0.0.346 turns on `cfg(test)`
-for every local crate, adds `cfg(rust_analyzer)`, and analyses each target once. In a real `cargo test`, the
-library is built twice: plain for the crates that use it, and with `cfg(test)` for its own tests. No Cargo
-command builds what rust-analyzer analyses.
+**It is rust-analyzer's test-enabled analysis, not a Cargo build.** As the pinned driver loads it, rust-analyzer
+0.0.346 turns on `cfg(test)` for local crates, adds `cfg(rust_analyzer)`, and analyses each target once. In a real `cargo test`, the
+library is built twice: plain for the crates that use it, and with `cfg(test)` for its own tests.
 
 So `complete` here means: **in the listed analysis, every call to X that Trellis's relation covers is
 shown.** It doesn't mean "in `cargo build`" or "in `cargo test`". A `#[cfg(test)]` item that hides a function can
@@ -285,13 +296,19 @@ completeness.builds: {analysis:"rust-analyzer 0.0.346", toolchain:"1.99.1",
 
 - **Each package's targets are named,** with its features. A shared value is written once. A
   package whose build script adds a `cfg` lists it.
-- **`cfg` holds what was added** to the toolchain's own set for that triple, which the two fields above it fix.
+- **`cfg` holds what differs** from the toolchain's own set for that triple, additions and removals. A package or
+  target whose set differs from the shared one lists its own. A host target, such as a build script or proc macro,
+  gives its role, and its triple if that differs. A difference that can't be written down means no credit.
 - **It is read back from the loaded graph.** If a target root doesn't load, or a build script, proc macro
   or `cargo metadata` fails, the workspace gives no credit.
 - **At most 2,048 bytes.** This repository's eight workspaces need about 1.2 KB. If the list doesn't fit,
   the answer isn't `complete`.
 - **All the evidence is from the same analysis.** Rows, exclusions and bindings used by a `complete`
   answer come from the listed run. A target that isn't active there keeps the answer below `complete`.
+
+**The checker can't use plain `cargo test` for all of this.** It needs compiler runs with each context's `cfg`,
+features and dependencies, or a proof that a Cargo target matches it. A context without either isn't
+promoted. The 39,825 calls are a sample from one repository, not a proof that the two agree.
 
 `drivers/pyrefly` and `drivers/rust-analyzer` need a `vendor/` tree that isn't in the checkout, so they
 get no credit.
@@ -301,22 +318,30 @@ get no credit.
 **A full emission isn't a full run.** The driver's `full` step writes everything again from the
 analysis it already holds. It doesn't reload the crate graph or run build scripts.
 
+**A new process isn't enough either.** Cargo reuses a build script's stored output when its declared inputs haven't
+changed. In the reviewer's compiled test, a run with the same target directory kept an old `cargo:rustc-env` value, and
+a clean one gave the new value.
+
 **A credited run** does all of this:
 
-1. It starts a new driver process, which loads the crate graph, runs the build scripts and loads the proc macros.
-2. It emits every document from that state, with nothing reused from a delta cache.
-3. Its build inputs have the same fingerprint before loading and after emission, and so do the captured
-   sources.
+1. It starts a new driver process, which loads the crate graph and the proc macros.
+2. **It uses a target directory of its own, empty at the start** for this checkout's build scripts and proc macros.
+   So each of them runs, or is built, for this run. Registry dependencies may come from a cache keyed by the lock file,
+   toolchain, features and flags.
+3. It emits every document from that state, with nothing reused from a delta cache.
+4. **It checks what it read, not what is on disk now.** The driver reports the hash of every checkout file it loaded.
+   Each must equal the captured source.
 
-**The fingerprint** covers the manifests, lock file, Cargo configuration and toolchain; the paths the driver
-already tracks for build scripts and proc macros (`build_inputs`); the values of each
-`rerun-if-env-changed` variable; and the environment Trellis passes on.
+**The seal** is the source revision, the artifact, the driver's pin, and a fingerprint of the build inputs: manifests,
+lock file, Cargo configuration, toolchain, the paths the driver tracks (`build_inputs`), each
+`rerun-if-env-changed` value, and the environment Trellis passes on. Import, publication and a pinned read compare
+it with the published revision. Any mismatch gives no credit.
 
-**The credit is sealed** to the source revision, the artifact, the driver's pin and that fingerprint, for each
-workspace. Import, publication and a pinned read each compare the seal. Any mismatch gives no credit.
-
-**A build script can read something it doesn't declare.** Trellis can't see that change. It can only alter
-`cfg` values, which the answer lists as they were, and generated files, which get no credit.
+**What remains.** A build script or proc macro can read something it doesn't declare: a clock, the network, or another
+file. Its `cfg`s, environment values and macro output can then change with no edit that Trellis sees. So the claim is about
+**this recorded run**, and a later run could differ. A workspace whose build script declares nothing gets
+Cargo's default, its whole package. Whether that limit is acceptable is part of
+[question 2](#13-questions-for-the-owner).
 
 **What this means in use:**
 
@@ -353,7 +378,9 @@ code of this project, and the harness copies them with its own rules. Trellis al
 **For users,** a repository that includes generated Rust gets no `complete` until option 2 or 3 is built. That is
 common with `prost`, `tonic` and `bindgen`, so it is the first follow-up to consider.
 
-**The benchmark must compare the same tasks** before and after these changes, on a corpus that has them.
+**The ignore file changes what is searched, so it is a separate decision.** It doesn't show that those files have no
+calls. The benchmark must run the same tasks on both the old and the new corpus, and say what was left out. Without it, this
+design raises nothing here. Both shapes stay in the adversarial fixture, where they are searched.
 
 ## 7. What the answer must show
 
@@ -368,7 +395,7 @@ common with `prost`, `tonic` and `bindgen`, so it is the first follow-up to cons
   string. A generated row on the derive doesn't prove which string it came from.
 - **`#[serde(with = "codec")]`** names no function. If the derive settles, its calls are recorded. If not, the gap
   stays open. This design relies on no limit for it.
-- **A call under another name** (`use X as Y`) keeps X below `complete`, as does such a `use` in a document
+- **A call under another name** (`use X as Y`, or `let y = X; y()`) keeps X below `complete` unless its row is shown, as does such a `use` in a document
   without credit.
 
 **Surfaces.** Standalone `trellis_incoming_calls` and Explore's `callers` change. Outgoing calls, call graphs
@@ -381,8 +408,9 @@ A call site spelled like X is *unproven* until a binding shows where it goes. Tw
 doesn't name X. Both need a credited document, an active call with exactly one target in this analysis,
 and X active in the same analysis.
 
-- **A local value.** The callee is a plain name that the driver proved to be a variable or closure of the same
-  document, and X isn't local. This says only that the site isn't a *direct* call to X. A value holding X
+- **A local value.** The callee is a plain name that the driver proved to be a closure or a pointer held in a
+  variable of the same document, and X isn't local. A variable that holds an exact function item is a call to that
+  function, so it never counts here. This says only that the site isn't a *direct* call to X. A value holding X
   is the `functionValues` limit. Parameters, fields, nested functions and inferred callables stay
   unproven.
 - **A trait's method.** The call is a `dispatch` call, and X is a free function or an inherent method. The
@@ -446,8 +474,8 @@ repository tooling and never ships.
 |---|---|---|---|
 | 0 | **#1813** and **#1690 slice 4** | — | Merged. Neither gives credit |
 | 1 | **The checker** and fixture (cleared, in progress) | — | It fails on every injected fault |
-| 2a | **A driver prototype,** unreleased | 1, question 1 | Its real output gives at least 60% and 6 hard2 functions. Otherwise stop |
-| 2b | **The driver release** | 2a | Qualified on three targets |
+| 2a | **A driver prototype,** unreleased (cleared, in progress) | — | Its real output gives at least 60% and 6 hard2 functions, with no unexplained missed call. Otherwise stop |
+| 2b | **The driver release** | 1, 2a, question 1 | Qualified on three targets |
 | 3 | **Read format 2** and pin the driver | 2b | Every import check has a failing test. No answer changes |
 | 4 | **Settlement,** exclusions, `builds`, rows from records | 0, 3, question 2 | Built, but **not switched on** |
 | 5 | **The two repository changes** | — | No document here holds every name |
@@ -492,8 +520,8 @@ the two exclusions; the by-name trait rule; renamed calls blocking; `count`; and
 > about a region that wasn't inventoried. Missing, capped, stale, rejected or ambiguous evidence leaves the gap
 > open. Other causes in the document stay. Outgoing calls, call graphs and references get no credit.
 >
-> A trait method's name in a settled gap keeps every trait method and trait `impl` method of that name below
-> `complete`.
+> A trait slot's declared name, called in a settled gap, keeps every trait method and trait `impl` method of that name below
+> `complete`, whether or not a row for that call exists. A dispatch call whose slot name is unknown leaves the gap open.
 
 ### 12.2 The driver's sidecar, format 2 (slices 2 and 3)
 
@@ -506,7 +534,8 @@ the two exclusions; the by-name trait rule; renamed calls blocking; `count`; and
 ### 12.3 #1674, incoming calls (slice 4)
 
 > In a credited document, a listed caller is not unproven for a declaration when its direct callee is
-> proved to be a variable or closure of that document and the declaration isn't local; or when it
+> proved to be a closure or function pointer held in a variable of that document, and not an exact function item, and the
+> declaration isn't local; or when it
 > calls a trait's method and the declaration is a free function or an inherent method. This changes neither
 > `boundHere` nor any graph edge. A declaration that isn't active in the listed analysis, that is in a file with
 > more than one instance, or that is called under another name, is not `complete`.
@@ -523,20 +552,24 @@ the two exclusions; the by-name trait rule; renamed calls blocking; `count`; and
 > A format 2 call record supplies its row, whatever symbol the SCIP occurrence at that token has. A record
 > whose row is refused, unmatched or cut keeps its target below `complete`. A row on an earlier page of the
 > same pinned read counts as shown. A row carries `count`. A `literal` candidate clears only when a record's own
-> place is that literal.
+> place is that literal, its target is this declaration, and its row was admitted and shown. `count` is that record's
+> own number. An unshown or unrelated record clears nothing.
 
 ## 13. Questions for the owner
 
-1. **May we release a new rust-analyzer driver for this?** *Recommended: yes, after the prototype passes its
-   gate.* Without a change, no Rust answer in this repository can be `complete`.
+1. **May we release a new rust-analyzer driver for this?** Asked when slice 2b starts, not now. The prototype needs no
+   answer. *Recommended then: yes, if it passed its gate.* Without a change, no Rust answer in this repository can be `complete`.
 2. **May `complete` rest on rust-analyzer's own analysis, if the answer says so?** It has `cfg(test)` on everywhere,
-   and isn't exactly any Cargo build. *Recommended: yes.* In 39,825 calls here, the test and plain builds never
-   disagreed. The alternative is `rustc`, which does check named builds.
+   and isn't exactly any Cargo build. It is also a claim about one recorded run
+   ([section 5](#5-freshness)). *Recommended: yes.* In a sample of 39,825 calls here, the test and plain builds never
+   disagreed. The alternatives are to credit only contexts matched to a real build, to wait, or `rustc`, which checks
+   named builds.
 3. **Is it acceptable at first that an edit takes `complete` away until the next full run?** It applies to every
    workspace the answer uses, and took about 5 minutes here. *Recommended: yes, and measure it.* The
    alternatives are to keep today's statuses until delta runs are proved safe, or to ship `rustc`, which is its
    own decision.
-4. **When an agent keeps only the rows, should the first row say that `complete` is limited to one build?** A
+4. **When an agent keeps only the rows, should the first row say that `complete` is limited to the listed
+   analyses?** A
    `"buildScoped":true` marker costs 19 bytes, inside the budgets of #1790 and #1795. It would be on the first
    incoming row only. The full list stays in the header either way. *Recommended: yes.*
 
