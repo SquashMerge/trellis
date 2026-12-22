@@ -1,7 +1,7 @@
 # Design note: rust-analyzer settles Rust call gaps, calls first (#1789)
 
-**Status:** Proposed, fourth revision, for design review and owner ratification before any
-product code. This is a docs-only change. The amendment texts in
+**Status:** Proposed, fifth revision. **Deferred to 0.4** by the owner on 2026-12-22, after the prototype's results
+([section 1](#1-evidence)). A docs-only change with no product code. The amendment texts in
 [section 12](#12-draft-amendment-texts) are drafts.
 
 **What it is.** The owner decided on 2026-12-21, on
@@ -12,13 +12,10 @@ replaces R1, R2's deferral and the build order in
 [the earlier #1789 note](1789-target-scoped-reference-completeness.md), which stays the
 design for references.
 
-**What changed in this revision.** [The second
-review](https://github.com/SquashMerge/trellis/pull/1814#issuecomment-7938409133) cleared the
-checker (slice 1) and held the rest. The principle now is: **where a case is hard to prove, give no
-credit, rather than add a mechanism.** Source loaded more than once, code behind a `cfg`,
-files loaded by a macro and `OUT_DIR` all lose their credit. [The third
-review](https://github.com/SquashMerge/trellis/pull/1814#issuecomment-7939113142) cleared an
-unreleased prototype (slice 2a) and asked for the corrections in this fourth revision.
+**What changed in this revision.** It carries the prototype's measured results, which replace the simulated ones as the
+basis for a decision. It adds the ambiguous-macro refusal, a compact format 2, what narrower blocking could and
+couldn't give, and the cost. A workspace whose inventory is missing now always withholds credit, with no exception for a
+workspace proved disjoint. The standing principle is unchanged: **where a case is hard to prove, give no credit.**
 
 ## Summary
 
@@ -29,28 +26,129 @@ unreleased prototype (slice 2a) and asked for the corrections in this fourth rev
   repository can be `complete`.
 - **What it claims.** It covers rust-analyzer's own analysis, with `cfg(test)` on. That is not exactly any
   Cargo build. The answer names it, and lists its packages, targets, features and `cfg`.
-- **Expected result here (simulated):** 6,445 of 8,731 production functions (74%), 17 of the 30
-  sampled questions, and **6 of the 8 hard2 functions**. The last revision claimed 8. The two that
-  are lost are called from test files that several test targets load.
+- **The prototype failed its gate.** With every refusal in place it gave 0 functions here, 0 of the 30 questions and 0 of the
+  8 hard2 functions. The gate was 60% and 6 of 8.
+- **The cause here was a mistake in one refusal,** which read macro names from Markdown files. With that refusal switched
+  off, the same records give 6,828 of 8,731 functions (78%), 19 questions and 6 hard2 functions, with no missed call found.
+  The corrected refusal is written but has never been compiled or run, so 78% isn't a result of this design.
+- **Three other Rust repositories gave 0.** One gap that could name any function blocks every function, and each of the
+  three has at least one. This is the main problem, and correcting the refusal doesn't change it.
+- **It adds almost no new callers.** [#1690](https://github.com/SquashMerge/trellis/issues/1690)'s slice 4 already lists about 99% of the macro calls that
+  could be checked here. What this design adds is the word `complete`.
 - **Two small changes to this repository are needed too:** a one-line edit and an ignore file.
-  Without them the result is 0.
-- **`rustc`, under the same refusals,** gives 6,564 functions (75%), 18 questions and 6 hard2
-  functions. It doesn't need the loaded-once refusal in the same form. Without it, `rustc` gives
-  6,764 (77%), 18 and 8.
+  Without them the result is 0, whatever else is fixed.
+- **`rustc`, under the same refusals,** was simulated at 6,564 functions (75%), 18 questions and 6 hard2 functions here.
+  It has the same any-name problem elsewhere.
 - **After an edit to a Rust file,** answers go back to `textual` or `partial` until the next full
   run finishes. That took about 5 minutes here.
 
 ## 1. Evidence
 
-**The figures come from a simulation.** They say "no other misses detected by this simulation", not
-"no false answers". The inputs are recorded output of the released driver, recorded `rustc` facts,
-and an index of this repository. A function counts as `complete` only when nothing would make its
-answer `partial`.
+### What the prototype gave
+
+An unreleased driver (slice 2a) ran three times on this repository at one pinned revision. The same evaluator applied
+section 3's rule to its records, and compared them with recorded `rustc` facts. The evaluator was fixed and committed before
+the second run.
+
+| | Run 1 | Run 2 | Run 3 |
+|---|---:|---:|---:|
+| Change from the run before | — | Refuse inactive definitions and ambiguous macro names | Read macro names from tokens, not raw text |
+| Functions `complete` (of 8,731) | 6,843 (78%) | **0** | **0** |
+| Sampled 30, hard2 8 | 19, 6 | 0, 0 | 0, 0 |
+| Functions wrongly `complete` | **2** | 0 | 0 |
+| Macro uses refused as ambiguous | — | 17,353 | about 7,200 |
+| Wall time, CPU | 357 s, 711 s | 412 s, 741 s | 548 s, 767 s |
+| Peak memory | 11.1 GB | 10.4 GB | 8.4 GB |
+| Sidecar (bound 128 MiB) | 123.9 MiB | 125.5 MiB | 125.5 MiB |
+
+- **Run 1's two wrong answers** were functions with two `cfg` versions, where the analysis had only one. The `inactive` rule in
+  section 2 fixes them.
+- **Runs 2 and 3 failed on which files the refusal read.** Run 2 counted a `macro_rules!` quoted in a string. Run 3 still counted
+  ones quoted in this repository's own design notes, which made every `format!` and `env!` ambiguous. A one-crate
+  workspace with a single Markdown line reproduces it.
+- **The correction hasn't run.** Reading only files the compiler could load is written, with its test cases, but not compiled. A
+  fourth run was cancelled when this work moved to 0.4.
+- **With the ambiguity refusal off, run 3 gives** 6,828 functions (78%), 19 and 6, with no missed call found. It is an estimate of
+  what the correction could give, not a safe setting: the refusal exists because rust-analyzer chose the wrong macro in 3 of 21
+  test cases.
+
+**The same driver on three repositories it was not tuned on:**
+
+| Repository (production functions) | `complete` | What could name any function |
+|---|---:|---|
+| thiserror 2.0.21 (15) | 0 | An `OUT_DIR` include, a `compile_error!` in inactive code, and a test file that no captured target compiles |
+| terminfo 0.9.0 (64) | 0 | An `OUT_DIR` include, and 508 uses of a macro whose expansion has built-in derives |
+| A private Rust repository (4,435) | 0 | A missing workspace member, macros with built-in derives, and test modules that several test targets load |
+
+No call was found missing in any of them. With nothing `complete`, that says little.
+
+### Why one gap blocks everything, and what narrower blocking gives
+
+A gap that could name any function blocks every function. Three limits on that were sized from the saved records:
+
+- **Reach:** no crate that could load the file depends on the function's crate.
+- **Visibility:** the function's own visibility keeps it out of every module the file can be.
+- **Uncompiled:** no captured target compiles the file.
+
+**Reach and visibility aren't sound as stated.** Each has a counterexample that compiles and runs. A gap that can't name a function can still
+define a macro, re-export a module or add a trait implementation, and so change what a call *elsewhere* reaches. A trait's method
+breaks both too, because a crate can call an implementation it doesn't depend on.
+
+**What survives, called strict here:** set a gap aside only when no crate that can see its file can name the function, and only for
+free functions and inherent methods. That is an argument with tested counterexamples, not a formal proof. Setting aside a file that no target compiles is sound only if the
+answer lists it. That was 4 files here, 37 in thiserror, 0 in terminfo and 69 in the private repository.
+
+Two direct causes were sized the same way: reading a build script's output as source, and accounting for built-in derives inside
+a macro.
+
+| Functions `complete` | Neither cause fixed | Both fixed | Both, with strict narrowing | *Unsound: all three limits as stated, neither cause fixed* |
+|---|---:|---:|---:|---:|
+| This repository, ambiguity refusal off | 6,828 (78%) | 6,828 (78%) | 7,113 (81%) | *7,274 (83%)* |
+| thiserror | 0 | 0 | 0 | *0* |
+| terminfo | 0 | 39 (61%) | 39 (61%) | *20 (31%)* |
+| The private repository, its missing member tolerated and listed | 0 | 0 | 1,947 (44%) | *2,333 (53%)* |
+
+- **The last column must not be quoted as a result.** It is here to show what the unsound rules would have claimed.
+- **For terminfo, both causes are needed.** Either one alone gives 0. Its generated file is only data, and thiserror's is one re-export.
+  A generated file that holds calls would need a new run to size.
+- **For the private repository, the derive fix and strict narrowing are both needed.** Strict narrowing alone gives 0.
+- **thiserror stays at 0 whatever is built.** All 15 of its functions are trait methods. Trait methods are 17% of terminfo's functions,
+  14% of the private repository's and 9% of this one's. No narrowing helps them.
+
+### What it adds to the caller lists
+
+Calls inside macros to functions of this repository that `rustc` confirms, against an index built by #1690's slice 4:
+
+| | To `src/` functions that aren't tests | To every function |
+|---|---:|---:|
+| Listed by the native index | 7,641 | 15,105 |
+| Listed by #1690's slice 4 | 524 | 892 |
+| **Only in this prototype's records** | **104 (1.3%)** | **107 (0.7%)** |
+
+24 `src/` functions would gain a caller. None of the 30 questions or 8 hard2 functions would change. 95 of the 107 are made by a
+macro's body or a derive, which is what #1690's slice 5 is for.
+
+### What wasn't checked
+
+- **Calls to a trait's implementation.** `rustc`'s saved facts and the prototype both name a trait call by the trait's method, never
+  by the implementation it runs. So "no missed call" says nothing about implementations. 33 of the 6,828 functions are
+  implementations. The table above leaves them out too: up to 958 more trait calls in macros here have a name that some
+  implementation here also has.
+- **364 source calls and 81 calls in macros** are in the driver's records with no `rustc` outcome at that token. They aren't explained.
+- **The corrected ambiguity refusal,** and its rule for files that can't be read (section 2).
+- **Everything in the simulation's list below,** apart from the driver's own output.
+
+### The earlier simulation
+
+**These figures came before the prototype and are kept for comparison.** They didn't apply the rule that every workspace's inventory
+must be present, or the ambiguity refusal, so they aren't evidence that the design passes its gate. They say "no other misses
+detected by this simulation", not "no false answers". The inputs are recorded output of the released driver, recorded `rustc` facts, and an index of this repository. A
+function counts as `complete` only when nothing would make its answer `partial`.
 
 **What the simulation leaves out:**
 
-- **The new driver doesn't exist.** I assume that it records each call the released driver already
-  resolves, and finishes the 1,272 triggers that stop at depth 16. Any call it can't place lowers the
+- **It has no output from a new driver.** It assumes that one records each call the released driver already
+  resolves, and that it finishes the 1,272 triggers that stop at depth 16. Any call it can't place lowers the
   figures.
 - **No product code ran.** Paging, cuts, stale evidence and build identity aren't exercised.
 - **Multiplicity isn't compared.** A generated call is matched by its trigger, not by its count.
@@ -151,6 +249,10 @@ then classifies each call by **what it resolves to, not by how it is written**:
   more than one thing, the driver refuses.** That covers a name that two `macro_rules!` in the workspace declare, in
   whatever file, body or `cfg`; one that an `as` also gives; one that a loaded crate's root also exports; a use before
   the only declaration; and a macro that another macro defines.
+  **Which files declare names.** Every `.rs` file in the checkout, plus every other file that a `mod`, a `#[path]` (inside
+  a `cfg_attr` too) or an `include!` loads in any configuration, and what those load in turn. A quoted definition in prose
+  declares nothing. If a load's file can't be worked out, such as a computed path or `OUT_DIR`, then a bare macro name is ambiguous in every
+  crate that could load that file and every crate that depends on one. *This paragraph is written in the prototype and untested.*
 - **An expansion defines a macro.** That macro's body holds calls that nothing may ever expand, just as a source
   `macro_rules!` body does.
 
@@ -196,18 +298,15 @@ checkout doesn't have that effect. Trellis adds up the counts from every credite
 
 **A count of 1 proves one load only when every workspace's inventory is present.** The required list is every Cargo
 workspace and standalone package whose manifest is in the captured revision. If one failed, is missing, or was withheld
-for an unknown load, it could load any file again and call any function. So **nothing in the checkout gets credit**, unless
-that workspace is proved disjoint from the file and the target in question. The proof needs all of these:
+for an unknown load, it could load any file again and call any function. So **nothing in the checkout gets credit.**
 
-- no manifest path, on either side, leads from one to the other: members, targets, `path` dependencies and `[patch]`;
-- its captured sources write no `path` attribute and no `include!`;
-- every macro they invoke is the compiler's own or is defined in those sources, since any other macro could write
-  such a load.
+**There is no exception for a workspace that looks disjoint.** An earlier revision allowed one when the captured sources wrote no
+`include!` and used no third-party macro. That isn't enough: a local macro can take the name `include` as an argument and write
+`$loader!("../shared.rs")`. Leaving a workspace out of the corpus is a separate decision, reported as such, and not a proof.
 
 Naming the workspace in the answer's coverage isn't a substitute. Here `drivers/pyrefly` and
-`drivers/rust-analyzer` use other packages' macros, so neither can be proved disjoint. They must load, with their
-`vendor/` tree prepared, or be ignored. The estimates in section 1 credit files without this rule, so they are too high until
-the prototype has run both.
+`drivers/rust-analyzer` must load, with their `vendor/` tree prepared, or be ignored. The prototype ran the second with its
+tree prepared. It left `drivers/pyrefly` out, as a corpus decision.
 
 **Any count but 1 means no credit:** the file's gaps stay open, its call sites stay unproven, and a
 function declared in it can't be `complete`. So two definitions never share one position key.
@@ -399,7 +498,8 @@ Cargo's default, its whole package. Whether that limit is acceptable is part of
 
 ## 6. The last blockers
 
-Three files here hold a gap that could name any function. Each alone makes every answer `partial`.
+Three files here hold a gap that could name any function. Each alone makes every answer `partial`. The prototype's figures
+assume all three are fixed, and that `drivers/pyrefly` is ignored as well.
 
 | File | Fix |
 |---|---|
@@ -411,7 +511,7 @@ Three files here hold a gap that could name any function. Each alone makes every
 
 | Option | Cost | Result here |
 |---|---|---|
-| **1. Leave it blocking, and change this repository** | Two lines in `.ignore` | 6,445 functions |
+| **1. Leave it blocking, and change this repository** | Three lines in `.ignore`, with `drivers/pyrefly` | No `OUT_DIR` gap left |
 | 2. Keep a sealed copy of the generated bytes, and detect changes | A bounded store, new rules for races and missing output, and a change to ruling 10 of #1795 | The same |
 | 3. Claim only the bytes recorded at the time | A ruling, and an answer whose text says so | The same |
 
@@ -420,8 +520,8 @@ Three files here hold a gap that could name any function. Each alone makes every
 code of this project, and the harness copies them with its own rules. Trellis already honours a root
 `.ignore`. The cost is that Trellis, and tools such as `rg`, no longer search those two directories.
 
-**For users,** a repository that includes generated Rust gets no `complete` until option 2 or 3 is built. That is
-common with `prost`, `tonic` and `bindgen`, so it is the first follow-up to consider.
+**For users,** a repository that includes generated Rust gets no `complete` until option 2 or 3 is built. Two of the three
+other repositories have such an include in the crate itself ([section 1](#1-evidence)). So for anyone but this repository, option 1 isn't enough.
 
 **The ignore file changes what is searched, so it is a separate decision.** It doesn't show that those files have no
 calls. The benchmark must run the same tasks on both the old and the new corpus, and say what was left out. Without it, this
@@ -469,9 +569,9 @@ revision's model these two bindings gave 761 functions and 4 questions. They shi
 
 | | rust-analyzer, format 2 | `rustc` |
 |---|---|---|
-| Functions, questions, hard2 | 6,445 (74%), 17, 6 | 6,564 (75%), 18, 6 |
+| Functions, questions, hard2 (simulated) | 6,445 (74%), 17, 6 | 6,564 (75%), 18, 6 |
 | If files loaded more than once are covered | 6,627 (76%), 17, 8 | 6,764 (77%), 18, 8 |
-| Basis | Estimated: the driver isn't built | Measured by the spike's probe |
+| Basis | A simulation. The prototype gave 0 ([section 1](#1-evidence)) | Measured by the spike's probe |
 | Files in several crates | A new mechanism | Compiled once per crate already |
 | One file twice in one crate | A new mechanism | Also needs work: both instances share one position |
 | What it claims | Its own analysis | A named Cargo build |
@@ -480,10 +580,10 @@ revision's model these two bindings gave 761 functions and 4 questions. They shi
 | What ships | One pinned driver per target, as now | A compiler plugin on unstable internals, matched to each project's toolchain |
 | Code that doesn't compile | Still analysed | No facts at all |
 
-**Recommendation: keep rust-analyzer, but settle it with the prototype.** The yields are close. `rustc` has the
-clearer claim, and gets the last two hard2 functions with less work. It would also tie Trellis to every
-project's compiler, which is the reason the owner made it a checker only. The prototype gate in
-[section 2](#size-and-risk) decides whether that question comes back.
+**No recommendation between them for 0.4.** The earlier one was to let the prototype decide, and it failed its gate. `rustc` has the
+clearer claim and would have the same any-name problem in other repositories, since `OUT_DIR`, uncompiled files and shared test
+modules aren't rust-analyzer's fault. It would also tie Trellis to every project's compiler, which is why the owner made it a
+checker only.
 
 ## 10. Checking it with `rustc`
 
@@ -513,6 +613,10 @@ repository tooling and never ships.
 | A macro that recurses 20 times, and one past each limit | Settled, and left open |
 | `mod` from a macro, and `OUT_DIR` | The gap stays open |
 | A second workspace loads the file, and its run fails | No credit, as with two loads. Never credit for one |
+| The same, where the load is written by a local macro given the name `include` | No credit for any caller or target |
+| Markdown that quotes a `macro_rules!`, and the same text in a string | Declares nothing |
+| `include!("macros.txt")` or `#[path = "x.txt"] mod m;` that redefines `format`, the second also behind an inactive `cfg_attr` | `format!` is refused |
+| An `OUT_DIR` include that defines `vec` | `vec!` is refused in that crate and those that depend on it, and nowhere else |
 | A `cfg` that removes a call before the expansion is walked | The gap stays open, though the tree looks clean |
 | A build script's source changes, and Cargo reuses or compiles other bytes | No credit |
 | A trait method's name, and a same-name function whose kind isn't proved | Blocked |
@@ -532,10 +636,28 @@ repository tooling and never ships.
 | 6 | **Generated rows** (#1690 slice 5) with `count` | 4 | The clap and serde calls are listed |
 | 7 | **Switch it on** | 4, 5, 6 | The checker passes on this exact product, standalone and Explore |
 
-**The prototype's gate.** Starting 2a needs nothing. *Accepting* its result needs slice 1's controls for the
+**The prototype's gate: not passed.** Starting 2a needs nothing. *Accepting* its result needs slice 1's controls for the
 refusals it relies on. Its real output must then give at least 60% of functions and 6 of 8 hard2 functions, with no
 unexplained missed call. A load inventory, a `cfg` or a set of compiled bytes that can't be proved counts as a
 refusal in those figures, not as credit.
+
+**What shipping it would cost.** These sizes are a judgement, not a measurement. The prototype has about 1,050 lines of driver code so far, before
+tests.
+
+| Part | Rough size | What a user sees |
+|---|---|---|
+| A. Driver release, with format 2 | Large | Nothing |
+| B. Trellis reads and stores format 2 | Medium to large | Nothing |
+| C. List the calls recorded inside macros | Small to medium | 1.3% more macro calls here |
+| D. Settlement, with the builds and uncompiled files listed | Large, and the riskiest: a mistake makes a wrong answer `complete` | `complete`, where nothing could name any function |
+| E. Built-in derives inside macros, and build-script output | Small to medium, and medium | `complete` in crates like terminfo |
+| F. Strict narrowing | Medium: it needs the crate graph and each function's visibility | `complete` in larger workspaces |
+
+**It is one decision, A to F.** A to C alone add almost nothing over #1690. A to D alone gave `complete` in none of the three other
+repositories.
+
+**What comes next, in 0.4:** compile the prototype and pass its own tests, pass the new file cases above, and then make the fourth run under
+the same evaluator and gate. If it fails, stop.
 
 **Benchmark after slice 7.** A run between 5 and 7 must be reported as intermediate. Also report how often
 answers were `complete` after the agent's own edits. The supervisor assigns the database schema and
@@ -566,7 +688,7 @@ the two exclusions; the by-name trait rule; renamed calls blocking without a row
 
 > For a Rust `callee` gap and an incoming-calls answer, a gap is settled when all of these hold.
 > (a) Its document has the captured hash and exactly one instance, in a credited run whose seal matches. Every required
-> workspace's load inventory is present, or that workspace is proved disjoint from the document and the target.
+> workspace's load inventory is present.
 > (b) The gap is active and holds no `cfg`.
 > (c) A trigger contains it, and every trigger that overlaps it, with everything those need, is complete with
 > `open: 0`.
@@ -615,8 +737,10 @@ the two exclusions; the by-name trait rule; renamed calls blocking without a row
 
 ## 13. Questions for the owner
 
+**None needs an answer before 0.4.**
+
 1. **May we release a new rust-analyzer driver for this?** Asked when slice 2b starts, not now. The prototype needs no
-   answer. *Recommended then: yes, if it passed its gate.* Without a change, no Rust answer in this repository can be `complete`.
+   answer. *Recommended then: yes, if it passed its gate. It hasn't.* Without a change, no Rust answer in this repository can be `complete`.
 2. **May `complete` rest on rust-analyzer's own analysis, if the answer says so?** It has `cfg(test)` on everywhere,
    and isn't exactly any Cargo build. It is also a claim about one recorded run
    ([section 5](#5-freshness)). *Recommended: yes.* In a sample of 39,825 calls here, the test and plain builds never
