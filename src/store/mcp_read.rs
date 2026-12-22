@@ -74,9 +74,9 @@ pub struct McpReferenceScope<'a> {
     pub owners: Option<&'a BTreeSet<String>>,
     /// #1690: the rows to read; every row of the scoped segment is still counted.
     pub window: ReferenceWindow,
-    /// #1690: the places, by path, line and first byte, a callers answer lists as gap candidates that
-    /// spell its name; the read says which of them are producer calls it counts.
-    pub candidates: &'a [(String, u64, usize)],
+    /// #1690: the gap candidates of a callers answer that spell its name, by path, line and the
+    /// written name's bytes; the read says which of them are producer calls it counts.
+    pub candidates: &'a [(String, u64, std::ops::Range<usize>)],
 }
 
 impl Default for McpReferenceScope<'_> {
@@ -234,15 +234,14 @@ impl EvidenceResponse {
                 totals[key.subject] += 1;
                 if key.call {
                     call_totals[key.subject] += 1;
-                    let name = subject.name.as_deref().unwrap_or_default();
                     candidate_calls.extend(
                         scope
                             .candidates
                             .iter()
-                            .filter(|(path, _, at)| {
+                            .filter(|(path, _, written)| {
                                 *path == key.document.path
-                                    && *at == key.range.start
-                                    && at + name.len() == key.range.end
+                                    && written.start == key.range.start
+                                    && written.end == key.range.end
                             })
                             .map(|(path, line, _)| (path.clone(), *line)),
                     );

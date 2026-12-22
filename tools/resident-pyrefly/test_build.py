@@ -36,11 +36,19 @@ class Pinned(unittest.TestCase):
                 "sha256": sha,
             })
 
+    def test_each_target_names_the_driver_its_own_record_qualified(self):
+        # #1549 qualified the macOS binary, #1554 each published Linux binary on its own target.
+        tag = "pyrefly-driver-" + build.source_hash()[:12]
+        for target, record in (
+                ("aarch64-apple-darwin", f"qualification-{tag}.json"),
+                ("aarch64-unknown-linux-gnu", f"qualification-{tag}-aarch64-unknown-linux-gnu.json"),
+                ("x86_64-unknown-linux-gnu", f"qualification-{tag}-x86_64-unknown-linux-gnu.json")):
+            result = json.loads((Path(build.__file__).parent / record).read_text())
+            self.assertEqual(result["result"], "passed", record)
+            self.assertEqual(build.pinned(target)["sha256"], result["driverSha256"], target)
+
     def test_a_target_the_pin_does_not_qualify_names_nothing(self):
-        # Only the macOS binary passed the full harness on its own target (A4); the Linux release
-        # binaries are not pinned yet and keep `pyrefly check`.
-        for target in ("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "x86_64-apple-darwin"):
-            self.assertIsNone(build.pinned(target), target)
+        self.assertIsNone(build.pinned("x86_64-apple-darwin"))
 
 
 if __name__ == "__main__":

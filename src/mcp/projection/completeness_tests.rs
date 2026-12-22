@@ -3479,7 +3479,7 @@ fn literal_candidates_name_their_document_once() {
             completeness["note"]
                 .as_str()
                 .unwrap()
-                .contains("only in the macro strings of 1 document (gapCandidates)"),
+                .contains("only in the strings of 1 document (gapCandidates)"),
             "{page}"
         );
     }
@@ -3921,7 +3921,7 @@ fn the_textual_summary_is_bounded() {
         textual.candidates.push(Candidate {
             path: format!("src/{}.rs", textual.candidates.len()),
             line: max,
-            at: 0,
+            written: None,
             cause: "literal",
             region: "macroRules",
         });
