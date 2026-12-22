@@ -1,7 +1,7 @@
 #![cfg(feature = "test-support")]
 //! `trellis mcp --text-results` (#1825) carries the same data as the default form, through the
 //! real relay and one shared daemon.
-use crate::daemon_mcp::stop_fixture_daemon;
+use crate::daemon_mcp::{data_under, stop_fixture_daemon};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -118,20 +118,42 @@ impl Drop for Peer {
 fn same(default: &mut Peer, text: &mut Peer, name: &str, arguments: Value) -> (Value, usize) {
     let default_line = default.settled(name, &arguments);
     let text_line = text.call(name, &arguments);
+    let envelope = same_line(&default_line, &text_line, default.modern);
+    (envelope, text_line.len())
+}
+
+/// The same check for a call that fails, which may stay retryable. Returns its error.
+fn same_failure(default: &mut Peer, text: &mut Peer, name: &str, arguments: Value) -> Value {
+    let default_line = default.call(name, &arguments);
+    let text_line = text.call(name, &arguments);
+    let mut envelope = same_line(&default_line, &text_line, default.modern);
+    assert!(envelope.get("data").is_none(), "{envelope}");
+    envelope["error"].take()
+}
+
+fn same_line(default_line: &[u8], text_line: &[u8], modern: bool) -> Value {
     assert!(default_line.len() < RESPONSE_BYTES);
     assert!(text_line.len() < 2 * RESPONSE_BYTES);
-    let mut expected: Value = serde_json::from_slice(&default_line).unwrap();
+    let mut expected: Value = serde_json::from_slice(default_line).unwrap();
     let result = expected["result"].as_object_mut().unwrap();
     let envelope = result.remove("structuredContent").unwrap();
     let whole = serde_json::to_string(&envelope).unwrap();
     // The envelope's exact bytes are in the default line.
-    assert!(String::from_utf8_lossy(&default_line).contains(&whole));
+    assert!(String::from_utf8_lossy(default_line).contains(&whole));
     result["content"] = json!([{"type":"text","text":whole}]);
     assert_eq!(result["isError"], envelope.get("error").is_some());
-    assert_eq!(result.contains_key("resultType"), default.modern);
-    let actual: Value = serde_json::from_slice(&text_line).unwrap();
-    assert_eq!(actual, expected, "{name} {arguments}");
-    (envelope, text_line.len())
+    assert_eq!(result.contains_key("resultType"), modern);
+    let actual: Value = serde_json::from_slice(text_line).unwrap();
+    assert_eq!(actual, expected);
+    envelope
+}
+
+/// A default and a `--text-results` client with every tool.
+fn both(home: &Path, root: &Path, modern: bool) -> (Peer, Peer) {
+    (
+        Peer::start(home, root, &["--tools", "all"], modern),
+        Peer::start(home, root, &["--tools", "all", "--text-results"], modern),
+    )
 }
 
 /// Both catalogs hold the same tools; only the output schemas are gone.
@@ -287,6 +309,103 @@ fn text_results_carry_the_default_data_in_legacy_mode_with_explore() {
         json!({"schemaVersion":1,"target":"src/lib.rs::tarret"}),
     );
     assert_eq!(failed["error"]["code"], "not_found");
+}
+
+/// Failures of a call are tool results and move into the text. A JSON-RPC error has no tool
+/// result, so its line is the default one byte for byte.
+#[test]
+fn text_results_carry_invalid_arguments() {
+    let home = tempfile::tempdir().unwrap();
+    let root = checkout(home.path());
+    let _cleanup = Cleanup(home.path());
+    for modern in [true, false] {
+        let (mut default, mut text) = both(home.path(), &root, modern);
+        for (name, arguments, code) in [
+            ("trellis_workspace_describe", json!({}), "invalid_request"),
+            (
+                "trellis_find_symbols",
+                json!({"schemaVersion":1,"query":"target","surprise":true}),
+                "invalid_request",
+            ),
+            (
+                "trellis_find_symbols",
+                json!({"schemaVersion":1,"query":"target","limit":0}),
+                "range_too_large",
+            ),
+        ] {
+            let error = same_failure(&mut default, &mut text, name, arguments);
+            assert_eq!(error["code"], code, "{error}");
+        }
+        let unknown = default.call("trellis_missing", &json!({}));
+        assert_eq!(text.call("trellis_missing", &json!({})), unknown);
+        let reply: Value = serde_json::from_slice(&unknown).unwrap();
+        assert!(reply["error"]["code"].is_i64(), "{reply}");
+    }
+}
+
+/// `trellis_metrics` lists every file with a syntax error whole, and no page can shorten that.
+#[test]
+fn text_results_carry_response_too_large() {
+    let home = tempfile::tempdir().unwrap();
+    let root = checkout(home.path());
+    let deep = ["a", "b", "c"].map(|name| name.repeat(200)).join("/");
+    fs::create_dir_all(root.join(&deep)).unwrap();
+    for file in 0..=RESPONSE_BYTES / deep.len() {
+        fs::write(
+            root.join(&deep).join(format!("{file}.rs")),
+            "fn broken( {\n",
+        )
+        .unwrap();
+    }
+    let _cleanup = Cleanup(home.path());
+    index(home.path(), &root);
+    let (mut default, mut text) = both(home.path(), &root, true);
+    let (failed, _) = same(
+        &mut default,
+        &mut text,
+        "trellis_metrics",
+        json!({"schemaVersion":1,"metric":"parameters"}),
+    );
+    assert_eq!(failed["error"]["code"], "response_too_large", "{failed}");
+    assert!(failed.get("data").is_none());
+}
+
+/// With no daemon to reach, the relay itself answers.
+#[test]
+fn text_results_carry_the_relays_own_failures() {
+    let home = tempfile::tempdir().unwrap();
+    let root = checkout(home.path());
+    let _cleanup = Cleanup(home.path());
+    for modern in [true, false] {
+        let (mut default, mut text) = both(home.path(), &root, modern);
+        // Each relay has its daemon before that goes.
+        same_catalog(&mut default, &mut text);
+        stop_fixture_daemon(home.path());
+        // Own its socket and hang up on every connection, so that no new daemon can start.
+        let paths = trellis::daemon::SocketPaths::new(&data_under(home.path()).unwrap());
+        let owner = trellis::daemon::SocketOwner::acquire(&paths)
+            .unwrap()
+            .expect("the stopped daemon released its lock");
+        let listener = owner.listener().try_clone().unwrap();
+        listener.set_nonblocking(false).unwrap();
+        std::thread::spawn(move || listener.incoming().for_each(drop));
+        let describe = json!({"schemaVersion":1});
+        let error = same_failure(
+            &mut default,
+            &mut text,
+            "trellis_workspace_describe",
+            describe,
+        );
+        assert_eq!(error["code"], "workspace_selection_failed", "{error}");
+        let get = json!({"name":"trellis_propose_rules"});
+        let refused = default.ask("prompts/get", get.clone());
+        assert_eq!(text.ask("prompts/get", get), refused);
+        let reply: Value = serde_json::from_slice(&refused).unwrap();
+        assert_eq!(
+            reply["error"]["data"]["code"], "daemon_unavailable",
+            "{reply}"
+        );
+    }
 }
 
 #[test]
