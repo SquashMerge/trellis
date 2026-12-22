@@ -130,10 +130,13 @@ macro's body or a derive, which is what #1690's slice 5 is for.
 
 ### What wasn't checked
 
-- **Calls to a trait's implementation.** `rustc`'s saved facts and the prototype both name a trait call by the trait's method, never
-  by the implementation it runs. So "no missed call" says nothing about implementations. 33 of the 6,828 functions are
-  implementations. The table above leaves them out too: up to 958 more trait calls in macros here have a name that some
-  implementation here also has.
+- **Most calls to a trait's implementation.** `rustc`'s saved facts and the prototype both name a trait call by the trait's method,
+  never by the implementation it runs. So "no missed call" says nothing about implementations in general. The table above
+  leaves them out too: up to 958 more trait calls in macros here have a name that some implementation here also has.
+- **33 of the 6,828 functions are implementations, and those were checked** against a separate `rustc` record of which
+  implementation each call runs. One answer lacks callers: an `add_assign`, run by two `+=` operators. For the other 32, the record has no
+  call. But it doesn't cover auto-deref or calls made inside libraries, which is how `deref` and a serde visitor normally run. None of the 33
+  answers shows a caller, so `complete` with an empty list would mislead there unless the answer states that limit.
 - **364 source calls and 81 calls in macros** are in the driver's records with no `rustc` outcome at that token. They aren't explained.
 - **The corrected ambiguity refusal,** and its rule for files that can't be read (section 2).
 - **Everything in the simulation's list below,** apart from the driver's own output.
