@@ -1,0 +1,988 @@
+{
+ "target": "x86_64-unknown-linux-gnu",
+ "commit": "c8f89bcd4fa4b5a7c90ad78b35fa8dfd045068e6",
+ "harnessVersion": 2,
+ "pyreflyVersion": "1.6.0-dev.2",
+ "driverSha256": "69ecf036b4e8939bae9b2b90c68d8099ede0c783b263fa383ba38105ab83f71a",
+ "recordedOn": "2026-12-21",
+ "corpora": [
+  "probe",
+  "rich",
+  "trellis"
+ ],
+ "steps": 70,
+ "result": "passed",
+ "details": [
+  {
+   "corpus": "probe",
+   "checks": {
+    "fullBytesEqual": true,
+    "finalFullBytesEqual": true
+   },
+   "steps": [
+    {
+     "id": "body",
+     "kind": "body",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.007,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 1,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "signature",
+     "kind": "signature",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.01,
+     "bytesEqual": 5,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 5,
+     "revertBytesEqual": 5,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "signature-return",
+     "kind": "signature-return",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.007,
+     "bytesEqual": 5,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 5,
+     "revertBytesEqual": 5,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "class-base-removed",
+     "kind": "class-shape",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.006,
+     "bytesEqual": 6,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 6,
+     "revertBytesEqual": 6,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "method-added",
+     "kind": "class-shape",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.007,
+     "bytesEqual": 7,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 7,
+     "revertBytesEqual": 7,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "alias",
+     "kind": "alias",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.012,
+     "bytesEqual": 8,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 8,
+     "revertBytesEqual": 8,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "dunder-all",
+     "kind": "dunder-all",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.013,
+     "bytesEqual": 11,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 11,
+     "revertBytesEqual": 11,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "reexport-removed",
+     "kind": "reexport",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.003,
+     "bytesEqual": 11,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 11,
+     "revertBytesEqual": 11,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "method-rename",
+     "kind": "rename",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.007,
+     "bytesEqual": 11,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 11,
+     "revertBytesEqual": 11,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "inferred-return",
+     "kind": "inferred-return",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.008,
+     "bytesEqual": 11,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 11,
+     "revertBytesEqual": 11,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "cycle-body",
+     "kind": "cycle",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.008,
+     "bytesEqual": 12,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 12,
+     "revertBytesEqual": 12,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "class-attr-annotated",
+     "kind": "class-shape",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.013,
+     "bytesEqual": 14,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 14,
+     "revertBytesEqual": 14,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "reexport-retarget-same-type",
+     "kind": "adversarial",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.007,
+     "bytesEqual": 16,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 16,
+     "revertBytesEqual": 16,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "inherited-method-docstring",
+     "kind": "docstring",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.008,
+     "bytesEqual": 16,
+     "evidenceEqual": 1,
+     "presentationOnlyInherited": [
+      "adv/deep.py"
+     ],
+     "reemitted": 17,
+     "revertBytesEqual": 17,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "class-docstring",
+     "kind": "docstring",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.007,
+     "bytesEqual": 16,
+     "evidenceEqual": 1,
+     "presentationOnlyInherited": [],
+     "reemitted": 17,
+     "revertBytesEqual": 17,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "function-docstring",
+     "kind": "docstring",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.008,
+     "bytesEqual": 17,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 17,
+     "revertBytesEqual": 17,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "docstring-added",
+     "kind": "docstring",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.007,
+     "bytesEqual": 17,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [
+      "adv/deep.py"
+     ],
+     "reemitted": 17,
+     "revertBytesEqual": 17,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "override-added-same-signature",
+     "kind": "adversarial",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.009,
+     "bytesEqual": 19,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 19,
+     "revertBytesEqual": 19,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "field-added-same-type",
+     "kind": "adversarial",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.008,
+     "bytesEqual": 19,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 19,
+     "revertBytesEqual": 19,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "line-shift",
+     "kind": "adversarial",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.007,
+     "bytesEqual": 19,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 19,
+     "revertBytesEqual": 19,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "dataclass-field-inserted",
+     "kind": "adversarial",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.008,
+     "bytesEqual": 19,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 19,
+     "revertBytesEqual": 19,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "comment-only",
+     "kind": "comment",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.008,
+     "bytesEqual": 19,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 19,
+     "revertBytesEqual": 19,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "src-layout-signature",
+     "kind": "src-layout",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.008,
+     "bytesEqual": 23,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 23,
+     "revertBytesEqual": 23,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "src-layout-return",
+     "kind": "src-layout",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.008,
+     "bytesEqual": 23,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 23,
+     "revertBytesEqual": 23,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "below-src-unrooted",
+     "kind": "src-layout",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.004,
+     "bytesEqual": 23,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 23,
+     "revertBytesEqual": 23,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "ambiguous-identity",
+     "kind": "ambiguous",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.008,
+     "bytesEqual": 24,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 24,
+     "revertBytesEqual": 24,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "ambiguous-sibling",
+     "kind": "ambiguous",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.008,
+     "bytesEqual": 25,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 25,
+     "revertBytesEqual": 25,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "unimportable-tool",
+     "kind": "module-names",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.004,
+     "bytesEqual": 25,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 25,
+     "revertBytesEqual": 25,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "add-file",
+     "kind": "file-set",
+     "mode": "reload",
+     "reason": "file-set",
+     "secs": 0.174
+    },
+    {
+     "id": "delete-file",
+     "kind": "file-set",
+     "mode": "reload",
+     "reason": "file-set",
+     "secs": 0.168
+    },
+    {
+     "id": "pytest-config",
+     "kind": "config",
+     "mode": "reload",
+     "reason": "config: setup.cfg (setup.cfg)",
+     "secs": 0.173
+    },
+    {
+     "id": "pyproject",
+     "kind": "config",
+     "mode": "reload",
+     "reason": "config: pyproject.toml (pyproject.toml)",
+     "secs": 0.166
+    },
+    {
+     "id": "pyrefly-config",
+     "kind": "config",
+     "mode": "reload",
+     "reason": "config: pyrefly.toml (pyrefly.toml)",
+     "secs": 0.175
+    },
+    {
+     "id": "mypy-ini",
+     "kind": "config",
+     "mode": "reload",
+     "reason": "config: mypy.ini (mypy.ini)",
+     "secs": 0.171
+    },
+    {
+     "id": "linked-dist-info-version",
+     "kind": "site-packages",
+     "mode": "reload",
+     "reason": "site-packages",
+     "secs": 0.177
+    },
+    {
+     "id": "dist-info-version",
+     "kind": "site-packages",
+     "mode": "reload",
+     "reason": "site-packages",
+     "secs": 0.174
+    },
+    {
+     "id": "pth-added",
+     "kind": "site-packages",
+     "mode": "reload",
+     "reason": "site-packages",
+     "secs": 0.172
+    },
+    {
+     "id": "stub-package-added",
+     "kind": "site-packages",
+     "mode": "reload",
+     "reason": "site-packages",
+     "secs": 0.176
+    }
+   ],
+   "failures": [],
+   "mismatches": [],
+   "cliSecs": 0.1,
+   "documents": 35,
+   "warmupSecs": 0.003,
+   "firstFullSecs": 0.102,
+   "rssAfterFullMiB": 62,
+   "cancelDelta": {
+    "step": "body",
+    "reply": "cancelled",
+    "secs": 0.0
+   },
+   "warmFullSecs": 0.085,
+   "rssAfterStepsMiB": 62,
+   "delta": {
+    "n": 28,
+    "p50": 0.008,
+    "p95": 0.012,
+    "max": 0.013,
+    "mean": 0.008
+   },
+   "cancelFull": {
+    "attempts": [
+     {
+      "outcome": "cancelled",
+      "secs": 0.004
+     }
+    ]
+   },
+   "peakRssMiB": 17
+  },
+  {
+   "corpus": "rich",
+   "checks": {
+    "fullBytesEqual": true,
+    "finalFullBytesEqual": true
+   },
+   "steps": [
+    {
+     "id": "1-body",
+     "kind": "body",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.024,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 1,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "2-inferred-return",
+     "kind": "inferred-return",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.151,
+     "bytesEqual": 2,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 2,
+     "revertBytesEqual": 2,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "3-signature-param",
+     "kind": "signature-param",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.101,
+     "bytesEqual": 6,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 6,
+     "revertBytesEqual": 6,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "4-signature-return",
+     "kind": "signature-return",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.254,
+     "bytesEqual": 8,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 8,
+     "revertBytesEqual": 8,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "5-docstring",
+     "kind": "docstring",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.011,
+     "bytesEqual": 9,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 9,
+     "revertBytesEqual": 9,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "6-module-constant-type",
+     "kind": "module-constant-type",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.003,
+     "bytesEqual": 10,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 10,
+     "revertBytesEqual": 10,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "7-body",
+     "kind": "body",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.039,
+     "bytesEqual": 11,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 11,
+     "revertBytesEqual": 11,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "8-signature-param",
+     "kind": "signature-param",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.206,
+     "bytesEqual": 11,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 11,
+     "revertBytesEqual": 11,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "9-signature-return",
+     "kind": "signature-return",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.029,
+     "bytesEqual": 12,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 12,
+     "revertBytesEqual": 12,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "10-docstring",
+     "kind": "docstring",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.11,
+     "bytesEqual": 13,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 13,
+     "revertBytesEqual": 13,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "11-module-constant-type",
+     "kind": "module-constant-type",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.003,
+     "bytesEqual": 13,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 13,
+     "revertBytesEqual": 13,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "12-body",
+     "kind": "body",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.206,
+     "bytesEqual": 13,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 13,
+     "revertBytesEqual": 13,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "13-signature-param",
+     "kind": "signature-param",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.152,
+     "bytesEqual": 13,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 13,
+     "revertBytesEqual": 13,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "14-signature-return",
+     "kind": "signature-return",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.081,
+     "bytesEqual": 14,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 14,
+     "revertBytesEqual": 14,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "15-docstring",
+     "kind": "docstring",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.064,
+     "bytesEqual": 15,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 15,
+     "revertBytesEqual": 15,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "16-module-constant-type",
+     "kind": "module-constant-type",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.202,
+     "bytesEqual": 15,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 15,
+     "revertBytesEqual": 15,
+     "revertEvidenceEqual": 0
+    }
+   ],
+   "failures": [],
+   "mismatches": [],
+   "cliSecs": 0.7,
+   "documents": 100,
+   "warmupSecs": 0.003,
+   "firstFullSecs": 0.809,
+   "rssAfterFullMiB": 166,
+   "cancelDelta": {
+    "step": "2-inferred-return",
+    "reply": "cancelled",
+    "secs": 0.0
+   },
+   "warmFullSecs": 0.831,
+   "rssAfterStepsMiB": 164,
+   "delta": {
+    "n": 16,
+    "p50": 0.091,
+    "p95": 0.218,
+    "max": 0.254,
+    "mean": 0.102
+   },
+   "cancelFull": {
+    "attempts": [
+     {
+      "outcome": "cancelled",
+      "secs": 0.021
+     }
+    ]
+   },
+   "peakRssMiB": 176
+  },
+  {
+   "corpus": "trellis",
+   "checks": {
+    "fullBytesEqual": true,
+    "finalFullBytesEqual": true
+   },
+   "steps": [
+    {
+     "id": "1-body",
+     "kind": "body",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.031,
+     "bytesEqual": 1,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 1,
+     "revertBytesEqual": 1,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "2-inferred-return",
+     "kind": "inferred-return",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.093,
+     "bytesEqual": 2,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 2,
+     "revertBytesEqual": 2,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "3-signature-param",
+     "kind": "signature-param",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.093,
+     "bytesEqual": 3,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 3,
+     "revertBytesEqual": 3,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "4-signature-return",
+     "kind": "signature-return",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.008,
+     "bytesEqual": 4,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 4,
+     "revertBytesEqual": 4,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "5-docstring",
+     "kind": "docstring",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.094,
+     "bytesEqual": 5,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 5,
+     "revertBytesEqual": 5,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "6-module-constant-type",
+     "kind": "module-constant-type",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.302,
+     "bytesEqual": 6,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 6,
+     "revertBytesEqual": 6,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "7-body",
+     "kind": "body",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.16,
+     "bytesEqual": 7,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 7,
+     "revertBytesEqual": 7,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "8-inferred-return",
+     "kind": "inferred-return",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.09,
+     "bytesEqual": 8,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 8,
+     "revertBytesEqual": 8,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "9-signature-param",
+     "kind": "signature-param",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.086,
+     "bytesEqual": 8,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 8,
+     "revertBytesEqual": 8,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "10-signature-return",
+     "kind": "signature-return",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.011,
+     "bytesEqual": 9,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 9,
+     "revertBytesEqual": 9,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "11-docstring",
+     "kind": "docstring",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.078,
+     "bytesEqual": 10,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 10,
+     "revertBytesEqual": 10,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "12-module-constant-type",
+     "kind": "module-constant-type",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.179,
+     "bytesEqual": 11,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 11,
+     "revertBytesEqual": 11,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "13-body",
+     "kind": "body",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.044,
+     "bytesEqual": 12,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 12,
+     "revertBytesEqual": 12,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "14-inferred-return",
+     "kind": "inferred-return",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.035,
+     "bytesEqual": 12,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 12,
+     "revertBytesEqual": 12,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "15-signature-param",
+     "kind": "signature-param",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.168,
+     "bytesEqual": 12,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 12,
+     "revertBytesEqual": 12,
+     "revertEvidenceEqual": 0
+    },
+    {
+     "id": "16-signature-return",
+     "kind": "signature-return",
+     "mode": "delta",
+     "reason": null,
+     "secs": 0.014,
+     "bytesEqual": 13,
+     "evidenceEqual": 0,
+     "presentationOnlyInherited": [],
+     "reemitted": 13,
+     "revertBytesEqual": 13,
+     "revertEvidenceEqual": 0
+    }
+   ],
+   "failures": [],
+   "mismatches": [],
+   "cliSecs": 0.97,
+   "documents": 96,
+   "warmupSecs": 0.003,
+   "firstFullSecs": 1.164,
+   "rssAfterFullMiB": 166,
+   "cancelDelta": {
+    "step": "1-body",
+    "reply": "cancelled",
+    "secs": 0.001
+   },
+   "warmFullSecs": 1.231,
+   "rssAfterStepsMiB": 169,
+   "delta": {
+    "n": 16,
+    "p50": 0.088,
+    "p95": 0.209,
+    "max": 0.302,
+    "mean": 0.093
+   },
+   "cancelFull": {
+    "attempts": [
+     {
+      "outcome": "cancelled",
+      "secs": 0.026
+     }
+    ]
+   },
+   "peakRssMiB": 180
+  }
+ ]
+}

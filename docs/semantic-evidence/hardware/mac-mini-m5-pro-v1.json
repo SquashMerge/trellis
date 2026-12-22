@@ -256,7 +256,9 @@
       "positionEncoding": "utf16",
       "deltaMode": {
         "driverSha256": {
-          "aarch64-apple-darwin": "2cf4ef3acac2b26b38e53842940d56fc9bc3172896084eb80929fc2a8f534eea"
+          "aarch64-apple-darwin": "2cf4ef3acac2b26b38e53842940d56fc9bc3172896084eb80929fc2a8f534eea",
+          "aarch64-unknown-linux-gnu": "2cf4ef3acac2b26b38e53842940d56fc9bc3172896084eb80929fc2a8f534eea",
+          "x86_64-unknown-linux-gnu": "2cf4ef3acac2b26b38e53842940d56fc9bc3172896084eb80929fc2a8f534eea"
         },
         "launcherSha256": "6620a8f2af822ccfa23fbf8a852560edd05c3834dc8cf779ca507abce71586dc",
         "qualification": {
@@ -281,7 +283,9 @@
       "positionEncoding": "utf16",
       "deltaMode": {
         "driverSha256": {
-          "aarch64-apple-darwin": "7b096034292c3ed7176bd7b6c18602c268524c599647fafba001971feeacadf3"
+          "aarch64-apple-darwin": "7b096034292c3ed7176bd7b6c18602c268524c599647fafba001971feeacadf3",
+          "aarch64-unknown-linux-gnu": "7b096034292c3ed7176bd7b6c18602c268524c599647fafba001971feeacadf3",
+          "x86_64-unknown-linux-gnu": "7b096034292c3ed7176bd7b6c18602c268524c599647fafba001971feeacadf3"
         },
         "typescriptVersion": "5.9.3",
         "qualification": {
@@ -324,7 +328,9 @@
       "deltaMode": {
         "driverSourceSha256": "38b3539e54abf22b13a63b0f5fd384c8bda57b5c412201887db54413381ddb12",
         "driverSha256": {
-          "aarch64-apple-darwin": "186448c41bf8257f000801b8f3e51e38eb4ec0d887d3ea0edfe09f90f47ff55c"
+          "aarch64-apple-darwin": "186448c41bf8257f000801b8f3e51e38eb4ec0d887d3ea0edfe09f90f47ff55c",
+          "aarch64-unknown-linux-gnu": "04f75542b7cc207c16089082d8fcf90e6121115b42f1af13f05c36455711e15e",
+          "x86_64-unknown-linux-gnu": "69ecf036b4e8939bae9b2b90c68d8099ede0c783b263fa383ba38105ab83f71a"
         },
         "pyreflyVersion": "1.6.0-dev.2",
         "qualification": {
