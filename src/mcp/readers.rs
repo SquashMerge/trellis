@@ -385,13 +385,16 @@ fn bounded_references(
 /// byte.
 pub(super) fn gap_candidates(
     unmeasured: &crate::store::unmeasured::Unmeasured,
-) -> Vec<(String, u64, usize)> {
+) -> Vec<(String, u64, std::ops::Range<usize>)> {
     unmeasured
         .textual
         .iter()
         .flat_map(|textual| &textual.candidates)
         .filter(|candidate| candidate.cause == "name")
-        .map(|candidate| (candidate.path.clone(), candidate.line, candidate.at))
+        .filter_map(|candidate| {
+            let written = candidate.written.clone()?;
+            Some((candidate.path.clone(), candidate.line, written))
+        })
         .collect()
 }
 
