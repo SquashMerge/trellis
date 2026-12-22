@@ -21,3 +21,4 @@ the same order, pages and counts as the others.
 - **Proofs.** `provenance` names the `generatedUse` record of such a row.
 - **Gap candidates.** Such a row never sets a candidate's `producerCall`, which needs the
   candidate to be exactly the callee.
+- **Catalog.** `toolVersion` is **78**.

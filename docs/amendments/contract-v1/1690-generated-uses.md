@@ -55,3 +55,10 @@ generated member is `MissingReferenceTarget` until generated members are admitte
 Everything [Producer calls](1690-producer-calls.md) says about completeness, native records and
 the one build the driver analysed holds for generated uses too. `producerCalls` counts the
 generated calls.
+
+## The index
+
+The database schema is **63**, and older indexes are rebuilt, not migrated. The tables keep
+their form, but a stored producer use can now be derived from a `generatedUse` claim, which a
+schema-61 reader rejects as corrupt. A schema-61 index has no generated uses, and would show
+none until its next catch-up.
