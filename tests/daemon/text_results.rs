@@ -6,12 +6,21 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    path::Path,
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+    },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
-use trellis::mcp::wire::RESPONSE_BYTES;
+use trellis::{
+    daemon::{SocketOwner, SocketPaths},
+    mcp::wire::RESPONSE_BYTES,
+};
 
 struct Peer {
     child: Child,
@@ -89,7 +98,13 @@ impl Peer {
         loop {
             let line = self.call(name, arguments);
             let reply: Value = serde_json::from_slice(&line).unwrap();
-            let envelope = &reply["result"]["structuredContent"];
+            let result = &reply["result"];
+            let envelope = match result.get("structuredContent") {
+                Some(envelope) => envelope.clone(),
+                None => {
+                    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+                }
+            };
             if envelope["error"]["retryable"] != true && envelope["catchingUp"] == false {
                 return line;
             }
@@ -113,11 +128,61 @@ impl Drop for Peer {
     }
 }
 
+/// Owns the fixture daemon's socket and hangs up on every connection, so that no daemon can
+/// answer or start until this is dropped.
+struct NoDaemon {
+    socket: PathBuf,
+    done: Arc<AtomicBool>,
+    hanging_up: Option<JoinHandle<()>>,
+    _owner: SocketOwner,
+}
+impl NoDaemon {
+    fn replace(home: &Path) -> Self {
+        let paths = SocketPaths::new(&data_under(home).unwrap());
+        let mut owner = None;
+        // A stopped daemon can hold its lock for a moment, and one that lost the election to it
+        // can still take over.
+        trellis::testing::wait_until("the daemon's lock", || {
+            stop_fixture_daemon(home);
+            owner = SocketOwner::acquire(&paths).unwrap();
+            owner.is_some()
+        });
+        let owner = owner.unwrap();
+        let listener = owner.listener().try_clone().unwrap();
+        listener.set_nonblocking(false).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = done.clone();
+        let hanging_up = std::thread::spawn(move || {
+            for connection in listener.incoming() {
+                drop(connection);
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+            }
+        });
+        Self {
+            socket: paths.socket,
+            done,
+            hanging_up: Some(hanging_up),
+            _owner: owner,
+        }
+    }
+}
+impl Drop for NoDaemon {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        // One more connection wakes the thread. Without it a join would never return.
+        if UnixStream::connect(&self.socket).is_ok() {
+            let _ = self.hanging_up.take().unwrap().join();
+        }
+    }
+}
+
 /// Ask both forms the same call and check that the text form is the default reply with its
 /// envelope moved, byte for byte, into the text. Returns the envelope and the text line's size.
 fn same(default: &mut Peer, text: &mut Peer, name: &str, arguments: Value) -> (Value, usize) {
     let default_line = default.settled(name, &arguments);
-    let text_line = text.call(name, &arguments);
+    let text_line = text.settled(name, &arguments);
     let envelope = same_line(&default_line, &text_line, default.modern);
     (envelope, text_line.len())
 }
@@ -380,15 +445,7 @@ fn text_results_carry_the_relays_own_failures() {
         let (mut default, mut text) = both(home.path(), &root, modern);
         // Each relay has its daemon before that goes.
         same_catalog(&mut default, &mut text);
-        stop_fixture_daemon(home.path());
-        // Own its socket and hang up on every connection, so that no new daemon can start.
-        let paths = trellis::daemon::SocketPaths::new(&data_under(home.path()).unwrap());
-        let owner = trellis::daemon::SocketOwner::acquire(&paths)
-            .unwrap()
-            .expect("the stopped daemon released its lock");
-        let listener = owner.listener().try_clone().unwrap();
-        listener.set_nonblocking(false).unwrap();
-        std::thread::spawn(move || listener.incoming().for_each(drop));
+        let _no_daemon = NoDaemon::replace(home.path());
         let describe = json!({"schemaVersion":1});
         let error = same_failure(
             &mut default,
