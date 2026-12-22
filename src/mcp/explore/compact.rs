@@ -1,6 +1,6 @@
 //! Compact wire rows over the validated, page-local projection. Keep navigation and
 //! status inline when dropping the evidence tables that full rows refer to.
-use crate::semantic_records::Freshness;
+use crate::{mcp::projection, semantic_records::Freshness};
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 
@@ -198,6 +198,7 @@ fn project_row(
         }
         "incoming_call" | "outgoing_call" => call(row, documents, root)?,
         "references" => {}
+        "producerCalls" => *row = projection::compact_producer_call(row),
         // #1672: a member names its app and layer; their identities are full-only.
         "membership" => {
             flatten_document(row, documents)?;

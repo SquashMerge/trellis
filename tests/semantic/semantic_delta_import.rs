@@ -35,7 +35,8 @@ use trellis::{
 use crate::semantic_batch_support::{DocSpec, edit_descriptor, edit_page, sha256};
 
 const STUB: &str = "trellis-synthetic-scip";
-const SETTINGS: &str = "5e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e77";
+pub(crate) const SETTINGS: &str =
+    "5e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e77";
 
 /// The stub's SCIP for one JavaScript document: each `NAME(...){` (a function or a class
 /// method) defines `pkg NAME.`, and each other `NAME(` uses it. A `// shares NAME` line gives
@@ -453,7 +454,7 @@ impl World {
     }
 }
 
-fn record(id: &str, trust: TrustProfile, settings: Option<&str>) -> RunRecord {
+pub(crate) fn record(id: &str, trust: TrustProfile, settings: Option<&str>) -> RunRecord {
     RunRecord {
         version: 1,
         run_id: id.to_owned(),

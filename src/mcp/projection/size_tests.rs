@@ -271,6 +271,7 @@ fn explore_native_closure_incoming_rebases_offset_rows_counts_proofs_and_own_sta
                 range,
                 compact: false,
                 local_closure: true,
+                producer_calls: 0,
                 paging: None,
             },
             super::native::IncomingOmitted {
@@ -336,6 +337,7 @@ fn explore_native_closure_incoming_rebases_offset_rows_counts_proofs_and_own_sta
                 range: 7..7,
                 compact: false,
                 local_closure: true,
+                producer_calls: 0,
                 paging: None,
             },
             Default::default()
@@ -358,6 +360,7 @@ fn explore_native_closure_incoming_keeps_root_coverage_outside_the_searched_scop
             range: 0..0,
             compact: false,
             local_closure: true,
+            producer_calls: 0,
             paging: None,
         },
         Default::default(),
@@ -497,6 +500,7 @@ fn the_basis_table_keeps_the_emitted_caller_prefix_inside_the_response_cap() {
                 range: 0..count,
                 compact: false,
                 local_closure: false,
+                producer_calls: 0,
                 paging: None,
             },
             Default::default(),

@@ -780,6 +780,27 @@ impl RetainedStageContinuation {
                     assigned,
                 )? {
                     self.decoder = None;
+                    // Its stored sidecar's uses are claims too, staged as at admission (#1690).
+                    let owner = match &self.base {
+                        Some(base) if side.skip_unassigned => &base.descriptor,
+                        _ => descriptor,
+                    };
+                    if let Some(extension) = owner.extension(side.entry.ordinal) {
+                        let sidecar = rows_for(rows, side)?.capture_expansions(self.capture_id)?;
+                        ensure!(
+                            sidecar.len() as u64 == extension.byte_length
+                                && scip_raw::sha(&sidecar) == extension.sha256,
+                            "retained expansions digest"
+                        );
+                        passes.check_extension(
+                            side,
+                            &artifact_file(&dir, side.ordinal),
+                            &sidecar,
+                            conn,
+                            &mut native,
+                            &self.cargo,
+                        )?;
+                    }
                     self.phase = Phase::Proofs;
                 }
             }
