@@ -427,7 +427,7 @@ fn read_inventories(
         let mut statement = conn.prepare(
             "SELECT c.canonical_bytes, c.fact_digest, c.proof_id, s.language FROM claims c \
              JOIN sources s ON s.ord=c.source_ord WHERE c.artifact=?1 \
-             AND c.record_kind<>'useExtension' ORDER BY c.source_ord, c.canonical_bytes",
+             AND c.record_kind NOT IN ('useExtension','generatedUse') ORDER BY c.source_ord, c.canonical_bytes",
         )?;
         let claims = statement
             .query_map([artifact.ordinal], |row| {

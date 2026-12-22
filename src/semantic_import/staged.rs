@@ -472,8 +472,11 @@ struct DocGroup {
     /// Its bytes are part of the group's build reservation either way.
     declaration_keys: std::cell::OnceCell<BTreeMap<Vec<u8>, Vec<usize>>>,
     /// The `reference` family's gaps as a range index, built on first use (only a producer
-    /// reference's eligibility asks). Its bytes are prepaid in the group's retained charge.
+    /// reference's eligibility asks). Its bytes are prepaid in the group's retained charge, as
+    /// are the next one's.
     reference_gaps: std::cell::OnceCell<super::measured::RangeIndex>,
+    /// The same of its `callee` gaps, for the macros that generate calls (#1690).
+    callee_gaps: std::cell::OnceCell<super::measured::RangeIndex>,
     /// The declarations' ranges as a containment index, built on first use (only a producer
     /// reference's owner asks). Its bytes are prepaid in the group's retained charge.
     declaration_spans: std::cell::OnceCell<super::measured::ContainmentIndex>,
@@ -553,6 +556,7 @@ impl DocGroup {
             declaration_ids,
             declaration_keys: std::cell::OnceCell::new(),
             reference_gaps: std::cell::OnceCell::new(),
+            callee_gaps: std::cell::OnceCell::new(),
             declaration_spans: std::cell::OnceCell::new(),
             declaration_names,
             call_ids,
@@ -763,7 +767,12 @@ impl DocumentClaims {
     fn non_information(&self) -> u64 {
         self.claims
             .iter()
-            .filter(|claim| claim.envelope.record_kind != "symbolInformation")
+            .filter(|claim| {
+                !matches!(
+                    claim.envelope.record_kind.as_str(),
+                    "symbolInformation" | "generatedUse"
+                )
+            })
             .count() as u64
     }
 
@@ -1141,6 +1150,27 @@ impl<'a> StagedSide<'a> {
     }
 }
 
+impl StagedSide<'_> {
+    /// One lookup in the index of a loaded group's `family` gaps, which are indexed once: a scan
+    /// of every gap per anchor grew with gaps times uses (#1721).
+    fn gap_index<'g>(
+        &self,
+        index: &'g std::cell::OnceCell<super::measured::RangeIndex>,
+        family: Option<&native::MeasurementSupport>,
+    ) -> Result<&'g super::measured::RangeIndex> {
+        self.charge_reference_work(1)?;
+        if index.get().is_none() {
+            // Charged before it is built; its bytes are prepaid in the group's charge.
+            self.charge_reference_work(family.map_or(0, |family| family.gaps.len()))?;
+        }
+        Ok(index.get_or_init(|| {
+            family
+                .map(super::measured::RangeIndex::of_gaps)
+                .unwrap_or_default()
+        }))
+    }
+}
+
 impl JoinFacts for StagedSide<'_> {
     type Operation = Reservation;
     fn operation(&self) -> Result<Reservation> {
@@ -1250,22 +1280,73 @@ impl JoinFacts for StagedSide<'_> {
     ) -> Result<super::measured::ReferenceGap> {
         let group = self.require_group(&anchor.document)?;
         let family = group.support.get(&semantic::JoinKind::Reference);
-        // The document's gaps are indexed once per loaded group, and each anchor is one
-        // lookup: a scan of every gap per anchor grew with gaps times uses (#1721).
-        let gaps = match group.reference_gaps.get() {
-            Some(gaps) => gaps,
-            None => {
-                // Charged before it is built; its bytes are prepaid in the group's charge.
-                self.charge_reference_work(family.map_or(0, |family| family.gaps.len()))?;
-                group.reference_gaps.get_or_init(|| {
-                    family
-                        .map(super::measured::RangeIndex::of_gaps)
-                        .unwrap_or_default()
-                })
-            }
-        };
-        self.charge_reference_work(1)?;
+        let gaps = self.gap_index(&group.reference_gaps, family)?;
         super::measured::reference_gap(self.revision_id(), &group.document, family, gaps, anchor)
+    }
+
+    fn only_gap_containing(
+        &self,
+        document: &native::DocumentKey,
+        kind: semantic::JoinKind,
+        range: &native::Range,
+    ) -> Result<Option<native::Range>> {
+        let group = self.require_group(document)?;
+        let index = match kind {
+            semantic::JoinKind::Reference => &group.reference_gaps,
+            semantic::JoinKind::Callee => &group.callee_gaps,
+            _ => anyhow::bail!("only call and reference gaps are indexed"),
+        };
+        let family = group.support.get(&kind);
+        if !family.is_some_and(|family| family.available) {
+            return Ok(None);
+        }
+        Ok(self.gap_index(index, family)?.only_containing(range))
+    }
+
+    fn anchor_reserved(
+        &self,
+        document: &native::DocumentKey,
+        range: native::Range,
+        kind: semantic::JoinKind,
+        operation: &mut Reservation,
+    ) -> Result<semantic::MeasuredAnchor> {
+        let group = self.require_group(document)?;
+        anyhow::ensure!(
+            group
+                .text
+                .get(range.start..range.end)
+                .is_some_and(|text| !text.is_empty()),
+            "invalid UTF-8 scalar anchor"
+        );
+        operation.grow(sizes::sum(&[
+            std::mem::size_of::<semantic::MeasuredAnchor>() as u64,
+            sizes::document(&group.document.key)?,
+            self.header.revision.id.len() as u64,
+            group.document.content_hash.len() as u64,
+        ])?)?;
+        Ok(semantic::MeasuredAnchor {
+            document: group.document.key.clone(),
+            revision_id: self.header.revision.id.clone(),
+            content_hash: group.document.content_hash.clone(),
+            range,
+            kind,
+        })
+    }
+
+    fn exact_candidate(
+        &self,
+        document: &native::DocumentKey,
+        range: native::Range,
+        kind: semantic::JoinKind,
+        operation: &mut Reservation,
+    ) -> Result<Option<String>> {
+        let group = self.require_group(document)?;
+        let ids = group.candidates.get(&(range.start, range.end, kind));
+        let Some(id) = ids.filter(|ids| ids.len() == 1).and_then(BTreeSet::first) else {
+            return Ok(None);
+        };
+        operation.grow(sizes::text(id))?;
+        Ok(Some(id.clone()))
     }
 
     fn measures_calls(&self, document: &native::DocumentKey) -> Result<bool> {
@@ -2050,8 +2131,9 @@ impl StagedJoin<'_> {
              LEFT JOIN claims c ON c.claim_id=p.claim_id AND p.claim_id>0 \
              LEFT JOIN witness_proofs w ON w.identity_id=p.claim_id AND p.claim_id<0 \
              WHERE {scope}(p.kind IS NOT 2 OR \
-             COALESCE(c.record_kind,w.record_kind) IS NOT 'occurrence' OR \
-             json_extract(o.body,'$.derivedFrom.recordKind') IS NOT 'occurrence' OR \
+             COALESCE(c.record_kind,w.record_kind) IS NOT json_extract(o.body,'$.derivedFrom.recordKind') OR \
+             NOT CASE json_extract(o.body,'$.derivedFrom.recordKind') WHEN 'occurrence' THEN 1 \
+             WHEN 'generatedUse' THEN json_extract(o.body,'$.extensionDerivedFrom') IS NULL ELSE 0 END OR \
              COALESCE(c.proof_id,w.proof_id) IS NOT json_extract(o.body,'$.derivedFrom.provenanceId') OR \
              COALESCE(c.fact_digest,w.fact_digest) IS NOT json_extract(o.body,'$.derivedFrom.factDigest') OR \
              (json_extract(o.body,'$.extensionDerivedFrom') IS NOT NULL AND \

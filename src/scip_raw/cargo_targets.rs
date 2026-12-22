@@ -78,6 +78,7 @@ pub type CargoSource<'a> = dyn FnMut(&str) -> anyhow::Result<Vec<u8>> + 'a;
 #[derive(Debug, Default, Clone)]
 pub struct CargoTargets {
     owners: BTreeMap<String, CargoTarget>,
+    packages: BTreeSet<String>,
 }
 
 impl CargoTargets {
@@ -85,6 +86,23 @@ impl CargoTargets {
     pub fn target_of(&self, path: &str) -> Option<&CargoTarget> {
         self.owners.get(path)
     }
+
+    /// The names of the workspace's packages whose manifests could be read, whether or not
+    /// their targets are determined (#1690).
+    pub(crate) fn packages(&self) -> &BTreeSet<String> {
+        &self.packages
+    }
+}
+
+/// The `[package]` names the readable manifests state.
+fn package_names(manifests: &[Manifest]) -> BTreeSet<String> {
+    manifests
+        .iter()
+        .filter_map(|manifest| {
+            let package = manifest.table.as_ref()?.get("package")?;
+            Some(package.get("name")?.as_str()?.to_owned())
+        })
+        .collect()
 }
 
 impl CargoTargetsBuilder {
@@ -310,7 +328,10 @@ impl CargoTargetsBuilder {
                 result.insert(path.to_owned(), target.clone());
             }
         }
-        CargoTargets { owners: result }
+        CargoTargets {
+            owners: result,
+            packages: package_names(&self.manifests),
+        }
     }
 }
 
@@ -962,6 +983,7 @@ impl CargoTargetsContinuation {
             self.phase = CargoPhase::Done;
             return Some(CargoTargets {
                 owners: std::mem::take(&mut self.output),
+                packages: package_names(&self.manifests),
             });
         }
         None

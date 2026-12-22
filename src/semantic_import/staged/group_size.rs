@@ -650,14 +650,17 @@ mod retained {
                 .sum::<u64>();
         let support = btree::<semantic::JoinKind, native::MeasurementSupport>(group.support.len())
             + group.support.values().map(support).sum::<u64>();
-        // The prepaid lazy `reference` gap and declaration containment indexes.
+        // The prepaid lazy `reference` and `callee` gap and declaration containment indexes.
+        let gaps = |kind| {
+            let count = group
+                .support
+                .get(&kind)
+                .map_or(0, |family| family.gaps.len());
+            crate::semantic_import::measured::RangeIndex::bytes(count)
+        };
         let reference_gaps = sum(&[
-            crate::semantic_import::measured::RangeIndex::bytes(
-                group
-                    .support
-                    .get(&semantic::JoinKind::Reference)
-                    .map_or(0, |family| family.gaps.len()),
-            ),
+            gaps(semantic::JoinKind::Reference),
+            gaps(semantic::JoinKind::Callee),
             crate::semantic_import::measured::ContainmentIndex::bytes(
                 group.native.declarations.len(),
             ),

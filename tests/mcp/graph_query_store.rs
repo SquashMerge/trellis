@@ -2412,6 +2412,9 @@ fn import_scip_capture(home: &Path, root: &Path, index_db: &Path) {
 pub(super) struct MacroLine<'a> {
     pub text: &'a str,
     pub at: i32,
+    /// Whether the sidecar says that the macro's body makes the call, at no name in the source,
+    /// instead of calling the `target` at `at`.
+    pub from_body: bool,
     pub callee: &'a str,
     pub name: &'a str,
 }
@@ -2427,6 +2430,7 @@ impl MacroLine<'_> {
 const USE: MacroLine<'static> = MacroLine {
     text: "    passthrough!(target());\n",
     at: 17,
+    from_body: false,
     callee: "target",
     name: "target",
 };
@@ -2454,6 +2458,16 @@ impl ReferenceCheckout {
     /// passed to the macro at the use site. The others have no annotation.
     pub(super) fn publish_expanded(with_native_call: bool, references: u16, calls: u16) -> Self {
         Self::prepare(with_native_call, references, None, Some(calls), &USE)
+    }
+
+    /// The same run, whose sidecar instead says that the bodies of the first `calls` macros
+    /// call `target`.
+    pub(super) fn publish_generated(references: u16, calls: u16) -> Self {
+        let usage = MacroLine {
+            from_body: true,
+            ..USE
+        };
+        Self::prepare(true, references, None, Some(calls), &usage)
     }
 
     /// The same run over one producer call, on the source line `usage` gives.
@@ -2857,24 +2871,31 @@ fn expansion_sidecar(
         .documents
         .iter()
         .map(|document| {
-            let (mut triggers, mut uses) = (Vec::new(), Vec::new());
+            let (mut triggers, mut uses, mut generated) = (Vec::new(), Vec::new(), Vec::new());
             for (index, row) in document.occurrences.iter().enumerate() {
                 if row.range.get(1..) == Some(&usage.span()[..])
                     && row.symbol.ends_with(" target().")
-                    && uses.len() < usize::from(calls)
+                    && triggers.len() < usize::from(calls)
                 {
                     let line = row.range[0];
-                    uses.push(json!({"occurrence":index,"range":row.range,"call":true,
-                        "origin":"source","trigger":triggers.len()}));
+                    if usage.from_body {
+                        generated.push(json!({"symbol":row.symbol,"call":true,
+                            "origin":"definitionBody","trigger":triggers.len()}));
+                    } else {
+                        uses.push(json!({"occurrence":index,"range":row.range,"call":true,
+                            "origin":"source","trigger":triggers.len()}));
+                    }
                     triggers.push(json!({"kind":"fnLike","range":[line,opens,closes],
                         "macro":"passthrough!","annotated":null,"expansion":"complete",
-                        "descended":1,"uses":1,"generated":0,"members":0,"unresolvedLocal":0,
+                        "descended":1,"uses":u8::from(!usage.from_body),
+                        "generated":u8::from(usage.from_body),
+                        "members":0,"unresolvedLocal":0,
                         "unrepresentedCalls":0}));
                 }
             }
             let path = &document.relative_path;
             json!({"path":path,"status":"complete","triggers":triggers,"uses":uses,
-                "generated":[],"members":[],
+                "generated":generated,"members":[],
                 "sha256":trellis::expansions::Documents::hash(&mut texts, path).unwrap()})
         })
         .collect();

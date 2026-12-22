@@ -72,6 +72,40 @@ pub(super) trait JoinFacts {
     fn reference_gap(&self, _anchor: &semantic::MeasuredAnchor) -> Result<ReferenceGap> {
         Ok(ReferenceGap::None)
     }
+    /// The recorded gap of one available native family that contains `range`, when exactly one
+    /// does.
+    fn only_gap_containing(
+        &self,
+        _document: &native::DocumentKey,
+        _kind: semantic::JoinKind,
+        _range: &native::Range,
+    ) -> Result<Option<native::Range>> {
+        Ok(None)
+    }
+    /// The anchor [`Self::join`] measures at `range`, without the family's gaps, which `join`
+    /// scans to name its diagnostic.
+    fn anchor_reserved(
+        &self,
+        document: &native::DocumentKey,
+        range: native::Range,
+        kind: semantic::JoinKind,
+        _operation: &mut Self::Operation,
+    ) -> Result<semantic::MeasuredAnchor> {
+        Ok(self.join(document, range, kind)?.anchor)
+    }
+    /// The candidate of an exact [`Self::join`] at `range`, also without the family's gaps.
+    fn exact_candidate(
+        &self,
+        document: &native::DocumentKey,
+        range: native::Range,
+        kind: semantic::JoinKind,
+        _operation: &mut Self::Operation,
+    ) -> Result<Option<String>> {
+        let join = self.join(document, range, kind)?;
+        Ok((join.status == semantic::JoinStatus::Exact)
+            .then(|| join.candidate_ids.into_iter().next())
+            .flatten())
+    }
     /// Whether native measurement of `document` has an available `callee` family, so a gap in
     /// it is a recorded one.
     fn measures_calls(&self, _document: &native::DocumentKey) -> Result<bool> {

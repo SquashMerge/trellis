@@ -2,7 +2,8 @@
 use super::super::join_store::{ClaimTarget, GlobalDiscoverySink, MethodSummary, RowReserve};
 use super::super::{
     discover_join_claim, emit_join_symbols, emit_type_relationships, join::SettledFacts,
-    join_occurrence, method_target_owner_matches, scoped_key, settle_join_references,
+    join::join_generated_use, join_occurrence, method_target_owner_matches, scoped_key,
+    settle_join_references,
 };
 use super::*;
 use crate::store::staging::codec;
@@ -1654,6 +1655,16 @@ pub(super) fn join_document(
             &mut operation,
         )?;
         index.retained.release(payload)?;
+    }
+    for claim in &local.claims {
+        if claim.envelope.record_kind != "generatedUse" {
+            continue;
+        }
+        store.charge(1)?;
+        let mut operation = store.operation()?;
+        if let Some(row) = join_generated_use(store, &index, claim, document, &mut operation)? {
+            sink.producer_reference(row)?;
+        }
     }
     settle_join_references(store, &mut index, &mut sink)?;
     let related = emit_type_relationships(store, &index, &mut sink);

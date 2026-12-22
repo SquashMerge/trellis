@@ -53,6 +53,8 @@ call list and in Explore. The clause is left out if it would take the note past 
 which only counts near 2^53 can do. A `complete` note then says "native": "All N native name-matched
 call sites are bound…".
 
+*Amended by [#1690: calls a macro expansion generates are listed at the macro](1690-generated-use-rows.md).*
+
 ## Gap candidates
 
 A `gapCandidates` row whose place is exactly the callee of a producer call of the same

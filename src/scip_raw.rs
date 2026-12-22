@@ -987,6 +987,25 @@ pub(crate) fn use_extension_claim(
     Ok((claim, occurrence))
 }
 
+/// The `generatedUse` claim of one use an expansion in `d` makes (#1690 C3).
+pub(crate) fn generated_use_claim(
+    artifact: &AuthenticatedArtifact<'_>,
+    d: &types::Document,
+    language: &str,
+    fact: &crate::semantic_records::GeneratedUse,
+    binding: ExtensionBinding<'_>,
+) -> Result<CapturedClaim, ScipCaptureError> {
+    let raw = serde_json::to_value(fact).map_err(|_| invalid("generated use"))?;
+    Ok(make_bound_claim(
+        artifact,
+        d,
+        language,
+        "generatedUse",
+        raw,
+        Some(binding),
+    ))
+}
+
 fn make_bound_claim(
     artifact: &AuthenticatedArtifact<'_>,
     d: &types::Document,
@@ -1522,6 +1541,21 @@ fn document_identity(bytes: &[u8]) -> Result<(String, String), ScipCaptureError>
             .to_owned();
     }
     Ok((path, language))
+}
+
+/// The document of admitted wire bytes, with only its path and position encoding: what a claim
+/// of it states. No occurrence, symbol or text is decoded.
+pub(crate) fn document_header(bytes: &[u8]) -> Result<types::Document, ScipCaptureError> {
+    let mut header = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let (number, span, _) = next_field(bytes, at)?;
+        at = span.end;
+        if matches!(number, 1 | 6) {
+            header.extend_from_slice(&bytes[span]);
+        }
+    }
+    types::Document::parse_from_bytes(&header).map_err(|_| invalid("protobuf parse"))
 }
 
 /// The `symbol_roles` of an `Occurrence` accepted by `wire`; the last value wins, as in a parse.
