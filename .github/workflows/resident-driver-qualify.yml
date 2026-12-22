@@ -13,26 +13,30 @@ name: Resident driver qualification
 #   tools/resident-pyrefly/qualification-<tag>-<target>.json
 #   tools/resident-java/qualification-v1-<target>.json
 # A pull request that changes what these jobs run or read re-qualifies all three: the compiled-in
-# drivers, the harnesses, the corpora and their generator, the pins, and the strict tests with
-# their helpers. tests/factory-config.test.cjs checks that every input a step names is listed.
-# Left out on purpose; dispatch this workflow on the branch when one of them matters:
+# drivers and the code that hashes them, the harnesses, the corpora and their generator, the pins,
+# the job's setup, and the strict tests with the build that makes them.
+# tests/factory-config.test.cjs checks the list against the steps and against a short list of
+# inputs no step names. Left out on purpose; dispatch this workflow on the branch when one matters:
 # - Trellis's own sources and scripts, which are the `trellis` corpus and the daemon under test:
 #   almost every pull request changes them, and no driver's identity depends on them. Only the
 #   files that corpus's steps edit are listed.
-# - drivers/pyrefly/**: these jobs run its published binary, not a build of the sources
-#   (pyrefly-driver.yml builds those). A source change must re-pin the driver, which changes the
-#   profile listed here.
+# - drivers/pyrefly/**: `build.py source-hash` hashes these sources, but only to select the
+#   release tag `pyrefly-driver-<first 12 hex>` whose published binary the jobs download; nothing
+#   here builds them (pyrefly-driver.yml does), and a source change has no published binary until
+#   that tag is released. The re-pin then changes the profile listed here, which qualifies it.
 # The rust-analyzer driver has its own workflow, which shards a much longer run.
 on:
   workflow_dispatch:
   pull_request:
     paths:
       - '.github/workflows/resident-driver-qualify.yml'
-      # The compiled-in drivers and every producer's pin.
+      # The compiled-in drivers, the build script that hashes them, and every producer's pin.
       - 'src/producer/drivers/**'
       - 'src/producer/java_driver.rs'
+      - 'build.rs'
+      - 'build/**'
       - 'docs/semantic-evidence/hardware/mac-mini-m5-pro-v1.json'
-      # The harnesses, and the SCIP comparison the Java and Pyrefly ones share.
+      # The harnesses, and the SCIP comparison the Java and Pyrefly ones import.
       - 'tools/resident-ts/**'
       - 'tools/resident-java/**'
       - 'tools/resident-pyrefly/**'
@@ -42,21 +46,19 @@ on:
       - 'tests/fixtures/resident-java/**'
       - 'tests/fixtures/resident-pyrefly/**'
       - 'tests/fixtures/typescript-mixed/**'
-      - 'tests/fixtures/producers/javascript/**'
-      - 'tests/fixtures/producers/java-gradle/**'
-      - 'tests/fixtures/producers/python/**'
+      - 'tests/fixtures/producers/**'
       - 'tools/synthetic-cohorts/**'
-      - 'tools/selection/compare.mjs'
-      - 'tools/selection/paths.mjs'
+      - 'tools/selection/**'
       - 'web/app-state.js'
-      # The strict end-to-end tests and their helpers.
-      - 'tests/producer/producer_e2e_resident.rs'
-      - 'tests/producer/producer_e2e_resident_java.rs'
-      - 'tests/producer/producer_e2e_resident_pyrefly.rs'
-      - 'tests/producer/producer_auto.rs'
-      - 'tests/support/child.rs'
-      - 'tests/support/producer.rs'
-      - 'tests/support/real_producers.rs'
+      # The job's setup, and the strict tests: their whole test target and what builds and runs it.
+      - '.github/actions/**'
+      - 'tests/producer/**'
+      - 'tests/support/**'
+      - 'tests/common/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.config/nextest.toml'
 permissions:
   contents: read
 concurrency:
@@ -112,15 +114,14 @@ jobs:
         if: matrix.driver == 'typescript'
         run: |
           node tools/synthetic-cohorts/generate.mjs --out "$RUNNER_TEMP/cohorts" --size medium
-          fixtures=tests/fixtures
           node tools/resident-ts/harness.mjs --package "$PACKAGE" \
             --out out/harness.json --scratch "$RUNNER_TEMP/harness" \
-            --corpus "order-probe=$fixtures/resident-ts/order-probe:$fixtures/resident-ts/order-probe-steps.json" \
-            --corpus "union-order=$fixtures/resident-ts/union-order:$fixtures/resident-ts/union-order-steps.json" \
-            --corpus "typescript-mixed=$fixtures/typescript-mixed" \
-            --corpus "javascript-fixture=$fixtures/producers/javascript" \
+            --corpus "order-probe=tests/fixtures/resident-ts/order-probe:tests/fixtures/resident-ts/order-probe-steps.json" \
+            --corpus "union-order=tests/fixtures/resident-ts/union-order:tests/fixtures/resident-ts/union-order-steps.json" \
+            --corpus "typescript-mixed=tests/fixtures/typescript-mixed" \
+            --corpus "javascript-fixture=tests/fixtures/producers/javascript" \
             --corpus "medium-cohort=$RUNNER_TEMP/cohorts/medium" \
-            --corpus "trellis=.:$fixtures/resident-ts/trellis-steps.json" \
+            --corpus "trellis=.:tests/fixtures/resident-ts/trellis-steps.json" \
             2>&1 | tee out/harness.log
           echo "RECORD=qualification-v3-$TARGET.json" >> "$GITHUB_ENV"
           echo "E2E=producer_e2e_resident::automatic_runs_use_the_resident_driver_strict" >> "$GITHUB_ENV"
@@ -154,11 +155,10 @@ jobs:
       - name: Equality harness (Pyrefly)
         if: matrix.driver == 'pyrefly'
         run: |
-          fixtures=tests/fixtures/resident-pyrefly
           python3 -I tools/resident-pyrefly/harness.py --driver "$TRELLIS_PYREFLY_DRIVER_BIN" \
             --pyrefly cli/pyrefly --out out/harness.json --mismatch-dir out/mismatches \
             --scratch "$RUNNER_TEMP/harness" \
-            --corpus "probe=$fixtures/probe:$fixtures/probe-steps.json" --site "probe=$fixtures/site" \
+            --corpus "probe=tests/fixtures/resident-pyrefly/probe:tests/fixtures/resident-pyrefly/probe-steps.json" --site "probe=tests/fixtures/resident-pyrefly/site" \
             --corpus rich=corpora/rich --generate rich=16 \
             --corpus trellis=corpora/trellis --generate trellis=16 \
             2>&1 | tee out/harness.log
@@ -193,11 +193,10 @@ jobs:
       - name: Equality harness (scip-java)
         if: matrix.driver == 'java'
         run: |
-          fixtures=tests/fixtures
           python3 -I tools/resident-java/harness.py --trellis target/debug/trellis \
             --launcher "$TRELLIS_SCIP_JAVA_BIN" --jdk "$JAVA_HOME" \
             --out out/harness.json --scratch "$RUNNER_TEMP/harness" \
-            --corpus "java-gradle-probe=$fixtures/producers/java-gradle+$fixtures/resident-java/probe:$fixtures/resident-java/probe-steps.json" \
+            --corpus "java-gradle-probe=tests/fixtures/producers/java-gradle+tests/fixtures/resident-java/probe:tests/fixtures/resident-java/probe-steps.json" \
             2>&1 | tee out/harness.log
           echo "RECORD=qualification-v1-$TARGET.json" >> "$GITHUB_ENV"
           echo "E2E=producer_e2e_resident_java::automatic_runs_use_the_resident_scip_java_driver_strict" >> "$GITHUB_ENV"

@@ -646,26 +646,48 @@ test("no pull-request workflow runs the ratchet lane", () => {
 });
 
 // A pull request that changes an input of the resident-driver qualification must re-run it
-// (#1554): every repository path its steps name, the module of each strict test they select, and
-// the existing files the `trellis` corpus's steps edit are under the workflow's path filter.
-test("the resident-driver qualification triggers on every input its steps name", () => {
+// (#1554): every repository path or local action its steps name, the existing files the `trellis`
+// corpus's steps edit, and the inputs below, which no step names.
+test("the resident-driver qualification triggers on every input", () => {
+  const indirect = [
+    ".github/workflows/resident-driver-qualify.yml",
+    "tools/resident-ra/scip_read.py", // imported by the Java and Pyrefly harnesses
+    "src/producer/java_driver.rs", // compiled into Trellis, with the next two
+    "src/producer/drivers/scip-java-resident-init.gradle",
+    "src/producer/drivers/scip-typescript-resident.cjs",
+    "build.rs", // hashes both compiled-in drivers
+    "build/extractor_inputs.rs",
+    "docs/semantic-evidence/hardware/mac-mini-m5-pro-v1.json", // the pins, read by build.py too
+    "tests/producer/main.rs", // the strict tests' target, its modules and its fixtures
+    "tests/producer/producer_e2e_resident.rs",
+    "tests/producer/producer_e2e_resident_java.rs",
+    "tests/producer/producer_e2e_resident_pyrefly.rs",
+    "tests/producer/producer_auto.rs",
+    "tests/support/real_producers.rs",
+    "tests/common/mod.rs",
+    "tests/fixtures/producers/python",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".config/nextest.toml",
+  ];
   const text = readFileSync(join(ROOT, ".github/workflows/resident-driver-qualify.yml"), "utf8");
-  const [trigger, jobs] = [text.slice(0, text.indexOf("\njobs:")), text.slice(text.indexOf("\njobs:"))];
-  const filters = [...trigger.matchAll(/^ +- '([^']+)'$/gm)].map((match) => match[1]);
-  const inputs = new Set([/^  PROFILE: (\S+)$/m.exec(trigger)[1]]);
-  for (const step of jobs.split(/^      - /m)) {
-    const fixtures = /^ +fixtures=(\S+)$/m.exec(step)?.[1];
-    const code = step.replace(/^\s*(?:#|fixtures=).*$/gm, "").replaceAll("$fixtures", fixtures ?? "$fixtures");
-    for (const [path] of code.matchAll(/(?<![\w/.-])(?:tools|tests|src|docs)\/[\w./-]+/g)) inputs.add(path);
-    for (const [, module] of code.matchAll(/\bE2E=(\w+)::/g)) inputs.add(`tests/producer/${module}.rs`);
-  }
-  const steps = JSON.parse(readFileSync(join(ROOT, "tests/fixtures/resident-ts/trellis-steps.json"), "utf8"));
-  for (const { path } of steps.flatMap((step) => step.ops)) if (existsSync(join(ROOT, path))) inputs.add(path);
-  assert.ok(inputs.has("tests/fixtures/producers/java-gradle") && inputs.has("tests/producer/producer_e2e_resident.rs"));
+  const [trigger, jobs] = text.split(/^jobs:.*$/m);
+  const filters = [...trigger.split(/^ +paths:.*$/m)[1].matchAll(/^ +- +(["']?)([^"'\s#]+)\1(?: +#.*)?$/gm)].map((match) => match[2]);
+  const code = jobs.replace(/^\s*#.*$/gm, "");
+  const named = [
+    ...[...code.matchAll(/(?<![\w/.-])(?:tools|tests|src|docs)\/[\w./-]+/g)].map((match) => match[0]),
+    ...[...code.matchAll(/uses: +["']?\.\/([\w./-]+)/g)].map((match) => match[1]),
+  ];
+  assert.ok(named.includes("tests/fixtures/producers/java-gradle") && named.includes(".github/actions/setup-mold"), named.join(" "));
+  const edited = JSON.parse(readFileSync(join(ROOT, "tests/fixtures/resident-ts/trellis-steps.json"), "utf8"))
+    .flatMap((step) => step.ops.map((op) => op.path)).filter((path) => existsSync(join(ROOT, path)));
   const listed = (path) => filters.some((filter) =>
     filter.endsWith("/**") ? `${path}/`.startsWith(filter.slice(0, -2)) : filter === path);
-  assert.deepEqual([...inputs].filter((path) => !listed(path)), []);
-  for (const filter of filters) assert.ok(existsSync(join(ROOT, filter.replace(/\/\*\*$/, ""))), filter);
+  assert.deepEqual([...new Set([...named, ...edited, ...indirect])].filter((path) => !listed(path)), []);
+  for (const path of [...indirect, ...filters.map((filter) => filter.replace(/\/\*\*$/, ""))]) {
+    assert.ok(existsSync(join(ROOT, path)), path);
+  }
 });
 
 test("verify cancellation rechecks recorded identities after descending, without PID fallback", () => {
