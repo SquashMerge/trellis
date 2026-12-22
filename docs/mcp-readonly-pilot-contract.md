@@ -40,6 +40,7 @@ In modern mode, `tools/list` takes only protocol metadata and returns `{resultTy
 *Amended by [#1571: whole-catalog wording follows `tools/list`](amendments/mcp-readonly-pilot-contract/1571-whole-catalog-counts.md#whole-catalog-scope): modern and legacy `tools/list` both return the complete ordered catalog.*
 *Amended by [#1597: make cached range reads opt-in](amendments/mcp-readonly-pilot-contract/1597-default-catalog-without-read-source.md#tool-catalog): `trellis mcp --tools default|all` selects the listed and accepted tools; the default leaves out `trellis_read_source`.*
 *Amended by [#1682: advertised input schemas without bounds](amendments/mcp-readonly-pilot-contract/1682-input-envelope.md): by default each advertised input schema leaves out patterns and length and range bounds, a superset of the validating schema below; the server still validates every call in full.*
+*Amended by [#1825: whole results in the text, opt-in](amendments/mcp-readonly-pilot-contract/1825-text-results.md): with `trellis mcp --text-results`, no tool advertises an output schema.*
 
 *Amended by [#989: ranked callable metrics](amendments/mcp-readonly-pilot-contract/989-ranked-callable-metrics.md).*
 
@@ -1429,6 +1430,8 @@ Request cap 16384 bytes counts UTF-8 JSON-RPC line excluding delimiter. Response
 
 *Amended by [#1725: a 512 KiB catalog cap with a named full-catalog headroom](amendments/mcp-readonly-pilot-contract/1725-catalog-cap.md): the catalog cap is 524,288 bytes, and a test keeps the full catalog 16,384 bytes under it.*
 
+*Amended by [#1825: whole results in the text, opt-in](amendments/mcp-readonly-pilot-contract/1825-text-results.md): with `trellis mcp --text-results`, the cap is decided on the default form, and the escaped line can be up to twice as long.*
+
 **Admission and limits (Decision 0009 §7):**
 - **Deadline:** a `tools/call`'s five-second deadline starts at **protocol acceptance**, when the relay (or the daemon session, for a direct socket client) reads the complete valid call. It covers application validation, capacity, selection, read admission, the read and the send decision.
   *Amended by [#1599](amendments/mcp-readonly-pilot-contract/1599-queue-concurrent-calls.md): The work deadline starts at worker admission.*
@@ -1495,6 +1498,8 @@ The compact projections below use `B={indexGeneration:"123e4567-e89b-42d3-a456-4
 **W5 source.** `{schemaVersion:1,path:"src/a.rs",startLine:1,endLine:1,expectedBasis:B,expectedContentHash:H}` returns exact selected bytes and E with basis B, syntaxOnly warning, partial=false, truncated=false. For raw cached `61 0a ff 0a`, the whole-file SHA-256 is `ead0215fe443756c2739e50b368ff79c283d540214d4ef503350fa25103198be`. Lines 2–2 select `ff 0a` and fail `unsupported_encoding`, retryable=false, currentBasis=B, currentContentHash=null, **no data or replacement text**. Lines 1–1 succeed with text `"a\n"`, byteRange `{start:0,end:2}` and the same whole-file hash despite invalid bytes elsewhere. Neither opens disk nor changes cache. Wrong hash conflicts before decoding and reports found cached hash; over-cap selection fails range_too_large before decoding. A CRLF line returns existing `\r\n` bytes unchanged. Reject `../a`, `/a`, `a\\b`, `a:b`, zero/reversed lines and >200 lines as typed above; final LF creates no phantom line.
 
 **W7 result summaries.** For a success with 13 emitted calls and optional hints clipped for response bytes, the text is `trellis_outgoing_calls: 13 calls; full result in structuredContent.`; hint clipping is not top-level truncation (#167). When the call list itself is cut for response bytes, the text is `trellis_outgoing_calls: 13 calls, truncated: response_bytes; full result in structuredContent.` In both cases `structuredContent` retains every emitted call, its evidence, the exact omitted hint counts and the complete success envelope. A count of one uses the singular item word: `trellis_find_symbols: 1 symbol; …`, `1 call`, `1 line`. For an invalid declaration input, the text is `trellis_declaration failed: invalid_request: Invalid tool arguments`; `structuredContent` retains the closed failure envelope. The other success item words are `workspace`, `symbols`, `declaration` and `lines`; for each tool a failure uses its actual code and message. Never decode summary text as JSON or treat it as the result.
+
+*Amended by [#1825: whole results in the text, opt-in](amendments/mcp-readonly-pilot-contract/1825-text-results.md): with `trellis mcp --text-results`, the text is the whole result as JSON, in place of the summary.*
 
 *Amended by [#1671: lookup guidance in failure text](amendments/mcp-readonly-pilot-contract/1671-lookup-text-module-paths.md#failure-text): a failure text continues with the candidates and alternative its envelope carries, within 512 bytes.*
 

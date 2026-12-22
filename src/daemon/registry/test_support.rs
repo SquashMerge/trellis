@@ -361,6 +361,20 @@ impl CheckoutRuntime {
         Ok(self.resources()?.store.native_call_reads_for_tests())
     }
 
+    /// Whole texts the completeness probes have read, and the bytes of facts kept (#1820).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn probe_memo_for_tests(&self) -> anyhow::Result<(usize, usize)> {
+        Ok(self.resources()?.store.probe_memo_for_tests())
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn limit_probe_memo_for_tests(&self, bytes: usize) -> anyhow::Result<()> {
+        self.resources()?.store.limit_probe_memo_for_tests(bytes);
+        Ok(())
+    }
+
     #[cfg(feature = "test-support")]
     pub fn mcp_busy_reads_for_tests(&self, count: usize) -> anyhow::Result<()> {
         self.resources()?.store.mcp_busy_reads_for_tests(count);

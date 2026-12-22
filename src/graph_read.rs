@@ -984,7 +984,7 @@ pub(super) fn sequence_calls(
             .declarations
             .get(&view.seed.id)
             .ok_or_else(|| SelectedIntegrity("selected sequence declaration missing".into()))?;
-        return seed_gaps(db, selected, view, seed);
+        return seed_gaps(store, db, selected, view, seed);
     };
     let languages = defaults.languages();
     let document = source.document(&key)?;
@@ -1039,7 +1039,7 @@ pub(super) fn sequence_calls(
             mark_pending(&mut view.steps, projection);
         }
         cap_visible(view, crate::behavior::MAX_STEPS);
-        return seed_gaps(db, selected, view, &declaration);
+        return seed_gaps(store, db, selected, view, &declaration);
     };
     let seed_calls = document
         .calls
@@ -1051,7 +1051,7 @@ pub(super) fn sequence_calls(
         view.semantic = SequenceSemantic::syntax(Some(reason));
         view.semantic.documents = documents;
         cap_visible(view, crate::behavior::MAX_STEPS);
-        return seed_gaps(db, selected, view, &declaration);
+        return seed_gaps(store, db, selected, view, &declaration);
     }
     view.semantic = SequenceSemantic {
         documents: view.semantic.documents.clone(),
@@ -1190,8 +1190,9 @@ pub(super) fn sequence_calls(
     }
     // #1687: `coverageIncomplete` only when unmeasured source in a searched body could hold
     // a call, as a callee graph scopes it to its expanded nodes.
+    let facts = crate::store::unmeasured::facts::Facts::new(store.probe_memo.clone());
     let unmeasured =
-        crate::store::unmeasured::callee_gaps(db, selected, &searched, &mut || Ok(()))?;
+        crate::store::unmeasured::callee_gaps(db, &facts, selected, &searched, &mut || Ok(()))?;
     let gaps = engine::SiteGaps::from(&unmeasured);
     view.semantic_warnings = engine::occurrence_warnings(
         &request,
@@ -1214,13 +1215,16 @@ pub(super) fn sequence_calls(
 /// is the seed's own: unmeasured source inside the seed that could hold a call. The fallback
 /// keeps its reason; this adds the warning an enriched view of the same seed would give.
 fn seed_gaps(
+    store: &Store,
     db: &Connection,
     selected: &ReadRevision,
     view: &mut crate::behavior::SequenceView,
     seed: &crate::native_records::Declaration,
 ) -> Result<()> {
     use crate::graph_query as engine;
-    let unmeasured = crate::store::unmeasured::callee_gaps(db, selected, [seed], &mut || Ok(()))?;
+    let facts = crate::store::unmeasured::facts::Facts::new(store.probe_memo.clone());
+    let unmeasured =
+        crate::store::unmeasured::callee_gaps(db, &facts, selected, [seed], &mut || Ok(()))?;
     if let Some(warning) = engine::SiteGaps::from(&unmeasured).warning(engine::SEQUENCE_GAP) {
         view.warnings.push(warning.message.clone());
         view.semantic_warnings.insert(0, warning);

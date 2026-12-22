@@ -87,6 +87,25 @@ enum Opened {
     Definition(usize),
 }
 
+/// An open delimiter, with what it and the groups around it are, so the walk never reads
+/// its open groups again.
+#[derive(Clone, Copy)]
+struct Frame {
+    open: usize,
+    opened: Opened,
+    /// Whether this group or one around it is an attribute, a definition or not plain, and
+    /// the innermost invocation.
+    in_attribute: bool,
+    in_definition: bool,
+    in_other: bool,
+    invocation: Option<usize>,
+    /// Whether its tokens hold a binding word, a `mod`, or an attribute with the word `path`:
+    /// passed on to the group around it when it closes.
+    binding: bool,
+    module: bool,
+    carries_path: bool,
+}
+
 /// One macro invocation written in the document: `path ! group`.
 struct Invocation {
     /// The token indices of its path's words, and whether a `::` leads it.
@@ -94,8 +113,8 @@ struct Invocation {
     leading: bool,
     /// The token the path starts at (its leading `::`, if any).
     start: usize,
-    /// The enclosing invocations, outermost first.
-    enclosing: Vec<usize>,
+    /// The innermost invocation around it.
+    outer: Option<usize>,
     /// Whether it is written inside a `macro_rules!` body, where it is a template.
     templated: bool,
     /// Whether its tokens hold an attribute with the word `path` (A3).
@@ -234,15 +253,32 @@ impl<'t> Document<'t> {
     /// One pass over the tokens: each delimiter's pair and what it opens, the invocations and
     /// definitions with their contexts, and the words C2, C3 and C4 read.
     fn walk(&mut self) {
-        let mut stack: Vec<(usize, Opened)> = Vec::new();
+        let mut stack: Vec<Frame> = Vec::new();
         let mut balanced = true;
         for at in 0..self.toks.len() {
             let tok = self.toks[at];
             match tok.kind {
                 Kind::Open => {
-                    let opened = self.opening(at, &stack);
+                    let outer = stack.last().copied();
+                    let opened = self.opening(at, outer);
                     self.opened.insert(at, opened);
-                    stack.push((at, opened));
+                    let around = |of: fn(&Frame) -> bool| outer.as_ref().is_some_and(of);
+                    stack.push(Frame {
+                        open: at,
+                        opened,
+                        in_attribute: opened == Opened::Attribute
+                            || around(|frame| frame.in_attribute),
+                        in_definition: matches!(opened, Opened::Definition(_))
+                            || around(|frame| frame.in_definition),
+                        in_other: opened != Opened::Plain || around(|frame| frame.in_other),
+                        invocation: match opened {
+                            Opened::Invocation(index) => Some(index),
+                            _ => outer.and_then(|frame| frame.invocation),
+                        },
+                        binding: false,
+                        module: false,
+                        carries_path: false,
+                    });
                 }
                 Kind::Close => {
                     let closes = match self.text[tok.from] {
@@ -251,45 +287,29 @@ impl<'t> Document<'t> {
                         _ => b'{',
                     };
                     match stack.pop() {
-                        Some((open, opened)) => {
-                            balanced &= self.text[self.toks[open].from] == closes;
-                            if let Opened::Definition(index) = opened {
+                        Some(frame) => {
+                            balanced &= self.text[self.toks[frame.open].from] == closes;
+                            if let Opened::Definition(index) = frame.opened {
                                 self.definitions[index].close = at;
                             }
+                            self.settle(frame, stack.last_mut());
                         }
                         None => balanced = false,
                     }
                 }
                 Kind::Word => {
                     let word = self.word(at);
-                    let in_macro = stack.iter().any(|(_, opened)| {
-                        matches!(opened, Opened::Invocation(_) | Opened::Definition(_))
-                    });
-                    let in_attribute = stack.iter().any(|(_, opened)| *opened == Opened::Attribute);
-                    if stripped(word) == b"macro_use" && (in_macro || in_attribute) {
-                        self.macro_use.push(tok.from);
-                    }
-                    if stripped(word) == b"path" && in_attribute {
-                        for (_, opened) in &stack {
-                            if let Opened::Invocation(index) = opened {
-                                self.invocations[*index].carries_path = true;
-                            }
+                    if let Some(frame) = stack.last_mut() {
+                        if stripped(word) == b"macro_use"
+                            && (frame.in_attribute
+                                || frame.in_definition
+                                || frame.invocation.is_some())
+                        {
+                            self.macro_use.push(tok.from);
                         }
-                    }
-                    if BINDING.contains(&word) {
-                        for (_, opened) in &stack {
-                            match opened {
-                                Opened::Invocation(index) => {
-                                    self.invocations[*index].binding = true;
-                                }
-                                Opened::Definition(index) => {
-                                    let definition = &mut self.definitions[*index];
-                                    definition.binding = true;
-                                    definition.module |= word == b"mod";
-                                }
-                                _ => {}
-                            }
-                        }
+                        frame.carries_path |= stripped(word) == b"path" && frame.in_attribute;
+                        frame.binding |= BINDING.contains(&word);
+                        frame.module |= word == b"mod";
                     }
                     if word == b"macro"
                         && self
@@ -304,20 +324,34 @@ impl<'t> Document<'t> {
             }
         }
         self.whole &= balanced && stack.is_empty();
+        while let Some(frame) = stack.pop() {
+            self.settle(frame, stack.last_mut());
+        }
     }
 
-    /// What the open delimiter at `at` opens, recording an invocation or a definition.
-    fn opening(&mut self, at: usize, stack: &[(usize, Opened)]) -> Opened {
-        let enclosing: Vec<usize> = stack
-            .iter()
-            .filter_map(|(_, opened)| match opened {
-                Opened::Invocation(index) => Some(*index),
-                _ => None,
-            })
-            .collect();
-        let templated = stack
-            .iter()
-            .any(|(_, opened)| matches!(opened, Opened::Definition(_)));
+    /// Record what the tokens of a group read to its end hold, for it and the group around it.
+    fn settle(&mut self, frame: Frame, outer: Option<&mut Frame>) {
+        match frame.opened {
+            Opened::Invocation(index) => {
+                self.invocations[index].binding = frame.binding;
+                self.invocations[index].carries_path = frame.carries_path;
+            }
+            Opened::Definition(index) => {
+                self.definitions[index].binding = frame.binding;
+                self.definitions[index].module = frame.module;
+            }
+            Opened::Plain | Opened::Attribute => {}
+        }
+        if let Some(outer) = outer {
+            outer.binding |= frame.binding;
+            outer.module |= frame.module;
+            outer.carries_path |= frame.carries_path;
+        }
+    }
+
+    /// What the open delimiter at `at`, directly inside `outer`, opens, recording an
+    /// invocation or a definition.
+    fn opening(&mut self, at: usize, outer: Option<Frame>) -> Opened {
         if at >= 3
             && self.toks[at - 1].kind == Kind::Word
             && self.is(at - 2, Kind::Punct, b"!")
@@ -327,13 +361,13 @@ impl<'t> Document<'t> {
                 .path_before(at - 2)
                 .is_some_and(|(path, _, _)| path.len() == 1)
         {
-            let parent = stack.last().map(|(open, _)| *open);
+            let parent = outer.map(|frame| frame.open);
             self.definitions.push(Definition {
                 name: stripped(self.word(at - 1)).to_vec(),
                 keyword: at - 3,
                 open: at,
                 close: at,
-                local: stack.is_empty() || stack.iter().all(|(_, opened)| *opened == Opened::Plain),
+                local: outer.is_none_or(|frame| !frame.in_other),
                 parent,
                 scope_end: self.text.len(),
                 binding: false,
@@ -349,8 +383,8 @@ impl<'t> Document<'t> {
                 path,
                 leading,
                 start,
-                enclosing,
-                templated,
+                outer: outer.and_then(|frame| frame.invocation),
+                templated: outer.is_some_and(|frame| frame.in_definition),
                 carries_path: false,
                 binding: false,
             });
@@ -446,6 +480,10 @@ impl<'t> Document<'t> {
             }
             depths.push(depth);
         }
+        let mut named: BTreeMap<&[u8], Vec<&Definition>> = BTreeMap::new();
+        for definition in &self.definitions {
+            named.entry(&definition.name).or_default().push(definition);
+        }
         let mut inert = BTreeSet::new();
         for invocation in &self.invocations {
             let (qualifiers, name) = self.invocation_names(invocation);
@@ -458,10 +496,10 @@ impl<'t> Document<'t> {
                 continue;
             }
             let at = self.toks[invocation.path[0]].from;
-            if self.definitions.iter().any(|definition| {
-                definition.name == name
-                    && self.toks[definition.close].to <= at
-                    && at < definition.scope_end
+            if named.get(name).is_some_and(|definitions| {
+                definitions.iter().any(|definition| {
+                    self.toks[definition.close].to <= at && at < definition.scope_end
+                })
             }) {
                 inert.insert(at);
             }
@@ -593,7 +631,16 @@ impl<'t> Document<'t> {
         }
         let inert_at =
             |invocation: &Invocation| inert.contains(&self.toks[invocation.path[0]].from);
+        // Whether each invocation is inside an inert one's tokens; an outer one comes first.
+        let mut in_inert: Vec<bool> = Vec::with_capacity(self.invocations.len());
         for invocation in &self.invocations {
+            in_inert.push(
+                invocation
+                    .outer
+                    .is_some_and(|outer| in_inert[outer] || inert_at(&self.invocations[outer])),
+            );
+        }
+        for (invocation, in_inert) in self.invocations.iter().zip(in_inert) {
             if invocation.templated {
                 continue;
             }
@@ -620,12 +667,7 @@ impl<'t> Document<'t> {
                             }))
                 }
             };
-            if statement
-                || invocation
-                    .enclosing
-                    .iter()
-                    .any(|&outer| inert_at(&self.invocations[outer]))
-            {
+            if statement || in_inert {
                 return true;
             }
         }

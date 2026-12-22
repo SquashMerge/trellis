@@ -180,7 +180,7 @@ fn owned_daemon_connection(home: &Path, pid: u32) -> Option<UnixStream> {
     .then_some(stream)
 }
 
-fn stop_fixture_daemon(home: &Path) {
+pub(crate) fn stop_fixture_daemon(home: &Path) {
     let marker = home.join("auto-daemon.pid");
     let Ok(raw) = fs::read_to_string(&marker) else {
         return;

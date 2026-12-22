@@ -1,4 +1,6 @@
 //! Bounded, length-delimited socket messages. IDs identify responses after reconnects.
+pub mod shared_evidence;
+
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
