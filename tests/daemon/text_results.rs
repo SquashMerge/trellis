@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    os::unix::net::UnixStream,
+    os::{fd::AsRawFd, unix::net::UnixStream},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
@@ -149,12 +149,20 @@ impl NoDaemon {
         });
         let owner = owner.unwrap();
         let listener = owner.listener().try_clone().unwrap();
-        listener.set_nonblocking(false).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let done = Arc::new(AtomicBool::new(false));
         let stop = done.clone();
         let hanging_up = std::thread::spawn(move || {
-            for connection in listener.incoming() {
-                drop(connection);
+            // `accept_within_backstop` sets a timeout on the connection, which macOS refuses once
+            // the client has gone.
+            let mut ready = libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let backstop = trellis::testing::HANG_BACKSTOP.as_millis() as libc::c_int;
+            while unsafe { libc::poll(&mut ready, 1, backstop) } != 0 {
+                drop(listener.accept());
                 if stop.load(Ordering::SeqCst) {
                     return;
                 }
@@ -215,10 +223,11 @@ fn same_line(default_line: &[u8], text_line: &[u8], modern: bool) -> Value {
 
 /// A default and a `--text-results` client with every tool.
 fn both(home: &Path, root: &Path, modern: bool) -> (Peer, Peer) {
-    (
-        Peer::start(home, root, &["--tools", "all"], modern),
-        Peer::start(home, root, &["--tools", "all", "--text-results"], modern),
-    )
+    let mut default = Peer::start(home, root, &["--tools", "all"], modern);
+    // Its daemon answers first, so the second client starts none.
+    default.ask("tools/list", json!({}));
+    let text = Peer::start(home, root, &["--tools", "all", "--text-results"], modern);
+    (default, text)
 }
 
 /// Both catalogs hold the same tools; only the output schemas are gone.
