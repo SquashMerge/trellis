@@ -1093,7 +1093,7 @@ fn a_capture_bound_call_into_a_reemitted_document_equals_a_full_import() {
 /// Here rust-analyzer moves `src/m.rs` from `m/` to `a/m/`, and `m::made` is an item a macro
 /// writes, which neither run defines.
 #[test]
-fn a_delta_that_undeclares_a_module_settles_the_documents_that_use_it() {
+fn a_delta_that_changes_whether_a_module_is_declared_settles_the_documents_that_use_it() {
     const M: &str = "macro_rules! w { () => { pub fn made() {} } }\nw!();\n";
     let world = world_of(
         &[
@@ -1130,19 +1130,22 @@ fn a_delta_that_undeclares_a_module_settles_the_documents_that_use_it() {
         };
         format!("{:?}", call.resolution)
     };
+    let mut text = M.to_owned();
     let base = world.import(&run(artifact("m/", M, false), None)).unwrap();
     assert_eq!(resolution(base), "External");
-    let edited = format!("{M}// edited\n");
-    world.edit(&[("src/m.rs", Some(&edited))]);
-    let reemitted = Some(BTreeSet::from(["src/m.rs".to_owned()]));
-    let delta = world
-        .import(&run(artifact("a/m/", &edited, true), reemitted))
-        .unwrap();
-    assert_eq!(resolution(delta), "Unresolved");
-    let full = world
-        .import(&run(artifact("a/m/", &edited, false), None))
-        .unwrap();
-    testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
+    for (module, expected) in [("a/m/", "Unresolved"), ("m/", "External")] {
+        text.push_str("// edited\n");
+        world.edit(&[("src/m.rs", Some(&text))]);
+        let reemitted = Some(BTreeSet::from(["src/m.rs".to_owned()]));
+        let delta = world
+            .import(&run(artifact(module, &text, true), reemitted))
+            .unwrap();
+        assert_eq!(resolution(delta), expected, "{module}");
+        let full = world
+            .import(&run(artifact(module, &text, false), None))
+            .unwrap();
+        testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
+    }
 }
 
 /// After a later edit, S re-joins a selected delta over its effective batch (FULL): the
