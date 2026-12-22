@@ -2,7 +2,7 @@
 //! #1690 slice 4: a call rust-analyzer resolved inside a macro is listed with the native calls
 //! as producer evidence, with its place and caller, and never as a native call.
 use crate::explore_catalog::{Checkout, Session};
-use crate::graph_query_store::ReferenceCheckout;
+use crate::graph_query_store::{MacroLine, ReferenceCheckout};
 use crate::reference_paging::{ask, follow_handoff};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -553,5 +553,80 @@ async fn a_generated_call_is_listed_at_its_macro_without_a_callee_text() {
         for proof in data["producerCalls"]["provenance"].as_array().unwrap() {
             assert!(proof.to_string().contains("generatedUse"), "{proof}");
         }
+    }
+}
+
+/// The mark compares places, not text: the name in a comment or in a longer identifier earlier
+/// on the line does not hide it, and a call elsewhere on the line does not lend it. In both
+/// tools and both details.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidate_is_marked_by_its_exact_place_on_the_line() {
+    for (text, at, marked) in [
+        ("    passthrough!(/* target */ target());\n", 30, true),
+        (
+            "    let _target_suffix = 0; passthrough!(target());\n",
+            41,
+            true,
+        ),
+        (
+            "    passthrough!(target()); passthrough!(target());\n",
+            17,
+            true,
+        ),
+        (
+            "    passthrough!(target()); passthrough!(target());\n",
+            41,
+            false,
+        ),
+    ] {
+        assert_eq!(&text[at as usize..][..6], "target");
+        let world = published_from(ReferenceCheckout::publish_expanded_line(&MacroLine {
+            text,
+            at,
+            from_body: false,
+        }))
+        .await;
+        let mut session = world.checkout.session(ToolSet::Default);
+        let mut explore = world.checkout.session(ToolSet::Explore);
+        for compact in [true, false] {
+            let listed = ask(
+                &mut session,
+                "trellis_incoming_calls",
+                json!({"schemaVersion":1,"symbolId":world.target,"compact":compact}),
+            );
+            let explored = explore.explore(json!({"schemaVersion":1,"kind":"symbol",
+                "target":"src/endpoint.rs::target","aspects":["callers"],
+                "detail":if compact {"compact"} else {"full"}}));
+            for answer in [&listed, &explored] {
+                let candidates = gap_candidates(answer);
+                assert_eq!(candidates.len(), 1, "{text}: {answer}");
+                assert_eq!(candidates[0]["cause"], "name", "{text}: {answer}");
+                assert_eq!(
+                    candidates[0]["producerCall"] == true,
+                    marked,
+                    "{text}, {at}: {candidates:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The first `gapCandidates` in an answer.
+fn gap_candidates(answer: &Value) -> Vec<Value> {
+    match answer {
+        Value::Object(fields) => match fields.get("gapCandidates") {
+            Some(rows) => rows.as_array().unwrap().clone(),
+            None => fields
+                .values()
+                .map(gap_candidates)
+                .find(|rows| !rows.is_empty())
+                .unwrap_or_default(),
+        },
+        Value::Array(rows) => rows
+            .iter()
+            .map(gap_candidates)
+            .find(|rows| !rows.is_empty())
+            .unwrap_or_default(),
+        _ => Vec::new(),
     }
 }

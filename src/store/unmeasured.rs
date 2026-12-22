@@ -92,6 +92,8 @@ pub const GAP_SAMPLE_BYTES: usize = 1024;
 pub struct Candidate {
     pub path: String,
     pub line: u64,
+    /// The place's first byte in its document. It is compared (#1690), never shown.
+    pub at: usize,
     pub cause: &'static str,
     pub region: &'static str,
 }
@@ -3001,6 +3003,7 @@ impl EvidenceResponse {
                 let row = Candidate {
                     path: document.path.clone(),
                     line: cause_line(&mut at_line)?,
+                    at: class.at,
                     cause: cause.code(),
                     region: class.region,
                 };

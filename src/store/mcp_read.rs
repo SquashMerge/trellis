@@ -74,9 +74,9 @@ pub struct McpReferenceScope<'a> {
     pub owners: Option<&'a BTreeSet<String>>,
     /// #1690: the rows to read; every row of the scoped segment is still counted.
     pub window: ReferenceWindow,
-    /// #1690: the places, by path and line, a callers answer lists as gap candidates that
+    /// #1690: the places, by path, line and first byte, a callers answer lists as gap candidates that
     /// spell its name; the read says which of them are producer calls it counts.
-    pub candidates: &'a [(String, u64)],
+    pub candidates: &'a [(String, u64, usize)],
 }
 
 impl Default for McpReferenceScope<'_> {
@@ -197,8 +197,8 @@ impl EvidenceResponse {
         let producers = reference_producers(&self.db, &selected, producer)?;
         let mut totals = vec![0_usize; subjects.len()];
         let mut call_totals = vec![0_usize; subjects.len()];
-        // The counted producer calls in the gap candidates' documents.
-        let mut candidate_ranges = BTreeMap::<DocumentKey, Vec<_>>::new();
+        // The gap candidates that are exactly the callee of a counted producer call.
+        let mut candidate_calls = BTreeSet::new();
         let mut window = BTreeSet::new();
         let owners = scope
             .owners
@@ -234,16 +234,18 @@ impl EvidenceResponse {
                 totals[key.subject] += 1;
                 if key.call {
                     call_totals[key.subject] += 1;
-                    if scope
-                        .candidates
-                        .iter()
-                        .any(|(path, _)| *path == key.document.path)
-                    {
-                        candidate_ranges
-                            .entry(key.document.clone())
-                            .or_default()
-                            .push(key.range.clone());
-                    }
+                    let name = subject.name.as_deref().unwrap_or_default();
+                    candidate_calls.extend(
+                        scope
+                            .candidates
+                            .iter()
+                            .filter(|(path, _, at)| {
+                                *path == key.document.path
+                                    && *at == key.range.start
+                                    && at + name.len() == key.range.end
+                            })
+                            .map(|(path, line, _)| (path.clone(), *line)),
+                    );
                 }
                 if position >= scope.window.offset && window.len() < scope.window.limit {
                     window.insert((key.subject, key.fact_row));
@@ -273,8 +275,6 @@ impl EvidenceResponse {
             );
             self.locate_producer_calls(&selected, direction, &mut groups, check)?;
         }
-        let candidate_calls =
-            self.candidate_producer_calls(&selected, subjects, scope, &candidate_ranges, check)?;
         let unmeasured = self
             .mcp_reference_unmeasured(&selected, &producers, direction, subjects, scope, check)?;
         Ok(McpReferenceRelation {
@@ -358,54 +358,6 @@ impl EvidenceResponse {
             }
         }
         Ok(())
-    }
-
-    /// #1690: which of the scope's candidates are a producer call in `calls`: the call's callee
-    /// spells the subject's name on the candidate's line, first on that line. A candidate
-    /// is its document's first unmeasured place that spells the name, so the two are then one
-    /// place. An absent mark proves nothing: when the call's bounds run out, no further
-    /// candidate is marked.
-    fn candidate_producer_calls(
-        &self,
-        selected: &ReadRevision,
-        subjects: &[&Declaration],
-        scope: &McpReferenceScope<'_>,
-        calls: &BTreeMap<DocumentKey, Vec<crate::native_records::Range>>,
-        check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<BTreeSet<(String, u64)>> {
-        let mut marked = BTreeSet::new();
-        let [subject] = subjects else {
-            return Ok(marked);
-        };
-        let name = subject.name.as_deref().unwrap_or_default().as_bytes();
-        if name.is_empty() {
-            return Ok(marked);
-        }
-        for (document, ranges) in calls {
-            if check().is_err() {
-                break;
-            }
-            let (_, source) = self.producer_call_source(selected, document)?;
-            for candidate in scope
-                .candidates
-                .iter()
-                .filter(|(path, _)| *path == document.path)
-            {
-                let Some((start, end)) = source.line(candidate.1) else {
-                    continue;
-                };
-                let line = &source.bytes[start..end];
-                let first = line.windows(name.len()).position(|text| text == name);
-                if first.is_some_and(|at| {
-                    ranges.iter().any(|range| {
-                        range.start == start + at && range.end == start + at + name.len()
-                    })
-                }) {
-                    marked.insert(candidate.clone());
-                }
-            }
-        }
-        Ok(marked)
     }
 
     /// The selected producer references whose source and destination paths `paths` admits

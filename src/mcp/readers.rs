@@ -381,16 +381,17 @@ fn bounded_references(
 }
 
 /// #1690: the places a callers answer lists as gap candidates that spell its name, for the
-/// producer read to say which of them are its producer calls.
+/// producer read to say which of them are its producer calls: each one's path, line and first
+/// byte.
 pub(super) fn gap_candidates(
     unmeasured: &crate::store::unmeasured::Unmeasured,
-) -> Vec<(String, u64)> {
+) -> Vec<(String, u64, usize)> {
     unmeasured
         .textual
         .iter()
         .flat_map(|textual| &textual.candidates)
         .filter(|candidate| candidate.cause == "name")
-        .map(|candidate| (candidate.path.clone(), candidate.line))
+        .map(|candidate| (candidate.path.clone(), candidate.line, candidate.at))
         .collect()
 }
 
