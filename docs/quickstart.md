@@ -213,7 +213,12 @@ Claude Code versions with MCP skills support also get four Trellis skills from t
 
 With `--text-results`, each result's text is the whole answer as JSON, `structuredContent` is left out and tools advertise no output schemas. The answers hold the same data. Use it for any other client that forwards only the text, and leave it out for the clients above. It works with `--tools explore` and `--tools all`, but not with `--full-output-schemas`.
 
-Antigravity loads MCP tools lazily, so the agent opens a tool's schema file before its first call. By default it waits up to 3 minutes for a call and 5 minutes for the server to connect (`timeoutSeconds` changes both), far longer than Trellis takes to answer.
+Limits seen with `agy` 1.6.1:
+
+- **Long answers go to a file.** Antigravity showed the agent a 5 KB answer directly, and saved one of 12 KB to a file for the agent to read. The file holds the whole answer.
+- **One file read stops at 46,080 bytes.** Antigravity tells the agent so, and the agent reads on from there. An answer of 57 KB took two reads, and no rows were lost.
+- **Smaller answers save these extra steps.** Ask for `compact: true` where a tool has it, or use `--tools explore`, which is compact by default.
+- **Timeouts.** Antigravity's documented defaults are 3 minutes for a call and 5 minutes to connect, far longer than Trellis takes to answer.
 
 **In use.** The first call on a new checkout can return `index_not_ready` while it indexes. It's safe to retry after a few seconds. A CLI read (`trellis symbols`, `query`, `references`, `rules check`, `metrics` or `status`) on a new checkout instead starts indexing and waits for it, printing progress to stderr; you never need to run `trellis index` first (owner ruling 2026-11-09, #842). Use Trellis to find symbols, follow calls and references, and check architecture rules. Start with `trellis_workspace_describe` to see what evidence each language has, and open returned paths and lines with your own file reader.
 
