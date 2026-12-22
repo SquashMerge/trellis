@@ -1349,7 +1349,8 @@ fn dispatch_cli(command: &Command) -> Result<()> {
             "workspace": identity.root, "args": call.payload,
         }),
     );
-    let value = send_daemon(&request, call.read_only)?;
+    let mut value = send_daemon(&request, call.read_only)?;
+    protocol::shared_evidence::restore(&mut value)?;
     report_cli_result(command, &value)
 }
 
