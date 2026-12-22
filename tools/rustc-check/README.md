@@ -219,7 +219,7 @@ method in no other, `callers` in `cases.toml` says by hand what it is, by kind a
 such a caller and no entry stops the run. So a closure that Trellis lost can't pass its call to the function around it.
 
 A producer call has fewer fields, and each is held to its evidence, its bytes, its caller by the same rules, and
-the macro around it. It is of the one build that rust-analyzer analysed. The row doesn't say so, and the comparison
+the macro around it. That macro, attribute or derive must be one that the compiler expanded at exactly that place. It is of the one build that rust-analyzer analysed. The row doesn't say so, and the comparison
 only asks that some build makes the call. A gap candidate marked `producerCall` must have one on its line.
 
 A producer call that no source text names, because a macro's body or a proc macro wrote it, is at the whole macro,

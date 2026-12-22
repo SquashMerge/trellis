@@ -12,6 +12,7 @@ every way it can be wrong; test_compare.py and test_check.py break each one.
 import collections
 import hashlib
 import json
+import posixpath
 import re
 
 Place = collections.namedtuple("Place", "file start end")
@@ -32,7 +33,7 @@ FIELDS = {
     "def": {"id", "crate", "path", "at"},
     "call": {"class", "target", "to", "at", "source"},
     "impl": {"slot", "item"},
-    "trigger": {"at", "cfg"},
+    "trigger": {"at", "macro", "cfg"},
     "unread": {"file", "name", "at"},
     "sealed": set(),
 }
@@ -426,6 +427,25 @@ def line_of(sources, place):
     return sources[place.file].count(b"\n", 0, place.start) + 1
 
 
+def expansions(builds, name):
+    """{place: the macros that expanded there, a bang one with its `!`}, as the compiler has it in any of these builds."""
+    out = collections.defaultdict(set)
+    for led in builds:
+        for row in led["trigger"]:
+            out[probe_place(led, row["at"], name)].add(row["macro"])
+    return out
+
+
+def included(place, sources):
+    """The file that the `include!` at `place` names, in the two ways the fixtures write one."""
+    text = sources[place.file][place.start:place.end].decode()
+    if made := re.fullmatch(r'include!\(concat!\(env!\("OUT_DIR"\), "/([^"]+)"\)\)', text):
+        return "OUT_DIR/" + made[1]
+    if beside := re.fullmatch(r'include!\("([^"]+)"\)', text):
+        return posixpath.normpath(posixpath.join(posixpath.dirname(place.file), beside[1]))
+    return None
+
+
 def made_calls(row, want, sources):
     """The compiled calls that a row without a name of its own can be: one macro can make several of one function.
 
@@ -435,11 +455,11 @@ def made_calls(row, want, sources):
     made = row.get("made")
     if made is None:
         return []
-    text = sources[made["at"].file][made["at"].start:made["at"].end]
+    file = included(made["at"], sources)
     inside = lambda place, around: place.file == around.file and around.start <= place.start and place.end <= around.end
     return [place for place in {s.place for s in want["spots"] if s.counts} | want["resolved"].keys()
             if place == made["at"] or made["for"] and inside(place, made["for"])
-            or text.startswith(b"include!") and place.file != made["at"].file and place.file.split("/")[-1].encode() in text]
+            or place.file == file]
 
 
 def judge(want, answer, led_by_build, sources, name):

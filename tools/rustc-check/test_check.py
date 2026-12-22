@@ -16,7 +16,8 @@ import check
 import compare
 from compare import Broken, Place
 
-TEXT = b"fn a() { x::f(); f(); f() }\n" b'#[derive(D)]\n#[h("]", x = [1])] // c\npub struct T { }\n' b"fn b() { m!(); }\n"
+TEXT = b"fn a() { x::f(); f(); f(); m!(a) }\n" b'#[derive(D)]\n#[h("]", x = [1])] // c\npub struct T { }\n' b"fn b() { m!(); }\n"
+END = TEXT.index(b"\n")
 BASIS = {"indexGeneration": "g", "indexRevision": 1}
 PRODUCER = {"producerId": "ra", "revisionId": "r"}
 KEY = {"language": "rust", "path": "a.rs", "sourceSetId": "o"}
@@ -50,10 +51,17 @@ REFERENCES = [{"document": KEY, "range": {"start": s, "end": s + 1}, "provenance
 
 
 # A call that only rust-analyzer found, inside a macro (#1690).
-MADE = {"document": KEY, "revisionId": "r", "range": {"start": 3, "end": 4}, "lines": {"start": 1, "end": 1}, "calleeText": "a", "use": "call",
+MADE = {"document": KEY, "revisionId": "r", "range": {"start": 30, "end": 31}, "lines": {"start": 1, "end": 1}, "calleeText": "a", "use": "call",
         "ownerSyntaxId": "s", "targetSyntaxId": "s", "targetDocument": KEY, "callerLookupKey": "a.rs::a", "callerRole": "production",
         "evidenceTier": "producer", "freshness": "fresh", "origin": "trellisRun", "projection": None, "provenanceId": "p",
-        "expansion": {"origin": "source", "trigger": {"kind": "macroInvocation", "range": {"start": 0, "end": 27}}}}
+        "expansion": {"origin": "source", "trigger": {"kind": "macroInvocation", "range": {"start": 27, "end": 32}}}}
+
+
+def expanded(text):
+    """What the compiler says expanded in `text`. It never names a `cfg`."""
+    ways = {rb"m!\(\w*\)": "m!", rb"#\[derive\(D\)\]": "derive", rb"(?<=derive\()D": "D", rb"#\[h\(.*\)\]": "h"}
+    return {Place("a.rs", *m.span()): {macro} for way, macro in ways.items() for m in re.finditer(way, text)}
+
 
 
 def scope(symbol, name, start, end, kind="function"):
@@ -69,7 +77,7 @@ class Fake:
 
     def __init__(self, change=lambda offset, answer: None, made=()):
         self.made = list(made)
-        self.change, self.scopes, self.most = change, [scope("s", "a", 0, 27), {**scope("d", "x", 9, 20), "kind": "variable"}], 50
+        self.change, self.scopes, self.most = change, [scope("s", "a", 0, END), {**scope("d", "x", 9, 20), "kind": "variable"}], 50
 
     def call(self, tool, limit=0, offset=0, query="", **_):
         if tool == "trellis_find_symbols" and query.startswith("sid:v1:"):
@@ -117,7 +125,7 @@ class Fake:
 
 def asker(change=lambda offset, answer: None, made=()):
     fake = Fake(change, made)
-    reader = check.Asker(fake, fake, BASIS, {"a.rs": TEXT}, PRODUCER)
+    reader = check.Asker(fake, fake, BASIS, {"a.rs": TEXT}, PRODUCER, expanded(TEXT))
     reader.asked["s"] = "a.rs"
     return reader
 
@@ -137,7 +145,7 @@ WRONG = {
         ("a caller cut", on(0, lambda d: d["callers"].pop()), "a page counts"),
         ("a caller that proves nothing cut", on(2, lambda d: d["callers"].pop()), "a page counts"),
         ("a caller and its count cut", on(2, lambda d: (d["callers"].pop(), d["bindingMatches"].update(noTarget=0))), "a page of 1 rows"),
-        ("a reference cut", on(4, lambda d: d["references"].update(items=[])), "2 producer rows"),
+        ("a reference cut", on(4, lambda d: d["references"].update(items=[])), "its pages hold 0 and 1"),
         ("a jump over a row", on(0, lambda d: d["page"].update(nextOffset=3)), "a page of 2 rows"),
         ("a step back", on(2, lambda d: d["page"].update(nextOffset=3)), "a page of 2 rows"),
         ("no progress", on(0, lambda d: d["page"].update(nextOffset=0)), "a page of 2 rows"),
@@ -145,7 +153,7 @@ WRONG = {
         ("an early end", on(2, lambda d: d["page"].update(nextOffset=None)), "says there are more"),
         ("a page that hides the next one", on(0, lambda d: d["completeness"].update(truncated=False)), "says nothing follows"),
         ("an early end that says so", on(2, lambda d: (d["page"].update(nextOffset=None), d["completeness"].update(truncated=False))),
-         "2 producer rows"),
+         "its pages hold 0 and 1"),
         ("a caller twice", on(2, lambda d: (d["callers"].append(ROWS[0]), d.update(semanticBases=[BASE], provenance=[proof("of one", 0)]))),
          "one row twice"),
         ("a reference twice", on(4, lambda d: d["references"]["items"].append(REFERENCES[0])), "one reference twice"),
@@ -309,7 +317,7 @@ class ProducerCalls(unittest.TestCase):
         good, plain = asker(made=[MADE]).standalone("s"), asker().standalone("s")
         self.assertEqual(asker(made=[MADE]).explore("s"), good)
         [row] = [r for r in good["rows"] if r["binding"] == "producerCall"]
-        self.assertEqual((row["place"], row["caller"]["kind"]), (Place("a.rs", 3, 4), "function"))
+        self.assertEqual((row["place"], row["caller"]["kind"]), (Place("a.rs", 30, 31), "function"))
         self.assertEqual({**good, "rows": [r for r in good["rows"] if r != row]}, plain)
 
     def test_each_field(self):
@@ -327,7 +335,7 @@ class ProducerCalls(unittest.TestCase):
     def test_a_nearer_caller(self):
         for form in ("standalone", "explore"):
             reader = asker(made=[MADE])
-            reader.mcp.scopes = [*reader.mcp.scopes, scope("c", "a.inner", 2, 6, "anonymousFunction")]
+            reader.mcp.scopes = [*reader.mcp.scopes, scope("c", "a.inner", 29, 33, "anonymousFunction")]
             with self.subTest(form), self.assertRaisesRegex(Broken, "nearer to the call"):
                 getattr(reader, form)("s")
 
@@ -368,7 +376,9 @@ class ProducerCalls(unittest.TestCase):
             derived, called = read(row("derive", attribute, name, "T"), form), read(row("macroInvocation", macro, macro, "b"), form)
             self.assertEqual((derived["place"], derived["made"], derived["caller"]["plain"]), (attribute, {"at": name, "for": item}, True))
             self.assertEqual((called["place"], called["made"], called["caller"]["plain"]), (macro, {"at": macro, "for": None}, True))
-            self.assertEqual(read(row("attribute", attribute, attribute, "T"), form)["made"], {"at": attribute, "for": None})
+            other = place(b'#[h("]", x = [1])]')
+            self.assertEqual(read(row("attribute", other, other, "T"), form)["made"], {"at": other, "for": None})
+            plain = Place("a.rs", 12, 13)
             wide = Place("a.rs", macro.start - 1, macro.end)
             for what, wrong in {
                     "a text": row("derive", attribute, name, "T", calleeText="#[derive(D)]"),
@@ -376,12 +386,42 @@ class ProducerCalls(unittest.TestCase):
                     "the file's": row("derive", attribute, name, "s"),
                     "at the name in the derive": row("derive", name, name, "T"),
                     "not around what expanded": row("derive", attribute, macro, "T"),
+                    "at another attribute of the item": row("derive", other, name, "T"),
+                    "a derive as an attribute": row("attribute", attribute, attribute, "T"),
+                    "an attribute as a derive": row("derive", other, other, "T"),
+                    "a plain call": row("macroInvocation", plain, plain, "s"),
+                    "a plain call, as a name in the macro": {**row("macroInvocation", plain, plain, "s", calleeText="f"), "expansion": {
+                        "origin": "source", "trigger": {"kind": "macroInvocation", "range": {"start": 9, "end": 15}}}},
                     "wider than the macro": row("macroInvocation", wide, macro, "b"),
                     "a kind": row("include", macro, macro, "b"),
                     "an origin": {**(r := row("macroInvocation", macro, macro, "b")), "expansion": {**r["expansion"], "origin": "x"}},
                     "a name the source writes, without a text": {**r, "expansion": {**r["expansion"], "origin": "source"}}}.items():
                 with self.subTest(what, form=form), self.assertRaises((Broken, LookupError, TypeError)):
                     read(wrong, form)
+
+    def test_a_cfg_is_no_derive(self):
+        """The compiler has no expansion for it, though it is an attribute of the same item."""
+        at = TEXT.index(b"#[h(")
+        text = TEXT.replace(b'#[h("]", x = [1])]', b"#[cfg(all())]     ")
+        row = {**MADE, "range": {"start": at, "end": at + 13}, "calleeText": None, "lines": {"start": 3, "end": 3},
+               "expansion": {"origin": "generated", "trigger": {"kind": "derive", "range": {"start": at + 2, "end": at + 5}}}}
+        for kind in ("derive", "attribute"):
+            row["expansion"]["trigger"]["kind"] = kind
+            for trigger in ({"start": at + 2, "end": at + 5}, row["range"]):
+                row["expansion"]["trigger"]["range"] = trigger
+                reader = asker()
+                reader.sources, reader.expansions = {"a.rs": text}, expanded(text)
+                own = {**proof("p", None), "basis": PRODUCER, "contentHash": hashlib.sha256(text).hexdigest()}
+                with self.subTest(kind=kind, trigger=trigger), self.assertRaisesRegex(Broken, "not where the compiler expanded"):
+                    reader.produced_calls("s", [row], [own], {})
+
+    def test_each_total_is_of_its_own_rows(self):
+        def shift(offset, answer):
+            answer["data"]["producerCalls"]["total"] += 1
+            answer["data"]["producerCalls"]["omitted"] += 1
+            answer["data"]["references"]["total"] -= 1
+        with self.assertRaisesRegex(Broken, "its pages hold 1 and 2"):
+            asker(lambda offset, answer: "producerCalls" in answer["data"] and shift(offset, answer), [MADE]).standalone("s")
 
     def test_a_marked_candidate_has_its_call(self):
         mark = lambda line: lambda _, answer: [g.update(producerCall=True, line=line) for g in answer["data"]["completeness"]["gapCandidates"]]
@@ -432,7 +472,7 @@ class Pages(unittest.TestCase):
         self.assertEqual(sorted(re.findall(r"^\| `(\S+)` \| ", text.split("## Every field of a caller row")[1].split("\n## ")[0], re.M)), sorted({*FIELDS, *check.DISPLAY}))
 
     def test_a_caller_that_is_elsewhere(self):
-        for scopes in ([scope("s", "a", 0, 12)], [scope("s", "a", 10, 27)], [{**scope("s", "a", 0, 27), "role": "test"}], [scope("t", "a", 0, 27)], []):
+        for scopes in ([scope("s", "a", 0, 12)], [scope("s", "a", 10, END)], [{**scope("s", "a", 0, END), "role": "test"}], [scope("t", "a", 0, END)], []):
             reader = asker()
             reader.mcp.scopes = scopes
             with self.subTest(scopes), self.assertRaisesRegex(Broken, "the caller"):
@@ -452,11 +492,11 @@ class Pages(unittest.TestCase):
             reader.mcp.scopes = [*reader.mcp.scopes, scope("c", "a.inner", 8, 16, "anonymousFunction")]
             rows = {r["call"]: r["caller"] for r in getattr(reader, form)("s")["rows"]}
             self.assertEqual(rows["one"], {"kind": "anonymousFunction", "start": 8, "end": 16, "plain": False})
-            self.assertEqual(rows["two"], {"kind": "function", "start": 0, "end": 27, "plain": True})
+            self.assertEqual(rows["two"], {"kind": "function", "start": 0, "end": END, "plain": True})
 
     def test_every_declaration_is_found_when_answers_are_cut(self):
         reader = asker()
-        reader.mcp.scopes, reader.mcp.most = [scope(f"{i:032x}"[::-1], f"f{i}", 0, 27) for i in range(40)], 3
+        reader.mcp.scopes, reader.mcp.most = [scope(f"{i:032x}"[::-1], f"f{i}", 0, END) for i in range(40)], 3
         self.assertEqual(len(reader.scopes()), 40)
 
     def test_a_call_that_takes_in_the_one_before_it(self):
@@ -499,12 +539,33 @@ class Pages(unittest.TestCase):
         """`^` is where the call of `f` starts, in the ways that the fixtures write one."""
         for text in ("a(); ^f(", "{ ^x.f(", "1 + ^x.f(", "&^x.y.f(", "return ^self.x.f(", "g(^x.f(", "(^(a + b).f(", "= ^g(1, (2)).f(", "b; ^g(1)?.f(",
                      "^a::B::f(", "^<T as U>::f(", "^V::<u8>::new().f(", "^a.g::<u8>(1).f(", "^v[0].f(", "^m!(x).f(", "^a::m!(x).f(", '= ^"a b".f(', "^x\n    .g()\n    .f(",
-                     "0..^f(", "|| ^f(", "if !^x.f(", "^g()().f(", "^x.0.f("):
+                     "0..^f(", "|| ^f(", "if !^x.f(", "^g()().f(", "^x.0.f(",
+                     "return^(x).f(", "return ^(x).f(", "return^[x].f(", "if !^(x).f(", "return !^(x).f(", "in^(x).f(", "&mut^(x).f(", "^r#return(x).f("):
             source = text.replace("^", "").encode()
             with self.subTest(text):
                 self.assertEqual(check.call_start(source, source.rindex(b"f(")), text.index("^"))
         with self.assertRaisesRegex(Broken, "isn't an operand"):
             check.call_start(b"X { a: 1 }.f(", 11)
+        # `g (x)` is a call too, and this check doesn't read it as one.
+        with self.assertRaisesRegex(Broken, "isn't an operand"):
+            check.call_start(b"g (x).f(", 6)
+
+    def test_a_keyword_is_no_part_of_a_call(self):
+        """The true range of `(x).f()` in `return(x).f()` passes, and one from `return` on doesn't."""
+        text = b"fn a() { return(x).f(); }"
+        at, digest = text.index(b"f("), hashlib.sha256(text).hexdigest()
+        for start, right in ((text.index(b"(x)"), True), (text.index(b"return"), False)):
+            row, reader = copy.deepcopy(ROWS[0]), asker()
+            reader.sources = {"a.rs": text}
+            row.update(calleeRange={"start": at, "end": at + 1}, calleeText="f", range={"start": start, "end": at + 3})
+            row["binding"]["join"]["anchor"].update(kind="invocation", range=row["range"], contentHash=digest)
+            data = {"documents": [{**DOCUMENT, "contentHash": digest}], "semanticBases": [BASE],
+                    "provenance": [{**proof("of one", 0), "contentHash": digest}]}
+            if right:
+                reader.proven("s", row, data)
+            else:
+                with self.assertRaisesRegex(Broken, "isn't the extent"):
+                    reader.proven("s", row, data)
 
     def test_a_row_that_is_right_in_another_way(self):
         def whole(r):

@@ -58,7 +58,7 @@ def rows(test):
         call(3, PLUS, **{"class": "implicit", "to": 1, "at": None}),
         call(4, DISPATCH, **{"class": "slot"}),
         call(None, INNER, **{"class": "value"}),
-        {"row": "trigger", "at": span(at("dup!(run)")), "cfg": False},
+        {"row": "trigger", "at": span(at("dup!(run)")), "macro": "dup!", "cfg": False},
         {"row": "unread", "file": 0, "name": "gone", "at": [OFF.start - 6]},
         {"row": "unread", "file": 0, "name": "chosen", "at": [OFF.start]},
         {"row": "sealed"},
@@ -444,6 +444,22 @@ class MadeCalls(unittest.TestCase):
         for nothing in (INNER, OFF, PLUS):
             self.assertEqual(self.found(nothing), wrong)
 
+    def test_an_include_is_of_one_file(self):
+        """Not of another with the same name, or whose name ends the same."""
+        names = ("p/left/gen.rs", "p/right/gen.rs", "p/gen.rs", "OUT_DIR/gen.rs")
+        spots = [compare.Spot(Place(file, 0, 6), {"lib": 1}, None) for file in names]
+        for text, file in (('"left/gen.rs"', "p/left/gen.rs"), ('"../p/right/gen.rs"', "p/right/gen.rs"), ('"gen.rs"', "p/gen.rs"), ('"not_gen.rs"', None),
+                           ('concat!(env!("OUT_DIR"), "/gen.rs")', "OUT_DIR/gen.rs"), ('concat!(env!("OUT_DIR"), "/x/gen.rs")', None)):
+            source = f"include!({text})".encode()
+            row = {"made": {"at": Place("p/a.rs", 0, len(source)), "for": None}}
+            found = compare.made_calls(row, {"spots": spots, "resolved": {}}, {"p/a.rs": source, **dict.fromkeys(names, GENERATED)})
+            with self.subTest(text):
+                self.assertEqual([p.file for p in found], [file] if file else [])
+
+    def test_an_expansion_is_the_compiler_s(self):
+        led = compare.ledger(map(json.dumps, rows(False)))
+        self.assertEqual(compare.expansions([led], str), {at("dup!(run)"): {"dup!"}})
+
     def test_an_include_stands_for_the_calls_of_its_file(self):
         sources = {"p/main.rs": MAIN, "OUT_DIR/gen.rs": GENERATED, "OUT_DIR/other.rs": GENERATED}
         spots = [compare.Spot(Place(file, 0, 6), {"lib": 1}, None) for file in ("OUT_DIR/gen.rs", "OUT_DIR/other.rs", "p/main.rs")]
@@ -524,7 +540,8 @@ class EveryWay(unittest.TestCase):
         for kind, fields in compare.FIELDS.items():
             start = good.get(kind, lambda w: None)
             self.assertEqual(outcome(start), set())
-            for field in fields:
+            # The page reader reads a trigger's macro, and test_check.py has the controls for it.
+            for field in fields - ({"macro"} if kind == "trigger" else set()):
                 changed = 0
                 for i in range(sum(r["row"] == kind for r in rows(False))):
                     for value in (None, 0, 2, False, "x", ["x"], span(OTHER)):

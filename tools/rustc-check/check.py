@@ -170,6 +170,10 @@ def opening(source, end):
     raise Broken(f"no {pairs[close]} before {end}")
 
 
+# What can stand right before an operand, and is no part of it.
+KEYWORDS = set(b"as async await box break const do dyn else for if in let loop match move mut ref return static unsafe where while yield".split())
+
+
 def call_start(source, at):
     """Where the call starts whose callee starts at `at`: with its receiver, or the path before its name."""
     back = lambda i: len(source[:i].rstrip())
@@ -187,9 +191,13 @@ def call_start(source, at):
         at = end
         while source[at - 1:at] in (b")", b"]", b">"):
             at = opening(source, at)
-            at -= 2 * (source[at - 2:at] == b"::") + (source[at - 1:at] == b"!")
-        at = re.search(rb'(?:"[^"]*"|\w*)$', source[:at]).start()
-        if at == end:
+            at -= 2 * (source[at - 2:at] == b"::")
+        word = re.search(rb'(?:"[^"]*"|(?:(?:r#)?\w+!?)?)$', source[:at])
+        # `return(x)` calls nothing: a keyword before a bracket isn't part of the operand.
+        if word[0].rstrip(b"!") not in KEYWORDS:
+            at = word.start()
+        apart = re.search(rb"([\w#]+)\s+$", source[:at])
+        if at == end or word[0] == b"" and apart and apart[1] not in KEYWORDS:
             raise Broken(f"what is before {end} isn't an operand this check knows: {source[max(0, end - 40):end]}")
 
 
@@ -213,10 +221,11 @@ class Asker:
     """Reads both forms of an answer, every page at one pin, and checks each page's own numbers.
 
     `producer` is the run the answers must come from: its `producerId` and `revisionId`.
+    `expansions` are the compiler's own.
     """
 
-    def __init__(self, mcp, explorer, basis, sources, producer):
-        self.mcp, self.explorer, self.basis, self.sources, self.producer = mcp, explorer, basis, sources, producer
+    def __init__(self, mcp, explorer, basis, sources, producer, expansions):
+        self.mcp, self.explorer, self.basis, self.sources, self.producer, self.expansions = mcp, explorer, basis, sources, producer, expansions
         self.asked, self.containers = {}, None
 
     def pinned(self, answer, documents):
@@ -385,28 +394,24 @@ class Asker:
                 "revisionId": self.producer["revisionId"], "targetDocument": {**row["document"], "path": self.asked[symbol]},
                 "lines": {k: source.count(b"\n", 0, row["range"][k]) + 1 for k in ("start", "end")}})
             kind, trigger, origin = *(row["expansion"]["trigger"][k] for k in ("kind", "range")), row["expansion"]["origin"]
-            if kind not in ("macroInvocation", "attribute", "derive") or origin not in ("source", "definitionBody", "generated"):
-                raise Broken(f"{said}: an unknown expansion: {row}")
-            # A name the source writes is in what expanded. Any other call is at the whole construct that expanded,
-            # and has no text of its own.
-            written = origin == "source"
-            inner, outer = (row["range"], trigger) if written else (trigger, row["range"])
-            if not outer["start"] <= inner["start"] < inner["end"] <= outer["end"]:
-                raise Broken(f"{said}: outside of what expanded: {row}")
-            if not written:
-                text = source[row["range"]["start"]:row["range"]["end"]]
-                whole = (text.rstrip(b"; \n") == source[trigger["start"]:trigger["end"]] if kind == "macroInvocation" else
-                         text[:2] == b"#[" and text[-1:] == b"]" and opening(source, row["range"]["end"]) == row["range"]["start"] + 1)
-                if row["calleeText"] is not None or not whole:
-                    raise Broken(f"{said}: written nowhere, and with a text, or not at what expanded: {row}")
+            place, at = (Place(path, r["start"], r["end"]) for r in (row["range"], trigger))
+            macros, written = self.expansions.get(at, set()), origin == "source"
+            bang = {m for m in macros if m.endswith("!") and re.match(rb"[\w:]+!", source[at.start:at.end])}
+            ran = {"macroInvocation": bang, "attribute": macros - bang - {"derive"}, "derive": macros - bang - {"derive"}}.get(kind)
+            # A name that the source writes is in what expanded. A call without one is at what expanded: the macro, the
+            # attribute, or all of `#[derive(...)]`, where the trigger is the one trait.
+            there = (at.start <= place.start < place.end <= at.end if written else place == at if kind != "derive" else
+                     place.start < at.start < at.end < place.end and "derive" in self.expansions.get(place, ()))
+            if not ran or not there or origin not in ("source", "definitionBody", "generated") or not written and row["calleeText"] is not None:
+                raise Broken(f"{said}: not where the compiler expanded a {kind}, or not as such a row is: {row}")
             key = json.dumps([row["document"], row["range"]], sort_keys=True)
             if key in calls:
                 raise Broken(f"one producer call twice: {row}")
             named = self.scopes().get(row["ownerSyntaxId"], {})
             # An attribute isn't in the item it stands on, which is the caller.
             of_item = not written and kind != "macroInvocation"
-            at = annotated(source, row["range"]["end"]) if of_item else row["range"]
-            caller = self.owner({**row, "range": at, "callId": said, "callerDisplayKey": named.get("displayKey")}, path)
+            near = annotated(source, row["range"]["end"]) if of_item else row["range"]
+            caller = self.owner({**row, "range": near, "callId": said, "callerDisplayKey": named.get("displayKey")}, path)
             if named["stableLookupKey"] != row["callerLookupKey"]:
                 raise Broken(f"{said}: the caller {row['callerLookupKey']} isn't {named['stableLookupKey']}")
             calls[key] = {"binding": "producerCall", "call": key, "caller": caller, "line": row["lines"]["start"] if written else None}
@@ -415,9 +420,8 @@ class Asker:
                 continue
             # The source says which item it is, so nobody has to.
             caller["plain"] |= of_item
-            calls[key] |= {"place": Place(path, row["range"]["start"], row["range"]["end"]), "made": {
-                "at": Place(path, trigger["start"], trigger["end"]),
-                "for": Place(path, caller["start"], caller["end"]) if kind == "derive" else None}}
+            calls[key] |= {"place": place, "made": {
+                "at": at, "for": Place(path, caller["start"], caller["end"]) if kind == "derive" else None}}
 
     @staticmethod
     def counted(symbol, tags, meta):
@@ -476,12 +480,14 @@ class Asker:
             self.counted(symbol, self.rows(symbol, data, native, rows), data)
             self.produced_calls(symbol, made, data["producerCalls"]["provenance"], calls)
             self.references(symbol, items, data["references"]["provenance"], references)
-            total = data["producerCalls"]["total"] + data["references"]["total"]
+            total = data["producerCalls"]["total"], data["references"]["total"]
             whole = self.steady(whole, data["completeness"], total)
             offset = self.following(offset, data["page"], len(data["callers"]) + len(items), more)
             if offset is not None and not more:
                 raise Broken(f"a page that says nothing follows, and goes on at {offset}")
-        return self.answer(symbol, rows, calls, references, data, data["completeness"], total)
+        if total != (len(calls), len(references)):
+            raise Broken(f"{symbol}: {total} producer calls and references, and its pages hold {len(calls)} and {len(references)}")
+        return self.answer(symbol, rows, calls, references, data, data["completeness"], sum(total))
 
     def explore(self, symbol):
         """The same relation as an Explore section."""
@@ -690,7 +696,8 @@ def check(fixture, tools, work):
                                     work / "mcp.log")
         with session("all") as mcp, session("explore") as explorer:
             basis = mcp.call("trellis_workspace_describe")["evidenceBasis"]
-            asker = Asker(mcp, explorer, basis, sources, {"producerId": PRODUCER, "revisionId": latest["sourceRevision"]})
+            asker = Asker(mcp, explorer, basis, sources, {"producerId": PRODUCER, "revisionId": latest["sourceRevision"]},
+                          compare.expansions([*by_build.values(), *repaired.values()], name))
             for case in cases["case"]:
                 symbol, asked = asker.declaration(case)
                 want = compare.truth(case, asked, by_build, sources, name, repaired)
