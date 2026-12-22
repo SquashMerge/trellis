@@ -26,11 +26,9 @@ two-modules/right: missing: modules/src/shared.rs:7 `selected`
 two-modules/shared: false complete: modules/src/lib.rs:5:43 `same`
 two-modules/shared: missing: modules/src/lib.rs:5:43 `same`
 
-# `complete`, and wrong: a derive calls the function that a string names (#1813). Here too the
-# status and the call are two lines.
-serde/default: false complete: helpers/src/lib.rs:43 `"default_name"`
+# A derive calls the function that a string names. Since #1813 the answer isn't `complete` and names
+# the string, but the call isn't listed.
 serde/default: missing: helpers/src/lib.rs:43 `"default_name"`
-serde/deserialize-with: false complete: helpers/src/lib.rs:45 `"read_id"`
 serde/deserialize-with: missing: helpers/src/lib.rs:45 `"read_id"`
 
 # Limits that Trellis states: `aliases` and `reExports`, a function held by a variable, and calls
@@ -82,5 +80,4 @@ serde/module-deserialize: complete but for procMacros: helpers/src/lib.rs:47 `"c
 serde/module-deserialize: missing: helpers/src/lib.rs:47 `"codec"`
 serde/module-serialize: complete but for procMacros: helpers/src/lib.rs:47 `"codec"`
 serde/module-serialize: missing: helpers/src/lib.rs:47 `"codec"`
-serde/skip: complete but for procMacros: helpers/src/lib.rs:41 `Serialize`
 serde/skip: missing: helpers/src/lib.rs:41 `Serialize`
