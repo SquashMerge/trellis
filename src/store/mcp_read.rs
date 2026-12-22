@@ -16,6 +16,33 @@ pub struct McpProducerReference {
     pub provenance: sem::Provenance,
     pub origin: Option<GenerationOrigin>,
     pub projection: Option<crate::model::SemanticProjection>,
+    /// #1690: where a producer call is, for a directional read; other rows have none.
+    pub site: Option<McpProducerCallSite>,
+}
+
+impl McpProducerReference {
+    /// A producer call (#1690), not another producer use.
+    pub fn is_call(&self) -> bool {
+        !self.fact.use_kind.is_reference()
+    }
+}
+
+/// #1690: a producer call's place in its cached source, so that an agent can open it.
+#[derive(Debug, Clone)]
+pub struct McpProducerCallSite {
+    pub lines: Option<McpLines>,
+    pub callee_text: Option<String>,
+    pub callee_text_truncated: bool,
+    /// The calling declaration, for a callers read.
+    pub caller: Option<McpProducerCaller>,
+}
+
+/// A producer call's enclosing declaration; both fields are `None` for a call outside every
+/// declaration.
+#[derive(Debug, Clone)]
+pub struct McpProducerCaller {
+    pub lookup_key: Option<String>,
+    pub role: Option<String>,
 }
 
 /// #1690: which rows of the ordered reference segment a read returns. Rows before `offset`
@@ -47,6 +74,9 @@ pub struct McpReferenceScope<'a> {
     pub owners: Option<&'a BTreeSet<String>>,
     /// #1690: the rows to read; every row of the scoped segment is still counted.
     pub window: ReferenceWindow,
+    /// #1690: the gap candidates of a callers answer that spell its name, by path, line and the
+    /// written name's bytes; the read says which of them are producer calls it counts.
+    pub candidates: &'a [(String, u64, std::ops::Range<usize>)],
 }
 
 impl Default for McpReferenceScope<'_> {
@@ -58,6 +88,7 @@ impl Default for McpReferenceScope<'_> {
             range: None,
             owners: None,
             window: ReferenceWindow::ALL,
+            candidates: &[],
         }
     }
 }
@@ -90,8 +121,13 @@ pub struct McpReferenceRelation {
     /// One group per supplied subject, in the same order, after direction and scope
     /// filtering: the window's rows of that subject's ordered segment (#1690).
     pub groups: Vec<Vec<McpProducerReference>>,
-    /// #1690: each subject's whole scoped segment, counted on every read.
+    /// #1690: each subject's whole scoped segment, its producer calls and then its producer
+    /// references, counted on every read.
     pub totals: Vec<usize>,
+    /// #1690: how many of each subject's `totals` are producer calls.
+    pub call_totals: Vec<usize>,
+    /// #1690: the scope's `candidates` that are one of the counted producer calls.
+    pub candidate_calls: BTreeSet<(String, u64)>,
     /// #1690: the segment position of each group's first row: the window's offset.
     pub offset: usize,
     pub unmeasured: super::unmeasured::Unmeasured,
@@ -123,6 +159,7 @@ struct ReferenceKey {
     owner: Option<Vec<u8>>,
     source_test: bool,
     target_test: bool,
+    call: bool,
 }
 
 #[cfg(feature = "test-support")]
@@ -142,9 +179,9 @@ impl EvidenceResponse {
     /// Directional references for a list, or for exactly the graph subjects retained after
     /// native fit. Pass one subject for a standalone list or an Explore section.
     ///
-    /// #1690: each subject's rows form one ordered segment: by source path, language, start
-    /// and end, then by target language, path and ID (for callees the subject is the owner,
-    /// so the owner comes first). A first pass reads only keys, applies the scope, counts
+    /// #1690: each subject's rows form one ordered segment: producer calls before producer
+    /// references, each by source path, language, start and end, then by target language, path
+    /// and ID (for callees the subject is the owner, so the owner comes first). A first pass reads only keys, applies the scope, counts
     /// every subject's segment and picks the window's rows; only those are decoded. More
     /// matching rows than the reference site bound fail `bounded_work`.
     pub fn mcp_producer_references(
@@ -159,6 +196,9 @@ impl EvidenceResponse {
         let selected = self.selected(Some(pin))?;
         let producers = reference_producers(&self.db, &selected, producer)?;
         let mut totals = vec![0_usize; subjects.len()];
+        let mut call_totals = vec![0_usize; subjects.len()];
+        // The gap candidates that are exactly the callee of a counted producer call.
+        let mut candidate_calls = BTreeSet::new();
         let mut window = BTreeSet::new();
         let owners = scope
             .owners
@@ -192,6 +232,20 @@ impl EvidenceResponse {
             {
                 let position = totals[key.subject];
                 totals[key.subject] += 1;
+                if key.call {
+                    call_totals[key.subject] += 1;
+                    candidate_calls.extend(
+                        scope
+                            .candidates
+                            .iter()
+                            .filter(|(path, _, written)| {
+                                *path == key.document.path
+                                    && written.start == key.range.start
+                                    && written.end == key.range.end
+                            })
+                            .map(|(path, line, _)| (path.clone(), *line)),
+                    );
+                }
                 if position >= scope.window.offset && window.len() < scope.window.limit {
                     window.insert((key.subject, key.fact_row));
                 }
@@ -218,15 +272,87 @@ impl EvidenceResponse {
                 groups.iter().map(Vec::len).sum::<usize>() == window.len(),
                 self.corrupt_evidence("store_unavailable: producer reference window changed")
             );
+            self.locate_producer_calls(&selected, direction, &mut groups, check)?;
         }
         let unmeasured = self
             .mcp_reference_unmeasured(&selected, &producers, direction, subjects, scope, check)?;
         Ok(McpReferenceRelation {
             groups,
             totals,
+            call_totals,
+            candidate_calls,
             offset: scope.window.offset,
             unmeasured,
         })
+    }
+
+    /// #1690: a selected document's cached text.
+    fn producer_call_source(
+        &self,
+        selected: &ReadRevision,
+        document: &DocumentKey,
+    ) -> Result<(V8NativeScope, McpSelectedLines)> {
+        let scope = v8_native_scope_for(&self.db, document, selected)?.ok_or_else(|| {
+            self.corrupt_evidence("store_unavailable: producer call document absent")
+        })?;
+        let (_, bytes) = self
+            .store
+            .mcp_selected_raw_source_for(&self.db, &document.path, selected)?
+            .ok_or_else(|| {
+                self.corrupt_evidence("store_unavailable: producer call source absent")
+            })?;
+        Ok((scope, McpSelectedLines::new(bytes)))
+    }
+
+    /// #1690: give each decoded producer call its lines, callee text and, for callers, its
+    /// caller's stable key. One read of each document the window's calls are in.
+    fn locate_producer_calls(
+        &self,
+        selected: &ReadRevision,
+        direction: GraphDirection,
+        groups: &mut [Vec<McpProducerReference>],
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let mut documents = BTreeMap::<DocumentKey, Vec<&mut McpProducerReference>>::new();
+        for row in groups.iter_mut().flatten().filter(|row| row.is_call()) {
+            documents
+                .entry(row.fact.document.clone())
+                .or_default()
+                .push(row);
+        }
+        for (document, rows) in documents {
+            check()?;
+            let (scope, source) = self.producer_call_source(selected, &document)?;
+            let text = std::str::from_utf8(&source.bytes)
+                .map_err(|_| anyhow::anyhow!("unsupported_encoding: producer call source"))?;
+            let keys = match direction {
+                GraphDirection::Callers => {
+                    Some(self.mcp_document_lookup_keys(selected, &scope, Some(&source.bytes))?)
+                }
+                GraphDirection::Callees => None,
+            };
+            for row in rows {
+                let (callee_text, callee_text_truncated) =
+                    mcp_callee_text(text, Some(&row.fact.range))?;
+                let site = row.site.as_mut().ok_or_else(|| {
+                    self.corrupt_evidence("store_unavailable: producer call without its site")
+                })?;
+                site.lines = source.range(&row.fact.range)?;
+                site.callee_text = callee_text;
+                site.callee_text_truncated = callee_text_truncated;
+                match (&keys, &mut site.caller) {
+                    (Some(keys), Some(caller)) => {
+                        caller.lookup_key = row
+                            .fact
+                            .owner_syntax_id
+                            .as_ref()
+                            .and_then(|id| keys.get(id).cloned());
+                    }
+                    _ => site.caller = None,
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The selected producer references whose source and destination paths `paths` admits
@@ -347,8 +473,9 @@ impl EvidenceResponse {
             "m.subject,m.fact_row,m.source_set,m.language,m.path,r.start_byte,r.end_byte,
                 r.target_language,r.target_path,r.owner_id,owner.role,target.role,
                 m.basis_pin IS NOT NULL AND m.source_pending IS NULL,
-                target_language.language IS NOT NULL AND endpoint.pending IS NULL",
+                target_language.language IS NOT NULL AND endpoint.pending IS NULL,r.is_call",
             "",
+            true,
         );
         let mut statement = self.db.prepare_cached(&sql)?;
         let mut rows = statement.query(params![
@@ -388,6 +515,7 @@ impl EvidenceResponse {
                 owner: row.get(9)?,
                 source_test: row.get::<_, Option<String>>(10)?.as_deref() == Some("test"),
                 target_test: target_role == "test",
+                call: row.get(14)?,
             })?;
         }
         Ok(())
@@ -457,13 +585,14 @@ impl EvidenceResponse {
                 json_extract(CAST(batch.descriptor_bytes AS TEXT),'$.generation.origin'),
                 rd.language,rd.path,cap.capture_id,m.basis_revision,
                 m.basis_pin IS NOT NULL AND m.source_pending IS NULL,
-                target_language.language IS NOT NULL AND endpoint.pending IS NULL,m.fact_row",
+                target_language.language IS NOT NULL AND endpoint.pending IS NULL,m.fact_row,r.is_call",
             "LEFT JOIN semantic_raw_proofs raw ON raw.capture_id=p.capture_id AND raw.proof_id=p.derived_from_provenance_id
             LEFT JOIN semantic_raw_proof_documents rd ON rd.document_id=raw.document_id
             LEFT JOIN semantic_raw_captures cap ON cap.capture_id=raw.capture_id
                 AND cap.artifact_hash=b.artifact_hash AND cap.captured_revision=b.captured_native_revision_id
                 AND cap.producer_id=m.producer_id AND cap.source_set_id=m.source_set
             LEFT JOIN semantic_raw_batches batch ON batch.batch_id=cap.batch_id",
+            subjects.is_some(),
         );
         let mut statement = self.db.prepare_cached(&sql)?;
         #[cfg(test)]
@@ -515,6 +644,7 @@ impl EvidenceResponse {
                     && fact.target_document.language == row.get::<_, String>(11)?
                     && fact.target_document.path == row.get::<_, String>(12)?
                     && matches_id(row.get(13)?, &fact.target_syntax_id)
+                    && row.get::<_, bool>(43)? != fact.use_kind.is_reference()
                     && owner.is_some() == owner_role.is_some()
                     && owner.is_some() == fact.owner_syntax_id.is_some()
                     && owner
@@ -601,6 +731,16 @@ impl EvidenceResponse {
                 .get::<_, Option<String>>(35)?
                 .map(semantic_enum)
                 .transpose()?;
+            // Its place is read with its document, once the window is decoded.
+            let site = (!fact.use_kind.is_reference()).then_some(McpProducerCallSite {
+                lines: None,
+                callee_text: None,
+                callee_text_truncated: false,
+                caller: Some(McpProducerCaller {
+                    lookup_key: None,
+                    role: owner_role,
+                }),
+            });
             visit(
                 usize::try_from(row.get::<_, i64>(0)?)?,
                 row.get(42)?,
@@ -610,6 +750,7 @@ impl EvidenceResponse {
                     provenance,
                     origin,
                     projection,
+                    site,
                 },
             )?;
         }
@@ -4807,7 +4948,7 @@ pub(crate) mod producer_reference_tests {
                 bound.iter().any(|step| step.contains(index)),
                 "{direction:?}: {bound:#?}"
             );
-            let keys = plan(&reference_sql(filter, "m.fact_row", ""));
+            let keys = plan(&reference_sql(filter, "m.fact_row", "", true));
             assert!(
                 keys.iter()
                     .any(|step| step.contains("TEMP B-TREE FOR ORDER BY")),
@@ -4838,7 +4979,7 @@ pub(crate) mod producer_reference_tests {
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1023)
              INSERT INTO semantic_producer_references
              SELECT r.payload_id,1000000+2*n.i,1000001+2*n.i,r.target_language,r.target_path,
-                 r.target_id,r.owner_id,r.provenance_ordinal,r.body
+                 r.target_id,r.owner_id,r.provenance_ordinal,r.body,r.is_call
              FROM semantic_producer_references r, n",
             [],
         )
@@ -4895,7 +5036,7 @@ pub(crate) mod producer_reference_tests {
             )
         };
         let bound = reference_bound_sql(filter);
-        let keys = reference_sql(filter, "m.fact_row", "");
+        let keys = reference_sql(filter, "m.fact_row", "", true);
         let mut measured = Vec::new();
         for count in [64, 1024, 4096] {
             documents(count);
@@ -8237,9 +8378,10 @@ fn reference_bound_sql(filter: &str) -> String {
 /// One selected producer reference read: `filter` is the `matching` CTE (its subjects in
 /// `?3`), `columns` the selected columns and `proofs` any further joins they need. `?5`, when
 /// not null, is the JSON array of destination paths a display read selects (#1743), and
-/// `?6` the JSON array of the fact rows to keep. The order is the #1690 segment order within
-/// each subject.
-fn reference_sql(filter: &str, columns: &str, proofs: &str) -> String {
+/// `?6` the JSON array of the fact rows to keep. The order is the #1690 stream order within
+/// each subject: with `segments`, its producer calls before its producer references.
+fn reference_sql(filter: &str, columns: &str, proofs: &str, segments: bool) -> String {
+    let segment = if segments { "r.is_call DESC," } else { "" };
     // Current rows must reach a current declaration. A projection instead follows
     // the publisher's endpoint disposition for this producer at the same basis, in
     // addition to checking the endpoint's native version (Decision 0021 D4).
@@ -8285,6 +8427,6 @@ fn reference_sql(filter: &str, columns: &str, proofs: &str) -> String {
                   AND nr.declared_internal_language=r.target_language AND nr.declared_internal_path=r.target_path
                   AND nr.declared_internal_syntax_id=r.target_id
             )))))
-        ORDER BY m.subject,m.path,m.language,r.start_byte,r.end_byte,r.target_language,r.target_path,r.target_id"
+        ORDER BY m.subject,{segment}m.path,m.language,r.start_byte,r.end_byte,r.target_language,r.target_path,r.target_id"
     )
 }

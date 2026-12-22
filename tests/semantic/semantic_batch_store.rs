@@ -16956,7 +16956,7 @@ async fn each_language_selects_its_own_published_producer() {
             .semantic_languages
             .iter()
             .find(|status| status.language == language)
-            .map_or(json!({"bound":0,"unresolved":0,"noEvidence":0,
+            .map_or(json!({"bound":0,"unresolved":0,"noEvidence":0,"producerCalls":0,
                 "opaqueSkips":{"macroInvocation":0,"attributeItem":0,"macroDefinition":0,"other":0}}),
                 |status| serde_json::to_value(&status.sites).unwrap());
         assert_eq!(row["semantic"]["sites"], expected, "{language}: {incoming}");

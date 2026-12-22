@@ -1466,8 +1466,9 @@ class SelectedView:
                     body[document]["sourceSetId"] = self.map("source-set", body[document]["sourceSetId"])
             if table == "semantic_producer_references":
                 body["provenanceId"] = cells["provenance_ordinal"]
-                derived = body["derivedFrom"]
-                derived["provenanceId"] = self.map("proof", derived["provenanceId"])
+                # A producer call is also derived from its `useExtension` claim (#1690).
+                for derived in filter(None, (body["derivedFrom"], body.get("extensionDerivedFrom"))):
+                    derived["provenanceId"] = self.map("proof", derived["provenanceId"])
             else:
                 basis = body["basis"]
                 basis["sourceSetId"] = self.map("source-set", basis["sourceSetId"])

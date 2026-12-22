@@ -535,6 +535,7 @@ impl Passes<'_> {
                     &sidecar,
                     conn,
                     native,
+                    cargo_targets,
                 )?;
             }
             #[cfg(all(feature = "test-support", unix))]
@@ -551,7 +552,7 @@ impl Passes<'_> {
     /// Validate `sidecar`, the expansion sidecar Trellis paired with the staged artifact at
     /// `staged` (#1690 B2), against the captured texts of the documents assigned to it, charged
     /// to the batch's extension budget. A delta base's sidecar is checked only for the
-    /// documents the delta inherits from it.
+    /// documents the delta inherits from it. Its uses are then staged as `useExtension` claims.
     pub(crate) fn check_extension(
         &self,
         side: ArtifactSide<'_>,
@@ -559,6 +560,7 @@ impl Passes<'_> {
         sidecar: &[u8],
         conn: &Connection,
         native: &mut dyn NativeSource,
+        cargo_targets: &scip_raw::CargoTargets,
     ) -> Result<()> {
         check_cancel(self.cancel)?;
         let scip = std::fs::read(staged).context("staged artifact")?;
@@ -579,7 +581,16 @@ impl Passes<'_> {
             &mut budget,
         );
         match result {
-            Ok(_) => {
+            Ok(parsed) => {
+                self.stage_uses(
+                    side,
+                    &scip,
+                    &crate::scip_raw::sha(sidecar),
+                    parsed,
+                    conn,
+                    &mut documents,
+                    cargo_targets,
+                )?;
                 // The decoded sidecar is dropped here: its live memory is returned, while its
                 // bytes and records stay charged to the batch.
                 budget.release(crate::expansions::charge_of(sidecar));
@@ -594,6 +605,97 @@ impl Passes<'_> {
             }
             Err(crate::expansions::Failure::Fault(error)) => Err(error),
         }
+    }
+
+    /// Stage each use of a validated sidecar as a `useExtension` claim of its document
+    /// (#1690 C1). A use whose occurrence admitted no claim, as in a capped document, is left
+    /// out. Uses of identical occurrences share one claim: a call before a reference, then the
+    /// smallest fact digest.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_uses(
+        &self,
+        side: ArtifactSide<'_>,
+        scip: &[u8],
+        sha256: &str,
+        sidecar: crate::expansions::Sidecar,
+        conn: &Connection,
+        documents: &mut StagedTexts<'_, '_, '_>,
+        cargo_targets: &scip_raw::CargoTargets,
+    ) -> Result<()> {
+        use crate::expansions::{Documents as _, Origin, TriggerKind};
+        use crate::semantic_records::{
+            ExpansionOrigin, ExpansionTrigger, ExpansionTriggerKind, ProducerExpansion,
+        };
+        use protobuf::Message as _;
+        let artifact = self.artifact_context(side, cargo_targets, 0);
+        let binding = scip_raw::ExtensionBinding {
+            sha256,
+            artifact_ordinal: side.entry.ordinal,
+        };
+        let wires = crate::expansions::artifact_documents(scip)?;
+        let mut sink = StageClaimSink::new(conn, &self.budget, side.ordinal);
+        for ((path, wire), entry) in wires.iter().zip(&sidecar.documents) {
+            if entry.uses.is_empty() {
+                continue;
+            }
+            let Some(assigned) = documents.assigned(path)? else {
+                continue;
+            };
+            check_cancel(self.cancel)?;
+            let text = documents.text(path)?;
+            let spans = crate::expansions::trigger_spans(entry, &text, documents.encoding)
+                .map_err(|failure| ScipCaptureError::InvalidArtifact(failure.to_string()))?;
+            let document = scip::types::Document::parse_from_bytes(wire)
+                .map_err(|_| admission("paired document"))?;
+            let mut chosen = BTreeMap::new();
+            for annotation in &entry.uses {
+                let trigger = annotation.trigger as usize;
+                let (claim, occurrence) = scip_raw::use_extension_claim(
+                    &artifact,
+                    &document,
+                    &assigned.language,
+                    &document.occurrences[annotation.occurrence as usize],
+                    annotation.call,
+                    ProducerExpansion {
+                        origin: match annotation.origin {
+                            Origin::Source => ExpansionOrigin::Source,
+                            Origin::DefinitionBody => ExpansionOrigin::DefinitionBody,
+                            Origin::Generated => ExpansionOrigin::Generated,
+                        },
+                        trigger: ExpansionTrigger {
+                            kind: match entry.triggers[trigger].kind {
+                                TriggerKind::FnLike => ExpansionTriggerKind::MacroInvocation,
+                                TriggerKind::Attr => ExpansionTriggerKind::Attribute,
+                                TriggerKind::Derive => ExpansionTriggerKind::Derive,
+                            },
+                            range: spans[trigger].clone(),
+                        },
+                    },
+                    binding,
+                )?;
+                let admitted: bool = conn
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM claims WHERE artifact=?1 AND fact_digest=?2)",
+                    )?
+                    .query_row(params![side.ordinal, occurrence], |row| row.get(0))?;
+                if !admitted {
+                    continue;
+                }
+                let rank = (!annotation.call, claim.fact_digest.clone());
+                match chosen.entry(occurrence) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert((rank, claim));
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut entry) => {
+                        if rank < entry.get().0 {
+                            entry.insert((rank, claim));
+                        }
+                    }
+                }
+            }
+            sink.stage_extensions(assigned.ord, chosen.into_values().map(|(_, claim)| claim))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn decode(

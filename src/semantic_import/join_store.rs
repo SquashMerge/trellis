@@ -72,6 +72,19 @@ pub(super) trait JoinFacts {
     fn reference_gap(&self, _anchor: &semantic::MeasuredAnchor) -> Result<ReferenceGap> {
         Ok(ReferenceGap::None)
     }
+    /// Whether native measurement of `document` has an available `callee` family, so a gap in
+    /// it is a recorded one.
+    fn measures_calls(&self, _document: &native::DocumentKey) -> Result<bool> {
+        Ok(false)
+    }
+    /// The producer's account of the macro expansion an occurrence claim descends into
+    /// (#1690 C1), with the `useExtension` claim that proves it.
+    fn use_extension(
+        &self,
+        _claim: &CapturedClaim,
+    ) -> Result<Option<(semantic::UseExtension, semantic::DerivedFrom)>> {
+        Ok(None)
+    }
     fn charge_reference_work(&self, _units: usize) -> Result<()> {
         Ok(())
     }

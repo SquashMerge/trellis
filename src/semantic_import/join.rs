@@ -75,6 +75,8 @@ pub(super) enum ReferenceSkip {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+// Almost every item is a `Reference`, so boxing it would add an allocation per row.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum ProducerUse {
     Reference(semantic::ProducerReference),
     Skip {
@@ -145,13 +147,18 @@ pub(super) fn prefer_producer_proof(
     candidate: &semantic::ProducerReference,
     current: &semantic::ProducerReference,
 ) -> bool {
-    (
-        &candidate.derived_from.fact_digest,
-        &candidate.derived_from.provenance_id,
-    ) < (
-        &current.derived_from.fact_digest,
-        &current.derived_from.provenance_id,
-    )
+    // One proof gives a row its use, origin and trigger (#1690 C3): a call proof first, then
+    // the nearest origin, then phase 1's order.
+    fn rank(row: &semantic::ProducerReference) -> impl Ord + '_ {
+        (
+            row.use_kind,
+            row.expansion.is_none(),
+            row.expansion.as_ref().map(|expansion| expansion.origin),
+            &row.derived_from.fact_digest,
+            &row.derived_from.provenance_id,
+        )
+    }
+    rank(candidate) < rank(current)
 }
 
 pub(super) fn destination_reference<'a>(
@@ -624,6 +631,7 @@ fn classify_producer_use<S: JoinStore, I: DocumentJoinState>(
         claim,
         doc,
         reference,
+        call,
         ..
     } = occurrence;
     let anchor = &reference.anchor;
@@ -655,6 +663,7 @@ fn classify_producer_use<S: JoinStore, I: DocumentJoinState>(
             gap_kind: semantic::CoverageReasons::gap_kind(reference.diagnostic.as_deref()),
         });
     }
+    let extension = store.use_extension(claim)?;
     let owner = store.reference_owner(doc, &anchor.range, operation)?;
     let Some(semantic::Target::Internal {
         document: target,
@@ -681,8 +690,16 @@ fn classify_producer_use<S: JoinStore, I: DocumentJoinState>(
             staged::sizes::slots::<semantic::Role>(roles.len())?,
             claim.fact_digest.len() as u64,
             64,
+            extension
+                .as_ref()
+                .map_or(0, |(_, proof)| staged::sizes::derived_from(proof)),
         ])
     })?;
+    // A use the producer calls stays a reference unless a recorded `callee` gap also contains
+    // it (#1690 C1): native measurement covered the site otherwise and found no call.
+    let callee_gap =
+        call.status == semantic::JoinStatus::Unsupported && store.measures_calls(doc)?;
+    let (extension, extension_derived_from) = extension.unzip();
     Ok(ProducerUse::Reference(semantic::ProducerReference {
         document: doc.clone(),
         revision_id: anchor.revision_id.clone(),
@@ -702,6 +719,13 @@ fn classify_producer_use<S: JoinStore, I: DocumentJoinState>(
             record_kind: semantic::RecordKind::Occurrence,
             fact_digest: claim.fact_digest.clone(),
         },
+        use_kind: if callee_gap && extension.as_ref().is_some_and(|extension| extension.call) {
+            semantic::ProducerUseKind::Call
+        } else {
+            semantic::ProducerUseKind::Reference
+        },
+        expansion: extension.map(|extension| extension.expansion),
+        extension_derived_from,
         matched_claims: 1,
     }))
 }

@@ -75,6 +75,8 @@ pub(crate) fn cursor_sql() -> Vec<String> {
     let mut queries = vec![
         document_claim_sql(false),
         document_claim_sql(true),
+        document_extension_sql(false),
+        document_extension_sql(true),
         DOCUMENT_SQL.to_owned(),
         REVERSE_DOCUMENT_SQL.to_owned(),
     ];
@@ -90,7 +92,17 @@ pub(crate) fn target_callable_sql() -> &'static str {
 
 fn document_claim_sql(filtered: bool) -> String {
     format!(
-        "{} WHERE s.language=?1 AND s.path=?2 ORDER BY c.canonical_bytes,c.claim_id",
+        "{} WHERE s.language=?1 AND s.path=?2 AND c.record_kind<>'useExtension' \
+         ORDER BY c.canonical_bytes,c.claim_id",
+        claim_select(filtered)
+    )
+}
+
+/// One document's `useExtension` claims (#1690). They annotate occurrence claims, so the join
+/// reads them beside its claims, never among them.
+fn document_extension_sql(filtered: bool) -> String {
+    format!(
+        "{} WHERE s.language=?1 AND s.path=?2 AND c.record_kind='useExtension'",
         claim_select(filtered)
     )
 }
@@ -745,6 +757,9 @@ struct DocumentClaims {
     symbol_kinds: BTreeMap<String, Option<i64>>,
     /// Claim index and staged `claim_id`, by proof ID.
     by_proof: BTreeMap<String, (usize, i64)>,
+    /// The expansion account of each annotated occurrence claim, by the occurrence's fact
+    /// digest, with the `useExtension` claim that proves it (#1690).
+    extensions: BTreeMap<String, (semantic::UseExtension, semantic::DerivedFrom)>,
     /// The syntax tree role sites were last read from, and the address and length of the
     /// group text it parsed, until the same document join takes it for the document's direct
     /// type bases; `streaming::join_document` drops any it left. One tree at a time, as when
@@ -852,11 +867,44 @@ impl DocumentClaims {
             }
             claims.push(claim);
         }
+        let mut extensions = BTreeMap::new();
+        side.ctx.charge(1)?;
+        let mut statement = side
+            .ctx
+            .conn
+            .prepare_cached(&document_extension_sql(side.filtered))?;
+        let mut rows = statement.query(params![document.language, document.path])?;
+        while let Some(row) = rows.next()? {
+            side.ctx.charge(1)?;
+            let canonical = row.get_ref(2)?.as_blob()?;
+            // The decoded claim owns three digests; its envelope is dropped with the row.
+            let retained = sizes::sum(&[
+                sizes::map_entries::<String, (semantic::UseExtension, semantic::DerivedFrom)>(1)?,
+                4 * 64,
+            ])?;
+            reservation.grow(retained)?;
+            let _scratch = side.ctx.live.reserve(8 * canonical.len() as u64)?;
+            let claim = build_claim(row)?;
+            let extension: semantic::UseExtension =
+                serde_json::from_value(claim.envelope.raw).context("staged use extension")?;
+            extensions.insert(
+                extension.occurrence.clone(),
+                (
+                    extension,
+                    semantic::DerivedFrom {
+                        provenance_id: claim.captured_proof_id,
+                        record_kind: semantic::RecordKind::UseExtension,
+                        fact_digest: claim.fact_digest,
+                    },
+                ),
+            );
+        }
         Ok(Self {
             claims,
             coordinates: RefCell::new(None),
             symbol_kinds,
             by_proof,
+            extensions,
             parsed: RefCell::new(None),
             reservation: RefCell::new(reservation),
         })
@@ -1228,6 +1276,25 @@ impl JoinFacts for StagedSide<'_> {
         };
         self.charge_reference_work(1)?;
         super::measured::reference_gap(self.revision_id(), &group.document, family, gaps, anchor)
+    }
+
+    fn measures_calls(&self, document: &native::DocumentKey) -> Result<bool> {
+        let group = self.require_group(document)?;
+        Ok(group
+            .support
+            .get(&semantic::JoinKind::Callee)
+            .is_some_and(|family| family.available))
+    }
+
+    fn use_extension(
+        &self,
+        claim: &CapturedClaim,
+    ) -> Result<Option<(semantic::UseExtension, semantic::DerivedFrom)>> {
+        Ok(self
+            .local_claims
+            .as_ref()
+            .and_then(|claims| claims.extensions.get(&claim.fact_digest))
+            .cloned())
     }
 
     fn charge_reference_work(&self, units: usize) -> Result<()> {
@@ -1996,7 +2063,14 @@ impl StagedJoin<'_> {
              COALESCE(c.record_kind,w.record_kind) IS NOT 'occurrence' OR \
              json_extract(o.body,'$.derivedFrom.recordKind') IS NOT 'occurrence' OR \
              COALESCE(c.proof_id,w.proof_id) IS NOT json_extract(o.body,'$.derivedFrom.provenanceId') OR \
-             COALESCE(c.fact_digest,w.fact_digest) IS NOT json_extract(o.body,'$.derivedFrom.factDigest')) \
+             COALESCE(c.fact_digest,w.fact_digest) IS NOT json_extract(o.body,'$.derivedFrom.factDigest') OR \
+             (json_extract(o.body,'$.extensionDerivedFrom') IS NOT NULL AND \
+             NOT EXISTS(SELECT 1 FROM claims e WHERE e.proof_id=json_extract(o.body,'$.extensionDerivedFrom.provenanceId') \
+             AND e.record_kind='useExtension' \
+             AND e.fact_digest=json_extract(o.body,'$.extensionDerivedFrom.factDigest')) AND \
+             NOT EXISTS(SELECT 1 FROM witness_proofs e WHERE e.proof_id=json_extract(o.body,'$.extensionDerivedFrom.provenanceId') \
+             AND e.record_kind='useExtension' \
+             AND e.fact_digest=json_extract(o.body,'$.extensionDerivedFrom.factDigest')))) \
              LIMIT 1"
         );
         let values: Vec<&dyn rusqlite::ToSql> =

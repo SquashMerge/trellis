@@ -56,6 +56,8 @@ impl More {
 pub struct Section {
     pub next: Option<usize>,
     pub whole: (u64, u64),
+    /// #1690: the relation's producer calls, which these sites leave out.
+    pub producer_calls: u64,
 }
 
 /// The counts behind one answer's summary.
@@ -76,6 +78,9 @@ pub struct Sites<'a> {
     /// #1690: a `segment:"producer"` page, which lists no native call: its counts never
     /// prove the native relation.
     pub producer_only: bool,
+    /// #1690: producer calls the call list also holds. No count here includes them, so the
+    /// note names them: an answer without native sites may still have callers.
+    pub producer_calls: u64,
     /// #1795: a pinned last page past offset 0, whose counts cover the whole relation (#1700).
     pub pinned: bool,
     /// #1795: name matches #1638 left out as pointing elsewhere whose binding is not fresh.
@@ -115,6 +120,9 @@ pub struct GraphDetail {
 fn named(node: &NamedNode) -> Value {
     json!({"syntaxId":node.syntax_id,"lookupKey":node.lookup_key})
 }
+
+/// The incoming note's encoded bound (#1795).
+const MAX_NOTE_BYTES: usize = 640;
 
 const CALLER_LIMITS: [&str; 6] = [
     "aliases",
@@ -194,14 +202,19 @@ impl Sites<'_> {
         let sites = |n: u64| if n == 1 { "site" } else { "sites" };
         let mut clauses = Vec::new();
         if self.complete() {
+            let native = if self.producer_calls > 0 {
+                "native "
+            } else {
+                ""
+            };
             clauses.push(match self.relation {
                 Relation::Callers => format!(
-                    "All {} name-matched call {} are bound, and no unmeasured source mentions the name",
+                    "All {} {native}name-matched call {} are bound, and no unmeasured source mentions the name",
                     self.bound,
                     sites(self.bound)
                 ),
                 Relation::Callees => format!(
-                    "All {} {} are bound, and no unmeasured source could hold another call",
+                    "All {} {native}{} are bound, and no unmeasured source could hold another call",
                     self.bound,
                     if self.bound == 1 { "call" } else { "calls" }
                 ),
@@ -268,6 +281,18 @@ impl Sites<'_> {
             }
         }
         let mut note = clauses.join("; ");
+        if self.producer_calls > 0 {
+            let clause = format!(
+                "; {} producer {} also listed, not counted",
+                self.producer_calls,
+                plural(self.producer_calls, "call", "calls")
+            );
+            // The clause gives way to the note's bound, which counts the final stop and the
+            // quotes. Only counts near 2^53 reach it.
+            if note.len() + clause.len() + 3 <= MAX_NOTE_BYTES {
+                note.push_str(&clause);
+            }
+        }
         if let Some(first) = note.get_mut(..1) {
             first.make_ascii_uppercase();
         }
@@ -392,7 +417,7 @@ impl Sites<'_> {
                 ));
             } else {
                 clauses.push(format!(
-                    "in the {searched} searched {} at this basis, the name appears in unmeasured source only in the macro strings of {literal} {} (gapCandidates)",
+                    "in the {searched} searched {} at this basis, the name appears in unmeasured source only in the strings of {literal} {} (gapCandidates)",
                     documents(searched),
                     documents(literal)
                 ));
@@ -441,7 +466,7 @@ impl Sites<'_> {
         let bounds = textual.count(Cause::Bounds);
         if bounds > 0 {
             clauses.push(format!(
-                "{bounds} more {} the name in macro strings than the summary lists",
+                "{bounds} more {} the name in strings than the summary lists",
                 plural(bounds, "document spells", "documents spell")
             ));
         }
@@ -468,7 +493,7 @@ fn rank(code: &str) -> usize {
 }
 
 /// #1790: the `scope` of a native call list's marker. Its status is the native call
-/// relation's; producer-reference rows, which can share the array, carry no marker.
+/// relation's, on the page's first call row, native or producer (#1690).
 pub const NATIVE_CALLS: &str = "nativeCalls";
 
 /// #1790: the compact status a list carries on its first row, so a code-mode projection
@@ -501,7 +526,7 @@ pub fn list_marker_schema(scope: Option<&str>) -> Value {
     properties.insert("gapDocuments".into(), json!({"$ref":"#/$defs/UInt"}));
     required.extend(["status", "gapDocuments"]);
     let description = if scope.is_some() {
-        "Only on a page's first native call row: the native call relation's status and gap documents, as in data.completeness. Producer references are not covered."
+        "Only on a page's first call row: the native call relation's status and gap documents, as in data.completeness. Producer evidence is not covered."
     } else {
         "Only on the first row of each non-empty paged array: the answer's status and gap documents, as in data.completeness."
     };

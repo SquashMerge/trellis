@@ -14,6 +14,7 @@ mod graph_fixtures;
 mod semantic_batch_support;
 
 mod apps_endpoints;
+mod attribute_strings;
 mod call_paging;
 mod declaration_rules;
 mod explore_candidate_labels;
@@ -40,6 +41,7 @@ mod metrics_ranked;
 mod metrics_ranked_parity;
 mod navigation_resolved;
 mod output_envelopes;
+mod producer_calls;
 mod reference_completeness;
 mod reference_paging;
 mod rules_diff;
