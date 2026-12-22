@@ -4,7 +4,7 @@
 - **Owner ruling:** the design, accepted with the owner's rulings of 2026-12-16/17 on [#1728](https://github.com/SquashMerge/trellis/pull/1728). This is slice 4 of it: D1 to D5 for the producer-call segment.
 - **Date:** 2026-12-21
 - **Ratification:** Ratified by the supervisor on 2026-12-21 under the owner's amendment-ratification delegation (2026-11-08); it implements slice 4 (C1, C2, C6, and D1–D5 for producer calls) of the owner-approved #1690 design.
-- **Amends:** [#1690 one stream per relation](1690-producer-calls-and-paging.md#one-stream-per-relation), [#1690 standalone call lists](1690-producer-calls-and-paging.md#standalone-call-lists), [#1690 Explore](1690-producer-calls-and-paging.md#explore), [#1690 the graph's handoff](1690-producer-calls-and-paging.md#call-graph-a-pinned-per-subject-handoff), [#1795 the answer's rows](1795-textual-completeness.md#amendment-1795-a-textual-status-for-incoming-calls), [#1790 the marker](1790-list-status-on-first-row.md#the-marker), [#1790 notes](1790-list-status-on-first-row.md#notes)
+- **Amends:** [#1690 one stream per relation](1690-producer-calls-and-paging.md#one-stream-per-relation), [#1690 standalone call lists](1690-producer-calls-and-paging.md#standalone-call-lists), [#1690 Explore](1690-producer-calls-and-paging.md#explore), [#1690 the graph's handoff](1690-producer-calls-and-paging.md#call-graph-a-pinned-per-subject-handoff), [#1690 catalog](1690-producer-calls-and-paging.md#catalog), [#1795 the answer's rows](1795-textual-completeness.md#amendment-1795-a-textual-status-for-incoming-calls), [#1790 the marker](1790-list-status-on-first-row.md#the-marker), [#1790 notes](1790-list-status-on-first-row.md#notes)
 
 Producer calls are defined in
 [contract-v1's #1690 amendment](../contract-v1/1690-producer-calls.md#producer-calls).
@@ -82,5 +82,9 @@ response cap.
   `producerCalls`, and so do the CLI and HTTP status.
 - `toolVersion` is **77**, the batch value the supervisor assigned. The catalog fixtures are
   re-blessed. The response, request and catalog caps are unchanged.
+- The call tools' sentences are shorter, so the default catalog's discovery stays within its
+  unchanged pin of 19,101 bytes, at 19,080. The lists page "calls, then references", and the
+  graph's `producerHandoff` pages "producer rows", which are its calls and its references. The
+  three tools say "one of `symbolId` or `lookupKey`"; their inputs still take exactly one.
 - The standalone tools' full schemas type producer-call rows closed. Explore's full schema
   leaves them open, as it does its native call rows, within the entry's 12,288 bytes.
