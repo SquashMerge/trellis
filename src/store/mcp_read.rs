@@ -781,7 +781,7 @@ impl EvidenceResponse {
                 .map(semantic_enum)
                 .transpose()?;
             // Its place is read with its document, once the window is decoded.
-            let site = (!fact.use_kind.is_reference()).then(|| McpProducerCallSite {
+            let site = (!fact.use_kind.is_reference()).then_some(McpProducerCallSite {
                 lines: None,
                 callee_text: None,
                 callee_text_truncated: false,

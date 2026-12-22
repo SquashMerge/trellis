@@ -72,6 +72,8 @@ pub(super) enum ReferenceSkip {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+// Almost every item is a `Reference`, so boxing it would add an allocation per row.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum ProducerUse {
     Reference(semantic::ProducerReference),
     Skip {

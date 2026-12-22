@@ -1284,7 +1284,7 @@ impl JoinFacts for StagedSide<'_> {
             .local_claims
             .as_ref()
             .and_then(|claims| claims.extensions.get(&claim.fact_digest))
-            .map(Clone::clone))
+            .cloned())
     }
 
     fn charge_reference_work(&self, units: usize) -> Result<()> {
