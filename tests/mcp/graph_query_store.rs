@@ -2407,16 +2407,28 @@ fn import_scip_capture(home: &Path, root: &Path, index_db: &Path) {
     );
 }
 
-/// One source line of `caller`, and the column of the `target` that the producer resolved there.
-pub(super) struct MacroLine {
-    pub text: &'static str,
+/// One source line of `caller`, and the callee token that the producer resolved there: its
+/// column, and its text. `name` is what the fixture calls `target`, in six bytes.
+pub(super) struct MacroLine<'a> {
+    pub text: &'a str,
     pub at: i32,
+    pub callee: &'a str,
+    pub name: &'a str,
+}
+
+impl MacroLine<'_> {
+    /// The callee's columns.
+    fn span(&self) -> [i32; 2] {
+        [self.at, self.at + self.callee.len() as i32]
+    }
 }
 
 /// The captured fixture's line.
-const USE: MacroLine = MacroLine {
+const USE: MacroLine<'static> = MacroLine {
     text: "    passthrough!(target());\n",
     at: 17,
+    callee: "target",
+    name: "target",
 };
 
 pub(super) struct ReferenceCheckout {
@@ -2445,7 +2457,7 @@ impl ReferenceCheckout {
     }
 
     /// The same run over one producer call, on the source line `usage` gives.
-    pub(super) fn publish_expanded_line(usage: &MacroLine) -> Self {
+    pub(super) fn publish_expanded_line(usage: &MacroLine<'_>) -> Self {
         Self::prepare(true, 1, None, Some(1), usage)
     }
 
@@ -2460,7 +2472,7 @@ impl ReferenceCheckout {
         references: u16,
         coverage: Option<(bool, bool)>,
         calls: Option<u16>,
-        usage: &MacroLine,
+        usage: &MacroLine<'_>,
     ) -> Self {
         use protobuf::Message;
         use std::{
@@ -2475,9 +2487,13 @@ impl ReferenceCheckout {
         let mut text =
             include_str!("../fixtures/scip-rust-analyzer-reference-gap/workspace/src/lib.rs")
                 .replace("fn target() {}", "fn unused() {}")
-                .replace(USE.text, &usage.text.repeat(usize::from(references)));
+                .replace(USE.text, &usage.text.repeat(usize::from(references)))
+                .replace("    target();\n", &format!("    {}();\n", usage.name));
+        // The captured ranges hold for a name of the same length.
+        assert_eq!(usage.name.len(), USE.name.len());
+        let endpoint = format!("pub fn {}() {{}}\n", usage.name);
         if !with_native_call {
-            text = text.replace("    target();\n", "\n");
+            text = text.replace(&format!("    {}();\n", usage.name), "\n");
         }
         text.push_str("pub fn entry() { caller(); }\n");
         if coverage.is_some() {
@@ -2490,7 +2506,7 @@ impl ReferenceCheckout {
                 include_str!("../fixtures/scip-rust-analyzer-reference-gap/workspace/Cargo.toml"),
             ),
             (SOURCE, text.as_str()),
-            (ENDPOINT, "pub fn target() {}\n"),
+            (ENDPOINT, endpoint.as_str()),
         ];
         if coverage.is_some() {
             files.extend([
@@ -2568,7 +2584,7 @@ impl ReferenceCheckout {
         }
         for row in &mut source.occurrences {
             if (3..=3 + extra).contains(&row.range[0]) {
-                row.range.splice(1.., [usage.at, usage.at + 6]);
+                row.range.splice(1.., usage.span());
             }
         }
         // A measured edge into the recovered use's owner, independent of that use.
@@ -2761,7 +2777,7 @@ impl ReferenceCheckout {
                 .clone()
         };
         let caller = id(SOURCE, "caller");
-        let target = id(ENDPOINT, "target");
+        let target = id(ENDPOINT, usage.name);
         let entry = id(SOURCE, "entry");
         if calls.is_none() && dir.exists() {
             fs::remove_dir_all(dir).unwrap();
@@ -2817,7 +2833,7 @@ fn expansion_sidecar(
     capture: &scip::types::Index,
     artifact: &[u8],
     calls: u16,
-    usage: &MacroLine,
+    usage: &MacroLine<'_>,
 ) -> trellis::expansions::ValidatedSidecar {
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -2843,15 +2859,13 @@ fn expansion_sidecar(
         .map(|document| {
             let (mut triggers, mut uses) = (Vec::new(), Vec::new());
             for (index, row) in document.occurrences.iter().enumerate() {
-                if row.range.get(1..) == Some(&[usage.at, usage.at + 6][..])
+                if row.range.get(1..) == Some(&usage.span()[..])
                     && row.symbol.ends_with(" target().")
                     && uses.len() < usize::from(calls)
                 {
                     let line = row.range[0];
-                    uses.push(
-                        json!({"occurrence":index,"range":[line,at,at + 6],"call":true,
-                        "origin":"source","trigger":triggers.len()}),
-                    );
+                    uses.push(json!({"occurrence":index,"range":row.range,"call":true,
+                        "origin":"source","trigger":triggers.len()}));
                     triggers.push(json!({"kind":"fnLike","range":[line,opens,closes],
                         "macro":"passthrough!","annotated":null,"expansion":"complete",
                         "descended":1,"uses":1,"generated":0,"members":0,"unresolvedLocal":0,

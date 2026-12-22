@@ -501,33 +501,56 @@ async fn a_graph_samples_producer_calls_and_adds_no_edge_for_them() {
     }
 }
 
-/// The mark compares places, not text: the name in a comment or in a longer identifier earlier
-/// on the line does not hide it, and a call elsewhere on the line does not lend it. In both
-/// tools and both details.
+/// The mark compares places, not text: a candidate is the producer's callee exactly when it is
+/// the same written token, however the callee is spelled and whatever else is on its line. In
+/// both tools and both details.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_candidate_is_marked_by_its_exact_place_on_the_line() {
-    for (text, at, marked) in [
-        ("    passthrough!(/* target */ target());\n", 30, true),
+    // The line before the callee, the callee and the rest, and whether the candidate is it.
+    for (before, callee, after, marked) in [
+        // The name earlier on the line: in a comment, in a longer identifier, in another call.
+        ("passthrough!(/* target */ ", "target", "());", true),
         (
-            "    let _target_suffix = 0; passthrough!(target());\n",
-            41,
+            "let _target_suffix = 0; passthrough!(",
+            "target",
+            "());",
             true,
         ),
         (
-            "    passthrough!(target()); passthrough!(target());\n",
-            17,
+            "passthrough!(",
+            "target",
+            "()); passthrough!(target());",
             true,
         ),
         (
-            "    passthrough!(target()); passthrough!(target());\n",
-            41,
+            "passthrough!(target()); passthrough!(",
+            "target",
+            "());",
             false,
         ),
+        // The ways to write a callee other than as its bare name.
+        ("passthrough!(", "r#target", "());", true),
+        ("passthrough!(crate::endpoint::", "r#target", "());", true),
+        ("passthrough!(", "target", "::<u8>());", true),
+        ("passthrough!(crate::endpoint::", "target", "());", true),
+        (
+            "passthrough!(crate::endpoint /* target */ :: /* here */ ",
+            "target",
+            "());",
+            true,
+        ),
+        ("passthrough!(value.", "target", "());", true),
+        ("passthrough!(Self::", "target", "());", true),
+        ("passthrough!(", "c\u{131}ble", "());", true),
+        ("passthrough!(", "r#c\u{131}ble", "());", true),
     ] {
-        assert_eq!(&text[at as usize..][..6], "target");
+        let text = format!("    {before}{callee}{after}\n");
+        let name = callee.trim_start_matches("r#");
         let world = published_from(ReferenceCheckout::publish_expanded_line(&MacroLine {
-            text,
-            at,
+            text: &text,
+            at: 4 + before.len() as i32,
+            callee,
+            name,
         }))
         .await;
         let mut session = world.checkout.session(ToolSet::Default);
@@ -539,7 +562,7 @@ async fn a_candidate_is_marked_by_its_exact_place_on_the_line() {
                 json!({"schemaVersion":1,"symbolId":world.target,"compact":compact}),
             );
             let explored = explore.explore(json!({"schemaVersion":1,"kind":"symbol",
-                "target":"src/endpoint.rs::target","aspects":["callers"],
+                "target":format!("src/endpoint.rs::{name}"),"aspects":["callers"],
                 "detail":if compact {"compact"} else {"full"}}));
             for answer in [&listed, &explored] {
                 let candidates = gap_candidates(answer);
@@ -548,7 +571,7 @@ async fn a_candidate_is_marked_by_its_exact_place_on_the_line() {
                 assert_eq!(
                     candidates[0]["producerCall"] == true,
                     marked,
-                    "{text}, {at}: {candidates:?}"
+                    "{text}: {candidates:?}"
                 );
             }
         }
