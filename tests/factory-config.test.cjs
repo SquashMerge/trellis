@@ -682,8 +682,9 @@ test("the resident-driver qualification triggers on every input", () => {
   assert.ok(named.includes("tests/fixtures/producers/java-gradle") && named.includes(".github/actions/setup-mold"), named.join(" "));
   const edited = JSON.parse(readFileSync(join(ROOT, "tests/fixtures/resident-ts/trellis-steps.json"), "utf8"))
     .flatMap((step) => step.ops.map((op) => op.path)).filter((path) => existsSync(join(ROOT, path)));
+  // GitHub matches files, so a directory is covered only by a glob at or above it, never by its name.
   const listed = (path) => filters.some((filter) =>
-    filter.endsWith("/**") ? `${path}/`.startsWith(filter.slice(0, -2)) : filter === path);
+    filter.endsWith("/**") ? `${path}/`.startsWith(filter.slice(0, -2)) : filter === path && statSync(join(ROOT, path)).isFile());
   assert.deepEqual([...new Set([...named, ...edited, ...indirect])].filter((path) => !listed(path)), []);
   for (const path of [...indirect, ...filters.map((filter) => filter.replace(/\/\*\*$/, ""))]) {
     assert.ok(existsSync(join(ROOT, path)), path);
