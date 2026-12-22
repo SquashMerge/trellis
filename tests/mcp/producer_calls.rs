@@ -501,6 +501,61 @@ async fn a_graph_samples_producer_calls_and_adds_no_edge_for_them() {
     }
 }
 
+/// #1690 slice 5: a call that a macro's body makes is listed at the macro, which says where the
+/// callee is written. The use the source does name keeps its own row, and no candidate is
+/// marked, since no name in the source is this callee.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_generated_call_is_listed_at_its_macro_without_a_callee_text() {
+    let world = published_from(ReferenceCheckout::publish_generated(USES, CALLS)).await;
+    let mut session = world.checkout.session(ToolSet::Default);
+    for (tool, root) in [
+        ("trellis_incoming_calls", &world.target),
+        ("trellis_outgoing_calls", &world.caller),
+    ] {
+        let compact = ask(
+            &mut session,
+            tool,
+            json!({"schemaVersion":1,"symbolId":root,"compact":true}),
+        );
+        let data = &compact["data"];
+        let calls = producer_calls(&data[list(tool)]);
+        assert_eq!(calls.len(), usize::from(CALLS), "{data}");
+        for (index, row) in calls.iter().enumerate() {
+            assert_eq!(row["line"], 4 + index, "{row}");
+            assert_eq!(row["calleeText"], Value::Null, "{row}");
+            assert_eq!(
+                row["expansion"],
+                json!({"origin":"definitionBody","trigger":"macroInvocation"})
+            );
+        }
+        assert_eq!(data["references"]["total"], USES);
+        if tool == "trellis_incoming_calls" {
+            assert_eq!(calls[0]["callerLookupKey"], "src/lib.rs::caller");
+            let candidates = &data["completeness"]["gapCandidates"];
+            assert!(candidates[0].get("producerCall").is_none(), "{candidates}");
+        }
+
+        let full = ask(
+            &mut session,
+            tool,
+            json!({"schemaVersion":1,"symbolId":root}),
+        );
+        let data = &full["data"];
+        for row in producer_calls(&data[list(tool)]) {
+            assert_eq!(row["calleeText"], Value::Null, "{row}");
+            let (range, trigger) = (&row["range"], &row["expansion"]["trigger"]["range"]);
+            assert!(
+                range["start"].as_u64() <= trigger["start"].as_u64()
+                    && trigger["end"].as_u64() <= range["end"].as_u64(),
+                "{row}"
+            );
+        }
+        for proof in data["producerCalls"]["provenance"].as_array().unwrap() {
+            assert!(proof.to_string().contains("generatedUse"), "{proof}");
+        }
+    }
+}
+
 /// The mark compares places, not text: a candidate is the producer's callee exactly when it is
 /// the same written token, however the callee is spelled and whatever else is on its line. In
 /// both tools and both details.
@@ -547,6 +602,7 @@ async fn a_candidate_is_marked_by_its_exact_place_on_the_line() {
         let text = format!("    {before}{callee}{after}\n");
         let name = callee.trim_start_matches("r#");
         let world = published_from(ReferenceCheckout::publish_expanded_line(&MacroLine {
+            from_body: false,
             text: &text,
             at: 4 + before.len() as i32,
             callee,
@@ -575,6 +631,40 @@ async fn a_candidate_is_marked_by_its_exact_place_on_the_line() {
                 );
             }
         }
+    }
+}
+
+/// rust-analyzer resolves a call that an inactive `#[cfg]` takes out of a macro's argument or
+/// body, and its sidecar doesn't say so (#1690). The row is listed, and it settles nothing: no
+/// native call is added, the answer stays partial, and its place stays unverified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_an_inactive_cfg_strips_is_listed_and_settles_nothing() {
+    let before = "    passthrough!({ #[cfg(any())] { ";
+    let text = format!("{before}target(); }} 0 }});\n");
+    for from_body in [false, true] {
+        let world = published_from(ReferenceCheckout::publish_expanded_line(&MacroLine {
+            from_body,
+            text: &text,
+            at: before.len() as i32,
+            callee: "target",
+            name: "target",
+        }))
+        .await;
+        let mut session = world.checkout.session(ToolSet::Default);
+        let answer = ask(
+            &mut session,
+            "trellis_incoming_calls",
+            json!({"schemaVersion":1,"symbolId":world.target,"compact":true}),
+        );
+        let data = &answer["data"];
+        assert_eq!(producer_calls(&data["callers"]).len(), 1, "{data}");
+        assert_eq!(data["callers"].as_array().unwrap().len(), 2, "{data}");
+        assert_eq!(data["completeness"]["status"], "partial", "{data}");
+        let candidates = gap_candidates(&answer);
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        assert_eq!(candidates[0]["unverified"], true, "{candidates:?}");
+        // Only a call written in the source can be the candidate.
+        assert_eq!(candidates[0]["producerCall"] == true, !from_body);
     }
 }
 

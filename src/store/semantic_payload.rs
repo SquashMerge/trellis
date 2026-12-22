@@ -639,7 +639,7 @@ pub(super) fn write_reference_evidence(
                 && proof.content_hash == row.content_hash
                 && proof.evidence_kind == sem::EvidenceKind::SemanticReference
                 && proof.derived_from.as_ref() == Some(&row.derived_from)
-                && row.derived_from.record_kind == sem::RecordKind::Occurrence
+                && row.proof_form()
                 && row.matched_claims != 0
                 && !row.roles.contains(&sem::Role::Call)
                 && !row.roles.contains(&sem::Role::Definition),
@@ -867,8 +867,10 @@ impl PayloadProjection<'_> {
             let digest: Option<String> = row.get(4)?;
             let raw: Option<String> = row.get(5)?;
             if kind.as_deref() != Some("semanticReference")
-                || record.as_deref() != Some("occurrence")
-                || fact.derived_from.record_kind != sem::RecordKind::Occurrence
+                || record
+                    .and_then(|kind| serde_json::from_value(kind.into()).ok())
+                    .is_none_or(|kind: sem::RecordKind| kind != fact.derived_from.record_kind)
+                || !fact.proof_form()
                 || digest.as_deref() != Some(fact.derived_from.fact_digest.as_str())
                 || raw.as_deref() != Some(fact.derived_from.provenance_id.as_str())
             {

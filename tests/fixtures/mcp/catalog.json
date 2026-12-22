@@ -740,7 +740,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 77
+                  "const": 78
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -5404,7 +5404,10 @@
                   "$ref": "#/$defs/Text"
                 },
                 "recordKind": {
-                  "const": "occurrence"
+                  "enum": [
+                    "occurrence",
+                    "generatedUse"
+                  ]
                 }
               },
               "required": [
@@ -8370,7 +8373,10 @@
                   "$ref": "#/$defs/Text"
                 },
                 "recordKind": {
-                  "const": "occurrence"
+                  "enum": [
+                    "occurrence",
+                    "generatedUse"
+                  ]
                 }
               },
               "required": [
@@ -11753,7 +11759,10 @@
                   "$ref": "#/$defs/Text"
                 },
                 "recordKind": {
-                  "const": "occurrence"
+                  "enum": [
+                    "occurrence",
+                    "generatedUse"
+                  ]
                 }
               },
               "required": [
