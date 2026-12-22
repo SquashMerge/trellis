@@ -3,7 +3,7 @@
 - **Issue:** [#1690](https://github.com/SquashMerge/trellis/issues/1690)
 - **Owner ruling:** the design, accepted with the owner's rulings of 2026-12-16/17 on [#1728](https://github.com/SquashMerge/trellis/pull/1728). This is slice 5 of it: D1 to D5 for generated uses.
 - **Date:** 2026-12-22
-- **Ratification:** Ratified by the supervisor on 2026-12-22 under the owner's amendment-ratification delegation (2026-11-08); it implements slice 5 (D1 to D5 for generated uses) of the owner-approved #1690 design.
+- **Ratification:** Ratified by the supervisor on 2026-12-22 under the owner's amendment-ratification delegation (2026-11-08); it implements slice 5 (D1 to D5 for generated uses) of the owner-approved #1690 design; the null `calleeText` was ratified as a correction the same day.
 - **Amends:** [#1690 call lists](1690-producer-call-rows.md#call-lists)
 
 [Generated uses](../contract-v1/1690-generated-uses.md) are rows of the producer segments, in

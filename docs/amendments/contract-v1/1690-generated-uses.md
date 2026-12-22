@@ -3,7 +3,7 @@
 - **Issue:** [#1690](https://github.com/SquashMerge/trellis/issues/1690)
 - **Owner ruling:** extend the resident rust-analyzer driver to emit call-ness, expansion origin and triggers (owner, 2026-12-13, on [#1690](https://github.com/SquashMerge/trellis/issues/1690)); the design, accepted with the owner's rulings of 2026-12-16/17 on [#1728](https://github.com/SquashMerge/trellis/pull/1728). This is slice 5 of that design: C3, without C5.
 - **Date:** 2026-12-22
-- **Ratification:** Ratified by the supervisor on 2026-12-22 under the owner's amendment-ratification delegation (2026-11-08); it implements slice 5 (C3, without C5) of the owner-approved #1690 design.
+- **Ratification:** Ratified by the supervisor on 2026-12-22 under the owner's amendment-ratification delegation (2026-11-08); it implements slice 5 (C3, without C5) of the owner-approved #1690 design; the one symbol-less claim for a trigger whose uses can't be placed was ratified as a correction the same day.
 - **Amends:** [#1690 producer calls](1690-producer-calls.md#producer-calls), [#1684 admission and proof](1684-producer-references-in-native-gaps.md#admission-and-proof)
 
 [Producer calls](1690-producer-calls.md) covers uses written in the source. An expansion can
