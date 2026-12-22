@@ -1076,6 +1076,8 @@ pub(super) fn call_sites<'a>(bindings: impl IntoIterator<Item = &'a sem::CallBin
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct SiteCounts {
     calls: [u64; 2],
+    /// Producer calls (#1690), which are not measured calls.
+    producer_calls: u64,
     skips: [u64; 4],
 }
 
@@ -1086,8 +1088,15 @@ impl SiteCounts {
         for (total, part) in self
             .calls
             .iter_mut()
+            .chain([&mut self.producer_calls])
             .chain(&mut self.skips)
-            .zip(other.calls.iter().chain(&other.skips))
+            .zip(
+                other
+                    .calls
+                    .iter()
+                    .chain([&other.producer_calls])
+                    .chain(&other.skips),
+            )
         {
             *total = total
                 .checked_add(*part)
@@ -1107,6 +1116,7 @@ impl SiteCounts {
         if calls
             .max(bound)
             .max(unresolved)
+            .max(self.producer_calls)
             .max(self.skips.into_iter().max().unwrap_or(0))
             > MAX_SITE_COUNT
         {
@@ -1128,6 +1138,7 @@ impl SiteCounts {
             bound,
             unresolved,
             no_evidence,
+            producer_calls: self.producer_calls,
             opaque_skips: crate::model::GapOccurrences {
                 macro_invocation,
                 attribute_item,
@@ -1142,7 +1153,8 @@ impl SiteCounts {
 const MAX_SITE_COUNT: u64 = 9_007_199_254_740_991;
 
 /// The site counts summed over selected complete and partial tuples; `{path}` narrows them.
-const SITE_COUNTS: &str = "SELECT total(p.bound_calls),total(p.unresolved_calls),
+const SITE_COUNTS: &str =
+    "SELECT total(p.bound_calls),total(p.unresolved_calls),total(p.producer_calls),
     total(CASE WHEN c.state='partial' THEN COALESCE(rp.macro_invocation,rt.macro_invocation) END),
     total(CASE WHEN c.state='partial' THEN COALESCE(rp.attribute_item,rt.attribute_item) END),
     total(CASE WHEN c.state='partial' THEN COALESCE(rp.macro_definition,rt.macro_definition) END),
@@ -1158,7 +1170,7 @@ fn read_site_counts(
     sql: &str,
     values: impl rusqlite::Params,
 ) -> Result<SiteCounts> {
-    let row: [f64; 6] = db.prepare_cached(sql)?.query_row(values, |row| {
+    let row: [f64; 7] = db.prepare_cached(sql)?.query_row(values, |row| {
         Ok([
             row.get(0)?,
             row.get(1)?,
@@ -1166,15 +1178,17 @@ fn read_site_counts(
             row.get(3)?,
             row.get(4)?,
             row.get(5)?,
+            row.get(6)?,
         ])
     })?;
-    let mut counts = [0_u64; 6];
+    let mut counts = [0_u64; 7];
     for (count, total) in counts.iter_mut().zip(row) {
         *count = stored_total(total)?;
     }
     Ok(SiteCounts {
         calls: [counts[0], counts[1]],
-        skips: [counts[2], counts[3], counts[4], counts[5]],
+        producer_calls: counts[2],
+        skips: [counts[3], counts[4], counts[5], counts[6]],
     })
 }
 
@@ -3774,7 +3788,7 @@ mod site_tests {
     #[test]
     fn site_counts_sum_the_selected_tuples() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V59).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V61).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for (tuple, path, selected, state, bound, unresolved) in [
             (1, "a.rs", 1, "complete", 3, 1),
@@ -3796,7 +3810,11 @@ mod site_tests {
         }
         db.execute("INSERT INTO semantic_coverage_reasons(payload_id,tuple_id,macro_invocation,attribute_item,macro_definition,other,capped,omitted,captured_diagnostics) VALUES(2,NULL,4,1,0,0,0,0,0)", []).unwrap();
         db.execute("INSERT INTO semantic_coverage_reasons(payload_id,tuple_id,macro_invocation,attribute_item,macro_definition,other,capped,omitted,captured_diagnostics) VALUES(NULL,5,0,0,2,3,0,0,0)", []).unwrap();
-        let counts = |calls: [u64; 2], skips: [u64; 4]| SiteCounts { calls, skips };
+        let counts = |calls: [u64; 2], skips: [u64; 4]| SiteCounts {
+            calls,
+            producer_calls: 0,
+            skips,
+        };
         assert_eq!(
             language_site_counts(&db, "r", "p", "rust").unwrap(),
             counts([8, 3], [4, 1, 2, 3])
@@ -3836,6 +3854,7 @@ mod site_tests {
         let counts = SiteCounts {
             calls: [6, 1],
             skips: [7, 2, 1, 0],
+            producer_calls: 5,
         };
         assert_eq!(
             counts.summary(10).unwrap(),
@@ -3843,6 +3862,7 @@ mod site_tests {
                 bound: 6,
                 unresolved: 1,
                 no_evidence: 3,
+                producer_calls: 5,
                 opaque_skips: GapOccurrences {
                     macro_invocation: 7,
                     attribute_item: 2,
@@ -3854,7 +3874,7 @@ mod site_tests {
         assert_eq!(counts.summary(7).unwrap().no_evidence, 0);
         assert_eq!(
             serde_json::to_value(SiteCounts::default().summary(4).unwrap()).unwrap(),
-            json!({"bound":0,"unresolved":0,"noEvidence":4,"opaqueSkips":{"macroInvocation":0,
+            json!({"bound":0,"unresolved":0,"noEvidence":4,"producerCalls":0,"opaqueSkips":{"macroInvocation":0,
                 "attributeItem":0,"macroDefinition":0,"other":0}})
         );
         let error = counts.summary(6).unwrap_err();
@@ -3866,11 +3886,13 @@ mod site_tests {
         // Every combined count stays a wire `UInt`: the maximum plus zero passes, the maximum
         // plus one across two selections fails typed, for each count.
         const MAX: u64 = MAX_SITE_COUNT;
-        for index in 0..6 {
+        for index in 0..7 {
             let at = |value: u64| {
                 let mut counts = SiteCounts::default();
                 if index < 2 {
                     counts.calls[index] = value;
+                } else if index == 6 {
+                    counts.producer_calls = value;
                 } else {
                     counts.skips[index - 2] = value;
                 }
@@ -3890,6 +3912,7 @@ mod site_tests {
         let mut huge = SiteCounts::default();
         let unbounded = SiteCounts {
             calls: [u64::MAX, 0],
+            producer_calls: 0,
             skips: [0; 4],
         };
         assert!(huge.add(unbounded).unwrap_err().is::<SelectedIntegrity>());
@@ -3903,7 +3926,7 @@ mod site_tests {
         const MAX: i64 = 9_007_199_254_740_991;
         const ROWS: i64 = 1_025;
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V59).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V61).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for row in 1..=ROWS {
             let path = format!("f{row}.rs");
@@ -3959,6 +3982,7 @@ mod site_tests {
             document_site_counts(&db, "r", "p", "rust", "f1.rs").unwrap(),
             SiteCounts {
                 calls: [MAX as u64, 0],
+                producer_calls: 0,
                 skips: [MAX as u64, 0, 0, 0],
             }
         );
@@ -3979,7 +4003,7 @@ mod site_tests {
     #[test]
     fn measured_calls_sum_each_language_at_the_revision() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V59).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V61).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for (ordinal, (revision, language, path, vid, calls)) in [
             ("r", "rust", "a.rs", 1, 2),

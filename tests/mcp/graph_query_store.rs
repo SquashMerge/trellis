@@ -2422,16 +2422,28 @@ impl ReferenceCheckout {
     }
 
     pub(super) fn publish_repeated(with_native_call: bool, references: u16) -> Self {
-        Self::prepare(with_native_call, references, None)
+        Self::prepare(with_native_call, references, None, None)
+    }
+
+    /// #1690: the same checkout, imported from a resident rust-analyzer run whose expansion
+    /// sidecar says that the first `calls` of the `references` in-macro uses are calls, each
+    /// passed to the macro at the use site. The others have no annotation.
+    pub(super) fn publish_expanded(with_native_call: bool, references: u16, calls: u16) -> Self {
+        Self::prepare(with_native_call, references, None, Some(calls))
     }
 
     /// The same indexed bytes with no producer, a covered capture, or a capture
     /// with an independent uncovered region. Only the generated import knows origin.
     pub(super) fn coverage_case(publish: bool, mixed: bool) -> Self {
-        Self::prepare(true, 1, Some((publish, mixed)))
+        Self::prepare(true, 1, Some((publish, mixed)), None)
     }
 
-    fn prepare(with_native_call: bool, references: u16, coverage: Option<(bool, bool)>) -> Self {
+    fn prepare(
+        with_native_call: bool,
+        references: u16,
+        coverage: Option<(bool, bool)>,
+        calls: Option<u16>,
+    ) -> Self {
         use protobuf::Message;
         use std::{
             fs,
@@ -2599,11 +2611,26 @@ impl ReferenceCheckout {
             occurrences: vec![definition],
             ..Default::default()
         });
-        let dir = root.join(".trellis-semantic-batch");
+        const ID: &str = "16840000000000000000000000000000";
+        let dir = match calls {
+            // A run's batch is in its private run directory, which retention looks up.
+            Some(_) => trellis::producer::state::StateDir::open(&topology, &identity)
+                .unwrap()
+                .create_run_dir(ID)
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            None => root.join(".trellis-semantic-batch"),
+        };
         let cancel = Arc::new(AtomicBool::new(false));
-        let pin = match coverage {
-            Some((false, _)) => native,
-            Some((true, _)) => {
+        let imported = match (coverage, calls) {
+            (Some((publish, _)), _) => Some(publish),
+            (None, Some(_)) => Some(true),
+            (None, None) => None,
+        };
+        let pin = match imported {
+            Some(false) => native,
+            Some(true) => {
                 use trellis::{
                     producer::batch::{self, BatchSpec},
                     semantic_batch::{
@@ -2611,13 +2638,23 @@ impl ReferenceCheckout {
                         stage_batch,
                     },
                 };
-                const ID: &str = "16840000000000000000000000000000";
                 fs::create_dir_all(dir.join("out")).unwrap();
-                fs::write(
-                    dir.join(batch::ARTIFACT_PATH),
-                    capture.write_to_bytes().unwrap(),
-                )
-                .unwrap();
+                let origin = match calls {
+                    Some(_) => GenerationOrigin::TrellisRun,
+                    None => GenerationOrigin::OwnerPickup,
+                };
+                let input = StageInput::generated(root, origin, ID, &dir).unwrap();
+                if calls.is_some() {
+                    // A run's artifact names its private worktree and the reported version.
+                    let metadata = capture.metadata.as_mut().unwrap();
+                    metadata.project_root = input.project_roots[0].clone();
+                    metadata.tool_info.as_mut().unwrap().version =
+                        "1.99.1 (58cf8f9c 2026-10-13)".into();
+                }
+                let artifact = capture.write_to_bytes().unwrap();
+                fs::write(dir.join(batch::ARTIFACT_PATH), &artifact).unwrap();
+                let sidecar =
+                    calls.map(|calls| expansion_sidecar(root, &capture, &artifact, calls));
                 let pin = trellis::scip_admission::pinned_producer_by_id("rust-analyzer").unwrap();
                 let written = store
                     .with_native_reader(native, |reader| {
@@ -2628,17 +2665,23 @@ impl ReferenceCheckout {
                                 languages: &["rust"],
                                 workspace: root,
                                 dir: &dir,
-                                generation: batch::pickup_generation(ID),
+                                generation: match calls {
+                                    Some(_) => run_generation(ID),
+                                    None => batch::pickup_generation(ID),
+                                },
                                 snapshot: false,
                                 delta: None,
                                 nested: None,
-                                expansions: None,
+                                expansions: sidecar.as_ref().map(|sidecar| batch::Expansions {
+                                    root: Some(sidecar),
+                                    budget: trellis::expansions::Budget::of(
+                                        &BatchLimits::PRODUCTION,
+                                    ),
+                                }),
                             },
                         )
                     })
                     .unwrap();
-                let input =
-                    StageInput::generated(root, GenerationOrigin::OwnerPickup, ID, &dir).unwrap();
                 let mut admitted = stage_batch(
                     &store,
                     &input,
@@ -2698,7 +2741,7 @@ impl ReferenceCheckout {
         let caller = id(SOURCE, "caller");
         let target = id(ENDPOINT, "target");
         let entry = id(SOURCE, "entry");
-        if dir.exists() {
+        if calls.is_none() && dir.exists() {
             fs::remove_dir_all(dir).unwrap();
         }
         Self {
@@ -2710,6 +2753,96 @@ impl ReferenceCheckout {
             entry,
         }
     }
+}
+
+/// The generation a trusted rust-analyzer run records.
+fn run_generation(id: &str) -> trellis::batch_descriptor::Generation {
+    use trellis::producer::{
+        ProducerName, TrustProfile, batch,
+        detect::{Resolution, Verification},
+        profiles::{self, Target},
+    };
+    let row = profiles::row(
+        Target::Real(ProducerName::RustAnalyzer),
+        TrustProfile::Trusted,
+    )
+    .unwrap();
+    let resolution = Resolution {
+        launcher: "/stub".into(),
+        verification: Verification {
+            method: "testStub",
+            observed: String::new(),
+        },
+        node: None,
+        java: None,
+        java_home: None,
+        build_tool: None,
+        rustup: None,
+        python3: None,
+        site_packages: None,
+    };
+    batch::run_generation(
+        &profiles::run_generation(&row, &resolution),
+        trellis::semantic_batch::descriptor::GenerationOrigin::TrellisRun,
+        id,
+    )
+}
+
+/// The sidecar of a [`ReferenceCheckout`] capture: the first `calls` uses of `target` inside
+/// `passthrough!(…)` are calls whose tokens the caller wrote.
+fn expansion_sidecar(
+    root: &Path,
+    capture: &scip::types::Index,
+    artifact: &[u8],
+    calls: u16,
+) -> trellis::expansions::ValidatedSidecar {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    struct Texts<'a>(&'a Path);
+    impl trellis::expansions::Documents for Texts<'_> {
+        fn hash(&mut self, path: &str) -> Result<Option<String>> {
+            Ok(Some(hex::encode(Sha256::digest(self.text(path)?))))
+        }
+        fn text(&mut self, path: &str) -> Result<Vec<u8>> {
+            Ok(std::fs::read(self.0.join(path))?)
+        }
+    }
+
+    let mut texts = Texts(root);
+    let documents: Vec<_> = capture
+        .documents
+        .iter()
+        .map(|document| {
+            let (mut triggers, mut uses) = (Vec::new(), Vec::new());
+            for (index, row) in document.occurrences.iter().enumerate() {
+                // `    passthrough!(target());`: the use is at 17..23 of the invocation 4..26.
+                if row.range.get(1..) == Some(&[17, 23][..])
+                    && row.symbol.ends_with(" target().")
+                    && uses.len() < usize::from(calls)
+                {
+                    let line = row.range[0];
+                    uses.push(json!({"occurrence":index,"range":[line,17,23],"call":true,
+                        "origin":"source","trigger":triggers.len()}));
+                    triggers.push(json!({"kind":"fnLike","range":[line,4,26],
+                        "macro":"passthrough!","annotated":null,"expansion":"complete",
+                        "descended":1,"uses":1,"generated":0,"members":0,"unresolvedLocal":0,
+                        "unrepresentedCalls":0}));
+                }
+            }
+            let path = &document.relative_path;
+            json!({"path":path,"status":"complete","triggers":triggers,"uses":uses,
+                "generated":[],"members":[],
+                "sha256":trellis::expansions::Documents::hash(&mut texts, path).unwrap()})
+        })
+        .collect();
+    trellis::expansions::validate_driver(
+        artifact,
+        serde_json::to_vec(&json!({"v":1,"documents":documents})).unwrap(),
+        &mut texts,
+        &mut trellis::expansions::Budget::of(&trellis::semantic_batch::BatchLimits::PRODUCTION),
+    )
+    .unwrap_or_else(|failure| panic!("the fixture sidecar validates: {failure}"))
 }
 
 pub(super) struct ReferenceFanout {

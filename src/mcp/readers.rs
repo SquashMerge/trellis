@@ -380,7 +380,21 @@ fn bounded_references(
     }
 }
 
-/// #1690: an offset past the whole stream, native calls and producer references.
+/// #1690: the places a callers answer lists as gap candidates that spell its name, for the
+/// producer read to say which of them are its producer calls.
+pub(super) fn gap_candidates(
+    unmeasured: &crate::store::unmeasured::Unmeasured,
+) -> Vec<(String, u64)> {
+    unmeasured
+        .textual
+        .iter()
+        .flat_map(|textual| &textual.candidates)
+        .filter(|candidate| candidate.cause == "name")
+        .map(|candidate| (candidate.path.clone(), candidate.line))
+        .collect()
+}
+
+/// #1690: an offset past the whole stream, native calls and producer rows.
 fn past_stream(
     offset: usize,
     end: Option<usize>,
@@ -632,6 +646,7 @@ pub(super) fn incoming_read<'a>(
         };
         let (window, end) =
             reference_window(producer_only, offset, limit, found.end, found.calls.len());
+        let candidates = gap_candidates(&found.unmeasured);
         let references = match response.mcp_producer_references(
             found.selected.selected.pin,
             producer,
@@ -639,6 +654,7 @@ pub(super) fn incoming_read<'a>(
             &[&found.selected.selected.declaration],
             &McpReferenceScope {
                 window,
+                candidates: &candidates,
                 ..Default::default()
             },
             &mut check,

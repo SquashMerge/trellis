@@ -695,6 +695,9 @@
             "page": {
               "type": "object"
             },
+            "producerCalls": {
+              "type": "object"
+            },
             "referenceCoverage": {
               "type": "object"
             },
@@ -897,6 +900,9 @@
             "pointsElsewhereOmitted": {
               "type": "number"
             },
+            "producerCalls": {
+              "type": "object"
+            },
             "referenceCoverage": {
               "type": "object"
             },
@@ -1089,6 +1095,9 @@
             },
             "lookupKey": {
               "type": "string"
+            },
+            "producerCalls": {
+              "type": "object"
             },
             "producerHandoff": {
               "type": "object"

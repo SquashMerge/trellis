@@ -89,9 +89,9 @@ pub(super) fn document_flags(
             // Each arm of `proof_identities` by its own source index: SQLite cannot push the
             // source join into the compound view and scanned every staged proof per document.
             "SELECT (SELECT COUNT(*) FROM sources s JOIN claims c ON c.source_ord=s.ord \
-             WHERE s.language=?1 AND s.path=?2 AND c.record_kind<>'symbolInformation') + \
+             WHERE s.language=?1 AND s.path=?2 AND c.record_kind NOT IN ('symbolInformation','useExtension')) + \
              (SELECT COUNT(*) FROM sources s JOIN witness_proofs w ON w.source_ord=s.ord \
-             WHERE s.language=?1 AND s.path=?2 AND w.record_kind<>'symbolInformation')",
+             WHERE s.language=?1 AND s.path=?2 AND w.record_kind NOT IN ('symbolInformation','useExtension'))",
         )?
         .query_row(params![doc.language, doc.path], |r| r.get(0))?;
     let mut flags = DocFlags {

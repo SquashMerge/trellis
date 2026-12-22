@@ -22,6 +22,8 @@
 
    *Amended by [#1684: separate producer references in residual gaps](../../amendments/0019-rust-expression-macro-measurement/1684-producer-references-in-native-gaps.md).*
 
+   *Amended by [#1690: producer calls in residual gaps](../../amendments/0019-rust-expression-macro-measurement/1690-expansion-evidence.md).*
+
 ## Consequences
 
 - The native producer version is `native-v12` and the index schema is 32 (new `native_version_macro_expansions` rows). Older indexes are recreated, not migrated.

@@ -3591,6 +3591,8 @@ fn pages_are_textual_only_when_they_cover_the_relation() {
                 references: &crate::store::mcp_read::McpReferenceRelation {
                     groups: Vec::new(),
                     totals: Vec::new(),
+                    call_totals: Vec::new(),
+                    candidate_calls: Default::default(),
                     offset: 0,
                     unmeasured: Default::default(),
                 },
@@ -3957,6 +3959,7 @@ fn the_textual_summary_is_bounded() {
             offset,
             graph: None,
             producer_only: false,
+            producer_calls: max,
             pinned,
             omitted_unproven: max,
         };

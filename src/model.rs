@@ -532,6 +532,10 @@ pub struct SiteSummary {
     pub unresolved: u64,
     /// Calls with no selected binding.
     pub no_evidence: u64,
+    /// Producer calls in native gaps (#1690). They are not measured calls, so `bound`,
+    /// `unresolved` and `noEvidence` leave them out.
+    #[serde(default)]
+    pub producer_calls: u64,
     /// Unsupported producer occurrences under a skipped native construct, by gap kind.
     pub opaque_skips: GapOccurrences,
 }
