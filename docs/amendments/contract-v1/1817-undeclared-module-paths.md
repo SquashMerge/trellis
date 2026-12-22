@@ -22,3 +22,7 @@ of its definitions joins a measured declaration, so a module that a macro writes
 This does not bind the use: which file the other path names is not resolved here. It also
 says nothing about uses written inside a file that several modules load, which rust-analyzer
 resolves for one of those modules only ([#1819](https://github.com/SquashMerge/trellis/issues/1819)).
+
+Known limit: until [#1819](https://github.com/SquashMerge/trellis/issues/1819) is settled, a call
+written in such a file counts as proof for the one module rust-analyzer resolved it for, so the
+incoming calls of a function it reaches from another module can be `complete` without that call.
