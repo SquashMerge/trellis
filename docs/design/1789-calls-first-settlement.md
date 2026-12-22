@@ -165,8 +165,22 @@ then classifies each call by **what it resolves to, not by how it is written**:
 A `mod name;` inside a function body, or written by a macro, isn't in that inventory for certain, so
 the file it loads counts as unknown. **If a load's destination isn't known,** any file of that workspace could be
 loaded again, so the whole workspace gets no credit. A load that is known to go to `OUT_DIR` or outside the
-checkout doesn't have that effect. Trellis adds up the counts from every credited workspace. A workspace
-that failed or is missing is named in the answer's coverage, never dropped in silence.
+checkout doesn't have that effect. Trellis adds up the counts from every credited workspace.
+
+**A count of 1 proves one load only when every workspace's inventory is present.** The required list is every Cargo
+workspace and standalone package whose manifest is in the captured revision. If one failed, is missing, or was withheld
+for an unknown load, it could load any file again and call any function. So **nothing in the checkout gets credit**, unless
+that workspace is proved disjoint from the file and the target in question. The proof needs all of these:
+
+- no manifest path, on either side, leads from one to the other: members, targets, `path` dependencies and `[patch]`;
+- its captured sources write no `path` attribute and no `include!`;
+- every macro they invoke is the compiler's own or is defined in those sources, since any other macro could write
+  such a load.
+
+Naming the workspace in the answer's coverage isn't a substitute. Here `drivers/pyrefly` and
+`drivers/rust-analyzer` use other packages' macros, so neither can be proved disjoint. They must load, with their
+`vendor/` tree prepared, or be ignored. The estimates in section 1 credit files without this rule, so they are too high until
+the prototype has run both.
 
 **Any count but 1 means no credit:** the file's gaps stay open, its call sites stay unproven, and a
 function declared in it can't be `complete`. So two definitions never share one position key.
@@ -255,7 +269,8 @@ credit and an instance count of 1.
 
 **Trait dispatch blocks by name.** Keeping the whole gap open would leave 4,802 more gaps open and give 0
 answers, because `format!`, `assert_eq!` and `json!` all make trait calls. Instead, a `dispatch` name N in a gap
-blocks X only when X is itself **a trait's method or a method in a trait `impl`, named N**. This is sound:
+blocks X named N, unless X is **proved to be a free function or an inherent method**. A declaration whose kind isn't
+proved is blocked. This is sound:
 
 - A call to a trait's method N runs either the trait's default body or the method N of some `impl`. Rust gives
   an `impl` no way to use another name.
@@ -310,8 +325,8 @@ completeness.builds: {analysis:"rust-analyzer 0.0.346", toolchain:"1.99.1",
 features and dependencies, or a proof that a Cargo target matches it. A context without either isn't
 promoted. The 39,825 calls are a sample from one repository, not a proof that the two agree.
 
-`drivers/pyrefly` and `drivers/rust-analyzer` need a `vendor/` tree that isn't in the checkout, so they
-get no credit.
+`drivers/pyrefly` and `drivers/rust-analyzer` need a `vendor/` tree that isn't in the checkout. Without it they
+get no credit, and they hold back the rest ([section 2](#source-loaded-more-than-once)).
 
 ## 5. Freshness
 
@@ -331,6 +346,10 @@ a clean one gave the new value.
 3. It emits every document from that state, with nothing reused from a delta cache.
 4. **It checks what it read, not what is on disk now.** The driver reports the hash of every checkout file it loaded.
    Each must equal the captured source.
+5. **It checks what Cargo compiled.** The files that rust-analyzer loaded don't include everything a build script or proc
+   macro was built from. Cargo's dep-info lists those files for each unit. Every one that is inside the checkout must have
+   its captured hash, before the build starts and after the run ends, in a work tree that only Trellis writes. A unit
+   without dep-info, or a listed file that isn't captured, means no credit for the workspace.
 
 **The seal** is the source revision, the artifact, the driver's pin, and a fingerprint of the build inputs: manifests,
 lock file, Cargo configuration, toolchain, the paths the driver tracks (`build_inputs`), each
@@ -395,8 +414,9 @@ design raises nothing here. Both shapes stay in the adversarial fixture, where t
   string. A generated row on the derive doesn't prove which string it came from.
 - **`#[serde(with = "codec")]`** names no function. If the derive settles, its calls are recorded. If not, the gap
   stays open. This design relies on no limit for it.
-- **A call under another name** (`use X as Y`, or `let y = X; y()`) keeps X below `complete` unless its row is shown, as does such a `use` in a document
-  without credit.
+- **A call under another name** (`use X as Y`, or `let y = X; y()`) is a call to X like any other: its row settles it, and
+  without that row X stays below `complete`. A `use X as Y` in a document without credit also keeps X below it, because
+  the calls there aren't known.
 
 **Surfaces.** Standalone `trellis_incoming_calls` and Explore's `callers` change. Outgoing calls, call graphs
 and references don't, and #1793 still withholds Rust reference credit. Settled gaps leave the inventory before
@@ -413,7 +433,7 @@ and X active in the same analysis.
   function, so it never counts here. This says only that the site isn't a *direct* call to X. A value holding X
   is the `functionValues` limit. Parameters, fields, nested functions and inferred callables stay
   unproven.
-- **A trait's method.** The call is a `dispatch` call, and X is a free function or an inherent method. The
+- **A trait's method.** The call is a `dispatch` call, and X is proved to be a free function or an inherent method. The
   argument is [section 3](#3-the-settlement-rule)'s.
 
 SCIP's `local N` doesn't tell a variable from a parameter, so the driver marks each site with its kind. In the last
@@ -466,6 +486,10 @@ repository tooling and never ships.
 | `({ chosen })()`, and `let f: fn() = chosen; f()` | The first is recorded. The second is `functionValues` |
 | A macro that recurses 20 times, and one past each limit | Settled, and left open |
 | `mod` from a macro, and `OUT_DIR` | The gap stays open |
+| A second workspace loads the file, and its run fails | No credit, as with two loads. Never credit for one |
+| A `cfg` that removes a call before the expansion is walked | The gap stays open, though the tree looks clean |
+| A build script's source changes, and Cargo reuses or compiles other bytes | No credit |
+| A trait method's name, and a same-name function whose kind isn't proved | Blocked |
 | Each built-in derive | `rustc`'s calls match the driver's fixed names |
 
 ## 11. Slices
@@ -474,13 +498,18 @@ repository tooling and never ships.
 |---|---|---|---|
 | 0 | **#1813** and **#1690 slice 4** | — | Merged. Neither gives credit |
 | 1 | **The checker** and fixture (cleared, in progress) | — | It fails on every injected fault |
-| 2a | **A driver prototype,** unreleased (cleared, in progress) | — | Its real output gives at least 60% and 6 hard2 functions, with no unexplained missed call. Otherwise stop |
+| 2a | **A driver prototype,** unreleased (cleared, in progress) | — | It passes the gate below. Otherwise stop |
 | 2b | **The driver release** | 1, 2a, question 1 | Qualified on three targets |
 | 3 | **Read format 2** and pin the driver | 2b | Every import check has a failing test. No answer changes |
 | 4 | **Settlement,** exclusions, `builds`, rows from records | 0, 3, question 2 | Built, but **not switched on** |
 | 5 | **The two repository changes** | — | No document here holds every name |
 | 6 | **Generated rows** (#1690 slice 5) with `count` | 4 | The clap and serde calls are listed |
 | 7 | **Switch it on** | 4, 5, 6 | The checker passes on this exact product, standalone and Explore |
+
+**The prototype's gate.** Starting 2a needs nothing. *Accepting* its result needs slice 1's controls for the
+refusals it relies on. Its real output must then give at least 60% of functions and 6 of 8 hard2 functions, with no
+unexplained missed call. A load inventory, a `cfg` or a set of compiled bytes that can't be proved counts as a
+refusal in those figures, not as credit.
 
 **Benchmark after slice 7.** A run between 5 and 7 must be reported as intermediate. Also report how often
 answers were `complete` after the agent's own edits. The supervisor assigns the database schema and
@@ -494,7 +523,7 @@ All **proposed**. Each goes in its own file with the slice that builds it.
 with the builds listed; code that no build compiled stays a gap; `rustc` as a checker.
 
 **Each of these needs its own ratification:** replacing C5; counting rust-analyzer's analysis as a build;
-the two exclusions; the by-name trait rule; renamed calls blocking; `count`; and when a `literal` candidate clears.
+the two exclusions; the by-name trait rule; renamed calls blocking without a row; `count`; and when a `literal` candidate clears.
 
 ### 12.1 #1690's C5, for Rust incoming calls (slice 4)
 
@@ -510,7 +539,8 @@ the two exclusions; the by-name trait rule; renamed calls blocking; `count`; and
 | 8. The references are covered too | **Dropped** for calls, along with R1. References get no credit, and #1793 stands |
 
 > For a Rust `callee` gap and an incoming-calls answer, a gap is settled when all of these hold.
-> (a) Its document has the captured hash and exactly one instance, in a credited run whose seal matches.
+> (a) Its document has the captured hash and exactly one instance, in a credited run whose seal matches. Every required
+> workspace's load inventory is present, or that workspace is proved disjoint from the document and the target.
 > (b) The gap is active and holds no `cfg`.
 > (c) A trigger contains it, and every trigger that overlaps it, with everything those need, is complete with
 > `open: 0`.
@@ -520,8 +550,8 @@ the two exclusions; the by-name trait rule; renamed calls blocking; `count`; and
 > about a region that wasn't inventoried. Missing, capped, stale, rejected or ambiguous evidence leaves the gap
 > open. Other causes in the document stay. Outgoing calls, call graphs and references get no credit.
 >
-> A trait slot's declared name, called in a settled gap, keeps every trait method and trait `impl` method of that name below
-> `complete`, whether or not a row for that call exists. A dispatch call whose slot name is unknown leaves the gap open.
+> A trait slot's declared name, called in a settled gap, keeps every declaration of that name below `complete`,
+> unless it is proved to be a free function or an inherent method, and whether or not a row for that call exists. A dispatch call whose slot name is unknown leaves the gap open.
 
 ### 12.2 The driver's sidecar, format 2 (slices 2 and 3)
 
@@ -536,9 +566,10 @@ the two exclusions; the by-name trait rule; renamed calls blocking; `count`; and
 > In a credited document, a listed caller is not unproven for a declaration when its direct callee is
 > proved to be a closure or function pointer held in a variable of that document, and not an exact function item, and the
 > declaration isn't local; or when it
-> calls a trait's method and the declaration is a free function or an inherent method. This changes neither
-> `boundHere` nor any graph edge. A declaration that isn't active in the listed analysis, that is in a file with
-> more than one instance, or that is called under another name, is not `complete`.
+> calls a trait's method and the declaration is proved to be a free function or an inherent method. This changes neither
+> `boundHere` nor any graph edge. A declaration that isn't active in the listed analysis, or that is in a file with
+> more than one instance, is not `complete`. Nor is one with a call that has no shown row, whatever name the call uses,
+> or one that a document without credit imports under another name.
 
 ### 12.4 `builds` (slice 4)
 
