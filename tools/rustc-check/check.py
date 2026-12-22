@@ -3,6 +3,7 @@
 
 import argparse
 import collections
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,23 +15,30 @@ import sys
 import tempfile
 import time
 import tomllib
+import traceback
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare
 from compare import Broken, Place
 
+# What each fixture holds: cases, builds, and findings in its `known.txt`. Changing one takes a change here.
+INVENTORY = {"macros": (67, 9, 38), "contexts": (38, 24, 52)}
+FIXTURES = tuple(INVENTORY)
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-FIXTURES = ("macros", "contexts")
-# Crates of the fixtures that use unstable features; the probe allows them for these alone.
+# The one fixture crate that uses unstable features. The probe allows them in the process that compiles it.
 UNSTABLE = "app"
 DRIVER = "trellis-rust-analyzer-driver"
+PRODUCER = "rust-analyzer"
 PAGE = 2
 
 
-def run(argv, env, cwd, log):
+def run(argv, env, cwd, log, timeout=2400):
     with open(log, "ab") as out:
-        done = subprocess.run([str(a) for a in argv], env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=out)
+        try:
+            done = subprocess.run([str(a) for a in argv], env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=out, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise Broken(f"{argv[0]} {argv[1]} took more than {timeout}s") from None
         out.write(done.stdout)
     if done.returncode:
         tail = Path(log).read_text(errors="replace")[-3000:]
@@ -39,49 +47,77 @@ def run(argv, env, cwd, log):
 
 
 class Mcp:
-    """One MCP session with the built Trellis, on one of its tool sets."""
+    """One MCP session with the built Trellis, on one of its tool sets. Leaving it ends the process."""
 
-    def __init__(self, trellis, tools, env, workspace, log):
-        self.workspace, self.next = str(workspace), 0
-        self.process = subprocess.Popen([trellis, "mcp", "--tools", tools, "--workspace", self.workspace], env=env, cwd=workspace,
-                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(log, "ab"))
-        self.send("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                                 "clientInfo": {"name": "rustc-check", "version": "1"}})
-        self.write({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    def __init__(self, argv, env, workspace, log, patience=300):
+        self.next, self.patience, self.unread = 0, patience, b""
+        with open(log, "ab") as errors:
+            self.process = subprocess.Popen(argv, env=env, cwd=workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=errors)
+
+    def __enter__(self):
+        try:
+            self.send("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                     "clientInfo": {"name": "rustc-check", "version": "1"}}, time.monotonic() + self.patience)
+            self.write({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
+
+    def __exit__(self, *_):
+        try:
+            self.process.stdin.close()
+        except OSError:
+            pass
+        for stop in (lambda: None, self.process.terminate, self.process.kill):
+            stop()
+            try:
+                self.process.wait(15)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        self.process.stdout.close()
 
     def write(self, message):
-        self.process.stdin.write(json.dumps(message).encode() + b"\n")
-        self.process.stdin.flush()
+        try:
+            self.process.stdin.write(json.dumps(message).encode() + b"\n")
+            self.process.stdin.flush()
+        except OSError as problem:
+            raise Broken(f"the MCP session ended: {problem}") from None
 
-    def send(self, method, params):
+    def line(self, method, deadline):
+        while b"\n" not in self.unread:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([self.process.stdout], [], [], left)[0]:
+                raise Broken(f"no answer to {method}")
+            more = os.read(self.process.stdout.fileno(), 1 << 16)
+            if not more:
+                raise Broken(f"the MCP session ended during {method}")
+            self.unread += more
+        line, _, self.unread = self.unread.partition(b"\n")
+        return json.loads(line)
+
+    def send(self, method, params, deadline):
         self.next += 1
         self.write({"jsonrpc": "2.0", "id": self.next, "method": method, "params": params})
-        while True:
-            if not select.select([self.process.stdout], [], [], 120)[0]:
-                raise Broken(f"no answer to {method}")
-            line = self.process.stdout.readline()
-            if not line:
-                raise Broken(f"the MCP session ended during {method}")
-            message = json.loads(line)
-            if message.get("id") == self.next:
-                return message
+        while (message := self.line(method, deadline)).get("id") != self.next:
+            pass
+        return message
 
     def call(self, tool, **arguments):
-        for _ in range(120):
-            message = self.send("tools/call", {"name": tool, "arguments": {"schemaVersion": 1, **arguments}})
+        """The tool's answer. It asks again while the tool says to, until the session's patience ends."""
+        deadline = time.monotonic() + self.patience
+        while True:
+            message = self.send("tools/call", {"name": tool, "arguments": {"schemaVersion": 1, **arguments}}, deadline)
             if "error" in message:
                 raise Broken(f"{tool} {arguments}: {message['error']}")
             answer = message["result"].get("structuredContent") or json.loads(message["result"]["content"][0]["text"])
             if "error" not in answer:
                 return answer
-            if not answer["error"].get("retryable"):
+            if not answer["error"].get("retryable") or time.monotonic() > deadline:
                 raise Broken(f"{tool} {arguments}: {answer['error']}")
             time.sleep(1)
-        raise Broken(f"{tool} {arguments}: still {answer['error']['code']}")
-
-    def close(self):
-        self.process.stdin.close()
-        self.process.wait(30)
 
 
 def token(document, span, text, sources):
@@ -98,11 +134,19 @@ def reference(item):
     return Place(item["document"]["path"], item["range"]["start"], item["range"]["end"])
 
 
-class Asker:
-    """Reads both forms of an answer, every page at one pin."""
+# The causes that keep an answer below `textual` (#1795); any cause keeps it below `complete`.
+BLOCKING = {"unread", "include", "alias", "name", "bounds"}
+CAUSES = BLOCKING | {"literal", "unverifiedInclude", "included", "macroText"}
 
-    def __init__(self, mcp, explorer, basis, sources):
-        self.mcp, self.explorer, self.basis, self.sources = mcp, explorer, basis, sources
+
+class Asker:
+    """Reads both forms of an answer, every page at one pin, and checks each page's own numbers.
+
+    `producer` is the run the answers must come from: its `producerId` and `revisionId`.
+    """
+
+    def __init__(self, mcp, explorer, basis, sources, producer):
+        self.mcp, self.explorer, self.basis, self.sources, self.producer = mcp, explorer, basis, sources, producer
 
     def pinned(self, answer, documents):
         basis = answer.get("evidenceBasis") or answer.get("basis")
@@ -110,43 +154,67 @@ class Asker:
             raise Broken(f"an answer from {basis}, not from the checked {self.basis}")
         for doc in documents:
             path = doc["document"]["path"]
-            if doc["contentHash"] != compare.hashlib.sha256(self.sources[path]).hexdigest():
+            if path not in self.sources:
+                raise Broken(f"{path}: Trellis answered from a file the checkout doesn't have")
+            if doc["contentHash"] != hashlib.sha256(self.sources[path]).hexdigest():
                 raise Broken(f"{path}: Trellis answered from other bytes than rustc compiled")
 
+    def produced(self, data):
+        """The answer's semantic evidence comes from the checked run, and none of it is older."""
+        for basis in data["semanticBases"]:
+            here = {k: basis[k] for k in self.producer}
+            if here != self.producer:
+                raise Broken(f"evidence from {here}, not from the checked run's {self.producer}")
+        if data["semanticDocuments"]:
+            raise Broken(f"evidence from an older basis: {data['semanticDocuments']}")
+
     def declaration(self, case):
-        """The function a case asks about: its ID, and where its name is declared."""
-        path, _, inner = case["ask"].partition("::")
-        name = inner.split("::")[-1]
-        answer = self.mcp.call("trellis_find_symbols", query=name, limit=50)
-        self.pinned(answer, answer["data"]["documents"])
-        hits = [(s["symbolId"], Place(path, s["nameRange"]["start"], s["nameRange"]["end"]))
-                for s in answer["data"]["symbols"] if s["stableLookupKey"] == case["ask"]]
-        if "declared" in case:
-            place = compare.find(self.sources, path, [case["declared"], name], case["name"])
-            hits = [hit for hit in hits if hit[1] == place]
+        """The function a case asks about: its ID, and where its name is declared, as the sources say."""
+        asked = compare.declared(case, self.sources)
+        answer = self.mcp.call("trellis_find_symbols", query=case["ask"].split("::")[-1], limit=50)
+        documents = answer["data"]["documents"]
+        self.pinned(answer, documents)
+        hits = [s["symbolId"] for s in answer["data"]["symbols"] if s["stableLookupKey"] == case["ask"] and asked == Place(
+                documents[s["doc"]]["document"]["path"], s["nameRange"]["start"], s["nameRange"]["end"])]
         if len(hits) != 1:
-            raise Broken(f"{case['name']}: {len(hits)} functions are {case['ask']}")
-        return hits[0]
+            raise Broken(f"{case['name']}: Trellis has {len(hits)} functions {case['ask']} at {asked}")
+        return hits[0], asked
 
-    def row(self, path, row):
-        return {"place": token(path, row["calleeRange"], row["calleeText"], self.sources),
-                "binding": row["bindingMatch"]}
-
-    @staticmethod
-    def key(item):
-        return json.dumps([item["document"], item["range"], item["provenanceId"]], sort_keys=True)
-
-    @staticmethod
-    def keep(rows, key, row):
-        if key in rows:
-            raise Broken(f"one row on two pages: {row}")
-        rows[key] = row
+    def rows(self, symbol, documents, native, rows):
+        """Adds one page's caller rows, whose tags the page also counts."""
+        tags = collections.Counter()
+        for row in native:
+            path = documents[row["doc"]]["document"]["path"]
+            tags[row["bindingMatch"]] += 1
+            if row["callId"] in rows:
+                raise Broken(f"one row twice: {row}")
+            rows[row["callId"]] = {"place": token(path, row["calleeRange"], row["calleeText"], self.sources),
+                                   "binding": row["bindingMatch"]}
+        return tags
 
     @staticmethod
-    def following(offset, page):
+    def counted(symbol, tags, meta):
+        said = {tag: meta["bindingMatches"][tag] for tag in compare.BINDINGS}
+        said["pointsElsewhere"] -= meta.get("pointsElsewhereOmitted", 0)
+        if said != {tag: tags[tag] for tag in compare.BINDINGS}:
+            raise Broken(f"{symbol}: a page counts {said} and lists {dict(tags)}")
+
+    @staticmethod
+    def references(items, references):
+        for item in items:
+            key = json.dumps([item["document"], item["range"], item["provenanceId"]], sort_keys=True)
+            if key in references:
+                raise Broken(f"one reference twice: {item}")
+            references[key] = reference(item)
+
+    @staticmethod
+    def following(offset, page, size, more):
+        """The next page's offset. Pages must follow each other without a gap. `more`: what the page says."""
         after = page["nextOffset"]
-        if after is not None and after <= offset:
-            raise Broken("a page that makes no progress")
+        if page["offset"] != offset or after is not None and (after != offset + size or not size):
+            raise Broken(f"a page of {size} rows from {page['offset']} to {after}, asked for {offset}")
+        if more and after is None:
+            raise Broken("a last page that says there are more calls")
         return after
 
     def standalone(self, symbol):
@@ -154,48 +222,69 @@ class Asker:
         while offset is not None:
             answer = self.mcp.call("trellis_incoming_calls", symbolId=symbol, limit=PAGE, offset=offset,
                                    expectedBasis=self.basis)
-            data = answer["data"]
+            data, more = answer["data"], answer["data"]["completeness"]["truncated"]
+            if data["symbolId"] != symbol:
+                raise Broken(f"asked for {symbol}, answered for {data['symbolId']}")
             self.pinned(answer, data["documents"])
-            for row in data["callers"]:
-                path = data["documents"][row["doc"]]["document"]["path"]
-                self.keep(rows, row["callId"], self.row(path, row))
-            for item in data["references"]["items"]:
-                self.keep(references, self.key(item), reference(item))
-            offset = self.following(offset, data["page"])
-        return self.answer(symbol, rows, references, data["completeness"], data["references"]["total"])
-
-    def answer(self, symbol, rows, references, completeness, total):
-        """One answer from all its pages, whose own counts must agree with them."""
-        bound = sum(row["binding"] == "boundHere" for row in rows.values())
-        if completeness["truncated"] or completeness["boundSites"] != bound or total != len(references):
-            raise Broken(f"{symbol}: the answer counts {completeness['boundSites']} bound calls and {total} references, "
-                         f"but its pages hold {bound} and {len(references)}")
-        return {"status": completeness["status"], "limits": sorted(completeness["limits"]),
-                "unverified": completeness["unverifiedIncludes"],
-                "candidates": {c["path"] for c in completeness["gapCandidates"]},
-                "rows": sorted(rows.values(), key=str), "references": sorted(references.values())}
+            self.produced(data)
+            items = data["references"]["items"]
+            self.counted(symbol, self.rows(symbol, data["documents"], data["callers"], rows), data)
+            self.references(items, references)
+            offset = self.following(offset, data["page"], len(data["callers"]) + len(items), more)
+            if offset is not None and not more:
+                raise Broken(f"a page that says nothing follows, and goes on at {offset}")
+        return self.answer(symbol, rows, references, data, data["completeness"], data["references"]["total"])
 
     def explore(self, symbol):
         """The same relation as an Explore section."""
-        rows, references, offset, documents = {}, {}, 0, {}
+        rows, references, offset, more = {}, {}, 0, True
         while offset is not None:
             answer = self.explorer.call("trellis_explore", target=symbol, aspects=["callers"], detail="full", limit=PAGE,
-                                   offset=offset, expectedBasis=self.basis)
+                                        offset=offset, expectedBasis=self.basis)
             [section] = answer["data"]["sections"]
-            native = section["meta"]["native"]
+            native, tagged = section["meta"]["native"], section["rows"]
+            if odd := {t["type"] for t in tagged} - {"incoming_call", "references"}:
+                raise Broken(f"{symbol}: Explore lists rows of an unknown type, {sorted(odd)}")
             self.pinned(answer, native["documents"])
-            for tagged in section["rows"]:
-                row = tagged["row"]
-                if tagged["type"] == "incoming_call":
-                    path = native["documents"][row["doc"]]["document"]["path"]
-                    self.keep(rows, row["callId"], self.row(path, row))
-                elif tagged["type"] == "references":
-                    self.keep(references, self.key(row), reference(row))
-                else:
-                    raise Broken(f"{symbol}: Explore lists a row of an unknown type, {tagged['type']}")
-            offset = self.following(offset, section["page"])
-        total = section["page"]["total"] - len(rows)
-        return self.answer(symbol, rows, references, native["incoming"]["completeness"], total)
+            self.produced(native)
+            calls = [t["row"] for t in tagged if t["type"] == "incoming_call"]
+            if calls and not more:
+                raise Broken("calls after a page that says there are no more")
+            meta, completeness = native["incoming"], native["incoming"]["completeness"]
+            self.counted(symbol, self.rows(symbol, native["documents"], calls, rows), meta)
+            self.references([t["row"] for t in tagged if t["type"] == "references"], references)
+            # A section says whether calls follow; the references after them don't count.
+            more = completeness["truncated"]
+            offset = self.following(offset, section["page"], len(tagged), more)
+        return self.answer(symbol, rows, references, meta, completeness, section["page"]["total"] - len(rows))
+
+    @staticmethod
+    def answer(symbol, rows, references, meta, completeness, total):
+        """One answer from all its pages. The last page's own counts and status must agree with them."""
+        bound = sum(row["binding"] == "boundHere" for row in rows.values())
+        unproven, omitted = len(rows) - bound, meta.get("pointsElsewhereOmitted", 0)
+        causes = {c["cause"]: c["count"] for c in completeness["causes"]}
+        if (completeness["boundSites"], total) != (bound, len(references)):
+            raise Broken(f"{symbol}: the answer counts {completeness['boundSites']} bound calls and {total} references, "
+                         f"but its pages hold {bound} and {len(references)}")
+        if not unproven <= completeness["unprovenSites"] <= unproven + omitted:
+            raise Broken(f"{symbol}: the answer counts {completeness['unprovenSites']} unproven calls, lists {unproven} "
+                         f"and leaves out {omitted}")
+        if causes.keys() - CAUSES or sum(causes.values()) != completeness["gapDocuments"]:
+            raise Broken(f"{symbol}: {completeness['gapDocuments']} documents with gaps, and causes {causes}")
+        status = ("complete" if not completeness["unprovenSites"] and not completeness["gapDocuments"] else
+                  "partial" if BLOCKING & causes.keys() else "textual")
+        if completeness["status"] != status:
+            raise Broken(f"{symbol}: its own counts make it {status}, and it says {completeness['status']}")
+        # The sample names each document with such an include while it has room, which is three places.
+        includes = completeness["unverifiedIncludes"]
+        shown = sum(gap["cause"] == "unverifiedInclude" for gap in completeness["gaps"])
+        if includes < causes.get("unverifiedInclude", 0) or shown != includes and (shown > includes or len(completeness["gaps"]) < 3):
+            raise Broken(f"{symbol}: {includes} unverified includes, {shown} shown, and causes {causes}")
+        places = lambda kind: sorted((g["path"], g["line"], g["cause"]) for g in completeness[kind])
+        return {"status": status, "limits": sorted(completeness["limits"]), "gaps": places("gaps"),
+                "candidates": places("gapCandidates"), "rows": sorted(rows.values(), key=str),
+                "references": sorted(references.values())}
 
 
 def materialize(fixture, into):
@@ -209,15 +298,34 @@ def materialize(fixture, into):
         subprocess.run([*git, *argv], cwd=into, check=True, stdout=subprocess.DEVNULL)
 
 
-def compile_fixture(tools, workspace, work):
+def compile_with_probe(tools, cwd, work, called, *how):
     """Compile every target with the probe and return the ledgers."""
-    out = work / "ledgers"
+    out = work / called
     out.mkdir()
     env = {**tools["env"], "RUSTC_WORKSPACE_WRAPPER": str(tools["probe"]), "RUSTC_CHECK_OUT": str(out),
            "RUSTC_CHECK_UNSTABLE": UNSTABLE, "CARGO_TARGET_DIR": str(work / "target"),
            tools["library path"]: str(tools["sysroot"] / "lib")}
-    run(["cargo", "check", "--locked", "--workspace", "--all-targets"], env, workspace, work / "compile.log")
+    run(["cargo", "check", *how, "--workspace", "--all-targets"], env, cwd, work / "compile.log")
     return [compare.ledger(p.read_text().splitlines(), p.name) for p in sorted(out.iterdir())]
+
+
+def repair(broken, tools, workspace, work):
+    """The ledgers of a workspace that must not load, compiled in a copy that has what it lacks.
+
+    It must fail for want of that one crate and nothing else, so the copy shows what it would compile.
+    """
+    metadata = ["cargo", "metadata", "--offline", "--format-version=1"]
+    loads = subprocess.run(metadata, env=tools["env"], cwd=workspace / broken["workspace"], capture_output=True, text=True,
+                           timeout=120)
+    if loads.returncode == 0 or f"for dependency `{broken['lacks']}`" not in loads.stderr:
+        raise Broken(f"{broken['workspace']}: it must fail to load for want of {broken['lacks']}: {loads.stderr}")
+    copy = work / "repaired"
+    shutil.copytree(workspace, copy, ignore=shutil.ignore_patterns(".git", ".trellis"))
+    lacking = copy / broken["lacks"]
+    (lacking / "src").mkdir(parents=True)
+    (lacking / "Cargo.toml").write_text(f'[package]\nname = "{broken["lacks"]}"\nversion = "0.0.0"\nedition = "2024"\n')
+    (lacking / "src" / "lib.rs").write_text("")
+    return compile_with_probe(tools, copy / broken["workspace"], work, "repaired-ledgers", "--offline")
 
 
 CONFIG = """[auto.rust-analyzer]
@@ -246,82 +354,108 @@ def index(tools, env, workspace, work):
         run([trellis, "producer", "run", *producer, "--plan-sha256", plan["planSha256"]], env, workspace, log)
     finally:
         edited.write_bytes(text)
-    status = [trellis, "producer", "status", "--workspace", workspace]
     deadline = time.monotonic() + 600
     while time.monotonic() < deadline:
         time.sleep(2)
-        last = json.loads(run(status, env, workspace, log))["producers"]
-        last = next(p["lastRun"] for p in last if p["name"] == "rust-analyzer")
-        if last["origin"] == "manual" or last["finishedAt"] is None:
-            continue
-        record = json.loads(run([*status, "--run", last["runId"]], env, workspace, log))["run"]
-        if record["outcome"] != "imported" or not re.match(r"resident: (full|delta)", record["resident"] or ""):
-            raise Broken(f"the driver's run: {json.dumps(record, indent=1)}")
-        return
+        if latest := resident_run(tools, env, workspace, work):
+            return latest
     raise Broken("the driver's run never came")
+
+
+def resident_run(tools, env, workspace, work):
+    """The driver's last run, once it is imported for the sources Trellis has now; None before that."""
+    status = [tools["trellis"], "producer", "status", "--workspace", workspace]
+    now = json.loads(run(status, env, workspace, work / "trellis.log", 60))
+    last = next(p["lastRun"] for p in now["producers"] if p["name"] == "rust-analyzer")
+    if last["origin"] == "manual" or last["finishedAt"] is None:
+        return None
+    record = json.loads(run([*status, "--run", last["runId"]], env, workspace, work / "trellis.log", 60))["run"]
+    if record["outcome"] != "imported" or not re.match(r"resident: (full|delta)", record["resident"] or ""):
+        raise Broken(f"the driver's run: {json.dumps(record, indent=1)}")
+    if record["sourceRevision"] != now["head"]["sourceRevision"]:
+        return None
+    return {"runId": last["runId"], "sourceRevision": record["sourceRevision"]}
+
+
+def read_sources(ledgers, workspace, name):
+    """The bytes of every fixture source: those a build read, and every tracked file."""
+    tracked = subprocess.run(["git", "ls-files", "-z"], cwd=workspace, check=True, capture_output=True).stdout
+    paths = [workspace / p for p in filter(None, tracked.decode().split("\0"))]
+    paths += [Path(row["path"]) for led in ledgers for row in led["file"].values() if not compare.outside(name(row["path"]))]
+    sources = {}
+    for path in paths:
+        called, data = name(str(path)), path.read_bytes()
+        if sources.setdefault(called, data) != data:
+            raise Broken(f"two files are named {called}")
+    return sources
+
+
+def unchanged(before, after):
+    """Nothing moved while the answers were read. One without rows names no document, so it can't show this."""
+    if moved := [what for what in before if before[what] != after[what]]:
+        raise Broken(f"changed while the answers were read: {', '.join(moved)}")
 
 
 def check(fixture, tools, work):
     """The findings of one fixture."""
     started = time.monotonic()
-    workspace = work / "checkout"
+    workspace = (work / "checkout").resolve()
     workspace.mkdir(parents=True)
     materialize(fixture, workspace)
     (workspace / ".trellis").mkdir()
     (workspace / ".trellis" / "producers.toml").write_text(CONFIG)
     cases = tomllib.loads((HERE / "fixtures" / fixture / "cases.toml").read_text())
-    for broken in cases.get("broken", []):
-        loads = subprocess.run(["cargo", "metadata", "--offline", "--format-version=1"], env=tools["env"],
-                               cwd=workspace / broken, capture_output=True)
-        if loads.returncode == 0:
-            raise Broken(f"{broken}: Cargo loads the workspace that should fail")
-    ledgers = compile_fixture(tools, workspace, work)
-    compiled = time.monotonic()
-
-    real, output = str(workspace.resolve()) + "/", re.compile(r".*/target/debug/build/[^/]+/out/")
+    compare.inventory(cases, known(fixture), INVENTORY[fixture])
+    output = re.compile(r".*/target/debug/build/[^/]+/out/")
+    roots = f"{workspace}/", f"{work.resolve()}/repaired/"
 
     def name(path):
-        return output.sub("OUT_DIR/", path) if output.match(path) else path.removeprefix(real)
+        for root in roots:
+            path = path.removeprefix(root)
+        return output.sub("OUT_DIR/", path)
 
-    by_build = compare.builds(ledgers, cases["contexts"], name)
-    sources = {}
-    for led in ledgers:
-        for row in led["file"].values():
-            if os.path.isabs(row["path"]):
-                sources[name(row["path"])] = Path(row["path"]).read_bytes()
-    tracked = subprocess.run(["git", "ls-files", "-z"], cwd=workspace, check=True, capture_output=True).stdout
-    for path in filter(None, tracked.decode().split("\0")):
-        sources[path] = (workspace / path).read_bytes()
+    ledgers = compile_with_probe(tools, workspace, work, "ledgers", "--locked")
+    by_build = compare.builds(ledgers, cases["contexts"], name, tools["toolchain"])
+    sources = read_sources(ledgers, workspace, name)
     compare.check_sources(by_build, sources, name)
+    repaired = {}
+    if broken := cases.get("broken"):
+        repaired = compare.builds(repair(broken, tools, workspace, work), broken["contexts"], name, tools["toolchain"])
+        compare.check_sources(repaired, sources, name)
+    compiled = time.monotonic()
 
     home = work / "home"
     home.mkdir()
     # A `test-support` build takes the driver this names, also one its pin doesn't.
     env = {**tools["env"], "HOME": str(home), "TRELLIS_TEST_RA_DRIVER": str(tools["driver"])}
-    found, statuses, listed, places = collections.Counter(), collections.Counter(), 0, 0
+    found, statuses, proved, places = collections.Counter(), collections.Counter(), 0, 0
     try:
-        index(tools, env, workspace, work)
+        latest = index(tools, env, workspace, work)
         indexed = time.monotonic()
-        mcp, explore = (Mcp(tools["trellis"], which, env, workspace, work / "mcp.log") for which in ("all", "explore"))
-        basis = mcp.call("trellis_workspace_describe")["evidenceBasis"]
-        asker = Asker(mcp, explore, basis, sources)
-        for case in cases["case"]:
-            symbol, asked = asker.declaration(case)
-            want = compare.truth(case, asked, by_build, sources, name)
-            answer, explored = asker.standalone(symbol), asker.explore(symbol)
-            if explored != answer:
-                found[f"{case['name']}: Explore differs from trellis_incoming_calls"] += 1
-            statuses[answer["status"]] += 1
-            here = compare.listed(want, answer)
-            listed, places = listed + here[0], places + here[1]
-            for finding, n in compare.judge(want, answer, by_build, sources, name).items():
-                found[f"{case['name']}: {finding}"] += n
-        mcp.close()
-        explore.close()
+        session = lambda which: Mcp([tools["trellis"], "mcp", "--tools", which, "--workspace", str(workspace)], env, workspace,
+                                    work / "mcp.log")
+        with session("all") as mcp, session("explore") as explorer:
+            basis = mcp.call("trellis_workspace_describe")["evidenceBasis"]
+            asker = Asker(mcp, explorer, basis, sources, {"producerId": PRODUCER, "revisionId": latest["sourceRevision"]})
+            for case in cases["case"]:
+                symbol, asked = asker.declaration(case)
+                want = compare.truth(case, asked, by_build, sources, name, repaired)
+                answer, explored = asker.standalone(symbol), asker.explore(symbol)
+                if explored != answer:
+                    found[f"{case['name']}: Explore differs from trellis_incoming_calls"] += 1
+                statuses[answer["status"]] += 1
+                here = compare.listed(want, answer)
+                proved, places = proved + here[0], places + here[1]
+                for finding, n in compare.judge(want, answer, by_build, sources, name).items():
+                    found[f"{case['name']}: {finding}"] += n
+            after = mcp.call("trellis_workspace_describe")["evidenceBasis"]
+        unchanged({"index": basis, "producer run": latest, "sources": sources},
+                  {"index": after, "producer run": resident_run(tools, env, workspace, work),
+                   "sources": read_sources(ledgers, workspace, name)})
     finally:
         subprocess.run([tools["trellis"], "daemon", "stop"], env=env, cwd=workspace, capture_output=True, timeout=60)
     print(f"{fixture}: {len(cases['case'])} cases, {len(by_build)} builds; answers {dict(statuses)}; "
-          f"{listed} of {places} places with calls listed; compile {compiled - started:.0f}s, index and producer {indexed - compiled:.0f}s, "
+          f"{proved} of {places} places with calls listed; compile {compiled - started:.0f}s, index and producer {indexed - compiled:.0f}s, "
           f"read and compare {time.monotonic() - indexed:.0f}s")
     return found
 
@@ -344,15 +478,25 @@ def prepare(args, work):
     if not list((sysroot / "lib" / "rustlib").glob("manifest-rustc-dev-*")):
         raise Broken(f"the probe needs rustc's own crates: rustup component add --toolchain {version} "
                      "rustc-dev llvm-tools")
+    said = subprocess.run(["rustc", "-vV"], env=env, check=True, capture_output=True, text=True).stdout
+    cfg = subprocess.run(["rustc", "--print", "cfg"], env=env, check=True, capture_output=True, text=True).stdout
+    triple = re.search(r"^host: (.*)$", said, re.M)[1]
+    toolchain = {"triple": triple, "rustc": said.splitlines()[0].removeprefix("rustc "), "cfg": set(cfg.splitlines())}
     target = args.probe_target or work / "probe"
-    # The probe alone may use unstable features. It is never set for the code the probe compiles.
+    # Unstable features for the probe's own crate, by name.
     run(["cargo", "build", "--locked", "--manifest-path", HERE / "probe" / "Cargo.toml"],
-        {**env, "RUSTC_BOOTSTRAP": "1", "CARGO_TARGET_DIR": str(target)}, HERE, work / "probe.log")
+        {**env, "RUSTC_BOOTSTRAP": "rustc_check_probe", "CARGO_TARGET_DIR": str(target)}, HERE, work / "probe.log")
     beside = work / "bin"
     beside.mkdir()
     for source, called in ((args.trellis, "trellis"), (args.driver, DRIVER)):
         shutil.copy2(source, beside / called)
-    return {"env": env, "sysroot": sysroot, "probe": Path(target) / "debug" / "rustc-check-probe",
+    # What was checked. An override of the pin runs another driver, so its hash says which.
+    pin = json.loads(run([sys.executable, "-I", ROOT / "tools" / "resident-ra" / "build.py", "pinned", "--target", triple],
+                         env, ROOT, work / "pin.log", 60) or "{}")
+    hashes = {called: hashlib.sha256((beside / called).read_bytes()).hexdigest() for called in ("trellis", DRIVER)}
+    print(f"trellis {hashes['trellis']}\ndriver  {hashes[DRIVER]}, "
+          f"{'the pinned one' if hashes[DRIVER] == pin.get('sha256') else 'NOT the pinned one'}\nrustc   {toolchain['rustc']}, {triple}")
+    return {"env": env, "sysroot": sysroot, "probe": Path(target) / "debug" / "rustc-check-probe", "toolchain": toolchain,
             "library path": "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH",
             "trellis": beside / "trellis", "driver": beside / DRIVER}
 
@@ -380,7 +524,10 @@ def main():
                 print(f"  GONE  {finding}")
             failed |= bool(new or gone)
             print(f"  {sum(found.values())} findings, {sum((found & known(fixture)).values())} of them known")
-    except Broken as problem:
+    except Exception as problem:
+        # Exit code 1 says that the findings differ, so a crash must not end in it.
+        if not isinstance(problem, Broken):
+            traceback.print_exc()
         print(f"no result: {problem}", file=sys.stderr)
         return 2
     finally:

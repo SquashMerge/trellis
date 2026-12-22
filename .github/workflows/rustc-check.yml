@@ -33,7 +33,9 @@ jobs:
       - name: Install the pinned toolchain, its rust-analyzer and its compiler crates
         run: |
           rustup show active-toolchain
-          rustup component add rust-analyzer rust-src rustc-dev llvm-tools --toolchain 1.99.1
+          # The channel check.py reads too, so that a toolchain change checks the new one.
+          channel=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup component add rust-analyzer rust-src rustc-dev llvm-tools --toolchain "$channel"
       - uses: ./.github/actions/setup-mold
       # The pinned driver, or this pull request's own when it changes the driver's sources.
       - name: Fetch or build the driver

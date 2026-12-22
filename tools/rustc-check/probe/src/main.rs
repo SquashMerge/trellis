@@ -5,7 +5,7 @@
 //!
 //! - `context`, first: the build it is (package, target, role, features, cfg, triple).
 //! - `file`: a source file of this crate the compiler read, with the hash of what it read.
-//! - `def`: a function a call or a dispatch refers to, by where its name is defined.
+//! - `def`: a function of this crate, or one a call refers to, by where its name is defined.
 //! - `call`: one call expression of the compiled program. Two copies of one token are two rows.
 //! - `impl`: a trait method (`slot`) and a method here that implements it.
 //! - `trigger`: a macro invocation written in the source, and whether a `cfg` is in its reach.
@@ -16,7 +16,9 @@
 //! A call's `class` is what typeck resolved the callee to, never how it is spelled:
 //! `function` (one function), `slot` (a trait method; `to` holds the implementation when the
 //! compiler can name one), `constructor`, `value` (a function pointer, a closure or an `Fn` value)
-//! and `implicit` (an operator or a desugaring, which no name spells).
+//! and `implicit` (an operator, or a desugaring such as `for`, which no name spells).
+//! `Add::add(a, b)` is a `slot`, and `a + b` is `implicit` with the same target. What has no call
+//! expression at all isn't written: a `Deref` that autoderef runs, and a `Drop` at a scope's end.
 #![feature(rustc_private)]
 extern crate rustc_ast;
 extern crate rustc_driver;
@@ -605,6 +607,10 @@ fn run(tcx: TyCtxt<'_>, dir: PathBuf) -> PathBuf {
     }
     for id in tcx.hir_crate_items(()).definitions() {
         let id = id.to_def_id();
+        // Also one that nothing calls: its row shows that this build compiled it.
+        if matches!(tcx.def_kind(id), DefKind::Fn | DefKind::AssocFn) {
+            o.def(id);
+        }
         if tcx.def_kind(id) == DefKind::AssocFn
             && tcx.def_kind(tcx.parent(id)) == (DefKind::Impl { of_trait: true })
             && let Some(slot) = tcx.trait_item_of(id)
@@ -710,14 +716,15 @@ fn main() {
         args.remove(1);
     }
     args[0] = "rustc".into();
-    // Only the crates named may use unstable features. Build scripts never see the variable: some
-    // crates look for it and switch nightly code on.
+    // Only the crates named may use unstable features. The variable is set in this process alone, so
+    // build scripts never see it: some crates look for it and switch nightly code on. What runs
+    // inside this process while it compiles such a crate does see it: proc macros, and `env!`.
     let name = std::env::var("CARGO_CRATE_NAME").unwrap_or_default();
     if std::env::var("RUSTC_CHECK_UNSTABLE")
         .is_ok_and(|names| names.split(',').any(|one| one == name))
     {
         // SAFETY: nothing else runs yet.
-        unsafe { std::env::set_var("RUSTC_BOOTSTRAP", "1") };
+        unsafe { std::env::set_var("RUSTC_BOOTSTRAP", &name) };
     }
     rustc_driver::install_ice_hook(rustc_driver::DEFAULT_BUG_REPORT_URL, |_| ());
     rustc_driver::run_compiler(&args, &mut Probe(None));

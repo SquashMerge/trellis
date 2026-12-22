@@ -2,18 +2,20 @@
 
 Checks Trellis's "who calls X" answers for Rust against what `rustc` compiled (#1789). It is
 repository tooling: Trellis never runs it, and it proves nothing about a user's checkout. It
-says whether the rust-analyzer driver and Trellis's settlement of macro gaps can be trusted
-on the cases here.
+says what the rust-analyzer driver and Trellis get right today on the cases here. A pass means that nothing
+changed; it is not the gate for settling macro gaps (see [the last section](#before-settlement-can-switch-on)).
 
 ```
-rustup component add --toolchain 1.99.1 rustc-dev llvm-tools rust-analyzer
+rustup component add --toolchain "$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')" \
+  rustc-dev llvm-tools rust-analyzer
 cargo build --bin trellis
 python3 -I tools/rustc-check/check.py --trellis target/debug/trellis \
   --driver <the pinned trellis-rust-analyzer-driver>
 ```
 
 `python3 tools/resident-ra/build.py pinned --target <triple>` names the pinned driver's release.
-A `trellis` built with `--features test-support` also takes a driver the pin doesn't name.
+A `trellis` built with `--features test-support` also takes a driver the pin doesn't name. The run
+prints the SHA-256 of both binaries, and whether the driver is the pinned one.
 `--fixture` checks one fixture, `--probe-target DIR` keeps the probe's build, and `--keep` keeps the
 work directory. It exits 0 when the findings are exactly the known ones, 1 when they
 differ, and 2 when the run proves nothing.
@@ -25,28 +27,57 @@ For each workspace in `fixtures/`:
 1. It writes the workspace out as a Git checkout. The files here end in `.in`, so Trellis's own index,
    formatter and tests don't take them for code of this repository.
 2. It compiles every target with the **probe** (`probe/`), a `rustc` wrapper on the pinned toolchain that
-   records each call the compiler resolved, for each build. `RUSTC_BOOTSTRAP` is set to
-   build the probe, never for the code the probe compiles.
+   records each call the compiler resolved, for each build. Each build must be one that `cases.toml` lists:
+   its package, crate, root, type, features, `cfg`s, triple and compiler.
 3. It checks the probe's calls against `cases.toml`, which is **written by hand** from the
    sources. The two must agree exactly, so an error in either one shows.
 4. It indexes the checkout under a home of its own, has the resident driver run, and reads each case's
-   answer from `trellis_incoming_calls` and from Explore, every page at one pin.
+   answer from `trellis_incoming_calls` and from Explore, every page at one pin and from that run.
 5. It compares calls and rows in both directions, and compares the findings with
    `known.txt`.
 
 Calls are multisets keyed by the function, the build, and the exact place: the call's name token, or the
 macro invocation it came from. Nothing joins by line or by overlap.
 
+**Unstable features.** The probe needs `rustc`'s own crates, so its build allows unstable features for the
+crate `rustc_check_probe` alone. One fixture crate, `app`, uses unstable macro features. The wrapper allows
+them for it by setting `RUSTC_BOOTSTRAP=app` in the one process that compiles it. Code that runs inside that
+process sees the variable: `app`'s proc macros, and an `env!` in it. No other crate and no build script does.
+
+## What counts as a call
+
+| The compiler's record | Counted for a function | Counted for a trait's own declaration |
+|---|---|---|
+| `function`: a named function, also through an inferred `let f = chosen; f()`, a block, a closure's body or a constant | a call | |
+| `slot`, resolved: `u.step()`, `Add::add(a, b)`, `<Num as Add>::add(a, b)` | a call of that implementation | `resolved`: a row for it is neither required nor wrong |
+| `slot`, open: a generic type or `dyn` | `dispatch`: it could run each implementation | a call |
+| `implicit`: an operator, or a desugaring such as `for` | `implicit`, never a call | the same |
+| `value`: a function pointer or a closure; `constructor` | nothing | nothing |
+
+An `implicit` use must be in the case, so none goes by unseen. A `complete` answer may lack it under the
+limit `implicitCalls` that Trellis states, and that is still listed. A `Deref` that **autoderef** runs and a
+**`Drop`** at the end of a scope have no call expression at all. The probe doesn't write them and nothing here checks them;
+`implicit/autoderef` and `implicit/drop` only hold that no call is made up for them.
+
 ## Findings
+
+Only a `boundHere` row is a proven call. `pointsHere` names the function without proof, so it never
+makes up for one.
 
 | Finding | Meaning |
 |---|---|
 | `missing` | the compiled program calls the function there and the answer lists nothing |
 | `reference only` | only a producer reference is there, which isn't a claim that it's a call |
-| `unbound` | a call is listed there, and not as one of this function |
-| `1 of 2` | fewer rows than the program has calls there |
-| `extra` | more rows than calls |
-| `wrong in <builds>` | a row names this function, and those builds compile the place and don't call it there |
+| `unbound` | a call is listed there, without a target |
+| `unproven` | a call is listed there, and names this function without proof |
+| `points elsewhere` | a call is listed there, and names another function |
+| `1 of 2` | fewer proven rows than the program has calls there |
+| `extra` | more proven rows than calls |
+| `repeated` | more rows of any kind than calls |
+| `another name` | an unproven row whose callee isn't spelled as the function is |
+| `builds differ` | builds have different numbers of calls there. A row names no build, so no number of rows can be right for all of them |
+| `wrong in <builds>` | a proven row is there, and those builds compile the place and don't call the function; `wrong hint` for an unproven one |
+| `uncheckable` | a proven row is in code that no build compiled, so nothing supports the proof; `uncheckable hint` for an unproven one |
 | `false complete`, `false textual` | the status rules out something that is there |
 | `complete but for <limit>` | the same, excused by a limit the answer states; it is listed so that a promoted answer shows |
 | `textual, where it was complete` | an answer that was right and `complete` lost it |
@@ -55,20 +86,49 @@ macro invocation it came from. Nothing joins by line or by overlap.
 A finding doesn't depend on the answer's status: a lost call is a finding even when the answer
 says `partial`.
 
-`known.txt` lists what today's driver and Trellis get wrong. A finding that isn't listed fails the
-check, and so does a listed one that is gone: **a change that fixes a case removes its line**. A line
-is never added to make a check pass without saying why in the pull request.
+`textual` promises the places that spell the name. Such a place that no row proves must be told of by a
+listed caller at that very token, by its own file as a `literal` candidate on a line that spells the name, or, for
+generated code, by the `OUT_DIR` include that holds it. An include in another file excuses nothing.
 
-A failed build, an unfinished ledger, a build that is missing, unexpected or described the same as
-another, sources that changed, an unknown row type, or a case that expects nothing without saying
-why stops the run with exit code 2. Nothing is skipped.
+`known.txt` lists **what the check observes today**. A finding is not in itself a broken promise. Only
+`false complete` and `false textual` contradict a status. A reference that claims no call, an alias, a call left unbound and a
+gap that `partial` admits are honest answers with less in them, and some can stay so. A finding that isn't listed fails the
+check, and so does a listed one that is gone: **a change that fixes a case removes its line**. Each effect has a line of its
+own, so a change that only takes back a false `complete` removes that line and leaves the call's. A line
+is never added to make a check pass without saying why in the pull request.
+`INVENTORY` in `check.py` holds the number of cases, builds and known findings of each fixture, so a
+dropped case or an added line also shows there.
+
+## Every way the evidence can be wrong
+
+Each row is a list of controls in `WRONG`, in `test_compare.py` for the compiler's evidence and the
+comparison, and in `test_check.py` for the pages. Each control changes one thing in a run where nothing is
+wrong, and the check must then report the finding, or stop with exit code 2 ("stops"). Further tests change every
+field that the comparison and the reader read, and require that a wrong value of each shows.
+
+| Way | What is changed, and what shows it |
+|---|---|
+| **missing** | a row, or one of two (`missing`, `1 of 2`, `reference only`, `false complete`); a compiled or a hand-written call, a whole build's seal or rows, a field, a linked definition or file, a call's target or place (stops) |
+| **extra** | a row where nothing is called (`wrong in`), in code or a file that no build compiled (`uncheckable`), or of another name (`another name`); a compiled call, an unknown field or row type (stops) |
+| **duplicated** | a proven or an unproven row (`extra`, `repeated`); a file or definition ID, a ledger, a seal, a hand-written call, a build's identity (stops) |
+| **wrong target** | a row for another call (`wrong in`, `wrong hint in`); a compiled call's target, or a second function at the declaration (stops) |
+| **wrong build** | a row right in one build only (`wrong in`), one count for builds that differ (`builds differ`); a missing, repeated or unexpected build, or another package, crate, root, feature, `cfg`, triple or compiler (stops) |
+| **wrong role** | a test build as the library, another crate type (stops) |
+| **wrong class** | an unproven row for a proven one (`unproven`, `unbound`, `points elsewhere`); an operator, value or constructor taken for a call, or a trait's method for its implementation (stops) |
+| **wrong file** | other bytes than were compiled, none to compare, a file or place that isn't there or isn't one place (stops) |
+| **wrong page** | a row cut, repeated or jumped over, an early end, counts or a status that don't follow from the rows (stops) |
+| **wrong pin** | another index, other bytes, another producer or run, evidence carried over from an older one (stops) |
+| **wrong or absent disclosure** | a status that hides uncompiled code, a dispatch or an operator, a candidate or an include for another place (`false complete`, `false textual`); uncompiled code the case leaves out, compiled code it calls uncompiled (stops) |
+
+A failed build, or a command or a session that doesn't end, also stops the run. Nothing is skipped.
 
 ## Adding a case
 
 Add the code to a fixture and its answer to `cases.toml`; the fields are described at the top of
 `fixtures/contexts/cases.toml`. `fixtures/macros` is about what macros do with names,
 `fixtures/contexts` about one place that means different things: two builds, two modules, a trait and an
-inherent method. A new crate, target or feature set also needs a line under `[contexts]`.
+inherent method. A new crate, target or feature set also needs a line under `[contexts]`. Then change
+`INVENTORY`.
 
 ## Controls for the settlement slices
 
@@ -76,20 +136,35 @@ Two cases guard rules that #1789's design sets for counting a place as settled. 
 `partial`, so they pass, and they fail as soon as an answer is promoted wrongly:
 
 - `failed-workspace/*`: a build loads a file once, and a second workspace that has it too can't be loaded. The
-  one load that was seen must not make the second workspace's function `complete`.
+  one load that was seen must not make the second workspace's function `complete`. The workspace fails for want of one crate,
+  and the check requires that very failure. It then compiles a copy that has the crate, which shows that the file
+  is the second workspace's too and calls its function.
 - `stripped/*`: a `cfg` in a macro's argument, or one that a proc macro writes, takes a call out during
   expansion. The clean expanded code must not count as proof that nothing was lost.
 
-Still to add with the driver's new format, since nothing on the wire shows it today: the driver's own count
-of loads when an inventory is missing, as opposed to the answer built from it, and that the build scripts
-and proc macros a credited run used were compiled from the checkout's current bytes.
-
 ## Limits
 
-- It checks only its fixtures, not a real checkout: there, no hand-written answer would check the probe. A function pointer's calls are not attributed to a function, as in Trellis
-  (`functionValues`).
-- For a call through a trait, `rustc` names the trait's method. It counts as a call of an `impl`'s method
-  only when the compiler resolves it to that `impl`; otherwise the case lists it under `dispatch`.
-- A row doesn't say which build it is for, or which expansion it came from. When rows do, the
-  comparison must use them.
+- It checks only its fixtures, not a real checkout: there, no hand-written answer would check the probe.
+- The calls a function pointer makes are not attributed to a function, as in Trellis (`functionValues`).
+- A row doesn't say which build it is for, or which expansion it came from. Where builds differ, the check
+  can't say that rows are right, only that they can't be.
+- A producer reference is no call claim. The check uses it to name a finding, and doesn't check that the reference itself is right.
+- `unprovenSites` also counts callers that are left out as pointing elsewhere, and the answer doesn't say how
+  many of them are unproven. It is held between the least and the most it can be.
 - The probe uses the compiler's unstable interface, so a toolchain bump can need a change to it.
+
+## Before settlement can switch on
+
+A green run here compares today's rows with today's list. It can't serve as the gate for promoting an answer.
+That gate also needs these, which nothing on the wire shows yet:
+
+- **Identities.** Real rows of the driver's format 2, each with its exact build and normalized expansion. Target,
+  build and `count` checked in both directions. An advertised build that nothing matches, an inactive row
+  and an unstable seal are refused.
+- **Mutations of the real product paths:** a wrong build, a wrong or missing dependency or load edge, an
+  ambiguous instance, an origin that a `cfg` stripped, and a full graph, build script output or proc macro that is stale; and invalidation at a pin.
+- **Loads.** The driver's own count of loads when an inventory is missing, as opposed to the answer built from it.
+- **Freshness.** Build scripts and proc macros that a credited run used were compiled from the checkout's current bytes.
+- **Pages.** The real cut by response bytes, and what the last page then says of the whole relation.
+- **The pin.** A run at the selected source and producer pin, not only with a driver that an override names.
+- **The rust-analyzer-only profile** that an answer advertises, checked against compiler builds matched on their own (#1814).

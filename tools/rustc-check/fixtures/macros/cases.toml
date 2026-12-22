@@ -4,11 +4,13 @@
 [contexts]
 app = { root = "app/src/lib.rs" }
 app-test = { root = "app/src/lib.rs", test = true }
-app-build = { root = "app/build.rs" }
+app-build = { root = "app/build.rs", crate = "build_script_build", types = ["executable"] }
 macros = { root = "macros/src/lib.rs" }
 macros-test = { root = "macros/src/lib.rs", test = true }
-pm = { root = "pm/src/lib.rs" }
+pm = { root = "pm/src/lib.rs", types = ["procmacro"], repeats = 2 }
 pm-test = { root = "pm/src/lib.rs", test = true }
+included = { root = "included/src/lib.rs" }
+included-test = { root = "included/src/lib.rs", test = true }
 
 [[case]]
 name = "argument"
@@ -38,6 +40,7 @@ nothing = "`stringify!` makes text of its tokens"
 name = "argument/twice"
 why = "one token, copied to where it names the function and where it names a local one"
 ask = "app/src/lib.rs::t_twice"
+declared = "pub fn t_twice"
 calls = [["twice!(t_twice(1))", "t_twice"]]
 
 [[case]]
@@ -143,7 +146,7 @@ uncompiled = [["t_select(1)"]]
 name = "cfg/declares-too"
 why = "the token is kept, as the name of a module, and dropped as a call"
 ask = "app/src/lib.rs::t_decl_and_cfg"
-uncompiled = [{ file = "app/src/kept_and_cfg.rs", at = ["declares!(t_decl_and_cfg)"] }]
+uncompiled = [{ file = "app/src/kept_and_cfg.rs", at = ["declares!(t_decl_and_cfg)"], kept = true }]
 
 [[case]]
 name = "cfg/body"
@@ -154,7 +157,7 @@ uncompiled = [{ file = "app/src/kept_and_cfg.rs", at = ["crate::t_body_cfg(1)"] 
 name = "cfg/local-too"
 why = "the token is kept, as a variable, and dropped as a call"
 ask = "app/src/lib.rs::t_label_cfg"
-uncompiled = [{ file = "app/src/kept_and_cfg.rs", at = ["label_cfg!(t_label_cfg)"] }]
+uncompiled = [{ file = "app/src/kept_and_cfg.rs", at = ["label_cfg!(t_label_cfg)"], kept = true }]
 
 [[case]]
 name = "cfg/windows"
@@ -210,7 +213,6 @@ calls = [{ at = ["pm::rename!(x)"], limit = "procMacros" }]
 name = "proc/renames/spelled"
 ask = "app/src/lib.rs::x"
 nothing = "the proc macro emits another name at this token"
-dropped = [["pm::rename!(x)"]]
 
 [[case]]
 name = "proc/swaps"
@@ -221,7 +223,6 @@ calls = [["pm::swap!(t_swap_a t_swap_b)"]]
 name = "proc/swaps/spelled"
 ask = "app/src/lib.rs::t_swap_b"
 nothing = "the call at its token is to `t_swap_a`"
-dropped = [["pm::swap!(t_swap_a t_swap_b)"]]
 
 [[case]]
 name = "proc/quotes"
@@ -290,11 +291,13 @@ calls = [["t_pattern(n)", "t_pattern"]]
 [[case]]
 name = "same-name/module"
 ask = "app/src/lib.rs::other::t_shadow"
+declared = "pub mod other { pub fn t_shadow"
 calls = [["keep!(other::t_shadow(1))", "t_shadow"]]
 
 [[case]]
 name = "same-name/root"
 ask = "app/src/lib.rs::t_shadow"
+declared = "t_alias(x: i32) -> i32 { x }\npub fn t_shadow"
 nothing = "the only call by this name is to `other::t_shadow`"
 
 [[case]]
@@ -353,9 +356,33 @@ calls = [["crate::t_two_modules(1)", "t_two_modules"]]
 name = "two-modules/first"
 why = "one place in the source calls a function of each module that holds the file"
 ask = "app/src/lib.rs::twice_a::pick"
+declared = "pub mod twice_a { pub fn pick"
 calls = [{ file = "app/src/twice_a/shared.rs", at = ["same!(super::pick())", "pick"] }]
 
 [[case]]
 name = "two-modules/second"
 ask = "app/src/lib.rs::twice_b::pick"
+declared = "pub mod twice_b { pub fn pick"
 calls = [{ file = "app/src/twice_a/shared.rs", at = ["same!(super::pick())", "pick"] }]
+
+[[case]]
+name = "two-includes/left"
+why = "two modules include one file, and its one call is of a function of each"
+ask = "included/src/lib.rs::left::selected"
+declared = "pub mod left {\n    include!(\"piece.rs\");\n    pub fn selected"
+calls = [{ file = "included/src/piece.rs", at = ["selected()", "selected"] }]
+
+[[case]]
+name = "two-includes/right"
+ask = "included/src/lib.rs::right::selected"
+declared = "pub mod right {\n    include!(\"piece.rs\");\n    pub fn selected"
+calls = [{ file = "included/src/piece.rs", at = ["selected()", "selected"] }]
+
+[[case]]
+name = "two-includes/included"
+ask = "included/src/piece.rs::same"
+shares = ["`left::same` and `right::same`"]
+calls = [
+    { file = "included/src/lib.rs", at = ["left::same()", "same"] },
+    { file = "included/src/lib.rs", at = ["right::same()", "same"] },
+]

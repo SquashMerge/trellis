@@ -1,7 +1,9 @@
 # The answers for this fixture, written by hand from its sources.
 #
 # `contexts`: every build `cargo check --workspace --all-targets` makes. A missing one, or one
-# that isn't here, fails the check.
+# that isn't here, fails the check, and so does another identity: `package` (the root's first
+# directory), `crate` (the package), `types` (`rlib`, or `executable` for a `test` build),
+# `features` (none). `repeats`: Cargo compiles a proc macro once to check it and once to run it.
 #
 # Each `case` asks "who calls `ask`?" (a Trellis lookup key).
 # - `calls`: where the compiled program calls it. `[text]` is a call whose name is written nowhere,
@@ -9,23 +11,36 @@
 #   file, which is `ask`'s unless `file` names another. `n`: how many calls (1). `in`: the builds
 #   (every build that compiles the file). `limit`: the limit Trellis states for such a call, so
 #   that a `complete` answer may lack it. The missing call is still a finding.
-# - `dispatch`: calls through a trait whose target the compiler can't name, that could run it.
+# - `dispatch`: calls through a trait whose target the compiler can't name, that could run it. For
+#   a trait's own declaration these are `calls`: it is what they name.
+# - `resolved`: for a trait's own declaration, calls that the compiler resolves to one
+#   implementation. A row for one is neither required nor wrong.
+# - `implicit`: operators and desugarings that run it, or could. No name is there, so none is one of
+#   the `calls`; a `complete` answer may lack them under the limit `implicitCalls`. Autoderef and
+#   `Drop` have no expression, and a case about them expects `nothing`.
 # - `uncompiled`: places no build compiles that could call it. The answer can't be `complete`.
-# - `unloaded`: like `uncompiled`, for a file some build compiles and a workspace that can't be
-#   loaded (`broken`, below) could compile too.
+#   `kept`: the name's token is still there, for another use, and a macro with a `cfg` drops the call.
+# - `unloaded`: like `uncompiled`, for a file some build compiles and the workspace that can't be
+#   loaded (`broken`, below) compiles too, once it can.
 # - `dropped`: places that spell the name and never call it, and that no build keeps.
-# - `declared`: text that ends with the name's declaration, when `ask` names several functions.
+# - `declared`: text that ends with the name's declaration, when the file has several of that name.
 # - `shares`: other functions at the same place of the source. Its answer can't be `complete`
 #   unless it holds the calls of all of them.
 # - `nothing`: why no call is expected, for a case that expects none. The answer may list no call.
 # - `complete`: the answer is `complete` today and right, so it must stay so.
 # - `why`: what the case is for.
 
-# Workspaces Cargo must fail to load.
-broken = ["outer"]
+# A workspace Cargo must fail to load, because the crate it `lacks` isn't there. Nobody can say what
+# the workspace on disk compiles; in a copy that has the crate, these builds must be what it does.
+[broken]
+workspace = "outer"
+lacks = "absent"
+[broken.contexts]
+outer = { root = "outer/src/lib.rs" }
+outer-test = { root = "outer/src/lib.rs", test = true }
 
 [contexts]
-pm = { root = "pm/src/lib.rs" }
+pm = { root = "pm/src/lib.rs", types = ["procmacro"], repeats = 2 }
 pm-test = { root = "pm/src/lib.rs", test = true }
 scopes = { root = "scopes/src/lib.rs" }
 scopes-test = { root = "scopes/src/lib.rs", test = true }
@@ -33,7 +48,7 @@ shadow = { root = "shadow/src/lib.rs" }
 shadow-test = { root = "shadow/src/lib.rs", test = true }
 twice = { root = "twice/src/lib.rs" }
 twice-test = { root = "twice/src/lib.rs", test = true }
-twice-bin = { root = "twice/src/main.rs" }
+twice-bin = { root = "twice/src/main.rs", types = ["executable"] }
 twice-bin-test = { root = "twice/src/main.rs", test = true }
 modules = { root = "modules/src/lib.rs" }
 modules-test = { root = "modules/src/lib.rs", test = true }
@@ -47,6 +62,8 @@ stripped = { root = "stripped/src/lib.rs" }
 stripped-test = { root = "stripped/src/lib.rs", test = true }
 loaded = { root = "loaded/src/lib.rs" }
 loaded-test = { root = "loaded/src/lib.rs", test = true }
+relations = { root = "relations/src/lib.rs" }
+relations-test = { root = "relations/src/lib.rs", test = true }
 
 [[case]]
 name = "duplicate/other"
@@ -133,11 +150,13 @@ calls = [
 name = "external-slot"
 why = "a macro calls the standard library's `Display::fmt`, which can run this one"
 ask = "dispatch/src/lib.rs::Shown::fmt"
+declared = "impl Display for Shown {\n    fn fmt"
 dispatch = [["forward!(self.0, f)"]]
 
 [[case]]
 name = "external-slot/generic"
 ask = "dispatch/src/lib.rs::Through::fmt"
+declared = "impl<T: Display> Display for Through<T> {\n    fn fmt"
 dispatch = [["forward!(self.0, f)"]]
 
 [[case]]
@@ -163,6 +182,7 @@ dispatch = [["self.act()", "act"], ["a.act()", "act"]]
 [[case]]
 name = "same-name/only-trait"
 ask = "dispatch/src/lib.rs::Only::act"
+declared = "impl Act for Only {\n    fn act"
 calls = [["o.act()", "act"]]
 dispatch = [["self.act()", "act"], ["a.act()", "act"]]
 
@@ -213,16 +233,19 @@ calls = [{ at = ['"codec"'], limit = "procMacros", n = 2 }]
 name = "names/function"
 why = "a closure, a nested function, a parameter and a variable of the same name"
 ask = "names/src/lib.rs::target"
+declared = "in another.\npub fn target"
 calls = [["pub fn direct() -> i32 {\n    target()", "target"], { at = ["renamed()\n", "renamed"], limit = "reExports" }]
 
 [[case]]
 name = "names/nested"
 ask = "names/src/lib.rs::nested::target"
+declared = "pub fn nested() -> i32 {\n    fn target"
 calls = [["3\n    }\n    target()", "target"]]
 
 [[case]]
 name = "names/other-module"
 ask = "names/src/lib.rs::elsewhere::target"
+declared = "pub mod elsewhere {\n    pub fn target"
 calls = [["pub fn local() -> i32 {\n        target()", "target"]]
 
 [[case]]
@@ -247,4 +270,48 @@ calls = [{ file = "loaded/src/shared.rs", at = ["keep!(crate::picked())", "picke
 name = "failed-workspace/outer"
 why = "the failed workspace's own function: the one load that was seen says nothing about it"
 ask = "outer/src/lib.rs::picked"
-unloaded = [{ file = "loaded/src/shared.rs", at = ["keep!(crate::picked())"] }]
+unloaded = [{ file = "loaded/src/shared.rs", at = ["keep!(crate::picked())", "picked"] }]
+
+[[case]]
+name = "implicit/operator"
+why = "`a + b` runs `add` and names nothing; `Add::add(a, b)` is a call of it"
+ask = "relations/src/lib.rs::Num::add"
+calls = [["Add::add(Num(3)", "add"], ["<Num as Add>::add(", "add"]]
+dispatch = [["a.add(b)", "add"]]
+implicit = [["Num(1) + Num(2)"], ["a + b"]]
+
+[[case]]
+name = "implicit/autoderef"
+ask = "relations/src/lib.rs::Guard::deref"
+nothing = "autoderef runs it, and no expression calls it (`implicitCalls`)"
+
+[[case]]
+name = "implicit/drop"
+ask = "relations/src/lib.rs::Guard::drop"
+nothing = "the end of a scope runs it, and no expression calls it (`implicitCalls`)"
+
+[[case]]
+name = "relations/function"
+why = "through an inferred `let`, in a closure and in constants; a `fn` pointer's call is not one"
+ask = "relations/src/lib.rs::settled"
+calls = [
+    { at = ["f()\n", "f"], limit = "functionValues" },
+    ["settled() + 1", "settled"],
+    ["settled() + 2", "settled"],
+    ["settled() + 3", "settled"],
+]
+
+[[case]]
+name = "relations/trait"
+why = "the trait's own declaration: calls of the method that no type settles"
+ask = "relations/src/lib.rs::Step::step"
+declared = "pub trait Step {\n    fn step"
+calls = [["self.step()", "step"], ["t.step() + 20", "step"], ["t.step() + 30", "step"]]
+resolved = [["u.step()", "step"]]
+
+[[case]]
+name = "relations/implementation"
+ask = "relations/src/lib.rs::Up::step"
+declared = "impl Step for Up {\n    fn step"
+calls = [["u.step()", "step"]]
+dispatch = [["self.step()", "step"], ["t.step() + 20", "step"], ["t.step() + 30", "step"]]
