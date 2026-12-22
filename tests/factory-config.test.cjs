@@ -462,6 +462,7 @@ if [ "\${FAKE_VERIFY_FAIL_SEMANTIC:-0}" = 1 ] && [ "$1" = tools/semantic-contrac
         ["python3", "-m", "unittest", "discover", "-s", "tools/resident-ra", "-p", "test_*.py"],
         ["python3", "-m", "unittest", "discover", "-s", "tools/resident-pyrefly", "-p", "test_*.py"],
         ["python3", "-m", "unittest", "discover", "-s", "tools/resident-java", "-p", "test_*.py"],
+        ["python3", "-m", "unittest", "discover", "-s", "tools/rustc-check", "-p", "test_*.py"],
         ["node", "--test", "tests/factory-config.test.cjs"],
         ["node", "docs/semantic-evidence/check-policy.mjs", "--self-test"],
         ["node", "--check", "src/producer/drivers/scip-typescript-resident.cjs"],
@@ -642,7 +643,7 @@ test("no pull-request workflow runs the ratchet lane", () => {
     triggered.push(name);
     assert.ok(!lines.some((line) => /\bratchet\b/.test(line)), `${name} names the ratchet lane`);
   }
-  assert.deepEqual(triggered, ["pyrefly-driver.yml", "release-candidates.yml", "rust-analyzer-driver.yml", "rust.yml"]);
+  assert.deepEqual(triggered, ["pyrefly-driver.yml", "release-candidates.yml", "rust-analyzer-driver.yml", "rust.yml", "rustc-check.yml"]);
 });
 
 test("verify cancellation rechecks recorded identities after descending, without PID fallback", () => {

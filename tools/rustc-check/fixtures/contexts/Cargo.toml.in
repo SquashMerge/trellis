@@ -1,3 +1,4 @@
 [workspace]
-members = ["pm", "scopes", "shadow", "twice", "modules", "dispatch", "helpers", "names"]
+members = ["pm", "scopes", "shadow", "twice", "modules", "dispatch", "helpers", "names", "stripped", "loaded"]
+exclude = ["outer"]
 resolver = "2"

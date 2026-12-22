@@ -270,6 +270,11 @@ def check(fixture, tools, work):
     (workspace / ".trellis").mkdir()
     (workspace / ".trellis" / "producers.toml").write_text(CONFIG)
     cases = tomllib.loads((HERE / "fixtures" / fixture / "cases.toml").read_text())
+    for broken in cases.get("broken", []):
+        loads = subprocess.run(["cargo", "metadata", "--offline", "--format-version=1"], env=tools["env"],
+                               cwd=workspace / broken, capture_output=True)
+        if loads.returncode == 0:
+            raise Broken(f"{broken}: Cargo loads the workspace that should fail")
     ledgers = compile_fixture(tools, workspace, work)
     compiled = time.monotonic()
 

@@ -112,7 +112,7 @@ def call_place(led, call, name):
 def truth(case, asked, led_by_build, sources, name):
     """What the answer for one case must hold. `asked` is where the function's name is declared."""
     who = case["name"]
-    kinds = [k for k in ("calls", "dispatch", "uncompiled", "nothing") if case.get(k)]
+    kinds = [k for k in ("calls", "dispatch", "uncompiled", "unloaded", "nothing") if case.get(k)]
     if not kinds or ("nothing" in kinds and len(kinds) > 1):
         raise Broken(f"{who}: a case must expect something, or say why nothing")
     own = asked.file
@@ -163,15 +163,19 @@ def truth(case, asked, led_by_build, sources, name):
         if any(place.file in r for r in reads.values()) and not any(
                 f == place.file and place.start <= at < place.end for f, _, at in never):
             raise Broken(f"{who}: some build compiles all of {place}")
+    unloaded = [find(sources, *spec(e, own)[:2], who) for e in case.get("unloaded", [])]
+    if unloaded and any(own in r for r in reads.values()):
+        raise Broken(f"{who}: a build loads {own}, so the case can't be about a workspace that failed")
     dropped = [find(sources, *spec(e, own)[:2], who) for e in case.get("dropped", [])]
     word = sources[own][asked.start:asked.end].decode()
     for file, spelled, at in never:
-        covered = any(p.file == file and p.start <= at < p.end for p in uncompiled + dropped)
+        covered = any(p.file == file and p.start <= at < p.end for p in [*calls, *uncompiled, *dropped])
         if spelled == word and not covered:
             raise Broken(f"{who}: no build compiles {spelled} at {file}:{at}, and the case doesn't say so")
     spots = [Spot(p, dict(c), limits[p]) for p, c in sorted(calls.items())]
     spots += [Spot(p, {}, "dynamicDispatch") for p in sorted(dispatch)]
     spots += [Spot(p, {}, limits[p]) for p in uncompiled]
+    spots += [Spot(p, {}, None) for p in unloaded]
     return {"case": who, "word": word, "spots": spots, "complete": case.get("complete", False)}
 
 

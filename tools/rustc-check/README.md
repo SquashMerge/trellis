@@ -70,6 +70,20 @@ Add the code to a fixture and its answer to `cases.toml`; the fields are describ
 `fixtures/contexts` about one place that means different things: two builds, two modules, a trait and an
 inherent method. A new crate, target or feature set also needs a line under `[contexts]`.
 
+## Controls for the settlement slices
+
+Two cases guard rules that #1789's design sets for counting a place as settled. Today's answers for them are
+`partial`, so they pass, and they fail as soon as an answer is promoted wrongly:
+
+- `failed-workspace/*`: a build loads a file once, and a second workspace that has it too can't be loaded. The
+  one load that was seen must not make the second workspace's function `complete`.
+- `stripped/*`: a `cfg` in a macro's argument, or one that a proc macro writes, takes a call out during
+  expansion. The clean expanded code must not count as proof that nothing was lost.
+
+Still to add with the driver's new format, since nothing on the wire shows it today: the driver's own count
+of loads when an inventory is missing, as opposed to the answer built from it, and that the build scripts
+and proc macros a credited run used were compiled from the checkout's current bytes.
+
 ## Limits
 
 - It checks only its fixtures, not a real checkout: there, no hand-written answer would check the probe. A function pointer's calls are not attributed to a function, as in Trellis

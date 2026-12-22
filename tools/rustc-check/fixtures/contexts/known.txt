@@ -6,6 +6,7 @@
 block-callee: reference only: dispatch/src/lib.rs:33 `chosen`
 clap/command: reference only: helpers/src/lib.rs:15 `long_version`
 clap/expression: reference only: helpers/src/lib.rs:17 `default_port`
+failed-workspace/loaded: reference only: loaded/src/shared.rs:7 `picked`
 one-token-twice: reference only: scopes/src/lib.rs:22 `doubled`
 recursion: reference only: scopes/src/lib.rs:34 `deep`
 two-modules/left: reference only: modules/src/shared.rs:7 `selected`
@@ -18,7 +19,7 @@ duplicate/other: reference only: scopes/src/lib.rs:9 `run`
 two-modules/right: missing: modules/src/shared.rs:7 `selected`
 
 # `complete`, and wrong: the call through the second module of a file that two modules load is taken
-# for a call of another package.
+# for a call of another package (#1817).
 two-modules/shared: false complete: modules/src/lib.rs:5 `same`
 two-modules/shared: missing: modules/src/lib.rs:5 `same`
 

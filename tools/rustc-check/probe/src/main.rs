@@ -10,7 +10,7 @@
 //! - `impl`: a trait method (`slot`) and a method here that implements it.
 //! - `trigger`: a macro invocation written in the source, and whether a `cfg` is in its reach.
 //! - `unread`: names in the source that this build holds nowhere: inactive code (`inactive`),
-//!   a macro arm nothing expanded (`arm`), and tokens a macro with a `cfg` in reach dropped (`cfg`).
+//!   a macro arm nothing expanded (`arm`), and tokens a macro with a `cfg` in reach, or a proc macro, dropped (`cfg`).
 //! - `sealed`, last: the whole analysis passed. A file without it proves nothing.
 //!
 //! A call's `class` is what typeck resolved the callee to, never how it is spelled:
@@ -488,7 +488,8 @@ fn unread(o: &mut Out<'_>, idents: &Idents) {
                     .unwrap_or(true),
                 false => match store.load_macro_untracked(tcx, id) {
                     LoadedMacro::MacroDef { def, .. } => holds_cfg(&def.body.tokens),
-                    LoadedMacro::ProcMacro(_) => false,
+                    // It can write a `cfg`, or leave a token out, and nothing says which.
+                    LoadedMacro::ProcMacro(_) => true,
                 },
             });
         let entry = triggers.entry(root).or_default();

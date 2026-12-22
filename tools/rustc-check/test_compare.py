@@ -196,6 +196,17 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(Broken, "some build compiles"):
             world({**CASE, "uncompiled": [["gone!(chosen())"], ["dup!(run)"]]})
 
+    def test_a_load_that_failed_is_not_one_load(self):
+        led, _ = world()
+        outer = {"b.rs": b"fn chosen() {}", **SOURCES}
+        case = {"name": "outer", "ask": "b.rs::chosen", "unloaded": [{"file": "a.rs", "at": ["dup!(run)"]}],
+                "dropped": [{"file": "a.rs", "at": ["gone!(chosen())"]}]}
+        want = compare.truth(case, Place("b.rs", 3, 9), led, outer, str)
+        answer = {"status": "complete", "limits": [], "candidates": set(), "unverified": 0, "references": [], "rows": []}
+        self.assertEqual(list(compare.judge(want, answer, led, outer, str)), ["false complete: a.rs:3 `dup!(run)`"])
+        with self.assertRaisesRegex(Broken, "a build loads a.rs"):
+            compare.truth({**case, "ask": "a.rs::gone"}, OFF, led, outer, str)
+
     def test_two_functions_at_one_place(self):
         led = [compare.ledger(rows(t)) for t in (False, True)]
         led[0]["def"][3] = {**led[0]["def"][1], "id": 3, "path": "::again::chosen"}

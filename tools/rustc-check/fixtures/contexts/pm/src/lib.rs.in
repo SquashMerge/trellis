@@ -20,3 +20,9 @@ pub fn duplicate(input: TokenStream) -> TokenStream {
     }
     TokenTree::Group(Group::new(Delimiter::Parenthesis, sum)).into()
 }
+
+/// `gate!(f)` calls `f` in code a `cfg` it writes itself takes out: no token of `f` is left.
+#[proc_macro]
+pub fn gate(input: TokenStream) -> TokenStream {
+    format!("{{ #[cfg(windows)] {{ crate::{input}(); }} 0 }}").parse().unwrap()
+}

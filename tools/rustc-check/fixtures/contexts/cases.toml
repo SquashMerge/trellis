@@ -11,6 +11,8 @@
 #   that a `complete` answer may lack it. The missing call is still a finding.
 # - `dispatch`: calls through a trait whose target the compiler can't name, that could run it.
 # - `uncompiled`: places no build compiles that could call it. The answer can't be `complete`.
+# - `unloaded`: like `uncompiled`, for a file some build compiles and a workspace that can't be
+#   loaded (`broken`, below) could compile too.
 # - `dropped`: places that spell the name and never call it, and that no build keeps.
 # - `declared`: text that ends with the name's declaration, when `ask` names several functions.
 # - `shares`: other functions at the same place of the source. Its answer can't be `complete`
@@ -18,6 +20,9 @@
 # - `nothing`: why no call is expected, for a case that expects none. The answer may list no call.
 # - `complete`: the answer is `complete` today and right, so it must stay so.
 # - `why`: what the case is for.
+
+# Workspaces Cargo must fail to load.
+broken = ["outer"]
 
 [contexts]
 pm = { root = "pm/src/lib.rs" }
@@ -38,6 +43,10 @@ helpers = { root = "helpers/src/lib.rs" }
 helpers-test = { root = "helpers/src/lib.rs", test = true }
 names = { root = "names/src/lib.rs" }
 names-test = { root = "names/src/lib.rs", test = true }
+stripped = { root = "stripped/src/lib.rs" }
+stripped-test = { root = "stripped/src/lib.rs", test = true }
+loaded = { root = "loaded/src/lib.rs" }
+loaded-test = { root = "loaded/src/lib.rs", test = true }
 
 [[case]]
 name = "duplicate/other"
@@ -215,3 +224,27 @@ calls = [["3\n    }\n    target()", "target"]]
 name = "names/other-module"
 ask = "names/src/lib.rs::elsewhere::target"
 calls = [["pub fn local() -> i32 {\n        target()", "target"]]
+
+[[case]]
+name = "stripped/argument"
+why = "a `cfg` in the argument takes the call out before anything walks the expanded code"
+ask = "stripped/src/lib.rs::stripped_in_argument"
+uncompiled = [["stripped_in_argument();"]]
+
+[[case]]
+name = "stripped/by-macro"
+why = "the proc macro writes the `cfg` that takes out the call it makes"
+ask = "stripped/src/lib.rs::stripped_by_macro"
+uncompiled = [["pm::gate!(stripped_by_macro)"]]
+
+[[case]]
+name = "failed-workspace/loaded"
+why = "one build loads the file once, and a workspace that can't be loaded has it too"
+ask = "loaded/src/lib.rs::picked"
+calls = [{ file = "loaded/src/shared.rs", at = ["keep!(crate::picked())", "picked"] }]
+
+[[case]]
+name = "failed-workspace/outer"
+why = "the failed workspace's own function: the one load that was seen says nothing about it"
+ask = "outer/src/lib.rs::picked"
+unloaded = [{ file = "loaded/src/shared.rs", at = ["keep!(crate::picked())"] }]

@@ -27,6 +27,7 @@ calls = [{ at = ["super::t_named(2)", "t_named"], in = ["app-test"] }]
 name = "dropped"
 ask = "app/src/lib.rs::t_dropped"
 nothing = "two macros drop their tokens"
+dropped = [["pm::ignore!(t_dropped(1))"]]
 
 [[case]]
 name = "stringified"
@@ -209,6 +210,7 @@ calls = [{ at = ["pm::rename!(x)"], limit = "procMacros" }]
 name = "proc/renames/spelled"
 ask = "app/src/lib.rs::x"
 nothing = "the proc macro emits another name at this token"
+dropped = [["pm::rename!(x)"]]
 
 [[case]]
 name = "proc/swaps"
@@ -219,11 +221,13 @@ calls = [["pm::swap!(t_swap_a t_swap_b)"]]
 name = "proc/swaps/spelled"
 ask = "app/src/lib.rs::t_swap_b"
 nothing = "the call at its token is to `t_swap_a`"
+dropped = [["pm::swap!(t_swap_a t_swap_b)"]]
 
 [[case]]
 name = "proc/quotes"
 ask = "app/src/lib.rs::t_quoted"
 nothing = "the proc macro makes a string of its tokens"
+dropped = [["pm::quote_text!(t_quoted(1))"]]
 
 [[case]]
 name = "proc/attribute"
