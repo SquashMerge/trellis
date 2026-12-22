@@ -816,9 +816,9 @@ struct Scan {
     /// The range of each string literal kept as code (#1795: a name there is a `literal`),
     /// with its text's range when it is not raw: only that text has escapes to decode.
     kept: Vec<Kept>,
-    /// #1813: the string literals of helper attributes, blank in both copies: each holds only
-    /// the names it spells.
-    named: Vec<Kept>,
+    /// #1813: each identifier that a helper attribute's string spells, at its offset. The
+    /// string is blank in both copies: it holds these names and no other.
+    named: Vec<(usize, String)>,
     /// The first include-capable signal, which could hold any name: (#1788 C4) a `mod` token in
     /// a macro's tokens or an invocation of a macro whose body has one, (#1802) the word
     /// `include` handed to a macro, a macro named `include` that is not the built-in, `$m!`,
@@ -917,7 +917,8 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
         includes: Vec::new(),
         placeholders: Vec::new(),
     };
-    let helpers = attributes::helper_strings(text);
+    // Read in step with the tokens below, which are the same.
+    let mut helpers = attributes::helper_strings(text).into_iter().peekable();
     // Each open delimiter; the macro path being read: its words, the colons since the last
     // one, and whether a `!` followed it; and whether the path is a `macro_rules!` name.
     let mut groups: Vec<Group> = Vec::new();
@@ -1053,6 +1054,7 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
             }
             token => token,
         };
+        let helper = helpers.next_if_eq(&at).is_some();
         let skip = match token {
             Lexeme::Comment => true,
             _ => {
@@ -1078,8 +1080,10 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
             scan.calls[at..end].fill(b' ');
             scan.references[at..end].fill(b' ');
             if let Lexeme::Str(open, close, raw) = token {
-                if helpers.contains(&at) {
-                    scan.named.push((at, end, (!raw).then_some((open, close))));
+                if helper {
+                    let names = attributes::identifiers(&text[open..close], raw);
+                    scan.named
+                        .extend(names.into_iter().map(|(at, name)| (open + at, name)));
                 }
                 for (from, to) in
                     keep_placeholders(&text[open..close], &mut scan.references[open..close], raw)
@@ -2048,15 +2052,6 @@ fn literal_spelling(body: &[u8], text: Option<&[u8]>, language: &str, name: &str
     min(written, decoded)
 }
 
-/// #1813: the first offset in an opaque Rust region where a helper attribute's string spells
-/// `name`.
-fn named_spelling(region: &[u8], masks: &Masks, name: &str) -> Option<usize> {
-    masks.named.iter().find_map(|&(from, to, text)| {
-        let text = text.map(|(open, close)| &region[open..close]);
-        literal_spelling(&region[from..to], text, "rust", name).map(|at| from + at)
-    })
-}
-
 /// Whether the word after `at` in `code` (comments blank) is `as`.
 fn followed_by_as(code: &[u8], at: usize) -> bool {
     let from = at
@@ -2088,10 +2083,20 @@ struct Masks {
     code_literal: Option<usize>,
     code_string: Option<usize>,
     kept: Vec<Kept>,
-    named: Vec<Kept>,
+    named: Vec<(usize, String)>,
     signal: Option<usize>,
     untrusted_macro: Option<usize>,
     placeholders: Vec<(usize, usize)>,
+}
+
+impl Masks {
+    /// #1813: the first offset where a helper attribute's string spells `name`.
+    fn named(&self, name: &str) -> Option<usize> {
+        self.named
+            .iter()
+            .find(|(_, spelled)| spelled == name)
+            .map(|(at, _)| *at)
+    }
 }
 
 /// One built-in `include!` in an opaque Rust region: what its included text could hold.
@@ -2132,6 +2137,8 @@ struct Spelled {
     literal: bool,
     calls: Words,
     references: Words,
+    /// The identifiers its helper attributes' strings spell (#1813).
+    named: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -2191,17 +2198,9 @@ impl Spelled {
             };
             spelled.calls.add(&masks.calls);
             spelled.references.add(&masks.references);
-            for &(from, to, text) in &masks.named {
-                let decoded = text.and_then(|(open, close)| unescape(&region.bytes[open..close]));
-                let decoded = decoded.map(|(decoded, _)| decoded);
-                for body in [Some(&region.bytes[from..to]), decoded.as_deref()]
-                    .into_iter()
-                    .flatten()
-                {
-                    spelled.calls.add(body);
-                    spelled.references.add(body);
-                }
-            }
+            spelled
+                .named
+                .extend(masks.named.iter().map(|(_, name)| name.clone()));
             spelled.literal |= masks.code_string.is_some();
             spelled.unknown |= masks.signal.is_some();
             for (_, include) in &masks.includes {
@@ -2216,15 +2215,18 @@ impl Spelled {
                         spelled.unknown |= inner.unknown;
                         spelled.literal |= inner.literal;
                         let mut walk = scope.walk.borrow_mut();
-                        walk.words = walk
-                            .words
-                            .saturating_add(inner.calls.words.len() + inner.references.words.len());
+                        walk.words = walk.words.saturating_add(
+                            inner.calls.words.len()
+                                + inner.references.words.len()
+                                + inner.named.len(),
+                        );
                         if walk.words > INCLUDE_WORDS {
                             spelled.unknown = true;
                             continue;
                         }
                         spelled.calls.merge(&inner.calls);
                         spelled.references.merge(&inner.references);
+                        spelled.named.extend(inner.named.iter().cloned());
                     }
                 }
             }
@@ -2242,8 +2244,12 @@ impl Include {
                 text.unknown
                     || text.literal
                     || match probe {
-                        Probe::Name(name) => text.calls.could_spell(name),
-                        Probe::Reference(name) => text.references.could_spell(name),
+                        Probe::Name(name) => {
+                            text.calls.could_spell(name) || text.named.contains(name)
+                        }
+                        Probe::Reference(name) => {
+                            text.references.could_spell(name) || text.named.contains(name)
+                        }
                         Probe::Contains(_) | Probe::CallWithin(..) | Probe::Within(..) => true,
                     }
             }
@@ -2361,7 +2367,7 @@ impl DocumentRegions {
                 code[from..to].fill(b' ');
             }
             *steps += masks.named.len();
-            if let Some(at) = named_spelling(&region.bytes, masks, name) {
+            if let Some(at) = masks.named(name) {
                 note(Cause::Literal, start + at, kind);
             }
             for at in exact_places(&code, name) {
@@ -2384,7 +2390,7 @@ impl DocumentRegions {
                     Include::Text(text, searched) => {
                         if text.unknown {
                             note(Cause::Include, at, "include");
-                        } else if text.calls.could_spell(name) {
+                        } else if text.calls.could_spell(name) || text.named.contains(name) {
                             let cause = if *searched {
                                 Cause::Included
                             } else {
@@ -2480,7 +2486,7 @@ impl DocumentRegions {
                     masks.code_string,
                     masks.signal,
                     // A helper attribute's string holds only the names it spells (#1813).
-                    named_spelling(&region.bytes, masks, name),
+                    masks.named(name),
                 ]
                 .into_iter()
                 .flatten()

@@ -46,6 +46,23 @@ fn spelled() -> Vec<Case> {
             "pub enum Row {\n    #[serde(deserialize_with = \"NAME\")]\n    A(u8),\n}\n".into(),
         ),
         ("t_builder", field(r#"#[builder(default = "NAME()")]"#)),
+        // Prime2's compiled witnesses on #1815: a program can bind these names to its macro.
+        (
+            "t_test_macro",
+            "use attrs::callback as test;\n#[test(\"NAME\")]\npub fn row() {}\n".into(),
+        ),
+        (
+            "t_test_helper",
+            "#[derive(attrs::Probe)]\n#[test = \"NAME\"]\npub struct Row;\n".into(),
+        ),
+        (
+            "t_rustfmt",
+            "extern crate rustfmt;\n#[rustfmt::callback(\"NAME\")]\npub fn row() {}\n".into(),
+        ),
+        (
+            "t_clippy",
+            "extern crate clippy;\n#[clippy::callback(\"NAME\")]\npub fn row() {}\n".into(),
+        ),
     ])
 }
 
@@ -61,6 +78,8 @@ fn unspelled() -> Vec<Case> {
             field(r#"#[cfg_attr(feature = "NAME", serde(default))]"#),
         ),
         ("t_note", field(r#"#[deprecated(note = "use NAME")]"#)),
+        // The literal's own prefix spells nothing.
+        ("br", field(r##"#[serde(default = br#"id"#)]"##)),
         ("t_with", field(r#"#[serde(with = "codec")]"#)),
     ])
 }

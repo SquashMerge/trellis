@@ -55,16 +55,25 @@ fn a_helper_attribute_string_holds_only_the_names_it_spells() {
         r#"#[builder(default = "target()")]"#,
         r#"#[cfg_attr(feature = "x", inline, serde(default = "target"))]"#,
         r#"#[cfg_attr(all(a, b), cfg_attr(feature = "y", serde(default = "target")))]"#,
-        r#"#[unsafe(helper("target"))]"#,
         // Wherever the attribute is written: a list macro's tokens and a definition's body.
         r#"proptest! { #[serde(default = "target")] struct R; }"#,
         r#"macro_rules! m { () => { #[serde(default = "target")] struct R; }; }"#,
-        // Too deep to read by parts: judged as a helper attribute.
+        r#"#[unsafe(export_name = "target")]"#,
+        r#"#[cfg_attr(feature = "x", unsafe(helper("target")))]"#,
+        // A `cfg_attr` at any depth applies its attributes.
         &format!(
-            r#"#[{}cfg(feature = "target"){}]"#,
-            "cfg_attr(a, ".repeat(9),
-            ")".repeat(9)
+            r#"#[{}serde(default = "target"){}]"#,
+            r#"cfg_attr(feature = "other", "#.repeat(500),
+            ")".repeat(500)
         ),
+        // Names a program can bind to its own macro or derive helper: each compiled with rustc
+        // 1.99.1, calling `target` from the string.
+        r#"use attrs::callback as test; #[test("target")] fn f() {}"#,
+        r#"#[derive(attrs::Probe)] #[test = "target"] struct S;"#,
+        r#"#[rustfmt::callback("target")] fn f() {}"#,
+        r#"#[clippy::callback("target")] fn f() {}"#,
+        r#"use attrs::callback as derive; #[derive("target")] fn f() {}"#,
+        r#"use attrs::callback as global_allocator; #[global_allocator("target")] fn f() {}"#,
     ] {
         assert!(spells(text, "target"), "{text}");
         assert!(!spells(text, "unrelated"), "{text}");
@@ -77,7 +86,12 @@ fn a_helper_attribute_string_holds_only_the_names_it_spells() {
         r#"#[cfg_attr(feature = "target", doc = "target")]"#,
         r#"#[deprecated(note = "target")]"#,
         r#"#[expect(unused, reason = "target")]"#,
-        r#"#[clippy::msrv = "target"]"#,
+        &format!(
+            r#"#[{}inline{}]"#,
+            r#"cfg_attr(feature = "target", "#.repeat(500),
+            ")".repeat(500)
+        ),
+        r#"#[cfg_attr(a, cfg_attr(feature = "target", inline), doc = "target")]"#,
         r#"#[should_panic(expected = "target")]"#,
         r#"#[serde(rename = "targets", default = "my_target")]"#,
         // Not an attribute.
@@ -86,6 +100,108 @@ fn a_helper_attribute_string_holds_only_the_names_it_spells() {
     ] {
         assert!(!spells(text, "target"), "{text}");
     }
+}
+
+/// A name a program can bind to its own macro is read as a helper's; the real one beside it,
+/// and a built-in no program can rebind, add nothing.
+#[test]
+fn a_rebindable_name_is_no_proof_of_a_built_in() {
+    for (shadowed, real) in [
+        (
+            r#"use attrs::callback as test; #[test("target")] fn f() {}"#,
+            "#[test] #[ignore = \"target\"] fn f() {}",
+        ),
+        (
+            r#"#[derive(attrs::Probe)] #[test = "target"] struct S;"#,
+            r#"#[derive(Debug)] #[must_use = "target"] struct S;"#,
+        ),
+        (
+            r#"extern crate rustfmt; #[rustfmt::callback("target")] fn f() {}"#,
+            r#"#[rustfmt::skip] #[doc = "target"] fn f() {}"#,
+        ),
+        (
+            r#"mod clippy { pub use attrs::callback; } #[clippy::callback("target")] fn f() {}"#,
+            r#"#[allow(clippy::all, reason = "target")] fn f() {}"#,
+        ),
+    ] {
+        assert!(spells(shadowed, "target"), "{shadowed}");
+        assert!(!spells(real, "target"), "{real}");
+    }
+}
+
+/// Flat input: every string comes back once, in text order, across `cfg_attr` siblings, and
+/// a probe's work grows with the names, not faster.
+#[test]
+fn flat_attributes_are_read_in_order_and_linear_work() {
+    let one = r#"#[cfg_attr(feature = "p", helper("a"), doc = "d", helper("b"))] "#;
+    let mut previous = None;
+    for count in [500, 1_000, 2_000] {
+        let text = one.repeat(count);
+        let expected: Vec<usize> = (0..count)
+            .flat_map(|n| {
+                [r#""a""#, r#""b""#].map(|string| n * one.len() + one.find(string).unwrap())
+            })
+            .collect();
+        assert_eq!(attributes::helper_strings(text.as_bytes()), expected);
+        let mut steps = 0;
+        assert!(
+            opaque(&text)
+                .classify_counted("absent", &mut steps)
+                .is_none()
+        );
+        assert_eq!(steps, 2 * count);
+        if let Some(previous) = previous.replace(steps) {
+            assert_eq!(steps, 2 * previous);
+        }
+    }
+}
+
+/// A string holds the identifiers of its value: not its prefix or escapes, and not what an
+/// unrelated character might spell. An included text answers the same.
+#[test]
+fn a_helper_attribute_string_is_read_by_its_value() {
+    let check = || Ok(());
+    let scope = IncludeScope::new("r", &check, None);
+    for (string, name, expected) in [
+        (r##"r#"other"#"##, "r", false),
+        (r#"b"other""#, "b", false),
+        (r##"br#"other"#"##, "br", false),
+        (r#"c"other""#, "c", false),
+        (r#""other\n""#, "n", false),
+        (r#""\x74arget""#, "x74arget", false),
+        (r#""a\target""#, "target", false),
+        ("\"α\"", "β", false),
+        ("\"é\"", "target", false),
+        (r#""Kite""#, "Kelp", false),
+        ("\"targeté\"", "target", false),
+        (r#""r#target""#, "r", false),
+        (r#""target2 my_target""#, "target", false),
+        (r#""r#target""#, "target", true),
+        (r#""\u{74}arget""#, "target", true),
+        (r#"b"\xfftarget\xff""#, "target", true),
+        ("\"\\\r\n  target\"", "target", true),
+        // An escape Rust does not accept: the text as written.
+        (r#""\q target""#, "target", true),
+        (r#""\xZZ target \u{110000}""#, "target", true),
+        (r#"c"\xfftarget""#, "target", true),
+        // NFC: a combining accent, and the Kelvin sign.
+        ("\"cafe\u{301}\"", "caf\u{e9}", true),
+        ("\"\u{212A}elp\"", "Kelp", true),
+        ("\"m::α\"", "α", true),
+    ] {
+        let text = format!("#[helper({string})]");
+        assert_eq!(spells(&text, name), expected, "{text} {name}");
+        let included = Include::Text(Arc::new(Spelled::of(&opaque(&text), &scope).unwrap()), true);
+        for probe in [Probe::Name(name), Probe::Reference(name)] {
+            assert_eq!(included.could_hold(probe), expected, "{text} {name}");
+        }
+    }
+    // An unproved macro's tokens keep #1738's rule: any string holds any name.
+    assert!(
+        opaque(r#"relay!(#[helper("α")])"#)
+            .first(Probe::Name("β"))
+            .is_some()
+    );
 }
 
 /// An attribute adds no call to the declaration it is written in, and its string with a `(`
@@ -108,11 +224,10 @@ fn attribute_strings_join_the_other_causes() {
     let scope = IncludeScope::new("r", &check, None);
     let included = opaque(r#"#[serde(default = "t\x61rget", rename = "id")]"#);
     let spelled = Spelled::of(&included, &scope).unwrap();
-    assert!(spelled.calls.could_spell("target") && spelled.references.could_spell("target"));
-    assert!(!spelled.calls.could_spell("unrelated") && !spelled.literal && !spelled.unknown);
+    assert!(spelled.named.contains("target") && !spelled.literal && !spelled.unknown);
 }
 
-/// Hostile nesting and unclosed groups are read in bounded work, and never panic.
+/// Hostile nesting and unclosed groups never panic, and strings come back in order.
 #[test]
 fn malformed_attributes_are_bounded() {
     for text in [
@@ -123,6 +238,6 @@ fn malformed_attributes_are_bounded() {
         "#[cfg_attr(\"target\"".into(),
         "#[] #![] #[::] #[cfg_attr()] \"\"".into(),
     ] {
-        attributes::helper_strings(text.as_bytes());
+        assert!(attributes::helper_strings(text.as_bytes()).is_sorted());
     }
 }
