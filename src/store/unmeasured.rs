@@ -5,6 +5,9 @@
 use super::*;
 
 #[cfg(test)]
+mod attribute_tests;
+mod attributes;
+#[cfg(test)]
 mod inert_tests;
 mod macros;
 
@@ -37,7 +40,7 @@ pub enum Cause {
     Name,
     /// The name only in literals a user macro keeps, but its candidate row did not fit.
     Bounds,
-    /// The name only in literals a user macro keeps.
+    /// The name only in literals a user macro keeps, or in a helper attribute's string (#1813).
     Literal,
     /// Owner ruling 10: an unverified `OUT_DIR` include, and nothing above.
     UnverifiedInclude,
@@ -813,6 +816,9 @@ struct Scan {
     /// The range of each string literal kept as code (#1795: a name there is a `literal`),
     /// with its text's range when it is not raw: only that text has escapes to decode.
     kept: Vec<Kept>,
+    /// #1813: the string literals of helper attributes, blank in both copies: each holds only
+    /// the names it spells.
+    named: Vec<Kept>,
     /// The first include-capable signal, which could hold any name: (#1788 C4) a `mod` token in
     /// a macro's tokens or an invocation of a macro whose body has one, (#1802) the word
     /// `include` handed to a macro, a macro named `include` that is not the built-in, `$m!`,
@@ -843,7 +849,8 @@ struct Scan {
 ///   judged by its decoded value. A region that is one string literal is a format string
 ///   (Decision 0019 item 4), blanked unless an untrusted format macro name is invoked in the
 ///   document. Literals outside any macro (attributes, `macro_rules!` bodies, `matches!`
-///   patterns) are blanked too.
+///   patterns) are blanked too. A helper attribute's string is noted on its own (#1813): it
+///   holds the names it spells, and no other.
 /// - **Inside any other macro**, literals stay code and the scan notes them, and the macro
 ///   itself: such a macro may emit any call, forward a literal to `include!`, or concatenate
 ///   it into an identifier. A literal-inert local macro is still noted as a macro, since it may
@@ -904,11 +911,13 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
         code_literal: None,
         code_string: None,
         kept: Vec::new(),
+        named: Vec::new(),
         signal: None,
         untrusted_macro: None,
         includes: Vec::new(),
         placeholders: Vec::new(),
     };
+    let helpers = attributes::helper_strings(text);
     // Each open delimiter; the macro path being read: its words, the colons since the last
     // one, and whether a `!` followed it; and whether the path is a `macro_rules!` name.
     let mut groups: Vec<Group> = Vec::new();
@@ -1069,6 +1078,9 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
             scan.calls[at..end].fill(b' ');
             scan.references[at..end].fill(b' ');
             if let Lexeme::Str(open, close, raw) = token {
+                if helpers.contains(&at) {
+                    scan.named.push((at, end, (!raw).then_some((open, close))));
+                }
                 for (from, to) in
                     keep_placeholders(&text[open..close], &mut scan.references[open..close], raw)
                 {
@@ -1146,6 +1158,7 @@ fn rust_regions(regions: Vec<(usize, Vec<u8>)>, path: &str, identity: &Identity)
                     code_literal: scan.code_literal,
                     code_string: scan.code_string,
                     kept: scan.kept,
+                    named: scan.named,
                     signal: scan.signal,
                     untrusted_macro: scan.untrusted_macro,
                     placeholders: scan.placeholders,
@@ -2035,6 +2048,15 @@ fn literal_spelling(body: &[u8], text: Option<&[u8]>, language: &str, name: &str
     min(written, decoded)
 }
 
+/// #1813: the first offset in an opaque Rust region where a helper attribute's string spells
+/// `name`.
+fn named_spelling(region: &[u8], masks: &Masks, name: &str) -> Option<usize> {
+    masks.named.iter().find_map(|&(from, to, text)| {
+        let text = text.map(|(open, close)| &region[open..close]);
+        literal_spelling(&region[from..to], text, "rust", name).map(|at| from + at)
+    })
+}
+
 /// Whether the word after `at` in `code` (comments blank) is `as`.
 fn followed_by_as(code: &[u8], at: usize) -> bool {
     let from = at
@@ -2066,6 +2088,7 @@ struct Masks {
     code_literal: Option<usize>,
     code_string: Option<usize>,
     kept: Vec<Kept>,
+    named: Vec<Kept>,
     signal: Option<usize>,
     untrusted_macro: Option<usize>,
     placeholders: Vec<(usize, usize)>,
@@ -2168,6 +2191,17 @@ impl Spelled {
             };
             spelled.calls.add(&masks.calls);
             spelled.references.add(&masks.references);
+            for &(from, to, text) in &masks.named {
+                let decoded = text.and_then(|(open, close)| unescape(&region.bytes[open..close]));
+                let decoded = decoded.map(|(decoded, _)| decoded);
+                for body in [Some(&region.bytes[from..to]), decoded.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    spelled.calls.add(body);
+                    spelled.references.add(body);
+                }
+            }
             spelled.literal |= masks.code_string.is_some();
             spelled.unknown |= masks.signal.is_some();
             for (_, include) in &masks.includes {
@@ -2326,6 +2360,10 @@ impl DocumentRegions {
                 }
                 code[from..to].fill(b' ');
             }
+            *steps += masks.named.len();
+            if let Some(at) = named_spelling(&region.bytes, masks, name) {
+                note(Cause::Literal, start + at, kind);
+            }
             for at in exact_places(&code, name) {
                 *steps += 1;
                 let cause = if followed_by_as(&code, at + name.len()) {
@@ -2432,15 +2470,22 @@ impl DocumentRegions {
                 // An included text's sites are counted where that text is measured, under
                 // its own document; a string literal a user macro keeps could be forwarded to
                 // `include!` and name any file.
-                Probe::Name(_) | Probe::Reference(_) => min(
+                Probe::Name(name) | Probe::Reference(name) => [
                     masks
                         .includes
                         .iter()
                         .filter(|(_, include)| include.could_hold(probe))
-                        .map(|(at, _)| start + at)
+                        .map(|(at, _)| *at)
                         .min(),
-                    min(masks.code_string, masks.signal).map(|at| start + at),
-                ),
+                    masks.code_string,
+                    masks.signal,
+                    // A helper attribute's string holds only the names it spells (#1813).
+                    named_spelling(&region.bytes, masks, name),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|at| start + at)
+                .min(),
                 // A call in included text is never attributed to the declaration that
                 // includes it; a user macro may emit any call, or build one from a literal.
                 Probe::CallWithin(..) => [
@@ -4475,7 +4520,8 @@ mod tests {
             "other!(// open_for_tests()\n1)",
             "other!(/* outer /* open_for_tests() */ still open_for_tests() */ 1)",
             "/// open_for_tests()\nconst A: u8 = 1;",
-            r#"#[serde(default = "open_for_tests")]"#,
+            r#"#[doc = "open_for_tests"]"#,
+            r#"#[serde(rename = "open")]"#,
         ] {
             assert_eq!(call(text, "open_for_tests"), None, "{text}");
         }
