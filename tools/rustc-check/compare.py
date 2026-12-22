@@ -36,7 +36,7 @@ FIELDS = {
     "unread": {"file", "name", "at"},
     "sealed": set(),
 }
-CASE = {"name", "why", "ask", "declared", "calls", "dispatch", "resolved", "implicit", "uncompiled", "unloaded",
+CASE = {"name", "why", "ask", "declared", "calls", "callers", "dispatch", "resolved", "implicit", "uncompiled", "unloaded",
         "dropped", "literals", "nothing", "shares", "complete"}
 
 
@@ -198,6 +198,37 @@ def declared(case, sources):
     if len(hits) != 1:
         raise Broken(f"{case['name']}: {len(hits)} functions are named {name} in {path}: `declared` must say which")
     return Place(path, *hits[0].span(1))
+
+
+# What can run code, and so be a caller: contract-v1, "Owner-ratified call and control owners (#801)".
+CONTAINERS = {"module", "namespace", "type", "implementation", "function", "method", "constructor", "anonymousFunction"}
+
+
+def callers(case, own, sources):
+    """{the place of a call: (kind, place) of its caller}, as written by hand."""
+    out, who = {}, case["name"]
+    for entry in case.get("callers", []):
+        file = entry.get("file", own)
+        place = find(sources, file, entry["at"], who)
+        around = find(sources, file, [entry["text"]], who) if "text" in entry else Place(file, 0, len(sources[file]))
+        if (entry.keys() - {"file", "at", "kind", "text"} or entry["kind"] not in CONTAINERS or place in out
+                or "text" not in entry and entry["kind"] != "module" or not around.start <= place.start < place.end <= around.end):
+            raise Broken(f"{who}: {entry} is no caller of the call at {place}")
+        out[place] = entry["kind"], around
+    return out
+
+
+def judge_callers(want, answer, sources):
+    """The rows that give a call to another caller than the one written by hand."""
+    found = collections.Counter()
+    for row in answer["rows"]:
+        place, caller = row["place"], row["caller"]
+        here = caller["kind"], Place(place.file, caller["start"], caller["end"])
+        if place in want and here != want[place]:
+            found[f"wrong caller: {place.file}:{line_of(sources, place)}: {here[0]} at {here[1].start}, not {want[place][0]} at {want[place][1].start}"] += 1
+        elif place not in want and not caller["plain"]:
+            raise Broken(f"{place}: its caller is {here}, in or outside a function: `callers` must say if that is right")
+    return found
 
 
 def inventory(cases, known, expected):

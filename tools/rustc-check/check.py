@@ -168,7 +168,7 @@ class Asker:
 
     def __init__(self, mcp, explorer, basis, sources, producer):
         self.mcp, self.explorer, self.basis, self.sources, self.producer = mcp, explorer, basis, sources, producer
-        self.asked, self.owners = {}, {}
+        self.asked, self.containers = {}, None
 
     def pinned(self, answer, documents):
         basis = answer.get("evidenceBasis") or answer.get("basis")
@@ -215,7 +215,6 @@ class Asker:
         path, source, span, callee = doc["document"]["path"], self.sources[doc["document"]["path"]], row["range"], row["calleeRange"]
         if not span["start"] <= callee["start"] or span["end"] != call_end(source, callee["end"]):
             raise Broken(f"{call}: {span} isn't the extent of the call at {callee}")
-        self.owner(row, path)
         want = {"matchedBy": "name", "staleBecause": [], "projection": None, "freshness": "fresh",
                 "lines": {k: source.count(b"\n", 0, span[k]) + 1 for k in ("start", "end")}}
         if binding is None:
@@ -265,19 +264,40 @@ class Asker:
         if odd := {k: (has[k], v) for k, v in want.items() if has[k] != v or type(has[k]) is not type(v)}:
             raise Broken(f"{call}: what a row says doesn't agree with the rest of it, as (is, must be): {odd}")
 
+    def scopes(self):
+        """Every declaration of the index that can run code, by ID.
+
+        No tool lists a whole file. A search matches a part of an ID too, so each prefix is asked for
+        until its answer isn't cut.
+        """
+        if self.containers is None:
+            self.containers, ask = {}, ["sid:v1:"]
+            while ask:
+                prefix = ask.pop()
+                answer = self.mcp.call("trellis_find_symbols", query=prefix, limit=50, expectedBasis=self.basis)
+                documents = answer["data"]["documents"]
+                self.pinned(answer, documents)
+                if answer["truncated"]:
+                    ask += [prefix + digit for digit in "0123456789abcdef"]
+                    continue
+                self.containers |= {s["symbolId"]: {**s, "path": documents[s["doc"]]["document"]["path"]}
+                                    for s in answer["data"]["symbols"] if s["kind"] in compare.CONTAINERS}
+        return self.containers
+
     def owner(self, row, path):
-        """The caller a row names is a declaration that Trellis has there, around the call."""
-        symbol, call = row["ownerSyntaxId"], row["range"]
-        if symbol not in self.owners:
-            answer = self.mcp.call("trellis_declaration", symbolId=symbol, expectedBasis=self.basis)
-            data, declared = answer["data"], answer["data"]["declaration"]
-            self.pinned(answer, data["documents"])
-            self.owners[symbol] = (declared["syntaxId"], data["displayKey"], declared["role"],
-                                   data["documents"][data["doc"]]["document"]["path"]), declared["range"]
-        says, around = self.owners[symbol]
-        if (symbol, row["callerDisplayKey"], row["callerRole"], path) != says or not (
-                around["start"] <= call["start"] and call["end"] <= around["end"]):
-            raise Broken(f"{row['callId']}: the caller {symbol} is {says} at {around}, not {row['callerDisplayKey']}")
+        """The caller a row names is the innermost declaration around the call that can run code."""
+        call, call_id, named = row["range"], row["callId"], self.scopes().get(row["ownerSyntaxId"])
+        around = lambda outer, inner: outer["start"] <= inner["start"] and inner["end"] <= outer["end"]
+        if (named is None or (named["path"], named["displayKey"], named["role"]) != (path, row["callerDisplayKey"], row["callerRole"])
+                or not around(named["range"], call)):
+            raise Broken(f"{call_id}: the caller {row['callerDisplayKey']}, {row['ownerSyntaxId']}, isn't one around the call: {named}")
+        here = [s for s in self.scopes().values() if s["path"] == path and around(s["range"], call)]
+        if nearer := [s["displayKey"] for s in here if s["range"] != named["range"] and around(named["range"], s["range"])]:
+            raise Broken(f"{call_id}: the caller is {row['callerDisplayKey']}, but {nearer} is nearer to the call")
+        # A function in no other function, closure or method. Any other caller is also written by hand.
+        plain = [s["symbolId"] for s in here if s["kind"] in ("function", "method", "constructor", "anonymousFunction")] == [
+            named["symbolId"]] and named["kind"] in ("function", "method")
+        return {"kind": named["kind"], **named["range"], "plain": plain}
 
     def own(self, proof, path):
         """One proof is the checked run's, fresh, and of these bytes."""
@@ -296,7 +316,7 @@ class Asker:
                 raise Broken(f"one row twice: {row}")
             rows[row["callId"]] = {"place": token(path, row["calleeRange"], row["calleeText"], self.sources),
                                    "binding": row["bindingMatch"], "call": row["callId"],
-                                   "caller": row["callerDisplayKey"]}
+                                   "caller": self.owner(row, path)}
         return tags
 
     @staticmethod
@@ -569,7 +589,9 @@ def check(fixture, tools, work):
                 statuses[answer["status"]] += 1
                 here = compare.listed(want, answer)
                 proved, places = proved + here[0], places + here[1]
-                for finding, n in compare.judge(want, answer, by_build, sources, name).items():
+                judged = compare.judge(want, answer, by_build, sources, name)
+                judged += compare.judge_callers(compare.callers(case, asked.file, sources), answer, sources)
+                for finding, n in judged.items():
                     found[f"{case['name']}: {finding}"] += n
             after = mcp.call("trellis_workspace_describe")["evidenceBasis"]
         unchanged({"index": basis, "producer run": latest, "sources": sources},

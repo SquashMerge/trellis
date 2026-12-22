@@ -73,6 +73,7 @@ makes up for one.
 | `points elsewhere` | a call is listed there, and names another function. Calls at one place that differ give each of these three |
 | `1 of 2` | fewer proven rows than the program has calls there |
 | `extra` | more proven rows than calls |
+| `wrong caller` | a row gives the call to another caller than `cases.toml` does |
 | `repeated` | more rows of any kind than calls |
 | `another name` | an unproven row whose callee isn't spelled as the function is |
 | `builds differ` | builds have different numbers of calls there. A row names no build, so no number of rows can be right for all of them |
@@ -179,7 +180,7 @@ a field that isn't here. `FIELDS` in `test_check.py` has a control for each one,
 | `calleeText` | the bytes there |
 | `range` | from the callee or before it to the end of its argument list |
 | `lines` | the lines of `range` |
-| `callerDisplayKey` | a declaration that Trellis has in that file, around the call |
+| `callerDisplayKey` | the innermost declaration around the call that can run code, of those that Trellis has in that file |
 | `ownerSyntaxId` | that declaration's ID |
 | `callerRole` | that declaration's role |
 | `list` | display only: it describes the caller's own list of calls |
@@ -207,9 +208,17 @@ a field that isn't here. `FIELDS` in `test_check.py` has a control for each one,
 | `binding.join.anchor.revisionId` | the checked run's |
 
 The same rules give the other tags: a `pointsHere` row must be a dispatch to this function, and a row without a
-binding must be a syntax-only one. Not checked: a proof's `derivedFrom`, which names a record of the producer's
-own artifact; how far before the callee `range` starts; and whether the caller named is the innermost function
-around the call. `rustc`'s record doesn't say who the caller is.
+binding must be a syntax-only one.
+
+The caller of every listed row is checked twice. No declaration that Trellis has and that can run code may be
+nearer to the call than the one named: a function, method, closure, `impl`, type or module, by contract #801, and not
+a constant or a variable, whose initializer runs in what is around it. And where the caller isn't simply a function or a
+method in no other, `callers` in `cases.toml` says by hand what it is, by kind and range (`wrong caller`). A row with
+such a caller and no entry stops the run. So a closure that Trellis lost can't pass its call to the function around it.
+
+Not checked: a proof's `derivedFrom`, which names a record of the producer's own artifact, and how far before the
+callee `range` starts. `rustc`'s record names the function whose body was type-checked, which for a closure is the one around it, so it
+can't say who the caller is.
 
 A failed build, or a command or a session that doesn't end, also stops the run. Nothing is skipped.
 

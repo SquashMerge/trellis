@@ -26,6 +26,10 @@
 # - `literals`: string literals that spell the name, in unmeasured code of the `region` Trellis would
 #   give (`macro`, `attribute`). A `textual` answer tells of a call at one of them by naming its
 #   document as a `literal` candidate at the line of one. It can't tell of a name in code that way.
+# - `callers`: what a row for the call at `at` must give as its caller: the innermost declaration
+#   around it that can run code (contract #801), by its `kind` and whole `text`. A constant's
+#   initializer runs in what is around the constant; without `text` that is the file's module. Each
+#   row needs one here unless its caller is a function or method that is in no other.
 # - `declared`: text that ends with the name's declaration, when the file has several of that name.
 # - `shares`: other functions at the same place of the source. Its answer can't be `complete`
 #   unless it holds the calls of all of them.
@@ -316,13 +320,30 @@ nothing = "the end of a scope runs it, and no expression calls it (`implicitCall
 
 [[case]]
 name = "relations/function"
-why = "through an inferred `let`, in a closure and in constants; a `fn` pointer's call is not one"
+why = "through an inferred `let`, and in closures, constants, a nested function and other places a caller can be; a `fn` pointer's call is not one"
 ask = "relations/src/lib.rs::settled"
 calls = [
     { at = ["f()\n", "f"], limit = "functionValues" },
     ["settled() + 1", "settled"],
     ["settled() + 2", "settled"],
     ["settled() + 3", "settled"],
+    ["settled() + 4", "settled"],
+    ["settled() + 5", "settled"],
+    ["settled() + 6", "settled"],
+    ["settled() + 7", "settled"],
+    ["settled() + 8", "settled"],
+    ["settled() + 9", "settled"],
+]
+callers = [
+    { at = ["settled() + 1", "settled"], kind = "anonymousFunction", text = "|| settled() + 1" },
+    { at = ["settled() + 2", "settled"], kind = "module" },
+    { at = ["settled() + 3", "settled"], kind = "function", text = "pub fn inline() -> i32 {\n    const { settled() + 3 }\n}" },
+    { at = ["settled() + 4", "settled"], kind = "function", text = "fn inward() -> i32 {\n        settled() + 4\n    }" },
+    { at = ["settled() + 5", "settled"], kind = "method", text = "fn within() -> i32 {\n            settled() + 5\n        }" },
+    { at = ["settled() + 6", "settled"], kind = "implementation", text = "impl Up {\n    pub const TOP: i32 = settled() + 6;\n}" },
+    { at = ["settled() + 7", "settled"], kind = "module" },
+    { at = ["settled() + 8", "settled"], kind = "function", text = "pub fn later() -> impl std::future::Future<Output = i32> {\n    async { settled() + 8 }\n}" },
+    { at = ["settled() + 9", "settled"], kind = "anonymousFunction", text = "|| settled() + 9" },
 ]
 
 [[case]]

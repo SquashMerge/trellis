@@ -419,6 +419,51 @@ FOLDS = {
 }
 
 
+class Callers(unittest.TestCase):
+    """Who makes a call: the fixtures' own cases, and their own bytes."""
+
+    def by_hand(self):
+        for path in sorted((Path(__file__).parent / "fixtures").glob("*/cases.toml")):
+            sources = {str(p.relative_to(path.parent))[:-3]: p.read_bytes() for p in path.parent.rglob("*.in")}
+            for case in tomllib.loads(path.read_text())["case"]:
+                if want := compare.callers(case, case["ask"].split("::")[0], sources):
+                    yield case, sources, want
+
+    def test_an_outer_one_is_wrong(self):
+        kinds = set()
+        for case, sources, want in self.by_hand():
+            row = lambda place, kind, around: {"rows": [{"place": place, "caller": {
+                "kind": kind, "start": around.start, "end": around.end, "plain": kind == "function"}}]}
+            for place, (kind, around) in want.items():
+                kinds.add(kind)
+                self.assertFalse(compare.judge_callers(want, row(place, kind, around), sources))
+                whole = Place(place.file, 0, len(sources[place.file]))
+                for other in (("function", Place(place.file, around.start - 1, around.end)), ("function", around), ("module", whole), ("method", around)):
+                    if other != (kind, around):
+                        with self.subTest(case=case["name"], place=place, other=other):
+                            self.assertRegex("".join(compare.judge_callers(want, row(place, *other), sources)), "^wrong caller")
+        self.assertEqual(kinds, {"anonymousFunction", "function", "implementation", "method", "module"})
+
+    def test_the_closure_s_function_is_not_the_caller(self):
+        [(case, sources, want)] = [x for x in self.by_hand() if x[0]["name"] == "relations/function"]
+        file = "relations/src/lib.rs"
+        place = compare.find(sources, file, ["settled() + 1", "settled"], "")
+        outer = compare.find(sources, file, ["pub fn in_closure() -> i32 {\n    let run = || settled() + 1;\n    run()\n}"], "")
+        answer = {"rows": [{"place": place, "binding": "boundHere", "caller": {"kind": "function", "start": outer.start, "end": outer.end, "plain": True}}]}
+        self.assertEqual(len(compare.judge_callers(want, answer, sources)), 1)
+
+    def test_an_entry_must_be_around_its_call(self):
+        sources = {"p/a.rs": SOURCE}
+        for entry in ({"kind": "function"}, {"kind": "variable", "text": SOURCE.decode()}, {"kind": "function", "text": "fn text()"}, {"kind": "module", "txt": ""}):
+            with self.subTest(entry), self.assertRaisesRegex(Broken, "no caller of"):
+                compare.callers({"name": "c", "callers": [{"at": ["{ chosen()", "chosen"], **entry}]}, "p/a.rs", sources)
+
+    def test_an_unusual_caller_must_be_written_down(self):
+        row = {"place": DIRECT, "caller": {"kind": "anonymousFunction", "start": 0, "end": 200, "plain": False}}
+        with self.assertRaisesRegex(Broken, "`callers` must say"):
+            compare.judge_callers({}, {"rows": [row]}, {})
+
+
 class EveryWay(unittest.TestCase):
     def test_nothing_is_wrong(self):
         self.assertEqual(outcome(), set())

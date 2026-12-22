@@ -13,6 +13,7 @@ import time
 import unittest
 
 import check
+import compare
 from compare import Broken, Place
 
 TEXT = b"fn a() { x::f(); f(); f() }\n"
@@ -48,6 +49,11 @@ ROWS = [row("one", 9, 13), row("two", 17, 18), row("three", 22, 23, "noTarget")]
 REFERENCES = [{"document": KEY, "range": {"start": s, "end": s + 1}, "provenanceId": "p", "targetSyntaxId": "s"} for s in (9, 12)]
 
 
+def scope(symbol, name, start, end, kind="function"):
+    """A declaration, as a search gives it."""
+    return {"symbolId": symbol, "displayKey": f"a.rs#{name}", "kind": kind, "role": "production", "doc": 0, "range": {"start": start, "end": end}}
+
+
 class Fake:
     """Serves ROWS and REFERENCES, `limit` at a time, as both tools; `change` edits an answer.
 
@@ -55,20 +61,18 @@ class Fake:
     """
 
     def __init__(self, change=lambda offset, answer: None):
-        self.change, self.caller = change, {}
+        self.change, self.scopes, self.most = change, [scope("s", "a", 0, 27), {**scope("d", "x", 9, 20), "kind": "variable"}], 50
 
-    def call(self, tool, limit=0, offset=0, symbolId=None, **_):
+    def call(self, tool, limit=0, offset=0, query="", **_):
+        if tool == "trellis_find_symbols" and query.startswith("sid:v1:"):
+            hits = [s for s in self.scopes if ("sid:v1:" + s["symbolId"]).startswith(query)]
+            return {"evidenceBasis": BASIS, "catchingUp": False, "truncated": len(hits) > self.most,
+                    "data": {"documents": [DOCUMENT], "symbols": hits[:self.most]}}
         if tool == "trellis_find_symbols":
             answer = {"evidenceBasis": BASIS, "catchingUp": False, "data": {"documents": [DOCUMENT], "symbols": [
                 {"symbolId": "s", "stableLookupKey": "a.rs::a", "doc": 0, "nameRange": {"start": 3, "end": 4}}]}}
             answer = json.loads(json.dumps(answer))  # no part is shared
             self.change(0, answer)
-            return answer
-        if tool == "trellis_declaration":
-            answer = {"evidenceBasis": BASIS, "catchingUp": False, "data": {"documents": [DOCUMENT], "doc": 0, "displayKey": "a.rs#a",
-                      "declaration": {"syntaxId": "s", "role": "production", "range": {"start": 0, "end": 27}, **self.caller}}}
-            if symbolId != "s":
-                raise Broken(f"{tool}: not_found")
             return answer
         stream = [("incoming_call", r) for r in ROWS] + [("references", r) for r in REFERENCES]
         page = stream[offset:offset + limit]
@@ -207,7 +211,7 @@ FIELDS = {
     "range": [("the next call's", put("range", NEXT["range"]), "isn't the extent"), ("both calls", put("range", {"start": 9, "end": 20}), "isn't the extent")],
     "lines": [("another line", put("lines", {"start": 1, "end": 2}), "doesn't agree"), ("a line before it", put("lines", {"start": 0, "end": 1}), "doesn't agree")],
     "callerDisplayKey": [("another caller", put("callerDisplayKey", "a.rs#b"), "the caller")],
-    "ownerSyntaxId": [("another caller", put("ownerSyntaxId", "t"), "not_found")],
+    "ownerSyntaxId": [("another caller", put("ownerSyntaxId", "t"), "the caller"), ("one that can't run code", put("ownerSyntaxId", "d"), "the caller")],
     "callerRole": [("a test", put("callerRole", "test"), "the caller")],
     "binding": [("none", put("binding", None), "doesn't agree"), ("the next call's", put("binding", NEXT["binding"]), "doesn't agree"),
                 ("a field nobody knows", put("binding.build", "test"), "other fields")],
@@ -320,11 +324,32 @@ class Pages(unittest.TestCase):
         self.assertEqual(sorted(re.findall(r"^\| `(\S+)` \| ", text.split("## Every field of a caller row")[1].split("\n## ")[0], re.M)), sorted({*FIELDS, *check.DISPLAY}))
 
     def test_a_caller_that_is_elsewhere(self):
-        for caller in ({"range": {"start": 0, "end": 12}}, {"range": {"start": 10, "end": 27}}, {"role": "test"}, {"syntaxId": "t"}):
+        for scopes in ([scope("s", "a", 0, 12)], [scope("s", "a", 10, 27)], [{**scope("s", "a", 0, 27), "role": "test"}], [scope("t", "a", 0, 27)], []):
             reader = asker()
-            reader.mcp.caller = caller
-            with self.subTest(caller), self.assertRaisesRegex(Broken, "the caller"):
+            reader.mcp.scopes = scopes
+            with self.subTest(scopes), self.assertRaisesRegex(Broken, "the caller"):
                 reader.standalone("s")
+
+    def test_a_caller_with_a_nearer_one(self):
+        """The function around a closure is not the caller of what the closure calls, also when both forms say so."""
+        for kind in sorted(compare.CONTAINERS):
+            for form in ("standalone", "explore"):
+                reader = asker()
+                reader.mcp.scopes = [*reader.mcp.scopes, scope("c", "a.inner", 8, 16, kind)]
+                with self.subTest(kind=kind, form=form), self.assertRaisesRegex(Broken, "nearer to the call"):
+                    getattr(reader, form)("s")
+        named = lambda offset, answer: first(lambda r: r.update(ownerSyntaxId="c", callerDisplayKey="a.rs#a.inner"))(offset, answer)
+        for form in ("standalone", "explore"):
+            reader = asker(named)
+            reader.mcp.scopes = [*reader.mcp.scopes, scope("c", "a.inner", 8, 16, "anonymousFunction")]
+            rows = {r["call"]: r["caller"] for r in getattr(reader, form)("s")["rows"]}
+            self.assertEqual(rows["one"], {"kind": "anonymousFunction", "start": 8, "end": 16, "plain": False})
+            self.assertEqual(rows["two"], {"kind": "function", "start": 0, "end": 27, "plain": True})
+
+    def test_every_declaration_is_found_when_answers_are_cut(self):
+        reader = asker()
+        reader.mcp.scopes, reader.mcp.most = [scope(f"{i:032x}"[::-1], f"f{i}", 0, 27) for i in range(40)], 3
+        self.assertEqual(len(reader.scopes()), 40)
 
     def test_a_row_that_is_right_in_another_way(self):
         def whole(r):
