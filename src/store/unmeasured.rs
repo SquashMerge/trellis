@@ -7,6 +7,7 @@ use super::*;
 #[cfg(test)]
 mod attribute_tests;
 mod attributes;
+pub(crate) mod facts;
 #[cfg(test)]
 mod inert_tests;
 mod macros;
@@ -1352,8 +1353,19 @@ impl Identity {
     }
 
     /// This scope read inside an includer that does not prove every name: nothing is proved.
-    fn inherited(self) -> Self {
-        Self::poisoned(self.module_macros)
+    fn inherited(&self) -> Self {
+        Self::poisoned(self.module_macros.clone())
+    }
+
+    /// About how many bytes this holds in memory.
+    fn bytes(&self) -> usize {
+        let names = |names: &BTreeSet<Vec<u8>>| -> usize {
+            names.iter().map(|name| name.capacity() + 40).sum()
+        };
+        std::mem::size_of::<Self>()
+            + names(&self.untrusted)
+            + names(&self.module_macros)
+            + self.inert.len() * 16
     }
 
     /// A scope where no listed macro, `include!` or local macro is proved, and every lone
@@ -2544,7 +2556,7 @@ impl EvidenceResponse {
         version_id: &str,
         coverage: &crate::native_records::Coverage,
     ) -> Result<Option<DocumentRegions>> {
-        unmeasured_regions(&self.db, version_id, coverage)
+        unmeasured_regions(&self.db, &self.facts, version_id, coverage)
     }
 }
 
@@ -2554,6 +2566,7 @@ impl EvidenceResponse {
 /// inside one declaration, where every `include!` is a gap, so none is followed.
 pub(crate) fn unmeasured_regions(
     db: &Connection,
+    facts: &facts::Facts,
     version_id: &str,
     coverage: &crate::native_records::Coverage,
 ) -> Result<Option<DocumentRegions>> {
@@ -2584,6 +2597,7 @@ pub(crate) fn unmeasured_regions(
     let mut blob = None;
     let mut regions = read_regions(
         db,
+        facts,
         &mut blob,
         vid,
         usize::try_from(length)?,
@@ -2601,6 +2615,7 @@ pub(crate) fn unmeasured_regions(
 /// language, could spell, read whole within `scope`'s bounds. Anything else is a gap.
 fn included(
     db: &Connection,
+    facts: &facts::Facts,
     key: &crate::native_records::DocumentKey,
     path: String,
     parent: bool,
@@ -2681,6 +2696,7 @@ fn included(
     let mut blob = None;
     let text = read_region_bytes(
         db,
+        facts,
         &mut blob,
         vid,
         length,
@@ -2703,6 +2719,7 @@ fn included(
 #[allow(clippy::too_many_arguments)]
 fn read_regions<'b>(
     db: &'b Connection,
+    facts: &facts::Facts,
     blob: &mut Option<rusqlite::blob::Blob<'b>>,
     vid: i64,
     length: usize,
@@ -2712,12 +2729,13 @@ fn read_regions<'b>(
     scope: Option<&IncludeScope<'_>>,
 ) -> Result<DocumentRegions> {
     let ranges = ranges(recorded, length, gaps)?;
-    read_region_bytes(db, blob, vid, length, key, recorded, ranges, scope)
+    read_region_bytes(db, facts, blob, vid, length, key, recorded, ranges, scope)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn read_region_bytes<'b>(
     db: &'b Connection,
+    facts: &facts::Facts,
     blob: &mut Option<rusqlite::blob::Blob<'b>>,
     vid: i64,
     length: usize,
@@ -2746,20 +2764,23 @@ fn read_region_bytes<'b>(
     let rust_opaque = key.language == "rust" && recorded;
     let (regions, whole) = if rust_opaque {
         // The whole text says which macro names the document defines or imports.
-        let mut document = vec![0; length];
-        handle.read_at_exact(&mut document, 0)?;
+        let mut identity = facts.identity(&content_hash(db, vid)?, || {
+            let mut document = vec![0; length];
+            handle.read_at_exact(&mut document, 0)?;
+            Ok(Identity::of(&document))
+        })?;
+        if scope.is_some_and(|scope| scope.inherited.get()) {
+            identity = Arc::new(identity.inherited());
+        }
         let regions = ranges
             .into_iter()
-            .map(|(start, end)| (start, document[start..end].to_vec()))
-            .collect();
-        let identity = Identity::of(&document);
-        let identity = if scope.is_some_and(|scope| scope.inherited.get()) {
-            identity.inherited()
-        } else {
-            identity
-        };
+            .map(|(start, end)| {
+                let mut bytes = vec![0; end - start];
+                handle.read_at_exact(&mut bytes, start)?;
+                Ok((start, bytes))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut regions = rust_regions(regions, &key.path, &identity);
-        drop(document);
         for masks in regions
             .iter_mut()
             .filter_map(|region| region.masks.as_mut())
@@ -2775,7 +2796,9 @@ fn read_region_bytes<'b>(
                 };
                 let (path, (from, to), parent) = (std::mem::take(path), *literal, *parent);
                 let include = match scope {
-                    Some(scope) => included(db, key, path, parent, scope, !identity.clean())?,
+                    Some(scope) => {
+                        included(db, facts, key, path, parent, scope, !identity.clean())?
+                    }
                     None => Include::Gap,
                 };
                 if matches!(include, Include::Text(..)) {
@@ -2808,7 +2831,12 @@ fn read_region_bytes<'b>(
             .then(|| regions.iter().find(|region| region.start == 0))
             .flatten()
             .filter(|region| region.bytes.len() == length)
-            .map(|region| whole_region(&region.bytes, &key.path));
+            .map(|region| {
+                let hash = content_hash(db, vid)?;
+                let identity = facts.identity(&hash, || Ok(Identity::of(&region.bytes)))?;
+                Ok::<_, anyhow::Error>(whole_region(&region.bytes, &key.path, &identity))
+            })
+            .transpose()?;
         (regions, whole)
     };
     Ok(DocumentRegions {
@@ -2824,11 +2852,16 @@ fn read_region_bytes<'b>(
     })
 }
 
+fn content_hash(db: &Connection, vid: i64) -> Result<String> {
+    Ok(db
+        .prepare_cached("SELECT content_hash FROM document_versions WHERE vid=?1")?
+        .query_row([vid], |row| row.get(0))?)
+}
+
 /// A Rust document read whole, as one recorded region under its own identity. Its includes
 /// are not followed: a path is an `include` gap.
-fn whole_region(text: &[u8], path: &str) -> Region {
-    let identity = Identity::of(text);
-    rust_regions(vec![(0, text.to_vec())], path, &identity)
+fn whole_region(text: &[u8], path: &str, identity: &Identity) -> Region {
+    rust_regions(vec![(0, text.to_vec())], path, identity)
         .pop()
         .expect("one region in, one out")
 }
@@ -2879,6 +2912,7 @@ fn include_rename(text: &[u8]) -> Option<usize> {
 /// and before each document, so the deadline bounds the scan between documents.
 fn rust_blockers(
     db: &Connection,
+    facts: &facts::Facts,
     selected: &ReadRevision,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<BTreeMap<crate::native_records::DocumentKey, Blocker>> {
@@ -2886,7 +2920,7 @@ fn rust_blockers(
     let mut candidates = Vec::new();
     {
         let mut statement = db.prepare_cached(
-            "SELECT s.id,m.path,m.vid,d.byte_length,m.coverage_diagnostic
+            "SELECT s.id,m.path,m.vid,d.byte_length,m.coverage_diagnostic,d.content_hash
              FROM revision_documents m
              JOIN native_revisions r ON r.id=m.revision_id
              JOIN native_source_sets s ON s.id=r.source_set_id
@@ -2913,6 +2947,7 @@ fn rust_blockers(
                 row.get::<_, i64>(2)?,
                 usize::try_from(row.get::<_, i64>(3)?)?,
                 unread,
+                row.get::<_, String>(5)?,
             ));
         }
     }
@@ -2922,15 +2957,8 @@ fn rust_blockers(
     // so no one SQLite step scans the whole inventory (trellisbot on #1805).
     let mut holds =
         db.prepare_cached("SELECT instr(source_bytes,?2)>0 FROM document_versions WHERE vid=?1")?;
-    for (key, vid, length, unread) in candidates {
+    for (key, vid, length, unread, hash) in candidates {
         check()?;
-        if !unread
-            && !holds.query_row(params![vid, b"include".as_slice()], |row| {
-                row.get::<_, bool>(0)
-            })?
-        {
-            continue;
-        }
         if unread {
             blockers.insert(
                 key,
@@ -2942,26 +2970,34 @@ fn rust_blockers(
             );
             continue;
         }
-        let handle = match &mut blob {
-            Some(handle) => {
-                handle.reopen(vid)?;
-                handle
+        let rename = facts.rename(&hash, || {
+            if !holds.query_row(params![vid, b"include".as_slice()], |row| {
+                row.get::<_, bool>(0)
+            })? {
+                return Ok(None);
             }
-            None => blob.insert(db.blob_open(
-                rusqlite::MAIN_DB,
-                "document_versions",
-                "source_bytes",
-                vid,
-                true,
-            )?),
-        };
-        ensure!(
-            handle.len() == length,
-            SelectedIntegrity("store_unavailable: unmeasured source length".into())
-        );
-        let mut text = vec![0; length];
-        handle.read_at_exact(&mut text, 0)?;
-        if let Some(at) = include_rename(&text) {
+            let handle = match &mut blob {
+                Some(handle) => {
+                    handle.reopen(vid)?;
+                    handle
+                }
+                None => blob.insert(db.blob_open(
+                    rusqlite::MAIN_DB,
+                    "document_versions",
+                    "source_bytes",
+                    vid,
+                    true,
+                )?),
+            };
+            ensure!(
+                handle.len() == length,
+                SelectedIntegrity("store_unavailable: unmeasured source length".into())
+            );
+            let mut text = vec![0; length];
+            handle.read_at_exact(&mut text, 0)?;
+            Ok(include_rename(&text))
+        })?;
+        if let Some(at) = rename {
             blockers.insert(
                 key,
                 Blocker {
@@ -3265,7 +3301,7 @@ impl EvidenceResponse {
         };
         let scope = follow.then(|| IncludeScope::new(&selected.key, &tick, Some(keep)));
         let found = if blockers {
-            rust_blockers(&self.db, selected, &tick)?
+            rust_blockers(&self.db, &self.facts, selected, &tick)?
         } else {
             BTreeMap::new()
         };
@@ -3297,6 +3333,7 @@ impl EvidenceResponse {
             document_gaps.sort_unstable();
             let mut regions = read_regions(
                 &self.db,
+                &self.facts,
                 &mut blob,
                 vid,
                 length,
@@ -3402,7 +3439,7 @@ impl EvidenceResponse {
         });
         // #1802: every blocker of the revision counts for a Rust name, whatever is searched.
         let mut found = if names.keys().any(|(_, language)| *language == "rust") {
-            rust_blockers(&self.db, selected, &tick)?
+            rust_blockers(&self.db, &self.facts, selected, &tick)?
         } else {
             BTreeMap::new()
         };
@@ -3494,6 +3531,7 @@ impl EvidenceResponse {
             };
             let mut document = read_region_bytes(
                 &self.db,
+                &self.facts,
                 &mut blob,
                 vid,
                 length,
@@ -3755,6 +3793,7 @@ pub(crate) fn probe_any(
 /// nodes; a Sequence view probes the bodies it searched.
 pub(crate) fn callee_gaps<'d>(
     db: &Connection,
+    facts: &facts::Facts,
     selected: &ReadRevision,
     declarations: impl IntoIterator<Item = &'d crate::native_records::Declaration>,
     check: &mut dyn FnMut() -> Result<()>,
@@ -3776,7 +3815,7 @@ pub(crate) fn callee_gaps<'d>(
             SelectedIntegrity("store_unavailable: graph node scope absent".into())
         })?;
         let coverage = read_native_coverage_v8(db, &scope)?;
-        if let Some(document) = unmeasured_regions(db, &scope.version_id, &coverage)? {
+        if let Some(document) = unmeasured_regions(db, facts, &scope.version_id, &coverage)? {
             probe_any(db, &document, &probes, &mut unmeasured)?;
         }
     }
@@ -3807,7 +3846,7 @@ impl EvidenceResponse {
         let mut unmeasured = Unmeasured::default();
         match result.request.direction {
             GraphDirection::Callees => {
-                unmeasured = callee_gaps(&self.db, &selected, expanded, check)?;
+                unmeasured = callee_gaps(&self.db, &self.facts, &selected, expanded, check)?;
             }
             GraphDirection::Callers => {
                 let mut by_scope: BTreeMap<(String, String), Vec<Probe<'_>>> = BTreeMap::new();
@@ -4139,7 +4178,11 @@ mod tests {
                 masks: None,
             }],
             any_at: None,
-            whole: Some(whole_region(text.as_bytes(), "src/a.rs")),
+            whole: Some(whole_region(
+                text.as_bytes(),
+                "src/a.rs",
+                &Identity::of(text.as_bytes()),
+            )),
             searched: true,
         }
     }
