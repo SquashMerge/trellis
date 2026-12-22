@@ -3,7 +3,7 @@
 - **Issue:** [#1690](https://github.com/SquashMerge/trellis/issues/1690)
 - **Owner ruling:** extend the resident rust-analyzer driver to emit call-ness, expansion origin and triggers (owner, 2026-12-13, on [#1690](https://github.com/SquashMerge/trellis/issues/1690)); the design, accepted with the owner's rulings of 2026-12-16/17 on [#1728](https://github.com/SquashMerge/trellis/pull/1728). This is slice 4 of that design: C1, C2 and C6.
 - **Date:** 2026-12-21
-- **Ratification:** Ratified by the supervisor on 2026-12-21 under the owner's amendment-ratification delegation (2026-11-08); it implements slice 4 (C1, C2, C6, and D1–D5 for producer calls) of the owner-approved #1690 design; the sentences on code that an inactive `#[cfg]` removes were ratified the same way on 2026-12-22.
+- **Ratification:** Ratified by the supervisor on 2026-12-21 under the owner's amendment-ratification delegation (2026-11-08); it implements slice 4 (C1, C2, C6, and D1–D5 for producer calls) of the owner-approved #1690 design; the sentences on code that an inactive `#[cfg]` removes and on a macro defined twice were ratified the same way on 2026-12-22.
 - **Amends:** [#1684 admission and proof](1684-producer-references-in-native-gaps.md#admission-and-proof), [#1690 the descriptor's expansion extensions](1690-producer-calls-and-expansions.md#amendment-1690-the-descriptors-expansion-extensions), [Measured anchor joins](../../semantic-evidence/contract-v1.md#measured-anchor-joins)
 
 #1684 admits a proved producer use inside a native `reference` gap and says nothing about
@@ -54,6 +54,9 @@ library and a binary share, that is one of the readings only. It says nothing ab
 The analysed build may not contain the call. A macro's argument or body can hold code that an
 inactive `#[cfg]` removes; rust-analyzer still resolves names there, and its sidecar doesn't mark
 them as removed.
+When a file defines a `macro_rules!` name more than once, rust-analyzer can expand an invocation
+with the wrong definition, so a row can name a function that invocation doesn't call. Check the
+source before relying on such a row.
 
 **One winning proof.** All of a fact's fields come from one proof. Within a producer the order
 is: a call before a reference; then origin `source`, `definitionBody`, `generated`, and an
