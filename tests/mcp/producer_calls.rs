@@ -636,9 +636,13 @@ fn gap_candidates(answer: &Value) -> Vec<Value> {
 #[test]
 fn the_traversal_measurement_adds_only_producer_calls() {
     use trellis::graph_query::{GraphDirection, GraphQuery};
-    let checkout = ReferenceCheckout::publish_expanded(1, 1);
+    let checkout = ReferenceCheckout::publish_expanded(true, 1, 1);
     let store = trellis::testing::retry_admission(|| {
-        trellis::store::Store::open(checkout.topology.clone(), checkout.identity.clone())
+        let root = &checkout.identity.root;
+        trellis::store::Store::open(
+            checkout.topology.clone(),
+            trellis::store::topology::WorkspaceIdentity::discover(Some(root), root)?,
+        )
     });
     let minute = std::time::Duration::from_secs(60);
     for (direction, root) in [
