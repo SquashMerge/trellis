@@ -3946,7 +3946,10 @@ impl EvidenceResponse {
         // #1674: every searched document whose unmeasured source could hold a call spelled
         // with the selected name, in path order, whatever the page emits. The reads are
         // grouped and charged to the call's deadline.
-        let mut unmeasured = super::unmeasured::Unmeasured::default();
+        let mut unmeasured = super::unmeasured::Unmeasured {
+            textual: Some(Default::default()),
+            ..Default::default()
+        };
         if let Some(lookup) = owner.declaration.lookup_key.as_deref() {
             let keep = |key: &DocumentKey| {
                 key.source_set_id == selected_key.source_set_id
@@ -3954,12 +3957,13 @@ impl EvidenceResponse {
                     && sources.is_none_or(|sources| sources.contains(key))
             };
             let rust = selected_key.language == "rust";
+            // #1795: each gap document's cause, and the documents searched, for `textual`.
+            unmeasured.textual = Some(super::unmeasured::Textual {
+                searched: self.mcp_searched_documents(&selected, &keep, check)?,
+                ..Default::default()
+            });
             self.mcp_scope_each(&selected, &keep, true, rust, check, &mut |_, document| {
-                self.mcp_probe_unmeasured(
-                    document,
-                    super::unmeasured::Probe::Name(lookup),
-                    &mut unmeasured,
-                )
+                self.mcp_classify_unmeasured(document, lookup, &mut unmeasured)
             })?;
         }
         // The same binding reader the emitted callers' annotations use (#466), built only

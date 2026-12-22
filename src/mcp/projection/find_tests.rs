@@ -151,6 +151,7 @@ fn zero_hits_report_scope_counts_without_document_rows() {
         // The scope that overflowed the cap with per-document rows now fits.
         // #1674: find is partial where unmeasured source could hold a matching name.
         let unmeasured = |path: &str| crate::store::unmeasured::Unmeasured {
+            textual: None,
             documents: 1,
             samples: vec![crate::store::unmeasured::UnmeasuredPlace {
                 path: path.into(),

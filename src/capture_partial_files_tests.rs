@@ -82,3 +82,24 @@ fn pinned_rust_grammar_rejects_an_attribute_on_a_struct_pattern_field() {
         "fn f(s: S) { let S { a, #[cfg(feature = \"x\")] b: _ } = s; }\n"
     ));
 }
+
+/// #1795: the pinned tree-sitter-rust recovers on a `${…}` metavariable expression and on a
+/// comment between `$` and a metavariable, which Rust accepts, so a document holding either is
+/// unmeasured whole. The whole-document controls in `store::unmeasured` and
+/// `mcp::projection::completeness_tests` rely on it.
+#[test]
+fn pinned_rust_grammar_recovers_on_metavariable_controls() {
+    let parse = |text: &str| {
+        let mut parser = crate::measured_parse::parser();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        parser.parse(text, None).unwrap().root_node().has_error()
+    };
+    assert!(parse(
+        "macro_rules! build { () => { crate::defs::${concat(open_, store)}() }; }\n"
+    ));
+    assert!(parse(
+        "macro_rules! pass { ($x:tt) => { $ /*c*/ x }; }\npub fn g() {}\n"
+    ));
+}

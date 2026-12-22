@@ -178,7 +178,7 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 74);
+  assert.equal(describe.toolVersion.const, 75);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -415,8 +415,12 @@ test("call lists accept offset and validate slim compact rows and the page", () 
     // with no cursor; the page is a cursor only.
     const list = { scope: "nativeCalls", status: "partial", gapDocuments: 27 };
     assert.ok(item({ ...slim, list }), JSON.stringify(item.errors));
+    // #1795: only incoming calls may be `textual`.
+    const textual = { ...list, status: "textual" };
+    if (name === "trellis_incoming_calls") assert.ok(item({ ...slim, list: textual }), JSON.stringify(item.errors));
     for (const invalid of [{ ...list, nextOffset: 50 }, (({ scope, ...rest }) => rest)(list),
-      { ...list, scope: "calls" }, { ...list, status: "textual" }, (({ gapDocuments, ...rest }) => rest)(list)]) {
+      { ...list, scope: "calls" }, (({ gapDocuments, ...rest }) => rest)(list),
+      ...(name === "trellis_incoming_calls" ? [{ ...list, status: "textual-ish" }] : [textual])]) {
       assert.equal(item({ ...slim, list: invalid }), false, JSON.stringify(invalid));
     }
     const page = ajv.compile({ $defs: tool.outputSchema.$defs, ...data.properties.page });

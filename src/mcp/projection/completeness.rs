@@ -1,7 +1,10 @@
 //! #1674: one answer's completeness, scoped to the sites it covers. The status is `complete`
 //! only when the answer holds the whole relation, every site in it is proven, and no
 //! unmeasured source in the searched scope could hold another site; otherwise `partial`.
-use crate::store::unmeasured::Unmeasured;
+//! #1795: an incoming-calls answer is `textual` in between: the whole relation, every site
+//! Trellis can bind listed, and every searched document whose unmeasured source spells the
+//! name named as a candidate, as far as the selected captured text shows.
+use crate::store::unmeasured::{Cause, Textual, Unmeasured};
 use serde_json::{Value, json};
 
 pub(in crate::mcp) fn reference_coverage(documents: u64) -> Value {
@@ -73,6 +76,10 @@ pub struct Sites<'a> {
     /// #1690: a `segment:"producer"` page, which lists no native call: its counts never
     /// prove the native relation.
     pub producer_only: bool,
+    /// #1795: a pinned last page past offset 0, whose counts cover the whole relation (#1700).
+    pub pinned: bool,
+    /// #1795: name matches #1638 left out as pointing elsewhere whose binding is not fresh.
+    pub omitted_unproven: u64,
 }
 
 /// How many unproven groups and unexpanded nodes a call graph's completeness names.
@@ -128,6 +135,55 @@ impl Sites<'_> {
             && self.unmeasured.documents == 0
     }
 
+    /// #1795: the answer covers the whole relation and no gap document keeps it `partial`, so
+    /// a text search of the searched documents' captured text finds nothing it does not name.
+    pub fn textual(&self) -> bool {
+        !self.complete()
+            && self.more == More::None
+            && !self.producer_only
+            && self.offset == 0
+            && self.unmeasured.textual.as_ref().is_some_and(Textual::clear)
+    }
+
+    /// #1795: an incoming-calls answer's textual summary. A page that read no gap causes (a
+    /// producer page, or an answer with no name to search) counts its gap documents as
+    /// `include`, the conservative cause.
+    fn incoming_textual(&self) -> Option<std::borrow::Cow<'_, Textual>> {
+        if self.relation != Relation::Callers || self.graph.is_some() {
+            return None;
+        }
+        if let Some(textual) = &self.unmeasured.textual {
+            return Some(std::borrow::Cow::Borrowed(textual));
+        }
+        let mut textual = Textual::default();
+        if self.unmeasured.documents > 0 {
+            textual
+                .causes
+                .insert(Cause::Include.code(), self.unmeasured.documents);
+        }
+        textual.blocking = self
+            .unmeasured
+            .samples
+            .iter()
+            .map(|place| crate::store::unmeasured::TextualGap {
+                path: place.path.clone(),
+                line: place.line,
+                cause: Cause::Include.code(),
+            })
+            .collect();
+        Some(std::borrow::Cow::Owned(textual))
+    }
+
+    pub fn status(&self) -> &'static str {
+        if self.complete() {
+            "complete"
+        } else if self.textual() {
+            "textual"
+        } else {
+            "partial"
+        }
+    }
+
     /// The closed `completeness` object, a few hundred bytes whatever the answer's size.
     pub fn value(&self) -> Value {
         // #1790: `limits` names what a name match cannot see; the note no longer repeats it.
@@ -161,7 +217,9 @@ impl Sites<'_> {
                     sites(self.unproven)
                 ));
             }
-            if self.unmeasured.documents > 0 {
+            if let Some(textual) = &self.unmeasured.textual {
+                self.textual_clauses(textual, &mut clauses);
+            } else if self.unmeasured.documents > 0 {
                 clauses.push(format!(
                     "unmeasured source in {} {} could hold a site (see gaps)",
                     self.unmeasured.documents,
@@ -214,7 +272,7 @@ impl Sites<'_> {
             first.make_ascii_uppercase();
         }
         let mut value = json!({
-            "status":if self.complete() {"complete"} else {"partial"},
+            "status":self.status(),
             "truncated":self.more != More::None,
             "boundSites":self.bound,
             "unprovenSites":self.unproven,
@@ -225,6 +283,19 @@ impl Sites<'_> {
             "limits":limits,
             "note":format!("{note}."),
         });
+        if let Some(textual) = self.incoming_textual() {
+            let textual = textual.as_ref();
+            let mut causes: Vec<(&str, u64)> =
+                textual.causes.iter().map(|(code, n)| (*code, *n)).collect();
+            causes.sort_by(|a, b| b.1.cmp(&a.1).then(rank(a.0).cmp(&rank(b.0))));
+            value["gaps"] = textual.gaps().iter().map(|gap| gap.value()).collect();
+            value["causes"] = causes
+                .iter()
+                .map(|(cause, count)| json!({"cause":cause,"count":count}))
+                .collect();
+            value["gapCandidates"] = textual.candidates.iter().map(|row| row.value()).collect();
+            value["unverifiedIncludes"] = json!(textual.unverified_includes);
+        }
         if let Some(graph) = &self.graph {
             value["unproven"] = graph
                 .unproven
@@ -245,8 +316,155 @@ impl Sites<'_> {
     /// The scoped `coverageIncomplete` warning (warnings-v1): present only when unmeasured
     /// source could hold a site of this answer.
     pub fn warning(&self) -> Option<Value> {
-        unmeasured_warning(self.unmeasured, "a site of this answer")
+        let Some(textual) = &self.unmeasured.textual else {
+            return unmeasured_warning(self.unmeasured, "a site of this answer");
+        };
+        let documents = self.unmeasured.documents;
+        if documents == 0 {
+            return None;
+        }
+        // #1795: fixed text, counts and cause codes: no path and no name.
+        let mut blocking: Vec<(&str, u64)> = textual
+            .causes
+            .iter()
+            .filter(|(code, _)| rank(code) <= rank(Cause::Bounds.code()))
+            .map(|(code, n)| (*code, *n))
+            .collect();
+        blocking.sort_by(|a, b| b.1.cmp(&a.1).then(rank(a.0).cmp(&rank(b.0))));
+        let message = if !blocking.is_empty() {
+            let named: Vec<String> = blocking
+                .iter()
+                .take(2)
+                .map(|(code, n)| format!("{code} {n}"))
+                .collect();
+            format!(
+                "Unmeasured source in {documents} {} could hold a site of this answer ({}); see completeness.gaps and gapCandidates.",
+                plural(documents, "document", "documents"),
+                named.join(", ")
+            )
+        } else if self.textual() {
+            let mut message = format!(
+                "Unmeasured source in {documents} {}; none spells the name in code",
+                plural(documents, "document", "documents")
+            );
+            if textual.unverified_includes > 0 {
+                message.push_str(&format!(
+                    "; {}",
+                    unverified_clause(textual.unverified_includes)
+                ));
+            }
+            message.push('.');
+            message
+        } else {
+            format!(
+                "Unmeasured source in {documents} {}; none spells the name in code; this page does not cover the whole relation (see note).",
+                plural(documents, "document", "documents")
+            )
+        };
+        Some(json!({"code":"coverageIncomplete","message":message,"provenanceId":null}))
     }
+
+    /// #1795: the note's status, unverified and unseen clauses for an incoming-calls answer.
+    /// They hold integers and fixed text only.
+    fn textual_clauses(&self, textual: &Textual, clauses: &mut Vec<String>) {
+        if self.pinned {
+            clauses.push(
+                "counts cover the whole relation at the pinned basis; previous pages hold its other rows"
+                    .into(),
+            );
+        }
+        if self.omitted_unproven > 0 {
+            clauses.push(format!(
+                "{} more name {} pointing elsewhere {} unproven; includeElsewhere:true lists them",
+                self.omitted_unproven,
+                plural(self.omitted_unproven, "match", "matches"),
+                plural(self.omitted_unproven, "is", "are")
+            ));
+        }
+        let documents = |n: u64| plural(n, "document", "documents");
+        let literal = textual.count(Cause::Literal);
+        if self.textual() {
+            let searched = textual.searched;
+            if literal == 0 {
+                clauses.push(format!(
+                    "in the {searched} searched {} at this basis, no unmeasured code spells the name",
+                    documents(searched)
+                ));
+            } else {
+                clauses.push(format!(
+                    "in the {searched} searched {} at this basis, the name appears in unmeasured source only in the macro strings of {literal} {} (gapCandidates)",
+                    documents(searched),
+                    documents(literal)
+                ));
+            }
+            if textual.unverified_includes > 0 {
+                clauses.push(unverified_clause(textual.unverified_includes));
+            }
+            let unseen = textual.count(Cause::MacroText);
+            if unseen > 0 {
+                clauses.push(format!(
+                    "not seen: names that macros in {unseen} {} could build",
+                    documents(unseen)
+                ));
+            }
+            return;
+        }
+        let spelled = textual.count(Cause::Name) + textual.count(Cause::Alias);
+        if spelled > 0 {
+            clauses.push(format!(
+                "unmeasured code spells the name in {spelled} {} (gapCandidates)",
+                documents(spelled)
+            ));
+        }
+        let include = textual.count(Cause::Include);
+        if include > 0 {
+            let outside = if textual.outside > 0 {
+                format!(
+                    ", {} of them outside the searched documents,",
+                    textual.outside
+                )
+            } else {
+                String::new()
+            };
+            clauses.push(format!(
+                "{include} {}{outside} can bring in text Trellis did not read (see gaps)",
+                documents(include)
+            ));
+        }
+        let unread = textual.count(Cause::Unread);
+        if unread > 0 {
+            clauses.push(format!(
+                "{unread} {} not read (see gaps)",
+                plural(unread, "document was", "documents were")
+            ));
+        }
+        let bounds = textual.count(Cause::Bounds);
+        if bounds > 0 {
+            clauses.push(format!(
+                "{bounds} more {} the name in macro strings than the summary lists",
+                plural(bounds, "document spells", "documents spell")
+            ));
+        }
+    }
+}
+
+fn plural(n: u64, one: &'static str, many: &'static str) -> &'static str {
+    if n == 1 { one } else { many }
+}
+
+fn unverified_clause(n: u64) -> String {
+    format!(
+        "{n} unverified OUT_DIR {} beyond this claim (see gaps)",
+        plural(n, "include is", "includes are")
+    )
+}
+
+/// A cause code's rank, for ordering ties.
+fn rank(code: &str) -> usize {
+    crate::store::unmeasured::CAUSES
+        .iter()
+        .position(|known| *known == code)
+        .unwrap_or(usize::MAX)
 }
 
 /// #1790: the `scope` of a native call list's marker. Its status is the native call

@@ -96,6 +96,8 @@ This extends #1674's summary.
 - **Explore and graphs.** Explore sections and call graphs are unchanged.
 *Amended by [#1690: a page past the native calls recounts them when pinned, and `segment:"producer"` is partial](1690-producer-calls-and-paging.md#standalone-call-lists).*
 
+*Amended by [#1795: a `textual` status for incoming calls](1795-textual-completeness.md).*
+
 ## Compact rows
 
 With `compact:true`, each `callers` and `calls` item is the compact Explore row of

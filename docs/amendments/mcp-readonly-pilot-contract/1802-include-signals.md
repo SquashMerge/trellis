@@ -34,6 +34,8 @@ An opaque Rust region could hold any name, wherever it holds any of these:
 - **A macro invoked through a metavariable** (`$m!`, `$m ! $args`), whatever its tokens.
 - **Any `mod` token in a macro's tokens** (#1788 C4, unchanged).
 
+*Amended by [#1795: a `textual` status for incoming calls](1795-textual-completeness.md).*
+
 Each holds any name from its own first token. A followed include whose text holds one carries
 it to the including region, at any depth, as #1738's summaries already do. The scan treats a comment between `$` and its
 name as part of the metavariable (`$ /* … */ m!`), and never takes a keyword-named metavariable

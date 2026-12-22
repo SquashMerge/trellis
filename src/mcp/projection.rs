@@ -1897,6 +1897,8 @@ fn project_outgoing(
         offset: from,
         graph: None,
         producer_only: !paging.native(),
+        pinned: false,
+        omitted_unproven: 0,
     };
     let warnings = call_warnings(
         sites.warning(),
@@ -2265,6 +2267,8 @@ fn graph_sites<'a>(
         offset: 0,
         graph: Some(detail),
         producer_only: false,
+        pinned: false,
+        omitted_unproven: 0,
     }
 }
 
@@ -2721,6 +2725,8 @@ fn project_incoming(
         Paging::Standalone { .. } => incoming_sites(result, semantic, 0..count),
     };
     let (bound_sites, unproven_sites, from) = paging.sites(page_sites, result.before, next);
+    // #1795: a pinned last page past offset 0 counts the whole relation (#1700).
+    let pinned = matches!(paging, Paging::Standalone { offset, .. } if offset > 0) && from == 0;
     let sites = completeness::Sites {
         relation: completeness::Relation::Callers,
         bound: bound_sites,
@@ -2730,6 +2736,12 @@ fn project_incoming(
         offset: from,
         graph: None,
         producer_only: !paging.native(),
+        pinned,
+        omitted_unproven: if result.points_elsewhere_omitted > 0 {
+            result.points_elsewhere_unproven
+        } else {
+            0
+        },
     };
     let warnings = call_warnings(
         sites.warning(),

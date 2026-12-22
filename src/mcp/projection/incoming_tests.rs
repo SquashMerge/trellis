@@ -360,6 +360,7 @@ fn compact_incoming_scope_drops_only_zero_tuple_languages() {
     let mut result = fixture(0, false, 0);
     result.scope[3] = [2, 1, 1, 0, 4];
     result.unmeasured = crate::store::unmeasured::Unmeasured {
+        textual: None,
         documents: 1,
         samples: vec![crate::store::unmeasured::UnmeasuredPlace {
             path: "src/a.js".into(),
@@ -371,7 +372,8 @@ fn compact_incoming_scope_drops_only_zero_tuple_languages() {
     assert_eq!(empty["warnings"][0]["code"], "coverageIncomplete");
     assert_eq!(
         empty["data"]["completeness"]["gaps"],
-        json!([{"path":"src/a.js","line":2}])
+        // #1795: an answer read without gap causes counts its gap documents as `include`.
+        json!([{"path":"src/a.js","line":2,"cause":"include"}])
     );
     assert_eq!(empty["data"]["scopeCoverage"][0]["coverage"]["partial"], 1);
 }

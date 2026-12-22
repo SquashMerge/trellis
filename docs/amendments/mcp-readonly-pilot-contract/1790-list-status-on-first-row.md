@@ -77,6 +77,8 @@ reference and observed-user rows:  list:{status:"complete"|"partial", gapDocumen
     continuation check.
   - The lone-row rules are unchanged.
 
+*Amended by [#1795: a `textual` status for incoming calls](1795-textual-completeness.md).*
+
 ## Page
 
 `page` is a cursor again. Remove `completeness` from these pages:
@@ -116,6 +118,8 @@ The acceptance covers Explore and compares a **fixed retained payload**. The sup
 wrote #1790's acceptance line, clarified on 2026-12-20 that completeness overhead must not
 grow, and that pages need not hold fewer rows. For the same retained rows and hints, every
 Explore response is no larger than its pre-#1740 shape.
+
+*Amended by [#1795: a `textual` status for incoming calls](1795-textual-completeness.md).*
 
 Against that shape, each completeness header saves its note's fixed sentence and carries at
 most one marker on the page:
