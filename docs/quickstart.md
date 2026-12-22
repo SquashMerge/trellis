@@ -198,6 +198,23 @@ Claude Code versions with MCP skills support also get four Trellis skills from t
 }
 ```
 
+**Antigravity (`agy`).** Google's Antigravity shows the model only a tool result's text, so add `--text-results`: without it the agent sees a one-line summary and none of Trellis's data. Put this in `.agents/mcp_config.json` at the root of your repository, or in `~/.gemini/config/mcp_config.json` for every project:
+
+```json
+{
+  "mcpServers": {
+    "trellis": {
+      "command": "/absolute/path/to/trellis",
+      "args": ["mcp", "--workspace", "/absolute/path/to/repo", "--text-results"]
+    }
+  }
+}
+```
+
+With `--text-results`, each result's text is the whole answer as JSON, `structuredContent` is left out and tools advertise no output schemas. The answers hold the same data. Use it for any other client that forwards only the text, and leave it out for the clients above. It works with `--tools explore` and `--tools all`, but not with `--full-output-schemas`.
+
+Antigravity loads MCP tools lazily, so the agent opens a tool's schema file before its first call. By default it waits up to 3 minutes for a call and 5 minutes for the server to connect (`timeoutSeconds` changes both), far longer than Trellis takes to answer.
+
 **In use.** The first call on a new checkout can return `index_not_ready` while it indexes. It's safe to retry after a few seconds. A CLI read (`trellis symbols`, `query`, `references`, `rules check`, `metrics` or `status`) on a new checkout instead starts indexing and waits for it, printing progress to stderr; you never need to run `trellis index` first (owner ruling 2026-11-09, #842). Use Trellis to find symbols, follow calls and references, and check architecture rules. Start with `trellis_workspace_describe` to see what evidence each language has, and open returned paths and lines with your own file reader.
 
 For an excerpt from the indexed snapshot, call `trellis_declaration` with `includeBody:true`.

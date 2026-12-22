@@ -2100,6 +2100,7 @@ pub fn relay_stdio(
     workspace: &crate::store::topology::WorkspaceIdentity,
     schemas: crate::mcp::catalog::OutputSchemas,
     tool_set: crate::mcp::catalog::ToolSet,
+    stdout: impl io::Write,
     mut reconnect: impl FnMut(Instant) -> io::Result<UnixStream>,
 ) -> io::Result<()> {
     let doorbell = std::sync::Arc::new(Doorbell::default());
@@ -2178,7 +2179,7 @@ pub fn relay_stdio(
         due: Default::default(),
         mode: crate::mcp::session::Mode::Unselected,
         eof: false,
-        stdout: io::stdout().lock(),
+        stdout,
         daemon: first,
         generation: 0,
         restart_required,
