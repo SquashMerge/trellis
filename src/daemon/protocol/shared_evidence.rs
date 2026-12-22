@@ -1,15 +1,12 @@
 //! A rules check's reply with each repeated evidence value written once (#1823).
 //!
 //! An evidence entry repeats its proof's basis, its documents, its target and its owner, and
-//! a large checkout has tens of thousands of entries. The CLI asks for the shared form with
-//! [`SHARE`] and restores the reply before it prints it, so nothing of the answer changes. A
-//! caller that doesn't ask, such as an older CLI, gets the plain reply.
+//! a large checkout has tens of thousands of entries. The CLI restores the reply before it
+//! prints it, so nothing of the answer changes.
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// The request's field that asks for the shared form.
-pub const SHARE: &str = "shareEvidence";
 /// The reply's table of the shared values.
 const VALUES: &str = "evidenceValues";
 /// The most bytes an architecture read's reply may take, as it is sent.
@@ -50,7 +47,7 @@ pub fn share(reply: &mut Value) -> Result<()> {
     Ok(())
 }
 
-/// Undoes [`share`]. A reply without a table is already plain.
+/// Undoes [`share`]. A reply without a table, such as another command's, stays as it is.
 pub fn restore(reply: &mut Value) -> Result<()> {
     let Some(values) = reply.as_object_mut().and_then(|reply| reply.remove(VALUES)) else {
         return Ok(());

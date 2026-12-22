@@ -4080,31 +4080,28 @@ paths = ["src/low.rs"]
     }
     assert_eq!(payload["testOnly"].as_array().unwrap().len(), 1);
     assert_eq!(payload["testOnly"][0]["referenceCount"], 1);
-    // #1823: the daemon shares repeated evidence only with a caller that asks for it, and
-    // the CLI prints the plain answer.
-    let ask = |share: bool| {
-        use trellis::daemon::{client, protocol};
-        let request = protocol::Request {
-            id: 1,
-            operation: "rules_check".into(),
-            payload: serde_json::json!({"workspace": root, "shareEvidence": share, "args": {
-                "paths": ["src/low.rs"], "expectedBasis": {
-                    "indexGeneration": basis["indexGeneration"],
-                    "indexRevision": basis["indexRevision"]}}}),
-        };
-        let socket = daemon_socket(&home).unwrap();
-        let connect = || {
-            let stream = std::os::unix::net::UnixStream::connect(&socket)?;
-            stream.set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))?;
-            Ok(stream)
-        };
-        client::call(&request, true, connect).unwrap().payload["result"].take()
+    // #1823: the daemon sends each repeated evidence value once, and the CLI prints them all.
+    let request = trellis::daemon::protocol::Request {
+        id: 1,
+        operation: "rules_check".into(),
+        payload: serde_json::json!({"workspace": root, "args": {
+            "paths": ["src/low.rs"], "expectedBasis": {
+                "indexGeneration": basis["indexGeneration"],
+                "indexRevision": basis["indexRevision"]}}}),
     };
-    assert_eq!(ask(false).to_string(), checked.to_string());
-    let mut shared = ask(true);
-    assert!(shared["payload"]["instances"][0]["evidence"][0]["owner"].is_u64());
-    trellis::daemon::protocol::shared_evidence::restore(&mut shared).unwrap();
-    assert_eq!(shared.to_string(), checked.to_string());
+    let socket = daemon_socket(&home).unwrap();
+    let connect = || {
+        let stream = std::os::unix::net::UnixStream::connect(&socket)?;
+        stream.set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))?;
+        Ok(stream)
+    };
+    let mut sent = trellis::daemon::client::call(&request, true, connect)
+        .unwrap()
+        .payload["result"]
+        .take();
+    assert!(sent["payload"]["instances"][0]["evidence"][0]["owner"].is_u64());
+    trellis::daemon::protocol::shared_evidence::restore(&mut sent).unwrap();
+    assert_eq!(sent.to_string(), checked.to_string());
     assert_eq!(payload["rulesFile"]["path"], ".trellis/rules.toml");
     assert_eq!(payload["rulesFile"]["source"], "checkout-config");
 
