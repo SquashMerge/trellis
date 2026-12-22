@@ -112,7 +112,7 @@ class Fake:
             answer = {"basis": BASIS, "catchingUp": False, "data": {"sections": [{
                 "rows": [{"type": t, "row": r} for t, r in page],
                 "page": {"offset": offset, "nextOffset": after, "total": len(stream)},
-                "meta": {"referenceProvenance": cited, "native": {**shared, "incoming": counts}}}]}}
+                "meta": {"referenceProvenance": cited, "native": {**shared, "root": {"symbolId": "s"}, "incoming": counts}}}]}}
         else:
             answer = {"evidenceBasis": BASIS, "catchingUp": False, "data": {
                 "symbolId": "s", **shared, "callers": calls + made,
@@ -512,10 +512,9 @@ class Pages(unittest.TestCase):
                 getattr(asker(widen), form)("s")
 
     def test_a_whole_call_that_starts_before_its_callee(self):
-        """`x .f()`, joined by the whole call: its receiver is part of it, and no less and no more."""
-        text = TEXT.replace(b"x::f()", b"x .f()")
-        old, new = DOCUMENT["contentHash"], hashlib.sha256(text).hexdigest()
-        def world(start):
+        """`x .f()`, joined by the whole call: its receiver is part of it, and no less and no more. A keyword isn't."""
+        def world(text, start):
+            old, new = DOCUMENT["contentHash"], hashlib.sha256(text).hexdigest()
             def change(offset, answer):
                 def method(r):
                     r.update(calleeRange={"start": 12, "end": 13}, calleeText="f", range={"start": start, "end": 15})
@@ -529,11 +528,12 @@ class Pages(unittest.TestCase):
             search = reader.mcp.call
             reader.mcp.call = lambda tool, **how: json.loads(json.dumps(search(tool, **how)).replace(old, new))
             return reader
-        for form in ("standalone", "explore"):
-            self.assertEqual(getattr(world(9), form)("s"), asker().standalone("s"))
-            for start in (7, 8, 10, 11, 12):
-                with self.subTest(form=form, start=start), self.assertRaisesRegex(Broken, "isn't the extent"):
-                    getattr(world(start), form)("s")
+        for text in (TEXT.replace(b"x::f()", b"x .f()"), TEXT.replace(b"fn a() { x::f()", b"fn a(){if[].f()")):
+            for form in ("standalone", "explore"):
+                self.assertEqual(getattr(world(text, 9), form)("s"), asker().standalone("s"))
+                for start in (7, 8, 10, 11, 12):
+                    with self.subTest(text=text[:15], form=form, start=start), self.assertRaisesRegex(Broken, "isn't the extent"):
+                        getattr(world(text, start), form)("s")
 
     def test_where_a_call_starts(self):
         """`^` is where the call of `f` starts, in the ways that the fixtures write one."""
@@ -549,23 +549,6 @@ class Pages(unittest.TestCase):
         # `g (x)` is a call too, and this check doesn't read it as one.
         with self.assertRaisesRegex(Broken, "isn't an operand"):
             check.call_start(b"g (x).f(", 6)
-
-    def test_a_keyword_is_no_part_of_a_call(self):
-        """The true range of `(x).f()` in `return(x).f()` passes, and one from `return` on doesn't."""
-        text = b"fn a() { return(x).f(); }"
-        at, digest = text.index(b"f("), hashlib.sha256(text).hexdigest()
-        for start, right in ((text.index(b"(x)"), True), (text.index(b"return"), False)):
-            row, reader = copy.deepcopy(ROWS[0]), asker()
-            reader.sources = {"a.rs": text}
-            row.update(calleeRange={"start": at, "end": at + 1}, calleeText="f", range={"start": start, "end": at + 3})
-            row["binding"]["join"]["anchor"].update(kind="invocation", range=row["range"], contentHash=digest)
-            data = {"documents": [{**DOCUMENT, "contentHash": digest}], "semanticBases": [BASE],
-                    "provenance": [{**proof("of one", 0), "contentHash": digest}]}
-            if right:
-                reader.proven("s", row, data)
-            else:
-                with self.assertRaisesRegex(Broken, "isn't the extent"):
-                    reader.proven("s", row, data)
 
     def test_a_row_that_is_right_in_another_way(self):
         def whole(r):
@@ -600,6 +583,11 @@ class Pages(unittest.TestCase):
     def test_a_row_type_nobody_knows(self):
         with self.assertRaisesRegex(Broken, "unknown type"):
             asker(on(0, lambda d: d["sections"][0]["rows"][0].update(type="producer_call"))).explore("s")
+
+    def test_every_page_of_explore_is_of_the_function_asked_about(self):
+        for offset in (0, 2, 4):
+            with self.subTest(offset), self.assertRaisesRegex(Broken, "Explore answered for t"):
+                asker(on(offset, lambda d: d["sections"][0]["meta"]["native"]["root"].update(symbolId="t"))).explore("s")
 
     def test_each_field_can_break_it(self):
         """Every field the reader reads, on every page: a wrong value fails it or changes the answer."""

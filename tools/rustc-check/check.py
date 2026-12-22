@@ -497,6 +497,8 @@ class Asker:
                                         offset=offset, expectedBasis=self.basis)
             [section] = answer["data"]["sections"]
             native, tagged = section["meta"]["native"], section["rows"]
+            if native["root"]["symbolId"] != symbol:
+                raise Broken(f"asked for {symbol}, and Explore answered for {native['root']['symbolId']}")
             if odd := {t["type"] for t in tagged} - {"incoming_call", "producerCalls", "references"}:
                 raise Broken(f"{symbol}: Explore lists rows of an unknown type, {sorted(odd)}")
             self.pinned(answer, native["documents"])

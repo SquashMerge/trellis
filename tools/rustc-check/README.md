@@ -228,7 +228,12 @@ Such a row stands for every call of the function that the macro makes, so it is 
 expanded, in the file it included, or, for a derive, at a name inside the item, which one of its attributes gave. The
 compiler doesn't say which derive took that name, so a row at the wrong derive of the same item isn't noticed.
 
-Not checked: a proof's `derivedFrom`, which names a record of the producer's own artifact.
+Not checked: a proof's `derivedFrom`, which names a record of the producer's own artifact, and whether a producer
+call that no source text names is `definitionBody` or `generated`: one for the other gives the same findings.
+
+The check reads where a call starts and ends only as the fixtures write calls. Another spelling, such as `m! (x).f()`,
+`b"x".f()`, or a comment ending in a full stop right before `f()`, can give the wrong extent. A right row is then refused, so
+the run stops and says so.
 
 `rustc`'s record names the function whose body was type-checked, which for a closure is the one around it, so it
 can't say who the caller is.
