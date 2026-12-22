@@ -11,13 +11,16 @@ use crate::store::mcp_read::{
 /// mandatory fields with empty arrays and every counter at its worst-case wire-safe value.
 pub(super) fn with_reserved_references(mut envelope: Value) -> Value {
     let max = crate::mcp::wire::SAFE_INTEGER;
-    envelope["data"]["references"] = json!({"total":max,"omitted":max,"items":[],"provenance":[]});
+    let empty = json!({"total":max,"omitted":max,"items":[],"provenance":[]});
+    envelope["data"]["producerCalls"] = empty.clone();
+    envelope["data"]["references"] = empty;
     envelope["data"]["referenceCoverage"] = json!({"gapDocuments":max});
     envelope
 }
 
 /// #1684: the sidecar an answer with no producer references emits.
 pub(super) fn with_empty_references(mut envelope: Value) -> Value {
+    envelope["data"]["producerCalls"] = json!({"total":0,"omitted":0,"provenance":[]});
     envelope["data"]["references"] = json!({"total":0,"omitted":0,"items":[],"provenance":[]});
     envelope["data"]["referenceCoverage"] = json!({"gapDocuments":0});
     envelope

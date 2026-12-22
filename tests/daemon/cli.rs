@@ -175,7 +175,7 @@ fn cli_architecture_references_producer_reference_lifecycle() {
         assert_eq!(rust, &browser["semanticLanguages"][0]);
         assert_eq!(
             rust["sites"],
-            serde_json::json!({"bound":1,"unresolved":0,"noEvidence":0,"opaqueSkips":opaque})
+            serde_json::json!({"bound":1,"unresolved":0,"noEvidence":0,"producerCalls":0,"opaqueSkips":opaque})
         );
         assert_eq!(
             rust["coverage"]["partialReasons"]["unsupportedOccurrences"],

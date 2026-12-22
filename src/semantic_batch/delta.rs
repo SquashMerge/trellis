@@ -264,7 +264,7 @@ pub(crate) fn base_artifact_pass(
             {
                 return Err(delta_base());
             }
-            passes.check_extension(side, &dest, &sidecar, conn, native)?;
+            passes.check_extension(side, &dest, &sidecar, conn, native, cargo_targets)?;
         }
     }
     // Every skipped base copy's presence is read, unless the analysis gave up.

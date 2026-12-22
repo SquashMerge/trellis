@@ -812,6 +812,7 @@ pub(super) fn attempt(
                 } else {
                     BTreeMap::new()
                 };
+                let candidates = crate::mcp::readers::gap_candidates(&facts.relation.unmeasured);
                 let references = response.mcp_producer_references(
                     pin,
                     None,
@@ -819,6 +820,7 @@ pub(super) fn attempt(
                     &[&facts.relation.selected.selected.declaration],
                     &McpReferenceScope {
                         documents: Some(&sources),
+                        candidates: &candidates,
                         window: reference_window(
                             offset,
                             effective_limit,

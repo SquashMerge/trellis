@@ -11,6 +11,9 @@ pub struct RetainedRows<'a> {
     pub range: Range<usize>,
     pub compact: bool,
     pub local_closure: bool,
+    /// #1690: the relation's producer calls, which a section appends after its native rows. A
+    /// standalone page counts its own stream's.
+    pub producer_calls: u64,
     /// #1700: a standalone page's place in its relation (`Paging::Standalone`); `None` is
     /// the first page. A section computes its own.
     pub paging: Option<Paging<'a>>,
@@ -203,7 +206,11 @@ pub fn outgoing_rows(
             selection.compact,
             count,
             shown,
-            Paging::Section(completeness::Section { next, whole }),
+            Paging::Section(completeness::Section {
+                next,
+                whole,
+                producer_calls: selection.producer_calls,
+            }),
         )?
     } else {
         // Keep the complete relation's length for the legacy response_bytes distinction.
@@ -281,7 +288,11 @@ pub fn incoming_rows(
             tiers,
             selection.compact,
             count,
-            Paging::Section(completeness::Section { next, whole }),
+            Paging::Section(completeness::Section {
+                next,
+                whole,
+                producer_calls: selection.producer_calls,
+            }),
         )?
     } else {
         project_incoming(

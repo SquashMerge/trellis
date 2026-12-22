@@ -70,6 +70,7 @@ Otherwise it is `partial`. `textual` has the same `limits` as `complete`.
   occurrence, in path order, as `{path, line, cause, region, unverified:true}`. A row is
   added while there are fewer than 8 and the list stays within 2,048 encoded bytes. A
   `literal` document whose row isn't added is `bounds`.
+  *Amended by [#1690: a candidate that is a listed producer call says so](1690-producer-call-rows.md#gap-candidates).*
 - `unverifiedIncludes` counts the documents holding an `unverifiedInclude` shape, from a
   record kept apart from the document's cause, whatever that cause and whatever the status.
   A document whose cause is `include` because of another signal still counts. It is 0
