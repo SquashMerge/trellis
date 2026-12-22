@@ -1,0 +1,10 @@
+[package]
+name = "app"
+version = "0.0.0"
+edition = "2024"
+build = "build.rs"
+[features]
+extra = []
+[dependencies]
+macros = { path = "../macros" }
+pm = { path = "../pm" }

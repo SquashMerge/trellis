@@ -1,0 +1,45 @@
+# What the released driver and Trellis get wrong here today. The check fails when a line is missing,
+# and when one is no longer true: a change that fixes a case removes its line. See ../../README.md.
+
+# The call is there as a producer reference only, which claims no call. Listed calls from the
+# producer (#1690, #1789) should turn these into rows.
+argument/other-crate: reference only: app/src/lib.rs:98 `t_method_arg`
+argument/twice: reference only: app/src/lib.rs:91 `t_twice`
+argument: reference only: app/src/lib.rs:87 `t_plain`
+macro-forwarded: reference only: app/src/lib.rs:127 `t_forwarded`
+macro-makes-module: reference only: app/src/lib.rs:129 `t_mod_macro`
+matches: reference only: app/src/lib.rs:115 `t_pattern`
+method: reference only: app/src/lib.rs:94 `meth`
+method: reference only: app/src/lib.rs:94 `meth`
+nested: reference only: app/src/lib.rs:111 `t_nested`
+recursion: reference only: app/src/lib.rs:111 `t_recursive`
+same-name/module: reference only: app/src/lib.rs:116 `t_shadow`
+two-modules/first: reference only: app/src/twice_a/shared.rs:3 `pick`
+
+# One place of the source is calls of two functions, and the second is lost: rust-analyzer resolves
+# the token once. The answers for the pair must hold both, or neither may be `complete`.
+two-modules/second: missing: app/src/twice_a/shared.rs:3 `pick`
+
+# Limits that Trellis states: `aliases` and `reExports`, and calls through a trait.
+import-alias: reference only: app/src/lib.rs:117 `renamed_import`
+
+# No token of the source at the call spells the function: a macro's body or a proc macro wrote it,
+# or an included file holds it.
+arm: missing: app/src/lib.rs:93 `arms!(a)`
+body/other-crate: missing: app/src/lib.rs:98 `macros::cross!(t_method_arg(1))`
+body/unhygienic: missing: app/src/lib.rs:98 `macros::unhygienic!()`
+body: missing: app/src/lib.rs:92 `body!()`
+concat: missing: app/src/rawdoc.rs:4 `build_name!(concat)`
+include/file: missing: app/gen/piece.inc:1 `t_included`
+include/out-dir: missing: OUT_DIR/generated.rs:1 `t_outdir`
+macro-defined-twice/first: missing: app/src/lib.rs:124 `shadowed!()`
+orphan-file/macro: missing: app/src/lib.rs:118 `orphan_only!()`
+proc/assembles: missing: app/src/lib.rs:103 `pm::assemble!()`
+proc/attribute/replaces: missing: app/src/lib.rs:109 `#[pm::gut]`
+proc/attribute: missing: app/src/lib.rs:108 `#[pm::tag]`
+proc/derive/helper: missing: app/src/lib.rs:110 `pm::Caller`
+proc/derive: missing: app/src/lib.rs:110 `pm::Caller`
+proc/from-string: missing: app/src/lib.rs:103 `pm::code!("crate::t_code(1)")`
+proc/invents: missing: app/src/lib.rs:103 `pm::invent!()`
+proc/renames: missing: app/src/lib.rs:104 `pm::rename!(x)`
+proc/swaps: missing: app/src/lib.rs:105 `pm::swap!(t_swap_a t_swap_b)`

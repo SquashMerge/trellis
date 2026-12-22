@@ -1,0 +1,5 @@
+#[path = "shared.rs"]
+pub mod shared;
+pub fn selected() -> i32 {
+    23
+}

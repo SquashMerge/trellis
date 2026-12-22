@@ -271,6 +271,8 @@ paths = [
   "build.rs", "build/**", "examples/**",
   # Resident producer drivers and their qualification harnesses (#1419, #1508).
   "drivers/**", "tools/resident-*/**",
+  # The comparison of Rust answers with what rustc compiled (#1789).
+  "tools/rustc-check/**",
 ]
 
 # The mod imports the web app's scripts as `trellis-web:<name>` (#1131), which its esbuild

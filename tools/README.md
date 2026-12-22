@@ -159,3 +159,10 @@ python3 tools/semantic-identity.py --workspace <checkout> \
   each differing table with sample rows from each side.
 - It runs real imports, so run it through the heavy-run lease at the medium tier.
 
+
+## rustc-check
+
+`tools/rustc-check/check.py` compares Trellis's "who calls X" answers for Rust with the calls `rustc`
+compiled, on two adversarial fixtures (#1789). It qualifies the resident rust-analyzer driver and is not
+part of `./tools/verify`, which runs only its unit tests. The `rustc check` workflow runs it when
+the driver, its pin or the check changes. See [its README](rustc-check/README.md).

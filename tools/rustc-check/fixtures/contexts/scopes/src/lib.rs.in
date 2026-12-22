@@ -1,0 +1,40 @@
+//! One token, two functions: `duplicate!` copies `run` into two scopes.
+pub fn other() -> i32 {
+    17
+}
+pub fn chosen() -> i32 {
+    23
+}
+pub fn both() -> i32 {
+    pm::duplicate!(run)
+}
+
+macro_rules! twice {
+    ($e:expr) => {
+        $e + $e
+    };
+}
+pub fn doubled() -> i32 {
+    1
+}
+/// One token, one function, two calls.
+pub fn double() -> i32 {
+    twice!(doubled())
+}
+
+macro_rules! count {
+    ($f:ident;) => { 0 };
+    ($f:ident; $head:tt $($rest:tt)*) => { $f($head) + count!($f; $($rest)*) };
+}
+pub fn deep(x: i32) -> i32 {
+    x
+}
+/// Recurses past a depth of 16.
+pub fn deeply() -> i32 {
+    count!(deep; 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20)
+}
+
+#[test]
+fn sums() {
+    assert_eq!((both(), double(), deeply()), (40, 2, 210));
+}

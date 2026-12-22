@@ -1,0 +1,11 @@
+//! `shared.rs` is two modules of one crate.
+pub mod left;
+pub mod right;
+pub fn sum() -> i32 {
+    left::shared::same() + right::shared::same()
+}
+
+#[test]
+fn sums() {
+    assert_eq!(sum(), 40);
+}

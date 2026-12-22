@@ -1,0 +1,7 @@
+//! Tokens some target keeps, but not as the use an inactive `cfg` would make of them.
+macro_rules! declares { ($i:ident) => { pub mod $i { #[cfg(feature = "extra")] pub fn g() -> i32 { crate::$i(1) } } }; }
+declares!(t_decl_and_cfg);
+macro_rules! body_cfg { () => { { #[cfg(feature = "extra")] crate::t_body_cfg(1); 0 } }; }
+pub fn body_cfg() -> i32 { body_cfg!() }
+macro_rules! label_cfg { ($i:ident) => { { let $i = 1; #[cfg(feature = "extra")] crate::$i(1); $i } }; }
+pub fn label_cfg() -> i32 { label_cfg!(t_label_cfg) }

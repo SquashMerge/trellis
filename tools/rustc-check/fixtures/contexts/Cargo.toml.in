@@ -1,0 +1,3 @@
+[workspace]
+members = ["pm", "scopes", "shadow", "twice", "modules", "dispatch", "helpers", "names"]
+resolver = "2"

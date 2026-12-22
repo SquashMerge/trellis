@@ -1,0 +1,62 @@
+name: rustc check
+# Compares Trellis's "who calls X" answers for Rust with what rustc compiled, on adversarial
+# fixtures (#1789, tools/rustc-check/README.md). It is qualification for the resident
+# rust-analyzer driver, so it runs when the driver, its pin or the check changes, and by hand;
+# an ordinary pull request doesn't pay for it. It fails when a finding is new, and when a known
+# one is gone.
+on:
+  pull_request:
+    paths:
+      - 'drivers/rust-analyzer/**'
+      - 'docs/semantic-evidence/hardware/mac-mini-m5-pro-v1.json'
+      - 'rust-toolchain.toml'
+      - 'tools/rustc-check/**'
+      - '.github/workflows/rustc-check.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rustc-check-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install the pinned toolchain, its rust-analyzer and its compiler crates
+        run: |
+          rustup show active-toolchain
+          rustup component add rust-analyzer rust-src rustc-dev llvm-tools --toolchain 1.99.1
+      - uses: ./.github/actions/setup-mold
+      # The pinned driver, or this pull request's own when it changes the driver's sources.
+      - name: Fetch or build the driver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          pin=$(python3 tools/resident-ra/build.py pinned --target "$TARGET")
+          field() { jq -r ".$1" <<< "$pin"; }
+          mkdir driver
+          if [ -n "$pin" ] && [ "$(field tag)" = "ra-driver-$(python3 tools/resident-ra/build.py source-hash | cut -c1-12)" ]; then
+            gh release download "$(field tag)" --pattern "$(field asset)" --dir driver
+            echo "$(field sha256)  driver/$(field asset)" | sha256sum --check --strict
+            mv "driver/$(field asset)" driver/driver
+          else
+            python3 tools/resident-ra/build.py build --target-dir target-driver
+            mv target-driver/release/trellis-rust-analyzer-driver driver/driver
+          fi
+          chmod +x driver/driver
+      # `test-support` lets Trellis run a driver that its pin doesn't name yet.
+      - name: Build Trellis
+        run: cargo build --locked --features test-support --bin trellis
+      - name: Compare with rustc
+        run: >-
+          python3 -I tools/rustc-check/check.py --jobs 4
+          --trellis target/debug/trellis --driver driver/driver

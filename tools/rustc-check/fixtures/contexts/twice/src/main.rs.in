@@ -1,0 +1,7 @@
+mod shared;
+fn selected() -> i32 {
+    23
+}
+fn main() {
+    assert_eq!(shared::same() + twice::shared::same(), 80);
+}

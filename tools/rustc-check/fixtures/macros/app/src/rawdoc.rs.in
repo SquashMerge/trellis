@@ -1,0 +1,7 @@
+//! tree-sitter recovers in this file, so Trellis measures none of it.
+use crate::*;
+macro_rules! build_name { ($a:ident) => { ${concat(t_, $a)}(1) }; }
+pub fn concat() -> i32 { build_name!(concat) }
+macro_rules! raw_never { () => { t_raw_never(1) }; }
+pub fn raw_plain() -> i32 { t_raw_plain(1) }
+#[cfg(feature = "extra")] pub fn raw_cfg() -> i32 { t_raw_cfg(1) }
