@@ -16,7 +16,7 @@ import check
 import compare
 from compare import Broken, Place
 
-TEXT = b"fn a() { x::f(); f(); f() }\n"
+TEXT = b"fn a() { x::f(); f(); f() }\n" b'#[derive(D)]\n#[h("]", x = [1])] // c\npub struct T { }\n' b"fn b() { m!(); }\n"
 BASIS = {"indexGeneration": "g", "indexRevision": 1}
 PRODUCER = {"producerId": "ra", "revisionId": "r"}
 KEY = {"language": "rust", "path": "a.rs", "sourceSetId": "o"}
@@ -342,6 +342,46 @@ class ProducerCalls(unittest.TestCase):
                 asker(change, [MADE]).standalone("s")
         with self.assertRaisesRegex(Broken, "twice"):
             asker(made=[MADE, MADE]).standalone("s")
+
+    def test_a_call_the_source_does_not_write(self):
+        """It is at the whole macro, attribute or derive. An attribute's caller is the item it stands on."""
+        def place(text, part=None):
+            at = TEXT.index(text)
+            return Place("a.rs", at, at + len(text)) if part is None else place(part)
+
+        def row(kind, at, trigger, owner, **change):
+            line = TEXT.count(b"\n", 0, at.start) + 1
+            return {**MADE, "range": {"start": at.start, "end": at.end}, "calleeText": None, "lines": {"start": line, "end": line},
+                    "ownerSyntaxId": owner, "callerLookupKey": f"a.rs::{owner}", **change,
+                    "expansion": {"origin": "generated", "trigger": {"kind": kind, "range": {"start": trigger.start, "end": trigger.end}}}}
+
+        attribute, name, item, macro, function = (place(t) for t in (b"#[derive(D)]", b"D", b"pub struct T { }", b"m!()", b"fn b() { m!(); }"))
+        scopes = [scope("T", "T", item.start, item.end, "type"), scope("b", "b", function.start, function.end)]
+
+        def read(made, form):
+            reader = asker(made=[made])
+            reader.mcp.scopes = [*reader.mcp.scopes, *scopes]
+            [found] = [r for r in getattr(reader, form)("s")["rows"] if r["binding"] == "producerCall"]
+            return found
+
+        for form in ("standalone", "explore"):
+            derived, called = read(row("derive", attribute, name, "T"), form), read(row("macroInvocation", macro, macro, "b"), form)
+            self.assertEqual((derived["place"], derived["made"], derived["caller"]["plain"]), (attribute, {"at": name, "for": item}, True))
+            self.assertEqual((called["place"], called["made"], called["caller"]["plain"]), (macro, {"at": macro, "for": None}, True))
+            self.assertEqual(read(row("attribute", attribute, attribute, "T"), form)["made"], {"at": attribute, "for": None})
+            wide = Place("a.rs", macro.start - 1, macro.end)
+            for what, wrong in {
+                    "a text": row("derive", attribute, name, "T", calleeText="#[derive(D)]"),
+                    "another item's": row("derive", attribute, name, "b"),
+                    "the file's": row("derive", attribute, name, "s"),
+                    "at the name in the derive": row("derive", name, name, "T"),
+                    "not around what expanded": row("derive", attribute, macro, "T"),
+                    "wider than the macro": row("macroInvocation", wide, macro, "b"),
+                    "a kind": row("include", macro, macro, "b"),
+                    "an origin": {**(r := row("macroInvocation", macro, macro, "b")), "expansion": {**r["expansion"], "origin": "x"}},
+                    "a name the source writes, without a text": {**r, "expansion": {**r["expansion"], "origin": "source"}}}.items():
+                with self.subTest(what, form=form), self.assertRaises((Broken, LookupError, TypeError)):
+                    read(wrong, form)
 
     def test_a_marked_candidate_has_its_call(self):
         mark = lambda line: lambda _, answer: [g.update(producerCall=True, line=line) for g in answer["data"]["completeness"]["gapCandidates"]]

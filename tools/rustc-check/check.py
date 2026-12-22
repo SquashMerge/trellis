@@ -130,6 +130,18 @@ def token(document, span, text, sources):
     return Place(document, start, start + len(last[0].encode()))
 
 
+# What can stand between an attribute and its item: other attributes, with a bracket in them or in a string, and comments.
+BETWEEN = rb'(?:\s|//[^\n]*\n|#\[(?:"(?:\\.|[^"\\])*"|\[[^\]]*\]|[^\]"\[])*\])*'
+ITEM = re.compile(BETWEEN + rb"(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|union|trait|mod|fn)\s+(\w+)")
+
+
+def annotated(source, after):
+    """The name of the item that an attribute or derive ending at `after` stands on."""
+    if not (item := ITEM.match(source, after)):
+        raise Broken(f"no item after {after}")
+    return dict(zip(("start", "end"), item.span(1)))
+
+
 def reference(item):
     return Place(item["document"]["path"], item["range"]["start"], item["range"]["end"])
 
@@ -372,18 +384,40 @@ class Asker:
                 "evidenceTier": "producer", "use": "call", "freshness": "fresh", "projection": None, "origin": "trellisRun",
                 "revisionId": self.producer["revisionId"], "targetDocument": {**row["document"], "path": self.asked[symbol]},
                 "lines": {k: source.count(b"\n", 0, row["range"][k]) + 1 for k in ("start", "end")}})
-            trigger = row["expansion"]["trigger"]["range"]
-            if not trigger["start"] <= row["range"]["start"] <= row["range"]["end"] <= trigger["end"]:
+            kind, trigger, origin = *(row["expansion"]["trigger"][k] for k in ("kind", "range")), row["expansion"]["origin"]
+            if kind not in ("macroInvocation", "attribute", "derive") or origin not in ("source", "definitionBody", "generated"):
+                raise Broken(f"{said}: an unknown expansion: {row}")
+            # A name the source writes is in what expanded. Any other call is at the whole construct that expanded,
+            # and has no text of its own.
+            written = origin == "source"
+            inner, outer = (row["range"], trigger) if written else (trigger, row["range"])
+            if not outer["start"] <= inner["start"] < inner["end"] <= outer["end"]:
                 raise Broken(f"{said}: outside of what expanded: {row}")
+            if not written:
+                text = source[row["range"]["start"]:row["range"]["end"]]
+                whole = (text.rstrip(b"; \n") == source[trigger["start"]:trigger["end"]] if kind == "macroInvocation" else
+                         text[:2] == b"#[" and text[-1:] == b"]" and opening(source, row["range"]["end"]) == row["range"]["start"] + 1)
+                if row["calleeText"] is not None or not whole:
+                    raise Broken(f"{said}: written nowhere, and with a text, or not at what expanded: {row}")
             key = json.dumps([row["document"], row["range"]], sort_keys=True)
             if key in calls:
                 raise Broken(f"one producer call twice: {row}")
             named = self.scopes().get(row["ownerSyntaxId"], {})
-            caller = self.owner({**row, "callId": said, "callerDisplayKey": named.get("displayKey")}, path)
+            # An attribute isn't in the item it stands on, which is the caller.
+            of_item = not written and kind != "macroInvocation"
+            at = annotated(source, row["range"]["end"]) if of_item else row["range"]
+            caller = self.owner({**row, "range": at, "callId": said, "callerDisplayKey": named.get("displayKey")}, path)
             if named["stableLookupKey"] != row["callerLookupKey"]:
                 raise Broken(f"{said}: the caller {row['callerLookupKey']} isn't {named['stableLookupKey']}")
-            calls[key] = {"place": token(path, row["range"], row["calleeText"], self.sources), "binding": "producerCall",
-                          "call": key, "caller": caller, "line": row["lines"]["start"]}
+            calls[key] = {"binding": "producerCall", "call": key, "caller": caller, "line": row["lines"]["start"] if written else None}
+            if written:
+                calls[key]["place"] = token(path, row["range"], row["calleeText"], self.sources)
+                continue
+            # The source says which item it is, so nobody has to.
+            caller["plain"] |= of_item
+            calls[key] |= {"place": Place(path, row["range"]["start"], row["range"]["end"]), "made": {
+                "at": Place(path, trigger["start"], trigger["end"]),
+                "for": Place(path, caller["start"], caller["end"]) if kind == "derive" else None}}
 
     @staticmethod
     def counted(symbol, tags, meta):

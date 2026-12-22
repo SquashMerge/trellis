@@ -423,6 +423,35 @@ FOLDS = {
 }
 
 
+class MadeCalls(unittest.TestCase):
+    """A producer call that no source text names (#1690) is at what expanded, and rustc's call can be at another place."""
+
+    def found(self, made, inside=None):
+        def change(world):
+            world.without(DIRECT)
+            world.answer["rows"].append({"place": SAYS, "binding": "producerCall", "made": {"at": made, "for": inside}})
+        return outcome(change)
+
+    def test_it_stands_for_the_calls_that_the_macro_makes(self):
+        body = Place("p/a.rs", DIRECT.start - 2, DIRECT.end + 2)
+        listed = {f"producer call: p/a.rs:3:12 `chosen`"}
+        wrong = {"missing: p/a.rs:3:12 `chosen`", 'wrong producer call: p/a.rs:6 `"chosen"`'}
+        self.assertEqual(self.found(DIRECT), listed)
+        # A derive also takes names from its item's attributes. A macro only makes a call at itself.
+        self.assertEqual(self.found(OTHER, body), listed)
+        self.assertEqual(self.found(body), wrong)
+        # A call that no build makes, or that is implicit, bears nothing out.
+        for nothing in (INNER, OFF, PLUS):
+            self.assertEqual(self.found(nothing), wrong)
+
+    def test_an_include_stands_for_the_calls_of_its_file(self):
+        sources = {"p/main.rs": MAIN, "OUT_DIR/gen.rs": GENERATED, "OUT_DIR/other.rs": GENERATED}
+        spots = [compare.Spot(Place(file, 0, 6), {"lib": 1}, None) for file in ("OUT_DIR/gen.rs", "OUT_DIR/other.rs", "p/main.rs")]
+        start = MAIN.index(b"include!")
+        row = {"made": {"at": Place("p/main.rs", start, MAIN.index(b" }")), "for": None}}
+        self.assertEqual(compare.made_calls(row, {"spots": spots, "resolved": {}}, sources), [spots[0].place])
+
+
 class Callers(unittest.TestCase):
     """Who makes a call: the fixtures' own cases, and their own bytes."""
 
@@ -446,7 +475,7 @@ class Callers(unittest.TestCase):
                     if other != (kind, around):
                         with self.subTest(case=case["name"], place=place, other=other):
                             self.assertRegex("".join(compare.judge_callers(want, row(place, *other), sources)), "^wrong caller")
-        self.assertEqual(kinds, {"anonymousFunction", "function", "implementation", "method", "module"})
+        self.assertEqual(kinds, {"anonymousFunction", "function", "implementation", "method", "module", "namespace"})
 
     def test_the_closure_s_function_is_not_the_caller(self):
         [(case, sources, want)] = [x for x in self.by_hand() if x[0]["name"] == "relations/function"]

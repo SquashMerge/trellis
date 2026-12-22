@@ -69,7 +69,7 @@ makes up for one.
 | `missing` | the compiled program calls the function there and the answer lists nothing |
 | `reference only` | only a producer reference is there, which isn't a claim that it's a call |
 | `producer call` | the call is listed as one that rust-analyzer found in a macro (#1690), which proves nothing and isn't counted |
-| `wrong producer call` | such a row, where no build calls the function |
+| `wrong producer call` | such a row, where no build makes the call |
 | `unbound` | a call is listed there, without a target |
 | `unproven` | a call is listed there, and names this function without proof |
 | `points elsewhere` | a call is listed there, and names another function. Calls at one place that differ give each of these |
@@ -221,6 +221,12 @@ such a caller and no entry stops the run. So a closure that Trellis lost can't p
 A producer call has fewer fields, and each is held to its evidence, its bytes, its caller by the same rules, and
 the macro around it. It is of the one build that rust-analyzer analysed. The row doesn't say so, and the comparison
 only asks that some build makes the call. A gap candidate marked `producerCall` must have one on its line.
+
+A producer call that no source text names, because a macro's body or a proc macro wrote it, is at the whole macro,
+attribute or derive that expanded, and has no text. The caller of one at an attribute or derive is the item below it.
+Such a row stands for every call of the function that the macro makes, so it is compared with the compiled calls at what
+expanded, in the file it included, or, for a derive, at a name inside the item, which one of its attributes gave. The
+compiler doesn't say which derive took that name, so a row at the wrong derive of the same item isn't noticed.
 
 Not checked: a proof's `derivedFrom`, which names a record of the producer's own artifact.
 

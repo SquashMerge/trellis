@@ -426,6 +426,22 @@ def line_of(sources, place):
     return sources[place.file].count(b"\n", 0, place.start) + 1
 
 
+def made_calls(row, want, sources):
+    """The compiled calls that a row without a name of its own can be: one macro can make several of one function.
+
+    `made` says what expanded, and for a derive also the item it stands on. The compiler puts such a call at what
+    expanded; or at a name that the derive took from one of the item's attributes; or in the file it included.
+    """
+    made = row.get("made")
+    if made is None:
+        return []
+    text = sources[made["at"].file][made["at"].start:made["at"].end]
+    inside = lambda place, around: place.file == around.file and around.start <= place.start and place.end <= around.end
+    return [place for place in {s.place for s in want["spots"] if s.counts} | want["resolved"].keys()
+            if place == made["at"] or made["for"] and inside(place, made["for"])
+            or text.startswith(b"include!") and place.file != made["at"].file and place.file.split("/")[-1].encode() in text]
+
+
 def judge(want, answer, led_by_build, sources, name):
     """The findings for one answer: `(kind, place)` strings, each stable from run to run.
 
@@ -440,7 +456,8 @@ def judge(want, answer, led_by_build, sources, name):
     for row in answer["rows"]:
         if row["binding"] not in (*BINDINGS, "producerCall"):
             raise Broken(f"{want['case']}: binding {row['binding']!r}")
-        rows[row["place"]][row["binding"]] += 1
+        for place in made_calls(row, want, sources) or [row["place"]]:
+            rows[place][row["binding"]] += 1
     at_place = lambda place: rows.get(place, collections.Counter())
     references = collections.Counter(answer["references"])
 

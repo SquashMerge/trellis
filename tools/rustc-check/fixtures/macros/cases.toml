@@ -93,11 +93,14 @@ calls = [["macros::unhygienic!()"]]
 name = "include/out-dir"
 ask = "app/src/lib.rs::t_outdir"
 calls = [{ file = "OUT_DIR/generated.rs", at = ["crate::t_outdir(1)", "t_outdir"] }]
+# For a row at the `include!`, not at the call.
+callers = [{ at = ["include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"))"], kind = "namespace", text = "pub mod generated { include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\")); }" }]
 
 [[case]]
 name = "include/out-dir-inactive"
 ask = "app/src/lib.rs::t_outdir_inactive"
 uncompiled = [{ file = "OUT_DIR/generated.rs", at = ["crate::t_outdir_inactive(1)"] }]
+callers = [{ at = ["include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"))"], kind = "namespace", text = "pub mod generated { include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\")); }" }]
 
 [[case]]
 name = "include/file"
@@ -372,12 +375,14 @@ why = "two modules include one file, and its one call is of a function of each"
 ask = "included/src/lib.rs::left::selected"
 declared = "pub mod left {\n    include!(\"piece.rs\");\n    pub fn selected"
 calls = [{ file = "included/src/piece.rs", at = ["selected()", "selected"] }]
+callers = [{ at = ["pub mod left {\n    include!(\"piece.rs\")", "include!(\"piece.rs\")"], kind = "namespace", text = "pub mod left {\n    include!(\"piece.rs\");\n    pub fn selected() -> i32 {\n        17\n    }\n}" }]
 
 [[case]]
 name = "two-includes/right"
 ask = "included/src/lib.rs::right::selected"
 declared = "pub mod right {\n    include!(\"piece.rs\");\n    pub fn selected"
 calls = [{ file = "included/src/piece.rs", at = ["selected()", "selected"] }]
+callers = [{ at = ["pub mod right {\n    include!(\"piece.rs\")", "include!(\"piece.rs\")"], kind = "namespace", text = "pub mod right {\n    include!(\"piece.rs\");\n    pub fn selected() -> i32 {\n        23\n    }\n}" }]
 
 [[case]]
 name = "two-includes/included"
