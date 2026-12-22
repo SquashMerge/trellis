@@ -147,6 +147,40 @@ CALL = {"calleeText", "callerLookupKey", "callerRole", "document", "evidenceTier
         "ownerSyntaxId", "projection", "provenanceId", "range", "revisionId", "targetDocument", "targetSyntaxId", "use"}
 
 
+def opening(source, end):
+    """Where the bracket opens that closes just before `end`. The fixtures have no bracket in a string there."""
+    pairs, depth = {b")": b"(", b"]": b"[", b">": b"<"}, 0
+    close = source[end - 1:end]
+    for i in range(end - 1, -1, -1):
+        depth += {close: 1, pairs[close]: -1}.get(source[i:i + 1], 0)
+        if not depth:
+            return i
+    raise Broken(f"no {pairs[close]} before {end}")
+
+
+def call_start(source, at):
+    """Where the call starts whose callee starts at `at`: with its receiver, or the path before its name."""
+    back = lambda i: len(source[:i].rstrip())
+    while True:
+        end = back(at)
+        if source[end - 2:end] == b"::":
+            end = back(end - 2)
+        elif source[end - 1:end] == b"." and source[end - 2:end] != b"..":
+            end = back(end - 1)
+            while source[end - 1:end] == b"?":
+                end = back(end - 1)
+        else:
+            return at
+        # One operand: a name or a literal, and any arguments, index or type arguments right after it.
+        at = end
+        while source[at - 1:at] in (b")", b"]", b">"):
+            at = opening(source, at)
+            at -= 2 * (source[at - 2:at] == b"::") + (source[at - 1:at] == b"!")
+        at = re.search(rb'(?:"[^"]*"|\w*)$', source[:at]).start()
+        if at == end:
+            raise Broken(f"what is before {end} isn't an operand this check knows: {source[max(0, end - 40):end]}")
+
+
 def call_end(source, at):
     """Where the first argument list from `at` on ends. The fixtures have no parenthesis in a string there."""
     depth = 0
@@ -216,7 +250,7 @@ class Asker:
         if row.keys() - DISPLAY != ROW or binding is not None and binding.keys() != BINDING:
             raise Broken(f"a row with other fields than this check knows: {row}")
         path, source, span, callee = doc["document"]["path"], self.sources[doc["document"]["path"]], row["range"], row["calleeRange"]
-        if not span["start"] <= callee["start"] or span["end"] != call_end(source, callee["end"]):
+        if span["start"] != call_start(source, callee["start"]) or span["end"] != call_end(source, callee["end"]):
             raise Broken(f"{call}: {span} isn't the extent of the call at {callee}")
         want = {"matchedBy": "name", "staleBecause": [], "projection": None, "freshness": "fresh",
                 "lines": {k: source.count(b"\n", 0, span[k]) + 1 for k in ("start", "end")}}

@@ -180,7 +180,7 @@ a field that isn't here. `FIELDS` in `test_check.py` has a control for each one,
 | `callId` | the call that the binding and its join name; no row has it twice |
 | `calleeRange` | the place compared with `rustc`; it lies in the call, and a join by name has it too |
 | `calleeText` | the bytes there |
-| `range` | from the callee or before it to the end of its argument list |
+| `range` | the whole call, as the source says: from the start of its receiver or path to the end of its argument list |
 | `lines` | the lines of `range` |
 | `callerDisplayKey` | the innermost declaration around the call that can run code, of those that Trellis has in that file |
 | `ownerSyntaxId` | that declaration's ID |
@@ -222,8 +222,9 @@ A producer call has fewer fields, and each is held to its evidence, its bytes, i
 the macro around it. It is of the one build that rust-analyzer analysed. The row doesn't say so, and the comparison
 only asks that some build makes the call. A gap candidate marked `producerCall` must have one on its line.
 
-Not checked: a proof's `derivedFrom`, which names a record of the producer's own artifact, and how far before the
-callee `range` starts. `rustc`'s record names the function whose body was type-checked, which for a closure is the one around it, so it
+Not checked: a proof's `derivedFrom`, which names a record of the producer's own artifact.
+
+`rustc`'s record names the function whose body was type-checked, which for a closure is the one around it, so it
 can't say who the caller is.
 
 A failed build, or a command or a session that doesn't end, also stops the run. Nothing is skipped.

@@ -419,6 +419,53 @@ class Pages(unittest.TestCase):
         reader.mcp.scopes, reader.mcp.most = [scope(f"{i:032x}"[::-1], f"f{i}", 0, 27) for i in range(40)], 3
         self.assertEqual(len(reader.scopes()), 40)
 
+    def test_a_call_that_takes_in_the_one_before_it(self):
+        """The whole call as the anchor, widened together with the row: `x::f(); f()` for the second `f()`."""
+        def widen(offset, answer):
+            data = answer["data"]
+            if offset == 0 and ("callers" in data or "sections" in data):
+                r = data["callers"][1] if "callers" in data else data["sections"][0]["rows"][1]["row"]
+                r["range"]["start"] = 9
+                r["binding"]["join"]["anchor"].update(kind="invocation", range=dict(r["range"]))
+        for form in ("standalone", "explore"):
+            with self.subTest(form), self.assertRaisesRegex(Broken, "isn't the extent"):
+                getattr(asker(widen), form)("s")
+
+    def test_a_whole_call_that_starts_before_its_callee(self):
+        """`x .f()`, joined by the whole call: its receiver is part of it, and no less and no more."""
+        text = TEXT.replace(b"x::f()", b"x .f()")
+        old, new = DOCUMENT["contentHash"], hashlib.sha256(text).hexdigest()
+        def world(start):
+            def change(offset, answer):
+                def method(r):
+                    r.update(calleeRange={"start": 12, "end": 13}, calleeText="f", range={"start": start, "end": 15})
+                    r["binding"]["join"]["anchor"].update(kind="invocation", range=dict(r["range"]))
+                first(method)(offset, answer)
+                fixed = json.loads(json.dumps(answer).replace(old, new))
+                answer.clear()
+                answer.update(fixed)
+            reader = asker(change)
+            reader.sources = {"a.rs": text}
+            search = reader.mcp.call
+            reader.mcp.call = lambda tool, **how: json.loads(json.dumps(search(tool, **how)).replace(old, new))
+            return reader
+        for form in ("standalone", "explore"):
+            self.assertEqual(getattr(world(9), form)("s"), asker().standalone("s"))
+            for start in (7, 8, 10, 11, 12):
+                with self.subTest(form=form, start=start), self.assertRaisesRegex(Broken, "isn't the extent"):
+                    getattr(world(start), form)("s")
+
+    def test_where_a_call_starts(self):
+        """`^` is where the call of `f` starts, in the ways that the fixtures write one."""
+        for text in ("a(); ^f(", "{ ^x.f(", "1 + ^x.f(", "&^x.y.f(", "return ^self.x.f(", "g(^x.f(", "(^(a + b).f(", "= ^g(1, (2)).f(", "b; ^g(1)?.f(",
+                     "^a::B::f(", "^<T as U>::f(", "^V::<u8>::new().f(", "^a.g::<u8>(1).f(", "^v[0].f(", "^m!(x).f(", "^a::m!(x).f(", '= ^"a b".f(', "^x\n    .g()\n    .f(",
+                     "0..^f(", "|| ^f(", "if !^x.f(", "^g()().f(", "^x.0.f("):
+            source = text.replace("^", "").encode()
+            with self.subTest(text):
+                self.assertEqual(check.call_start(source, source.rindex(b"f(")), text.index("^"))
+        with self.assertRaisesRegex(Broken, "isn't an operand"):
+            check.call_start(b"X { a: 1 }.f(", 11)
+
     def test_a_row_that_is_right_in_another_way(self):
         def whole(r):
             r["binding"]["join"]["anchor"].update(kind="invocation", range=r["range"])
