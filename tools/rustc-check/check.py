@@ -22,7 +22,7 @@ import compare
 from compare import Broken, Place
 
 # What each fixture holds: cases, builds, and findings in its `known.txt`. Changing one takes a change here.
-INVENTORY = {"macros": (67, 9, 38), "contexts": (38, 24, 52)}
+INVENTORY = {"macros": (67, 9, 38), "contexts": (41, 24, 56)}
 FIXTURES = tuple(INVENTORY)
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -180,16 +180,41 @@ class Asker:
             raise Broken(f"{case['name']}: Trellis has {len(hits)} functions {case['ask']} at {asked}")
         return hits[0], asked
 
-    def rows(self, symbol, documents, native, rows):
+    def proven(self, symbol, row, path, data):
+        """A row that has a binding must show the evidence for it, and one that names this function must have one."""
+        binding, here = row["binding"], row["bindingMatch"] in ("boundHere", "pointsHere")
+        if binding is None:
+            if here or (row["targetId"], row["semanticBasisRef"], row["projection"], row["freshness"]) != (None, None, None, "fresh"):
+                raise Broken(f"a {row['bindingMatch']} row without a binding: {row['callId']}")
+            return
+        proofs = [p for p in data["provenance"] if p["id"] == binding["provenanceId"]]
+        # `produced` has checked each basis that is there.
+        bases = [b["ref"] for b in data["semanticBases"] if b["ref"] == row["semanticBasisRef"]]
+        if len(proofs) != 1 or len(bases) != 1 or proofs[0]["basisRef"] != bases[0]:
+            raise Broken(f"a {row['bindingMatch']} row without its evidence: {row['callId']}")
+        self.own(proofs[0], path)
+        if binding["callId"] != row["callId"] or row["freshness"] != "fresh" or row["projection"] is not None:
+            raise Broken(f"a {row['bindingMatch']} row with other or older evidence: {row['callId']}")
+        if here and (row["targetId"] != symbol or binding["declaredTarget"]["syntaxId"] != symbol):
+            raise Broken(f"a {row['bindingMatch']} row for another function: {row['callId']}")
+
+    def own(self, proof, path):
+        """One proof is the checked run's, fresh, and of these bytes."""
+        if ({k: proof[k] for k in self.producer} != self.producer or proof["freshness"] != "fresh"
+                or proof["document"]["path"] != path or proof["contentHash"] != hashlib.sha256(self.sources[path]).hexdigest()):
+            raise Broken(f"evidence that isn't the checked run's for {path}: {proof}")
+
+    def rows(self, symbol, data, native, rows):
         """Adds one page's caller rows, whose tags the page also counts."""
-        tags = collections.Counter()
+        tags, documents = collections.Counter(), data["documents"]
         for row in native:
             path = documents[row["doc"]]["document"]["path"]
+            self.proven(symbol, row, path, data)
             tags[row["bindingMatch"]] += 1
             if row["callId"] in rows:
                 raise Broken(f"one row twice: {row}")
             rows[row["callId"]] = {"place": token(path, row["calleeRange"], row["calleeText"], self.sources),
-                                   "binding": row["bindingMatch"]}
+                                   "binding": row["bindingMatch"], "call": row["callId"]}
         return tags
 
     @staticmethod
@@ -199,13 +224,26 @@ class Asker:
         if said != {tag: tags[tag] for tag in compare.BINDINGS}:
             raise Broken(f"{symbol}: a page counts {said} and lists {dict(tags)}")
 
-    @staticmethod
-    def references(items, references):
+    def references(self, symbol, items, provenance, references):
         for item in items:
+            proofs = [p for p in provenance if p["id"] == item["provenanceId"]]
+            if item["targetSyntaxId"] != symbol or len(proofs) != 1:
+                raise Broken(f"a reference to another function, or without its evidence: {item}")
+            self.own(proofs[0], item["document"]["path"])
+            self.own({**proofs[0], **proofs[0]["basis"]}, item["document"]["path"])
             key = json.dumps([item["document"], item["range"], item["provenanceId"]], sort_keys=True)
             if key in references:
                 raise Broken(f"one reference twice: {item}")
             references[key] = reference(item)
+
+    @staticmethod
+    def steady(before, completeness, total):
+        """What each page says of the whole relation. The answer takes it from the last page."""
+        now = {k: completeness[k] for k in ("gapDocuments", "causes", "gaps", "gapCandidates", "unverifiedIncludes", "limits")}
+        now["total"] = total
+        if before not in (None, now):
+            raise Broken(f"two pages of one answer say {before} and {now}")
+        return now
 
     @staticmethod
     def following(offset, page, size, more):
@@ -218,7 +256,7 @@ class Asker:
         return after
 
     def standalone(self, symbol):
-        rows, references, offset = {}, {}, 0
+        rows, references, offset, whole = {}, {}, 0, None
         while offset is not None:
             answer = self.mcp.call("trellis_incoming_calls", symbolId=symbol, limit=PAGE, offset=offset,
                                    expectedBasis=self.basis)
@@ -228,8 +266,9 @@ class Asker:
             self.pinned(answer, data["documents"])
             self.produced(data)
             items = data["references"]["items"]
-            self.counted(symbol, self.rows(symbol, data["documents"], data["callers"], rows), data)
-            self.references(items, references)
+            self.counted(symbol, self.rows(symbol, data, data["callers"], rows), data)
+            self.references(symbol, items, data["references"]["provenance"], references)
+            whole = self.steady(whole, data["completeness"], data["references"]["total"])
             offset = self.following(offset, data["page"], len(data["callers"]) + len(items), more)
             if offset is not None and not more:
                 raise Broken(f"a page that says nothing follows, and goes on at {offset}")
@@ -237,7 +276,7 @@ class Asker:
 
     def explore(self, symbol):
         """The same relation as an Explore section."""
-        rows, references, offset, more = {}, {}, 0, True
+        rows, references, offset, more, whole = {}, {}, 0, True, None
         while offset is not None:
             answer = self.explorer.call("trellis_explore", target=symbol, aspects=["callers"], detail="full", limit=PAGE,
                                         offset=offset, expectedBasis=self.basis)
@@ -251,8 +290,9 @@ class Asker:
             if calls and not more:
                 raise Broken("calls after a page that says there are no more")
             meta, completeness = native["incoming"], native["incoming"]["completeness"]
-            self.counted(symbol, self.rows(symbol, native["documents"], calls, rows), meta)
-            self.references([t["row"] for t in tagged if t["type"] == "references"], references)
+            self.counted(symbol, self.rows(symbol, native, calls, rows), meta)
+            self.references(symbol, [t["row"] for t in tagged if t["type"] == "references"], section["meta"]["referenceProvenance"] or [], references)
+            whole = self.steady(whole, completeness, section["page"]["total"])
             # A section says whether calls follow; the references after them don't count.
             more = completeness["truncated"]
             offset = self.following(offset, section["page"], len(tagged), more)
@@ -270,7 +310,7 @@ class Asker:
         if not unproven <= completeness["unprovenSites"] <= unproven + omitted:
             raise Broken(f"{symbol}: the answer counts {completeness['unprovenSites']} unproven calls, lists {unproven} "
                          f"and leaves out {omitted}")
-        if causes.keys() - CAUSES or sum(causes.values()) != completeness["gapDocuments"]:
+        if causes.keys() - CAUSES or len(causes) != len(completeness["causes"]) or sum(causes.values()) != completeness["gapDocuments"]:
             raise Broken(f"{symbol}: {completeness['gapDocuments']} documents with gaps, and causes {causes}")
         status = ("complete" if not completeness["unprovenSites"] and not completeness["gapDocuments"] else
                   "partial" if BLOCKING & causes.keys() else "textual")
@@ -281,9 +321,10 @@ class Asker:
         shown = sum(gap["cause"] == "unverifiedInclude" for gap in completeness["gaps"])
         if includes < causes.get("unverifiedInclude", 0) or shown != includes and (shown > includes or len(completeness["gaps"]) < 3):
             raise Broken(f"{symbol}: {includes} unverified includes, {shown} shown, and causes {causes}")
-        places = lambda kind: sorted((g["path"], g["line"], g["cause"]) for g in completeness[kind])
+        places = lambda kind: sorted((g["path"], g["line"], g["cause"], g.get("region")) for g in completeness[kind])
         return {"status": status, "limits": sorted(completeness["limits"]), "gaps": places("gaps"),
-                "candidates": places("gapCandidates"), "rows": sorted(rows.values(), key=str),
+                "candidates": places("gapCandidates"), "left out": completeness["unprovenSites"] - unproven,
+                "rows": sorted(rows.values(), key=str),
                 "references": sorted(references.values())}
 
 
@@ -382,12 +423,11 @@ def read_sources(ledgers, workspace, name):
     tracked = subprocess.run(["git", "ls-files", "-z"], cwd=workspace, check=True, capture_output=True).stdout
     paths = [workspace / p for p in filter(None, tracked.decode().split("\0"))]
     paths += [Path(row["path"]) for led in ledgers for row in led["file"].values() if not compare.outside(name(row["path"]))]
-    sources = {}
+    called = {}
     for path in paths:
-        called, data = name(str(path)), path.read_bytes()
-        if sources.setdefault(called, data) != data:
-            raise Broken(f"two files are named {called}")
-    return sources
+        if called.setdefault(name(str(path)), path) != path:
+            raise Broken(f"two files are named {name(str(path))}")
+    return {one: path.read_bytes() for one, path in called.items()}
 
 
 def unchanged(before, after):
@@ -479,9 +519,11 @@ def prepare(args, work):
         raise Broken(f"the probe needs rustc's own crates: rustup component add --toolchain {version} "
                      "rustc-dev llvm-tools")
     said = subprocess.run(["rustc", "-vV"], env=env, check=True, capture_output=True, text=True).stdout
-    cfg = subprocess.run(["rustc", "--print", "cfg"], env=env, check=True, capture_output=True, text=True).stdout
+    # On a stable toolchain the compiler sets some unstable `cfg`s without printing them.
+    cfg, unstable = (set(subprocess.run(["rustc", "--print", "cfg"], env={**env, **more}, check=True, capture_output=True,
+                                        text=True).stdout.splitlines()) for more in ({}, {"RUSTC_BOOTSTRAP": "1"}))
     triple = re.search(r"^host: (.*)$", said, re.M)[1]
-    toolchain = {"triple": triple, "rustc": said.splitlines()[0].removeprefix("rustc "), "cfg": set(cfg.splitlines())}
+    toolchain = {"triple": triple, "rustc": said.splitlines()[0].removeprefix("rustc "), "cfg": cfg, "unstable": unstable - cfg}
     target = args.probe_target or work / "probe"
     # Unstable features for the probe's own crate, by name.
     run(["cargo", "build", "--locked", "--manifest-path", HERE / "probe" / "Cargo.toml"],

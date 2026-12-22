@@ -18,6 +18,7 @@ fn other() {}
 fn run() { chosen(); dup!(run); twice!(chosen()); inner(); a + b; x.slot() }
 #[cfg(windows)] fn off() { gone!(chosen()) }
 trait T { fn slot(); }
+fn text() { say!("chosen") }
 """
 MORE = b"fn main() { chosen() }\n"
 GENERATED = b"chosen()\n"
@@ -32,7 +33,8 @@ CHOSEN, OTHER, SLOT = at("fn chosen", "chosen"), at("fn other", "other"), at("fn
 DIRECT, DUP, TWICE = at("{ chosen()", "chosen"), at("dup!(run)", "run"), at("twice!(chosen())", "chosen")
 INNER, PLUS, DISPATCH = at("inner()", "inner"), at("a + b"), at("x.slot()", "slot")
 OFF = at("gone!(chosen())", "chosen")
-TOOLCHAIN = {"triple": "t", "rustc": "r", "cfg": {"unix"}}
+SAYS = at('"chosen"')
+TOOLCHAIN = {"triple": "t", "rustc": "r", "cfg": {"unix", 'arch="a"'}, "unstable": {"ub_checks"}}
 span = lambda place: [0, place.start, place.end]
 
 
@@ -44,13 +46,13 @@ def rows(test):
     """What the probe writes for SOURCE."""
     return [
         {"row": "context", "package": "p", "manifest": "p", "crate": "p", "root": "p/a.rs", "test": test, "triple": "t", "rustc": "r",
-         "cfg": ["unix", "ub_checks", *(["test"] if test else [])], "types": ["executable" if test else "rlib"]},
+         "cfg": ["unix", 'arch="a"', "ub_checks", *(["test"] if test else [])], "types": ["executable" if test else "rlib"]},
         {"row": "file", "id": 0, "path": "p/a.rs", "hash": "md5=" + hashlib.md5(SOURCE).hexdigest()},
         {"row": "file", "id": 1, "path": "/sysroot/core.rs", "hash": "md5=0"},
-        {"row": "def", "id": 1, "at": span(CHOSEN)},
-        {"row": "def", "id": 2, "at": span(OTHER)},
-        {"row": "def", "id": 3, "at": [1, 5, 8]},
-        {"row": "def", "id": 4, "at": span(SLOT)},
+        {"row": "def", "id": 1, "crate": "p", "path": "::chosen", "at": span(CHOSEN)},
+        {"row": "def", "id": 2, "crate": "p", "path": "::other", "at": span(OTHER)},
+        {"row": "def", "id": 3, "crate": "core", "path": "::Add::add", "at": [1, 5, 8]},
+        {"row": "def", "id": 4, "crate": "p", "path": "::T::slot", "at": span(SLOT)},
         {"row": "impl", "slot": 3, "item": 1},
         call(1, DIRECT), call(1, DUP), call(2, DUP), call(1, TWICE), call(1, TWICE),
         call(3, PLUS, **{"class": "implicit", "to": 1, "at": None}),
@@ -76,7 +78,7 @@ class World:
         self.case = {
             "name": "chosen", "ask": "p/a.rs::chosen", "uncompiled": [["gone!(chosen())"]], "implicit": [["a + b"]],
             "calls": [["{ chosen()", "chosen"], ["dup!(run)", "run"], {"at": ["twice!(chosen())", "chosen"], "n": 2}]}
-        self.answer = {"status": "partial", "limits": ["implicitCalls"], "candidates": [], "gaps": [], "references": [],
+        self.answer = {"status": "partial", "limits": ["implicitCalls"], "candidates": [], "gaps": [], "left out": 0, "references": [],
                        "rows": [{"place": p, "binding": "boundHere"} for p in BOUND]}
 
     def first(self, kind, build=0, **match):
@@ -138,6 +140,13 @@ def slots(w):
     w.answer["rows"] = [{"place": DISPATCH, "binding": "boundHere"}]
 
 
+def literal(w):
+    """A macro calls the function that a string names."""
+    w.all(lambda b: b.insert(-1, call(1, SAYS, at=None)))
+    w.case["calls"].append(['"chosen"'])
+    w.case["literals"] = [{"at": ['"chosen"'], "region": "macro"}]
+
+
 def through(w):
     """Asks about an implementation of the trait method that the same call could run."""
     w.all(lambda b: b.insert(-1, {"row": "impl", "slot": 4, "item": 2}))
@@ -158,9 +167,10 @@ def generated(w):
     w.answer["status"] = "textual"
 
 
-gap = lambda path, cause: lambda w: w.answer["gaps"].append((path, 1, cause))
-off, off_line = "p/a.rs:4 `gone!(chosen())`", 4
-direct, dup, twice, inner = (f"p/a.rs:3 `{x}`" for x in ("chosen", "run", "chosen", "inner"))
+gap = lambda path, cause: lambda w: w.answer["gaps"].append((path, 1, cause, None))
+candidate = lambda path, line, cause="literal", region="macro": lambda w: w.answer["candidates"].append((path, line, cause, region))
+off, string = "p/a.rs:4 `gone!(chosen())`", 'p/a.rs:6 `"chosen"`'
+direct, dup, twice, inner = "p/a.rs:3:12 `chosen`", "p/a.rs:3:27 `run`", "p/a.rs:3:40 `chosen`", "p/a.rs:3 `inner`"
 context = lambda **change: lambda w: w.first("context").update(change)
 
 # way: [(what is wrong, the change, the finding or the message it must give)]
@@ -214,7 +224,7 @@ WRONG = {
         ("a row for another call", do(lambda w: w.without(DIRECT), lambda w: w.rows((INNER, "boundHere"))), f"wrong in lib, test: {inner}"),
         ("the same, unproven", lambda w: w.rows((INNER, "pointsHere")), f"wrong hint in lib, test: {inner}"),
         ("a compiled call's", lambda w: w.first("call", target=1).update(target=2), "broken: .*by hand"),
-        ("another function at the same place", lambda w: w.ledgers[0].insert(4, {"row": "def", "id": 9, "at": span(CHOSEN)}), "broken: .*`shares`"),
+        ("another function at the same place", lambda w: w.ledgers[0].insert(4, {"row": "def", "id": 9, "crate": "p", "path": "::again::chosen", "at": span(CHOSEN)}), "broken: .*`shares`"),
         ("a pair the case doesn't have", lambda w: w.case.update(shares=["other"]), "broken: .*`shares`"),
     ],
     "wrong build": [
@@ -223,7 +233,7 @@ WRONG = {
         ("the same, below `complete`", differ, f"builds differ (lib 2, test 1): {twice}"),
         ("a missing one", lambda w: w.ledgers.pop(), "broken: 0 ledgers for test"),
         ("no builds", lambda w: (w.ledgers.clear(), w.contexts.clear()), "broken: no expected build"),
-        ("an unexpected feature", context(cfg=["unix", 'feature="x"']), "broken: .*isn't expected"),
+        ("an unexpected feature", context(cfg=["unix", 'arch="a"', 'feature="x"']), "broken: .*isn't expected"),
         ("a feature that is off", lambda w: w.contexts["lib"].update(features=["x"]), "broken: .*isn't expected"),
         ("another package", context(package="q"), "broken: .*isn't expected"),
         ("another crate", context(crate="q"), "broken: .*isn't expected"),
@@ -231,7 +241,8 @@ WRONG = {
         ("another directory", context(manifest="q"), "broken: .*built from"),
         ("another triple", context(triple="u"), "broken: .*compiled for u"),
         ("another compiler", context(rustc="s"), "broken: .*by s"),
-        ("another cfg", context(cfg=["unix", "loom"]), "broken: .*other cfgs"),
+        ("another cfg", context(cfg=["unix", 'arch="a"', "loom"]), "broken: .*other cfgs"),
+        ("a second value for a cfg", context(cfg=["unix", 'arch="a"', 'arch="b"']), "broken: .*other cfgs"),
         ("a missing cfg", context(cfg=[]), "broken: .*other cfgs"),
         ("two sets of facts for one", do(lambda w: w.contexts["lib"].update(repeats=2), lambda w: w.ledgers.append(rows(False)),
                                          lambda w: w.ledgers[2].remove(call(2, DUP))), "broken: .*different facts"),
@@ -241,7 +252,7 @@ WRONG = {
     "wrong role": [
         ("the test build as the library", context(test=True), "broken: .*isn't expected"),
         ("another crate type", context(types=["procmacro"]), "broken: .*isn't expected"),
-        ("a library with `cfg(test)`", context(cfg=["unix", "test"]), "broken: .*other cfgs"),
+        ("a library with `cfg(test)`", context(cfg=["unix", 'arch="a"', "test"]), "broken: .*other cfgs"),
     ],
     "wrong class": [
         ("a hint for a proven call", do(lambda w: w.without(DUP), lambda w: w.rows((DUP, "pointsHere"))), f"unproven: {dup}"),
@@ -280,13 +291,24 @@ WRONG = {
         ("`complete` over a call that could run it", do(through, status("complete")), "false complete: p/a.rs:3 `slot`"),
         ("`textual` that doesn't name the place", status("textual"), f"false textual: {off}"),
         ("`textual` that names an include elsewhere", do(status("textual"), gap("p/main.rs", "unverifiedInclude")), f"false textual: {off}"),
-        ("`textual` that names another file", do(status("textual"), lambda w: w.answer["candidates"].append(("p/b.rs", 1, "literal"))),
+        ("`textual` that names another file", do(status("textual"), candidate("p/b.rs", 1)),
          f"false textual: {off}"),
         ("`textual` that names a line without the name",
-         do(status("textual"), lambda w: w.answer["candidates"].append(("p/a.rs", 2, "literal"))), f"false textual: {off}"),
+         do(status("textual"), candidate("p/a.rs", 2)), f"false textual: {off}"),
         ("`textual` that gives another cause",
-         do(status("textual"), lambda w: w.answer["candidates"].append(("p/a.rs", 4, "alias"))), f"false textual: {off}"),
+         do(status("textual"), candidate("p/a.rs", 4, "alias")), f"false textual: {off}"),
+        ("`textual` that calls code a literal", do(status("textual"), candidate("p/a.rs", 4)), f"false textual: {off}"),
+        ("`textual` that names a literal's line for code", do(literal, status("textual"), candidate("p/a.rs", 6)), f"false textual: {off}"),
+        ("`textual` that gives a literal another region", do(literal, status("textual"), candidate("p/a.rs", 6, region="attribute")), f"false textual: {string}"),
+        ("`textual` that gives it another line", do(literal, status("textual"), candidate("p/a.rs", 4)), f"false textual: {string}"),
+        ("code as a literal", lambda w: w.case.update(literals=[{"at": ["gone!(chosen())"], "region": "macro"}]), "broken: .*no string literal"),
+        ("a literal without the name", lambda w: (w.sources.update({"p/b.rs": b'"chosen2"'}), w.case.update(
+            literals=[{"file": "p/b.rs", "at": ['"chosen2"'], "region": "macro"}])), "broken: .*no string literal"),
         ("`textual` with a proof of what no build compiled", do(status("textual"), lambda w: w.rows((OFF, "boundHere"))), f"false textual: {off}"),
+        ("`textual` without a call that spells the name", do(lambda w: w.without(DIRECT), status("textual")), f"false textual: {direct}"),
+        ("`textual` that leaves out an unproven caller", do(lambda w: w.without(DIRECT), status("textual"), lambda w: w.answer.update({"left out": 1})),
+         f"textual but for callers left out: {direct}"),
+        ("`textual` that leaves one out, over uncompiled code", do(status("textual"), lambda w: w.answer.update({"left out": 1})), f"false textual: {off}"),
         ("`textual` over generated code", generated, "false textual: OUT_DIR/gen.rs:1 `chosen`"),
         ("`textual` that names another include", do(generated, gap("p/a.rs", "unverifiedInclude")), "false textual: OUT_DIR/gen.rs:1 `chosen`"),
         ("a status that was right", lambda w: w.case.update(complete=True), "partial, where it was complete"),
@@ -302,6 +324,101 @@ WRONG = {
 }
 
 
+def by_build(w):
+    """The library resolves `x.slot()` to this trait's method; the test build, to another trait's."""
+    w.first("call", 0, target=4).update(to=2)
+    w.first("call", 1, target=4).update(target=3, to=2)
+    w.case = {"name": "slot", "ask": "p/a.rs::T::slot", "resolved": [{"at": ["x.slot()", "slot"], "in": ["lib"]}]}
+    w.answer["rows"] = [{"place": DISPATCH, "binding": "boundHere"}]
+
+
+def resolved_twice(w):
+    """Both builds resolve it, and the library has two such calls at the place."""
+    for b in (0, 1):
+        w.first("call", b, target=4).update(to=2)
+    w.ledgers[0].insert(-1, call(4, DISPATCH, **{"class": "slot", "to": 2}))
+    w.case = {"name": "slot", "ask": "p/a.rs::T::slot", "resolved": [
+        ["x.slot()", "slot"], {"at": ["x.slot()", "slot"], "in": ["lib"]}]}
+    w.answer["rows"] = [{"place": DISPATCH, "binding": "boundHere"}] * 2
+
+
+def half_dispatch(w):
+    """One token calls the function in the library, and in the test build only could."""
+    through(w)
+    w.first("call", 0, target=4).update(to=2)
+    w.case["calls"].append({"at": ["x.slot()", "slot"], "in": ["lib"]})
+    w.case["dispatch"] = [{"at": ["x.slot()", "slot"], "in": ["test"]}]
+    w.rows((DISPATCH, "boundHere"))
+
+
+def two_loads(w):
+    """The library loads the file twice, and only one load leaves `inner` out."""
+    again = {**w.first("file", id=0), "id": 7}
+    w.ledgers[0].insert(1, again)
+    for name, at in (("inner", INNER.start), ("gone", OFF.start - 6), ("chosen", OFF.start)):
+        w.ledgers[0].insert(-1, {"row": "unread", "file": 7, "name": name, "at": [at]})
+    w.ledgers[1].insert(-1, {"row": "unread", "file": 0, "name": "inner", "at": [INNER.start]})
+    w.rows((INNER, "boundHere"))
+
+
+def both_unproven(w):
+    """The two calls at one place are listed, without proof and in different ways."""
+    w.without(TWICE, 2)
+    w.rows((TWICE, "pointsHere"), (TWICE, "noTarget"))
+
+
+# Each step that folds several values into one: [(what is folded, a case where the values differ, what shows it)]
+FOLDS = {
+    "counts of several builds, at one place": [
+        ("two calls and one", do(differ, status("complete")), f"builds differ (lib 2, test 1): {twice}"),
+        ("a call and none", shadow, f"wrong in test: {direct}")],
+    "resolved trait calls of several builds": [
+        ("this trait's and another's", by_build, "wrong in test: p/a.rs:3 `slot`"),
+        ("two and one", resolved_twice, "builds differ (lib 2, test 1): p/a.rs:3 `slot`"),
+        ("two and one, by one row too many", do(resolved_twice, lambda w: w.rows((DISPATCH, "boundHere"))), "extra: p/a.rs:3 `slot`")],
+    "relations of one place": [
+        ("a call in one build and a dispatch in the other", half_dispatch, "wrong in test: p/a.rs:3 `slot`"),
+        ("the same, under `complete`", do(half_dispatch, status("complete")), "false complete: p/a.rs:3 `slot`")],
+    "names that no build holds": [
+        ("one that only the library leaves out", lambda w: (w.ledgers[0].insert(-1, {"row": "unread", "file": 0, "name": "inner", "at": [INNER.start]}),
+         w.case.update(uncompiled=[["gone!(chosen())"], ["inner"]])), "broken: .*some build compiles"),
+        ("a macro that a `cfg` can cut in the library only", lambda w: (w.first("trigger").update(at=span(at("gone!(chosen())")), cfg=True),
+         w.first("trigger", 1).update(at=span(at("gone!(chosen())"))), w.all(lambda b: b.remove(next(r for r in b if r.get("name") == "chosen"))),
+         w.case.update(uncompiled=[{"at": ["gone!(chosen())"], "kept": True}])), "broken: .*keeps chosen")],
+    "loads of one file in a build": [
+        ("one that leaves the name out and one that doesn't", two_loads, f"wrong in lib: {inner}")],
+    "uses of the name in one range": [
+        ("a compiled one and a dropped one", lambda w: w.case.update(uncompiled=[["{ chosen(); dup!(run); twice!(chosen()); inner(); a + b; x.slot() }\n#[cfg(windows)] fn off() { gone!(chosen()) }"]]),
+         "broken: .*some build compiles"),
+        ("the same, as dropped", lambda w: (w.case.pop("uncompiled"), w.case.update(
+            dropped=[["twice!(chosen()); inner(); a + b; x.slot() }\n#[cfg(windows)] fn off() { gone!(chosen())"]])), "broken: .*doesn't drop"),
+        ("one that is listed and one that isn't", do(
+            lambda w: w.sources.update({"p/b.rs": b"off!(chosen(), chosen())"}), lambda w: w.case["uncompiled"].append({"file": "p/b.rs", "at": ["off!(chosen(), chosen())"]}),
+            lambda w: w.rows((OFF, "noTarget"), (Place("p/b.rs", 5, 11), "noTarget")), status("textual")), "false textual: p/b.rs:1 `off!(chosen(), chosen())`")],
+    "functions at one declaration": [
+        ("two in one build", lambda w: w.ledgers[0].insert(4, {"row": "def", "id": 9, "crate": "p", "path": "::chosen", "at": span(CHOSEN)}), "broken: .*`shares`"),
+        ("one in each build", lambda w: w.first("def", 1, id=1).update(path="::again::chosen"), "broken: .*`shares`")],
+    "limits of one place": [
+        ("one for each build", lambda w: w.case.update(calls=[
+            {"at": ["{ chosen()", "chosen"], "in": ["lib"], "limit": "aliases"}, {"at": ["{ chosen()", "chosen"], "in": ["test"]}, *w.case["calls"][1:]]),
+         "broken: .*two limits")],
+    "ledgers of one build": [
+        ("two that differ in a call", do(lambda w: w.contexts["lib"].update(repeats=2), lambda w: w.ledgers.append(rows(False)),
+                                         lambda w: w.ledgers[2].remove(call(2, DUP))), "broken: .*different facts")],
+    "a build's `cfg`s, as a set": [
+        ("two values for one name", context(cfg=["unix", 'arch="a"', 'arch="b"']), "broken: .*other cfgs")],
+    "rows at one place, as counts": [
+        ("one for two calls", lambda w: w.without(TWICE), f"1 of 2: {twice}"),
+        ("two bindings", both_unproven, f"unproven, unbound: {twice}"),
+        ("a proven one and another", do(lambda w: w.without(TWICE), lambda w: w.rows((TWICE, "pointsElsewhere"))), f"1 of 2, points elsewhere: {twice}")],
+    "literals of one document, as one candidate": [
+        ("a literal and code", do(literal, status("textual"), candidate("p/a.rs", 6)), f"false textual: {off}")],
+    "places on one line, as one finding": [
+        ("the first lost", lambda w: w.without(DIRECT), f"missing: {direct}"),
+        ("the second lost", lambda w: w.without(TWICE, 2), f"missing: {twice}")],
+}
+
+
 class EveryWay(unittest.TestCase):
     def test_nothing_is_wrong(self):
         self.assertEqual(outcome(), set())
@@ -309,7 +426,7 @@ class EveryWay(unittest.TestCase):
         self.assertEqual(outcome(through), set())
 
     def test_each_way_shows(self):
-        for way, cases in WRONG.items():
+        for way, cases in {**WRONG, **FOLDS}.items():
             for what, change, expected in cases:
                 with self.subTest(way=way, what=what):
                     result = outcome(change)
@@ -348,7 +465,7 @@ class EveryWay(unittest.TestCase):
         import test_check
         text = (Path(__file__).parent / "README.md").read_text()
         listed = re.findall(r"^\| \*\*(.+?)\*\* \|", text, re.M)
-        self.assertEqual(sorted(listed), sorted({*WRONG, *test_check.WRONG}))
+        self.assertEqual(sorted(listed), sorted([*{*WRONG, *test_check.WRONG}, *FOLDS, *test_check.FOLDS]))
 
 
 class Disclosed(unittest.TestCase):
@@ -357,7 +474,8 @@ class Disclosed(unittest.TestCase):
     def test_textual_names_the_place(self):
         shown = lambda *steps: {f for f in outcome(do(status("textual"), *steps)) if f.startswith("false")}
         self.assertEqual(shown(), {f"false textual: {off}"})
-        self.assertEqual(shown(lambda w: w.answer["candidates"].append(("p/a.rs", off_line, "literal"))), set())
+        self.assertEqual(shown(literal, candidate("p/a.rs", 6)), {f"false textual: {off}"})
+        self.assertEqual(shown(literal), {f"false textual: {off}", f"false textual: {string}"})
         self.assertEqual(shown(lambda w: w.rows((OFF, "noTarget"))), set())
 
     def test_an_include_of_generated_code(self):
@@ -389,14 +507,14 @@ class Unloaded(unittest.TestCase):
                      "dropped": [{"file": "p/a.rs", "at": ["gone!(chosen())"]}]}
         other = rows(False)
         other[1:3] += [{"row": "file", "id": 2, "path": "o/b.rs", "hash": "md5=" + hashlib.md5(b"fn chosen() {}").hexdigest()},
-                       {"row": "def", "id": 9, "at": [2, 3, 9]}, call(9, DUP)]
+                       {"row": "def", "id": 9, "crate": "o", "path": "::chosen", "at": [2, 3, 9]}, call(9, DUP)]
         self.repaired = {"outer": compare.ledger(map(json.dumps, other))}
 
     def truth(self, repaired):
         return compare.truth(self.case, compare.declared(self.case, self.sources), self.led, self.sources, str, repaired)
 
     def test_the_answer_cannot_be_complete(self):
-        answer = {"status": "complete", "limits": [], "candidates": [], "gaps": [], "references": [], "rows": []}
+        answer = {"status": "complete", "limits": [], "candidates": [], "gaps": [], "left out": 0, "references": [], "rows": []}
         found = compare.judge(self.truth(self.repaired), answer, self.led, self.sources, str)
         self.assertEqual(list(found), [f"false complete: {dup}"])
 

@@ -23,8 +23,8 @@ two-modules/right: missing: modules/src/shared.rs:7 `selected`
 # for a call of another package (#1817). These are two effects. Taking back the status removes the
 # first line. The second goes when the answer proves the call; a call listed without a target makes
 # it `unbound`.
-two-modules/shared: false complete: modules/src/lib.rs:5 `same`
-two-modules/shared: missing: modules/src/lib.rs:5 `same`
+two-modules/shared: false complete: modules/src/lib.rs:5:43 `same`
+two-modules/shared: missing: modules/src/lib.rs:5:43 `same`
 
 # `complete`, and wrong: a derive calls the function that a string names (#1813). Here too the
 # status and the call are two lines.
@@ -42,6 +42,8 @@ relations/implementation: textual but for dynamicDispatch: relations/src/lib.rs:
 relations/implementation: textual but for dynamicDispatch: relations/src/lib.rs:66 `step`
 relations/implementation: textual but for dynamicDispatch: relations/src/lib.rs:69 `step`
 relations/trait: textual but for dynamicDispatch: relations/src/lib.rs:63 `step`
+trait-by-build/left: textual but for dynamicDispatch: relations/src/lib.rs:97 `side`
+trait-by-build/right: textual but for dynamicDispatch: relations/src/lib.rs:97 `side`
 names/function: missing: names/src/lib.rs:27 `renamed`
 same-name/only-trait: textual but for dynamicDispatch: dispatch/src/lib.rs:39 `act`
 same-name/only-trait: textual but for dynamicDispatch: dispatch/src/lib.rs:77 `act`
@@ -56,18 +58,23 @@ relations/trait: unproven: relations/src/lib.rs:53 `step`
 relations/trait: unproven: relations/src/lib.rs:66 `step`
 relations/trait: unproven: relations/src/lib.rs:69 `step`
 same-name/only-trait: unproven: dispatch/src/lib.rs:74 `act`
-same-name/trait: unproven: dispatch/src/lib.rs:61 `act`
-same-name/trait: unproven: dispatch/src/lib.rs:61 `act`
+same-name/trait: unproven: dispatch/src/lib.rs:61:35 `act`
+same-name/trait: unproven: dispatch/src/lib.rs:61:59 `act`
+
+# One token is `Left`'s method in the library and `Right`'s in the test build. The producer sees one of
+# them, so the answer for the other leaves the caller out, and says that it leaves out one it can't prove.
+trait-by-build/left-implementation: missing: relations/src/lib.rs:97 `side`
+trait-by-build/left-implementation: textual but for callers left out: relations/src/lib.rs:97 `side`
 
 # Two builds, or a nested or shadowing name: Trellis leaves the call it lists unbound.
-library-and-binary/binary: missing: twice/src/shared.rs:7 `selected`
-library-and-binary/binary: unbound: twice/src/shared.rs:7 `selected`
-library-and-binary/library: missing: twice/src/shared.rs:7 `selected`
-library-and-binary/library: unbound: twice/src/shared.rs:7 `selected`
+library-and-binary/binary: missing: twice/src/shared.rs:7:18 `selected`
+library-and-binary/binary: unbound: twice/src/shared.rs:7:39 `selected`
+library-and-binary/library: missing: twice/src/shared.rs:7:18 `selected`
+library-and-binary/library: unbound: twice/src/shared.rs:7:39 `selected`
 names/function: unbound: names/src/lib.rs:6 `target`
 names/nested: unbound: names/src/lib.rs:16 `target`
-test-shadow: missing: shadow/src/lib.rs:13 `chosen`
-test-shadow: unbound: shadow/src/lib.rs:13 `chosen`
+test-shadow: missing: shadow/src/lib.rs:13:22 `chosen`
+test-shadow: unbound: shadow/src/lib.rs:13:5 `chosen`
 
 # No token of the source at the call spells the function: a macro's body or a proc macro wrote it,
 # or an included file holds it. An answer may stay below `complete` for these and list nothing.

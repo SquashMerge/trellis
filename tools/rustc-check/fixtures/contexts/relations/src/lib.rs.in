@@ -69,6 +69,34 @@ pub fn object(t: &dyn Step) -> i32 {
     t.step() + 30
 }
 
+/// Two traits with one method name; each build has one of them in reach.
+pub mod traits {
+    pub trait Left {
+        fn side(&self) -> i32;
+    }
+    pub trait Right {
+        fn side(&self) -> i32;
+    }
+}
+pub struct Selected;
+impl traits::Left for Selected {
+    fn side(&self) -> i32 {
+        17
+    }
+}
+impl traits::Right for Selected {
+    fn side(&self) -> i32 {
+        23
+    }
+}
+pub fn by_build() -> i32 {
+    #[cfg(not(test))]
+    use traits::Left as _;
+    #[cfg(test)]
+    use traits::Right as _;
+    Selected.side()
+}
+
 /// Autoderef runs `deref` and the end of the scope runs `drop`; no expression calls either.
 pub struct Guard(Up);
 impl Deref for Guard {
@@ -89,5 +117,6 @@ pub fn guarded() -> i32 {
 fn runs() {
     assert_eq!((by_operator(), by_name(), by_type()), (3, 7, 11));
     assert_eq!((inferred(), pointer(), in_closure(), NAMED, inline()), (17, 17, 18, 19, 20));
+    assert_eq!(by_build(), 23);
     assert_eq!((up(&Up), any(&Up), object(&Up), guarded()), (11, 21, 31, 11));
 }

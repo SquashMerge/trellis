@@ -70,7 +70,7 @@ makes up for one.
 | `reference only` | only a producer reference is there, which isn't a claim that it's a call |
 | `unbound` | a call is listed there, without a target |
 | `unproven` | a call is listed there, and names this function without proof |
-| `points elsewhere` | a call is listed there, and names another function |
+| `points elsewhere` | a call is listed there, and names another function. Calls at one place that differ give each of these three |
 | `1 of 2` | fewer proven rows than the program has calls there |
 | `extra` | more proven rows than calls |
 | `repeated` | more rows of any kind than calls |
@@ -80,15 +80,18 @@ makes up for one.
 | `uncheckable` | a proven row is in code that no build compiled, so nothing supports the proof; `uncheckable hint` for an unproven one |
 | `false complete`, `false textual` | the status rules out something that is there |
 | `complete but for <limit>` | the same, excused by a limit the answer states; it is listed so that a promoted answer shows |
+| `textual but for callers left out` | the call isn't listed, and the answer says it leaves out unproven callers that point elsewhere. It gives a number and no place |
 | `textual, where it was complete` | an answer that was right and `complete` lost it |
 | `Explore differs` | the two forms of the answer disagree |
 
+A finding names its line, and its column when the line spells the same text twice.
 A finding doesn't depend on the answer's status: a lost call is a finding even when the answer
 says `partial`.
 
 `textual` promises the places that spell the name. Such a place that no row proves must be told of by a
-listed caller at that very token, by its own file as a `literal` candidate on a line that spells the name, or, for
-generated code, by the `OUT_DIR` include that holds it. An include in another file excuses nothing.
+listed caller at that very token or, for generated code, by the `OUT_DIR` include that holds it. A call that a
+string names can also be told of by its document as a `literal` candidate, at the line and region of a
+string literal that `cases.toml` lists by hand. A name in code can't, whatever the answer calls it.
 
 `known.txt` lists **what the check observes today**. A finding is not in itself a broken promise. Only
 `false complete` and `false textual` contradict a status. A reference that claims no call, an alias, a call left unbound and a
@@ -118,7 +121,37 @@ field that the comparison and the reader read, and require that a wrong value of
 | **wrong file** | other bytes than were compiled, none to compare, a file or place that isn't there or isn't one place (stops) |
 | **wrong page** | a row cut, repeated or jumped over, an early end, counts or a status that don't follow from the rows (stops) |
 | **wrong pin** | another index, other bytes, another producer or run, evidence carried over from an older one (stops) |
+| **missing evidence** | a row that claims a proof without its binding, proof or basis, with one of another run, producer, call, function or other bytes, or with a stale one; the same for a reference (stops) |
 | **wrong or absent disclosure** | a status that hides uncompiled code, a dispatch or an operator, a candidate or an include for another place (`false complete`, `false textual`); uncompiled code the case leaves out, compiled code it calls uncompiled (stops) |
+
+## Every step that folds values together
+
+Changing one field at a time doesn't show a step that turns several values into one: the values can differ and
+the result look right. Each row is a list of controls in `FOLDS`, in the same two files, where they do differ.
+
+| What is folded | What a control has, and what shows it |
+|---|---|
+| **counts of several builds, at one place** | two calls and one (`builds differ`); a call and none (`wrong in`) |
+| **resolved trait calls of several builds** | one token that is this trait's method in one build and another trait's in the next (`wrong in`); two and one (`builds differ`, `extra`) |
+| **relations of one place** | a call in one build, and in another only a call that could run it (`wrong in`, `false complete`) |
+| **names that no build holds** | a name that one build leaves out and another compiles, or a macro that a `cfg` can cut in one build only (stops) |
+| **loads of one file in a build** | a name that one load leaves out and the other compiles (`wrong in`) |
+| **uses of the name in one range** | a compiled use beside a dropped one (stops); a listed one beside an unlisted one (`false textual`) |
+| **functions at one declaration** | two in one build, or one in each of two (stops, unless the case says `shares`) |
+| **limits of one place** | an entry for one build with a limit and one for another without (stops) |
+| **ledgers of one build** | a proc macro's two, with different facts (stops) |
+| **a build's `cfg`s, as a set** | a second value for a name that has one (stops) |
+| **rows at one place, as counts** | one row for two calls; two rows with different bindings (each is named) |
+| **literals of one document, as one candidate** | a literal, and code that spells the name too (`false textual`) |
+| **places on one line, as one finding** | either of two calls lost (the column says which) |
+| **pages, as the last one's summary** | gaps, causes, candidates, limits or a total that another page has otherwise (stops) |
+| **causes, as a count for each** | one cause twice (stops) |
+| **bases of one page** | a checked and an older one, two with one number, a row with its evidence and one without (stops) |
+
+Paths are folded to the fixture's own names, the two forms of an answer to one, and the findings to `known.txt`:
+two files with one name stop the run, two forms that differ are a finding, and findings are compared with
+their multiplicity. Those have tests of their own. Two folds are deliberate: the number of references at a place is
+not compared, and `implicit` doesn't say whether an operator runs the function or only could.
 
 A failed build, or a command or a session that doesn't end, also stops the run. Nothing is skipped.
 
@@ -148,9 +181,12 @@ Two cases guard rules that #1789's design sets for counting a place as settled. 
 - The calls a function pointer makes are not attributed to a function, as in Trellis (`functionValues`).
 - A row doesn't say which build it is for, or which expansion it came from. Where builds differ, the check
   can't say that rows are right, only that they can't be.
-- A producer reference is no call claim. The check uses it to name a finding, and doesn't check that the reference itself is right.
-- `unprovenSites` also counts callers that are left out as pointing elsewhere, and the answer doesn't say how
-  many of them are unproven. It is held between the least and the most it can be.
+- A producer reference is no call claim. The check uses it to name a finding. It checks the reference's
+  function and evidence, and not that its place is a use of the function.
+- A build's `cfg`s must be the ones the compiler prints, its own (`test`, `proc_macro`, features), and any that
+  the compiler prints only when unstable features are allowed. Which of those last ones a build has isn't checked.
+- `unprovenSites` also counts unproven callers that are left out as pointing elsewhere. The answer doesn't list them, so
+  the number is only held between the least and the most it can be.
 - The probe uses the compiler's unstable interface, so a toolchain bump can need a change to it.
 
 ## Before settlement can switch on

@@ -23,6 +23,9 @@
 # - `unloaded`: like `uncompiled`, for a file some build compiles and the workspace that can't be
 #   loaded (`broken`, below) compiles too, once it can.
 # - `dropped`: places that spell the name and never call it, and that no build keeps.
+# - `literals`: string literals that spell the name, in unmeasured code of the `region` Trellis would
+#   give (`macro`, `attribute`). A `textual` answer tells of a call at one of them by naming its
+#   document as a `literal` candidate at the line of one. It can't tell of a name in code that way.
 # - `declared`: text that ends with the name's declaration, when the file has several of that name.
 # - `shares`: other functions at the same place of the source. Its answer can't be `complete`
 #   unless it holds the calls of all of them.
@@ -207,11 +210,13 @@ name = "serde/default"
 why = "serde calls the function a string names (#1813)"
 ask = "helpers/src/lib.rs::default_name"
 calls = [{ at = ['"default_name"'], n = 2 }]
+literals = [{ at = ['"default_name"'], region = "attribute" }]
 
 [[case]]
 name = "serde/deserialize-with"
 ask = "helpers/src/lib.rs::read_id"
 calls = [{ at = ['"read_id"'], n = 2 }]
+literals = [{ at = ['"read_id"'], region = "attribute" }]
 
 [[case]]
 name = "serde/skip"
@@ -271,6 +276,25 @@ name = "failed-workspace/outer"
 why = "the failed workspace's own function: the one load that was seen says nothing about it"
 ask = "outer/src/lib.rs::picked"
 unloaded = [{ file = "loaded/src/shared.rs", at = ["keep!(crate::picked())", "picked"] }]
+
+[[case]]
+name = "trait-by-build/left"
+why = "one token is `Left`'s method in the library and `Right`'s in the test build, each resolved"
+ask = "relations/src/lib.rs::traits::Left::side"
+declared = "pub trait Left {\n        fn side"
+resolved = [{ at = ["Selected.side()", "side"], in = ["relations"] }]
+
+[[case]]
+name = "trait-by-build/right"
+ask = "relations/src/lib.rs::traits::Right::side"
+declared = "pub trait Right {\n        fn side"
+resolved = [{ at = ["Selected.side()", "side"], in = ["relations-test"] }]
+
+[[case]]
+name = "trait-by-build/left-implementation"
+ask = "relations/src/lib.rs::Selected::side"
+declared = "impl traits::Left for Selected {\n    fn side"
+calls = [{ at = ["Selected.side()", "side"], in = ["relations"] }]
 
 [[case]]
 name = "implicit/operator"

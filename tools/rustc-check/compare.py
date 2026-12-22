@@ -22,23 +22,22 @@ Spot = collections.namedtuple("Spot", "place counts limit")
 # What a caller row says of its target. Only `boundHere` is proof; `pointsHere` names this
 # function without proof, and the other two don't name it.
 BINDINGS = ("boundHere", "pointsHere", "noTarget", "pointsElsewhere")
+UNPROVEN = {"pointsHere": "unproven", "pointsElsewhere": "points elsewhere", "noTarget": "unbound"}
 # What typeck resolved a callee to. Only the first two are calls of a named function.
 CLASSES = ("function", "slot", "constructor", "value", "implicit")
 # The fields the comparison reads. The probe also writes some for a person to read.
 FIELDS = {
     "context": {"package", "manifest", "crate", "root", "types", "test", "triple", "rustc", "cfg"},
     "file": {"id", "path", "hash"},
-    "def": {"id", "at"},
+    "def": {"id", "crate", "path", "at"},
     "call": {"class", "target", "to", "at", "source"},
     "impl": {"slot", "item"},
     "trigger": {"at", "cfg"},
     "unread": {"file", "name", "at"},
     "sealed": set(),
 }
-# `cfg` names the compiler sets and `rustc --print cfg` leaves out on a stable toolchain.
-UNPRINTED = re.compile(r"fmt_debug|overflow_checks|relocation_model|ub_checks|target_\w+")
 CASE = {"name", "why", "ask", "declared", "calls", "dispatch", "resolved", "implicit", "uncompiled", "unloaded",
-        "dropped", "nothing", "shares", "complete"}
+        "dropped", "literals", "nothing", "shares", "complete"}
 
 
 class Broken(Exception):
@@ -112,7 +111,8 @@ def builds(ledgers, expected, name, toolchain):
     """The ledgers by build name, each one a build that was expected, on the toolchain that was.
 
     `name` turns a path the compiler wrote into the fixture's own. `toolchain` holds the `triple`,
-    `rustc` and `cfg` that the compiler itself prints.
+    `rustc` and `cfg` that the compiler itself prints, and `unstable`, the `cfg`s it prints only when
+    unstable features are allowed. It sets some of those in every build.
     """
     wanted = {identity(c): k for k, c in expected.items()}
     if not wanted or len(wanted) != len(expected):
@@ -132,7 +132,7 @@ def builds(ledgers, expected, name, toolchain):
             raise Broken(f"{build}: compiled for {c['triple']} by {c['rustc']}")
         own = {f'feature="{f}"' for f in features} | ({"test"} if c["test"] else set())
         own |= {"proc_macro"} if c["types"] == ["procmacro"] else set()
-        extra = {x for x in cfg - toolchain["cfg"] - own if not UNPRINTED.fullmatch(x.split("=")[0])}
+        extra = cfg - toolchain["cfg"] - toolchain["unstable"] - own
         if extra or (toolchain["cfg"] | own) - cfg:
             raise Broken(f"{build}: other cfgs than its own: {sorted(extra or (toolchain['cfg'] | own) - cfg)}")
         if not led["file"]:
@@ -234,11 +234,12 @@ def joined(led_by_build, asked, name):
     Also whether other functions are at the same place, and whether any build has this one.
     """
     out = {k: collections.defaultdict(collections.Counter) for k in ("calls", "dispatch", "resolved", "implicit")}
-    shared = compiled = False
+    # Two functions at one place can be of one build, also of two crates with one name, or of two builds.
+    functions, shared = set(), False
     for build, led in led_by_build.items():
         targets = {i for i, d in led["def"].items() if d["at"] and probe_place(led, d["at"], name) == asked}
         shared |= len(targets) > 1
-        compiled |= bool(targets)
+        functions |= {(led["def"][i]["crate"], led["def"][i]["path"]) for i in targets}
         slots = {r["slot"] for r in led["impl"] if r["item"] in targets}
         for call in led["call"]:
             target, to = call["target"], call["to"]
@@ -257,7 +258,7 @@ def joined(led_by_build, asked, name):
                 if span is None:
                     raise Broken(f"{build}: a call of {asked} without a place: {call}")
                 out[relation][probe_place(led, span, name)][build] += 1
-    return out, shared, compiled
+    return out, shared or len(functions) > 1, bool(functions)
 
 
 def truth(case, asked, led_by_build, sources, name, repaired=None):
@@ -275,11 +276,15 @@ def truth(case, asked, led_by_build, sources, name, repaired=None):
     reads = {b: {name(f["path"]) for f in led["file"].values()} for b, led in led_by_build.items()}
     limits = {}
 
+    def limit(place, stated):
+        if limits.setdefault(place, stated) != stated:
+            raise Broken(f"{who}: two limits for {place}")
+
     def by_hand(entries, reads):
         out = collections.defaultdict(collections.Counter)
         for entry in (spec(e, own) for e in entries):
             place = find(sources, entry["file"], entry["at"], who)
-            limits[place] = entry["limit"]
+            limit(place, entry["limit"])
             where = entry["in"] or [b for b in reads if entry["file"] in reads[b]]
             if not where:
                 raise Broken(f"{who}: no build compiles {entry['file']}")
@@ -301,7 +306,7 @@ def truth(case, asked, led_by_build, sources, name, repaired=None):
     for entry in (spec(e, own) for e in case.get("uncompiled", [])):
         place = find(sources, entry["file"], entry["at"], who)
         uncompiled.append(place)
-        limits[place] = entry["limit"]
+        limit(place, entry["limit"])
         check_uncompiled(who, word, place, entry["kept"], led_by_build, never, sources, name)
     unloaded = []
     if case.get("unloaded"):
@@ -318,7 +323,8 @@ def truth(case, asked, led_by_build, sources, name, repaired=None):
     dropped = [find(sources, e["file"], e["at"], who) for e in (spec(e, own) for e in case.get("dropped", []))]
     inside = lambda place, file, at: place.file == file and place.start <= at < place.end
     for place in dropped:
-        if not any(spelled == word and inside(place, file, at) for file, spelled, at in never):
+        spelled = words(sources[place.file][place.start:place.end], word)
+        if not spelled or any((place.file, word, place.start + at) not in never for at in spelled):
             raise Broken(f"{who}: {place} doesn't drop {word}")
     for file, spelled, at in never:
         if spelled == word and not any(inside(p, file, at) for p in [*hand["calls"], *uncompiled, *dropped]):
@@ -328,7 +334,15 @@ def truth(case, asked, led_by_build, sources, name, repaired=None):
     spots += [Spot(p, {}, "implicitCalls") for p in sorted(hand["implicit"])]
     spots += [Spot(p, {}, limits[p]) for p in uncompiled]
     spots += [Spot(p, {}, None) for p in unloaded]
-    return {"case": who, "word": word, "spots": spots, "resolved": set(hand["resolved"]),
+    literals = []
+    for entry in case.get("literals", []):
+        place = find(sources, entry.get("file", own), entry["at"], who)
+        text = sources[place.file][place.start:place.end]
+        if entry.keys() - {"file", "at", "region"} or not re.fullmatch(rb'"[^"]*"', text) or not words(text, word):
+            raise Broken(f"{who}: {place} is no string literal that spells {word}")
+        literals.append((place, entry["region"]))
+    return {"case": who, "word": word, "spots": spots, "literals": literals,
+            "resolved": {p: dict(c) for p, c in hand["resolved"].items()},
             "complete": case.get("complete", False)}
 
 
@@ -345,7 +359,7 @@ def check_uncompiled(who, word, place, kept, led_by_build, never, sources, name)
         cut = all(any(t["cfg"] and probe_place(led, t["at"], name) == place for t in led["trigger"]) for led in readers)
         if not cut or not spelled or spelled & gone:
             raise Broken(f"{who}: {place} isn't a macro with a `cfg` in reach that keeps {word}")
-    elif not (spelled & gone if spelled else {place.start + m.start() for m in re.finditer(rb"\b[A-Za-z_]\w*", text)} <= gone):
+    elif not (spelled <= gone if spelled else {place.start + m.start() for m in re.finditer(rb"\b[A-Za-z_]\w*", text)} <= gone):
         raise Broken(f"{who}: some build compiles {place}")
 
 
@@ -353,11 +367,24 @@ def unread_everywhere(led_by_build, name):
     """(file, name, offset) of each name no build that read the file holds."""
     per = collections.defaultdict(list)
     for led in led_by_build.values():
-        found = {(name(led["file"][r["file"]]["path"]), r["name"], at) for r in led["unread"] for at in r["at"]}
-        for row in led["file"].values():
-            path = name(row["path"])
-            per[path].append({x for x in found if x[0] == path})
-    return set().union(*(set.intersection(*sets) for sets in per.values())) if per else set()
+        for path, gone in unread_in(led, name).items():
+            per[path].append(gone)
+    return {(path, *x) for path, sets in per.items() for x in set.intersection(*sets)}
+
+
+def unread_in(led, name):
+    """{path: (name, offset) of each name this build doesn't hold}, for each file it read.
+
+    A build can load one file twice. A name that one of the loads holds is compiled.
+    """
+    loads = {i: set() for i in led["file"]}
+    for row in led["unread"]:
+        loads[row["file"]] |= {(row["name"], at) for at in row["at"]}
+    out = {}
+    for i, gone in loads.items():
+        path = name(led["file"][i]["path"])
+        out[path] = out[path] & gone if path in out else gone
+    return out
 
 
 def show(calls):
@@ -371,8 +398,8 @@ def line_of(sources, place):
 def judge(want, answer, led_by_build, sources, name):
     """The findings for one answer: `(kind, place)` strings, each stable from run to run.
 
-    `answer` holds `status`, its `limits`, `candidates` and `gaps` (both `(path, line, cause)`),
-    `rows` and `references`. A row is `{"place", "binding"}`; a reference is a `Place`.
+    `answer` holds `status`, its `limits`, `candidates` and `gaps` (both `(path, line, cause, region)`),
+    `left out` (how many unproven callers it counts and doesn't list), `rows` and `references`. A row is `{"place", "binding"}`; a reference is a `Place`.
     """
     found = collections.Counter()
     status, word = answer["status"], want["word"]
@@ -388,10 +415,16 @@ def judge(want, answer, led_by_build, sources, name):
 
     def at(place):
         text = sources[place.file][place.start:place.end].decode(errors="replace").split("\n")[0]
-        return f"{place.file}:{line_of(sources, place)} `{text if len(text) < 60 else text[:57] + '...'}`"
+        line, begin = line_of(sources, place), sources[place.file].rfind(b"\n", 0, place.start) + 1
+        # The same text twice on a line is two places, so the column says which.
+        twice = len(words(text_on(place.file, line), text)) > 1
+        return f"{place.file}:{line}{f':{place.start - begin + 1}' if twice else ''} `{text if len(text) < 60 else text[:57] + '...'}`"
 
     def text_on(path, line):
         return dict(enumerate(sources.get(path, b"").split(b"\n"), 1)).get(line, b"")
+
+    def literals_in(path):
+        return [(p, r) for p, r in want["literals"] if p.file == path]
 
     def told(place):
         """Does a `textual` answer say that a call could be at this place, which no row proves?"""
@@ -400,15 +433,18 @@ def judge(want, answer, led_by_build, sources, name):
         # `textual` promises only the places that spell the name.
         if not spelled:
             return True
-        # Its document is named as spelling it unmeasured, at a line that does.
-        if any(path == place.file and cause == "literal" and words(text_on(path, line), word)
-               for path, line, cause in answer["candidates"]):
+        # The place is a string literal, and its document is named for one of the literals that spell
+        # the name. The answer names each document once, at its first. It never covers code: for a
+        # name in code the cause would be `name`.
+        if any(p.start <= place.start and place.end <= p.end for p, _ in literals_in(place.file)) and any(
+                path == place.file and cause == "literal" and (line, region) in {(line_of(sources, p), r) for p, r in literals_in(path)}
+                for path, line, cause, region in answer["candidates"]):
             return True
         # An include of generated code is outside the promise, and its own line is named.
         if place.file.startswith("OUT_DIR/") and any(
                 cause == "unverifiedInclude" and b"OUT_DIR" in text_on(path, line)
                 and place.file.removeprefix("OUT_DIR/").encode() in text_on(path, line)
-                for path, line, cause in answer["gaps"]):
+                for path, line, cause, _ in answer["gaps"]):
             return True
         # Or each spelling is listed as a caller whose target isn't proven.
         return all(at_place(p).total() > at_place(p)["boundHere"] for p in spelled)
@@ -418,11 +454,10 @@ def judge(want, answer, led_by_build, sources, name):
         here, n = at_place(place), max(counts, default=0)
         bound = here["boundHere"]
         if n and bound != n:
-            kind = ("extra" if bound > n else f"{bound} of {n}" if bound else
-                    "unproven" if here["pointsHere"] else
-                    "points elsewhere" if here["pointsElsewhere"] else "unbound" if here["noTarget"] else
-                    "reference only" if references[place] else "missing")
-            found[f"{kind}: {at(place)}"] += 1
+            kinds = ["extra" if bound > n else f"{bound} of {n}"] if bound else []
+            # Each way a call is listed without proof, also when two calls at one place differ in it.
+            kinds += [kind for tag, kind in UNPROVEN.items() if here[tag]]
+            found[f"{', '.join(kinds) or ('reference only' if references[place] else 'missing')}: {at(place)}"] += 1
         if len(counts) > 1 and (bound or status == "complete"):
             # A row names no build, so no number of rows is right for all of them.
             found[f"builds differ ({', '.join(f'{b} {c}' for b, c in sorted(spot.counts.items()))}): {at(place)}"] += 1
@@ -434,6 +469,9 @@ def judge(want, answer, led_by_build, sources, name):
         if spot.limit in answer["limits"]:
             # Allowed today, and still recorded: a promoted answer shows as a new finding.
             found[f"{status} but for {spot.limit}: {at(place)}"] += 1
+        elif status == "textual" and n and answer["left out"]:
+            # It says how many callers it leaves out unproven, and not where, so this can be one.
+            found[f"{status} but for callers left out: {at(place)}"] += 1
         else:
             found[f"false {status}: {at(place)}"] += 1
 
@@ -441,22 +479,27 @@ def judge(want, answer, led_by_build, sources, name):
         found[f"{status}, where it was complete"] += 1
 
     # The other direction: a row that names this function must be a call of it in every build that
-    # compiles the place, and some build must.
+    # compiles the place, and some build must. For a trait's own declaration, a call that a build
+    # resolves to one implementation bears the row out in that build, and the row isn't required.
     calls = {s.place: s.counts for s in want["spots"] if s.counts}
-    unread = {b: {(name(led["file"][r["file"]]["path"]), o) for r in led["unread"] for o in r["at"]}
-              for b, led in led_by_build.items()}
+    unread = {b: {path: {at for _, at in gone} for path, gone in unread_in(led, name).items()} for b, led in led_by_build.items()}
     for place in sorted(rows):
         bound, hinted = rows[place]["boundHere"], rows[place]["pointsHere"]
-        n = max(calls.get(place, {}).values(), default=0)
+        optional = want["resolved"].get(place, {})
+        borne = collections.Counter(calls.get(place, {})) + collections.Counter(optional)
+        n = max(borne.values(), default=0)
         if rows[place].total() > max(n, 1) and bound <= n:
             found[f"repeated: {at(place)}"] += 1
         if not n and not bound and not hinted and sources[place.file][place.start:place.end].decode() != word:
             found[f"another name: {at(place)}"] += 1
-        if not bound and not hinted or place in want["resolved"]:
+        if not bound and not hinted:
             continue
-        compiled = {b for b, led in led_by_build.items()
-                    if place.file in {name(f["path"]) for f in led["file"].values()} and (place.file, place.start) not in unread[b]}
-        others = sorted(compiled - calls.get(place, {}).keys())
+        if optional and bound > n:
+            found[f"extra: {at(place)}"] += 1
+        if optional and bound and len(set(borne.values())) > 1:
+            found[f"builds differ ({', '.join(f'{b} {c}' for b, c in sorted(borne.items()))}): {at(place)}"] += 1
+        compiled = {b for b in led_by_build if place.file in unread[b] and place.start not in unread[b][place.file]}
+        others = sorted(compiled - borne.keys())
         claim = "wrong" if bound else "wrong hint"
         if others:
             found[f"{claim} in {', '.join(others)}: {at(place)}"] += 1

@@ -10,8 +10,8 @@ argument: reference only: app/src/lib.rs:87 `t_plain`
 macro-forwarded: reference only: app/src/lib.rs:127 `t_forwarded`
 macro-makes-module: reference only: app/src/lib.rs:129 `t_mod_macro`
 matches: reference only: app/src/lib.rs:115 `t_pattern`
-method: reference only: app/src/lib.rs:94 `meth`
-method: reference only: app/src/lib.rs:94 `meth`
+method: reference only: app/src/lib.rs:94:35 `meth`
+method: reference only: app/src/lib.rs:94:51 `meth`
 nested: reference only: app/src/lib.rs:111 `t_nested`
 recursion: reference only: app/src/lib.rs:111 `t_recursive`
 same-name/module: reference only: app/src/lib.rs:116 `t_shadow`
@@ -23,8 +23,8 @@ two-modules/second: missing: app/src/twice_a/shared.rs:3 `pick`
 
 # Two modules include one file. Its call is listed without a target, and the calls of the function
 # in it are taken for calls of something else and left out.
-two-includes/included: missing: included/src/lib.rs:15 `same`
-two-includes/included: missing: included/src/lib.rs:15 `same`
+two-includes/included: missing: included/src/lib.rs:15:11 `same`
+two-includes/included: missing: included/src/lib.rs:15:27 `same`
 two-includes/left: unbound: included/src/piece.rs:2 `selected`
 two-includes/right: unbound: included/src/piece.rs:2 `selected`
 
@@ -34,7 +34,7 @@ proc/attribute/replaced: uncheckable: app/src/lib.rs:109 `t_gutted`
 recovered-file/cfg: uncheckable: app/src/rawdoc.rs:7 `t_raw_cfg`
 
 # Limits that Trellis states: `aliases` and `reExports`, and calls through a trait.
-import-alias: reference only: app/src/lib.rs:117 `renamed_import`
+import-alias: reference only: app/src/lib.rs:117:69 `renamed_import`
 
 # No token of the source at the call spells the function: a macro's body or a proc macro wrote it,
 # or an included file holds it. An answer may stay below `complete` for these and list nothing.

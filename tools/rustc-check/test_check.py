@@ -19,13 +19,23 @@ PRODUCER = {"producerId": "ra", "revisionId": "r"}
 DOCUMENT = {"document": {"path": "a.rs"}, "contentHash": hashlib.sha256(TEXT).hexdigest()}
 
 
-def row(call, start, end, binding="boundHere"):
-    return {"callId": call, "doc": 0, "calleeRange": {"start": start, "end": end},
-            "calleeText": TEXT[start:end].decode(), "bindingMatch": binding}
+BASE = {"ref": 0, **PRODUCER}
+
+
+def proof(name, ref):
+    return {"id": name, "basisRef": ref, **PRODUCER, "freshness": "fresh", "document": {"path": "a.rs"}, "contentHash": DOCUMENT["contentHash"]}
+
+
+def row(call, start, end, tag="boundHere"):
+    """A caller row. One without a target has no evidence here, as a syntax-only row has none."""
+    here = tag != "noTarget"
+    return {"callId": call, "doc": 0, "calleeRange": {"start": start, "end": end}, "calleeText": TEXT[start:end].decode(),
+            "bindingMatch": tag, "freshness": "fresh", "projection": None, "semanticBasisRef": 0 if here else None, "targetId": "s" if here else None,
+            "binding": {"callId": call, "provenanceId": f"of {call}", "declaredTarget": {"syntaxId": "s"}} if here else None}
 
 
 ROWS = [row("one", 9, 13), row("two", 17, 18), row("three", 22, 23, "noTarget")]
-REFERENCES = [{"document": {"path": "a.rs"}, "range": {"start": s, "end": s + 1}, "provenanceId": "p"} for s in (9, 12)]
+REFERENCES = [{"document": {"path": "a.rs"}, "range": {"start": s, "end": s + 1}, "provenanceId": "p", "targetSyntaxId": "s"} for s in (9, 12)]
 
 
 class Fake:
@@ -54,18 +64,22 @@ class Fake:
             "status": "partial", "truncated": more, "boundSites": 2, "unprovenSites": 1, "limits": ["aliases"],
             "gapDocuments": 2, "causes": [{"cause": "name", "count": 1}, {"cause": "unverifiedInclude", "count": 1}],
             "unverifiedIncludes": 1, "gaps": [{"path": "a.rs", "line": 1, "cause": "unverifiedInclude"}],
-            "gapCandidates": [{"path": "a.rs", "line": 1, "cause": "name"}]}
+            "gapCandidates": [{"path": "a.rs", "line": 1, "cause": "name", "region": "macro"}]}
         counts = {"bindingMatches": {t: tags[t] for t in ("boundHere", "pointsHere", "noTarget")} | {"pointsElsewhere": 1},
                   "pointsElsewhereOmitted": 1, "completeness": completeness}
-        shared = {"documents": [DOCUMENT], "semanticBases": [PRODUCER], "semanticDocuments": []}
+        bound = [r["callId"] for r in calls if r["binding"]]
+        # A page holds the evidence of its own rows, and none when it has no such row.
+        shared = {"documents": [DOCUMENT], "semanticBases": [BASE] if bound else [], "semanticDocuments": [],
+                  "provenance": [proof(f"of {call}", 0) for call in bound]}
+        cited = [{**proof("p", None), "basis": PRODUCER}] if items else []
         if tool == "trellis_explore":
             answer = {"basis": BASIS, "catchingUp": False, "data": {"sections": [{
                 "rows": [{"type": t, "row": r} for t, r in page],
                 "page": {"offset": offset, "nextOffset": after, "total": len(stream)},
-                "meta": {"native": {**shared, "incoming": counts}}}]}}
+                "meta": {"referenceProvenance": cited, "native": {**shared, "incoming": counts}}}]}}
         else:
             answer = {"evidenceBasis": BASIS, "catchingUp": False, "data": {
-                "symbolId": "s", **shared, "callers": calls, "references": {"items": items, "total": len(REFERENCES)},
+                "symbolId": "s", **shared, "callers": calls, "references": {"items": items, "total": len(REFERENCES), "provenance": cited},
                 "page": {"offset": offset, "nextOffset": after}, **counts}}
         answer = copy.deepcopy(answer)
         self.change(offset, answer)
@@ -101,7 +115,8 @@ WRONG = {
         ("a page that hides the next one", on(0, lambda d: d["completeness"].update(truncated=False)), "says nothing follows"),
         ("an early end that says so", on(2, lambda d: (d["page"].update(nextOffset=None), d["completeness"].update(truncated=False))),
          "2 references"),
-        ("a caller twice", on(2, lambda d: d["callers"].append(ROWS[0])), "one row twice"),
+        ("a caller twice", on(2, lambda d: (d["callers"].append(ROWS[0]), d.update(semanticBases=[BASE], provenance=[proof("of one", 0)]))),
+         "one row twice"),
         ("a reference twice", on(4, lambda d: d["references"]["items"].append(REFERENCES[0])), "one reference twice"),
         ("an unknown binding", on(2, lambda d: d["callers"][0].update(bindingMatch="settled")), "a page counts"),
         ("another symbol's", on(0, lambda d: d.update(symbolId="t")), "answered for t"),
@@ -129,16 +144,60 @@ WRONG = {
 }
 
 
+def unproven(field, value):
+    """The first page's first row, which claims a proof, with one part of it changed."""
+    return on(0, lambda d: d["callers"][0].update({field: value}))
+
+
+WRONG["missing evidence"] = [
+    ("no basis", on(0, lambda d: d.update(semanticBases=[])), "without its evidence"),
+    ("no proof", on(0, lambda d: d.update(provenance=[])), "without its evidence"),
+    ("no binding", unproven("binding", None), "without a binding"),
+    ("a basis that isn't there", unproven("semanticBasisRef", 1), "without its evidence"),
+    ("no reference to a basis", unproven("semanticBasisRef", None), "without its evidence"),
+    ("a proof of another basis", on(0, lambda d: d["provenance"][0].update(basisRef=1)), "without its evidence"),
+    ("another producer's proof", on(0, lambda d: d["provenance"][0].update(producerId="trellis.native.syntax")), "isn't the checked run's"),
+    ("an older proof", on(0, lambda d: d["provenance"][0].update(freshness="stale")), "isn't the checked run's"),
+    ("a proof of other bytes", on(0, lambda d: d["provenance"][0].update(contentHash="0")), "isn't the checked run's"),
+    ("a stale row", unproven("freshness", "possiblyStale"), "older evidence"),
+    ("a row of an older index", unproven("projection", {}), "older evidence"),
+    ("another call's binding", on(0, lambda d: d["callers"][0]["binding"].update(callId="two")), "other or older"),
+    ("another target", unproven("targetId", "t"), "for another function"),
+    ("another target in the binding", on(0, lambda d: d["callers"][0]["binding"]["declaredTarget"].update(syntaxId="t")), "for another function"),
+    ("a reference without its proof", on(2, lambda d: d["references"].update(provenance=[])), "without its evidence"),
+    ("a reference from an older run", on(4, lambda d: d["references"]["provenance"][0].update(basis={**PRODUCER, "revisionId": "old"})), "isn't the checked run's"),
+    ("a reference to another function", on(4, lambda d: d["references"]["items"][0].update(targetSyntaxId="t")), "another function"),
+]
+
+# As in test_compare.py: each step that folds several values into one.
+FOLDS = {
+    "pages, as the last one's summary": [
+        ("a gap that only the first page has", on(0, lambda d: d["completeness"].update(gapDocuments=3)), "two pages of one answer"),
+        ("a cause", on(0, lambda d: d["completeness"].update(causes=[{"cause": "literal", "count": 2}])), "two pages of one answer"),
+        ("a candidate", on(2, lambda d: d["completeness"].update(gapCandidates=[])), "two pages of one answer"),
+        ("a limit", on(2, lambda d: d["completeness"].update(limits=[])), "two pages of one answer"),
+        ("the references' total", on(0, lambda d: d["references"].update(total=3)), "two pages of one answer")],
+    "causes, as a count for each": [
+        ("one cause twice", count(causes=[{"cause": "name", "count": 1}, {"cause": "unverifiedInclude", "count": 1}, {"cause": "name", "count": 1}]),
+         "documents with gaps")],
+    "bases of one page": [
+        ("a checked one and an older one", on(0, lambda d: d["semanticBases"].append({**BASE, "ref": 1, "revisionId": "old"})), "checked run"),
+        ("two with one number", on(0, lambda d: d["semanticBases"].append(BASE)), "without its evidence"),
+        ("two proofs with one ID", on(0, lambda d: d["provenance"].append(d["provenance"][0])), "without its evidence"),
+        ("one row with its evidence and one without", on(0, lambda d: d["provenance"].pop()), "without its evidence")],
+}
+
+
 class Pages(unittest.TestCase):
     def test_both_forms_agree(self):
         answer = asker().standalone("s")
         self.assertEqual([r["place"] for r in answer["rows"]], [Place("a.rs", 12, 13), Place("a.rs", 17, 18), Place("a.rs", 22, 23)])
         self.assertEqual(answer["references"], [Place("a.rs", 9, 10), Place("a.rs", 12, 13)])
-        self.assertEqual(answer["candidates"], [("a.rs", 1, "name")])
+        self.assertEqual(answer["candidates"], [("a.rs", 1, "name", "macro")])
         self.assertEqual(asker().explore("s"), answer)
 
     def test_each_way_shows(self):
-        for way, cases in WRONG.items():
+        for way, cases in {**WRONG, **FOLDS}.items():
             for what, change, message in cases:
                 with self.subTest(way=way, what=what), self.assertRaisesRegex(Broken, message):
                     asker(change).standalone("s")
@@ -198,10 +257,9 @@ class Pages(unittest.TestCase):
                     if same:
                         ignored.add((offset, "completeness" in path, path[-1] if isinstance(path[-1], str) else path[-2]))
         # An earlier page counts the whole relation or itself; the last page's counts are the ones checked.
-        # `callId` and `provenanceId` only tell two rows apart. `unprovenSites` also counts callers left out as
-        # pointing elsewhere, and no field says how many of those are unproven.
-        self.assertEqual({field for offset, _, field in ignored if offset == 4}, {"provenanceId", "unprovenSites"})
-        self.assertEqual({field for _, summary, field in ignored if not summary}, {"callId", "provenanceId", "total"})
+        # Evidence that no row names proves nothing.
+        self.assertEqual({field for offset, _, field in ignored if offset == 4}, {"provenance", "basisRef"})
+        self.assertEqual({field for _, summary, field in ignored if not summary}, {"provenance", "referenceProvenance", "basisRef"})
 
 
 class Declarations(unittest.TestCase):
@@ -292,6 +350,18 @@ class Runs(unittest.TestCase):
 
 
 class Workspaces(unittest.TestCase):
+    def test_two_files_with_one_name(self):
+        with tempfile.TemporaryDirectory() as folder:
+            files = [Path(folder) / part / "gen.rs" for part in ("one", "two")]
+            for file in files:
+                file.parent.mkdir()
+                file.write_text("same")
+            check.subprocess.run(["git", "init", "-q", folder], check=True)
+            ledgers = [{"file": {0: {"path": str(file)}}} for file in files]
+            self.assertEqual(len(check.read_sources(ledgers, Path(folder), lambda p: p[-10:])), 2)
+            with self.assertRaisesRegex(Broken, "two files are named"):
+                check.read_sources(ledgers, Path(folder), lambda path: "OUT_DIR/gen.rs")
+
     def test_a_change_under_the_answers(self):
         before = {"index": BASIS, "producer run": {"runId": "7"}, "sources": {"a.rs": TEXT, "b.rs": b""}}
         check.unchanged(before, copy.deepcopy(before))
