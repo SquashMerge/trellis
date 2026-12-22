@@ -145,14 +145,41 @@ then classifies each call by **what it resolves to, not by how it is written**:
   code before the walk sees it, so no count would show the loss.
 - **A macro in it isn't identified,** or an expansion fails, or is cut by a limit.
 - **It loads a file,** by `mod name;` or any `include!`.
+- **A macro it invokes could be another macro.** rust-analyzer reads a function body with the `macro_rules!` that are in
+  scope where the module ends, not at the call. So when a name is declared twice, a call before the second declaration
+  gets the second one's body, and its record is exact and wrong. **The general rule: where a macro's name could mean
+  more than one thing, the driver refuses.** That covers a name that two `macro_rules!` in the workspace declare, in
+  whatever file, body or `cfg`; one that an `as` also gives; one that a loaded crate's root also exports; a use before
+  the only declaration; and a macro that another macro defines.
+- **An expansion defines a macro.** That macro's body holds calls that nothing may ever expand, just as a source
+  `macro_rules!` body does.
 
 **For each document:**
 
 - **`calls`:** `{trigger, target: [path, line, start, end], at, n}`, one per trigger, target and place.
   `at` is the source token, or `"body"` or `"generated"`. Every expansion of a token is visited, so
   `duplicate!(run)` gives two records.
-- **`inactive`:** the ranges its `cfg`s turn off.
+- **`inactive`:** the ranges its `cfg`s turn off, and every function the analysis has no definition for. One name with
+  two `cfg` versions resolves to the active one, so the other can't be `complete`.
 - **`instances`:** how many times the run loaded the file.
+
+**Compact from the start.** The prototype's sidecar kept format 1's rows and came to 123.9 MiB here, against a bound of
+128 MiB. That is no margin, and the calls aren't the cause. Format 1 writes a symbol's whole string in every row that uses it.
+So format 2 has two different encodings:
+
+- **One `symbols` table for the run.** `generated` and `members` rows hold an index into it. A missing, repeated or
+  out-of-range index rejects the sidecar.
+- **`uses` and `generated` rows are arrays with fixed columns.** `uses` drops its `range`, which the SCIP occurrence it names
+  already gives.
+
+| Part | Rows | As in format 1 | Compact (measured, not built) |
+|---|---:|---:|---:|
+| `generated` | 478,589, of which 471,968 name a symbol outside the checkout | 67.2 MiB | 5.6 MiB, plus 0.2 MiB for 2,496 symbols |
+| `uses` | 251,783 | 20.2 MiB | 3.4 MiB |
+| Call accounting, as this section defines it | 61,870 triggers | — | 6.5 MiB |
+
+These rows are only re-encoded: none is dropped. The rest of the prototype's bytes are trigger fields, `members`, and debug columns
+that format 2 doesn't have.
 
 ### Source loaded more than once
 
@@ -197,8 +224,7 @@ would load each once. So would a later driver that merges every instance. Neithe
 - **Work is bounded too:** 4,096 expansions, 1,000,000 syntax nodes and 64 MiB of expanded text per
   trigger. The walk uses a list, not recursion, so depth doesn't use up the stack.
 - **Past any bound,** the trigger is `depthLimit` or `workLimit`, and its gaps stay open.
-- **The sidecar** is 104 MiB here, against a bound of 128 MiB. I expect about 8 MiB more, plus what
-  deeper expansion adds. A run over the bound gives no credit.
+- **The sidecar** keeps its bound of 128 MiB. A run over it gives no credit. The compact rows are what make room.
 
 ### What Trellis checks at import
 
@@ -557,7 +583,8 @@ the two exclusions; the by-name trait rule; renamed calls blocking without a row
 
 > The sidecar's format is 2; the resident protocol's version is separate and changes only if its messages do.
 > Each trigger reports `callees`, `dispatch` and `needs`. Each document reports `calls`, `inactive` and
-> `instances`. Each run reports its contexts and fingerprint. Section 2 of the design note defines them. The depth
+> `instances`. Each run reports its contexts, its fingerprint and one `symbols` table, and `generated`, `members` and
+> `uses` are compact rows. An index outside the table rejects the sidecar. Section 2 of the design note defines them. The depth
 > bound is 512, and work per trigger is bounded. **A format 1 sidecar never earns this credit.** Trellis keeps
 > reading it for what it supports today.
 
