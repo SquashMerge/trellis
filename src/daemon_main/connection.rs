@@ -645,6 +645,7 @@ fn run_read(
         identity: &identity,
         args,
         metrics_options: metrics_options.as_ref(),
+        share_evidence: request.payload[protocol::shared_evidence::SHARE] == true,
         request_deadline,
     };
     in_read_scope(policy.read_scope, request_deadline, || {
@@ -743,6 +744,8 @@ struct SelectedRead<'a> {
     identity: &'a WorkspaceIdentity,
     args: &'a serde_json::Value,
     metrics_options: Option<&'a MetricsRequest>,
+    /// #1823: the caller restores a rules check's shared evidence values.
+    share_evidence: bool,
     request_deadline: Instant,
 }
 
@@ -831,6 +834,7 @@ impl SelectedRead<'_> {
             identity,
             args,
             metrics_options,
+            share_evidence,
             request_deadline,
         } = *self;
         match ctx.operation {
@@ -866,18 +870,23 @@ impl SelectedRead<'_> {
                 )
                 .context("invalid_argument: semanticProducerId must be a string")?,
             }),
-            Operation::RulesCheck => {
-                cli_architecture_read(checkout, None, "check", args, request_deadline)
-            }
+            Operation::RulesCheck => cli_architecture_read(
+                checkout,
+                None,
+                "check",
+                args,
+                share_evidence,
+                request_deadline,
+            ),
             Operation::RulesDiff => {
                 let base = base.map(|base| (base, identity));
-                cli_architecture_read(checkout, base, "diff", args, request_deadline)
+                cli_architecture_read(checkout, base, "diff", args, false, request_deadline)
             }
             Operation::RulesFor => {
-                cli_architecture_read(checkout, None, "for", args, request_deadline)
+                cli_architecture_read(checkout, None, "for", args, false, request_deadline)
             }
             Operation::References => {
-                cli_architecture_read(checkout, None, "references", args, request_deadline)
+                cli_architecture_read(checkout, None, "references", args, false, request_deadline)
             }
             Operation::Metrics => {
                 let options = metrics_options.expect("metrics options validated");
@@ -911,6 +920,7 @@ fn cli_architecture_read(
     base: Option<(&BaseCheckout, &WorkspaceIdentity)>,
     kind: &str,
     args: &serde_json::Value,
+    share_evidence: bool,
     request_deadline: Instant,
 ) -> Result<serde_json::Value> {
     let mut check = || {
@@ -1001,11 +1011,11 @@ fn cli_architecture_read(
     match result {
         Ok(payload) => {
             check()?;
-            let value = serde_json::json!({"catchingUp":catching_up,"payload":payload});
-            ensure!(
-                serde_json::to_vec(&value)?.len() <= 64 * 1024 * 1024,
-                "response_too_large"
-            );
+            let mut value = serde_json::json!({"catchingUp":catching_up,"payload":payload});
+            if share_evidence {
+                protocol::shared_evidence::share(&mut value)?;
+            }
+            protocol::shared_evidence::ensure_fits(&value)?;
             check()?;
             finish(value)
         }

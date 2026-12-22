@@ -23,7 +23,7 @@ use cli::serve::serve_control_failure;
 use cli::{
     agents,
     api::api_command,
-    dispatch::{cli_call, report_cli_result},
+    dispatch::{CliCall, cli_call, report_cli_result},
     events::events_pending,
     hook::hook_grade,
     serve::{serve_via_daemon, stop_existing_daemon},
@@ -1321,6 +1321,32 @@ mod reply_bound_tests {
     }
 }
 
+#[cfg(test)]
+mod cli_request_tests {
+    use super::*;
+    #[test]
+    fn only_a_rules_check_asks_for_shared_evidence() {
+        for (argv, share) in [
+            (&["trellis", "rules", "check"][..], true),
+            (&["trellis", "references"], false),
+        ] {
+            let command = Cli::parse_from(argv).command;
+            let request = cli_request(&cli_call(&command).unwrap(), std::path::Path::new("/w"));
+            let asked = &request.payload[protocol::shared_evidence::SHARE];
+            assert_eq!(*asked == true, share, "{argv:?}");
+        }
+    }
+}
+
+/// The daemon request of a CLI call. Only a rules check has evidence to share (#1823).
+fn cli_request(call: &CliCall<'_>, root: &std::path::Path) -> protocol::Request {
+    let mut payload = serde_json::json!({"workspace": root, "args": call.payload});
+    if call.operation == "rules_check" {
+        payload[protocol::shared_evidence::SHARE] = true.into();
+    }
+    daemon_request(call.operation, payload)
+}
+
 fn dispatch_cli(command: &Command) -> Result<()> {
     let call = cli_call(command)?;
     let (_roots, identity) = call.workspace.resolve_unattached()?;
@@ -1331,13 +1357,9 @@ fn dispatch_cli(command: &Command) -> Result<()> {
             "max-file-bytes must be 1..16777216"
         );
     }
-    let request = daemon_request(
-        call.operation,
-        serde_json::json!({
-            "workspace": identity.root, "args": call.payload,
-        }),
-    );
-    let value = send_daemon(&request, call.read_only)?;
+    let request = cli_request(&call, &identity.root);
+    let mut value = send_daemon(&request, call.read_only)?;
+    protocol::shared_evidence::restore(&mut value)?;
     report_cli_result(command, &value)
 }
 

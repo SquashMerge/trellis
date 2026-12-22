@@ -371,6 +371,26 @@ fn connected_peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
     }
 }
 
+/// The socket of the daemon whose election lock is under `home`.
+fn daemon_socket(home: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut dirs = vec![home.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.file_name().is_some_and(|name| name == "daemon.lock") {
+                return path
+                    .parent()
+                    .and_then(std::path::Path::parent)
+                    .map(|data| trellis::daemon::SocketPaths::new(data).socket);
+            }
+            if path.is_dir() {
+                dirs.push(path);
+            }
+        }
+    }
+    None
+}
+
 /// Test-scope guard for only the daemon elected under this disposable HOME.
 pub(crate) struct FixtureDaemon(std::path::PathBuf, std::cell::Cell<bool>);
 impl FixtureDaemon {
@@ -384,26 +404,7 @@ impl FixtureDaemon {
         let marker = self.0.join("auto-daemon.pid");
         let raw = fs::read_to_string(&marker).map_err(|_| "pid_marker_missing")?;
         let pid = raw.parse::<u32>().map_err(|_| "pid_marker_invalid")?;
-        let mut dirs = vec![self.0.clone()];
-        let mut socket = None;
-        while let Some(dir) = dirs.pop() {
-            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-                let path = entry.path();
-                if path.file_name().is_some_and(|name| name == "daemon.lock") {
-                    socket = path
-                        .parent()
-                        .and_then(std::path::Path::parent)
-                        .map(|data| trellis::daemon::SocketPaths::new(data).socket);
-                    break;
-                }
-                if path.is_dir() {
-                    dirs.push(path);
-                }
-            }
-            if socket.is_some() {
-                break;
-            }
-        }
+        let socket = daemon_socket(&self.0);
         let socket = socket.ok_or("daemon_lock_missing")?;
         let connection = std::os::unix::net::UnixStream::connect(&socket)
             .map_err(|_| "daemon_socket_unavailable")?;
@@ -4079,6 +4080,31 @@ paths = ["src/low.rs"]
     }
     assert_eq!(payload["testOnly"].as_array().unwrap().len(), 1);
     assert_eq!(payload["testOnly"][0]["referenceCount"], 1);
+    // #1823: the daemon shares repeated evidence only with a caller that asks for it, and
+    // the CLI prints the plain answer.
+    let ask = |share: bool| {
+        use trellis::daemon::{client, protocol};
+        let request = protocol::Request {
+            id: 1,
+            operation: "rules_check".into(),
+            payload: serde_json::json!({"workspace": root, "shareEvidence": share, "args": {
+                "paths": ["src/low.rs"], "expectedBasis": {
+                    "indexGeneration": basis["indexGeneration"],
+                    "indexRevision": basis["indexRevision"]}}}),
+        };
+        let socket = daemon_socket(&home).unwrap();
+        let connect = || {
+            let stream = std::os::unix::net::UnixStream::connect(&socket)?;
+            stream.set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))?;
+            Ok(stream)
+        };
+        client::call(&request, true, connect).unwrap().payload["result"].take()
+    };
+    assert_eq!(ask(false).to_string(), checked.to_string());
+    let mut shared = ask(true);
+    assert!(shared["payload"]["instances"][0]["evidence"][0]["owner"].is_u64());
+    trellis::daemon::protocol::shared_evidence::restore(&mut shared).unwrap();
+    assert_eq!(shared.to_string(), checked.to_string());
     assert_eq!(payload["rulesFile"]["path"], ".trellis/rules.toml");
     assert_eq!(payload["rulesFile"]["source"], "checkout-config");
 
