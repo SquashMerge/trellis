@@ -2407,6 +2407,18 @@ fn import_scip_capture(home: &Path, root: &Path, index_db: &Path) {
     );
 }
 
+/// One source line of `caller`, and the column of the `target` that the producer resolved there.
+pub(super) struct MacroLine {
+    pub text: &'static str,
+    pub at: i32,
+}
+
+/// The captured fixture's line.
+const USE: MacroLine = MacroLine {
+    text: "    passthrough!(target());\n",
+    at: 17,
+};
+
 pub(super) struct ReferenceCheckout {
     pub temp: tempfile::TempDir,
     pub identity: trellis::store::topology::WorkspaceIdentity,
@@ -2429,13 +2441,18 @@ impl ReferenceCheckout {
     /// sidecar says that the first `calls` of the `references` in-macro uses are calls, each
     /// passed to the macro at the use site. The others have no annotation.
     pub(super) fn publish_expanded(with_native_call: bool, references: u16, calls: u16) -> Self {
-        Self::prepare(with_native_call, references, None, Some(calls))
+        Self::prepare(with_native_call, references, None, Some(calls), &USE)
+    }
+
+    /// The same run over one producer call, on the source line `usage` gives.
+    pub(super) fn publish_expanded_line(usage: &MacroLine) -> Self {
+        Self::prepare(true, 1, None, Some(1), usage)
     }
 
     /// The same indexed bytes with no producer, a covered capture, or a capture
     /// with an independent uncovered region. Only the generated import knows origin.
     pub(super) fn coverage_case(publish: bool, mixed: bool) -> Self {
-        Self::prepare(true, 1, Some((publish, mixed)), None)
+        Self::prepare(true, 1, Some((publish, mixed)), None, &USE)
     }
 
     fn prepare(
@@ -2443,6 +2460,7 @@ impl ReferenceCheckout {
         references: u16,
         coverage: Option<(bool, bool)>,
         calls: Option<u16>,
+        usage: &MacroLine,
     ) -> Self {
         use protobuf::Message;
         use std::{
@@ -2453,12 +2471,11 @@ impl ReferenceCheckout {
 
         const SOURCE: &str = "src/lib.rs";
         const ENDPOINT: &str = "src/endpoint.rs";
-        const USE: &str = "    passthrough!(target());\n";
         let extra = i32::from(references - 1);
         let mut text =
             include_str!("../fixtures/scip-rust-analyzer-reference-gap/workspace/src/lib.rs")
                 .replace("fn target() {}", "fn unused() {}")
-                .replace(USE, &USE.repeat(usize::from(references)));
+                .replace(USE.text, &usage.text.repeat(usize::from(references)));
         if !with_native_call {
             text = text.replace("    target();\n", "\n");
         }
@@ -2548,6 +2565,11 @@ impl ReferenceCheckout {
                 use_at
             }));
             source.occurrences.sort_by(|a, b| a.range.cmp(&b.range));
+        }
+        for row in &mut source.occurrences {
+            if (3..=3 + extra).contains(&row.range[0]) {
+                row.range.splice(1.., [usage.at, usage.at + 6]);
+            }
         }
         // A measured edge into the recovered use's owner, independent of that use.
         let caller_symbol = source
@@ -2654,7 +2676,7 @@ impl ReferenceCheckout {
                 let artifact = capture.write_to_bytes().unwrap();
                 fs::write(dir.join(batch::ARTIFACT_PATH), &artifact).unwrap();
                 let sidecar =
-                    calls.map(|calls| expansion_sidecar(root, &capture, &artifact, calls));
+                    calls.map(|calls| expansion_sidecar(root, &capture, &artifact, calls, usage));
                 let pin = trellis::scip_admission::pinned_producer_by_id("rust-analyzer").unwrap();
                 let written = store
                     .with_native_reader(native, |reader| {
@@ -2795,6 +2817,7 @@ fn expansion_sidecar(
     capture: &scip::types::Index,
     artifact: &[u8],
     calls: u16,
+    usage: &MacroLine,
 ) -> trellis::expansions::ValidatedSidecar {
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -2809,6 +2832,10 @@ fn expansion_sidecar(
         }
     }
 
+    // The invocation that holds the use, up to its semicolon.
+    let at = usage.at as usize;
+    let opens = usage.text[..at].rfind("passthrough!").unwrap();
+    let closes = at + usage.text[at..].find(';').unwrap();
     let mut texts = Texts(root);
     let documents: Vec<_> = capture
         .documents
@@ -2816,15 +2843,16 @@ fn expansion_sidecar(
         .map(|document| {
             let (mut triggers, mut uses) = (Vec::new(), Vec::new());
             for (index, row) in document.occurrences.iter().enumerate() {
-                // `    passthrough!(target());`: the use is at 17..23 of the invocation 4..26.
-                if row.range.get(1..) == Some(&[17, 23][..])
+                if row.range.get(1..) == Some(&[usage.at, usage.at + 6][..])
                     && row.symbol.ends_with(" target().")
                     && uses.len() < usize::from(calls)
                 {
                     let line = row.range[0];
-                    uses.push(json!({"occurrence":index,"range":[line,17,23],"call":true,
-                        "origin":"source","trigger":triggers.len()}));
-                    triggers.push(json!({"kind":"fnLike","range":[line,4,26],
+                    uses.push(
+                        json!({"occurrence":index,"range":[line,at,at + 6],"call":true,
+                        "origin":"source","trigger":triggers.len()}),
+                    );
+                    triggers.push(json!({"kind":"fnLike","range":[line,opens,closes],
                         "macro":"passthrough!","annotated":null,"expansion":"complete",
                         "descended":1,"uses":1,"generated":0,"members":0,"unresolvedLocal":0,
                         "unrepresentedCalls":0}));

@@ -3921,6 +3921,7 @@ fn the_textual_summary_is_bounded() {
         textual.candidates.push(Candidate {
             path: format!("src/{}.rs", textual.candidates.len()),
             line: max,
+            at: 0,
             cause: "literal",
             region: "macroRules",
         });
