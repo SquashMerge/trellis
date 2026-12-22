@@ -49,8 +49,8 @@ A producer call is not a native `Call`. It has no call ID, ordinal, invocation r
 `CallBinding`, and native `Call`, `CallBinding` and coverage records are unchanged.
 
 **One build.** It says what rust-analyzer resolved in the one effective build its driver
-analysed, which has `cfg(test)` on. For a file that a library and a binary share, that is the
-first crate's reading. It says nothing about any other build.
+analysed, which has `cfg(test)` on. For a file it loads more than once, such as one that a
+library and a binary share, that is one of the readings only. It says nothing about any other build.
 
 **One winning proof.** All of a fact's fields come from one proof. Within a producer the order
 is: a call before a reference; then origin `source`, `definitionBody`, `generated`, and an

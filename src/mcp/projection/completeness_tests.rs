@@ -3986,6 +3986,73 @@ fn the_textual_summary_is_bounded() {
     }
 }
 
+/// #1690: the producer-call clause is in the note at any realistic count, in its longest
+/// forms, and gives way whole to the note's bound only at counts near 2^53. Nothing else in
+/// the summary depends on it.
+#[test]
+fn the_producer_call_clause_gives_way_only_at_impossible_counts() {
+    use crate::store::unmeasured::Textual;
+    use completeness::More;
+    let summary = |n: u64, more: More, producer_only: bool, producer_calls: u64| {
+        let mut textual = Textual {
+            searched: n,
+            unverified_includes: n,
+            outside: n,
+            ..Default::default()
+        };
+        for code in crate::store::unmeasured::CAUSES {
+            textual.causes.insert(code, n);
+        }
+        let last = more == More::None;
+        completeness::Sites {
+            relation: completeness::Relation::Callers,
+            bound: n,
+            // A producer-only page reads no native site.
+            unproven: if producer_only { 0 } else { n },
+            unmeasured: &crate::store::unmeasured::Unmeasured {
+                documents: n,
+                samples: Vec::new(),
+                textual: Some(textual),
+            },
+            more,
+            offset: if last { 0 } else { n as usize },
+            graph: None,
+            producer_only,
+            producer_calls,
+            pinned: last,
+            omitted_unproven: if producer_only { 0 } else { n },
+        }
+        .value()
+    };
+    let mut dropped = 0;
+    for n in [9_999_999, (1_u64 << 53) - 1] {
+        let clause = format!("; {n} producer calls also listed, not counted.");
+        for more in [
+            More::None,
+            More::Limit(n as usize),
+            More::Offset(n as usize),
+        ] {
+            for producer_only in [false, true] {
+                let mut with = summary(n, more, producer_only, n);
+                let mut without = summary(n, more, producer_only, 0);
+                let note = with["note"].as_str().unwrap().to_owned();
+                let base = without["note"].as_str().unwrap().to_owned();
+                assert!(with["note"].to_string().len() <= 640, "{note}");
+                if note == base {
+                    assert!(n > 9_999_999, "the clause is missing: {note}");
+                    dropped += 1;
+                } else {
+                    assert_eq!(note, format!("{}{clause}", base.strip_suffix('.').unwrap()));
+                }
+                with["note"].take();
+                without["note"].take();
+                assert_eq!(with, without);
+            }
+        }
+    }
+    assert!(dropped > 0, "the bound was never reached");
+}
+
 /// #1795 N9: a caller graph over a floor document stays `partial`, as does a callee graph:
 /// graphs have no `textual`.
 #[test]

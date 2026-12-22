@@ -49,7 +49,8 @@ pages without a call row.
 
 When a relation has producer calls, the completeness `note` ends with "N producer calls
 also listed, not counted" ("1 producer call also listed…"), on every page of a
-call list and in Explore. A `complete` note then says "native": "All N native name-matched
+call list and in Explore. The clause is left out if it would take the note past its 640 bytes,
+which only counts near 2^53 can do. A `complete` note then says "native": "All N native name-matched
 call sites are bound…".
 
 ## Gap candidates
