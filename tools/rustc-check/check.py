@@ -134,6 +134,27 @@ def reference(item):
     return Place(item["document"]["path"], item["range"]["start"], item["range"]["end"])
 
 
+# Every field of a caller row and of its binding. The check holds each of them to the others and to
+# the page's evidence. `list` describes the caller's own list of calls, and says nothing of this one.
+ROW = {"binding", "bindingMatch", "boundaryReason", "callId", "calleeRange", "calleeText", "callerDisplayKey", "callerRole",
+       "disposition", "doc", "evidenceTier", "freshness", "historicalFreshness", "lines", "matchedBy", "ownerSyntaxId",
+       "projection", "range", "semanticBasisRef", "staleBecause", "targetId"}
+BINDING = {"callId", "candidates", "declaredTarget", "dispatch", "join", "possibleDispatch", "possibleDispatchComplete",
+           "provenanceId", "resolution", "staleTarget"}
+DISPLAY = {"list"}
+
+
+def call_end(source, at):
+    """Where the first argument list from `at` on ends. The fixtures have no parenthesis in a string there."""
+    depth = 0
+    for i in range(at, len(source)):
+        depth += {40: 1, 41: -1}.get(source[i], 0)
+        if source[i] == 41 and not depth:
+            return i + 1
+        depth = max(depth, 0)
+    return None
+
+
 # The causes that keep an answer below `textual` (#1795); any cause keeps it below `complete`.
 BLOCKING = {"unread", "include", "alias", "name", "bounds"}
 CAUSES = BLOCKING | {"literal", "unverifiedInclude", "included", "macroText"}
@@ -147,6 +168,7 @@ class Asker:
 
     def __init__(self, mcp, explorer, basis, sources, producer):
         self.mcp, self.explorer, self.basis, self.sources, self.producer = mcp, explorer, basis, sources, producer
+        self.asked, self.owners = {}, {}
 
     def pinned(self, answer, documents):
         basis = answer.get("evidenceBasis") or answer.get("basis")
@@ -178,25 +200,84 @@ class Asker:
                 documents[s["doc"]]["document"]["path"], s["nameRange"]["start"], s["nameRange"]["end"])]
         if len(hits) != 1:
             raise Broken(f"{case['name']}: Trellis has {len(hits)} functions {case['ask']} at {asked}")
+        self.asked[hits[0]] = asked.file
         return hits[0], asked
 
-    def proven(self, symbol, row, path, data):
-        """A row that has a binding must show the evidence for it, and one that names this function must have one."""
-        binding, here = row["binding"], row["bindingMatch"] in ("boundHere", "pointsHere")
+    def proven(self, symbol, row, data):
+        """What a row says of its call must follow from the binding it shows, and that from its evidence.
+
+        Each field is compared with what the others make it, so a row can't claim what its binding
+        denies. A field that isn't in ROW, BINDING or DISPLAY is one nobody has decided about.
+        """
+        binding, call, doc = row["binding"], row["callId"], data["documents"][row["doc"]]
+        if row.keys() - DISPLAY != ROW or binding is not None and binding.keys() != BINDING:
+            raise Broken(f"a row with other fields than this check knows: {row}")
+        path, source, span, callee = doc["document"]["path"], self.sources[doc["document"]["path"]], row["range"], row["calleeRange"]
+        if not span["start"] <= callee["start"] or span["end"] != call_end(source, callee["end"]):
+            raise Broken(f"{call}: {span} isn't the extent of the call at {callee}")
+        self.owner(row, path)
+        want = {"matchedBy": "name", "staleBecause": [], "projection": None, "freshness": "fresh",
+                "lines": {k: source.count(b"\n", 0, span[k]) + 1 for k in ("start", "end")}}
         if binding is None:
-            if here or (row["targetId"], row["semanticBasisRef"], row["projection"], row["freshness"]) != (None, None, None, "fresh"):
-                raise Broken(f"a {row['bindingMatch']} row without a binding: {row['callId']}")
-            return
+            want |= {"bindingMatch": "noTarget", "boundaryReason": "missingEvidence", "disposition": "unresolved", "targetId": None,
+                     "evidenceTier": "syntax", "historicalFreshness": None, "semanticBasisRef": None}
+            return self.agree(call, row, want)
+
+        target, resolution = binding["declaredTarget"], binding["resolution"]
+        internal = target is not None and target["kind"] == "internal"
+        if resolution != "resolved":
+            reason = resolution
+        else:
+            reason = "none" if binding["dispatch"] in ("direct", "constructor") else "dispatch"
+        names = internal and target["syntaxId"] == symbol
+        tag = "noTarget" if target is None else "pointsElsewhere" if not names else "boundHere" if reason == "none" else "pointsHere"
+        self.agree(call, row, want | {
+            "bindingMatch": tag, "boundaryReason": reason, "disposition": resolution, "evidenceTier": "semantic",
+            "historicalFreshness": "fresh", "targetId": target["syntaxId"] if internal else None})
+        # The measured call that the producer's occurrence was joined to: by its name, or by the whole call.
+        kind = binding["join"]["anchor"]["kind"]
+        anchor = {"document": doc["document"], "contentHash": doc["contentHash"], "revisionId": self.producer["revisionId"],
+                  "kind": kind, "range": {"callee": callee, "invocation": span}.get(kind)}
+        want = {"callId": call, "join": {"anchor": anchor, "status": "exact", "candidateIds": [call], "diagnostic": None},
+                "staleTarget": False if internal else None, "possibleDispatchComplete": False}
+        if resolution != "ambiguous":
+            want["candidates"] = []
+        if reason == "none":
+            want["possibleDispatch"] = []
+        if names:
+            want["declaredTarget"] = {"kind": "internal", "syntaxId": symbol, "revisionId": self.producer["revisionId"],
+                                      "document": {**doc["document"], "path": self.asked[symbol]}}
+        self.agree(call, binding, want)
+        if ({"resolved": internal, "external": target is not None and not internal}.get(resolution, target is None) is not True
+                or resolution == "ambiguous" and not binding["candidates"]):
+            raise Broken(f"{call}: {resolution}, with the target {target} and candidates {binding['candidates']}")
+
         proofs = [p for p in data["provenance"] if p["id"] == binding["provenanceId"]]
         # `produced` has checked each basis that is there.
         bases = [b["ref"] for b in data["semanticBases"] if b["ref"] == row["semanticBasisRef"]]
         if len(proofs) != 1 or len(bases) != 1 or proofs[0]["basisRef"] != bases[0]:
-            raise Broken(f"a {row['bindingMatch']} row without its evidence: {row['callId']}")
+            raise Broken(f"a {tag} row without its evidence: {call}")
         self.own(proofs[0], path)
-        if binding["callId"] != row["callId"] or row["freshness"] != "fresh" or row["projection"] is not None:
-            raise Broken(f"a {row['bindingMatch']} row with other or older evidence: {row['callId']}")
-        if here and (row["targetId"] != symbol or binding["declaredTarget"]["syntaxId"] != symbol):
-            raise Broken(f"a {row['bindingMatch']} row for another function: {row['callId']}")
+        self.agree(call, proofs[0], {"document": doc["document"], "evidenceKind": "semanticReference"})
+
+    @staticmethod
+    def agree(call, has, want):
+        if odd := {k: (has[k], v) for k, v in want.items() if has[k] != v or type(has[k]) is not type(v)}:
+            raise Broken(f"{call}: what a row says doesn't agree with the rest of it, as (is, must be): {odd}")
+
+    def owner(self, row, path):
+        """The caller a row names is a declaration that Trellis has there, around the call."""
+        symbol, call = row["ownerSyntaxId"], row["range"]
+        if symbol not in self.owners:
+            answer = self.mcp.call("trellis_declaration", symbolId=symbol, expectedBasis=self.basis)
+            data, declared = answer["data"], answer["data"]["declaration"]
+            self.pinned(answer, data["documents"])
+            self.owners[symbol] = (declared["syntaxId"], data["displayKey"], declared["role"],
+                                   data["documents"][data["doc"]]["document"]["path"]), declared["range"]
+        says, around = self.owners[symbol]
+        if (symbol, row["callerDisplayKey"], row["callerRole"], path) != says or not (
+                around["start"] <= call["start"] and call["end"] <= around["end"]):
+            raise Broken(f"{row['callId']}: the caller {symbol} is {says} at {around}, not {row['callerDisplayKey']}")
 
     def own(self, proof, path):
         """One proof is the checked run's, fresh, and of these bytes."""
@@ -209,12 +290,13 @@ class Asker:
         tags, documents = collections.Counter(), data["documents"]
         for row in native:
             path = documents[row["doc"]]["document"]["path"]
-            self.proven(symbol, row, path, data)
+            self.proven(symbol, row, data)
             tags[row["bindingMatch"]] += 1
             if row["callId"] in rows:
                 raise Broken(f"one row twice: {row}")
             rows[row["callId"]] = {"place": token(path, row["calleeRange"], row["calleeText"], self.sources),
-                                   "binding": row["bindingMatch"], "call": row["callId"]}
+                                   "binding": row["bindingMatch"], "call": row["callId"],
+                                   "caller": row["callerDisplayKey"]}
         return tags
 
     @staticmethod
@@ -230,6 +312,7 @@ class Asker:
             if item["targetSyntaxId"] != symbol or len(proofs) != 1:
                 raise Broken(f"a reference to another function, or without its evidence: {item}")
             self.own(proofs[0], item["document"]["path"])
+            self.agree(f"a reference {item['range']}", proofs[0], {"document": item["document"], "evidenceKind": "semanticReference"})
             self.own({**proofs[0], **proofs[0]["basis"]}, item["document"]["path"])
             key = json.dumps([item["document"], item["range"], item["provenanceId"]], sort_keys=True)
             if key in references:

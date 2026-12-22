@@ -4,7 +4,9 @@ checked. `WRONG` is every way a page can be wrong, each applied to pages where n
 import collections
 import copy
 import hashlib
+import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import time
@@ -16,26 +18,34 @@ from compare import Broken, Place
 TEXT = b"fn a() { x::f(); f(); f() }\n"
 BASIS = {"indexGeneration": "g", "indexRevision": 1}
 PRODUCER = {"producerId": "ra", "revisionId": "r"}
-DOCUMENT = {"document": {"path": "a.rs"}, "contentHash": hashlib.sha256(TEXT).hexdigest()}
-
-
+KEY = {"language": "rust", "path": "a.rs", "sourceSetId": "o"}
+DOCUMENT = {"document": KEY, "contentHash": hashlib.sha256(TEXT).hexdigest()}
 BASE = {"ref": 0, **PRODUCER}
 
 
 def proof(name, ref):
-    return {"id": name, "basisRef": ref, **PRODUCER, "freshness": "fresh", "document": {"path": "a.rs"}, "contentHash": DOCUMENT["contentHash"]}
+    return {"id": name, "basisRef": ref, **PRODUCER, "freshness": "fresh", "document": KEY, "contentHash": DOCUMENT["contentHash"],
+            "evidenceKind": "semanticReference"}
 
 
 def row(call, start, end, tag="boundHere"):
-    """A caller row. One without a target has no evidence here, as a syntax-only row has none."""
-    here = tag != "noTarget"
-    return {"callId": call, "doc": 0, "calleeRange": {"start": start, "end": end}, "calleeText": TEXT[start:end].decode(),
-            "bindingMatch": tag, "freshness": "fresh", "projection": None, "semanticBasisRef": 0 if here else None, "targetId": "s" if here else None,
-            "binding": {"callId": call, "provenanceId": f"of {call}", "declaredTarget": {"syntaxId": "s"}} if here else None}
+    """A caller row, whole. One without a target has no evidence here, as a syntax-only row has none."""
+    here, callee, span = tag != "noTarget", {"start": start, "end": end}, {"start": start, "end": end + 2}
+    says = ("resolved", "semantic", "fresh", 0, "s", "none") if here else ("unresolved", "syntax", None, None, None, "missingEvidence")
+    return {"callId": call, "doc": 0, "calleeRange": callee, "calleeText": TEXT[start:end].decode(), "range": span, "lines": {"start": 1, "end": 1},
+            "callerDisplayKey": "a.rs#a", "callerRole": "production", "ownerSyntaxId": "s", "matchedBy": "name", "list": {"status": "partial"},
+            "bindingMatch": tag, "freshness": "fresh", "projection": None, "staleBecause": [],
+            **dict(zip(("disposition", "evidenceTier", "historicalFreshness", "semanticBasisRef", "targetId", "boundaryReason"), says)),
+            "binding": {
+                "callId": call, "provenanceId": f"of {call}", "resolution": "resolved", "dispatch": "direct", "candidates": [],
+                "possibleDispatch": [], "possibleDispatchComplete": False, "staleTarget": False,
+                "declaredTarget": {"kind": "internal", "syntaxId": "s", "revisionId": "r", "document": KEY},
+                "join": {"status": "exact", "candidateIds": [call], "diagnostic": None, "anchor": {
+                    "kind": "callee", "range": callee, "document": KEY, "contentHash": DOCUMENT["contentHash"], "revisionId": "r"}}} if here else None}
 
 
 ROWS = [row("one", 9, 13), row("two", 17, 18), row("three", 22, 23, "noTarget")]
-REFERENCES = [{"document": {"path": "a.rs"}, "range": {"start": s, "end": s + 1}, "provenanceId": "p", "targetSyntaxId": "s"} for s in (9, 12)]
+REFERENCES = [{"document": KEY, "range": {"start": s, "end": s + 1}, "provenanceId": "p", "targetSyntaxId": "s"} for s in (9, 12)]
 
 
 class Fake:
@@ -45,14 +55,20 @@ class Fake:
     """
 
     def __init__(self, change=lambda offset, answer: None):
-        self.change = change
+        self.change, self.caller = change, {}
 
-    def call(self, tool, limit=0, offset=0, expectedBasis=None, **_):
+    def call(self, tool, limit=0, offset=0, symbolId=None, **_):
         if tool == "trellis_find_symbols":
             answer = {"evidenceBasis": BASIS, "catchingUp": False, "data": {"documents": [DOCUMENT], "symbols": [
                 {"symbolId": "s", "stableLookupKey": "a.rs::a", "doc": 0, "nameRange": {"start": 3, "end": 4}}]}}
-            answer = copy.deepcopy(answer)
+            answer = json.loads(json.dumps(answer))  # no part is shared
             self.change(0, answer)
+            return answer
+        if tool == "trellis_declaration":
+            answer = {"evidenceBasis": BASIS, "catchingUp": False, "data": {"documents": [DOCUMENT], "doc": 0, "displayKey": "a.rs#a",
+                      "declaration": {"syntaxId": "s", "role": "production", "range": {"start": 0, "end": 27}, **self.caller}}}
+            if symbolId != "s":
+                raise Broken(f"{tool}: not_found")
             return answer
         stream = [("incoming_call", r) for r in ROWS] + [("references", r) for r in REFERENCES]
         page = stream[offset:offset + limit]
@@ -81,14 +97,16 @@ class Fake:
             answer = {"evidenceBasis": BASIS, "catchingUp": False, "data": {
                 "symbolId": "s", **shared, "callers": calls, "references": {"items": items, "total": len(REFERENCES), "provenance": cited},
                 "page": {"offset": offset, "nextOffset": after}, **counts}}
-        answer = copy.deepcopy(answer)
+        answer = json.loads(json.dumps(answer))  # no part is shared
         self.change(offset, answer)
         return answer
 
 
 def asker(change=lambda offset, answer: None):
     fake = Fake(change)
-    return check.Asker(fake, fake, BASIS, {"a.rs": TEXT}, PRODUCER)
+    reader = check.Asker(fake, fake, BASIS, {"a.rs": TEXT}, PRODUCER)
+    reader.asked["s"] = "a.rs"
+    return reader
 
 
 def on(offset, change):
@@ -118,7 +136,7 @@ WRONG = {
         ("a caller twice", on(2, lambda d: (d["callers"].append(ROWS[0]), d.update(semanticBases=[BASE], provenance=[proof("of one", 0)]))),
          "one row twice"),
         ("a reference twice", on(4, lambda d: d["references"]["items"].append(REFERENCES[0])), "one reference twice"),
-        ("an unknown binding", on(2, lambda d: d["callers"][0].update(bindingMatch="settled")), "a page counts"),
+        ("an unknown binding", on(2, lambda d: d["callers"][0].update(bindingMatch="settled")), "doesn't agree"),
         ("another symbol's", on(0, lambda d: d.update(symbolId="t")), "answered for t"),
         ("fewer bound calls counted", count(boundSites=1), "counts 1 bound"),
         ("fewer unproven calls counted", count(unprovenSites=0), "unproven"),
@@ -139,31 +157,104 @@ WRONG = {
         ("another run", lambda o, a: a["data"]["semanticBases"][0].update(revisionId="old"), "checked run"),
         ("another producer", lambda o, a: a["data"]["semanticBases"][0].update(producerId="x"), "checked run"),
         ("evidence carried over", lambda o, a: a["data"]["semanticDocuments"].append({"path": "a.rs"}), "older basis"),
-        ("a range that isn't the callee's", on(0, lambda d: d["callers"][0]["calleeRange"].update(end=12)), "isn't at its range"),
+        ("a range that isn't the callee's", on(0, lambda d: d["callers"][0]["calleeRange"].update(end=12)), "doesn't agree"),
     ],
 }
 
 
-def unproven(field, value):
-    """The first page's first row, which claims a proof, with one part of it changed."""
-    return on(0, lambda d: d["callers"][0].update({field: value}))
+def first(change):
+    """Changes the first row, which claims a proof, in either form of the answer."""
+    def both(offset, answer):
+        if offset == 0 and "callers" in answer["data"]:
+            change(answer["data"]["callers"][0])
+        elif offset == 0 and "sections" in answer["data"]:
+            change(answer["data"]["sections"][0]["rows"][0]["row"])
+    return both
+
+
+def put(path, value):
+    """One field of that row."""
+    def change(row):
+        *way, last = path.split(".")
+        for key in way:
+            row = row[key]
+        row[last] = value
+    return first(change)
+
+
+NEXT = ROWS[1]
+ANCHOR = NEXT["binding"]["join"]["anchor"]
+# Every field of a proven row and of its binding: [(what is wrong, the change, the message)].
+# Each control runs on both forms. The README has the same fields, with what each is held to.
+FIELDS = {
+    "bindingMatch": [("proof called a hint", put("bindingMatch", "pointsHere"), "doesn't agree"), ("a name nobody knows", put("bindingMatch", "settled"), "doesn't agree")],
+    "boundaryReason": [(r, put("boundaryReason", r), "doesn't agree") for r in ("dispatch", "external", "stale", "missingEvidence")],
+    "disposition": [("another than the binding's", put("disposition", "ambiguous"), "doesn't agree")],
+    "evidenceTier": [("syntax", put("evidenceTier", "syntax"), "doesn't agree")],
+    "freshness": [("a stale row", put("freshness", "possiblyStale"), "doesn't agree")],
+    "historicalFreshness": [("stale when it was read", put("historicalFreshness", "stale"), "doesn't agree")],
+    "staleBecause": [("a reason", put("staleBecause", ["edited"]), "doesn't agree")],
+    "projection": [("an older index", put("projection", {}), "doesn't agree")],
+    "matchedBy": [("another way", put("matchedBy", "binding"), "doesn't agree")],
+    "targetId": [("another function", put("targetId", "t"), "doesn't agree"), ("none", put("targetId", None), "doesn't agree")],
+    "semanticBasisRef": [("one that isn't there", put("semanticBasisRef", 1), "without its evidence"), ("none", put("semanticBasisRef", None), "without its evidence")],
+    "doc": [("a document that isn't there", put("doc", 1), "IndexError")],
+    "callId": [("the next call's", put("callId", "two"), "doesn't agree")],
+    "calleeRange": [("the next call's", first(lambda r: r.update(calleeRange=NEXT["calleeRange"], calleeText="f")), "isn't the extent"),
+                    ("the next call's, with its extent", first(lambda r: r.update({k: NEXT[k] for k in ("calleeRange", "calleeText", "range")})), "doesn't agree"),
+                    ("a shorter one", put("calleeRange", {"start": 9, "end": 12}), "doesn't agree")],
+    "calleeText": [("another name", put("calleeText", "x::g"), "isn't at its range")],
+    "range": [("the next call's", put("range", NEXT["range"]), "isn't the extent"), ("both calls", put("range", {"start": 9, "end": 20}), "isn't the extent")],
+    "lines": [("another line", put("lines", {"start": 1, "end": 2}), "doesn't agree"), ("a line before it", put("lines", {"start": 0, "end": 1}), "doesn't agree")],
+    "callerDisplayKey": [("another caller", put("callerDisplayKey", "a.rs#b"), "the caller")],
+    "ownerSyntaxId": [("another caller", put("ownerSyntaxId", "t"), "not_found")],
+    "callerRole": [("a test", put("callerRole", "test"), "the caller")],
+    "binding": [("none", put("binding", None), "doesn't agree"), ("the next call's", put("binding", NEXT["binding"]), "doesn't agree"),
+                ("a field nobody knows", put("binding.build", "test"), "other fields")],
+    "binding.callId": [("the next call's", put("binding.callId", "two"), "doesn't agree"), ("none", put("binding.callId", None), "doesn't agree")],
+    "binding.provenanceId": [("one that isn't there", put("binding.provenanceId", "x"), "without its evidence")],
+    "binding.resolution": [(r, put("binding.resolution", r), "doesn't agree") for r in ("external", "ambiguous", "unresolved")],
+    "binding.dispatch": [(d, put("binding.dispatch", d), "doesn't agree") for d in ("dynamic", "unknown")] + [
+        ("a dispatch that the reason admits", first(lambda r: (r.update(boundaryReason="dispatch"), r["binding"].update(dispatch="dynamic"))), "doesn't agree")],
+    "binding.declaredTarget": [("none", put("binding.declaredTarget", None), "doesn't agree")],
+    "binding.declaredTarget.kind": [("external", put("binding.declaredTarget.kind", "external"), "doesn't agree")],
+    "binding.declaredTarget.syntaxId": [("another function", put("binding.declaredTarget.syntaxId", "t"), "doesn't agree")],
+    "binding.declaredTarget.document": [("another file", put("binding.declaredTarget.document", {**KEY, "path": "b.rs"}), "doesn't agree"),
+        ("another source set", put("binding.declaredTarget.document", {**KEY, "sourceSetId": "p"}), "doesn't agree"),
+        ("another language", put("binding.declaredTarget.document", {**KEY, "language": "c"}), "doesn't agree")],
+    "binding.declaredTarget.revisionId": [("an older run", put("binding.declaredTarget.revisionId", "old"), "doesn't agree")],
+    "binding.candidates": [("a second target", put("binding.candidates", [{"kind": "internal", "syntaxId": "t"}]), "doesn't agree")],
+    "binding.possibleDispatch": [("another function it could run", put("binding.possibleDispatch", [{"kind": "internal", "syntaxId": "t"}]), "doesn't agree")],
+    "binding.possibleDispatchComplete": [("a claim no producer makes", put("binding.possibleDispatchComplete", True), "doesn't agree")],
+    "binding.staleTarget": [("a stale one", put("binding.staleTarget", True), "doesn't agree"), ("not known", put("binding.staleTarget", None), "doesn't agree")],
+    "binding.join.status": [(s, put("binding.join.status", s), "doesn't agree") for s in ("ambiguous", "unmatched")],
+    "binding.join.candidateIds": [("the next call", put("binding.join.candidateIds", ["two"]), "doesn't agree"), ("two calls", put("binding.join.candidateIds", ["one", "two"]), "doesn't agree"),
+                                  ("none", put("binding.join.candidateIds", []), "doesn't agree")],
+    "binding.join.diagnostic": [("a failure", put("binding.join.diagnostic", "unmatched"), "doesn't agree")],
+    "binding.join.anchor.range": [("the next call's", put("binding.join.anchor.range", ANCHOR["range"]), "doesn't agree"),
+                                  ("one that starts later", put("binding.join.anchor.range.start", 10), "doesn't agree"),
+                                  ("the whole call's, as its name", put("binding.join.anchor.range", {"start": 9, "end": 15}), "doesn't agree"),
+                                  ("the next call's whole extent", put("binding.join.anchor", {**ANCHOR, "kind": "invocation", "range": NEXT["range"]}), "doesn't agree")],
+    "binding.join.anchor.kind": [("the other kind", put("binding.join.anchor.kind", "invocation"), "doesn't agree"), ("no call's", put("binding.join.anchor.kind", "reference"), "doesn't agree")],
+    "binding.join.anchor.document": [("another file", put("binding.join.anchor.document", {**KEY, "path": "b.rs"}), "doesn't agree"),
+        ("another source set", put("binding.join.anchor.document", {**KEY, "sourceSetId": "p"}), "doesn't agree"),
+        ("another language", put("binding.join.anchor.document", {**KEY, "language": "c"}), "doesn't agree")],
+    "binding.join.anchor.contentHash": [("other bytes", put("binding.join.anchor.contentHash", "0"), "doesn't agree")],
+    "binding.join.anchor.revisionId": [("an older run", put("binding.join.anchor.revisionId", "old"), "doesn't agree")],
+}
 
 
 WRONG["missing evidence"] = [
     ("no basis", on(0, lambda d: d.update(semanticBases=[])), "without its evidence"),
     ("no proof", on(0, lambda d: d.update(provenance=[])), "without its evidence"),
-    ("no binding", unproven("binding", None), "without a binding"),
-    ("a basis that isn't there", unproven("semanticBasisRef", 1), "without its evidence"),
-    ("no reference to a basis", unproven("semanticBasisRef", None), "without its evidence"),
     ("a proof of another basis", on(0, lambda d: d["provenance"][0].update(basisRef=1)), "without its evidence"),
     ("another producer's proof", on(0, lambda d: d["provenance"][0].update(producerId="trellis.native.syntax")), "isn't the checked run's"),
     ("an older proof", on(0, lambda d: d["provenance"][0].update(freshness="stale")), "isn't the checked run's"),
     ("a proof of other bytes", on(0, lambda d: d["provenance"][0].update(contentHash="0")), "isn't the checked run's"),
-    ("a stale row", unproven("freshness", "possiblyStale"), "older evidence"),
-    ("a row of an older index", unproven("projection", {}), "older evidence"),
-    ("another call's binding", on(0, lambda d: d["callers"][0]["binding"].update(callId="two")), "other or older"),
-    ("another target", unproven("targetId", "t"), "for another function"),
-    ("another target in the binding", on(0, lambda d: d["callers"][0]["binding"]["declaredTarget"].update(syntaxId="t")), "for another function"),
+    ("a proof of another kind", on(0, lambda d: d["provenance"][0].update(evidenceKind="measuredSyntax")), "doesn't agree"),
+    ("a row without a binding that names a basis", on(2, lambda d: d["callers"][0].update(semanticBasisRef=0)), "doesn't agree"),
+    ("a proof in another language", on(0, lambda d: d["provenance"][0].update(document={**KEY, "language": "c"})), "doesn't agree"),
+    ("a proof in another source set", on(0, lambda d: d["provenance"][0].update(document={**KEY, "sourceSetId": "p"})), "doesn't agree"),
     ("a reference without its proof", on(2, lambda d: d["references"].update(provenance=[])), "without its evidence"),
     ("a reference from an older run", on(4, lambda d: d["references"]["provenance"][0].update(basis={**PRODUCER, "revisionId": "old"})), "isn't the checked run's"),
     ("a reference to another function", on(4, lambda d: d["references"]["items"][0].update(targetSyntaxId="t")), "another function"),
@@ -201,6 +292,53 @@ class Pages(unittest.TestCase):
             for what, change, message in cases:
                 with self.subTest(way=way, what=what), self.assertRaisesRegex(Broken, message):
                     asker(change).standalone("s")
+
+    def test_each_field_of_a_proven_row(self):
+        for field, cases in FIELDS.items():
+            for what, change, message in cases:
+                for form in ("standalone", "explore"):
+                    with self.subTest(field=field, what=what, form=form):
+                        if message == "IndexError":
+                            self.assertRaises(IndexError, getattr(asker(change), form), "s")
+                            continue
+                        with self.assertRaisesRegex(Broken, message):
+                            getattr(asker(change), form)("s")
+
+    def test_every_field_has_a_control(self):
+        """The fields of the wire, of the check, of the controls and of the README are the same."""
+        def fields(value, path=""):
+            for key, inner in value.items():
+                yield path + key
+                if isinstance(inner, dict) and key in ("binding", "declaredTarget", "join", "anchor"):
+                    yield from fields(inner, f"{path}{key}.")
+        wire = set(fields(ROWS[0]))
+        self.assertEqual(check.ROW | check.DISPLAY, {f for f in wire if "." not in f})
+        self.assertEqual({f"binding.{f}" for f in check.BINDING}, {f for f in wire if f.count(".") == 1})
+        # An object whose parts are all listed is changed as a whole by those.
+        self.assertEqual(wire - check.DISPLAY - {"binding.join", "binding.join.anchor"}, set(FIELDS))
+        text = Path(check.__file__).with_name("README.md").read_text()
+        self.assertEqual(sorted(re.findall(r"^\| `(\S+)` \| ", text.split("## Every field of a caller row")[1].split("\n## ")[0], re.M)), sorted({*FIELDS, *check.DISPLAY}))
+
+    def test_a_caller_that_is_elsewhere(self):
+        for caller in ({"range": {"start": 0, "end": 12}}, {"range": {"start": 10, "end": 27}}, {"role": "test"}, {"syntaxId": "t"}):
+            reader = asker()
+            reader.mcp.caller = caller
+            with self.subTest(caller), self.assertRaisesRegex(Broken, "the caller"):
+                reader.standalone("s")
+
+    def test_a_row_that_is_right_in_another_way(self):
+        def whole(r):
+            r["binding"]["join"]["anchor"].update(kind="invocation", range=r["range"])
+        def hint(r):
+            r.update(bindingMatch="pointsHere", boundaryReason="dispatch")
+            r["binding"].update(dispatch="dynamic", possibleDispatch=[{"kind": "internal", "syntaxId": "t"}])
+        good = asker().standalone("s")
+        for change in (whole, lambda r: r["binding"].update(dispatch="constructor"), lambda r: r.pop("list")):
+            for form in ("standalone", "explore"):
+                self.assertEqual(getattr(asker(first(change)), form)("s"), good)
+        # A dispatch is a hint, and the page's counts must say so too.
+        with self.assertRaisesRegex(Broken, "a page counts"):
+            asker(first(hint)).standalone("s")
 
     def test_a_status_must_follow_from_the_counts(self):
         none = dict(gapDocuments=0, causes=[], unverifiedIncludes=0, gaps=[])
@@ -252,14 +390,16 @@ class Pages(unittest.TestCase):
                             put(answer, path)
                     try:
                         same = getattr(asker(change), method)(argument) == good
-                    except (Broken, LookupError, TypeError, ValueError):
+                    except (Broken, AttributeError, LookupError, TypeError, ValueError):
                         same = False
                     if same:
                         ignored.add((offset, "completeness" in path, path[-1] if isinstance(path[-1], str) else path[-2]))
         # An earlier page counts the whole relation or itself; the last page's counts are the ones checked.
-        # Evidence that no row names proves nothing.
-        self.assertEqual({field for offset, _, field in ignored if offset == 4}, {"provenance", "basisRef"})
-        self.assertEqual({field for _, summary, field in ignored if not summary}, {"provenance", "referenceProvenance", "basisRef"})
+        # Evidence that no row names proves nothing, a reference's proof has its basis in it, `list` is display only, and
+        # where no row has a binding, a document is only a path and its bytes.
+        unused = {"provenance", "referenceProvenance", "basisRef", "status", "language", "sourceSetId"}
+        self.assertEqual({field for offset, _, field in ignored if offset == 4}, unused - {"referenceProvenance", "status"})
+        self.assertEqual({field for _, summary, field in ignored if not summary}, unused)
 
 
 class Declarations(unittest.TestCase):

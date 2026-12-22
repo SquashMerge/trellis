@@ -121,7 +121,7 @@ field that the comparison and the reader read, and require that a wrong value of
 | **wrong file** | other bytes than were compiled, none to compare, a file or place that isn't there or isn't one place (stops) |
 | **wrong page** | a row cut, repeated or jumped over, an early end, counts or a status that don't follow from the rows (stops) |
 | **wrong pin** | another index, other bytes, another producer or run, evidence carried over from an older one (stops) |
-| **missing evidence** | a row that claims a proof without its binding, proof or basis, with one of another run, producer, call, function or other bytes, or with a stale one; the same for a reference (stops) |
+| **missing evidence** | a row that claims a proof without its binding, proof or basis, with one of another run, producer, call, function or other bytes, or with a stale one (stops). The same for a reference. "Every field of a caller row" below has the rest |
 | **wrong or absent disclosure** | a status that hides uncompiled code, a dispatch or an operator, a candidate or an include for another place (`false complete`, `false textual`); uncompiled code the case leaves out, compiled code it calls uncompiled (stops) |
 
 ## Every step that folds values together
@@ -148,10 +148,68 @@ the result look right. Each row is a list of controls in `FOLDS`, in the same tw
 | **causes, as a count for each** | one cause twice (stops) |
 | **bases of one page** | a checked and an older one, two with one number, a row with its evidence and one without (stops) |
 
+
 Paths are folded to the fixture's own names, the two forms of an answer to one, and the findings to `known.txt`:
 two files with one name stop the run, two forms that differ are a finding, and findings are compared with
 their multiplicity. Those have tests of their own. Two folds are deliberate: the number of references at a place is
 not compared, and `implicit` doesn't say whether an operator runs the function or only could.
+
+## Every field of a caller row
+
+A row's tag is one word for the whole of its binding, so each field that could deny the tag is held to the rest.
+A row that disagrees with itself or with its page's evidence stops the run, in both forms of an answer, and so does
+a field that isn't here. `FIELDS` in `test_check.py` has a control for each one, by the same name.
+
+| Field | What it must be in a `boundHere` row |
+|---|---|
+| `bindingMatch` | what the binding makes it: `boundHere` only for a direct binding to the function asked about |
+| `boundaryReason` | `none`, as the binding's resolution and dispatch give it |
+| `disposition` | the binding's resolution |
+| `evidenceTier` | `semantic` |
+| `freshness` | `fresh` |
+| `historicalFreshness` | `fresh` |
+| `staleBecause` | empty |
+| `projection` | none: the evidence is of this index |
+| `matchedBy` | `name`, the only way there is |
+| `targetId` | the function asked about |
+| `semanticBasisRef` | the one basis on the page with that number, which is the checked run's |
+| `doc` | the page's document that all of the row is in; its bytes are the compiled ones |
+| `callId` | the call that the binding and its join name; no row has it twice |
+| `calleeRange` | the place compared with `rustc`; it lies in the call, and a join by name has it too |
+| `calleeText` | the bytes there |
+| `range` | from the callee or before it to the end of its argument list |
+| `lines` | the lines of `range` |
+| `callerDisplayKey` | a declaration that Trellis has in that file, around the call |
+| `ownerSyntaxId` | that declaration's ID |
+| `callerRole` | that declaration's role |
+| `list` | display only: it describes the caller's own list of calls |
+| `binding` | there |
+| `binding.callId` | the row's call |
+| `binding.provenanceId` | the one proof on the page with that ID: a `semanticReference` in this file and of these bytes, fresh, on the row's basis and from the checked run |
+| `binding.resolution` | `resolved`, with a target in the checkout |
+| `binding.dispatch` | `direct` or `constructor` |
+| `binding.declaredTarget` | there |
+| `binding.declaredTarget.kind` | `internal` |
+| `binding.declaredTarget.syntaxId` | the function asked about |
+| `binding.declaredTarget.document` | the file that declares it, in the same source set |
+| `binding.declaredTarget.revisionId` | the checked run's |
+| `binding.candidates` | empty |
+| `binding.possibleDispatch` | empty |
+| `binding.possibleDispatchComplete` | false: no producer claims it |
+| `binding.staleTarget` | false |
+| `binding.join.status` | `exact` |
+| `binding.join.candidateIds` | the row's call and no other |
+| `binding.join.diagnostic` | none |
+| `binding.join.anchor.kind` | `callee` or `invocation`, the two ways a call is joined |
+| `binding.join.anchor.range` | the row's `calleeRange` for the first, its `range` for the second |
+| `binding.join.anchor.document` | the row's document |
+| `binding.join.anchor.contentHash` | that document's |
+| `binding.join.anchor.revisionId` | the checked run's |
+
+The same rules give the other tags: a `pointsHere` row must be a dispatch to this function, and a row without a
+binding must be a syntax-only one. Not checked: a proof's `derivedFrom`, which names a record of the producer's
+own artifact; how far before the callee `range` starts; and whether the caller named is the innermost function
+around the call. `rustc`'s record doesn't say who the caller is.
 
 A failed build, or a command or a session that doesn't end, also stops the run. Nothing is skipped.
 
