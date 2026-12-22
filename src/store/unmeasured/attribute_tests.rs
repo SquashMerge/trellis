@@ -184,6 +184,21 @@ fn a_helper_attribute_string_is_read_by_its_value() {
         (r#""\q target""#, "target", true),
         (r#""\xZZ target \u{110000}""#, "target", true),
         (r#"c"\xfftarget""#, "target", true),
+        (r#"b"\u{74}arget""#, "target", false),
+        (r#""\u{00000074}arget""#, "target", false),
+        (r#""\xFFtarget""#, "target", false),
+        (r#""\xFFtarget""#, "xFFtarget", true),
+        ("\"\\q α\"", "α", true),
+        ("\"\\q α\"", "β", false),
+        // A continuation keeps the form feed after it.
+        ("\"tar\\\n\u{c}get\"", "get", true),
+        ("\"tar\\\n\u{c}get\"", "target", false),
+        ("\"tar\\\n \tget\"", "target", true),
+        // A `{…}` in a helper's string is text like the rest.
+        ("\"{α}\"", "α", true),
+        ("\"{α}\"", "β", false),
+        ("\"{targeté}\"", "target", false),
+        ("\"{target}\"", "target", true),
         // NFC: a combining accent, and the Kelvin sign.
         ("\"cafe\u{301}\"", "caf\u{e9}", true),
         ("\"\u{212A}elp\"", "Kelp", true),
@@ -202,6 +217,44 @@ fn a_helper_attribute_string_is_read_by_its_value() {
             .first(Probe::Name("β"))
             .is_some()
     );
+}
+
+/// rustc's answer for every escape, each character after a backslash, and each whitespace
+/// character after a line continuation, in each kind of literal.
+#[test]
+fn escapes_decode_as_rustc_decodes_them() {
+    let bytes = |hex: &str| -> Vec<u8> {
+        (0..hex.len() / 2)
+            .map(|n| u8::from_str_radix(&hex[2 * n..2 * n + 2], 16).unwrap())
+            .collect()
+    };
+    let (mut accepted, mut rejected) = (0, 0);
+    for row in include_str!("rust_escapes.txt").lines() {
+        if row.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = row.split(' ').collect();
+        let body = bytes(fields[0]);
+        for (kind, value) in (*b"\"bc").into_iter().zip(&fields[1..]) {
+            let decoded = attributes::decode(&body, kind);
+            let expected = (*value != "-").then(|| bytes(value));
+            *(if expected.is_some() {
+                &mut accepted
+            } else {
+                &mut rejected
+            }) += 1;
+            let shown = (char::from(kind), String::from_utf8_lossy(&body));
+            assert_eq!(
+                decoded.as_ref().map(|(value, _)| value),
+                expected.as_ref(),
+                "{shown:?}"
+            );
+            // Each byte of a value comes from the literal's own text, in order.
+            let sources = decoded.map_or(Vec::new(), |(_, sources)| sources);
+            assert!(sources.is_sorted() && sources.iter().all(|&at| at < body.len()));
+        }
+    }
+    assert_eq!((accepted, rejected), (310, 536));
 }
 
 /// An attribute adds no call to the declaration it is written in, and its string with a `(`
@@ -225,6 +278,17 @@ fn attribute_strings_join_the_other_causes() {
     let included = opaque(r#"#[serde(default = "t\x61rget", rename = "id")]"#);
     let spelled = Spelled::of(&included, &scope).unwrap();
     assert!(spelled.named.contains("target") && !spelled.literal && !spelled.unknown);
+}
+
+/// A string at each of many nesting levels is judged by the kinds of group around it, which
+/// the scan keeps as a set.
+#[test]
+fn a_string_at_every_nesting_level_is_read_once() {
+    let level = r#"cfg_attr("p", "#;
+    let count = 16_384;
+    let text = format!("#[{}helper(\"target\")", level.repeat(count));
+    assert!(spells(&text, "target"));
+    assert!(!spells(&text, "p"));
 }
 
 /// Hostile nesting and unclosed groups never panic, and strings come back in order.

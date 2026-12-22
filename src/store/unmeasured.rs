@@ -791,13 +791,22 @@ enum Group {
     Definition,
 }
 
-impl Group {
-    /// Whether a literal directly inside this group stays a literal.
-    fn keeps_literals(self) -> bool {
-        matches!(
-            self,
-            Group::Plain | Group::Trusted | Group::Inert | Group::Definition
-        )
+/// The kinds of group open at one point, as a set: a scan never walks its open groups.
+#[derive(Clone, Copy, Default)]
+struct Open(u8);
+
+impl Open {
+    fn with(self, group: Group) -> Self {
+        Self(self.0 | 1 << group as u8)
+    }
+
+    fn has(self, group: Group) -> bool {
+        self.0 & 1 << group as u8 != 0
+    }
+
+    /// Whether any open group is not a plain one.
+    fn in_macro(self) -> bool {
+        self.0 & !Self::default().with(Group::Plain).0 != 0
     }
 }
 
@@ -921,7 +930,8 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
     let mut helpers = attributes::helper_strings(text).into_iter().peekable();
     // Each open delimiter; the macro path being read: its words, the colons since the last
     // one, and whether a `!` followed it; and whether the path is a `macro_rules!` name.
-    let mut groups: Vec<Group> = Vec::new();
+    // The kinds of group open at each depth, the outer ones included.
+    let mut groups: Vec<Open> = Vec::new();
     let mut path: Vec<(usize, usize)> = Vec::new();
     let mut colons = 0_u8;
     let mut bang = false;
@@ -945,6 +955,7 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
         } else {
             std::mem::take(&mut dollar)
         };
+        let open = groups.last().copied().unwrap_or_default();
         let token = match lexeme {
             Lexeme::Quote => {
                 path.clear();
@@ -954,14 +965,14 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
             Lexeme::Word => {
                 let word = &text[at..end];
                 // C4: a module item a macro could emit.
-                if word == b"mod" && groups.iter().any(|group| *group != Group::Plain) {
+                if word == b"mod" && open.in_macro() {
                     scan.signal.get_or_insert(at);
                 }
                 // #1802: `include` handed to a macro that could invoke it with any tokens.
                 if stripped(word) == b"include"
-                    && groups.iter().any(|group| {
-                        matches!(group, Group::Untrusted | Group::Inert | Group::Definition)
-                    })
+                    && [Group::Untrusted, Group::Inert, Group::Definition]
+                        .iter()
+                        .any(|&group| open.has(group))
                 {
                     scan.signal.get_or_insert(at);
                 }
@@ -1006,8 +1017,7 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
                         if group == Group::Include
                             && let Some(&(_, to)) = path.last()
                         {
-                            let nested = groups.iter().any(|group| *group != Group::Plain);
-                            scan.includes.push((to - b"include".len(), nested));
+                            scan.includes.push((to - b"include".len(), open.in_macro()));
                         }
                         if bang
                             && let Some(&(from, to)) = path.last()
@@ -1034,7 +1044,7 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
                             // C4: the macro's body could load a module file here.
                             scan.signal.get_or_insert(path[0].0);
                         }
-                        groups.push(group);
+                        groups.push(open.with(group));
                         path.clear();
                         (colons, bang) = (0, false);
                     }
@@ -1062,11 +1072,12 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
                 (colons, bang, defining) = (0, false, false);
                 let bare = at == 0 && end == text.len() && matches!(token, Lexeme::Str(..));
                 let skip = trust
-                    && groups.iter().all(|group| group.keeps_literals())
+                    && !open.has(Group::Untrusted)
+                    && !open.has(Group::Include)
                     && !(bare && identity.format_untrusted);
                 // A built-in `include!`'s own argument, its `concat!` and `env!` included, is
                 // judged as an include.
-                if !skip && !groups.contains(&Group::Include) {
+                if !skip && !open.has(Group::Include) {
                     scan.code_literal.get_or_insert(at);
                     if let Lexeme::Str(open, close, raw) = token {
                         scan.code_string.get_or_insert(at);
@@ -1080,10 +1091,13 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
             scan.calls[at..end].fill(b' ');
             scan.references[at..end].fill(b' ');
             if let Lexeme::Str(open, close, raw) = token {
+                // A helper's string holds only its value's names, for either probe (#1813).
                 if helper {
-                    let names = attributes::identifiers(&text[open..close], raw);
+                    let kind = (!raw).then_some(text[at]);
+                    let names = attributes::identifiers(&text[open..close], kind);
                     scan.named
                         .extend(names.into_iter().map(|(at, name)| (open + at, name)));
+                    continue;
                 }
                 for (from, to) in
                     keep_placeholders(&text[open..close], &mut scan.references[open..close], raw)

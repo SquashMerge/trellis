@@ -1,6 +1,6 @@
 //! #1813: the names a Rust text's helper-attribute strings spell. A derive or an attribute
 //! macro may read such a string as code (`#[serde(deserialize_with = "module::function")]`).
-use super::{Lexeme, Lexer, stripped, unescape};
+use super::{Lexeme, Lexer, stripped};
 
 /// The built-in attributes whose strings name no Rust item and whose name nothing can rebind:
 /// rustc rejects a macro or a derive helper used as an attribute under one of them (E0659, or a
@@ -106,14 +106,91 @@ pub(super) fn helper_strings(text: &[u8]) -> Vec<usize> {
     found
 }
 
+/// The value of a non-raw literal, `"…"`, `b"…"` or `c"…"` by its first byte `kind`, with the
+/// offset in `body` each byte of it comes from, or `None` where rustc rejects the literal
+/// (checked against rustc 1.99.1 case by case in `rust_escapes.txt`).
+pub(super) fn decode(body: &[u8], kind: u8) -> Option<(Vec<u8>, Vec<usize>)> {
+    if kind == b'b' && !body.is_ascii() {
+        return None;
+    }
+    let mut value = Vec::with_capacity(body.len());
+    let mut sources = Vec::with_capacity(body.len());
+    let mut i = 0;
+    while let Some(&byte) = body.get(i) {
+        let start = i;
+        i += 1;
+        let mut utf8 = [0; 4];
+        let decoded: &[u8] = match byte {
+            b'\\' => {
+                let escape = *body.get(i)?;
+                i += 1;
+                match escape {
+                    b'n' => b"\n",
+                    b'r' => b"\r",
+                    b't' => b"\t",
+                    b'0' => b"\0",
+                    b'\\' | b'\'' | b'"' => &body[i - 1..i],
+                    b'x' => {
+                        let hex = |at: usize| char::from(*body.get(at)?).to_digit(16);
+                        let code = u8::try_from(hex(i)? * 16 + hex(i + 1)?).ok()?;
+                        if kind == b'"' && !code.is_ascii() {
+                            return None;
+                        }
+                        i += 2;
+                        utf8[0] = code;
+                        &utf8[..1]
+                    }
+                    b'u' if kind != b'b' && body.get(i) == Some(&b'{') => {
+                        let close = i + body[i..].iter().position(|&byte| byte == b'}')?;
+                        let (mut code, mut digits) = (0, 0);
+                        for &digit in &body[i + 1..close] {
+                            // An underscore separates digits but cannot come first.
+                            if digit != b'_' || digits == 0 {
+                                code = code * 16 + char::from(digit).to_digit(16)?;
+                                digits += 1;
+                                if digits > 6 {
+                                    return None;
+                                }
+                            }
+                        }
+                        i = close + 1;
+                        char::from_u32(code)
+                            .filter(|_| digits > 0)?
+                            .encode_utf8(&mut utf8)
+                            .as_bytes()
+                    }
+                    // A continuation skips the newline and only these after it.
+                    b'\n' | b'\r' if escape == b'\n' || body.get(i) == Some(&b'\n') => {
+                        while matches!(body.get(i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+                            i += 1;
+                        }
+                        b""
+                    }
+                    _ => return None,
+                }
+            }
+            // Rust reads a CRLF as a newline, and accepts no other carriage return.
+            b'\r' if body.get(i) == Some(&b'\n') => b"",
+            b'\r' => return None,
+            _ => &body[start..i],
+        };
+        if kind == b'c' && decoded == b"\0" {
+            return None;
+        }
+        value.extend(decoded);
+        sources.extend((start..).take(decoded.len()));
+    }
+    Some((value, sources))
+}
+
 /// Each identifier in the value of the string literal whose text is `body`, as Rust compares
-/// names (NFC, a raw identifier without its `r#`), with its offset in `body`. The literal's
-/// prefix, delimiters and escapes are not part of its value. A text with an escape Rust does
-/// not accept is read as written.
-pub(super) fn identifiers(body: &[u8], raw: bool) -> Vec<(usize, String)> {
-    let decoded = (!raw && body.contains(&b'\\'))
-        .then(|| unescape(body))
-        .flatten();
+/// names (NFC, a raw identifier without its `r#`), with its offset in `body`. `kind` is a
+/// non-raw literal's first byte. The literal's prefix, delimiters and escapes are not part of
+/// its value. A literal Rust rejects is read as written.
+pub(super) fn identifiers(body: &[u8], kind: Option<u8>) -> Vec<(usize, String)> {
+    let decoded = kind
+        .filter(|_| body.contains(&b'\\'))
+        .and_then(|kind| decode(body, kind));
     let (value, sources) = match &decoded {
         Some((value, sources)) => (value.as_slice(), Some(sources)),
         None => (body, None),

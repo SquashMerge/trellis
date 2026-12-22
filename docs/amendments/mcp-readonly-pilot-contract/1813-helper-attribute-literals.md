@@ -48,9 +48,11 @@ under the `procMacros` limit.
   the macro can call what its string names. Their strings are matched by name, as any other
   attribute's are.
 - **By value.** A name matches a whole identifier (XID, compared in NFC, `r#` left out) in the
-  string's value. Bytes that aren't UTF-8 only separate identifiers. A string with an escape Rust
-  doesn't accept is read as written, and a token the scan can't read holds any name (#1802).
-  #1674's other-spelling rules still apply to code, not to these strings.
+  string's value. Bytes that aren't UTF-8 only separate identifiers. The value is the one rustc
+  1.99.1 gives that kind of literal (`"…"`, `b"…"` or `c"…"`), line continuations included. A
+  string rustc rejects is read as written, and a token the scan can't read holds any name
+  (#1802). #1674's other-spelling rules and #1738's format placeholders still apply elsewhere,
+  not to these strings: `"{name}"` holds `name` and nothing else.
 - **`unsafe(…)`** has no rule of its own: a string in `#[unsafe(export_name = "…")]` is
   matched by name.
 - **No depth bound.** One forward pass reads the attributes, and a `cfg_attr` nested at any
