@@ -36,8 +36,12 @@ impl StatusCoverageFixture {
         let root = temp.path().join("workspace");
         fs::create_dir(&home).unwrap();
         fs::create_dir(&root).unwrap();
-        let identity = WorkspaceIdentity::discover(Some(&root), &root).unwrap();
-        let store = Store::open(fixture_roots(&home), identity).unwrap();
+        let store = trellis::testing::retry_admission(|| {
+            Store::open(
+                fixture_roots(&home),
+                WorkspaceIdentity::discover(Some(&root), &root).unwrap(),
+            )
+        });
         store.mcp_prepare_virgin_queue_for_tests().unwrap();
         let mut publisher = coverage_fixtures::Publisher::from_store(store, &root);
         prepare(&mut publisher);
