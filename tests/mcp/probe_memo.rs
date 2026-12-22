@@ -1,7 +1,7 @@
 #![cfg(feature = "test-support")]
 //! #1820: the completeness probes read and lex a document version once, however many passes
 //! and questions need it, and what the memo keeps never changes an answer.
-use crate::explore_catalog::Checkout;
+use crate::{explore_catalog::Checkout, mcp_protocol::published_inactive_checkout};
 use serde_json::{Value, json};
 use trellis::mcp::catalog::ToolSet;
 
@@ -103,5 +103,77 @@ async fn a_document_is_lexed_once_and_a_full_memo_changes_no_answer() {
         assert!((1..=12).contains(&(reads() - before)), "{limit}");
         assert_eq!(answers(&checkout), first, "{limit}");
         assert!(runtime.probe_memo_for_tests().unwrap().1 <= limit);
+    }
+}
+
+/// Known facts never hide damaged source. The damaged document is measured whole and only
+/// holds the word `include` in a string, so no probe but the revision-wide search for renames
+/// reads it. Each surface gets its own checkout, because a failed read schedules a re-index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shortened_source_fails_with_a_warm_memo() {
+    for explore in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let (identity, topology) = published_inactive_checkout(
+            temp.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                ("src/lib.rs", "pub mod word;\npub fn target() {}\n"),
+                (
+                    "src/word.rs",
+                    "pub fn word() -> &'static str { \"include\" }\n",
+                ),
+            ],
+        );
+        let index = topology.index_db(&identity);
+        let checkout = Checkout::published(temp, identity, topology).await;
+        let runtime = checkout.runtime().await;
+        let mut session = checkout.session(if explore {
+            ToolSet::Explore
+        } else {
+            ToolSet::All
+        });
+        let mut ask = || {
+            if explore {
+                session.explore(
+                    json!({"schemaVersion":1,"target":"src/lib.rs::target","aspects":["callers"]}),
+                )
+            } else {
+                session.ask(
+                    "trellis_incoming_calls",
+                    json!({"schemaVersion":1,"lookupKey":"src/lib.rs::target"}),
+                )
+            }
+        };
+        let warmed = ask();
+        assert!(warmed["error"].is_null(), "{warmed}");
+        assert!(
+            warmed.to_string().contains("\"status\":\"complete\""),
+            "{warmed}"
+        );
+        let reads = runtime.probe_memo_for_tests().unwrap().0;
+        assert!(reads > 0);
+        let db = rusqlite::Connection::open(&index).unwrap();
+        db.busy_timeout(trellis::testing::HANG_BACKSTOP).unwrap();
+        db.pragma_update(None, "ignore_check_constraints", true)
+            .unwrap();
+        let shortened = db
+            .execute(
+                "UPDATE document_versions
+                 SET source_bytes=substr(source_bytes,1,length(source_bytes)-1)
+                 WHERE path='src/word.rs'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(shortened, 1);
+        drop(db);
+        let damaged = ask();
+        assert_eq!(
+            damaged["error"]["code"], "store_unavailable",
+            "{explore} {damaged}"
+        );
+        assert_eq!(runtime.probe_memo_for_tests().unwrap().0, reads);
     }
 }

@@ -2909,7 +2909,9 @@ fn include_rename(text: &[u8]) -> Option<usize> {
 /// Rust documents; then, one at a time and after a deadline check, an unread one counts as is,
 /// and any other is searched for the bytes `include` in its own statement, and read and scanned
 /// by [`include_rename`] only when it holds them. `check` runs every [`CHECK_ROWS`] grouped rows
-/// and before each document, so the deadline bounds the scan between documents.
+/// and before each document, so the deadline bounds the scan between documents. The grouped read
+/// also checks that each document's bytes are as long as published, from the row alone, so a
+/// known rename never hides damaged source (#1820).
 fn rust_blockers(
     db: &Connection,
     facts: &facts::Facts,
@@ -2920,7 +2922,8 @@ fn rust_blockers(
     let mut candidates = Vec::new();
     {
         let mut statement = db.prepare_cached(
-            "SELECT s.id,m.path,m.vid,d.byte_length,m.coverage_diagnostic,d.content_hash
+            "SELECT s.id,m.path,m.vid,d.byte_length,m.coverage_diagnostic,d.content_hash,
+                    typeof(d.source_bytes)='blob' AND length(d.source_bytes)=d.byte_length
              FROM revision_documents m
              JOIN native_revisions r ON r.id=m.revision_id
              JOIN native_source_sets s ON s.id=r.source_set_id
@@ -2948,6 +2951,7 @@ fn rust_blockers(
                 usize::try_from(row.get::<_, i64>(3)?)?,
                 unread,
                 row.get::<_, String>(5)?,
+                row.get::<_, bool>(6)?,
             ));
         }
     }
@@ -2957,7 +2961,7 @@ fn rust_blockers(
     // so no one SQLite step scans the whole inventory (trellisbot on #1805).
     let mut holds =
         db.prepare_cached("SELECT instr(source_bytes,?2)>0 FROM document_versions WHERE vid=?1")?;
-    for (key, vid, length, unread, hash) in candidates {
+    for (key, vid, length, unread, hash, intact) in candidates {
         check()?;
         if unread {
             blockers.insert(
@@ -2970,6 +2974,10 @@ fn rust_blockers(
             );
             continue;
         }
+        ensure!(
+            intact,
+            SelectedIntegrity("store_unavailable: unmeasured source length".into())
+        );
         let rename = facts.rename(&hash, || {
             if !holds.query_row(params![vid, b"include".as_slice()], |row| {
                 row.get::<_, bool>(0)
@@ -2989,10 +2997,6 @@ fn rust_blockers(
                     true,
                 )?),
             };
-            ensure!(
-                handle.len() == length,
-                SelectedIntegrity("store_unavailable: unmeasured source length".into())
-            );
             let mut text = vec![0; length];
             handle.read_at_exact(&mut text, 0)?;
             Ok(include_rename(&text))
