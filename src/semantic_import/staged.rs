@@ -3624,18 +3624,20 @@ fn stage_copy_candidates(
     // Whether a package's crate root is declared decides whether its undefined names are
     // external (#1817). The manifest can stay the same while a root file is added or removed,
     // and any inherited document may name the package, so a root that appears or disappears
-    // copies nothing. The scratch still holds only the base copies' symbols here.
+    // copies nothing. Only a definition declares it, as in `may_be_declared`. The scratch still
+    // holds only the base copies' symbols here.
     if exists(
         conn,
         "SELECT 1 FROM scratch.delta_prior_symbols p \
-         WHERE p.symbol GLOB 'rust-analyzer cargo * crate/' \
-         AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.symbol=p.symbol) \
+         WHERE p.symbol GLOB 'rust-analyzer cargo * crate/' AND p.defined \
+         AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.symbol=p.symbol AND c.presence=1) \
          UNION ALL \
          SELECT 1 FROM claims c JOIN coverage v ON v.source_ord=c.source_ord \
-         WHERE v.inherited=0 AND c.symbol GLOB 'rust-analyzer cargo * crate/' \
-         AND NOT EXISTS(SELECT 1 FROM scratch.delta_prior_symbols p WHERE p.symbol=c.symbol) \
+         WHERE v.inherited=0 AND c.symbol GLOB 'rust-analyzer cargo * crate/' AND c.presence=1 \
+         AND NOT EXISTS(SELECT 1 FROM scratch.delta_prior_symbols p \
+                        WHERE p.symbol=c.symbol AND p.defined) \
          AND NOT EXISTS(SELECT 1 FROM claims i JOIN coverage w ON w.source_ord=i.source_ord \
-                        WHERE i.symbol=c.symbol AND w.inherited=1) \
+                        WHERE i.symbol=c.symbol AND i.presence=1 AND w.inherited=1) \
          LIMIT 1",
         &[],
     )? {
@@ -3646,7 +3648,7 @@ fn stage_copy_candidates(
     // under its cap.
     if !crate::store::staging::scratch_write(conn, || {
         conn.execute(
-            "INSERT OR IGNORE INTO scratch.delta_prior_symbols SELECT DISTINCT c.symbol FROM claims c \
+            "INSERT OR IGNORE INTO scratch.delta_prior_symbols SELECT DISTINCT c.symbol,0 FROM claims c \
              JOIN coverage v ON v.source_ord=c.source_ord \
              WHERE v.inherited=0 AND c.symbol IS NOT NULL AND substr(c.symbol,1,6)<>'local '",
             [],

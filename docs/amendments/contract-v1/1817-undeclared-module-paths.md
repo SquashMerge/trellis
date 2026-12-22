@@ -16,9 +16,12 @@ it is external as before. The type is looked up in the use's own Cargo target, i
 the key names, or in a document without a determined target. A symbol of any other package is
 external as before.
 
-Known limit: when one module path names two files that both declare a type of the same name,
-a trait `impl` written by hand in one can be taken for a derived one in the other, and a call
-to it is then external ([#1819](https://github.com/SquashMerge/trellis/issues/1819)).
+Known limit: when one module path names two files that both declare or import a type of the
+same name, a trait `impl` written by hand in one can be taken for a derived one in the other,
+and a call to it is then external ([#1819](https://github.com/SquashMerge/trellis/issues/1819)).
+The same holds for a blanket `impl<T>` in one when the other declares a type named `T`. A trait
+`impl` that `include!` brings into its type's own module is external too, but the including
+file is already a gap, so the answer is not `complete`.
 
 The package is the key's name and version together, so a dependency that shares a checkout
 crate's name at another version is another package. The crate root counts as

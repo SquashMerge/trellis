@@ -1103,14 +1103,12 @@ fn a_delta_that_adds_or_removes_a_crate_root_settles_the_documents_that_name_its
     );
     let artifact = |root: bool, reemitted: bool| {
         let symbol = |name: &str| format!("rust-analyzer cargo p 0.1.0 {name}");
-        let mut lib = DocSpec::new("src/lib.rs").occurrence(&[0, 8, 11], &[], &symbol("sub/"), 0);
+        // The root's symbol information is there throughout: only its definition declares it.
+        let mut lib = DocSpec::new("src/lib.rs")
+            .symbol(&symbol("crate/"), 29, &[])
+            .occurrence(&[0, 8, 11], &[], &symbol("sub/"), 0);
         if root {
-            lib = lib.symbol(&symbol("crate/"), 29, &[]).occurrence(
-                &[0, 0, 1, 0],
-                &[],
-                &symbol("crate/"),
-                1,
-            );
+            lib = lib.occurrence(&[0, 0, 1, 0], &[], &symbol("crate/"), 1);
         }
         let mut docs = vec![lib];
         if !reemitted {

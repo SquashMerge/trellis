@@ -1158,31 +1158,36 @@ pub trait ClaimSink {
     fn claim(&mut self, claim: CapturedClaim) -> Result<(), ScipCaptureError>;
     fn end_document(&mut self) -> Result<(), ScipCaptureError>;
     /// A document the resolver skipped (a delta's base copy of a document it does not
-    /// inherit, #1416): the non-local symbols its claims would have given presence to, or
-    /// `None` when they were not read (a capped document). It authors nothing (#1656).
-    fn skipped_document(&mut self, _symbols: Option<&[String]>) -> Result<(), ScipCaptureError> {
+    /// inherit, #1416): the non-local symbols its claims would have given presence to, each with
+    /// whether they define it, or `None` when they were not read (a capped document). It
+    /// authors nothing (#1656).
+    fn skipped_document(
+        &mut self,
+        _symbols: Option<&[(String, bool)]>,
+    ) -> Result<(), ScipCaptureError> {
         Ok(())
     }
 }
 
 /// The non-local symbols a document's claims give presence to (`claim_presence`): each
-/// symbol information's, and each definition occurrence's (#1656).
-fn presence_symbols(d: &types::Document) -> Vec<String> {
-    let mut symbols: BTreeSet<&str> = BTreeSet::new();
+/// symbol information's, and each definition occurrence's (#1656), and whether it
+/// has a definition.
+fn presence_symbols(d: &types::Document) -> Vec<(String, bool)> {
+    let mut symbols: BTreeMap<&str, bool> = BTreeMap::new();
     for o in &d.occurrences {
         if !o.symbol.is_empty() && o.symbol_roles & 1 != 0 {
-            symbols.insert(&o.symbol);
+            symbols.insert(&o.symbol, true);
         }
     }
     for information in &d.symbols {
         if !information.symbol.is_empty() {
-            symbols.insert(&information.symbol);
+            symbols.entry(&information.symbol).or_default();
         }
     }
     symbols
         .into_iter()
-        .filter(|symbol| !symbol.starts_with("local "))
-        .map(str::to_owned)
+        .filter(|(symbol, _)| !symbol.starts_with("local "))
+        .map(|(symbol, defined)| (symbol.to_owned(), defined))
         .collect()
 }
 /// Collects claims in memory; `finish` applies the language/path/bytes sort and dedup and the
@@ -1936,7 +1941,7 @@ pub(crate) struct ScipDecodeContinuation<R> {
     traversed: usize,
     /// The presence symbols of the document the resolver last skipped; `None` when its
     /// claims were not read.
-    skipped: Option<Vec<String>>,
+    skipped: Option<Vec<(String, bool)>>,
 }
 
 impl<R: Read> ScipDecodeContinuation<R> {

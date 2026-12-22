@@ -119,7 +119,7 @@ CREATE TABLE delta_copies(source_ord INTEGER PRIMARY KEY, tuple_id INTEGER NOT N
 /// the analysis then gives up, and every inherited document is settled.
 const SCRATCH_SCHEMA: &str = "
 ATTACH DATABASE ':memory:' AS scratch;
-CREATE TABLE scratch.delta_prior_symbols(symbol TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE scratch.delta_prior_symbols(symbol TEXT PRIMARY KEY, defined INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE scratch.delta_scan_ready(singleton INTEGER PRIMARY KEY CHECK(singleton=1));
 CREATE TABLE scratch.delta_scan_given_up(singleton INTEGER PRIMARY KEY CHECK(singleton=1));
 CREATE TABLE scratch.delta_copy_candidates(source_ord INTEGER PRIMARY KEY, tuple_id INTEGER NOT NULL, payload_id INTEGER NOT NULL, record TEXT NOT NULL, bases TEXT NOT NULL);
@@ -1182,7 +1182,7 @@ impl<'c> StageClaimSink<'c> {
 impl ClaimSink for StageClaimSink<'_> {
     fn skipped_document(
         &mut self,
-        symbols: Option<&[String]>,
+        symbols: Option<&[(String, bool)]>,
     ) -> std::result::Result<(), ScipCaptureError> {
         let Some(symbols) = symbols else {
             let given_up = give_up_scan(self.conn);
@@ -1191,10 +1191,12 @@ impl ClaimSink for StageClaimSink<'_> {
         };
         let conn = self.conn;
         let written = scratch_write(conn, || {
-            let mut statement = conn
-                .prepare_cached("INSERT OR IGNORE INTO scratch.delta_prior_symbols VALUES(?1)")?;
-            for symbol in symbols {
-                statement.execute([symbol])?;
+            let mut statement = conn.prepare_cached(
+                "INSERT INTO scratch.delta_prior_symbols VALUES(?1,?2) \
+                 ON CONFLICT(symbol) DO UPDATE SET defined=defined|excluded.defined",
+            )?;
+            for (symbol, defined) in symbols {
+                statement.execute(params![symbol, defined])?;
             }
             Ok(())
         });
