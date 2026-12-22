@@ -22,7 +22,7 @@ import compare
 from compare import Broken, Place
 
 # What each fixture holds: cases, builds, and findings in its `known.txt`. Changing one takes a change here.
-INVENTORY = {"macros": (67, 9, 40), "contexts": (41, 24, 54)}
+INVENTORY = {"macros": (67, 9, 45), "contexts": (41, 24, 55)}
 FIXTURES = tuple(INVENTORY)
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent

@@ -29,11 +29,6 @@ two-modules/right: missing: modules/src/shared.rs:7 `selected`
 two-modules/shared: false complete: modules/src/lib.rs:5:43 `same`
 two-modules/shared: missing: modules/src/lib.rs:5:43 `same`
 
-# A derive calls the function that a string names. Since #1813 the answer isn't `complete` and names
-# the string, but the call isn't listed.
-serde/default: missing: helpers/src/lib.rs:43 `"default_name"`
-serde/deserialize-with: missing: helpers/src/lib.rs:45 `"read_id"`
-
 # Limits that Trellis states: `aliases` and `reExports`, a function held by a variable, and calls
 # through a trait that could run the function.
 implicit/operator: textual but for dynamicDispatch: relations/src/lib.rs:22 `add`
@@ -82,10 +77,16 @@ test-shadow: unbound: shadow/src/lib.rs:13:5 `chosen`
 # count it and stays below `complete`, but the row is wrong. These lines go when #1690 leaves it out.
 stripped/argument: wrong producer call: stripped/src/lib.rs:17 `stripped_in_argument`
 
-# No token of the source at the call spells the function: a macro's body or a proc macro wrote it,
-# or an included file holds it. An answer may stay below `complete` for these and list nothing.
+# The same without a token of the call: the proc macro writes the `cfg` itself.
+stripped/by-macro: wrong producer call: stripped/src/lib.rs:20 `pm::gate!(stripped_by_macro)`
+
+# No token of the source at the call spells the function: a macro's body, a derive or another proc macro
+# wrote it, or an included file holds it. Trellis lists a producer call at the macro, the attribute or
+# the `include!` (#1690). As above, it isn't counted and proves nothing.
+serde/default: producer call: helpers/src/lib.rs:43 `"default_name"`
+serde/deserialize-with: producer call: helpers/src/lib.rs:45 `"read_id"`
 serde/module-deserialize: complete but for procMacros: helpers/src/lib.rs:47 `"codec"`
-serde/module-deserialize: missing: helpers/src/lib.rs:47 `"codec"`
+serde/module-deserialize: producer call: helpers/src/lib.rs:47 `"codec"`
 serde/module-serialize: complete but for procMacros: helpers/src/lib.rs:47 `"codec"`
-serde/module-serialize: missing: helpers/src/lib.rs:47 `"codec"`
-serde/skip: missing: helpers/src/lib.rs:41 `Serialize`
+serde/module-serialize: producer call: helpers/src/lib.rs:47 `"codec"`
+serde/skip: producer call: helpers/src/lib.rs:41 `Serialize`
