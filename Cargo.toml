@@ -66,6 +66,10 @@ tree-sitter-typescript = "0.23"
 uuid = { version = "1", features = ["v4"] }
 
 [[example]]
+name = "producer_traversal"
+required-features = ["test-support"]
+
+[[example]]
 name = "semantic_search_parity"
 required-features = ["test-support"]
 

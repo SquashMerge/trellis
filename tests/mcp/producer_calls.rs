@@ -630,3 +630,53 @@ fn gap_candidates(answer: &Value) -> Vec<Value> {
         _ => Vec::new(),
     }
 }
+
+/// The slice 7 measurement follows a producer call as an edge of its own, in both directions,
+/// and without producer calls it is the product's graph.
+#[test]
+fn the_traversal_measurement_adds_only_producer_calls() {
+    use trellis::graph_query::{GraphDirection, GraphQuery};
+    let checkout = ReferenceCheckout::publish_expanded(1, 1);
+    let store = trellis::testing::retry_admission(|| {
+        trellis::store::Store::open(checkout.topology.clone(), checkout.identity.clone())
+    });
+    let minute = std::time::Duration::from_secs(60);
+    for (direction, root) in [
+        (GraphDirection::Callers, &checkout.target),
+        (GraphDirection::Callees, &checkout.caller),
+    ] {
+        let query = GraphQuery {
+            root_syntax_id: root.clone(),
+            semantic_producer_id: None,
+            depth: 1,
+            max_nodes: 50,
+            max_calls: 60,
+            include_external: false,
+            include_tests: true,
+            app_paths: None,
+        };
+        let product = store
+            .evidence_response()
+            .unwrap()
+            .graph_query_directed(&query, direction, None, &mut || Ok(()))
+            .unwrap()
+            .outcome
+            .unwrap();
+        for with in [false, true] {
+            let measured = store
+                .evidence_response()
+                .unwrap()
+                .measure_producer_traversal(&query, direction, with, minute, minute)
+                .unwrap();
+            assert_eq!(measured.nodes, product.nodes.len(), "{direction:?}");
+            assert_eq!(
+                measured.edges,
+                product.edges.len() + usize::from(with),
+                "{direction:?}"
+            );
+            assert_eq!(measured.producer_edges, usize::from(with), "{direction:?}");
+            assert_eq!(measured.partial, Some(product.partial), "{direction:?}");
+            assert!(!measured.interrupted);
+        }
+    }
+}

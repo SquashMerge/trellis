@@ -2,6 +2,8 @@
 //!
 //! The pure engine in `graph_query` asks a [`SnapshotGraphSource`] for facts; every fact it
 //! reads is recorded so a byte-reduced answer can be re-evaluated without SQL (#40).
+#[cfg(feature = "test-support")]
+pub mod producer_traversal;
 mod sequence_callbacks;
 use crate::model::*;
 use crate::store::{
@@ -1898,6 +1900,63 @@ impl EvidenceResponse {
         Ok(answer)
     }
 
+    /// `query` in `direction`, at the `selected` revision.
+    fn graph_request(
+        &self,
+        query: &GraphQuery,
+        direction: GraphDirection,
+        selected: &ReadRevision,
+    ) -> Result<GraphRequest> {
+        let (source_set_id, revision_id): (String, String) = self
+            .db
+            .query_row(
+                "SELECT source_set_id,native_revision_id FROM native_revisions WHERE id=?1",
+                [&selected.key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| SelectedIntegrity("call graph native revision row missing".into()))?;
+        Ok(GraphRequest {
+            source_set_id,
+            revision_id,
+            root_syntax_id: query.root_syntax_id.clone(),
+            semantic_producer_id: query.semantic_producer_id.clone(),
+            depth: query.depth,
+            max_nodes: query.max_nodes,
+            max_calls: query.max_calls,
+            include_external: query.include_external,
+            include_tests: query.include_tests,
+            direction,
+            app_paths: query.app_paths.clone(),
+        })
+    }
+
+    /// The selected store's facts for `requested`, recorded as they are read.
+    fn graph_source<'a>(
+        &'a self,
+        requested: &GraphRequest,
+        selected: &'a ReadRevision,
+        check: &'a mut dyn FnMut() -> Result<()>,
+        lean: bool,
+    ) -> SnapshotGraphSource<'a> {
+        let snapshot = GraphSnapshot {
+            source_set_id: requested.source_set_id.clone(),
+            revision_id: requested.revision_id.clone(),
+        };
+        SnapshotGraphSource {
+            db: &self.db,
+            selected,
+            producer: requested.semantic_producer_id.clone(),
+            snapshot: snapshot.clone(),
+            scopes: BTreeMap::new(),
+            declaration_roles: BTreeMap::new(),
+            facts: GraphFacts::memo(snapshot),
+            check,
+            labels: self.auto_run_labels(),
+            lean,
+        }
+    }
+
     /// The engine's answer before the #1687 probe, reading documents lean or whole (#1701):
     /// an internal intermediate whose `partial` and `warnings` are the engine's own labels.
     /// `trellis_call_graph` expands it under its budget, probes it once under the hard
@@ -1916,44 +1975,8 @@ impl EvidenceResponse {
             expected.is_none_or(|pin| pin == selected.pin),
             "revision conflict: expected basis differs from admitted head"
         );
-        let (source_set_id, revision_id): (String, String) = self
-            .db
-            .query_row(
-                "SELECT source_set_id,native_revision_id FROM native_revisions WHERE id=?1",
-                [&selected.key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .ok_or_else(|| SelectedIntegrity("call graph native revision row missing".into()))?;
-        let requested = GraphRequest {
-            source_set_id: source_set_id.clone(),
-            revision_id: revision_id.clone(),
-            root_syntax_id: query.root_syntax_id.clone(),
-            semantic_producer_id: query.semantic_producer_id.clone(),
-            depth: query.depth,
-            max_nodes: query.max_nodes,
-            max_calls: query.max_calls,
-            include_external: query.include_external,
-            include_tests: query.include_tests,
-            direction,
-            app_paths: query.app_paths.clone(),
-        };
-        let snapshot = GraphSnapshot {
-            source_set_id,
-            revision_id,
-        };
-        let mut source = SnapshotGraphSource {
-            db: &self.db,
-            selected: &selected,
-            producer: query.semantic_producer_id.clone(),
-            snapshot: snapshot.clone(),
-            scopes: BTreeMap::new(),
-            declaration_roles: BTreeMap::new(),
-            facts: GraphFacts::memo(snapshot),
-            check,
-            labels: self.auto_run_labels(),
-            lean,
-        };
+        let requested = self.graph_request(query, direction, &selected)?;
+        let mut source = self.graph_source(&requested, &selected, check, lean);
         let outcome = evaluate(&requested, &mut source).map_err(engine_error)?;
         Ok(GraphAnswer {
             basis: selected.pin,
