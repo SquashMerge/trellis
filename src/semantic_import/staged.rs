@@ -20,6 +20,7 @@ use super::{
         BasisFor, Bytes, DocumentJoinState, GlobalJoinReads, JoinFacts, JoinSink, JoinStore,
         MethodSummary, OccurrenceRow, ProofIdentities, ProofRef, RelationshipRow,
     },
+    keys::rust_module_symbols,
     mapped_range, occurrence_endpoints, range_endpoints, rejoin_provenance_id, source_role_sites,
 };
 use crate::{
@@ -703,28 +704,36 @@ fn decode_reserved_claim(
 /// A delta join's copy scan (#1656): the symbols whose global facts the documents the delta
 /// does not inherit may change, held within the scan's own allowance. Captured discovery loads every
 /// document's claims; a candidate (a `delta_copies` row) any of whose claims names one of the
-/// symbols is dropped there, and settled.
+/// symbols is dropped there, and settled. So is one that names anything in a Rust module that
+/// the delta leaves undeclared: such a use is no longer external (#1817).
 struct DeltaScan {
     symbols: HashSet<String>,
+    undeclared_modules: HashSet<String>,
 }
 
 impl DeltaScan {
     /// Whether any of `claims` names a scanned symbol.
     fn names(&self, claims: &DocumentClaims) -> bool {
+        let scanned = |text: &str| {
+            self.symbols.contains(text)
+                || (!self.undeclared_modules.is_empty()
+                    && rust_module_symbols(text)
+                        .is_some_and(|(module, _)| self.undeclared_modules.contains(&module)))
+        };
         claims
             .claims
             .iter()
-            .any(|claim| names_any(&claim.envelope.raw, &self.symbols))
+            .any(|claim| names_any(&claim.envelope.raw, &scanned))
     }
 }
 
-/// Whether any string anywhere in a claim's raw fact is one of `symbols`: its symbol, a
+/// Whether any string anywhere in a claim's raw fact is `scanned`: its symbol, a
 /// relationship's, an enclosing symbol or a signature occurrence's.
-fn names_any(value: &serde_json::Value, symbols: &HashSet<String>) -> bool {
+fn names_any(value: &serde_json::Value, scanned: &impl Fn(&str) -> bool) -> bool {
     match value {
-        serde_json::Value::String(text) => symbols.contains(text),
-        serde_json::Value::Array(items) => items.iter().any(|item| names_any(item, symbols)),
-        serde_json::Value::Object(fields) => fields.values().any(|item| names_any(item, symbols)),
+        serde_json::Value::String(text) => scanned(text),
+        serde_json::Value::Array(items) => items.iter().any(|item| names_any(item, scanned)),
+        serde_json::Value::Object(fields) => fields.values().any(|item| names_any(item, scanned)),
         _ => false,
     }
 }
@@ -2304,20 +2313,37 @@ impl StagedJoin<'_> {
         let allowance = crate::store::staging::scan_allowance();
         let mut held = 0u64;
         let mut symbols = HashSet::new();
+        let mut undeclared_modules = HashSet::new();
         let mut statement = conn.prepare("SELECT symbol FROM scratch.delta_prior_symbols")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             self.ctx.check_cancel()?;
             let symbol = row.get_ref(0)?.as_str()?;
-            held = held
-                .saturating_add(sizes::map_entries::<String, ()>(1)?)
-                .saturating_add(sizes::text(symbol));
+            let bytes = sizes::map_entries::<String, ()>(1)?.saturating_add(sizes::text(symbol));
+            // A module the delta no longer declares is held in both sets.
+            let undeclared = symbol.ends_with('/')
+                && rust_module_symbols(symbol).is_some_and(|(module, _)| module == symbol)
+                && !exists(
+                    conn,
+                    "SELECT 1 FROM claims WHERE symbol=?1 AND presence=?2 LIMIT 1",
+                    &[&symbol, &crate::store::staging::PRESENCE_DECLARED],
+                )?;
+            held = held.saturating_add(bytes);
+            if undeclared {
+                held = held.saturating_add(bytes);
+            }
             if held > allowance {
                 return Ok(false);
             }
+            if undeclared {
+                undeclared_modules.insert(symbol.to_owned());
+            }
             symbols.insert(symbol.to_owned());
         }
-        *self.ctx.delta_scan.borrow_mut() = Some(DeltaScan { symbols });
+        *self.ctx.delta_scan.borrow_mut() = Some(DeltaScan {
+            symbols,
+            undeclared_modules,
+        });
         Ok(true)
     }
 

@@ -220,19 +220,23 @@ impl World {
     /// The stub's artifact over `paths` at their current text. Its project root is left empty,
     /// so equal documents give equal artifact bytes in every run.
     fn artifact(&self, paths: &[String]) -> Vec<u8> {
-        use protobuf::Message;
         let docs: Vec<DocSpec> = paths
             .iter()
             .map(|path| doc_spec(path, &fs::read_to_string(self.root.join(path)).unwrap()))
             .collect();
+        self.artifact_of(&docs)
+    }
+
+    /// The stub's artifact holding exactly `docs`.
+    fn artifact_of(&self, docs: &[DocSpec]) -> Vec<u8> {
+        use protobuf::Message;
         let fixture = crate::semantic_batch_support::BatchFixture::from_published(
             &self.index_db(),
             &self.root,
         )
         .synthetic();
         let mut index =
-            scip::types::Index::parse_from_bytes(&fixture.scip_bytes(self.language, &docs))
-                .unwrap();
+            scip::types::Index::parse_from_bytes(&fixture.scip_bytes(self.language, docs)).unwrap();
         index.metadata.as_mut().unwrap().project_root = String::new();
         index.write_to_bytes().unwrap()
     }
@@ -1081,6 +1085,63 @@ fn a_capture_bound_call_into_a_reemitted_document_equals_a_full_import() {
     let delta = world.import(&world.delta(&["src/lib.rs"])).unwrap();
     let full = world.import(&world.full()).unwrap();
     assert_eq!(direct(delta), direct(full));
+    testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
+}
+
+/// #1817: an inherited document's external use into a Rust module that a delta leaves
+/// undeclared is settled again, not copied, since the module may now be another path to a file.
+/// Here rust-analyzer moves `src/m.rs` from `m/` to `a/m/`, and `m::made` is an item a macro
+/// writes, which neither run defines.
+#[test]
+fn a_delta_that_undeclares_a_module_settles_the_documents_that_use_it() {
+    const M: &str = "macro_rules! w { () => { pub fn made() {} } }\nw!();\n";
+    let world = world_of(
+        &[
+            ("src/lib.rs", "pub fn f() { m::made(); }\n"),
+            ("src/m.rs", M),
+        ],
+        "rust",
+    );
+    let artifact = |module: &str, m: &str, reemitted: bool| {
+        let symbol = |name: &str| format!("rust-analyzer cargo p 0.1.0 {name}");
+        let lines = m.lines().count() as i32;
+        let mut docs = vec![
+            DocSpec::new("src/m.rs")
+                .symbol(&symbol(module), 29, &[])
+                .occurrence(&[0, 0, lines, 0], &[], &symbol(module), 1),
+        ];
+        if !reemitted {
+            docs.push(
+                DocSpec::new("src/lib.rs")
+                    .symbol(&symbol("crate/"), 29, &[])
+                    .occurrence(&[0, 0, 1, 0], &[], &symbol("crate/"), 1)
+                    .occurrence(&[0, 16, 20], &[], &symbol("m/made()."), 0),
+            );
+        }
+        world.artifact_of(&docs)
+    };
+    let run = |bytes: Vec<u8>, delta: Option<BTreeSet<String>>| {
+        world.run_artifact(TrustProfile::Restricted, bytes, delta, Some(SETTINGS))
+    };
+    let resolution = |pin: IndexPin| {
+        let semantic = world.store.semantic_at(pin).unwrap();
+        let [call] = &semantic.call_bindings[..] else {
+            panic!("one call: {:?}", semantic.call_bindings);
+        };
+        format!("{:?}", call.resolution)
+    };
+    let base = world.import(&run(artifact("m/", M, false), None)).unwrap();
+    assert_eq!(resolution(base), "External");
+    let edited = format!("{M}// edited\n");
+    world.edit(&[("src/m.rs", Some(&edited))]);
+    let reemitted = Some(BTreeSet::from(["src/m.rs".to_owned()]));
+    let delta = world
+        .import(&run(artifact("a/m/", &edited, true), reemitted))
+        .unwrap();
+    assert_eq!(resolution(delta), "Unresolved");
+    let full = world
+        .import(&run(artifact("a/m/", &edited, false), None))
+        .unwrap();
     testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
 }
 

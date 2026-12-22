@@ -126,6 +126,77 @@ pub(super) fn using_key<G: GlobalJoinReads>(
     Ok((symbol.to_owned(), library.cloned()))
 }
 
+/// The symbol of the module that holds what a global rust-analyzer `symbol` names, and of its
+/// crate root: its package and leading module names, or the crate root for an item written
+/// there. `None` for any other producer's symbol.
+pub(super) fn rust_module_symbols(symbol: &str) -> Option<(String, String)> {
+    let mut fields = symbol.splitn(5, ' ');
+    let (scheme, manager) = (fields.next()?, fields.next()?);
+    let (_name, _version, descriptors) = (fields.next()?, fields.next()?, fields.next()?);
+    if (scheme, manager) != ("rust-analyzer", "cargo") {
+        return None;
+    }
+    let header = symbol.len() - descriptors.len();
+    let bytes = symbol.as_bytes();
+    let (mut at, mut end) = (header, header);
+    loop {
+        // One name, plain or in backticks, where a doubled backtick is one of its characters.
+        if bytes.get(at) == Some(&b'`') {
+            at += 1;
+            loop {
+                at += symbol[at..].find('`')? + 1;
+                if bytes.get(at) != Some(&b'`') {
+                    break;
+                }
+                at += 1;
+            }
+        } else {
+            at += symbol[at..]
+                .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '+' | '-' | '$'))
+                .unwrap_or(symbol.len() - at);
+        }
+        if at == end || bytes.get(at) != Some(&b'/') {
+            break;
+        }
+        at += 1;
+        end = at;
+    }
+    let root = format!("{}crate/", &symbol[..header]);
+    let module = if end == header {
+        root.clone()
+    } else {
+        symbol[..end].to_owned()
+    };
+    Some((module, root))
+}
+
+/// Whether a symbol no claim declares may still name a declaration of this artifact (#1817).
+/// rust-analyzer gives a file that several modules load one module path, so a use through
+/// another path names a symbol nothing defines, in a module nothing defines. In a module with
+/// a measured declaration, an undefined item is one a macro or a derive wrote. The key's
+/// package and version must be a crate's of this artifact: any other crate has no source here.
+pub(super) fn in_undeclared_module<S: JoinStore, G: GlobalJoinReads>(
+    store: &S,
+    index: &G,
+    symbol: &str,
+    document: &native::DocumentKey,
+    target: Option<&join_store::ClaimTarget>,
+    operation: &mut S::Operation,
+) -> Result<bool> {
+    store.reserve_operation(operation, || Ok(2 * (symbol.len() + "crate/".len()) as u64))?;
+    let Some((module, root)) = rust_module_symbols(symbol) else {
+        return Ok(false);
+    };
+    if module == root || !index.presence(&root, None)?.0 {
+        return Ok(false);
+    }
+    let key = using_key(index, &module, document, target)?;
+    let declared = index.declarations(&key, &mut |bytes| {
+        store.reserve_operation(operation, || Ok(bytes))
+    })?;
+    Ok(declared.is_empty())
+}
+
 pub(super) fn declaration_targets<S: JoinStore, G: GlobalJoinReads>(
     store: &S,
     index: &G,
@@ -186,4 +257,41 @@ pub(super) fn declaration_target<S: JoinStore, G: GlobalJoinReads>(
     Ok((items.len() == 1)
         .then(|| items.into_iter().next())
         .flatten())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rust_module_symbols;
+
+    #[test]
+    fn a_rust_symbol_names_its_innermost_module() {
+        for (symbol, module) in [
+            ("rust-analyzer cargo p 0.1.0 a/b/f().", Some("a/b/")),
+            ("rust-analyzer cargo p 0.1.0 a/b/", Some("a/b/")),
+            (
+                "rust-analyzer cargo p 0.1.0 a/`r#type`/T#m().",
+                Some("a/`r#type`/"),
+            ),
+            (
+                "rust-analyzer cargo p 0.1.0 a/`x``/ y`/f().",
+                Some("a/`x``/ y`/"),
+            ),
+            (
+                "rust-analyzer cargo p 0.1.0 a/impl#[`S<T/U>`]m().",
+                Some("a/"),
+            ),
+            ("rust-analyzer cargo p 0.1.0 f().", Some("crate/")),
+            ("rust-analyzer cargo p 0.1.0 crate/", Some("crate/")),
+            ("rust-analyzer cargo p 0.1.0 `open/f().", None),
+            ("scip-typescript npm p 0.1.0 a/`b.ts`/f().", None),
+            ("local 3", None),
+        ] {
+            let package = "rust-analyzer cargo p 0.1.0";
+            assert_eq!(
+                rust_module_symbols(symbol),
+                module.map(|module| (format!("{package} {module}"), format!("{package} crate/"))),
+                "{symbol}"
+            );
+        }
+    }
 }
