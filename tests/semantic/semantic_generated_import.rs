@@ -1967,8 +1967,8 @@ struct Driven<'a> {
     generated: &'a [(&'a str, bool, &'a str)],
 }
 
-fn generated_span((line, text): (i32, &str)) -> [i32; 3] {
-    let source = GENERATED_USES.lines().nth(line as usize).unwrap();
+fn generated_span(source: &str, (line, text): (i32, &str)) -> [i32; 3] {
+    let source = source.lines().nth(line as usize).unwrap();
     let start = source.find(text).unwrap() as i32;
     [line, start, start + text.len() as i32]
 }
@@ -1995,9 +1995,19 @@ const DERIVE: Driven<'static> = Driven {
 impl Inproc {
     /// Publishes a run whose artifact defines `helper` at each of `definitions`.
     fn publish_generated(&self, driven: &[Driven<'_>], definitions: &[(i32, &str)]) -> IndexPin {
+        self.publish_generated_in(GENERATED_USES, driven, definitions)
+    }
+
+    /// As [`Self::publish_generated`], when `src/lib.rs` is `source`.
+    fn publish_generated_in(
+        &self,
+        source: &str,
+        driven: &[Driven<'_>],
+        definitions: &[(i32, &str)],
+    ) -> IndexPin {
         let mut document = DocSpec::new("src/lib.rs");
         for at in definitions {
-            document = document.occurrence(&generated_span(*at), &[], HELPER, 1);
+            document = document.occurrence(&generated_span(source, *at), &[], HELPER, 1);
         }
         let documents = [
             document.symbol(HELPER, 17, &[]),
@@ -2013,8 +2023,8 @@ impl Inproc {
                     let triggers: Vec<Value> = driven
                         .iter()
                         .map(|trigger| {
-                            json!({"kind":trigger.kind,"range":generated_span(trigger.at),
-                                "macro":null,"annotated":trigger.annotated.map(generated_span),
+                            json!({"kind":trigger.kind,"range":generated_span(source, trigger.at),
+                                "macro":null,"annotated":trigger.annotated.map(|at| generated_span(source, at)),
                                 "expansion":"complete","descended":0,"uses":0,
                                 "generated":trigger.generated.len(),"members":0,
                                 "unresolvedLocal":trigger.unresolved_local,
@@ -2141,6 +2151,36 @@ fn a_generated_call_is_a_producer_call_at_its_macro() {
         let pin = world.store.index_baseline().unwrap();
         assert_eq!(world.generated_at(pin), rows, "full rejoin: {full}");
     }
+}
+
+/// Joining a generated use searches the document's gaps; it never scans them. A scan for each
+/// of these sibling macros would read `SIBLINGS`² / 2 gaps.
+#[test]
+fn many_generated_uses_join_without_scanning_the_gaps() {
+    const SIBLINGS: usize = 1_024;
+    let source = format!(
+        "macro_rules! body {{ () => {{ crate::helper() }}; }}\npub fn helper() -> bool {{ true }}\n\
+         pub fn caller() {{\n{}}}\n",
+        "    body!();\n".repeat(SIBLINGS)
+    );
+    let world = inproc_in(
+        |root| {
+            macro_workspace(root);
+            fs::write(root.join("src/lib.rs"), &source).unwrap();
+        },
+        |_| {},
+    );
+    let driven: Vec<_> = (0..SIBLINGS).map(|at| body(3 + at as i32)).collect();
+    trellis::semantic_import::take_gap_ranges_read_for_tests();
+    world.publish_generated_in(&source, &driven, &[(1, "helper")]);
+    let read = trellis::semantic_import::take_gap_ranges_read_for_tests();
+    assert_eq!(
+        world.stored_producer_calls(),
+        (SIBLINGS as i64, SIBLINGS as i64)
+    );
+    // Each use's few searches, and a few passes over all the gaps for the document.
+    let searches = SIBLINGS * 12 * SIBLINGS.ilog2() as usize;
+    assert!((SIBLINGS..=searches).contains(&read), "{read} gaps read");
 }
 
 /// A derive's owner is the type it annotates, also inside a function. When the annotated item
