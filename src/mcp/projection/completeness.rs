@@ -417,7 +417,7 @@ impl Sites<'_> {
                 ));
             } else {
                 clauses.push(format!(
-                    "in the {searched} searched {} at this basis, the name appears in unmeasured source only in the macro strings of {literal} {} (gapCandidates)",
+                    "in the {searched} searched {} at this basis, the name appears in unmeasured source only in the strings of {literal} {} (gapCandidates)",
                     documents(searched),
                     documents(literal)
                 ));
@@ -466,7 +466,7 @@ impl Sites<'_> {
         let bounds = textual.count(Cause::Bounds);
         if bounds > 0 {
             clauses.push(format!(
-                "{bounds} more {} the name in macro strings than the summary lists",
+                "{bounds} more {} the name in strings than the summary lists",
                 plural(bounds, "document spells", "documents spell")
             ));
         }

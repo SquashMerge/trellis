@@ -21,6 +21,8 @@
   documents' captured text at the basis, outside comments and the literals #1738 and #1788
   skip, finds no occurrence in unmeasured source outside the documents that `gapCandidates`
   names.
+
+  *Amended by [#1813: a helper attribute's string is no longer skipped](1813-helper-attribute-literals.md).*
 - **What it covers:** only that captured text, not other files. It makes no claim that the
   listed sites are all the calls.
 - **Other answers** keep `complete` and `partial`.

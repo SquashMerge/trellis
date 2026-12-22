@@ -44,6 +44,8 @@ or a run of whole tokens, so it starts at a token.
     macro.
   - Literals in attributes, `macro_rules!` bodies and `matches!` patterns are skipped; a
     derive or attribute macro that reads them is the stated `procMacros` limit.
+
+    *Amended by [#1813: helper-attribute strings hold the names they spell](1813-helper-attribute-literals.md).*
 - **Identity.** Each `use` item is read as a tree, through nested braces, `self`, `as`
   and globs, and each leaf path is judged by its own root. A listed name, or `include`, is
   unproved when invoked unqualified in a document that:

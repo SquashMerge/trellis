@@ -3479,7 +3479,7 @@ fn literal_candidates_name_their_document_once() {
             completeness["note"]
                 .as_str()
                 .unwrap()
-                .contains("only in the macro strings of 1 document (gapCandidates)"),
+                .contains("only in the strings of 1 document (gapCandidates)"),
             "{page}"
         );
     }

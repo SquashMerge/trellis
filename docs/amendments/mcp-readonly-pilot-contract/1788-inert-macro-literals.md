@@ -41,6 +41,8 @@ reference gap.
   literal-inert. That scope is the rest of the definition's enclosing block. Its literals
   are skipped as a proved list macro's are. Its other tokens are matched by name, and it
   remains a user macro for calls inside a declaration.
+
+  *Amended by [#1813: a helper attribute's string in its tokens is matched by name](1813-helper-attribute-literals.md).*
 - **Qualified ecosystem macros.** `tokio::{select, join, try_join, pin}`,
   `futures::{select, select_biased, join, try_join, pin_mut}`,
   `tracing::{enabled, span, trace_span, debug_span, info_span, warn_span, error_span}`,
