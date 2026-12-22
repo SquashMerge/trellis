@@ -210,6 +210,60 @@ fn reference_labels(meta: &Value, semantic: bool) -> Result<Value> {
     Ok(combined.unwrap_or_else(|| structural_labels(semantic)))
 }
 
+/// #1790: a page's first row of each completeness-bearing relation carries `list`, inside its
+/// tagged `row` so that `rows.map(x => x.row)` keeps it:
+/// - the first native call (`incoming_call`, `outgoing_call`), scoped to the native call
+///   relation; producer reference rows carry none, and structural endpoint callers have no
+///   summary;
+/// - the first reference row of each `view`, from that view's header (the row names its view);
+/// - the first `observed_user` row, from the `users` header.
+fn mark_rows(rows: &mut [Value], meta: &Value) {
+    use projection::completeness::{NATIVE_CALLS, list_marker, mark_first};
+    for direction in ["incoming", "outgoing"] {
+        if let Some(marker) = list_marker(
+            &meta["native"][direction]["completeness"],
+            Some(NATIVE_CALLS),
+        ) {
+            let tag = if direction == "incoming" {
+                "incoming_call"
+            } else {
+                "outgoing_call"
+            };
+            mark_first(
+                rows.iter_mut()
+                    .filter(|row| row["type"] == tag)
+                    .map(|row| &mut row["row"]),
+                |_| true,
+                &marker,
+            );
+        }
+    }
+    for view in ["out", "in"] {
+        if let Some(marker) = list_marker(&meta["references"][view]["completeness"], None) {
+            mark_first(
+                rows.iter_mut()
+                    .filter(|row| {
+                        row["type"]
+                            .as_str()
+                            .is_some_and(|tag| tag.starts_with("reference_"))
+                    })
+                    .map(|row| &mut row["row"]),
+                |row| row["view"] == view,
+                &marker,
+            );
+        }
+    }
+    if let Some(marker) = list_marker(&meta["references"]["users"]["completeness"], None) {
+        mark_first(
+            rows.iter_mut()
+                .filter(|row| row["type"] == "observed_user")
+                .map(|row| &mut row["row"]),
+            |_| true,
+            &marker,
+        );
+    }
+}
+
 fn header_labels(envelope: &Value) -> Value {
     header(
         envelope,
@@ -559,8 +613,11 @@ impl Section {
         if self.compact {
             super::compact::page(&mut rows, &mut meta)?;
         }
-        Ok(json!({"aspect":self.aspect,"rows":rows,"meta":meta,
-            "page":{"offset":range.start,"nextOffset":next,"total":self.total()}}))
+        // #1790: after compaction, so `meta.defaults` never holds a marker. Every fit projects
+        // through here, so it measures the marked rows.
+        mark_rows(&mut rows, &meta);
+        let page = json!({"offset":range.start,"nextOffset":next,"total":self.total()});
+        Ok(json!({"aspect":self.aspect,"rows":rows,"meta":meta,"page":page}))
     }
 
     fn allows(&self, count: usize) -> bool {
@@ -1366,7 +1423,8 @@ mod tests {
     }
 
     /// #1674: a callers page that holds less than the relation is partial, and its summary
-    /// says which offset continues it; the last page completes the relation.
+    /// says which offset continues it; the last page completes the relation. #1790: each
+    /// page's first native call carries that status.
     #[test]
     fn explore_callers_page_summary_names_the_next_offset() {
         let fixture = PublishedFixture::new(
@@ -1434,7 +1492,193 @@ mod tests {
                 "{page}"
             );
             assert_eq!(page["meta"]["labels"]["partial"], offset == 0, "{page}");
+            // #1790: the page's one native call carries the section's status, scoped to its
+            // native calls; the page is a cursor only.
+            assert_eq!(
+                page["rows"][0]["row"]["list"],
+                json!({"scope":"nativeCalls","status":status,
+                    "gapDocuments":completeness["gapDocuments"]}),
+                "{page}"
+            );
+            assert_eq!(
+                page["page"],
+                json!({"offset":offset,"nextOffset":(offset == 0).then_some(1),"total":2}),
+                "{page}"
+            );
         }
+    }
+
+    /// #1795 P1: an Explore `callers` section carries the incoming answer's `textual` status
+    /// in its header and on its first native call, in both detail modes.
+    #[test]
+    fn explore_callers_carry_the_textual_status() {
+        let fixture = PublishedFixture::new(
+            &[
+                (
+                    "src/lib.rs",
+                    "pub fn open_store() {}\npub fn caller() { open_store(); }\n",
+                ),
+                (
+                    "src/a.rs",
+                    "pub fn a() {\n    let _ = relay!(\"read failed\");\n}\n",
+                ),
+            ],
+            &[],
+        );
+        let read = fixture.store.evidence_response().unwrap();
+        let root = fixture.declaration("src/lib.rs", "open_store");
+        let producer = Some(crate::store::mcp_read::explore_semantic_tests::PRODUCER);
+        for compact in [false, true] {
+            let facts = read
+                .mcp_native_incoming(
+                    &root.syntax_id,
+                    Some(fixture.pin),
+                    producer,
+                    None,
+                    &mut || Ok(()),
+                )
+                .unwrap()
+                .unwrap();
+            let semantic = read
+                .mcp_native_call_semantics(
+                    producer,
+                    &root.document,
+                    facts.relation.calls.iter().map(|call| &call.call),
+                    std::iter::empty(),
+                    &mut || Ok(()),
+                )
+                .unwrap();
+            let section = Section {
+                aspect: "callers",
+                rows: Rows::Incoming {
+                    facts: Box::new(facts),
+                    semantic,
+                    keys: BTreeMap::new(),
+                    references: McpReferenceRelation {
+                        groups: Vec::new(),
+                        totals: Vec::new(),
+                        offset: 0,
+                        unmeasured: Default::default(),
+                    },
+                },
+                meta: meta(),
+                compact,
+                offset: 0,
+                limit: 10,
+                architecture: false,
+            };
+            let page = section.project(1, &Default::default(), 0).unwrap();
+            let completeness = &page["meta"]["native"]["incoming"]["completeness"];
+            assert_eq!(completeness["status"], "textual", "{page}");
+            assert_eq!(
+                completeness["causes"],
+                json!([{"cause":"macroText","count":1}]),
+                "{page}"
+            );
+            assert_eq!(page["meta"]["labels"]["partial"], true, "{page}");
+            assert_eq!(
+                page["rows"][0]["row"]["list"],
+                json!({"scope":"nativeCalls","status":"textual","gapDocuments":1}),
+                "{page}"
+            );
+        }
+    }
+
+    /// #1790: a page marks the first row of each completeness-bearing relation, inside its
+    /// `row`, and nothing else: the first native call (never a producer reference, whose
+    /// coverage is not the native status), the first row of each reference view from that
+    /// view's own header, and the first observed user. No marker carries a cursor.
+    #[test]
+    fn list_marks_the_first_row_of_each_relation() {
+        let summary = |status: &str, gaps: u64| {
+            json!({"status":status,"truncated":false,"boundSites":1,"unprovenSites":0,
+                "gapDocuments":gaps,"gaps":[],"limits":[],"note":"Partial."})
+        };
+        let unmarked = |rows: &[Value], marked: &[usize]| {
+            for (index, row) in rows.iter().enumerate() {
+                if !marked.contains(&index) {
+                    assert!(row["row"].get("list").is_none(), "{index}: {row}");
+                }
+            }
+        };
+        // A callers page: native calls, then producer references (#1690's one stream).
+        let calls = json!({"native":{"incoming":{"completeness":summary("partial",27)},
+            "outgoing":null},"references":null});
+        let mut rows = vec![
+            tagged("incoming_call", json!({"path":"a.rs","line":1})),
+            tagged("incoming_call", json!({"path":"b.rs","line":2})),
+            tagged("references", json!({"path":"c.rs","line":3})),
+        ];
+        mark_rows(&mut rows, &calls);
+        assert_eq!(
+            rows[0]["row"]["list"],
+            json!({"scope":"nativeCalls","status":"partial","gapDocuments":27})
+        );
+        unmarked(&rows, &[0]);
+        // A page that starts in the producer segment lists no native call to mark.
+        let mut rows = vec![tagged("references", json!({"path":"c.rs","line":3}))];
+        mark_rows(&mut rows, &calls);
+        unmarked(&rows, &[]);
+        // A callees page marks its first outgoing call from the outgoing summary.
+        let callees = json!({"native":{"incoming":null,
+            "outgoing":{"completeness":summary("complete",0)}},"references":null});
+        let mut rows = vec![
+            tagged("outgoing_call", json!({"line":1})),
+            tagged("outgoing_call", json!({"line":2})),
+        ];
+        mark_rows(&mut rows, &callees);
+        assert_eq!(
+            rows[0]["row"]["list"],
+            json!({"scope":"nativeCalls","status":"complete","gapDocuments":0})
+        );
+        unmarked(&rows, &[0]);
+        // A references page: `out` ends mid-page and `in` follows; each view's first row
+        // carries its own header's values, and the row's `view` names the scope.
+        let references = json!({"native":null,"references":{
+            "out":{"completeness":summary("complete",0)},
+            "in":{"completeness":summary("partial",3)},"users":null}});
+        let mut rows = vec![
+            tagged("reference_module", json!({"view":"out","value":{}})),
+            tagged("reference_production", json!({"view":"out","value":{}})),
+            tagged("reference_production", json!({"view":"in","value":{}})),
+            tagged("reference_test", json!({"view":"in","value":{}})),
+        ];
+        mark_rows(&mut rows, &references);
+        assert_eq!(
+            rows[0]["row"]["list"],
+            json!({"status":"complete","gapDocuments":0})
+        );
+        assert_eq!(
+            rows[2]["row"]["list"],
+            json!({"status":"partial","gapDocuments":3})
+        );
+        unmarked(&rows, &[0, 2]);
+        // A later page holding only `in` rows marks its first one.
+        let mut rows = vec![tagged("reference_test", json!({"view":"in","value":{}}))];
+        mark_rows(&mut rows, &references);
+        assert_eq!(
+            rows[0]["row"]["list"],
+            json!({"status":"partial","gapDocuments":3})
+        );
+        // Observed users share a rules page with other rows; only the first user is marked.
+        let users = json!({"native":null,"references":{"out":null,"in":null,
+            "users":{"completeness":summary("partial",1)}}});
+        let mut rows = vec![
+            tagged("governance", json!({"paths":[]})),
+            tagged("observed_user", json!({"role":"production","value":{}})),
+            tagged("observed_user", json!({"role":"test","value":{}})),
+            tagged("rule_instance", json!({"rule":"r"})),
+        ];
+        mark_rows(&mut rows, &users);
+        assert_eq!(
+            rows[1]["row"]["list"],
+            json!({"status":"partial","gapDocuments":1})
+        );
+        unmarked(&rows, &[1]);
+        // A section without a summary (structural endpoint callers, source, rules) has none.
+        let mut rows = vec![tagged("endpoint_site", json!({"site":{}}))];
+        mark_rows(&mut rows, &json!({"native":null,"references":null}));
+        unmarked(&rows, &[]);
     }
 
     /// A section of `rows` (each a `tag` row holding `sizes[i]` bytes of padding) as Explore

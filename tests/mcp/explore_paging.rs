@@ -350,7 +350,7 @@ async fn explore_paging_offset_rules() {
         .explore(json!({"schemaVersion":1,"target":"target","aspects":["callers"],"offset":5}));
     success(&end);
     assert_eq!(
-        section(&end, "callers")["page"],
+        crate::list_status::section_cursor(section(&end, "callers")),
         json!({"offset":5,"nextOffset":null,"total":5})
     );
     assert_eq!(page_rows(&end, "callers"), Vec::<Value>::new());
@@ -602,7 +602,12 @@ async fn explore_call_page_continues_after_native_rows_without_call_truncation()
         success(&first);
         let first = section(&first, "callees");
         assert_eq!(first["rows"][0]["type"], "outgoing_call");
-        assert_eq!(first["page"], json!({"offset":0,"nextOffset":1,"total":2}));
+        // #1790: the native call carries the native status, scoped to native calls.
+        assert_eq!(first["rows"][0]["row"]["list"]["scope"], "nativeCalls");
+        assert_eq!(
+            crate::list_status::section_cursor(first),
+            json!({"offset":0,"nextOffset":1,"total":2})
+        );
         assert_eq!(
             first["meta"]["native"]["outgoing"]["completeness"]["truncated"],
             false
@@ -613,8 +618,11 @@ async fn explore_call_page_continues_after_native_rows_without_call_truncation()
         success(&next);
         let next = section(&next, "callees");
         assert_eq!(next["rows"][0]["type"], "references");
+        // #1790: a page that starts in the producer segment has no native call to mark, and a
+        // producer reference never carries the native status.
+        assert!(next["rows"][0]["row"].get("list").is_none(), "{next}");
         assert_eq!(
-            next["page"],
+            crate::list_status::section_cursor(next),
             json!({"offset":1,"nextOffset":null,"total":2})
         );
         assert_eq!(
@@ -631,7 +639,10 @@ async fn explore_call_page_continues_after_native_rows_without_call_truncation()
         success(&end);
         let end = section(&end, "callees");
         assert_eq!(end["rows"], json!([]));
-        assert_eq!(end["page"], json!({"offset":2,"nextOffset":null,"total":2}));
+        assert_eq!(
+            crate::list_status::section_cursor(end),
+            json!({"offset":2,"nextOffset":null,"total":2})
+        );
         assert_eq!(end["meta"]["referenceProvenance"], json!([]));
 
         arguments["offset"] = json!(3);

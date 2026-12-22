@@ -51,6 +51,10 @@ impl NestedOutput {
                 bytes: self.head.clone(),
                 alone: self.part.alone,
                 owned: self.part.owned.clone(),
+                // Each dropped document's paired entry goes with it (#1690 B1a), and the run
+                // returns the live memory the entries held (B2).
+                expansions: Vec::new(),
+                charge: crate::expansions::Budget::default(),
             },
             head: self.head.clone(),
             reemitted: self.reemitted.clone(),
@@ -59,9 +63,10 @@ impl NestedOutput {
     }
 }
 
-/// How one root's emission ended.
+/// How one root's emission ended: its rewritten bytes, their document count, its sidecar
+/// (#1690 B1a), not yet decoded, and how it was emitted.
 enum Emitted {
-    Bytes(Vec<u8>, u64, &'static str),
+    Bytes(Vec<u8>, u64, nested::PartSidecar, &'static str),
     Failed(String),
 }
 
@@ -252,6 +257,7 @@ impl Run<'_> {
                 dependency_hash: prepared.basis.dependency_hash.clone(),
             },
             source_set_id: prepared.basis.source_set_id.clone(),
+            expansions: driver.writes_expansions(),
         };
         let mode = resident_use::decide(&resident_use::ModeFacts {
             qualified: Some(prepared.pin.version.as_str()),
@@ -303,8 +309,10 @@ impl Run<'_> {
             delta: Some(batch::DeltaSpec {
                 base: delta,
                 reemitted: output.reemitted.clone(),
+                base_expansions: base.descriptor.extensions.is_some(),
             }),
             nested: Some(output),
+            expansions: None,
         }))
     }
 
@@ -343,6 +351,8 @@ impl Run<'_> {
                 bytes: head.clone(),
                 alone: alone.is_some(),
                 owned: plan.nested_documents(),
+                expansions: Vec::new(),
+                charge: crate::expansions::Budget::default(),
             },
             head: head.clone(),
             reemitted: BTreeSet::new(),
@@ -373,15 +383,25 @@ impl Run<'_> {
                 continue;
             }
             output.reemitted.extend(root.documents.iter().cloned());
-            let emitted = match cache.get(&root.session, &root.key, limit) {
-                Some((bytes, documents)) => Emitted::Bytes(bytes, documents, "cache"),
+            // A hit stored with a sidecar brings it undecoded, and only when it fits what the
+            // run's expansion budget has left; one stored without brings none, so its
+            // documents are `bare` (#1690 B1a, B2).
+            let emitted = match cache.get(&root.session, &root.key, limit, self.expansions.bytes) {
+                Some(hit) => Emitted::Bytes(hit.bytes, hit.documents, hit.expansions, "cache"),
                 None => {
                     let fresh = match resident {
                         Some((owner, driver)) => {
                             match self.nested_session(owner, driver, root, start) {
-                                Ok(Some(artifact)) => Some(Ok((artifact, "session"))),
+                                Ok(Some((artifact, sidecar))) => {
+                                    Some(Ok((artifact, sidecar, "session")))
+                                }
                                 Ok(None) => None,
                                 Err(error) if ends_run(&error) => return Err(error),
+                                // Its sidecar does not fit what the run's expansion budget has
+                                // left: the root fails, as one over the artifact bound does.
+                                Err(error) if typed_code(&error).0 == "limit_exceeded" => {
+                                    Some(Err(error))
+                                }
                                 Err(error) => {
                                     let _ = writeln_stderr(&format!(
                                         "nested root {} session: {error:#}",
@@ -397,48 +417,66 @@ impl Run<'_> {
                         Some(fresh) => fresh,
                         None => self
                             .nested_one_shot(root)
-                            .map(|artifact| (artifact, "oneShot")),
+                            .map(|artifact| (artifact, None, "oneShot")),
                     };
                     match fresh {
                         Err(error) if ends_run(&error) => return Err(error),
                         Err(error) => Emitted::Failed(typed_code(&error).1),
-                        Ok((artifact, via)) => match nested::rewrite(&artifact, root, None) {
-                            Ok((bytes, documents)) => {
-                                if let Err(error) =
-                                    cache.put(&root.session, &root.key, &bytes, documents)
-                                {
-                                    let _ = writeln_stderr(&format!(
-                                        "nested root {} output not cached: {error:#}",
-                                        root.dir
-                                    ));
+                        Ok((artifact, sidecar, via)) => {
+                            match nested::rewrite(&artifact, root, None) {
+                                Ok((bytes, documents)) => {
+                                    if let Err(error) = cache.put(
+                                        &root.session,
+                                        &root.key,
+                                        &bytes,
+                                        documents,
+                                        sidecar.as_ref(),
+                                    ) {
+                                        let _ = writeln_stderr(&format!(
+                                            "nested root {} output not cached: {error:#}",
+                                            root.dir
+                                        ));
+                                    }
+                                    let sidecar = match sidecar {
+                                        Some(validated) => nested::PartSidecar::Session(validated),
+                                        None => nested::PartSidecar::None,
+                                    };
+                                    Emitted::Bytes(bytes, documents, sidecar, via)
                                 }
-                                Emitted::Bytes(bytes, documents, via)
+                                Err(error) => Emitted::Failed(typed_code(&error).1),
                             }
-                            Err(error) => Emitted::Failed(typed_code(&error).1),
-                        },
+                        }
                     }
                 }
             };
-            let emitted = match emitted {
-                Emitted::Bytes(bytes, documents, via) => {
-                    let checked = nested::check_owned(&bytes, root).and_then(|()| {
-                        ensure!(
-                            nested::fits(total, bytes.len() as u64, limit),
-                            "limit_exceeded: producer artifact bytes"
-                        );
-                        Ok(())
-                    });
-                    match checked {
-                        Ok(()) => Emitted::Bytes(bytes, documents, via),
-                        Err(error) => Emitted::Failed(typed_code(&error).1),
-                    }
+            // A part is accepted only when its documents are its root's, it fits the artifact
+            // bound, and its sidecar entries fit what the run's expansion budget has left: the
+            // entries are decoded only then, and stay charged while they are kept (B2).
+            let kept = match emitted {
+                Emitted::Bytes(bytes, documents, sidecar, via) => {
+                    let checked = nested::accept_part(
+                        &mut self.expansions,
+                        total,
+                        limit,
+                        &bytes,
+                        &sidecar,
+                        root,
+                    );
+                    checked
+                        .map(|entries| (bytes, documents, entries, via))
+                        .map_err(|error| typed_code(&error).1)
                 }
-                failed => failed,
+                Emitted::Failed(code) => Err(code),
             };
-            match emitted {
-                Emitted::Bytes(bytes, documents, via) => {
+            match kept {
+                Ok((bytes, documents, kept, via)) => {
                     total += bytes.len() as u64;
                     output.part.bytes.extend_from_slice(&bytes);
+                    output
+                        .part
+                        .expansions
+                        .extend(kept.entries.unwrap_or_default());
+                    output.part.charge += kept.charge;
                     output.record.roots.push(NestedRoot {
                         path: root.dir.clone(),
                         key: root.key.clone(),
@@ -450,7 +488,7 @@ impl Run<'_> {
                         build_scripts_scan: None,
                     });
                 }
-                Emitted::Failed(code) => {
+                Err(code) => {
                     let _ = writeln_stderr(&format!("nested root {} failed: {code}", root.dir));
                     output.record.roots.push(NestedRoot {
                         path: root.dir.clone(),
@@ -632,10 +670,10 @@ impl Run<'_> {
         driver: &resident_use::Driver,
         root: &Root,
         start: bool,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<SessionOutput>> {
         for restarted in [false, true] {
             match self.nested_session_once(owner, driver, root, start)? {
-                SessionUse::Emitted(bytes) => return Ok(Some(bytes)),
+                SessionUse::Emitted(bytes, sidecar) => return Ok(Some((bytes, sidecar))),
                 SessionUse::Refused => return Ok(None),
                 SessionUse::Restart if !restarted => continue,
                 SessionUse::Restart => anyhow::bail!("resident: inputs changed after a restart"),
@@ -1011,8 +1049,12 @@ impl Run<'_> {
             Exchanged::Done(reply) => reply,
             Exchanged::Cancelled | Exchanged::NotSent => anyhow::bail!("cancelled"),
         };
-        let documents = match reply {
-            Reply::Full { documents, .. } => documents,
+        let (documents, expansions) = match reply {
+            Reply::Full {
+                documents,
+                expansions,
+                ..
+            } => (documents, expansions),
             Reply::Reload { .. } => return Ok(SessionUse::Restart),
             Reply::Cancelled { .. } => anyhow::bail!("cancelled"),
             _ => anyhow::bail!("resident: unexpected nested reply"),
@@ -1023,20 +1065,41 @@ impl Run<'_> {
             plan::effective_limits(prepared.limits).artifact_bytes,
         )?;
         fs::remove_file(&artifact).context("resident: remove artifact")?;
+        let mut sidecar = None;
         if driver.is_native() {
             let emitted = batch::scan_artifact(&bytes)?.documents;
             resident_use::check_documents(documents.as_deref(), &emitted, &synced.manifest)?;
+            // The part's sidecar is validated with its own artifact, against what the run's
+            // expansion budget has left, before the part is accepted (#1690 B2): an invalid one
+            // sends the root to its one-shot run, and one over the budget fails the root. It is
+            // validated on a copy of the budget: the accumulator charges the part only when it
+            // keeps it.
+            if driver.writes_expansions() {
+                let mut trial = self.expansions;
+                sidecar = Some(resident_use::check_expansions(
+                    &server,
+                    &use_id,
+                    expansions.as_ref(),
+                    &bytes,
+                    documents.as_deref(),
+                    &mut trial,
+                )?);
+            }
         }
         let mut manifest = synced.manifest;
         manifest.emitted = Some(revision);
         resident_use::write_manifest(&server, &manifest)?;
-        Ok(SessionUse::Emitted(bytes))
+        Ok(SessionUse::Emitted(bytes, sidecar))
     }
 }
 
+/// A session's artifact and its validated sidecar, when its driver writes one (#1690).
+type SessionOutput = (Vec<u8>, Option<crate::expansions::ValidatedSidecar>);
+
 /// How one session use ended.
 enum SessionUse {
-    Emitted(Vec<u8>),
+    /// The artifact, and its validated sidecar when the driver writes one (#1690).
+    Emitted(Vec<u8>, Option<crate::expansions::ValidatedSidecar>),
     /// No server was lent.
     Refused,
     /// The session's inputs changed, or its driver asked for a new server.

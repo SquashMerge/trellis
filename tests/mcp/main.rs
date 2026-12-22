@@ -34,6 +34,7 @@ mod explore_rust_items;
 mod graph_query;
 mod graph_query_store;
 mod graph_query_store_filters;
+mod list_status;
 mod mcp_protocol;
 mod metrics_ranked;
 mod metrics_ranked_parity;

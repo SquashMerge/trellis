@@ -1753,6 +1753,17 @@ pub fn outgoing_page(
     Ok(Some(build(count, &shown, compact, emitted)?))
 }
 
+/// #1790: a standalone call list's first native call carries `list`, the answer's status
+/// scoped to its native calls. Producer reference rows (`data.references`) carry none.
+fn mark_native_calls(data: &mut Value, field: &str) {
+    if let Some(marker) =
+        completeness::list_marker(&data["completeness"], Some(completeness::NATIVE_CALLS))
+        && let Some(rows) = data[field].as_array_mut()
+    {
+        completeness::mark_first(rows.iter_mut(), |_| true, &marker);
+    }
+}
+
 /// Uncapped shared DTO builder. The standalone fitter and retained-facts projection
 /// both use this implementation; it performs no admission, IO or timing.
 fn project_outgoing(
@@ -1931,6 +1942,8 @@ fn project_outgoing(
         offset: from,
         graph: None,
         producer_only: !paging.native(),
+        pinned: false,
+        omitted_unproven: 0,
     };
     let warnings = call_warnings(
         sites.warning(),
@@ -1947,7 +1960,9 @@ fn project_outgoing(
         data["externalOmitted"] = json!(omitted);
     }
     // #1700: a standalone page and the offset that continues it, null on the last page.
-    if let Some(page) = paging.page("trellis_outgoing_calls", next, result.owner.selected.pin) {
+    let standalone = paging.page("trellis_outgoing_calls", next, result.owner.selected.pin);
+    let marked = standalone.is_some();
+    if let Some(page) = standalone {
         data["page"] = page;
         if compacted {
             slim_calls(&mut data, "calls", None)?;
@@ -1955,6 +1970,12 @@ fn project_outgoing(
     }
     if compacted {
         compact_data(&mut data, "calls");
+    }
+    // #1790: the first native call carries the answer's status, after compaction so that
+    // `defaults` never holds it; the fitter measures the marked page. An Explore section's
+    // rows are marked by the section.
+    if marked {
+        mark_native_calls(&mut data, "calls");
     }
     Ok(native::NativeProjection {
         data,
@@ -2291,6 +2312,8 @@ fn graph_sites<'a>(
         offset: 0,
         graph: Some(detail),
         producer_only: false,
+        pinned: false,
+        omitted_unproven: 0,
     }
 }
 
@@ -2747,6 +2770,8 @@ fn project_incoming(
         Paging::Standalone { .. } => incoming_sites(result, semantic, 0..count),
     };
     let (bound_sites, unproven_sites, from) = paging.sites(page_sites, result.before, next);
+    // #1795: a pinned last page past offset 0 counts the whole relation (#1700).
+    let pinned = matches!(paging, Paging::Standalone { offset, .. } if offset > 0) && from == 0;
     let sites = completeness::Sites {
         relation: completeness::Relation::Callers,
         bound: bound_sites,
@@ -2756,6 +2781,12 @@ fn project_incoming(
         offset: from,
         graph: None,
         producer_only: !paging.native(),
+        pinned,
+        omitted_unproven: if result.points_elsewhere_omitted > 0 {
+            result.points_elsewhere_unproven
+        } else {
+            0
+        },
     };
     let warnings = call_warnings(
         sites.warning(),
@@ -2799,7 +2830,9 @@ fn project_incoming(
         data["pointsElsewhereOmitted"] = json!(result.points_elsewhere_omitted);
     }
     // #1700: a standalone page and the offset that continues it, null on the last page.
-    if let Some(page) = paging.page("trellis_incoming_calls", next, owner.pin) {
+    let standalone = paging.page("trellis_incoming_calls", next, owner.pin);
+    let marked = standalone.is_some();
+    if let Some(page) = standalone {
         data["page"] = page;
         if compact && let Paging::Standalone { caller_keys, .. } = paging {
             slim_calls(&mut data, "callers", caller_keys)?;
@@ -2820,6 +2853,10 @@ fn project_incoming(
                 .map(|(_, status)| status)
                 .collect(),
         );
+    }
+    // #1790: as for outgoing calls, after compaction.
+    if marked {
+        mark_native_calls(&mut data, "callers");
     }
     Ok(native::NativeProjection {
         data,

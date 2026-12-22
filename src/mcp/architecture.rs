@@ -271,7 +271,14 @@ fn reference_completeness_schema(output: &mut Value) {
             "note":{"$ref":"#/$defs/Text"}},
         "required":["status","truncated","boundSites","unprovenSites","gapDocuments","gaps",
             "gapCauses","limits","note"]});
+    // #1790: the first row of each non-empty paged array may carry `list`.
+    output["$defs"]["ListStatus"] = super::projection::completeness::list_marker_schema(None);
+    let list = json!({"$ref":"#/$defs/ListStatus"});
+    for row in ["Module", "ExternalPackage", "Edge", "UnresolvedReference"] {
+        output["$defs"][row]["properties"]["list"] = list.clone();
+    }
     let data = &mut output["oneOf"][0]["properties"]["data"];
+    data["properties"]["groups"]["items"]["properties"]["list"] = list;
     data["properties"]["completeness"] = json!({"$ref":"#/$defs/ReferenceCompleteness",
         "description":"The whole relation's completeness before paging (#1688): complete when every site is proved and no uncovered source in the searched documents could hold another; gaps name causes."});
     data["required"]
@@ -1146,6 +1153,14 @@ fn paged(id: &Value, name: &str, mut envelope: Value, paging: Paging, modern: bo
     if name == "trellis_rules_check" {
         envelope["data"]["page"]["status"] = json!(status);
     }
+    // #1790: the first row of each non-empty paged array carries the answer's status, so a
+    // projection that keeps one array keeps it. It rides on the item before the item is
+    // sized, so the fit below charges it.
+    let marker = if name == "trellis_references" {
+        super::projection::completeness::list_marker(&envelope["data"]["completeness"], None)
+    } else {
+        None
+    };
     let bases = if rules {
         envelope["data"]["semanticBases"] = json!([]);
         intern_rule_bases(&mut items)
@@ -1168,6 +1183,14 @@ fn paged(id: &Value, name: &str, mut envelope: Value, paging: Paging, modern: bo
     let mut shown = 0usize;
     let mut next = None;
     for (index, (field, mut item)) in items.into_iter().enumerate().skip(offset as usize) {
+        if let Some(marker) = &marker
+            && item.is_object()
+            && envelope["data"][field]
+                .as_array()
+                .is_some_and(|rows| rows.is_empty())
+        {
+            item["list"] = marker.clone();
+        }
         let instance = is_instance_field(field);
         let limited =
             instance || matches!(field, "groups" | "endpoints") || DIFF_FIELDS.contains(&field);
@@ -2528,6 +2551,97 @@ for (const entry of entries.filter(e => ['trellis_rules_check','trellis_rules_ex
         let envelope = prompt_envelope(&id, Some(&rules), oversized_references(4));
         let failed = response(&id, capped(&id, PROMPT_NAME, envelope, None, true));
         assert_eq!(failed["error"]["data"]["code"], "response_too_large");
+    }
+
+    /// #1790: a references page marks the first row of each non-empty paged array, and the
+    /// fit charges each marker before it decides where the page ends. With the same rows and
+    /// the same summary, a second row that starts its own array (and so is marked) leaves the
+    /// page exactly one marker less room than one that follows in the same array. A row too
+    /// large for the page target still gets a marked page of its own, so every page advances.
+    #[test]
+    fn references_pages_charge_first_row_markers() {
+        let id = json!(7);
+        let summary = json!({"status":"partial","truncated":false,"boundSites":0,
+            "unprovenSites":1,"gapDocuments":5,"gaps":[],"gapCauses":[],"limits":[],
+            "note":"1 unproven reference site."});
+        let marker = json!({"status":"partial","gapDocuments":5});
+        let first = json!({"source":{"path":"src/p.rs"},"pad":"p".repeat(1_000)});
+        let second = |pad: usize| json!({"source":{"path":"src/t.rs"},"pad":"t".repeat(pad)});
+        // `split`: the second row is the first of `tests`; otherwise it follows in `production`.
+        let page = |split: bool, pad: usize, offset: u64| {
+            let (production, tests) = if split {
+                (vec![first.clone()], vec![second(pad)])
+            } else {
+                (vec![first.clone(), second(pad)], vec![])
+            };
+            let data = json!({"indexGeneration":"g","indexRevision":1,"modules":[],
+                "externalPackages":[],"production":production,"tests":tests,"unresolved":[],
+                "counts":{},"completeness":summary});
+            let mut whole = envelope(&id, data);
+            whole["workspace"] = json!("/checkout");
+            whole["catchingUp"] = json!(false);
+            let result = capped(
+                &id,
+                "trellis_references",
+                whole,
+                Some(Paging::at(offset)),
+                true,
+            );
+            result["structuredContent"]["data"].clone()
+        };
+        let rows = |data: &Value| {
+            ["production", "tests"]
+                .iter()
+                .map(|field| data[*field].as_array().unwrap().len())
+                .sum::<usize>()
+        };
+        // The largest padding of the second row that still shares the first page.
+        let boundary = |split: bool| {
+            let (mut fits, mut over) = (0, PAGE_BYTES);
+            while over - fits > 1 {
+                let middle = (fits + over) / 2;
+                if rows(&page(split, middle, 0)) == 2 {
+                    fits = middle;
+                } else {
+                    over = middle;
+                }
+            }
+            fits
+        };
+        let mut marked = second(0);
+        let bare = serde_json::to_vec(&marked).unwrap().len();
+        marked["list"] = marker.clone();
+        let marker_bytes = serde_json::to_vec(&marked).unwrap().len() - bare;
+        let (split, joined) = (boundary(true), boundary(false));
+        assert_eq!(joined - split, marker_bytes, "{joined} {split}");
+        // At the split boundary both rows share a page, each marked as the first of its array.
+        let both = page(true, split, 0);
+        assert_eq!(both["production"][0]["list"], marker, "{both}");
+        assert_eq!(both["tests"][0]["list"], marker, "{both}");
+        assert!(both["page"]["nextOffset"].is_null(), "{both}");
+        assert!(both["page"].get("completeness").is_none(), "{both}");
+        // One byte more and the page stops before the second row, which starts the next page,
+        // marked; joined, it follows the first row unmarked.
+        let cut = page(true, split + 1, 0);
+        assert_eq!(rows(&cut), 1, "{cut}");
+        assert_eq!(cut["page"]["nextOffset"], 1, "{cut}");
+        let rest = page(true, split + 1, 1);
+        assert_eq!(rest["tests"][0]["list"], marker, "{rest}");
+        assert!(rest["page"]["nextOffset"].is_null(), "{rest}");
+        let joined_page = page(false, joined, 0);
+        assert_eq!(
+            joined_page["production"][0]["list"], marker,
+            "{joined_page}"
+        );
+        assert!(
+            joined_page["production"][1].get("list").is_none(),
+            "{joined_page}"
+        );
+        // A row larger than the page target is a page of its own, marked, and paging ends.
+        let alone = page(true, 40_000, 1);
+        assert_eq!(rows(&alone), 1, "{alone}");
+        assert_eq!(alone["tests"][0]["list"], marker, "{alone}");
+        assert!(alone["page"]["nextOffset"].is_null(), "{alone}");
     }
 
     /// #448: pages concatenate to the whole result, each fits the cap, counts stay whole.

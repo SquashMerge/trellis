@@ -736,7 +736,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 73
+                  "const": 76
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -5278,6 +5278,30 @@
             "typescript"
           ]
         },
+        "ListStatus": {
+          "additionalProperties": false,
+          "description": "Only on a page's first native call row: the native call relation's status and gap documents, as in data.completeness. Producer references are not covered.",
+          "properties": {
+            "gapDocuments": {
+              "$ref": "#/$defs/UInt"
+            },
+            "scope": {
+              "const": "nativeCalls"
+            },
+            "status": {
+              "enum": [
+                "complete",
+                "partial"
+              ]
+            }
+          },
+          "required": [
+            "scope",
+            "status",
+            "gapDocuments"
+          ],
+          "type": "object"
+        },
         "Path": {
           "minLength": 1,
           "pattern": "^(?![\\s\\S]*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))[^/\\\\\\u0000]+(?:/[^/\\\\\\u0000]+)*(?![\\s\\S])",
@@ -5812,6 +5836,9 @@
                               }
                             ]
                           },
+                          "list": {
+                            "$ref": "#/$defs/ListStatus"
+                          },
                           "nativeCandidates": {
                             "additionalProperties": false,
                             "properties": {
@@ -5979,6 +6006,9 @@
                                 "type": "null"
                               }
                             ]
+                          },
+                          "list": {
+                            "$ref": "#/$defs/ListStatus"
                           },
                           "path": {
                             "$ref": "#/$defs/Path"
@@ -7416,9 +7446,87 @@
         },
         "Completeness": {
           "additionalProperties": false,
+          "description": "complete: proved. textual: every site Trellis can bind is listed, and a token search for the name over the searched documents' captured text at this basis finds nothing in unmeasured source outside gapCandidates' documents. partial: neither.",
           "properties": {
             "boundSites": {
               "$ref": "#/$defs/UInt"
+            },
+            "causes": {
+              "description": "Gap documents by cause; the counts sum to gapDocuments.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "cause": {
+                    "enum": [
+                      "unread",
+                      "include",
+                      "alias",
+                      "name",
+                      "bounds",
+                      "literal",
+                      "unverifiedInclude",
+                      "included",
+                      "macroText"
+                    ]
+                  },
+                  "count": {
+                    "$ref": "#/$defs/UInt"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "count"
+                ],
+                "type": "object"
+              },
+              "maxItems": 9,
+              "type": "array"
+            },
+            "gapCandidates": {
+              "description": "Each document whose unmeasured source spells the name, at its first place. Not a caller.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "cause": {
+                    "enum": [
+                      "name",
+                      "alias",
+                      "literal"
+                    ]
+                  },
+                  "line": {
+                    "maximum": 9007199254740991,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "path": {
+                    "$ref": "#/$defs/Path"
+                  },
+                  "region": {
+                    "enum": [
+                      "macro",
+                      "attribute",
+                      "macroRules",
+                      "format",
+                      "include",
+                      "document"
+                    ]
+                  },
+                  "unverified": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "path",
+                  "line",
+                  "cause",
+                  "region",
+                  "unverified"
+                ],
+                "type": "object"
+              },
+              "maxItems": 8,
+              "type": "array"
             },
             "gapDocuments": {
               "$ref": "#/$defs/UInt"
@@ -7427,6 +7535,14 @@
               "items": {
                 "additionalProperties": false,
                 "properties": {
+                  "cause": {
+                    "enum": [
+                      "unread",
+                      "include",
+                      "bounds",
+                      "unverifiedInclude"
+                    ]
+                  },
                   "line": {
                     "maximum": 9007199254740991,
                     "minimum": 1,
@@ -7438,7 +7554,8 @@
                 },
                 "required": [
                   "path",
-                  "line"
+                  "line",
+                  "cause"
                 ],
                 "type": "object"
               },
@@ -7465,6 +7582,7 @@
             "status": {
               "enum": [
                 "complete",
+                "textual",
                 "partial"
               ]
             },
@@ -7473,6 +7591,10 @@
             },
             "unprovenSites": {
               "$ref": "#/$defs/UInt"
+            },
+            "unverifiedIncludes": {
+              "$ref": "#/$defs/UInt",
+              "description": "Documents with an unverified OUT_DIR include, beyond the textual claim."
             }
           },
           "required": [
@@ -7483,7 +7605,10 @@
             "gapDocuments",
             "gaps",
             "limits",
-            "note"
+            "note",
+            "causes",
+            "gapCandidates",
+            "unverifiedIncludes"
           ],
           "type": "object"
         },
@@ -7822,6 +7947,31 @@
             "nativeCoverageTier",
             "coverage",
             "semantic"
+          ],
+          "type": "object"
+        },
+        "ListStatus": {
+          "additionalProperties": false,
+          "description": "Only on a page's first native call row: the native call relation's status and gap documents, as in data.completeness. Producer references are not covered.",
+          "properties": {
+            "gapDocuments": {
+              "$ref": "#/$defs/UInt"
+            },
+            "scope": {
+              "const": "nativeCalls"
+            },
+            "status": {
+              "enum": [
+                "complete",
+                "textual",
+                "partial"
+              ]
+            }
+          },
+          "required": [
+            "scope",
+            "status",
+            "gapDocuments"
           ],
           "type": "object"
         },
@@ -8370,6 +8520,9 @@
                           "lines": {
                             "$ref": "#/$defs/Range"
                           },
+                          "list": {
+                            "$ref": "#/$defs/ListStatus"
+                          },
                           "matchedBy": {
                             "const": "name"
                           },
@@ -8515,6 +8668,9 @@
                                 "type": "null"
                               }
                             ]
+                          },
+                          "list": {
+                            "$ref": "#/$defs/ListStatus"
                           },
                           "path": {
                             "$ref": "#/$defs/Path"
@@ -13254,6 +13410,9 @@
               ],
               "type": "object"
             },
+            "list": {
+              "$ref": "#/$defs/ListStatus"
+            },
             "omittedSites": {
               "$ref": "#/$defs/UInt"
             },
@@ -13533,6 +13692,26 @@
             "javascript",
             "typescript"
           ]
+        },
+        "ListStatus": {
+          "additionalProperties": false,
+          "description": "Only on the first row of each non-empty paged array: the answer's status and gap documents, as in data.completeness.",
+          "properties": {
+            "gapDocuments": {
+              "$ref": "#/$defs/UInt"
+            },
+            "status": {
+              "enum": [
+                "complete",
+                "partial"
+              ]
+            }
+          },
+          "required": [
+            "status",
+            "gapDocuments"
+          ],
+          "type": "object"
         },
         "Path": {
           "minLength": 1,
@@ -14786,6 +14965,9 @@
                       },
                       "identity": {
                         "$ref": "#/$defs/ExternalIdentity"
+                      },
+                      "list": {
+                        "$ref": "#/$defs/ListStatus"
                       }
                     },
                     "required": [
@@ -14808,6 +14990,9 @@
                   "items": {
                     "additionalProperties": false,
                     "properties": {
+                      "list": {
+                        "$ref": "#/$defs/ListStatus"
+                      },
                       "production": {
                         "$ref": "#/$defs/UInt"
                       },
@@ -14866,6 +15051,9 @@
                       },
                       "identity": {
                         "$ref": "#/$defs/Identity"
+                      },
+                      "list": {
+                        "$ref": "#/$defs/ListStatus"
                       },
                       "provenanceId": {
                         "$ref": "#/$defs/Text"
@@ -15018,6 +15206,9 @@
                   "items": {
                     "additionalProperties": false,
                     "properties": {
+                      "list": {
+                        "$ref": "#/$defs/ListStatus"
+                      },
                       "reason": {
                         "$ref": "#/$defs/Text"
                       },

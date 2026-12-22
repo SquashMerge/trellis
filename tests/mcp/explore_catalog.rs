@@ -538,7 +538,7 @@ async fn explore_catalog_one_call_answers_a_callers_question() {
         ]
     );
     assert_eq!(
-        callers["page"],
+        crate::list_status::section_cursor(callers),
         json!({"offset":0,"nextOffset":null,"total":5})
     );
     // Production and test callers keep their roles; the most common one is the section's

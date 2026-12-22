@@ -99,7 +99,9 @@ fn incoming_empty_and_required_item_closed_shape() {
             json!({"total":0,"omitted":0,"items":[],"provenance":[]})
         );
         assert_eq!(data["referenceCoverage"], json!({"gapDocuments":0}));
+        // #1790: the page is a cursor only, and an empty list has no first row to mark.
         assert_eq!(data["page"], json!({"offset":0,"nextOffset":null}));
+        assert_eq!(data["callers"], json!([]));
         assert!(data.get("stableLookupKey").is_some_and(Value::is_null));
         assert_eq!(data["semanticBases"], json!([]));
         assert_eq!(data["documents"], json!([]));
@@ -127,7 +129,13 @@ fn incoming_empty_and_required_item_closed_shape() {
         assert_eq!(empty["warnings"][0]["code"], "syntaxOnly");
         let full = project(fixture(1, false, 0), modern).unwrap();
         let caller = &full["data"]["callers"][0];
-        assert_eq!(caller.as_object().unwrap().len(), 21);
+        // #1790: the first caller also carries the answer's status.
+        assert_eq!(
+            caller["list"],
+            json!({"scope":"nativeCalls","status":full["data"]["completeness"]["status"],
+                "gapDocuments":full["data"]["completeness"]["gapDocuments"]})
+        );
+        assert_eq!(caller.as_object().unwrap().len(), 22);
         assert_eq!(caller["callerRole"], "production");
         assert_eq!(caller["callerDisplayKey"], "a.js#Owner");
         assert_eq!(caller["calleeText"], "Target");
@@ -352,6 +360,7 @@ fn compact_incoming_scope_drops_only_zero_tuple_languages() {
     let mut result = fixture(0, false, 0);
     result.scope[3] = [2, 1, 1, 0, 4];
     result.unmeasured = crate::store::unmeasured::Unmeasured {
+        textual: None,
         documents: 1,
         samples: vec![crate::store::unmeasured::UnmeasuredPlace {
             path: "src/a.js".into(),
@@ -363,7 +372,8 @@ fn compact_incoming_scope_drops_only_zero_tuple_languages() {
     assert_eq!(empty["warnings"][0]["code"], "coverageIncomplete");
     assert_eq!(
         empty["data"]["completeness"]["gaps"],
-        json!([{"path":"src/a.js","line":2}])
+        // #1795: an answer read without gap causes counts its gap documents as `include`.
+        json!([{"path":"src/a.js","line":2,"cause":"include"}])
     );
     assert_eq!(empty["data"]["scopeCoverage"][0]["coverage"]["partial"], 1);
 }
@@ -375,16 +385,21 @@ fn compact_incoming_callers_are_slim_rows() {
     let full = project_compact(fixture(2, false, 0), false);
     let compact = project_compact(fixture(2, false, 0), true);
     let defaults = &compact["data"]["defaults"];
-    for (full, compact) in full["data"]["callers"]
+    for (index, (full, compact)) in full["data"]["callers"]
         .as_array()
         .unwrap()
         .iter()
         .zip(compact["data"]["callers"].as_array().unwrap())
+        .enumerate()
     {
+        // #1790: only the first row carries the answer's status, never hoisted to defaults.
+        let mut compact = compact.clone();
+        let list = compact.as_object_mut().unwrap().remove("list");
+        assert_eq!(list.is_some(), index == 0, "{compact}");
         // Without a stable key, the caller is named by its syntax ID.
         assert_eq!(
             compact,
-            &json!({"path":"a.js","line":full["lines"]["start"],
+            json!({"path":"a.js","line":full["lines"]["start"],
                 "callerLookupKey":full["ownerSyntaxId"],"bindingMatch":full["bindingMatch"]})
         );
         for field in ["callerRole", "calleeText", "disposition", "boundaryReason"] {

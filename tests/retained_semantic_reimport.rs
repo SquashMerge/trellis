@@ -6,6 +6,8 @@ mod child;
 mod real;
 #[path = "support/semantic_batch.rs"]
 mod semantic_batch_support;
+#[path = "support/socket_tmpdir.rs"]
+mod socket_tmpdir;
 #[path = "support/producer.rs"]
 mod support;
 
@@ -18,6 +20,7 @@ use std::{
     process::{Child, Output, Stdio},
 };
 use support::{Checkout, cache_dir, data_dir, start_checkout, state_dir};
+use trellis::daemon::SocketPaths;
 use trellis::store::topology::{TopologyRoots, WorkspaceIdentity};
 
 const PRODUCER: &str = "trellis-synthetic-scip";
@@ -244,7 +247,7 @@ impl World {
         let version: u32 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 56);
+        assert_eq!(version, 59);
         db.pragma_update(None, "user_version", version - 1).unwrap();
         drop(db);
         // The real daemon establishes the new native head and owns retained FIFO work.
@@ -1108,10 +1111,11 @@ fn changed_executable_readmits_retained_run_again_within_the_same_generation() {
         trellis::native_ids::digest(b"", &fs::read(&binary).unwrap()),
         trellis::native_ids::digest(b"", &fs::read(env!("CARGO_BIN_EXE_trellis")).unwrap())
     );
-    let socket = world._stub.path().join("after-startup.sock");
+    let startup_dir = world._stub.path().join("after-startup");
+    let startup_socket = SocketPaths::new(&startup_dir).socket;
     let claim_socket = world._stub.path().join("after-claim.sock");
     let index = rebuilt_cli()
-        .env("TRELLIS_TEST_RETAINED_AFTER_STARTUP_SOCKET", &socket)
+        .env("TRELLIS_TEST_RETAINED_AFTER_STARTUP_DIR", &startup_dir)
         .env(
             "TRELLIS_TEST_SEMANTIC_CRASH_AFTER_CLAIM_SOCKET",
             &claim_socket,
@@ -1124,7 +1128,7 @@ fn changed_executable_readmits_retained_run_again_within_the_same_generation() {
         .spawn()
         .unwrap();
     trellis::testing::wait_until("startup capture held before retained admission", || {
-        socket.with_extension("ready").exists()
+        startup_dir.join("ready").exists()
     });
     let startup_native = native_identity();
     assert_ne!(startup_native, old_native);
@@ -1159,7 +1163,7 @@ fn changed_executable_readmits_retained_run_again_within_the_same_generation() {
         1,
         "retained input not enqueued before hook release"
     );
-    std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    std::os::unix::net::UnixStream::connect(&startup_socket).unwrap();
     reply(
         "index under changed executable",
         index.wait_with_output().unwrap(),
@@ -1323,7 +1327,9 @@ fn retained_recovery_refuses_changed_source_pages_before_binding_destination() {
         .unwrap()
         .write_all(b"TRELLIS-RETAINED-SOURCE-PARITY")
         .unwrap();
-    let socket = world._stub.path().join("source-before-bind.sock");
+    let hook_dir = world._stub.path().join("source-before-bind");
+    let hook_paths = SocketPaths::new(&hook_dir);
+    socket_tmpdir::assert_requested_socket_mode(&hook_paths);
     let mut cli = trellis::testing::owned(std::process::Command::new(&binary));
     let index = cli
         .env("HOME", &world.checkout.home)
@@ -1331,7 +1337,7 @@ fn retained_recovery_refuses_changed_source_pages_before_binding_destination() {
             "TRELLIS_TEST_DAEMON_PID_FILE",
             world.checkout.home.join("daemon.pid"),
         )
-        .env("TRELLIS_TEST_RETAINED_AFTER_STARTUP_SOCKET", &socket)
+        .env("TRELLIS_TEST_RETAINED_AFTER_STARTUP_DIR", &hook_dir)
         .env_remove("XDG_CACHE_HOME")
         .env_remove("XDG_DATA_HOME")
         .args(["index", "--workspace"])
@@ -1341,7 +1347,7 @@ fn retained_recovery_refuses_changed_source_pages_before_binding_destination() {
         .spawn()
         .unwrap();
     trellis::testing::wait_until("new binary H held before recovery enqueue", || {
-        socket.with_extension("ready").exists()
+        hook_dir.join("ready").exists()
     });
     trellis::testing::wait_until("own native request accepted before source edit", || {
         let db =
@@ -1358,7 +1364,7 @@ fn retained_recovery_refuses_changed_source_pages_before_binding_destination() {
         "function changed() { g(); }\nfunction g() {}\n",
     )
     .unwrap();
-    std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    std::os::unix::net::UnixStream::connect(&hook_paths.socket).unwrap();
     reply(
         "changed-source rebuilt index",
         index.wait_with_output().unwrap(),
@@ -1396,6 +1402,13 @@ fn retained_recovery_refuses_changed_source_pages_before_binding_destination() {
 }
 
 #[test]
+fn retained_startup_hook_works_with_short_and_long_tmpdir() {
+    socket_tmpdir::run_with_short_and_long_tmpdir(
+        "retained_recovery_refuses_changed_source_pages_before_binding_destination",
+    );
+}
+
+#[test]
 fn fresh_trellis_run_keeps_strict_basis_without_a_successful_retention_slot() {
     let hooks = tempfile::tempdir().unwrap();
     let socket = hooks.path().join("claim.sock");
@@ -1429,7 +1442,8 @@ fn fresh_trellis_run_keeps_strict_basis_without_a_successful_retention_slot() {
 fn retained_recovery_does_not_follow_a_later_native_change_at_cutoff() {
     let hooks = tempfile::tempdir().unwrap();
     let socket = hooks.path().join("cutoff.sock");
-    let after_startup = hooks.path().join("after-startup.sock");
+    let startup_dir = hooks.path().join("after-startup");
+    let startup_socket = SocketPaths::new(&startup_dir).socket;
     let world = World::with_named_hook("TRELLIS_TEST_SEMANTIC_CUTOFF_SOCKET", Some(&socket));
     let (_, original, options) = world.run_once();
     support::stop_daemon(&world.checkout.home);
@@ -1455,7 +1469,7 @@ fn retained_recovery_does_not_follow_a_later_native_change_at_cutoff() {
     };
     let index = rebuilt_cli()
         .env("TRELLIS_TEST_SEMANTIC_CUTOFF_SOCKET", &socket)
-        .env("TRELLIS_TEST_RETAINED_AFTER_STARTUP_SOCKET", &after_startup)
+        .env("TRELLIS_TEST_RETAINED_AFTER_STARTUP_DIR", &startup_dir)
         .args(["index", "--workspace"])
         .arg(&world.checkout.root)
         .args(["--max-file-bytes", "1048576"])
@@ -1464,7 +1478,7 @@ fn retained_recovery_does_not_follow_a_later_native_change_at_cutoff() {
         .spawn()
         .unwrap();
     trellis::testing::wait_until("startup held before retained recovery enqueue", || {
-        after_startup.with_extension("ready").exists()
+        startup_dir.join("ready").exists()
     });
     trellis::testing::wait_until("index accepted ahead of retained cutoff", || {
         let db =
@@ -1487,7 +1501,7 @@ fn retained_recovery_does_not_follow_a_later_native_change_at_cutoff() {
         "original capture must still be retained before recovery admission"
     );
     drop(db);
-    std::os::unix::net::UnixStream::connect(&after_startup).unwrap();
+    std::os::unix::net::UnixStream::connect(&startup_socket).unwrap();
     trellis::testing::wait_until("retained recovery bound before publication cutoff", || {
         let rows = world.generated_rows();
         assert!(

@@ -11168,6 +11168,7 @@ fn generated_delta_resettles_an_inherited_gap_with_no_selected_reference_evidenc
                         snapshot: false,
                         delta,
                         nested: None,
+                        expansions: None,
                     },
                 )
             })
@@ -11265,6 +11266,7 @@ fn generated_delta_resettles_an_inherited_gap_with_no_selected_reference_evidenc
                 base_source_revision,
             },
             reemitted: ["src/unrelated.rs".to_owned()].into(),
+            base_expansions: false,
         }),
     );
     testing::set_delta_scan_allowance(Some(0));
@@ -12841,18 +12843,25 @@ forbid = [{{ calls = "helper" }}]
                     } else {
                         &["instances", "testOnly", "unassigned", "externalPackages"]
                     };
-                    let flatten = |reply: &Value| -> Vec<Value> {
-                        fields
-                            .iter()
-                            .flat_map(|field| {
-                                reply["data"][*field]
-                                    .as_array()
-                                    .unwrap()
-                                    .iter()
-                                    .map(move |item| json!([field, item]))
-                            })
-                            .collect()
-                    };
+                    let flatten =
+                        |reply: &Value| -> Vec<Value> {
+                            fields
+                                .iter()
+                                .flat_map(|field| {
+                                    reply["data"][*field].as_array().unwrap().iter().map(
+                                        move |item| {
+                                            // #1790: a page marks the first row of each array
+                                            // with the answer's status, wherever the page starts.
+                                            let mut item = item.clone();
+                                            if let Some(row) = item.as_object_mut() {
+                                                row.remove("list");
+                                            }
+                                            json!([field, item])
+                                        },
+                                    )
+                                })
+                                .collect()
+                        };
                     for scoped in [false, true] {
                         let assert_rule_scope = |reply: &Value| {
                             if name != "trellis_rules_check" || !scoped {

@@ -492,6 +492,7 @@ fn outgoing_empty_complete_vs_incomplete_coverage_and_unresolved_boundary() {
     assert_eq!(unlabelled["warnings"][0]["code"], "syntaxOnly");
     let mut facts = empty();
     facts.unmeasured = crate::store::unmeasured::Unmeasured {
+        textual: None,
         documents: 1,
         samples: vec![crate::store::unmeasured::UnmeasuredPlace {
             path: owner().declaration.document.path.clone(),

@@ -39,8 +39,20 @@ names its tier in `MIMIR_HEAVY_TIER`:
   small CPU priority and limits but not the time cap.
 
 Waiting jobs queue first in, first out, so later medium jobs can't starve a large
-one. A large job at the head of the queue keeps the slot it gets while it waits
-for the other.
+one. A large job at the head of the queue captures each main slot as it frees
+and keeps it while it waits for the rest; nothing passes it there. A medium job
+that can run now takes a free slot past waiters that can't use it: mediums
+blocked by their exclusivity class or by a slot count that can't reach the free
+slot, and large jobs not yet at the head. Those waiters keep their places.
+
+A medium job can name an exclusivity class in `MIMIR_HEAVY_EXCLUSIVE_CLASS`.
+Medium jobs with the same class don't share the main slots: the later one waits,
+and other medium jobs may pass it in the queue meanwhile. The value must be empty
+or match `[a-z0-9][a-z0-9-]{0,31}`. When a lease file or Worklink relay is
+configured and the lease isn't already held, an invalid value fails the job at
+every tier before it runs. A valid class affects medium admission only; large
+and small jobs don't use it. The guarantee holds only when every helper sharing
+the pool understands classes (mimir rc37 or later, or this copy).
 
 **Verify runs at the medium tier.** A caller that sets `MIMIR_HEAVY_TIER` keeps
 its choice, so `MIMIR_HEAVY_TIER=large ./tools/verify` runs verify alone, for
@@ -67,17 +79,22 @@ security boundary.
 
 `heavy_run.sh` and `heavy_run.py` are copies of `scripts/heavy_run.sh` and
 `scripts/heavy_run.py` from the public SquashMerge/mimir repository at commit
-`a6fd32a70` (tag `v1.0.0rc33`: main and small slot counts, the medium cargo-jobs
-cap, large fencing the small lane, the dead-owner ticket break and owner labels,
-mimir #475, #477, #478, #479 and #484). `heavy_run.sh` is unmodified.
+`132fa304d` (tag `v1.0.0rc38`). Since rc37 it adds the backfill above: a runnable
+medium takes a free slot past class-blocked waiters, waiters whose slot count
+can't use it and non-head large jobs, tickets record their `main_slots`, and a
+large job at the head captures slots as they free (mimir #527). Before that,
+rc34 to rc37 added exclusivity classes for medium jobs
+(`MIMIR_HEAVY_EXCLUSIVE_CLASS`, mimir #503), an optional host-memory gate on
+small-tier admission (`MIMIR_HEAVY_SMALL_MIN_FREE_GIB`, off by default, mimir
+#496) and the class in the Worklink relay. `heavy_run.sh` is unmodified.
 `heavy_run.py` has one Trellis change: when `MIMIR_HEAVY_LOCK_HELD` is non-empty,
 `run()` runs the command directly, as `heavy_run.sh` does. Every participant must
 run the same protocol, so don't change it here: change it in mimir, copy the new
 files over and keep that one change. The SHA-256 hashes of the mimir files:
 
 ```
-ba239fc3774988c9b62169da3ba6ff70262ad5763021096ed56e7f228da8e582  heavy_run.sh
-b880e9fab8e4ba3db4f808007af8875a66b7811e637d710ea014dfff5dd8ee3a  heavy_run.py
+fdec13abb4828b0f72b4865fb0782a867c602a17a2a85e2ab5f50aac996a979d  heavy_run.sh
+7d6cbb09dbba29184344002c57635227cc1de203222e05fb8c88a9b2a14e911f  heavy_run.py
 ```
 
 `heavy_run.sh` runs the `heavy_run.py` beside it, so the copies need no path

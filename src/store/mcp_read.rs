@@ -3946,19 +3946,24 @@ impl EvidenceResponse {
         // #1674: every searched document whose unmeasured source could hold a call spelled
         // with the selected name, in path order, whatever the page emits. The reads are
         // grouped and charged to the call's deadline.
-        let mut unmeasured = super::unmeasured::Unmeasured::default();
+        let mut unmeasured = super::unmeasured::Unmeasured {
+            textual: Some(Default::default()),
+            ..Default::default()
+        };
         if let Some(lookup) = owner.declaration.lookup_key.as_deref() {
             let keep = |key: &DocumentKey| {
                 key.source_set_id == selected_key.source_set_id
                     && key.language == selected_key.language
                     && sources.is_none_or(|sources| sources.contains(key))
             };
-            self.mcp_scope_each(&selected, &keep, check, &mut |_, document| {
-                self.mcp_probe_unmeasured(
-                    document,
-                    super::unmeasured::Probe::Name(lookup),
-                    &mut unmeasured,
-                )
+            let rust = selected_key.language == "rust";
+            // #1795: each gap document's cause, and the documents searched, for `textual`.
+            unmeasured.textual = Some(super::unmeasured::Textual {
+                searched: self.mcp_searched_documents(&selected, &keep, check)?,
+                ..Default::default()
+            });
+            self.mcp_scope_each(&selected, &keep, true, rust, check, &mut |_, document| {
+                self.mcp_classify_unmeasured(document, lookup, &mut unmeasured)
             })?;
         }
         // The same binding reader the emitted callers' annotations use (#466), built only
@@ -4460,8 +4465,47 @@ pub(crate) mod producer_reference_tests {
 
     const PATH: &str = "src/lib.rs";
     const ENDPOINT: &str = "src/endpoint.rs";
-    const TEXT: &str =
-        include_str!("../../tests/fixtures/scip-rust-analyzer-reference-gap/workspace/src/lib.rs");
+
+    /// One captured rust-analyzer fixture: its `src/lib.rs`, manifest and document units,
+    /// and the names of its caller and target declarations.
+    struct Capture {
+        text: &'static str,
+        manifest: &'static str,
+        documents: &'static [u8],
+        caller: &'static str,
+        target: &'static str,
+    }
+
+    const REFERENCE_GAP: Capture = Capture {
+        text: include_str!(
+            "../../tests/fixtures/scip-rust-analyzer-reference-gap/workspace/src/lib.rs"
+        ),
+        manifest: include_str!(
+            "../../tests/fixtures/scip-rust-analyzer-reference-gap/workspace/Cargo.toml"
+        ),
+        documents: include_bytes!(
+            "../../tests/fixtures/scip-rust-analyzer-reference-gap/documents.scip"
+        ),
+        caller: "caller",
+        target: "target",
+    };
+
+    /// #1793: uses of `Present` in Rust gaps that rust-analyzer never emits, beside one
+    /// it does (see the fixture's README).
+    pub(crate) const UNEMITTED_TEXT: &str = include_str!(
+        "../../tests/fixtures/scip-rust-analyzer-unemitted-references/workspace/src/lib.rs"
+    );
+    const UNEMITTED: Capture = Capture {
+        text: UNEMITTED_TEXT,
+        manifest: include_str!(
+            "../../tests/fixtures/scip-rust-analyzer-unemitted-references/workspace/Cargo.toml"
+        ),
+        documents: include_bytes!(
+            "../../tests/fixtures/scip-rust-analyzer-unemitted-references/documents.scip"
+        ),
+        caller: "qualified",
+        target: "Present",
+    };
 
     pub(crate) struct ReferenceFixture {
         _state: tempfile::TempDir,
@@ -4476,22 +4520,38 @@ pub(crate) mod producer_reference_tests {
 
     impl ReferenceFixture {
         pub(crate) fn new() -> Self {
-            Self::publish(false, "")
+            Self::publish(&REFERENCE_GAP, false, "")
+        }
+
+        /// #1793: the fixture whose Rust gaps hold uses of `Present` that the producer never
+        /// emits. `caller` is `qualified`, whose use it does emit.
+        pub(crate) fn unemitted() -> Self {
+            Self::publish(&UNEMITTED, false, "")
         }
 
         /// A synthetic two-document variant of the fixture. Move only the target's SCIP
         /// definition; leave the source's measured call without a cross-document binding.
         pub(crate) fn split() -> Self {
-            Self::publish(true, "")
+            Self::publish(&REFERENCE_GAP, true, "")
         }
 
         /// The fixture with `filler` appended to the source document after the captured
         /// text, which the capture's ranges never reach (#1743).
         pub(crate) fn with_source_suffix(filler: &str) -> Self {
-            Self::publish(false, filler)
+            Self::publish(&REFERENCE_GAP, false, filler)
         }
 
-        fn publish(split: bool, filler: &str) -> Self {
+        /// The split fixture with `filler` appended to the source document (#1788).
+        pub(crate) fn split_with_source_suffix(filler: &str) -> Self {
+            Self::publish(&REFERENCE_GAP, true, filler)
+        }
+
+        /// The source document's text as written.
+        pub(crate) fn source_text(&self) -> String {
+            fs::read_to_string(self._root.path().join(PATH)).unwrap()
+        }
+
+        fn publish(fixture: &Capture, split: bool, filler: &str) -> Self {
             let state = tempfile::tempdir().unwrap();
             let root = tempfile::tempdir().unwrap();
             let physical = root.path().canonicalize().unwrap();
@@ -4499,7 +4559,10 @@ pub(crate) mod producer_reference_tests {
             if split {
                 fs::write(
                     physical.join(PATH),
-                    format!("{TEXT}use std::fmt;\nuse missing::Something;\n"),
+                    format!(
+                        "{}use std::fmt;\nuse missing::Something;\n{filler}",
+                        fixture.text
+                    ),
                 )
                 .unwrap();
                 fs::write(
@@ -4509,15 +4572,9 @@ pub(crate) mod producer_reference_tests {
                 .unwrap();
                 fs::write(physical.join("extra.js"), "function unrelated() {}\n").unwrap();
             } else {
-                fs::write(physical.join(PATH), format!("{TEXT}{filler}")).unwrap();
+                fs::write(physical.join(PATH), format!("{}{filler}", fixture.text)).unwrap();
             }
-            fs::write(
-                physical.join("Cargo.toml"),
-                include_str!(
-                    "../../tests/fixtures/scip-rust-analyzer-reference-gap/workspace/Cargo.toml"
-                ),
-            )
-            .unwrap();
+            fs::write(physical.join("Cargo.toml"), fixture.manifest).unwrap();
             let store = Store::open_for_tests(state.path(), &physical).unwrap();
             let cancel = Arc::new(AtomicBool::new(false));
             let (graph, native, capture) = crate::indexer::index_workspace_bundle(
@@ -4556,9 +4613,7 @@ pub(crate) mod producer_reference_tests {
             }
             .write_to_bytes()
             .unwrap();
-            artifact.extend_from_slice(include_bytes!(
-                "../../tests/fixtures/scip-rust-analyzer-reference-gap/documents.scip"
-            ));
+            artifact.extend_from_slice(fixture.documents);
             if split {
                 let mut index = scip::types::Index::parse_from_bytes(&artifact).unwrap();
                 let source = &mut index.documents[0];
@@ -4633,8 +4688,8 @@ pub(crate) mod producer_reference_tests {
                 store,
                 pin,
                 native_pin,
-                caller: declaration(PATH, "caller"),
-                target: declaration(if split { ENDPOINT } else { PATH }, "target"),
+                caller: declaration(PATH, fixture.caller),
+                target: declaration(if split { ENDPOINT } else { PATH }, fixture.target),
                 module: native
                     .declarations
                     .iter()
@@ -4958,7 +5013,10 @@ pub(crate) mod producer_reference_tests {
         let outgoing = relation(&McpReferenceScope::default());
         assert_eq!(outgoing.groups[0].len(), 1);
         let row = &outgoing.groups[0][0];
-        assert_eq!(&TEXT[row.fact.range.start..row.fact.range.end], "target");
+        assert_eq!(
+            &REFERENCE_GAP.text[row.fact.range.start..row.fact.range.end],
+            "target"
+        );
         assert_eq!(
             row.fact.owner_syntax_id.as_deref(),
             Some(fixture.caller.syntax_id.as_str())
@@ -5224,7 +5282,9 @@ pub(crate) mod producer_reference_tests {
                 .unmeasured
                 .documents
         };
-        assert_eq!(count(fixture.pin), 0);
+        // A Rust region proof earns no credit even at its own pin (#1793), and an older-basis
+        // one cannot cover current source either.
+        assert_eq!(count(fixture.pin), 1);
         assert_eq!(
             count(head),
             1,
@@ -7021,7 +7081,7 @@ mod enriched_read_tests {
             let error = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
             let returned = read.optional_hint_failure(error.into()).unwrap_err();
             assert!(matches!(returned.downcast_ref::<rusqlite::Error>(),
-                Some(rusqlite::Error::SqliteFailure(info, _)) if info.extended_code == code));
+                Some(rusqlite::Error::SqliteFailure(info, _)) if info.extended_code.get() == code));
             read.finish(()).unwrap();
             assert_eq!(store.disposition(), RecoveryDisposition::Ready);
         }

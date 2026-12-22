@@ -1156,7 +1156,8 @@ fn validate_coverage_reasons(row: &Coverage, reasons: &CoverageReasons) -> Resul
             Some(
                 crate::scip_raw::OCCURRENCE_CAP_EXCEEDED
                 | crate::scip_raw::DOCUMENT_CAP_EXCEEDED
-                | crate::scip_raw::INVALID_RANGE,
+                | crate::scip_raw::INVALID_RANGE
+                | crate::scip_raw::SYNTHESIZED_RANGE_SKIPPED,
             ) => {
                 gaps == 0 && reasons.capped
             }

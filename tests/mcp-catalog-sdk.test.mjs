@@ -178,7 +178,7 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 73);
+  assert.equal(describe.toolVersion.const, 76);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -411,16 +411,32 @@ test("call lists accept offset and validate slim compact rows and the page", () 
       JSON.stringify(item.errors));
     assert.equal(item({ ...slim, callId: `occ:v2:${"b".repeat(32)}` }), false);
     assert.equal(item({ ...slim, target: { kind: "internal", syntaxId: `sid:v1:${"c".repeat(32)}` } }), false);
+    // #1790: the first native call may carry the answer's status, scoped to native calls,
+    // with no cursor; the page is a cursor only.
+    const list = { scope: "nativeCalls", status: "partial", gapDocuments: 27 };
+    assert.ok(item({ ...slim, list }), JSON.stringify(item.errors));
+    // #1795: only incoming calls may be `textual`.
+    const textual = { ...list, status: "textual" };
+    if (name === "trellis_incoming_calls") assert.ok(item({ ...slim, list: textual }), JSON.stringify(item.errors));
+    for (const invalid of [{ ...list, nextOffset: 50 }, (({ scope, ...rest }) => rest)(list),
+      { ...list, scope: "calls" }, (({ gapDocuments, ...rest }) => rest)(list),
+      ...(name === "trellis_incoming_calls" ? [{ ...list, status: "textual-ish" }] : [textual])]) {
+      assert.equal(item({ ...slim, list: invalid }), false, JSON.stringify(invalid));
+    }
     const page = ajv.compile({ $defs: tool.outputSchema.$defs, ...data.properties.page });
     assert.ok(page({ offset: 50, nextOffset: null }), JSON.stringify(page.errors));
+    const completeness = { status: "complete", truncated: false, boundSites: 3, unprovenSites: 0, gapDocuments: 0 };
+    assert.equal(page({ offset: 50, nextOffset: null, completeness }), false);
     const expectedBasis = { indexGeneration: "123e4567-e89b-42d3-a456-426614174000", indexRevision: 7 };
-    assert.ok(page({ offset: 0, nextOffset: 50, nextCall: { tool: name, arguments: { ...valid, offset: 50, expectedBasis } } }),
-      JSON.stringify(page.errors));
-    assert.equal(page({ offset: 0, nextOffset: 50, nextCall: { tool: name, arguments: { ...valid, offset: 50 } } }), false);
+    assert.ok(page({ offset: 0, nextOffset: 50,
+      nextCall: { tool: name, arguments: { ...valid, offset: 50, expectedBasis } } }), JSON.stringify(page.errors));
+    assert.equal(page({ offset: 0, nextOffset: 50,
+      nextCall: { tool: name, arguments: { ...valid, offset: 50 } } }), false);
     assert.equal(page({ offset: 0, nextOffset: 50,
       nextCall: { tool: name, arguments: { ...valid, offset: 50, expectedBasis, view: "x" } } }), false);
     assert.equal(page({ offset: 0 }), false);
-    assert.equal(page({ offset: 0, nextOffset: 50, nextCall: { tool: "trellis_call_graph", arguments: {} } }), false);
+    assert.equal(page({ offset: 0, nextOffset: 50,
+      nextCall: { tool: "trellis_call_graph", arguments: {} } }), false);
     assert.ok(data.required.includes("page") && !data.required.includes("documents"), name);
     const defaults = ajv.compile({ $defs: tool.outputSchema.$defs, ...data.properties.defaults });
     assert.ok(defaults({ freshness: "fresh", evidenceTier: "semantic", language: "rust" }), JSON.stringify(defaults.errors));
@@ -674,6 +690,20 @@ test("references groupBy input and group rows are closed", () => {
     (({ test, ...rest }) => rest)(row)]) {
     assert.equal(rows([invalid]), false, JSON.stringify(invalid));
   }
+  // #1790: the first row of each paged array may carry the answer's status, unscoped and with
+  // no cursor; the page is a cursor only.
+  const list = { status: "partial", gapDocuments: 1 };
+  assert.ok(rows([{ ...row, list }]), JSON.stringify(rows.errors));
+  for (const invalid of [{ ...list, scope: "nativeCalls" }, { ...list, nextOffset: 5 },
+    (({ status, ...rest }) => rest)(list)]) {
+    assert.equal(rows([{ ...row, list: invalid }]), false, JSON.stringify(invalid));
+  }
+  assert.ok(!data.properties.page.required.includes("completeness"));
+  const page = ajv.compile({ $schema: references.outputSchema.$schema, $defs: references.outputSchema.$defs,
+    ...data.properties.page });
+  assert.ok(page({ offset: 0, nextOffset: 5, total: 9 }), JSON.stringify(page.errors));
+  const completeness = { status: "partial", truncated: false, boundSites: 4, unprovenSites: 1, gapDocuments: 0 };
+  assert.equal(page({ offset: 0, nextOffset: 5, total: 9, completeness }), false);
 });
 
 // #864: each tool advertises one closed `Failure` envelope. It accepts every failure the

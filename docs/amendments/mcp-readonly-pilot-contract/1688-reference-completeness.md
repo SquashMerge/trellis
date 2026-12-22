@@ -129,6 +129,7 @@ completeness:{status:"complete"|"partial", truncated:false, boundSites:UInt,
   paging. Per-edge site sampling (`limit`, `omittedSites`) is not truncation, and the
   ordinary `page.nextOffset` and Explore section offsets say which rows remain. Every page of
   one basis, and every `groupBy` mode, repeats the same summary.
+  *Amended by [#1740: a `trellis_references` page repeats its completeness](1740-page-completeness.md#references).*
 - **`gapCauses`** counts the gap documents by cause (`count`), most documents first, then by code.
 - **`limits`** is `structuralConventions`, then the language codes of the searched documents
   (`rustNames`, `javascriptNames` for JavaScript and TypeScript, `pythonNames`, `javaNames`),
@@ -136,6 +137,7 @@ completeness:{status:"complete"|"partial", truncated:false, boundSites:UInt,
   and evidence modes are not limits.
 - **`note`** gives the unproven count and the gap documents with their causes, or says the
   relation is proved, then one fixed sentence about structural conventions.
+  *Amended by [#1790: the note no longer ends with the structural conventions sentence, and a list's first row carries its status](1790-list-status-on-first-row.md#notes).*
 
 ## Labels
 

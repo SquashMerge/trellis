@@ -6,7 +6,7 @@
 - **Ratification:** proposed; t6 ratifies all three #1775 amendments at Pre-PR
 - **Amends:** [#1437 skill serving and lookup](1437-usage-skills.md#skill-serving-and-lookup), [#1437 composed prompt](1437-usage-skills.md#composed-proposal-prompt), [#1456 event descriptions](1456-events-extension.md#event-descriptions), [#1463 command](1463-events-prompt-hook.md#command), [#1463 output](1463-events-prompt-hook.md#output), [#1463 daemon protocol](1463-events-prompt-hook.md#daemon-protocol), [#1705 hints and guidance](1705-explore-rule-targets.md#rule-targets)
 
-`toolVersion` is **73** (provisionally, after #1761 takes 72), once for the
+`toolVersion` is **76** (after #1795 takes 75), once for the
 #1775 batch, shared with amendments 1 and 2; this amendment does not bump it
 again. `schemaVersion` remains 1.
 

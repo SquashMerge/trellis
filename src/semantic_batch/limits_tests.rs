@@ -14,6 +14,7 @@ fn production_limits_match_approved_policy() {
         artifacts,
         artifact_bytes,
         total_artifact_bytes,
+        extension_bytes,
         candidates,
         wire_fields,
         unit_expansion_bytes,
@@ -40,6 +41,7 @@ fn production_limits_match_approved_policy() {
     assert_eq!(artifacts, 64);
     assert_eq!(artifact_bytes, 256 * MIB);
     assert_eq!(total_artifact_bytes, 512 * MIB);
+    assert_eq!(extension_bytes, 128 * MIB);
     assert_eq!(candidates, 4_000_000);
     assert_eq!(wire_fields, 64_000_000);
     assert_eq!(unit_expansion_bytes, GIB);

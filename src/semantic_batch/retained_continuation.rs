@@ -116,6 +116,7 @@ impl RetainedStageContinuation {
         )?;
         descriptor.check_pages(limits)?;
         descriptor.check_artifacts(limits)?;
+        descriptor.check_extensions(limits)?;
         let metadata_ok = rows.metadata_matches(&BatchMetadata {
             producer_id: &producer.name,
             producer_version: &producer.version,
@@ -146,6 +147,7 @@ impl RetainedStageContinuation {
             budget: stage.budget(limits),
             module_roots: &module_roots,
             native_config: &native_config,
+            expansions: std::cell::Cell::new(crate::expansions::Budget::of(limits)),
         };
         passes.begin(stage.conn()?, &bytes, &sha)?;
         // A delta's effective batch also joins its base's artifacts (#1416). The base was
@@ -327,6 +329,7 @@ impl RetainedStageContinuation {
             budget: budget.clone(),
             module_roots: &self.module_roots,
             native_config: &self.native_config,
+            expansions: std::cell::Cell::new(crate::expansions::Budget::of(&self.limits)),
         };
         match self.phase {
             Phase::Inventory => {
@@ -686,6 +689,13 @@ impl RetainedStageContinuation {
                             captured_revision: side.source_revision,
                             decoder_version: &descriptor.decoder_version,
                             byte_length: entry.byte_length as i64,
+                            expansions_sha256: match &self.base {
+                                Some(base) if side.skip_unassigned => {
+                                    base.descriptor.extension(entry.ordinal)
+                                }
+                                _ => descriptor.extension(entry.ordinal),
+                            }
+                            .map(|extension| extension.sha256.as_str()),
                         })?
                         .ok_or_else(|| admission("retained artifact metadata"))?;
                     self.copy_offset = 0;

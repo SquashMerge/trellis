@@ -52,6 +52,7 @@ The 2026-12-14 benchmark found three gaps in `trellis_incoming_calls`:
     declaration by the answer's `symbolId` in place of the long `lookupKey`.
   - There is no total, because the incoming scan stops at the first kept caller past the
     page.
+  - *Amended by [#1740: a call list's `page` repeats its completeness](1740-page-completeness.md).*
 - **Agreement.** `completeness.truncated` is true exactly when `page.nextOffset` is not
   null. The envelope's `truncated` and `truncationReason` keep their meanings, including
   the outgoing callee-text clip.
@@ -94,6 +95,8 @@ This extends #1674's summary.
   the owner's body) on every page.
 - **Explore and graphs.** Explore sections and call graphs are unchanged.
 *Amended by [#1690: a page past the native calls recounts them when pinned, and `segment:"producer"` is partial](1690-producer-calls-and-paging.md#standalone-call-lists).*
+
+*Amended by [#1795: a `textual` status for incoming calls](1795-textual-completeness.md).*
 
 ## Compact rows
 

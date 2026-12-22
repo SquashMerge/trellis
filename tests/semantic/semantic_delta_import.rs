@@ -295,6 +295,7 @@ impl World {
                     base_source_revision: revision,
                 },
                 reemitted,
+                base_expansions: false,
             }
         });
         let written = self
@@ -315,6 +316,7 @@ impl World {
                         snapshot: false,
                         delta,
                         nested: None,
+                        expansions: None,
                     },
                 )
             })

@@ -263,7 +263,8 @@ impl Scope {
                 .map(|(cause, documents)| json!({"cause":cause,"count":documents}))
                 .collect::<Vec<_>>(),
             "limits": self.limit_codes(),
-            "note": format!("{note}. Structural conventions are not compiler resolution; see limitations."),
+            // #1790: `limits` names the structural conventions; the note no longer repeats it.
+            "note": format!("{note}."),
         })
     }
 }

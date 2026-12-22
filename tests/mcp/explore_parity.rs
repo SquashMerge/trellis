@@ -307,11 +307,24 @@ async fn explore_parity_references() {
     success(&answer);
     let section = section(&answer, "references");
     let mut all = checkout.session(ToolSet::All);
-    let out = all.ask(
+    let mut out = all.ask(
         "trellis_references",
         json!({"schemaVersion":1,"paths":["src/lib.rs"]}),
     );
-    let whole = all.ask("trellis_references", json!({"schemaVersion":1}));
+    let mut whole = all.ask("trellis_references", json!({"schemaVersion":1}));
+    // #1790: a standalone page marks the first row of each array; an Explore row marks its
+    // row object, not its `value`, so the values compare without the marker.
+    let unmarked = |answer: &mut Value| {
+        for rows in answer["data"].as_object_mut().unwrap().values_mut() {
+            for row in rows.as_array_mut().into_iter().flatten() {
+                if let Some(row) = row.as_object_mut() {
+                    row.remove("list");
+                }
+            }
+        }
+    };
+    unmarked(&mut out);
+    unmarked(&mut whole);
     let view = |view: &str, tag: &str| -> Vec<Value> {
         rows(section, tag)
             .into_iter()

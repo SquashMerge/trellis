@@ -88,7 +88,8 @@ async fn producer_reference_sidecars_keep_native_call_counts_and_graph_depth() {
                     references["provenance"][0]["derivedFrom"]["recordKind"],
                     "occurrence"
                 );
-                assert_eq!(data["referenceCoverage"]["gapDocuments"], 0);
+                // The reference sits in a Rust gap, which earns no reference credit (#1793).
+                assert_eq!(data["referenceCoverage"]["gapDocuments"], 1);
                 if native == "edges" {
                     assert_eq!(references["items"][0]["subjectSyntaxId"], *root);
                     args["depth"] = json!(0);
@@ -187,7 +188,20 @@ async fn graph_sidecars_count_only_retained_expanded_subjects() {
                 assert!(retained.contains(branches["src/b02.rs"].as_str()));
                 let reference_count = retained.len() + if scoped { 0 } else { 2 };
                 assert_eq!(sample["total"], reference_count);
-                assert_eq!(data["referenceCoverage"]["gapDocuments"], retained.len());
+                // #1793: Rust gaps earn no reference credit, so the control documents whose
+                // gaps name the retained `b02` branch count for a caller graph too: both
+                // unscoped, and only `src/scope_test.rs` inside the `main` app, which
+                // `outside/control.rs` is not part of.
+                let controls = match (direction, scoped) {
+                    ("callers", false) => 2,
+                    ("callers", true) => 1,
+                    _ => 0,
+                };
+                assert_eq!(
+                    data["referenceCoverage"]["gapDocuments"],
+                    retained.len() + controls,
+                    "{direction}, compact={compact}, scoped={scoped}"
+                );
                 let items = sample["items"].as_array().unwrap();
                 assert!(
                     !items.is_empty(),
@@ -236,21 +250,12 @@ async fn producer_coverage_and_scope_use_the_selected_capture_settlement() {
         let mut session = checkout.session(ToolSet::Default);
         let mut summaries = Vec::new();
         let mut call_completeness = Vec::new();
+        // Every gap here is a Rust gap, which earns no reference credit (#1793): reference
+        // coverage is the native one however the capture settled, while the rows still
+        // follow the settlement.
         for (name, root, native_key, uncovered, reference_count) in [
-            (
-                "trellis_incoming_calls",
-                &target,
-                "callers",
-                if publish { usize::from(mixed) } else { 3 },
-                2,
-            ),
-            (
-                "trellis_outgoing_calls",
-                &caller,
-                "calls",
-                usize::from(!publish),
-                1,
-            ),
+            ("trellis_incoming_calls", &target, "callers", 3, 2),
+            ("trellis_outgoing_calls", &caller, "calls", 1, 1),
         ] {
             let reply = session.request(
                 "tools/call",
@@ -8177,7 +8182,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 73,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 76,
             "{reply}"
         );
     }
@@ -13491,6 +13496,33 @@ async fn references_filtered_closure_fits_large_snapshot_and_selected_overflow_i
 
 /// #775: `groupBy` directory and package rows sum the file answer's edges and unresolved
 /// sites at the same pin, through MCP, and every answer fits the catalog schema.
+/// #1790: a references page marks the first row of each non-empty paged array with the
+/// answer's status. These tests compare rows across pages and groupings, so they check the
+/// markers and then compare an unmarked copy; the schema validates the wire envelope, markers
+/// included. Other answers come back unchanged.
+fn unmarked_references(envelope: &Value) -> Value {
+    let mut envelope = envelope.clone();
+    if envelope["data"].get("groupBy").is_none() {
+        return envelope;
+    }
+    crate::list_status::assert_references_marked(&envelope);
+    for field in [
+        "modules",
+        "externalPackages",
+        "production",
+        "tests",
+        "unresolved",
+        "groups",
+    ] {
+        for row in envelope["data"][field].as_array_mut().into_iter().flatten() {
+            if let Some(row) = row.as_object_mut() {
+                row.remove("list");
+            }
+        }
+    }
+    envelope
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn references_group_by_directory_and_package_sum_the_file_answer() {
     use trellis::daemon::registry::CheckoutRegistry;
@@ -13526,7 +13558,12 @@ async fn references_group_by_directory_and_package_sum_the_file_answer() {
     };
     let file = ask(1, json!({"schemaVersion":1}));
     tool(&file, None, true);
-    let file = file["result"]["structuredContent"].clone();
+    // #1790: the wire envelope, markers included, is what the schema validates; the rows are
+    // compared without them.
+    let mut structured = vec![
+        json!({"name":"trellis_references","structuredContent":file["result"]["structuredContent"]}),
+    ];
+    let file = unmarked_references(&file["result"]["structuredContent"]);
     let basis = file["evidenceBasis"].clone();
     let data = &file["data"];
     assert_eq!(data["groupBy"], "file");
@@ -13539,14 +13576,13 @@ async fn references_group_by_directory_and_package_sum_the_file_answer() {
         .sum();
     assert_eq!(production, 3);
     assert_eq!(data["counts"]["unresolvedSites"], 2);
-    let mut structured = vec![json!({"name":"trellis_references","structuredContent":file})];
     let mut grouped = |id: i32, arguments: Value| {
         let reply = ask(id, arguments);
         tool(&reply, None, true);
         let envelope = reply["result"]["structuredContent"].clone();
         assert_eq!(envelope["evidenceBasis"], basis, "same pin");
         structured.push(json!({"name":"trellis_references","structuredContent":envelope}));
-        envelope["data"].clone()
+        unmarked_references(&envelope)["data"].clone()
     };
     let directory = grouped(
         2,
@@ -13674,7 +13710,8 @@ async fn references_group_by_app_and_select_sources_under_a_prefix() {
         tool(&reply, code, true);
         let envelope = reply["result"]["structuredContent"].clone();
         structured.push(json!({"name":"trellis_references","structuredContent":envelope}));
-        envelope
+        // #1790: the schema saw the wire envelope; the rows are compared without markers.
+        unmarked_references(&envelope)
     };
     let row = |source: &str, target: &str, sites: u64| json!({"source":source,"target":target,"sites":sites,"production":sites,"test":0});
     // Without a rules file every manifest is an app, and a file belongs to the app whose
@@ -13955,7 +13992,8 @@ async fn package_groups_lead_the_page_when_many_external_crates_are_used() {
         tool(&reply, None, true);
         let envelope = reply["result"]["structuredContent"].clone();
         structured.push(json!({"name":"trellis_references","structuredContent":envelope}));
-        envelope
+        // #1790: the schema saw the wire envelope; the rows are compared without markers.
+        unmarked_references(&envelope)
     };
     let file = ask(1, json!({"schemaVersion":1}));
     let basis = file["evidenceBasis"].clone();
@@ -14098,7 +14136,8 @@ async fn package_groups_reject_rules_that_check_rejects_outside_the_selection() 
         tool(&reply, code, true);
         let envelope = reply["result"]["structuredContent"].clone();
         structured.push(json!({"name":name,"structuredContent":envelope}));
-        envelope
+        // #1790: the schema saw the wire envelope; the rows are compared without markers.
+        unmarked_references(&envelope)
     };
     ask(
         1,
@@ -14185,7 +14224,8 @@ async fn package_groups_use_authored_apps() {
         tool(&reply, None, true);
         let envelope = reply["result"]["structuredContent"].clone();
         structured.push(json!({"name":name,"structuredContent":envelope}));
-        envelope
+        // #1790: the schema saw the wire envelope; the rows are compared without markers.
+        unmarked_references(&envelope)
     };
     let row = |source: &str, target: &str, sites: u64| json!({"source":source,"target":target,"sites":sites,"production":sites,"test":0});
     let package = ask(
@@ -21849,9 +21889,8 @@ async fn call_graph_oversized_answer_is_byte_reduced_and_valid() {
             let sites = if unproven == 1 { "site" } else { "sites" };
             format!("{unproven} unproven {sites}; {bound_note}")
         };
-        candidate["data"]["completeness"]["note"] = json!(format!(
-            "{note}. Not seen: dynamic dispatch targets, implicit calls, procedural macro output."
-        ));
+        // #1790: the note no longer repeats the limits.
+        candidate["data"]["completeness"]["note"] = json!(format!("{note}."));
         if count == k {
             assert_eq!(
                 candidate["data"]["completeness"],

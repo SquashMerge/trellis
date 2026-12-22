@@ -45,6 +45,8 @@ fn references(session: &mut crate::explore_catalog::Session, arguments: Value) -
     arguments["schemaVersion"] = json!(1);
     let answer = session.ask("trellis_references", arguments);
     assert!(answer.get("error").is_none(), "{answer}");
+    // #1790: the first row of each non-empty paged array carries the answer's status.
+    crate::list_status::assert_references_marked(&answer);
     answer
 }
 
@@ -161,6 +163,23 @@ async fn reference_completeness_scopes_inbound_answers() {
         references["meta"]["labels"]["warnings"][0]["code"],
         "coverageIncomplete"
     );
+    // #1790: each view's first row carries its own header's status; the inbound one is
+    // partial while the outbound one is complete, and the answer is smaller than its
+    // pre-#1740 shape for the same rows.
+    crate::list_status::assert_section_marked(references);
+    crate::list_status::assert_smaller_than_pre_1740(&answer);
+    let first_in = references["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["row"]["view"] == "in")
+        .expect("an inbound row");
+    assert_eq!(
+        first_in["row"]["list"],
+        crate::list_status::marker(incoming, false),
+        "{answer}"
+    );
+    assert_eq!(first_in["row"]["list"]["status"], "partial", "{answer}");
 
     // Searched sources without gaps or unresolved sites: both directions are complete.
     let narrow = explore.explore(json!({"schemaVersion":1,"target":"src/provider.rs",
@@ -187,6 +206,18 @@ async fn reference_completeness_covers_observed_users() {
     assert!(gap_paths(users).contains(&"src/consumer.rs"), "{users}");
     assert!(rules["meta"]["references"]["out"].is_null());
     assert!(rules["meta"]["references"]["in"].is_null());
+    // #1790: only the first observed user carries the users' status, beside the rules
+    // section's other rows; the answer is smaller than its pre-#1740 shape.
+    crate::list_status::assert_section_marked(rules);
+    crate::list_status::assert_smaller_than_pre_1740(&answer);
+    if let Some(user) = rules["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["type"] == "observed_user")
+    {
+        assert_eq!(user["row"]["list"]["status"], "partial", "{answer}");
+    }
 }
 
 /// Every grouping mode and every page of one basis repeats the same whole-relation summary.
@@ -301,5 +332,78 @@ async fn reference_completeness_keeps_unresolved_sites_inside_the_destinations()
             assert_eq!(users["status"], "partial", "{answer}");
             assert!(users["unprovenSites"].as_u64().unwrap() > 0, "{answer}");
         }
+    }
+}
+
+/// #1790: a projection that keeps only one row array (`r.data.production`, `.unresolved`,
+/// `.groups`) still tells a complete references answer from a partial one, by a gap or by
+/// an unproven site, on every page and grouping; `page` is a cursor only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reference_completeness_first_rows_keep_partial_and_complete() {
+    let checkout = Checkout::with_files(&files()).await;
+    let mut all = checkout.session(ToolSet::All);
+    // The first row of the first non-empty paged array, as a rows-only projection keeps it.
+    let kept = |answer: &Value| {
+        [
+            "modules",
+            "externalPackages",
+            "production",
+            "tests",
+            "unresolved",
+            "groups",
+        ]
+        .iter()
+        .find_map(|field| answer["data"][*field].get(0))
+        .map(|row| row["list"].clone())
+    };
+    let clean = references(&mut all, json!({"paths":["src/clean.rs"]}));
+    assert_eq!(
+        clean["data"]["completeness"]["status"], "complete",
+        "{clean}"
+    );
+    if let Some(list) = kept(&clean) {
+        assert_eq!(
+            list,
+            json!({"status":"complete","gapDocuments":0}),
+            "{clean}"
+        );
+    }
+    let consumer = references(&mut all, json!({"paths":["src/consumer.rs"]}));
+    assert_eq!(
+        kept(&consumer),
+        Some(json!({"status":"partial","gapDocuments":1})),
+        "{consumer}"
+    );
+    let missing = references(&mut all, json!({"paths":["src/missing.rs"]}));
+    assert_eq!(kept(&missing).unwrap()["status"], "partial", "{missing}");
+    assert!(
+        missing["data"]["completeness"]["unprovenSites"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "{missing}"
+    );
+    // Every page of a paged answer, by file and grouped, marks its first rows with the
+    // whole answer's status: one row per page, each the first of its array on that page.
+    let whole = references(&mut all, json!({}));
+    let expected = crate::list_status::marker(&whole["data"]["completeness"], false);
+    for group in [json!({}), json!({"groupBy":"directory"})] {
+        let mut arguments = group.clone();
+        arguments["limit"] = json!(1);
+        arguments["offset"] = json!(0);
+        let mut pages = 0;
+        loop {
+            let answer = references(&mut all, arguments.clone());
+            if let Some(list) = kept(&answer) {
+                assert_eq!(list, expected, "{arguments}");
+            }
+            pages += 1;
+            let Some(next) = answer["data"]["page"]["nextOffset"].as_u64() else {
+                break;
+            };
+            arguments["offset"] = json!(next);
+            arguments["expectedBasis"] = answer["evidenceBasis"].clone();
+        }
+        assert!(pages >= 1, "{group}");
     }
 }

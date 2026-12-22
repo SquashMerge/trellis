@@ -67,11 +67,11 @@ fn replies_are_typed_and_bound_to_their_request() {
     let done = |value: Value| parse_reply(&value.to_string(), "u1");
     assert_eq!(
         done(json!({"v":1,"id":"u1","type":"done","mode":"full","typescript":"5.9.3","emitted":["a.ts"]})).unwrap(),
-        Reply::Full { reason: None, engine: "5.9.3".into(), documents: None }
+        Reply::Full { reason: None, engine: "5.9.3".into(), documents: None, expansions: None }
     );
     assert_eq!(
         done(json!({"v":1,"id":"u1","type":"done","mode":"full","reason":"global scope","typescript":"5.9.3","emitted":[]})).unwrap(),
-        Reply::Full { reason: Some("global scope".into()), engine: "5.9.3".into(), documents: None }
+        Reply::Full { reason: Some("global scope".into()), engine: "5.9.3".into(), documents: None, expansions: None }
     );
     let delta = done(json!({"v":1,"id":"u1","type":"done","mode":"delta","typescript":"5.9.3","reemitted":["a.ts","b.ts"],"emitted":["a.ts"]})).unwrap();
     let Reply::Delta {
@@ -237,6 +237,7 @@ fn ours() -> Ours {
             dependency_hash: "3".repeat(64),
         },
         source_set_id: "set".into(),
+        expansions: false,
     }
 }
 
@@ -337,6 +338,7 @@ fn an_unqualified_target_runs_scip_typescript_full_emissions() {
         reason: None,
         engine: "5.9.3".into(),
         documents: None,
+        expansions: None,
     };
     assert_eq!(note(&reply, &asked), "resident: full (not qualified)");
 }
@@ -447,6 +449,7 @@ fn the_record_notes_how_the_use_went() {
         reason: None,
         engine: "t".into(),
         documents: None,
+        expansions: None,
     };
     assert_eq!(
         note(&full, &Mode::Full("first use")),
@@ -456,6 +459,7 @@ fn the_record_notes_how_the_use_went() {
         reason: Some("global scope".into()),
         engine: "t".into(),
         documents: None,
+        expansions: None,
     };
     let asked = Mode::Delta {
         from: "r".into(),
@@ -474,6 +478,7 @@ fn the_record_notes_how_the_use_went() {
         reemitted: BTreeSet::new(),
         emitted: BTreeSet::new(),
         documents: None,
+        expansions: None,
     };
     assert_eq!(note(&delta, &asked), "resident: delta");
 }
@@ -747,7 +752,7 @@ fn rust_analyzers_ready_line_names_the_verified_driver_and_the_pinned_rust_analy
     let sha = "d".repeat(64);
     let pinned = "1.99.1 (58cf8f9c 2026-10-13)";
     let line = |sha: &str, version: &str| {
-        json!({"v": 1, "type": "ready", "driverSha256": sha, "rustAnalyzer": version}).to_string()
+        json!({"v": 2, "type": "ready", "driverSha256": sha, "rustAnalyzer": version, "expansions": 1}).to_string()
     };
     check_native_ready(
         &line(&sha, pinned),
@@ -769,10 +774,98 @@ fn rust_analyzers_ready_line_names_the_verified_driver_and_the_pinned_rust_analy
         error(&line(&sha, "1.98.1 (abc 2026-09-01)")),
         "resident: rust-analyzer version mismatch"
     );
+    // Protocol 2 announces sidecar format 1 (#1690 A2): a protocol-1 driver, another format or
+    // no format is refused, so a v1 driver never runs against this reader (D5).
+    for value in [
+        json!({"v": 1, "type": "ready", "driverSha256": sha, "rustAnalyzer": pinned}),
+        json!({"v": 1, "type": "ready", "driverSha256": sha, "rustAnalyzer": pinned, "expansions": 1}),
+        json!({"v": 2, "type": "ready", "driverSha256": sha, "rustAnalyzer": pinned}),
+        json!({"v": 2, "type": "ready", "driverSha256": sha, "rustAnalyzer": pinned, "expansions": 2}),
+    ] {
+        assert_eq!(error(&value.to_string()), "resident: malformed ready line");
+    }
     // scip-typescript's ready line is not rust-analyzer's.
     assert_eq!(
         error(&ready(&sha, "0.4.0")),
         "resident: malformed ready line"
+    );
+}
+
+#[test]
+fn rust_analyzers_protocol_2_names_and_echoes_its_sidecar() {
+    let step = Step {
+        changed: &[],
+        added: &[],
+        deleted: &[],
+        others: &[],
+    };
+    let request = request_in(
+        EXPANSIONS_PROTOCOL,
+        "u1",
+        "r1",
+        "file:///w",
+        &Op::Full,
+        step,
+    );
+    assert_eq!(request["v"], 2);
+    assert_eq!(request["expansions"], "out/u1.rax.json");
+    assert!(
+        request_in(1, "u1", "r1", "file:///w", &Op::Full, step)
+            .get("expansions")
+            .is_none()
+    );
+    assert_eq!(cancel_request_in(2, "u1")["v"], 2);
+    assert_eq!(rust_driver().protocol(), 2);
+    assert_eq!(pyrefly_driver().protocol(), 1);
+    assert_eq!(Driver::TypeScript.protocol(), 1);
+    let done = |value: Value| parse_reply_in(2, &value.to_string(), "u1");
+    let echo = json!({"bytes": 12, "sha256": "b".repeat(64)});
+    assert_eq!(
+        done(json!({"v":2,"id":"u1","type":"done","mode":"full","rustAnalyzer":"1.99.1","emitted":[],"expansions":echo})).unwrap(),
+        Reply::Full {
+            reason: None,
+            engine: "1.99.1".into(),
+            documents: None,
+            expansions: Some(Echo { bytes: 12, sha256: "b".repeat(64) }),
+        }
+    );
+    let Reply::Delta { expansions, .. } = done(json!({"v":2,"id":"u1","type":"done","mode":"delta","rustAnalyzer":"1.99.1","reemitted":["a.rs"],"emitted":["a.rs"],"expansions":echo})).unwrap() else {
+        panic!("a delta");
+    };
+    assert_eq!(expansions.unwrap().bytes, 12);
+    // A done reply without its echo parses, so the run refuses the use as `extension_invalid`
+    // (no echo) and falls back once.
+    let Reply::Full { expansions, .. } = done(
+        json!({"v":2,"id":"u1","type":"done","mode":"full","rustAnalyzer":"1.99.1","emitted":[]}),
+    )
+    .unwrap() else {
+        panic!("a full emission");
+    };
+    assert_eq!(expansions, None);
+    // A protocol-1 line, an echo on another reply, and an echo with another field are
+    // malformed.
+    for value in [
+        json!({"v":1,"id":"u1","type":"done","mode":"full","rustAnalyzer":"1.99.1","emitted":[],"expansions":echo}),
+        json!({"v":2,"id":"u1","type":"reload","reason":"x","expansions":echo}),
+        json!({"v":2,"id":"u1","type":"done","mode":"full","rustAnalyzer":"1.99.1","emitted":[],"expansions":{"bytes":1,"sha256":"b","extra":1}}),
+    ] {
+        assert_eq!(
+            done(value).unwrap_err().to_string(),
+            "resident: malformed reply"
+        );
+    }
+    assert_eq!(
+        done(json!({"v":2,"id":"u1","type":"reload","reason":"build input"})).unwrap(),
+        Reply::Reload {
+            reason: "build input".into()
+        }
+    );
+    // Protocol 1 never carries an echo.
+    assert_eq!(
+        parse_reply(&json!({"v":1,"id":"u1","type":"done","mode":"full","pyrefly":"1","emitted":[],"expansions":echo}).to_string(), "u1")
+            .unwrap_err()
+            .to_string(),
+        "resident: malformed reply"
     );
 }
 
@@ -787,6 +880,7 @@ fn rust_analyzers_replies_carry_its_version_the_echoed_hashes_and_a_cancel() {
             reemitted: BTreeSet::from(["src/lib.rs".to_owned()]),
             emitted: BTreeSet::from(["src/lib.rs".to_owned()]),
             documents: Some(vec![("src/lib.rs".into(), "a".repeat(64))]),
+            expansions: None,
         }
     );
     assert_eq!(
@@ -808,7 +902,7 @@ fn rust_analyzers_replies_carry_its_version_the_echoed_hashes_and_a_cancel() {
     // A reply without the field has no echo, which `check_documents` refuses.
     assert_eq!(
         done(json!({"v":1,"id":"u1","type":"done","mode":"full","rustAnalyzer":"1.99.1","emitted":[]})).unwrap(),
-        Reply::Full { reason: None, engine: "1.99.1".into(), documents: None }
+        Reply::Full { reason: None, engine: "1.99.1".into(), documents: None, expansions: None }
     );
     assert_eq!(
         done(json!({"v":1,"id":"u1","type":"done","mode":"full","rustAnalyzer":"1.99.1","emitted":[],"documents":[{"path":"a.rs"}]}))
@@ -976,7 +1070,7 @@ fn rust_analyzers_ready_check_uses_the_host_targets_pinned_version() {
     assert_eq!(pin.version, host, "the pin is the host target's");
     let sha = "d".repeat(64);
     let line = |version: &str| {
-        json!({"v": 1, "type": "ready", "driverSha256": sha, "rustAnalyzer": version}).to_string()
+        json!({"v": 2, "type": "ready", "driverSha256": sha, "rustAnalyzer": version, "expansions": 1}).to_string()
     };
     for target in &pin.target_pins {
         let accepted = check_native_ready(
@@ -1062,6 +1156,7 @@ fn pyreflys_replies_carry_its_version_and_echoed_hashes() {
             reemitted: BTreeSet::from(["pkg/a.py".to_owned(), "pkg/b.py".to_owned()]),
             emitted: BTreeSet::from(["pkg/a.py".to_owned()]),
             documents: Some(vec![("pkg/a.py".into(), "a".repeat(64))]),
+            expansions: None,
         }
     );
     let reload =
@@ -1404,4 +1499,43 @@ fn a_full_checkouts_driver_hashes_cover_every_driver_file() {
         ]),
         crate::producer_pin::JAVA_DRIVER_SHA256
     );
+}
+
+/// A driver that writes expansion sidecars deltas only on a base that has one: its inherited
+/// documents take the base's stored entries (#1690 B3).
+#[test]
+fn a_base_without_expansions_cannot_serve_a_sidecar_delta() {
+    let mut ours = ours();
+    ours.expansions = true;
+    let mut base = base(&ours);
+    assert_eq!(
+        decide(&facts(&ours, Some(&base))),
+        Mode::Full("base has no expansions")
+    );
+    base.descriptor.extensions = Some(vec![crate::batch_descriptor::ExtensionEntry {
+        artifact_ordinal: 0,
+        kind: crate::expansions::KIND.into(),
+        version: crate::expansions::FORMAT,
+        relative_path: "snapshot/index.rax.json".into(),
+        byte_length: 1,
+        sha256: "c".repeat(64),
+    }]);
+    assert!(matches!(
+        decide(&facts(&ours, Some(&base))),
+        Mode::Delta { .. }
+    ));
+}
+
+/// A protocol-2 use whose `done` reply has no echo is refused as `extension_invalid` (no echo),
+/// not as a malformed reply, so the run's once-only fallback records why (#1690 B2).
+#[test]
+fn a_missing_echo_is_an_invalid_extension() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut budget = crate::expansions::Budget::of(&crate::semantic_batch::BatchLimits::PRODUCTION);
+    let before = budget;
+    let error = check_expansions(dir.path(), "u1", None, b"", None, &mut budget)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, format!("{EXTENSION_INVALID}: no echo"));
+    assert_eq!(budget, before);
 }

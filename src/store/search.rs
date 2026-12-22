@@ -130,16 +130,16 @@ pub(super) fn write_cards(
         immutable.insert(
             db,
             "INSERT INTO native_version_search_cards VALUES(?1,?2,?3,?4,?5,?6)",
-            params![
-                vid,
-                stored_sid(&captured.syntax_id)?,
-                card.text,
-                card.hash,
-                json(&StoredFacts {
+            &[
+                &vid,
+                &stored_sid(&captured.syntax_id)?,
+                &card.text,
+                &card.hash,
+                &json(&StoredFacts {
                     facts: captured.facts.clone(),
-                    ancestors: captured.ancestors.clone()
+                    ancestors: captured.ancestors.clone(),
                 })?,
-                terms
+                &terms,
             ],
         )?;
     }

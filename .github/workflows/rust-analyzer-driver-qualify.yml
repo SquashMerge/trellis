@@ -4,7 +4,7 @@ name: rust-analyzer driver qualification
 # rust-analyzer fixtures, the other `scip-rust-analyzer*` fixtures, the Rust producer fixture and
 # the Trellis checkout at the driver's tag, under the pinned toolchain and its rust-analyzer.
 # The corpora are those of the aarch64-apple-darwin qualification
-# (tools/resident-ra/qualification-ra-driver-e47e1971f1b3.json).
+# (tools/resident-ra/qualification-ra-driver-fbfc9b88f77b.json).
 #
 # On the Trellis checkout each `build.rs` input restarts the driver once, so one run took over
 # 5 h on the reference Mac, and a hosted job has 6 h. `harness.py --shard K/N` splits the run
