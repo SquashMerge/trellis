@@ -178,7 +178,8 @@ paths = [
   # timer (S4, #1003). Ranking, the embedder and model ownership stay in the query layer.
   "src/search_vocab.rs",
   # The capture records storage persists and compares, the root, nested-config and
-  # source-extension input tables and the per-source read counters (S4b, #1003).
+  # source-extension input tables, the rules file's path (#1830) and the per-source read
+  # counters (S4b, #1003).
   # Admission, the walk and `Capture` stay in capture.rs.
   "src/capture_records.rs",
   # The batch descriptor and page grammar: the serde types, the format version, the checks
@@ -218,7 +219,8 @@ paths = [
   "src/architecture_identity.rs",
   # The producer selection and call-binding core (S12, #997): the per-language default
   # producers and their notes (#483), the snapshot facts and the `GraphSource` trait the
-  # call graph reads through, and `call_disposition`, the binding selection (#466). Pure
+  # call graph reads through, the graph's direction (#1830), and `call_disposition`, the
+  # binding selection (#466). Pure
   # functions over shared records, no I/O. The query engine (re-exported at its old paths
   # in graph_query.rs) and storage's semantic reads (store/semantic_display.rs) share it.
   "src/call_selection.rs",
@@ -250,7 +252,8 @@ paths = [
   # through it, and rust-analyzer's run (indexing, src/producer/nested.rs) plans its nested
   # roots with the same proof (#1636). It keeps the path reasons and `normalize` it shares
   # with the Rust path reach sites. With it, the request-local work accounting it charges
-  # (`Work`, `owner_step` and the snapshot-scaled limits); their test-support overrides are test.
+  # (`Work`, `owner_step` and the snapshot-scaled limits) and the reference site limit storage's
+  # reads share (#1830); their test-support overrides are test.
   "src/references/cargo_workspace.rs", "src/references/work.rs",
   # The exact JSON integer decoding (#1668): the MCP wire admits RPC IDs and integer arguments
   # with it, and the Architecture reads (query) parse their integer arguments the same way.

@@ -64,7 +64,7 @@ pub(crate) use patch::{
 pub(crate) use rules_for::{EXPLORE_LIMITATIONS, PathFacts, rules_for};
 pub use rules_for::{RULES_FOR_PATHS, valid_path as valid_rules_for_path};
 
-pub const RULES_PATH: &str = ".trellis/rules.toml";
+pub use crate::capture_records::RULES_PATH;
 /// The reserved rule of a Cargo dependency declaration of a denied package (#1269).
 pub(crate) const DECLARATIONS: &str = "$declarations";
 pub(crate) const CONFIG_BYTES: usize = 2 * 1024 * 1024;

@@ -4,6 +4,8 @@ use anyhow::{Result, ensure};
 
 pub(crate) const REFERENCE_CEILING: usize = 100_000_000;
 pub(crate) const RULES_CEILING: usize = 50_000_000;
+/// The most reference sites one read may hold.
+pub(super) const SITES: usize = 250_000;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Work {
@@ -64,6 +66,50 @@ thread_local! {
         const { std::cell::Cell::new(REFERENCE_CEILING) };
 }
 
+#[cfg(feature = "test-support")]
+thread_local! {
+    static TEST_SITE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(SITES) };
+}
+
+/// Restore the applying thread's previous site budget, including on unwinding.
+#[cfg(feature = "test-support")]
+#[must_use]
+pub struct SiteLimitGuardForTests {
+    previous: usize,
+    thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "test-support")]
+impl SiteLimitGuardForTests {
+    pub fn set(&mut self, limit: usize) {
+        TEST_SITE_LIMIT.set(limit);
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for SiteLimitGuardForTests {
+    fn drop(&mut self) {
+        TEST_SITE_LIMIT.set(self.previous);
+    }
+}
+
+/// Lower this thread's site budget until the guard drops. To cross a build-worker
+/// boundary, capture and apply [`ReferenceWorkLimitForTests`], which carries both budgets.
+#[cfg(feature = "test-support")]
+pub fn set_site_limit_for_tests(limit: usize) -> SiteLimitGuardForTests {
+    SiteLimitGuardForTests {
+        previous: TEST_SITE_LIMIT.replace(limit),
+        thread: std::marker::PhantomData,
+    }
+}
+
+pub(crate) fn site_limit() -> usize {
+    #[cfg(feature = "test-support")]
+    return TEST_SITE_LIMIT.get();
+    #[cfg(not(feature = "test-support"))]
+    SITES
+}
+
 /// Captured build budgets (reference work and sites). Capture on the requester thread,
 /// carry them in the build context, and call `apply` on the worker around full computation
 /// or each prepare/finish stage.
@@ -82,14 +128,14 @@ impl ReferenceWorkLimitForTests {
     pub fn capture() -> Self {
         Self {
             work: TEST_REFERENCE_LIMIT.get(),
-            sites: super::site_limit(),
+            sites: site_limit(),
         }
     }
 
     pub fn apply(self) -> ReferenceWorkLimitGuardForTests {
         ReferenceWorkLimitGuardForTests {
             previous: TEST_REFERENCE_LIMIT.replace(self.work),
-            _sites: super::set_site_limit_for_tests(self.sites),
+            _sites: set_site_limit_for_tests(self.sites),
             thread: std::marker::PhantomData,
         }
     }
@@ -101,7 +147,7 @@ impl ReferenceWorkLimitForTests {
 #[must_use]
 pub struct ReferenceWorkLimitGuardForTests {
     previous: usize,
-    _sites: super::SiteLimitGuardForTests,
+    _sites: SiteLimitGuardForTests,
     thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -125,7 +171,7 @@ impl Drop for ReferenceWorkLimitGuardForTests {
 pub fn set_reference_work_limit_for_tests(limit: usize) -> ReferenceWorkLimitGuardForTests {
     ReferenceWorkLimitForTests {
         work: limit,
-        sites: super::site_limit(),
+        sites: site_limit(),
     }
     .apply()
 }

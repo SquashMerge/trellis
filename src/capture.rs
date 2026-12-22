@@ -258,7 +258,7 @@ fn unsupported_input(path: &Path) -> anyhow::Error {
 /// Rules contents are read by rules queries, not fingerprinted as a native build input.
 /// Still refuse an unsupported rules entry during capture, without reading through it.
 fn check_rules_input_type(root: &Path) -> Result<()> {
-    let path = root.join(crate::rules::RULES_PATH);
+    let path = root.join(crate::capture_records::RULES_PATH);
     let parent = path.parent().context("missing rules directory")?;
     if let Some(item) = metadata(parent)? {
         if item.kind != 1 {
@@ -1736,7 +1736,7 @@ mod tests {
         let mut options = IndexOptions::new(root.clone());
         let cancel = CancelFlag::default();
         fs::create_dir(root.join(".trellis")).unwrap();
-        for relative in [crate::rules::RULES_PATH, "package.json"] {
+        for relative in [crate::capture_records::RULES_PATH, "package.json"] {
             let path = root.join(relative);
             std::os::unix::fs::symlink(&target, &path).unwrap();
             let link = path.clone();
