@@ -745,7 +745,7 @@ pub(super) fn join_generated_use<S: JoinStore, I: DocumentJoinState>(
     let fact = <semantic::GeneratedUse as serde::Deserialize>::deserialize(raw)
         .context("staged generated use")?;
     let trigger = fact.expansion.trigger;
-    let reference = store.join_reserved(
+    let anchor = store.anchor_reserved(
         doc,
         trigger.range.clone(),
         semantic::JoinKind::Reference,
@@ -755,8 +755,8 @@ pub(super) fn join_generated_use<S: JoinStore, I: DocumentJoinState>(
         staged::sizes::sum(&[
             std::mem::size_of::<ProducerUse>() as u64,
             2 * staged::sizes::document(doc)?,
-            reference.anchor.revision_id.len() as u64,
-            reference.anchor.content_hash.len() as u64,
+            anchor.revision_id.len() as u64,
+            anchor.content_hash.len() as u64,
             2 * claim.captured_proof_id.len() as u64,
             claim.fact_digest.len() as u64,
             64,
@@ -766,16 +766,17 @@ pub(super) fn join_generated_use<S: JoinStore, I: DocumentJoinState>(
     })?;
     let skip = |reason| {
         Ok(Some(ProducerUse::Skip {
-            anchor: reference.anchor.clone(),
+            anchor: anchor.clone(),
             raw: claim.captured_proof_id.clone(),
             reason,
             gap_kind: None,
         }))
     };
-    if store.reference_gap(&reference.anchor)? == ReferenceGap::None {
+    if store.reference_gap(&anchor)? == ReferenceGap::None {
         return Ok(None);
     }
-    let [gap] = &store.gaps_containing(doc, semantic::JoinKind::Reference, &trigger.range)?[..]
+    let Some(gap) =
+        store.only_gap_containing(doc, semantic::JoinKind::Reference, &trigger.range)?
     else {
         return skip(ReferenceSkip::CrossesReferenceGap);
     };
@@ -800,28 +801,22 @@ pub(super) fn join_generated_use<S: JoinStore, I: DocumentJoinState>(
             store.reference_owner(doc, &trigger.range, operation)?
         }
         (_, None) => None,
-        (_, Some(name)) => {
-            let item = store.join_reserved(
-                doc,
-                name.clone(),
-                semantic::JoinKind::DeclarationName,
-                operation,
-            )?;
-            (item.status == semantic::JoinStatus::Exact)
-                .then(|| item.candidate_ids.into_iter().next())
-                .flatten()
-        }
+        (_, Some(name)) => store.exact_candidate(
+            doc,
+            name.clone(),
+            semantic::JoinKind::DeclarationName,
+            operation,
+        )?,
     };
     let call = fact.call
         && store
-            .gaps_containing(doc, semantic::JoinKind::Callee, &trigger.range)?
-            .len()
-            == 1;
+            .only_gap_containing(doc, semantic::JoinKind::Callee, &trigger.range)?
+            .is_some();
     Ok(Some(ProducerUse::Reference(semantic::ProducerReference {
         document: doc.clone(),
-        revision_id: reference.anchor.revision_id.clone(),
-        content_hash: reference.anchor.content_hash.clone(),
-        range: gap.clone(),
+        revision_id: anchor.revision_id.clone(),
+        content_hash: anchor.content_hash.clone(),
+        range: gap,
         target_document: target,
         target_syntax_id: syntax_id,
         owner_syntax_id: owner,
@@ -829,7 +824,7 @@ pub(super) fn join_generated_use<S: JoinStore, I: DocumentJoinState>(
         roles: vec![semantic::Role::Read],
         provenance_id: super::rejoin_provenance_id(
             &claim.captured_proof_id,
-            &reference.anchor.revision_id,
+            &anchor.revision_id,
             semantic::EvidenceKind::SemanticReference,
         ),
         derived_from: semantic::DerivedFrom {

@@ -2251,6 +2251,10 @@ fn an_unadmitted_generated_use_only_blocks_its_region() {
     }
     let (proofs, proved, _) = run(&at_12(helper, 0), &two, false);
     assert_eq!((proofs, proved), (1, false), "ambiguous target");
+    // The second definition's range is empty, so the document is admitted without claims.
+    let empty = [(1, "helper"), (2, "")];
+    let (proofs, proved, _) = run(&at_12(helper, 0), &empty, false);
+    assert_eq!((proofs, proved), (0, false), "a capped document");
     let (proofs, _, _) = run(&at_12(helper, 0), &one, true);
     assert_eq!(proofs, 1, "a trigger crossing two gaps");
     let outer = Driven {

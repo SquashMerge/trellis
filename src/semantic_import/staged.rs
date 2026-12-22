@@ -1284,12 +1284,12 @@ impl JoinFacts for StagedSide<'_> {
         super::measured::reference_gap(self.revision_id(), &group.document, family, gaps, anchor)
     }
 
-    fn gaps_containing(
+    fn only_gap_containing(
         &self,
         document: &native::DocumentKey,
         kind: semantic::JoinKind,
         range: &native::Range,
-    ) -> Result<Vec<native::Range>> {
+    ) -> Result<Option<native::Range>> {
         let group = self.require_group(document)?;
         let index = match kind {
             semantic::JoinKind::Reference => &group.reference_gaps,
@@ -1298,11 +1298,55 @@ impl JoinFacts for StagedSide<'_> {
         };
         let family = group.support.get(&kind);
         if !family.is_some_and(|family| family.available) {
-            return Ok(Vec::new());
+            return Ok(None);
         }
-        let gaps = self.gap_index(index, family)?.containing(range);
-        self.charge_reference_work(gaps.len())?;
-        Ok(gaps)
+        Ok(self.gap_index(index, family)?.only_containing(range))
+    }
+
+    fn anchor_reserved(
+        &self,
+        document: &native::DocumentKey,
+        range: native::Range,
+        kind: semantic::JoinKind,
+        operation: &mut Reservation,
+    ) -> Result<semantic::MeasuredAnchor> {
+        let group = self.require_group(document)?;
+        anyhow::ensure!(
+            group
+                .text
+                .get(range.start..range.end)
+                .is_some_and(|text| !text.is_empty()),
+            "invalid UTF-8 scalar anchor"
+        );
+        operation.grow(sizes::sum(&[
+            std::mem::size_of::<semantic::MeasuredAnchor>() as u64,
+            sizes::document(&group.document.key)?,
+            self.header.revision.id.len() as u64,
+            group.document.content_hash.len() as u64,
+        ])?)?;
+        Ok(semantic::MeasuredAnchor {
+            document: group.document.key.clone(),
+            revision_id: self.header.revision.id.clone(),
+            content_hash: group.document.content_hash.clone(),
+            range,
+            kind,
+        })
+    }
+
+    fn exact_candidate(
+        &self,
+        document: &native::DocumentKey,
+        range: native::Range,
+        kind: semantic::JoinKind,
+        operation: &mut Reservation,
+    ) -> Result<Option<String>> {
+        let group = self.require_group(document)?;
+        let ids = group.candidates.get(&(range.start, range.end, kind));
+        let Some(id) = ids.filter(|ids| ids.len() == 1).and_then(BTreeSet::first) else {
+            return Ok(None);
+        };
+        operation.grow(sizes::text(id))?;
+        Ok(Some(id.clone()))
     }
 
     fn measures_calls(&self, document: &native::DocumentKey) -> Result<bool> {

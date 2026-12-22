@@ -10,8 +10,8 @@
 the same order, pages and counts as the others.
 
 - **Which rows they are.** `expansion.origin` is `definitionBody` when the name is written in a
-  `macro_rules!` or `macro` definition, and `generated` when it is written nowhere, such as in
-  a derive's output.
+  `macro_rules!` or `macro` definition. `generated` means the call isn't written at this place:
+  a procedural macro or derive wrote it, or `include!` brought it in.
 - **Where they point.** `range`, `lines` and `line` are the macro invocation's, attribute's or
   derive's recorded gap, not a name. `calleeText` is null, because the callee is not written
   there.
@@ -21,3 +21,4 @@ the same order, pages and counts as the others.
 - **Proofs.** `provenance` names the `generatedUse` record of such a row.
 - **Gap candidates.** Such a row never sets a candidate's `producerCall`, which needs the
   candidate to be exactly the callee.
+- **Catalog.** `toolVersion` is **78**.

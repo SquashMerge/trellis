@@ -36,6 +36,9 @@ lists these as `generated` records.
 - **One row.** Rows are still one per document version, range and target. A generated use and
   another proof of the same row follow the existing order: a call first, then the origin, then
   the smallest fact digest and captured proof ID.
+- **An included file.** A call in a file brought in by `include!` can be listed twice: as a
+  native call in that file, and as a producer call at the `include!`. The producer call is
+  counted in `producerCalls`, never as a native call site.
 
 ## Skips
 
@@ -55,3 +58,10 @@ generated member is `MissingReferenceTarget` until generated members are admitte
 Everything [Producer calls](1690-producer-calls.md) says about completeness, native records and
 the one build the driver analysed holds for generated uses too. `producerCalls` counts the
 generated calls.
+
+## The index
+
+The database schema is **63**, and older indexes are rebuilt, not migrated. The tables keep
+their form, but a stored producer use can now be derived from a `generatedUse` claim, which a
+schema-61 reader rejects as corrupt. A schema-61 index has no generated uses, and would show
+none until its next catch-up.

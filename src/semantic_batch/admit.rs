@@ -274,42 +274,74 @@ fn expansion(
 
 /// The packages whose declarations the checkout can hold: its Cargo packages, and any package
 /// the artifact defines a symbol of. Names only: a version proves nothing here.
-struct CheckoutPackages {
-    names: std::collections::BTreeSet<String>,
+struct CheckoutPackages<'a> {
+    cargo: &'a std::collections::BTreeSet<String>,
+    defined: std::collections::BTreeSet<String>,
     /// Whether each symbol asked about can name a declaration here: many uses share a few.
-    known: std::collections::HashMap<String, bool>,
+    known: std::collections::HashMap<&'a str, bool>,
+    /// The live bytes reserved for the two sets above.
+    held: u64,
 }
 
-impl CheckoutPackages {
+impl<'a> CheckoutPackages<'a> {
     fn new(
         conn: &Connection,
         artifact: u32,
-        cargo_targets: &scip_raw::CargoTargets,
+        cargo_targets: &'a scip_raw::CargoTargets,
+        budget: &mut crate::expansions::Budget,
     ) -> Result<Self> {
-        let mut names = cargo_targets.packages().clone();
+        let mut packages = Self {
+            cargo: cargo_targets.packages(),
+            defined: std::collections::BTreeSet::new(),
+            known: std::collections::HashMap::new(),
+            held: 0,
+        };
         let mut statement = conn.prepare_cached(
             "SELECT DISTINCT symbol FROM claims WHERE artifact=?1 AND presence=?2 AND symbol IS NOT NULL",
         )?;
         let mut rows =
             statement.query(params![artifact, crate::store::staging::PRESENCE_DECLARED])?;
         while let Some(row) = rows.next()? {
-            names.extend(symbol_package(row.get_ref(0)?.as_str()?));
+            if let Some(name) = symbol_package(row.get_ref(0)?.as_str()?)
+                && !packages.defined.contains(&name)
+            {
+                packages.reserve(name.len(), budget)?;
+                packages.defined.insert(name);
+            }
         }
-        Ok(Self {
-            names,
-            known: std::collections::HashMap::new(),
-        })
+        Ok(packages)
+    }
+
+    /// Reserves one entry of either set, `text` bytes long, before it is kept.
+    fn reserve(
+        &mut self,
+        text: usize,
+        budget: &mut crate::expansions::Budget,
+    ) -> std::result::Result<(), ScipCaptureError> {
+        // An entry is at most a `String`; a set or map can hold twice its entries' room.
+        let bytes = (2 * std::mem::size_of::<(String, bool)>() + text) as u64;
+        budget
+            .reserve(bytes)
+            .map_err(|_| ScipCaptureError::LimitExceeded("extension memory".into()))?;
+        self.held += bytes;
+        Ok(())
     }
 
     /// Whether `symbol` may name a declaration of the checkout. One whose package cannot be
     /// read may.
-    fn holds(&mut self, symbol: &str) -> bool {
+    fn holds(
+        &mut self,
+        symbol: &'a str,
+        budget: &mut crate::expansions::Budget,
+    ) -> std::result::Result<bool, ScipCaptureError> {
         if let Some(known) = self.known.get(symbol) {
-            return *known;
+            return Ok(*known);
         }
-        let holds = symbol_package(symbol).is_none_or(|name| self.names.contains(&name));
-        self.known.insert(symbol.to_owned(), holds);
-        holds
+        let holds = symbol_package(symbol)
+            .is_none_or(|name| self.cargo.contains(&name) || self.defined.contains(&name));
+        self.reserve(0, budget)?;
+        self.known.insert(symbol, holds);
+        Ok(holds)
     }
 }
 
@@ -323,17 +355,45 @@ fn symbol_package(symbol: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// The generated uses of one document to stage (#1690 C3): each record whose symbol may name a
-/// declaration of the checkout, and one fact without a symbol for each trigger that leaves a
-/// use unaccounted, because a name in it resolved to nothing in the source or because it is
-/// inside another trigger.
-fn generated_uses(
-    entry: &crate::expansions::Entry,
+/// Whether each of `spans`, one document's triggers in their validated order (by start, then
+/// end), is inside another. `inspect` runs once per trigger.
+fn nested_triggers(
     spans: &[crate::expansions::TriggerSpans],
-    packages: &mut CheckoutPackages,
-) -> Vec<crate::semantic_records::GeneratedUse> {
+    mut inspect: impl FnMut() -> std::result::Result<(), ScipCaptureError>,
+) -> std::result::Result<Vec<bool>, ScipCaptureError> {
+    let mut nested = Vec::with_capacity(spans.len());
+    // The greatest end so far: an earlier trigger that ends no sooner holds this one, as does
+    // the next one when it starts where this one does.
+    let mut reached = None;
+    for (at, trigger) in spans.iter().enumerate() {
+        inspect()?;
+        let range = &trigger.range;
+        let next = spans.get(at + 1);
+        nested.push(
+            reached.is_some_and(|end| range.end <= end)
+                || next.is_some_and(|next| next.range.start == range.start),
+        );
+        reached = reached.max(Some(range.end));
+    }
+    Ok(nested)
+}
+
+/// The generated uses of one document to stage (#1690 C3), one at a time: each record whose
+/// symbol may name a declaration of the checkout, then one fact without a symbol for each
+/// trigger that leaves a use unaccounted, because a name in it resolved to nothing in the
+/// source or because it is inside another trigger.
+fn generated_uses<'a, 's: 'a>(
+    entry: &'s crate::expansions::Entry,
+    spans: &'a [crate::expansions::TriggerSpans],
+    packages: &'a mut CheckoutPackages<'s>,
+    budget: &mut crate::expansions::Budget,
+    cancel: &CancelFlag,
+) -> std::result::Result<
+    impl Iterator<Item = crate::semantic_records::GeneratedUse> + use<'a, 's>,
+    ScipCaptureError,
+> {
     use crate::expansions::Origin;
-    let fact = |at: usize, symbol: Option<String>, call: bool, origin: Origin| {
+    let fact = move |at: usize, symbol: Option<String>, call: bool, origin: Origin| {
         crate::semantic_records::GeneratedUse {
             symbol,
             call,
@@ -341,41 +401,38 @@ fn generated_uses(
             annotated: spans[at].annotated.clone(),
         }
     };
-    let mut unlocated: std::collections::BTreeSet<usize> = entry
+    let nested = nested_triggers(spans, || check_cancel(cancel))?;
+    let mut unlocated: Vec<bool> = entry
         .triggers
         .iter()
-        .enumerate()
-        .filter_map(|(at, trigger)| (trigger.unresolved_local != 0).then_some(at))
+        .map(|trigger| trigger.unresolved_local != 0)
         .collect();
-    let mut nested = BTreeMap::new();
-    let mut facts = Vec::new();
     for record in &entry.generated {
-        if !packages.holds(&record.symbol) {
-            continue;
-        }
+        check_cancel(cancel)?;
         let at = record.trigger as usize;
-        let inner = &spans[at].range;
-        if *nested.entry(at).or_insert_with(|| {
-            spans.iter().enumerate().any(|(other, outer)| {
-                other != at && outer.range.start <= inner.start && inner.end <= outer.range.end
-            })
-        }) {
-            unlocated.insert(at);
-        } else {
-            facts.push(fact(
-                at,
+        if packages.holds(&record.symbol, budget)? && nested[at] {
+            unlocated[at] = true;
+        }
+    }
+    let known = &packages.known;
+    let located = entry
+        .generated
+        .iter()
+        .filter(move |record| !nested[record.trigger as usize] && known[record.symbol.as_str()])
+        .map(move |record| {
+            fact(
+                record.trigger as usize,
                 Some(record.symbol.clone()),
                 record.call,
                 record.origin,
-            ));
-        }
-    }
-    facts.extend(
-        unlocated
-            .into_iter()
-            .map(|at| fact(at, None, false, Origin::Generated)),
-    );
-    facts
+            )
+        });
+    let unlocated = unlocated
+        .into_iter()
+        .enumerate()
+        .filter(|(_, unlocated)| *unlocated)
+        .map(move |(at, _)| fact(at, None, false, Origin::Generated));
+    Ok(located.chain(unlocated))
 }
 
 impl Passes<'_> {
@@ -724,6 +781,7 @@ impl Passes<'_> {
                     conn,
                     &mut documents,
                     cargo_targets,
+                    &mut budget,
                 )?;
                 // The decoded sidecar is dropped here: its live memory is returned, while its
                 // bytes and records stay charged to the batch.
@@ -755,6 +813,7 @@ impl Passes<'_> {
         conn: &Connection,
         documents: &mut StagedTexts<'_, '_, '_>,
         cargo_targets: &scip_raw::CargoTargets,
+        budget: &mut crate::expansions::Budget,
     ) -> Result<()> {
         use crate::expansions::Documents as _;
         use protobuf::Message as _;
@@ -765,26 +824,39 @@ impl Passes<'_> {
         };
         let wires = crate::expansions::artifact_documents(scip)?;
         let mut sink = StageClaimSink::new(conn, &self.budget, side.ordinal);
-        let mut packages = CheckoutPackages::new(conn, side.ordinal, cargo_targets)?;
+        let mut packages = CheckoutPackages::new(conn, side.ordinal, cargo_targets, budget)?;
         for ((path, wire), entry) in wires.iter().zip(&sidecar.documents) {
-            if entry.uses.is_empty()
-                && entry.generated.is_empty()
-                && entry
+            let generates = !entry.generated.is_empty()
+                || entry
                     .triggers
                     .iter()
-                    .all(|trigger| trigger.unresolved_local == 0)
-            {
+                    .any(|trigger| trigger.unresolved_local != 0);
+            if entry.uses.is_empty() && !generates {
                 continue;
             }
             let Some(assigned) = documents.assigned(path)? else {
                 continue;
             };
             check_cancel(self.cancel)?;
+            let generates = generates
+                && conn
+                    .prepare_cached("SELECT capped<>0 FROM documents WHERE source_ord=?1")?
+                    .query_row([assigned.ord], |row| row.get(0))
+                    .optional()?
+                    == Some(false);
+            if entry.uses.is_empty() && !generates {
+                continue;
+            }
             let text = documents.text(path)?;
             let spans = crate::expansions::trigger_spans(entry, &text, documents.encoding)
                 .map_err(|failure| ScipCaptureError::InvalidArtifact(failure.to_string()))?;
-            let document = scip::types::Document::parse_from_bytes(wire)
-                .map_err(|_| admission("paired document"))?;
+            // Only a use names an occurrence; a generated use needs none decoded.
+            let document = if entry.uses.is_empty() {
+                scip_raw::document_header(wire)?
+            } else {
+                scip::types::Document::parse_from_bytes(wire)
+                    .map_err(|_| admission("paired document"))?
+            };
             let mut chosen = BTreeMap::new();
             for annotation in &entry.uses {
                 let trigger = annotation.trigger as usize;
@@ -817,26 +889,25 @@ impl Passes<'_> {
                     }
                 }
             }
-            sink.stage_extensions(assigned.ord, chosen.into_values().map(|(_, claim)| claim))?;
-            let capped: Option<bool> = conn
-                .prepare_cached("SELECT capped<>0 FROM documents WHERE source_ord=?1")?
-                .query_row([assigned.ord], |row| row.get(0))
-                .optional()?;
-            if capped != Some(false) {
+            sink.stage_extensions(
+                assigned.ord,
+                chosen.into_values().map(|(_, claim)| Ok(claim)),
+            )?;
+            if !generates {
                 continue;
             }
-            let mut generated = Vec::new();
-            for fact in generated_uses(entry, &spans, &mut packages) {
-                generated.push(scip_raw::generated_use_claim(
-                    &artifact,
-                    &document,
-                    &assigned.language,
-                    &fact,
-                    binding,
-                )?);
-            }
-            sink.stage_extensions(assigned.ord, generated)?;
+            let facts = generated_uses(entry, &spans, &mut packages, budget, self.cancel)?;
+            let claims = facts.map(|fact| {
+                check_cancel(self.cancel)?;
+                let language = &assigned.language;
+                scip_raw::generated_use_claim(&artifact, &document, language, &fact, binding)
+            });
+            sink.stage_extensions(assigned.ord, claims)?;
         }
+        budget.release(crate::expansions::Budget {
+            memory: packages.held,
+            ..Default::default()
+        });
         Ok(())
     }
 
@@ -1378,6 +1449,61 @@ pub fn stage_batch(
         producer,
         captured,
     ))
+}
+
+#[cfg(test)]
+mod generated_use_tests {
+    use super::*;
+    use crate::{expansions::TriggerSpans, native_records::Range};
+
+    fn triggers(ranges: impl IntoIterator<Item = (usize, usize)>) -> Vec<TriggerSpans> {
+        let mut ranges: Vec<_> = ranges.into_iter().collect();
+        ranges.sort_unstable();
+        ranges
+            .into_iter()
+            .map(|(start, end)| TriggerSpans {
+                range: Range { start, end },
+                annotated: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nested_triggers_agree_with_a_pairwise_scan() {
+        let mut state = 7_u64;
+        let mut next = |bound: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) % bound) as usize
+        };
+        for count in 0..200 {
+            let spans = triggers((0..count % 12).map(|_| {
+                let start = next(12);
+                (start, start + 1 + next(6))
+            }));
+            let holds = |outer: &TriggerSpans, inner: &TriggerSpans| {
+                outer.range.start <= inner.range.start && inner.range.end <= outer.range.end
+            };
+            let expected: Vec<bool> = (0..spans.len())
+                .map(|at| (0..spans.len()).any(|o| o != at && holds(&spans[o], &spans[at])))
+                .collect();
+            assert_eq!(nested_triggers(&spans, || Ok(())).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn many_sibling_triggers_are_each_inspected_once() {
+        const SIBLINGS: usize = crate::expansions::MAX_TRIGGERS;
+        let spans = triggers((0..SIBLINGS).map(|at| (10 * at, 10 * at + 9)));
+        let mut inspected = 0;
+        let nested = nested_triggers(&spans, || {
+            inspected += 1;
+            Ok(())
+        });
+        assert_eq!(nested.unwrap(), vec![false; SIBLINGS]);
+        assert_eq!(inspected, SIBLINGS);
+    }
 }
 
 #[cfg(test)]
