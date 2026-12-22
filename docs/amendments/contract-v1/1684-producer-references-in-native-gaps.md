@@ -31,6 +31,8 @@ come from that one claim.
 
 *Amended by [#1690: a use inside a `callee` gap may be a producer call, and its extension orders the proofs](1690-producer-calls.md#producer-calls).*
 
+*Amended by [#1690: a use an expansion generates is admitted by its trigger's gap](1690-generated-uses.md#generated-uses).*
+
 The optional owner is the unique innermost measured declaration containing the whole
 span. Discard strict containing ancestors; equal or incomparable innermost candidates
 leave the owner absent. An ineligible innermost owner does not promote an outer one.

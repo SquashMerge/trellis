@@ -661,6 +661,8 @@ pub struct Store {
     reconciled_writer: Arc<Mutex<Option<uuid::Uuid>>>,
     retention_clock: Arc<Mutex<RetentionClock>>,
     pub(crate) metrics_memo: Arc<Mutex<crate::metrics_records::MetricsMemo>>,
+    /// #1820: what the completeness probes derived from whole Rust documents.
+    pub(crate) probe_memo: Arc<Mutex<unmeasured::facts::Memo>>,
     /// Set only on an `EvidenceResponse`'s own Store, which is used only with
     /// that response's read snapshot: the pin it admitted and that revision's
     /// header values. A later read of the same pin in the response shares
@@ -1101,11 +1103,11 @@ SELECT (SELECT length(content_hash)+20 FROM class_projections WHERE cid=x.cid)+(
 UNION ALL
 SELECT (SELECT length(content_hash)+20 FROM class_projections WHERE cid=x.cid)+COALESCE(length(CAST(x.id AS BLOB)),0)+39+(CASE WHEN x.target IS NULL THEN 0 ELSE 39 END)+COALESCE(length(CAST(x.payload AS BLOB)),0) AS row_bytes,1 AS class,0 AS read_a FROM class_relations x WHERE x.cid=?2
 )"#;
-const DATABASE_SCHEMA_VERSION: u32 = 61;
+const DATABASE_SCHEMA_VERSION: u32 = 63;
 const EXTRACTOR_VERSION: &str = "native-v6-delta-v1";
 const EVIDENCE_FORMAT: &str = "terminal-native-graph-v1";
-const CACHE_SCHEMA_V61: &str = r#"
-CREATE TABLE index_metadata(singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL CHECK(schema_version=61), extractor_version TEXT NOT NULL CHECK(extractor_version='native-v6-delta-v1'), root_spelling TEXT NOT NULL, root_device TEXT NOT NULL, root_inode TEXT NOT NULL, index_generation TEXT NOT NULL, index_revision INTEGER NOT NULL CHECK(index_revision BETWEEN 0 AND 9007199254740991), last_opened_at INTEGER NOT NULL CHECK(last_opened_at BETWEEN 0 AND 9007199254740991), indexed_at TEXT NOT NULL, stats TEXT NOT NULL, diagnostics TEXT NOT NULL, reconcile_options TEXT);
+const CACHE_SCHEMA_V63: &str = r#"
+CREATE TABLE index_metadata(singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL CHECK(schema_version=63), extractor_version TEXT NOT NULL CHECK(extractor_version='native-v6-delta-v1'), root_spelling TEXT NOT NULL, root_device TEXT NOT NULL, root_inode TEXT NOT NULL, index_generation TEXT NOT NULL, index_revision INTEGER NOT NULL CHECK(index_revision BETWEEN 0 AND 9007199254740991), last_opened_at INTEGER NOT NULL CHECK(last_opened_at BETWEEN 0 AND 9007199254740991), indexed_at TEXT NOT NULL, stats TEXT NOT NULL, diagnostics TEXT NOT NULL, reconcile_options TEXT);
 CREATE TABLE native_producers(id TEXT NOT NULL,version TEXT NOT NULL,executable_hash TEXT NOT NULL CHECK(length(executable_hash)=64),kind TEXT NOT NULL CHECK(kind='native'),position_encoding TEXT NOT NULL CHECK(position_encoding='utf8'),PRIMARY KEY(id,version));
 CREATE TABLE native_producer_languages(producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,inventory_authenticated INTEGER NOT NULL CHECK(inventory_authenticated IN (0,1)),ordinal INTEGER NOT NULL CHECK(ordinal>=0),PRIMARY KEY(producer_id,producer_version,language),UNIQUE(producer_id,producer_version,ordinal),FOREIGN KEY(producer_id,producer_version) REFERENCES native_producers(id,version) DEFERRABLE INITIALLY DEFERRED);
 CREATE TABLE native_producer_inputs(producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,component_name TEXT NOT NULL,ordinal INTEGER NOT NULL CHECK(ordinal>=0),PRIMARY KEY(producer_id,producer_version,language,component_name),UNIQUE(producer_id,producer_version,language,ordinal),FOREIGN KEY(producer_id,producer_version,language) REFERENCES native_producer_languages(producer_id,producer_version,language) DEFERRABLE INITIALLY DEFERRED);
@@ -1709,6 +1711,8 @@ pub struct EvidenceResponse {
     stable_lookup_keys: std::cell::RefCell<
         BTreeMap<crate::native_records::DocumentKey, Arc<BTreeMap<String, String>>>,
     >,
+    /// #1820: the whole-document facts this response's probes share.
+    pub(crate) facts: unmeasured::facts::Facts,
     /// Runtime labels for automatic producer re-runs (#660); empty unless the daemon sets them.
     auto_run: AutoRunLabels,
 }
@@ -2870,6 +2874,7 @@ impl EvidenceResponse {
             optional_recovery,
             stable_lookup_keys: _,
             auto_run: _,
+            facts: _,
         } = self;
         let snapshot_valid = fence.verify(&store, Some(&db)).is_ok();
         let snapshot = if matches!(policy, EvidenceFencePolicy::ExactPin(_)) {
@@ -3670,7 +3675,7 @@ fn expected_cache_objects() -> Result<&'static Vec<CacheObject>> {
     #[cfg(test)]
     EXPECTED_CACHE_SHAPE_BUILDS.with(|count| count.set(count.get() + 1));
     let expected = Connection::open_in_memory()?;
-    expected.execute_batch(CACHE_SCHEMA_V61)?;
+    expected.execute_batch(CACHE_SCHEMA_V63)?;
     let built = cache_objects(&expected)?;
     Ok(EXPECTED.get_or_init(|| built))
 }
@@ -3694,7 +3699,7 @@ mod cache_shape_once_tests {
 
     fn current_schema_db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V61).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V63).unwrap();
         db.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)
             .unwrap();
         db
@@ -10470,7 +10475,7 @@ fn validate_v8_bootstrap(db: &Connection) -> Result<()> {
         indexed_at.is_empty() && options.is_none(),
         "incompatible_index: invalid v8 bootstrap metadata"
     );
-    // Fixed identifiers from CACHE_SCHEMA_V61 only. Do not read table names from
+    // Fixed identifiers from CACHE_SCHEMA_V63 only. Do not read table names from
     // sqlite_master or treat a partial publication as a valid empty bootstrap.
     for name in [
         "class_projections",
@@ -13078,6 +13083,9 @@ impl Store {
             metrics_memo: Arc::new(Mutex::new(crate::metrics_records::MetricsMemo::new(
                 64 * 1024 * 1024,
             ))),
+            probe_memo: Arc::new(Mutex::new(unmeasured::facts::Memo::new(
+                unmeasured::facts::MEMO_BYTES,
+            ))),
             admitted: None,
             published_admission: Arc::default(),
             retention_clock: Arc::new(Mutex::new(RetentionClock {
@@ -13481,7 +13489,7 @@ impl Store {
             db.pragma_update(None, "synchronous", "FULL")?;
             db.execute_batch("BEGIN IMMEDIATE")?;
             let result = (|| -> Result<()> {
-                db.execute_batch(CACHE_SCHEMA_V61)?;
+                db.execute_batch(CACHE_SCHEMA_V63)?;
                 let age = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
                 ensure!(age <= 9_007_199_254_740_991, "invalid_open_age");
                 db.execute(
@@ -15124,6 +15132,7 @@ impl Store {
         store.admitted = Some((selected.pin, selected.headers));
         let optional_recovery = OptionalRecovery::new(&store);
         Ok(EvidenceResponse {
+            facts: unmeasured::facts::Facts::new(store.probe_memo.clone()),
             store,
             db,
             fence: ReadFence(selected.pin),
@@ -15184,6 +15193,21 @@ impl Store {
     pub fn native_call_reads_for_tests(&self) -> usize {
         self.native_call_reads
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// #1820: how many whole texts the completeness probes have read to derive facts, and the
+    /// bytes of facts kept.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn probe_memo_for_tests(&self) -> (usize, usize) {
+        let memo = self.probe_memo.lock().unwrap();
+        (memo.reads(), memo.bytes())
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn limit_probe_memo_for_tests(&self, bytes: usize) {
+        self.probe_memo.lock().unwrap().limit(bytes);
     }
 
     #[cfg(feature = "test-support")]
@@ -22298,7 +22322,7 @@ impl Store {
 #[test]
 fn selected_ancillary_budget_matches_main_text_key_bytes() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V61).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V63).unwrap();
     // The aggregate needs only synthetic child rows; FK behavior is covered by
     // publication/retention tests, not this isolated budget-SQL fixture.
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
@@ -22441,7 +22465,7 @@ fn selected_ancillary_budget_matches_main_text_key_bytes() {
 #[test]
 fn immutable_reference_slot_rejects_changed_payload() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V61).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V63).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     let owner = [0x11u8; 16];
     let original = [0x22u8; 16];
@@ -22508,7 +22532,7 @@ fn immutable_rows(db: &Connection, table: &str) -> Vec<(Option<i64>, Option<i64>
 #[test]
 fn immutable_append_inserts_skips_identical_and_rejects_changed_rows() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V61).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V63).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     let sql = "INSERT INTO native_version_macro_expansions VALUES(?1,?2,?3,?4)";
     let mut append = ImmutableAppend::default();

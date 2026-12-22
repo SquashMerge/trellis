@@ -1136,17 +1136,17 @@ impl<'c> StageClaimSink<'c> {
     }
 
     /// Adds the extension claims of the already staged document `ord` in one unit, and their
-    /// number to the artifact's claim count (#1690).
+    /// number to the artifact's claim count (#1690). One claim is held at a time.
     pub(crate) fn stage_extensions(
         &mut self,
         ord: i64,
-        claims: impl IntoIterator<Item = CapturedClaim>,
+        claims: impl IntoIterator<Item = std::result::Result<CapturedClaim, ScipCaptureError>>,
     ) -> Result<()> {
         let before = self.totals.claims;
         self.conn.execute_batch(UNIT_BEGIN)?;
         self.current = Some(ord);
         for claim in claims {
-            if let Err(error) = self.claim(claim) {
+            if let Err(error) = claim.and_then(|claim| self.claim(claim)) {
                 return Err(self.take_fault().unwrap_or_else(|| error.into()));
             }
         }

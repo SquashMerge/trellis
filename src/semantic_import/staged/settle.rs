@@ -192,7 +192,16 @@ impl StagedJoin<'_> {
                 )
                 .into());
             }
-            view.check_proof(raw, "occurrence", &row.derived_from.fact_digest)?;
+            let generated = !row.names_target();
+            view.check_proof(
+                raw,
+                if generated {
+                    "generatedUse"
+                } else {
+                    "occurrence"
+                },
+                &row.derived_from.fact_digest,
+            )?;
             let identity = (
                 original.range.start,
                 original.range.end,
@@ -208,9 +217,10 @@ impl StagedJoin<'_> {
                 entry::<Identity<'_>, Settled<'_>>(reservation, 0)?;
                 selected.insert(identity, (row, 1));
             }
+            // The report's outcomes tally source claims; a generated use is none (#1690 C3).
             if let Some(previous) = outcomes.get_mut(raw) {
                 *previous = 1;
-            } else {
+            } else if !generated {
                 entry::<String, i64>(reservation, raw.len() as u64)?;
                 outcomes.insert(raw.clone(), 1);
             }

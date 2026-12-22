@@ -111,6 +111,9 @@ pub enum RecordKind {
     /// How one occurrence descends into a macro expansion (#1690 C1).
     #[serde(rename = "useExtension")]
     UseExtension,
+    /// A use a macro expansion makes that no source token names (#1690 C3).
+    #[serde(rename = "generatedUse")]
+    GeneratedUse,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SymbolScope {
@@ -449,6 +452,27 @@ pub struct ProducerReference {
     pub(crate) matched_claims: u64,
 }
 
+impl ProducerReference {
+    /// Whether the row's proof is one of the admitted forms: an occurrence, with the extension
+    /// that annotates it if any, or a generated use, which carries its own expansion (#1690 C3).
+    pub fn proof_form(&self) -> bool {
+        match self.derived_from.record_kind {
+            RecordKind::Occurrence => {
+                self.expansion.is_some() == self.extension_derived_from.is_some()
+            }
+            RecordKind::GeneratedUse => {
+                self.expansion.is_some() && self.extension_derived_from.is_none()
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the row's range is a name in the source, not a macro's recorded gap.
+    pub fn names_target(&self) -> bool {
+        self.derived_from.record_kind == RecordKind::Occurrence
+    }
+}
+
 /// What a producer reported a use as. A call proof is preferred to a reference proof.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -504,6 +528,18 @@ pub struct UseExtension {
     pub occurrence: String,
     pub call: bool,
     pub expansion: ProducerExpansion,
+}
+
+/// The raw fact of a `generatedUse` claim (#1690 C3): the symbol an expansion uses, whether
+/// that use is a call, its expansion, and an annotated item's name range. Without a symbol it
+/// is the trigger's unlocated skip: the expansion uses something no row can name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GeneratedUse {
+    pub symbol: Option<String>,
+    pub call: bool,
+    pub expansion: ProducerExpansion,
+    pub annotated: Option<native::Range>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

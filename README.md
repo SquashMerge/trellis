@@ -149,6 +149,8 @@ fourteen tools by default, in this order: `trellis_workspace_describe`, `trellis
 schema without patterns or length and range bounds, because code-mode clients turn schemas
 into types the model reads; the server still validates every call in full (#1590, #1682).
 `trellis mcp --full-output-schemas` advertises the full input and output schemas instead.
+`trellis mcp --text-results` puts each whole result in its text, for clients that show the model
+only the text, such as Google's Antigravity CLI (#1825; see the [quickstart](docs/quickstart.md#4-connect-a-coding-agent-with-mcp)).
 Clients without their own file reader can add `--tools all` to enable `trellis_read_source`.
 `--tools explore` lists only `trellis_explore`, one tool that resolves a literal target (a
 symbol, file, directory, endpoint, layer or app) and returns its declaration, callers, callees,

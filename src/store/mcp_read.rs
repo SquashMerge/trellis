@@ -332,8 +332,12 @@ impl EvidenceResponse {
                 GraphDirection::Callees => None,
             };
             for row in rows {
-                let (callee_text, callee_text_truncated) =
-                    mcp_callee_text(text, Some(&row.fact.range))?;
+                // A generated use's callee is written nowhere in its range (#1690 C3).
+                let (callee_text, callee_text_truncated) = if row.fact.names_target() {
+                    mcp_callee_text(text, Some(&row.fact.range))?
+                } else {
+                    (None, false)
+                };
                 let site = row.site.as_mut().ok_or_else(|| {
                     self.corrupt_evidence("store_unavailable: producer call without its site")
                 })?;
@@ -653,8 +657,12 @@ impl EvidenceResponse {
                             .as_deref()
                             .and_then(id_codec::encode_sid)
                     && row.get::<_, Option<String>>(18)?.as_deref() == Some("semanticReference")
-                    && row.get::<_, Option<String>>(19)?.as_deref() == Some("occurrence")
-                    && fact.derived_from.record_kind == sem::RecordKind::Occurrence
+                    && row
+                        .get::<_, Option<String>>(19)?
+                        .map(semantic_enum::<sem::RecordKind>)
+                        .transpose()?
+                        == Some(fact.derived_from.record_kind)
+                    && fact.proof_form()
                     && row
                         .get::<_, Option<Vec<u8>>>(20)?
                         .is_some_and(|digest| hex::encode(digest) == fact.derived_from.fact_digest)

@@ -639,7 +639,7 @@ pub(super) fn write_reference_evidence(
                 && proof.content_hash == row.content_hash
                 && proof.evidence_kind == sem::EvidenceKind::SemanticReference
                 && proof.derived_from.as_ref() == Some(&row.derived_from)
-                && row.derived_from.record_kind == sem::RecordKind::Occurrence
+                && row.proof_form()
                 && row.matched_claims != 0
                 && !row.roles.contains(&sem::Role::Call)
                 && !row.roles.contains(&sem::Role::Definition),
@@ -867,8 +867,10 @@ impl PayloadProjection<'_> {
             let digest: Option<String> = row.get(4)?;
             let raw: Option<String> = row.get(5)?;
             if kind.as_deref() != Some("semanticReference")
-                || record.as_deref() != Some("occurrence")
-                || fact.derived_from.record_kind != sem::RecordKind::Occurrence
+                || record
+                    .and_then(|kind| serde_json::from_value(kind.into()).ok())
+                    .is_none_or(|kind: sem::RecordKind| kind != fact.derived_from.record_kind)
+                || !fact.proof_form()
                 || digest.as_deref() != Some(fact.derived_from.fact_digest.as_str())
                 || raw.as_deref() != Some(fact.derived_from.provenance_id.as_str())
             {
@@ -1401,7 +1403,7 @@ mod tests {
     #[test]
     fn writer_rejects_dependency_endpoint_missing_from_revision() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V61).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V63).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute("INSERT INTO native_revisions VALUES('key','set',?1,?1,?1,'native','[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',1)", ["a".repeat(64)]).unwrap();
         let (_, mut publication) = every_endpoint();
@@ -1436,7 +1438,7 @@ mod tests {
     #[test]
     fn unbatched_payload_records_null_terms_and_no_targets() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V61).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V63).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute("INSERT INTO native_revisions VALUES('key','set',?1,?1,?1,'native','[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',1)", ["a".repeat(64)]).unwrap();
         let (_, mut publication) = every_endpoint();
@@ -1481,7 +1483,7 @@ mod tests {
     }
 
     fn payload_with_children(db: &Connection, key: Option<&str>, symbols: usize) {
-        db.execute_batch(CACHE_SCHEMA_V61).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V63).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         db.execute(
             "INSERT INTO semantic_payloads(payload_id,payload_key,producer_id,producer_version,language,path,version_id,batch_id) VALUES(1,?1,'p','1','javascript','a.js','v',1)",
@@ -1623,7 +1625,7 @@ mod tests {
     /// hash `1…` at `same` and `2…` at `edited`.
     fn bound_call(bound: bool, captured: Option<&str>) -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V61).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V63).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for (tuple, revision) in [(1, "same"), (2, "edited")] {
             db.execute("INSERT INTO native_revisions VALUES(?1,'set',?2,?2,?2,?1,'[]','[]','{}','[]','[]',NULL,'[]',0,'{}','[]',?3)", params![revision, "a".repeat(64), tuple]).unwrap();

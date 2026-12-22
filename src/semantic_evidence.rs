@@ -7,10 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 // The persisted records and their leaf vocabulary live in the shared `semantic_records`.
 pub use crate::semantic_records::{
     CallBinding, CapturedComponents, Coverage, CoverageReasons, CoverageState, DeclarationBinding,
-    DerivedFrom, Dispatch, EvidenceKind, Freshness, GAP_KINDS, Join, JoinKind, JoinStatus,
-    LANGUAGE_ORDER, Language, MeasuredAnchor, PositionEncoding, Producer, ProducerReference,
-    ProducerReferenceEvidence, ProducerUseKind, ProjectedEvidence, Provenance, RecordKind,
-    Reference, ReferenceRegionProof, ReferenceSite, RelationshipKind, Resolution, Role,
+    DerivedFrom, Dispatch, EvidenceKind, Freshness, GAP_KINDS, GeneratedUse, Join, JoinKind,
+    JoinStatus, LANGUAGE_ORDER, Language, MeasuredAnchor, PositionEncoding, Producer,
+    ProducerReference, ProducerReferenceEvidence, ProducerUseKind, ProjectedEvidence, Provenance,
+    RecordKind, Reference, ReferenceRegionProof, ReferenceSite, RelationshipKind, Resolution, Role,
     SemanticBasis, SemanticHead, SemanticKind, SemanticPublication, SemanticSnapshot, Symbol,
     SymbolKey, SymbolScheme, SymbolScope, Target, TypeRelationship, UseExtension, language_order,
 };
