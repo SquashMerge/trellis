@@ -37,8 +37,8 @@ lists these as `generated` records.
   another proof of the same row follow the existing order: a call first, then the origin, then
   the smallest fact digest and captured proof ID.
 - **An included file.** A call in a file brought in by `include!` can be listed twice: as a
-  native call in that file, and as a producer call at the `include!`. The producer call is not
-  counted.
+  native call in that file, and as a producer call at the `include!`. The producer call is
+  counted in `producerCalls`, never as a native call site.
 
 ## Skips
 
