@@ -2434,7 +2434,7 @@ impl ReferenceCheckout {
     }
 
     pub(super) fn publish_repeated(with_native_call: bool, references: u16) -> Self {
-        Self::prepare(with_native_call, references, None, None)
+        Self::prepare(with_native_call, references, None, None, &USE)
     }
 
     /// #1690: the same checkout, imported from a resident rust-analyzer run whose expansion
