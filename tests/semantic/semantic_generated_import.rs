@@ -5,6 +5,7 @@
 #![cfg(feature = "test-support")]
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
@@ -1691,9 +1692,14 @@ fn macro_handoff(root: &Path, dir: &Path, uses: &[MacroUse]) -> Option<Validated
                 "members":[]})
         })
         .collect();
+    validated(root, &artifact, &documents)
+}
+
+/// The driver's sidecar of `documents`, through the pre-acceptance validator.
+fn validated(root: &Path, artifact: &[u8], documents: &[Value]) -> Option<ValidatedSidecar> {
     let mut budget = trellis::expansions::Budget::of(&BatchLimits::PRODUCTION);
     let validated = trellis::expansions::validate_driver(
-        &artifact,
+        artifact,
         serde_json::to_vec(&json!({"v":1,"documents":documents})).unwrap(),
         &mut Echoed {
             root,
@@ -1714,6 +1720,19 @@ impl Inproc {
         uses: &[MacroUse],
         reemitted: Option<&[&str]>,
     ) -> IndexPin {
+        self.publish_driven_run(id, documents, reemitted, |dir| {
+            macro_handoff(&self.root, dir, uses)
+        })
+    }
+
+    /// As [`Self::publish_macro_run`], with the sidecar `handoff` makes from the run directory.
+    fn publish_driven_run(
+        &self,
+        id: &str,
+        documents: &[DocSpec],
+        reemitted: Option<&[&str]>,
+        handoff: impl FnOnce(&Path) -> Option<ValidatedSidecar>,
+    ) -> IndexPin {
         let (dir, descriptor, sha) = self
             .write_run_delta(
                 rust_row(),
@@ -1729,7 +1748,7 @@ impl Inproc {
                             "1.99.1 (58cf8f9c 2026-10-13)".into();
                     })
                 },
-                |dir| macro_handoff(&self.root, dir, uses),
+                handoff,
                 reemitted,
             )
             .unwrap();
@@ -1904,4 +1923,325 @@ fn producer_calls_survive_catch_up_and_delta_inheritance() {
         let pin = world.store.index_baseline().unwrap();
         assert_eq!(world.uses_at(pin), uses, "full rejoin: {full}");
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// #1690 slice 5: `generatedUse` claims, the uses no source token names.
+// ---------------------------------------------------------------------------------------
+
+/// `helper` is called by a macro's body, by a derive whose helper attribute names it (as serde
+/// and clap derives do), and by a macro inside another macro's argument.
+const GENERATED_USES: &str = "macro_rules! body { () => { crate::helper() }; }
+pub fn helper() -> bool { true }
+pub fn caller() {
+    body!();
+}
+#[derive(Caller)]
+#[caller(with = \"helper\")]
+pub struct Derived;
+pub fn nested() {
+    pass!(body!());
+}
+pub fn unread() {
+    body!();
+}
+";
+const HELPER: &str = "rust-analyzer cargo fixture 0.1.0 helper().";
+
+fn generated_workspace(root: &Path) {
+    macro_workspace(root);
+    fs::write(root.join("src/lib.rs"), GENERATED_USES).unwrap();
+}
+
+/// One trigger of [`GENERATED_USES`]: its kind, its line and text, its annotated item's line and
+/// name, how many unresolved locals it has, and the `(symbol, call, origin)` it generates.
+struct Driven<'a> {
+    kind: &'a str,
+    at: (i32, &'a str),
+    annotated: Option<(i32, &'a str)>,
+    unresolved_local: u64,
+    generated: &'a [(&'a str, bool, &'a str)],
+}
+
+fn generated_span((line, text): (i32, &str)) -> [i32; 3] {
+    let source = GENERATED_USES.lines().nth(line as usize).unwrap();
+    let start = source.find(text).unwrap() as i32;
+    [line, start, start + text.len() as i32]
+}
+
+fn body(line: i32) -> Driven<'static> {
+    Driven {
+        kind: "fnLike",
+        at: (line, "body!()"),
+        annotated: None,
+        unresolved_local: 0,
+        generated: &[(HELPER, true, "definitionBody")],
+    }
+}
+
+/// The derive, whose output calls the `helper` its attribute names in a string.
+const DERIVE: Driven<'static> = Driven {
+    kind: "derive",
+    at: (5, "Caller"),
+    annotated: Some((7, "Derived")),
+    unresolved_local: 0,
+    generated: &[(HELPER, true, "generated")],
+};
+
+impl Inproc {
+    /// Publishes a run whose artifact defines `helper` at each of `definitions`.
+    fn publish_generated(&self, driven: &[Driven<'_>], definitions: &[(i32, &str)]) -> IndexPin {
+        let mut document = DocSpec::new("src/lib.rs");
+        for at in definitions {
+            document = document.occurrence(&generated_span(*at), &[], HELPER, 1);
+        }
+        let documents = [
+            document.symbol(HELPER, 17, &[]),
+            DocSpec::new("src/other.rs"),
+        ];
+        self.publish_driven_run(RUN_ID, &documents, None, |dir| {
+            let artifact = fs::read(dir.join(batch::ARTIFACT_PATH)).unwrap();
+            let entries: Vec<Value> = trellis::expansions::artifact_documents(&artifact)
+                .unwrap()
+                .into_iter()
+                .map(|(path, _)| {
+                    let driven = if path == "src/lib.rs" { driven } else { &[] };
+                    let triggers: Vec<Value> = driven
+                        .iter()
+                        .map(|trigger| {
+                            json!({"kind":trigger.kind,"range":generated_span(trigger.at),
+                                "macro":null,"annotated":trigger.annotated.map(generated_span),
+                                "expansion":"complete","descended":0,"uses":0,
+                                "generated":trigger.generated.len(),"members":0,
+                                "unresolvedLocal":trigger.unresolved_local,
+                                "unrepresentedCalls":0})
+                        })
+                        .collect();
+                    let generated: Vec<Value> = driven
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(at, trigger)| {
+                            trigger.generated.iter().map(move |(symbol, call, origin)| {
+                                json!({"symbol":symbol,"call":call,"origin":origin,"trigger":at})
+                            })
+                        })
+                        .collect();
+                    json!({"path":path,"sha256":sha256(&fs::read(self.root.join(&path)).unwrap()),
+                        "status":"complete","triggers":triggers,"uses":[],"generated":generated,
+                        "members":[]})
+                })
+                .collect();
+            validated(&self.root, &artifact, &entries)
+        })
+    }
+
+    /// Each published generated use: the source its range covers, its `use`, its origin and its
+    /// owner's syntax ID.
+    fn generated_at(&self, pin: IndexPin) -> Vec<(String, String, String, Option<String>)> {
+        self.store
+            .producer_reference_evidence_for_tests(pin, "rust-analyzer")
+            .unwrap()
+            .references
+            .iter()
+            .map(|row| {
+                let value = serde_json::to_value(row).unwrap();
+                assert_eq!(value["derivedFrom"]["recordKind"], "generatedUse");
+                assert_eq!(value["roles"], json!(["read"]));
+                assert!(row.extension_derived_from.is_none());
+                (
+                    GENERATED_USES[row.range.start..row.range.end].to_owned(),
+                    value["use"].as_str().unwrap_or("reference").to_owned(),
+                    value["expansion"]["origin"].as_str().unwrap().to_owned(),
+                    row.owner_syntax_id.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// How many raw `generatedUse` proofs are stored.
+    fn generated_proofs(&self) -> i64 {
+        rusqlite::Connection::open(self.index_db())
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM semantic_raw_proofs WHERE record_kind='generatedUse'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// The line each reference region of `src/lib.rs` the head proves starts on.
+    fn regions_at(&self, pin: IndexPin) -> Vec<usize> {
+        self.store
+            .producer_reference_evidence_for_tests(pin, "rust-analyzer")
+            .unwrap()
+            .regions
+            .iter()
+            .filter(|region| region.document.path == "src/lib.rs")
+            .map(|region| GENERATED_USES[..region.range.start].matches('\n').count())
+            .collect()
+    }
+}
+
+/// A checkout of [`GENERATED_USES`], with the syntax ID of each named declaration in it.
+fn generated_world(
+    measured: impl FnOnce(&mut trellis::native_evidence::Artifact),
+) -> (Inproc, BTreeMap<String, String>) {
+    let mut ids = BTreeMap::new();
+    let world = inproc_in(generated_workspace, |artifact| {
+        for declaration in &artifact.declarations {
+            if let Some(name) = &declaration.name {
+                ids.insert(name.clone(), declaration.syntax_id.clone());
+            }
+        }
+        measured(artifact);
+    });
+    (world, ids)
+}
+
+/// C3: a call a `macro_rules!` body makes and one a derive makes are producer calls. Their place
+/// is the macro's recorded gap; the first's owner is the function around it, the second's the
+/// item the derive annotates. Catch-up from the stored capture and a delta keep them.
+#[test]
+fn a_generated_call_is_a_producer_call_at_its_macro() {
+    let (world, ids) = generated_world(|_| {});
+    let pin = world.publish_generated(&[body(3), DERIVE], &[(1, "helper")]);
+    let rows = world.generated_at(pin);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let (place, kind, origin, owner) = &rows[0];
+    assert!(
+        place.starts_with("body!") && !place.contains('\n'),
+        "{place}"
+    );
+    assert_eq!((kind.as_str(), origin.as_str()), ("call", "definitionBody"));
+    assert_eq!(owner.as_ref(), ids.get("caller"));
+    let (place, kind, origin, owner) = &rows[1];
+    assert!(place.contains("derive(Caller)"), "{place}");
+    assert_eq!((kind.as_str(), origin.as_str()), ("call", "generated"));
+    assert_eq!(owner.as_ref(), ids.get("Derived"));
+    assert_eq!(world.stored_producer_calls(), (2, 2));
+
+    let delta = [DocSpec::new("src/other.rs")];
+    let pin = world.publish_macro_run(OTHER_ID, &delta, &[], Some(&["src/other.rs"]));
+    assert_eq!(world.generated_at(pin), rows, "delta");
+    for full in [false, true] {
+        world
+            .store
+            .update_semantic_test_hooks_for_tests(|hooks| hooks.force_full_rejoin = full);
+        fs::write(
+            world.root.join("unrelated.js"),
+            format!("function unrelated() {{ return {full}; }}\n"),
+        )
+        .unwrap();
+        world.republish_with_rejoin();
+        let pin = world.store.index_baseline().unwrap();
+        assert_eq!(world.generated_at(pin), rows, "full rejoin: {full}");
+    }
+}
+
+/// A derive whose annotated item joins no declaration has no owner; nothing around it stands in.
+#[test]
+fn a_derives_owner_is_only_its_exact_item() {
+    let (world, _) = generated_world(|_| {});
+    let misplaced = Driven {
+        annotated: Some((7, "struct")),
+        ..DERIVE
+    };
+    let pin = world.publish_generated(&[misplaced], &[(1, "helper")]);
+    let rows = world.generated_at(pin);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].3, None);
+}
+
+/// Splits the gap line 12's macro is in, as two adjacent ones no single gap of which holds it.
+fn split_gap(artifact: &mut trellis::native_evidence::Artifact) {
+    let line: usize = GENERATED_USES.lines().take(12).map(|l| l.len() + 1).sum();
+    let at = line + "    body".len();
+    for family in artifact
+        .capability_reports
+        .iter_mut()
+        .flat_map(|report| &mut report.families)
+    {
+        if let Some(index) = family
+            .gaps
+            .iter()
+            .position(|gap| gap.range.start < at && at < gap.range.end)
+        {
+            let mut rest = family.gaps[index].clone();
+            rest.range.start = at;
+            family.gaps[index].range.end = at;
+            family.gaps.insert(index + 1, rest);
+        }
+    }
+}
+
+/// C3's skips: a generated use that is not admitted gives no row and no tally, and blocks the
+/// proof of the region it is in. An external name leaves nothing at all.
+#[test]
+fn an_unadmitted_generated_use_only_blocks_its_region() {
+    const EXTERNAL: &str = "rust-analyzer cargo serde 1.0.0 helper().";
+    const MISSING: &str = "rust-analyzer cargo fixture 9.9.9 missing().";
+    const UNREADABLE: &str = "helper";
+    let run = |driven: &[Driven<'_>], definitions: &[(i32, &str)], split: bool| {
+        let line = driven[0].at.0 as usize;
+        let (world, _) = generated_world(|artifact| {
+            if split {
+                split_gap(artifact);
+            }
+        });
+        let pin = world.publish_generated(driven, definitions);
+        assert_eq!(world.generated_at(pin), [], "no row");
+        assert_eq!(world.stored_producer_calls(), (0, 0));
+        let coverage =
+            serde_json::to_value(world.store.semantic_at(pin).unwrap().coverage).unwrap();
+        let reasons: Vec<Value> = coverage
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| json!([row["document"]["path"], row["state"], row["reasons"]]))
+            .collect();
+        let proved = world.regions_at(pin).contains(&line);
+        (world.generated_proofs(), proved, reasons)
+    };
+    let at_12 = |generated, unresolved_local| {
+        [Driven {
+            generated,
+            unresolved_local,
+            ..body(12)
+        }]
+    };
+    let one = [(1, "helper")];
+    let two = [(1, "helper"), (2, "caller")];
+    let helper: &[_] = &[(HELPER, true, "definitionBody")];
+
+    let (proofs, proved, tallies) = run(&at_12(&[], 0), &one, false);
+    assert_eq!((proofs, proved), (0, true), "an accounted region is proved");
+    let external = [(EXTERNAL, true, "definitionBody")];
+    assert_eq!(
+        run(&at_12(&external, 0), &one, false),
+        (0, true, tallies.clone()),
+        "an external name leaves no trace"
+    );
+    for (what, generated, unresolved) in [
+        ("missing", &[(MISSING, true, "definitionBody")][..], 0),
+        ("unreadable package", &[(UNREADABLE, true, "generated")], 0),
+        ("unresolved local", &[], 1),
+    ] {
+        assert_eq!(
+            run(&at_12(generated, unresolved), &one, false),
+            (1, false, tallies.clone()),
+            "{what}"
+        );
+    }
+    let (proofs, proved, _) = run(&at_12(helper, 0), &two, false);
+    assert_eq!((proofs, proved), (1, false), "ambiguous target");
+    let (proofs, _, _) = run(&at_12(helper, 0), &one, true);
+    assert_eq!(proofs, 1, "a trigger crossing two gaps");
+    let outer = Driven {
+        at: (9, "pass!(body!())"),
+        generated: &[],
+        ..body(9)
+    };
+    let (proofs, proved, _) = run(&[outer, body(9)], &one, false);
+    assert_eq!((proofs, proved), (1, false), "a use in a nested trigger");
 }

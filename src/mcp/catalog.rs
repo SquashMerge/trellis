@@ -413,7 +413,7 @@ pub(super) fn reference_proof_schema() -> Value {
         "basis":{"$ref":"#/$defs/SemanticBasis"},"freshness":{"$ref":"#/$defs/Freshness"},
         "derivedFrom":{"type":"object","additionalProperties":false,
             "properties":{"factDigest":{"$ref":"#/$defs/Hash"},"provenanceId":{"$ref":"#/$defs/Text"},
-                "recordKind":{"const":"occurrence"}},
+                "recordKind":{"enum":["occurrence","generatedUse"]}},
             "required":["provenanceId","recordKind","factDigest"]}
     },"required":["id","producerId","document","revisionId","contentHash","evidenceKind","basis",
         "freshness","derivedFrom"]})

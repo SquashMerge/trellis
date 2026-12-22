@@ -2429,7 +2429,13 @@ impl ReferenceCheckout {
     /// sidecar says that the first `calls` of the `references` in-macro uses are calls, each
     /// passed to the macro at the use site. The others have no annotation.
     pub(super) fn publish_expanded(with_native_call: bool, references: u16, calls: u16) -> Self {
-        Self::prepare(with_native_call, references, None, Some(calls))
+        Self::prepare(with_native_call, references, None, Some((calls, false)))
+    }
+
+    /// The same run, whose sidecar instead says that the bodies of the first `calls` macros
+    /// call `target`, at no name in the source.
+    pub(super) fn publish_generated(references: u16, calls: u16) -> Self {
+        Self::prepare(true, references, None, Some((calls, true)))
     }
 
     /// The same indexed bytes with no producer, a covered capture, or a capture
@@ -2442,7 +2448,7 @@ impl ReferenceCheckout {
         with_native_call: bool,
         references: u16,
         coverage: Option<(bool, bool)>,
-        calls: Option<u16>,
+        calls: Option<(u16, bool)>,
     ) -> Self {
         use protobuf::Message;
         use std::{
@@ -2654,7 +2660,7 @@ impl ReferenceCheckout {
                 let artifact = capture.write_to_bytes().unwrap();
                 fs::write(dir.join(batch::ARTIFACT_PATH), &artifact).unwrap();
                 let sidecar =
-                    calls.map(|calls| expansion_sidecar(root, &capture, &artifact, calls));
+                    calls.map(|driven| expansion_sidecar(root, &capture, &artifact, driven));
                 let pin = trellis::scip_admission::pinned_producer_by_id("rust-analyzer").unwrap();
                 let written = store
                     .with_native_reader(native, |reader| {
@@ -2794,7 +2800,7 @@ fn expansion_sidecar(
     root: &Path,
     capture: &scip::types::Index,
     artifact: &[u8],
-    calls: u16,
+    (calls, from_body): (u16, bool),
 ) -> trellis::expansions::ValidatedSidecar {
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -2814,25 +2820,31 @@ fn expansion_sidecar(
         .documents
         .iter()
         .map(|document| {
-            let (mut triggers, mut uses) = (Vec::new(), Vec::new());
+            let (mut triggers, mut uses, mut generated) = (Vec::new(), Vec::new(), Vec::new());
             for (index, row) in document.occurrences.iter().enumerate() {
                 // `    passthrough!(target());`: the use is at 17..23 of the invocation 4..26.
                 if row.range.get(1..) == Some(&[17, 23][..])
                     && row.symbol.ends_with(" target().")
-                    && uses.len() < usize::from(calls)
+                    && triggers.len() < usize::from(calls)
                 {
                     let line = row.range[0];
-                    uses.push(json!({"occurrence":index,"range":[line,17,23],"call":true,
-                        "origin":"source","trigger":triggers.len()}));
+                    if from_body {
+                        generated.push(json!({"symbol":row.symbol,"call":true,
+                            "origin":"definitionBody","trigger":triggers.len()}));
+                    } else {
+                        uses.push(json!({"occurrence":index,"range":[line,17,23],"call":true,
+                            "origin":"source","trigger":triggers.len()}));
+                    }
                     triggers.push(json!({"kind":"fnLike","range":[line,4,26],
                         "macro":"passthrough!","annotated":null,"expansion":"complete",
-                        "descended":1,"uses":1,"generated":0,"members":0,"unresolvedLocal":0,
+                        "descended":1,"uses":u8::from(!from_body),"generated":u8::from(from_body),
+                        "members":0,"unresolvedLocal":0,
                         "unrepresentedCalls":0}));
                 }
             }
             let path = &document.relative_path;
             json!({"path":path,"status":"complete","triggers":triggers,"uses":uses,
-                "generated":[],"members":[],
+                "generated":generated,"members":[],
                 "sha256":trellis::expansions::Documents::hash(&mut texts, path).unwrap()})
         })
         .collect();

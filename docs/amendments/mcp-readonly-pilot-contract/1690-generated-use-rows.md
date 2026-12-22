@@ -1,0 +1,20 @@
+# Amendment (#1690): list the calls a macro expansion generates
+
+- **Issue:** [#1690](https://github.com/SquashMerge/trellis/issues/1690)
+- **Owner ruling:** the design, accepted with the owner's rulings of 2026-12-16/17 on [#1728](https://github.com/SquashMerge/trellis/pull/1728). This is slice 5 of it: D1 to D5 for generated uses.
+- **Date:** 2026-12-22
+- **Ratification:** Ratified by the supervisor on 2026-12-22 under the owner's amendment-ratification delegation (2026-11-08); it implements slice 5 (D1 to D5 for generated uses) of the owner-approved #1690 design.
+- **Amends:** [#1690 call lists](1690-producer-call-rows.md#call-lists)
+
+[Generated uses](../contract-v1/1690-generated-uses.md) are rows of the producer segments, in
+the same order, pages and counts as the others.
+
+- **Which rows they are.** `expansion.origin` is `definitionBody` when the name is written in a
+  `macro_rules!` or `macro` definition, and `generated` when it is written nowhere, such as in
+  a derive's output.
+- **Where they point.** `range`, `lines` and `line` are the macro invocation's, attribute's or
+  derive's recorded gap, not a name. `calleeText` is null, because the callee is not written
+  there.
+- **Proofs.** `provenance` names the `generatedUse` record of such a row.
+- **Gap candidates.** Such a row never sets a candidate's `producerCall`, which needs the
+  candidate to be exactly the callee.

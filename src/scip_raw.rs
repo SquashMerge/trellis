@@ -987,6 +987,25 @@ pub(crate) fn use_extension_claim(
     Ok((claim, occurrence))
 }
 
+/// The `generatedUse` claim of one use an expansion in `d` makes (#1690 C3).
+pub(crate) fn generated_use_claim(
+    artifact: &AuthenticatedArtifact<'_>,
+    d: &types::Document,
+    language: &str,
+    fact: &crate::semantic_records::GeneratedUse,
+    binding: ExtensionBinding<'_>,
+) -> Result<CapturedClaim, ScipCaptureError> {
+    let raw = serde_json::to_value(fact).map_err(|_| invalid("generated use"))?;
+    Ok(make_bound_claim(
+        artifact,
+        d,
+        language,
+        "generatedUse",
+        raw,
+        Some(binding),
+    ))
+}
+
 fn make_bound_claim(
     artifact: &AuthenticatedArtifact<'_>,
     d: &types::Document,

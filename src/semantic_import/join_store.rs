@@ -72,6 +72,15 @@ pub(super) trait JoinFacts {
     fn reference_gap(&self, _anchor: &semantic::MeasuredAnchor) -> Result<ReferenceGap> {
         Ok(ReferenceGap::None)
     }
+    /// The recorded gaps of one available native family that contain `range`.
+    fn gaps_containing(
+        &self,
+        _document: &native::DocumentKey,
+        _kind: semantic::JoinKind,
+        _range: &native::Range,
+    ) -> Result<Vec<native::Range>> {
+        Ok(Vec::new())
+    }
     /// Whether native measurement of `document` has an available `callee` family, so a gap in
     /// it is a recorded one.
     fn measures_calls(&self, _document: &native::DocumentKey) -> Result<bool> {

@@ -601,6 +601,23 @@ impl RangeIndex {
             .is_some_and(|end| span.end <= end)
     }
 
+    /// Every range that contains `span`, last start first. It stops at the first range before
+    /// which none ends late enough.
+    pub(super) fn containing(&self, span: &native::Range) -> Vec<native::Range> {
+        let prefix = self
+            .ranges
+            .partition_point(|(start, _)| *start <= span.start);
+        (0..prefix)
+            .rev()
+            .take_while(|&at| span.end <= self.max_end[at])
+            .filter(|&at| span.end <= self.ranges[at].1)
+            .map(|at| native::Range {
+                start: self.ranges[at].0,
+                end: self.ranges[at].1,
+            })
+            .collect()
+    }
+
     /// Some range `r` has `intersects(r, span)`.
     pub(super) fn intersects(&self, span: &native::Range) -> bool {
         self.max_end_where(|(start, _)| *start < span.end)
@@ -888,6 +905,12 @@ mod range_index_tests {
             for span in ranges(seed + 1000, 80) {
                 let contains = |r: &Range| r.start <= span.start && span.end <= r.end;
                 assert_eq!(gaps.contains(&span), indexed.iter().any(contains));
+                let sorted = |mut found: Vec<Range>| {
+                    found.sort_unstable_by_key(|r| (r.start, r.end));
+                    found
+                };
+                let holding = indexed.iter().filter(|r| contains(r)).cloned().collect();
+                assert_eq!(sorted(gaps.containing(&span)), sorted(holding));
                 assert_eq!(
                     gaps.intersects(&span),
                     indexed.iter().any(|r| intersects(r, &span))

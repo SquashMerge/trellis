@@ -24,6 +24,15 @@ async fn published(calls: u16) -> Published {
 }
 
 async fn published_with(native_call: bool, calls: u16) -> Published {
+    published_from(ReferenceCheckout::publish_expanded(
+        native_call,
+        USES,
+        calls,
+    ))
+    .await
+}
+
+async fn published_from(checkout: ReferenceCheckout) -> Published {
     let ReferenceCheckout {
         temp,
         identity,
@@ -31,7 +40,7 @@ async fn published_with(native_call: bool, calls: u16) -> Published {
         caller,
         target,
         entry,
-    } = ReferenceCheckout::publish_expanded(native_call, USES, calls);
+    } = checkout;
     Published {
         checkout: Checkout::published(temp, identity, topology).await,
         caller,
@@ -489,5 +498,60 @@ async fn a_graph_samples_producer_calls_and_adds_no_edge_for_them() {
             "entry calls caller, and caller calls target natively: {data}"
         );
         follow_handoff(&mut session, &answer);
+    }
+}
+
+/// #1690 slice 5: a call that a macro's body makes is listed at the macro, which says where the
+/// callee is written. The use the source does name keeps its own row, and no candidate is
+/// marked, since no name in the source is this callee.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_generated_call_is_listed_at_its_macro_without_a_callee_text() {
+    let world = published_from(ReferenceCheckout::publish_generated(USES, CALLS)).await;
+    let mut session = world.checkout.session(ToolSet::Default);
+    for (tool, root) in [
+        ("trellis_incoming_calls", &world.target),
+        ("trellis_outgoing_calls", &world.caller),
+    ] {
+        let compact = ask(
+            &mut session,
+            tool,
+            json!({"schemaVersion":1,"symbolId":root,"compact":true}),
+        );
+        let data = &compact["data"];
+        let calls = producer_calls(&data[list(tool)]);
+        assert_eq!(calls.len(), usize::from(CALLS), "{data}");
+        for (index, row) in calls.iter().enumerate() {
+            assert_eq!(row["line"], 4 + index, "{row}");
+            assert_eq!(row["calleeText"], Value::Null, "{row}");
+            assert_eq!(
+                row["expansion"],
+                json!({"origin":"definitionBody","trigger":"macroInvocation"})
+            );
+        }
+        assert_eq!(data["references"]["total"], USES);
+        if tool == "trellis_incoming_calls" {
+            assert_eq!(calls[0]["callerLookupKey"], "src/lib.rs::caller");
+            let candidates = &data["completeness"]["gapCandidates"];
+            assert!(candidates[0].get("producerCall").is_none(), "{candidates}");
+        }
+
+        let full = ask(
+            &mut session,
+            tool,
+            json!({"schemaVersion":1,"symbolId":root}),
+        );
+        let data = &full["data"];
+        for row in producer_calls(&data[list(tool)]) {
+            assert_eq!(row["calleeText"], Value::Null, "{row}");
+            let (range, trigger) = (&row["range"], &row["expansion"]["trigger"]["range"]);
+            assert!(
+                range["start"].as_u64() <= trigger["start"].as_u64()
+                    && trigger["end"].as_u64() <= range["end"].as_u64(),
+                "{row}"
+            );
+        }
+        for proof in data["producerCalls"]["provenance"].as_array().unwrap() {
+            assert!(proof.to_string().contains("generatedUse"), "{proof}");
+        }
     }
 }

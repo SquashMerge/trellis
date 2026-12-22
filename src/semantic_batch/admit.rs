@@ -245,6 +245,139 @@ fn with_artifact_reader<R: Read, T>(
     Ok(decoded?)
 }
 
+/// A stored expansion of `trigger`, whose spans are `spans`.
+fn expansion(
+    origin: crate::expansions::Origin,
+    trigger: &crate::expansions::Trigger,
+    spans: &crate::expansions::TriggerSpans,
+) -> crate::semantic_records::ProducerExpansion {
+    use crate::expansions::{Origin, TriggerKind};
+    use crate::semantic_records::{
+        ExpansionOrigin, ExpansionTrigger, ExpansionTriggerKind, ProducerExpansion,
+    };
+    ProducerExpansion {
+        origin: match origin {
+            Origin::Source => ExpansionOrigin::Source,
+            Origin::DefinitionBody => ExpansionOrigin::DefinitionBody,
+            Origin::Generated => ExpansionOrigin::Generated,
+        },
+        trigger: ExpansionTrigger {
+            kind: match trigger.kind {
+                TriggerKind::FnLike => ExpansionTriggerKind::MacroInvocation,
+                TriggerKind::Attr => ExpansionTriggerKind::Attribute,
+                TriggerKind::Derive => ExpansionTriggerKind::Derive,
+            },
+            range: spans.range.clone(),
+        },
+    }
+}
+
+/// The packages whose declarations the checkout can hold: its Cargo packages, and any package
+/// the artifact defines a symbol of. Names only: a version proves nothing here.
+struct CheckoutPackages {
+    names: std::collections::BTreeSet<String>,
+    /// Whether each symbol asked about can name a declaration here: many uses share a few.
+    known: std::collections::HashMap<String, bool>,
+}
+
+impl CheckoutPackages {
+    fn new(
+        conn: &Connection,
+        artifact: u32,
+        cargo_targets: &scip_raw::CargoTargets,
+    ) -> Result<Self> {
+        let mut names = cargo_targets.packages().clone();
+        let mut statement = conn.prepare_cached(
+            "SELECT DISTINCT symbol FROM claims WHERE artifact=?1 AND presence=?2 AND symbol IS NOT NULL",
+        )?;
+        let mut rows =
+            statement.query(params![artifact, crate::store::staging::PRESENCE_DECLARED])?;
+        while let Some(row) = rows.next()? {
+            names.extend(symbol_package(row.get_ref(0)?.as_str()?));
+        }
+        Ok(Self {
+            names,
+            known: std::collections::HashMap::new(),
+        })
+    }
+
+    /// Whether `symbol` may name a declaration of the checkout. One whose package cannot be
+    /// read may.
+    fn holds(&mut self, symbol: &str) -> bool {
+        if let Some(known) = self.known.get(symbol) {
+            return *known;
+        }
+        let holds = symbol_package(symbol).is_none_or(|name| self.names.contains(&name));
+        self.known.insert(symbol.to_owned(), holds);
+        holds
+    }
+}
+
+/// The package name a SCIP symbol states, when it can be read.
+fn symbol_package(symbol: &str) -> Option<String> {
+    let name = scip::symbol::parse_symbol(symbol)
+        .ok()?
+        .package
+        .into_option()?
+        .name;
+    (!name.is_empty()).then_some(name)
+}
+
+/// The generated uses of one document to stage (#1690 C3): each record whose symbol may name a
+/// declaration of the checkout, and one fact without a symbol for each trigger that leaves a
+/// use unaccounted, because a name in it resolved to nothing in the source or because it is
+/// inside another trigger.
+fn generated_uses(
+    entry: &crate::expansions::Entry,
+    spans: &[crate::expansions::TriggerSpans],
+    packages: &mut CheckoutPackages,
+) -> Vec<crate::semantic_records::GeneratedUse> {
+    use crate::expansions::Origin;
+    let fact = |at: usize, symbol: Option<String>, call: bool, origin: Origin| {
+        crate::semantic_records::GeneratedUse {
+            symbol,
+            call,
+            expansion: expansion(origin, &entry.triggers[at], &spans[at]),
+            annotated: spans[at].annotated.clone(),
+        }
+    };
+    let mut unlocated: std::collections::BTreeSet<usize> = entry
+        .triggers
+        .iter()
+        .enumerate()
+        .filter_map(|(at, trigger)| (trigger.unresolved_local != 0).then_some(at))
+        .collect();
+    let mut nested = BTreeMap::new();
+    let mut facts = Vec::new();
+    for record in &entry.generated {
+        if !packages.holds(&record.symbol) {
+            continue;
+        }
+        let at = record.trigger as usize;
+        let inner = &spans[at].range;
+        if *nested.entry(at).or_insert_with(|| {
+            spans.iter().enumerate().any(|(other, outer)| {
+                other != at && outer.range.start <= inner.start && inner.end <= outer.range.end
+            })
+        }) {
+            unlocated.insert(at);
+        } else {
+            facts.push(fact(
+                at,
+                Some(record.symbol.clone()),
+                record.call,
+                record.origin,
+            ));
+        }
+    }
+    facts.extend(
+        unlocated
+            .into_iter()
+            .map(|at| fact(at, None, false, Origin::Generated)),
+    );
+    facts
+}
+
 impl Passes<'_> {
     /// Stores the descriptor and its artifact entries before any page is read.
     pub fn begin(&self, conn: &Connection, descriptor_bytes: &[u8], sha256: &str) -> Result<()> {
@@ -552,7 +685,8 @@ impl Passes<'_> {
     /// Validate `sidecar`, the expansion sidecar Trellis paired with the staged artifact at
     /// `staged` (#1690 B2), against the captured texts of the documents assigned to it, charged
     /// to the batch's extension budget. A delta base's sidecar is checked only for the
-    /// documents the delta inherits from it. Its uses are then staged as `useExtension` claims.
+    /// documents the delta inherits from it. Its uses are then staged as `useExtension`
+    /// and `generatedUse` claims.
     pub(crate) fn check_extension(
         &self,
         side: ArtifactSide<'_>,
@@ -610,7 +744,7 @@ impl Passes<'_> {
     /// Stage each use of a validated sidecar as a `useExtension` claim of its document
     /// (#1690 C1). A use whose occurrence admitted no claim, as in a capped document, is left
     /// out. Uses of identical occurrences share one claim: a call before a reference, then the
-    /// smallest fact digest.
+    /// smallest fact digest. An uncapped document's generated uses are staged beside them.
     #[allow(clippy::too_many_arguments)]
     fn stage_uses(
         &self,
@@ -622,10 +756,7 @@ impl Passes<'_> {
         documents: &mut StagedTexts<'_, '_, '_>,
         cargo_targets: &scip_raw::CargoTargets,
     ) -> Result<()> {
-        use crate::expansions::{Documents as _, Origin, TriggerKind};
-        use crate::semantic_records::{
-            ExpansionOrigin, ExpansionTrigger, ExpansionTriggerKind, ProducerExpansion,
-        };
+        use crate::expansions::Documents as _;
         use protobuf::Message as _;
         let artifact = self.artifact_context(side, cargo_targets, 0);
         let binding = scip_raw::ExtensionBinding {
@@ -634,8 +765,15 @@ impl Passes<'_> {
         };
         let wires = crate::expansions::artifact_documents(scip)?;
         let mut sink = StageClaimSink::new(conn, &self.budget, side.ordinal);
+        let mut packages = CheckoutPackages::new(conn, side.ordinal, cargo_targets)?;
         for ((path, wire), entry) in wires.iter().zip(&sidecar.documents) {
-            if entry.uses.is_empty() {
+            if entry.uses.is_empty()
+                && entry.generated.is_empty()
+                && entry
+                    .triggers
+                    .iter()
+                    .all(|trigger| trigger.unresolved_local == 0)
+            {
                 continue;
             }
             let Some(assigned) = documents.assigned(path)? else {
@@ -656,21 +794,7 @@ impl Passes<'_> {
                     &assigned.language,
                     &document.occurrences[annotation.occurrence as usize],
                     annotation.call,
-                    ProducerExpansion {
-                        origin: match annotation.origin {
-                            Origin::Source => ExpansionOrigin::Source,
-                            Origin::DefinitionBody => ExpansionOrigin::DefinitionBody,
-                            Origin::Generated => ExpansionOrigin::Generated,
-                        },
-                        trigger: ExpansionTrigger {
-                            kind: match entry.triggers[trigger].kind {
-                                TriggerKind::FnLike => ExpansionTriggerKind::MacroInvocation,
-                                TriggerKind::Attr => ExpansionTriggerKind::Attribute,
-                                TriggerKind::Derive => ExpansionTriggerKind::Derive,
-                            },
-                            range: spans[trigger].clone(),
-                        },
-                    },
+                    expansion(annotation.origin, &entry.triggers[trigger], &spans[trigger]),
                     binding,
                 )?;
                 let admitted: bool = conn
@@ -694,6 +818,24 @@ impl Passes<'_> {
                 }
             }
             sink.stage_extensions(assigned.ord, chosen.into_values().map(|(_, claim)| claim))?;
+            let capped: Option<bool> = conn
+                .prepare_cached("SELECT capped<>0 FROM documents WHERE source_ord=?1")?
+                .query_row([assigned.ord], |row| row.get(0))
+                .optional()?;
+            if capped != Some(false) {
+                continue;
+            }
+            let mut generated = Vec::new();
+            for fact in generated_uses(entry, &spans, &mut packages) {
+                generated.push(scip_raw::generated_use_claim(
+                    &artifact,
+                    &document,
+                    &assigned.language,
+                    &fact,
+                    binding,
+                )?);
+            }
+            sink.stage_extensions(assigned.ord, generated)?;
         }
         Ok(())
     }

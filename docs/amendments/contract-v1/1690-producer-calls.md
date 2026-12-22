@@ -62,6 +62,8 @@ and proves nothing about the rest of its gap. This limits #1690 only; a later ru
 the one on [#1789](https://github.com/SquashMerge/trellis/issues/1789), may give it a part in
 completeness.
 
+*Amended by [#1690: uses a macro expansion generates are producer uses too](1690-generated-uses.md#generated-uses).*
+
 ## Tallies and storage
 
 - `producerCalls` counts the producer calls of the selected complete and partial tuples. It is
