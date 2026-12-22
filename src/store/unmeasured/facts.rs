@@ -69,13 +69,13 @@ impl Memo {
         }
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn reads(&self) -> usize {
         self.reads
     }
 
     /// Keep at most `limit` bytes from now on, starting empty.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn limit(&mut self, limit: usize) {
         *self = Self {
             reads: self.reads,

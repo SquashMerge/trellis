@@ -3966,6 +3966,140 @@ mod tests {
         );
     }
 
+    /// #1820: the list selects the rows the earlier, per-document subquery did, in the same
+    /// order, whatever the list holds.
+    #[test]
+    fn a_document_list_selects_the_same_gaps() {
+        use crate::store::mcp_read::explore_semantic_tests::PublishedFixture;
+        const LIST: &str = "(n.source_set_id,m.language,m.path) IN
+                   (SELECT value->>'sourceSetId',value->>'language',value->>'path'
+                    FROM json_each(?3))";
+        let earlier = REFERENCE_GAPS.replace(
+            LIST,
+            "(m.language,m.path) IN (SELECT value->>'language',value->>'path' FROM json_each(?3)
+                WHERE value->>'sourceSetId'=n.source_set_id)",
+        );
+        assert_ne!(earlier, REFERENCE_GAPS);
+        let fixture = PublishedFixture::new(
+            &[
+                ("src/a.rs", "fn A() { quiet!(1); quiet!(2); }\n"),
+                ("src/b.rs", "fn B() { quiet!(3); }\n"),
+                ("src/c.rs", "fn C() {}\n"),
+            ],
+            &[],
+        );
+        let read = fixture.store.evidence_response().unwrap();
+        let (revision, source_set): (String, String) = read
+            .db
+            .query_row(
+                "SELECT m.revision_id,n.source_set_id FROM revision_documents m
+                 JOIN native_revisions n ON n.id=m.revision_id
+                 ORDER BY n.published_index_revision DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let key = |set: &str, language: &str, path: &str| serde_json::json!({"sourceSetId":set,"language":language,"path":path});
+        let [a, b, c] =
+            ["src/a.rs", "src/b.rs", "src/c.rs"].map(|path| key(&source_set, "rust", path));
+        let missing = key(&source_set, "rust", "src/missing.rs");
+        let elsewhere = key("source-set:v1:other", "rust", "src/a.rs");
+        let python = key(&source_set, "python", "src/a.rs");
+        for (list, gaps) in [
+            (None, 3),
+            (Some(vec![]), 0),
+            (Some(vec![&a]), 2),
+            (Some(vec![&c]), 0),
+            (Some(vec![&b, &b, &a, &b]), 3),
+            (Some(vec![&missing]), 0),
+            (Some(vec![&missing, &b]), 1),
+            (Some(vec![&elsewhere, &python]), 0),
+            (Some(vec![&a, &b, &c]), 3),
+        ] {
+            let list = list.map(|list| serde_json::to_string(&list).unwrap());
+            let rows = |sql: &str| {
+                read.db
+                    .prepare(sql)
+                    .unwrap()
+                    .query_map(params![revision, "{}", list], |row| {
+                        (0..12)
+                            .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+            };
+            let found = rows(REFERENCE_GAPS);
+            assert_eq!(found, rows(&earlier), "{list:?}");
+            let measured = found
+                .iter()
+                .filter(|row| row[9] != rusqlite::types::Value::Null)
+                .count();
+            assert_eq!(measured, gaps, "{list:?}");
+        }
+    }
+
+    /// #1820: a question that runs out of time leaves what it read to the next one.
+    #[test]
+    fn a_retry_continues_after_a_question_ran_out_of_time() {
+        use crate::store::mcp_read::explore_semantic_tests::PublishedFixture;
+        let files: Vec<(String, String)> = (0..8)
+            .map(|n| {
+                (
+                    format!("src/m{n}.rs"),
+                    format!("fn F{n}() {{ other!({n}); }}\n"),
+                )
+            })
+            .collect();
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let fixture = PublishedFixture::new(&files, &[]);
+        let target = fixture
+            .native
+            .declarations
+            .iter()
+            .find(|declaration| declaration.name.as_deref() == Some("F0"))
+            .unwrap()
+            .syntax_id
+            .clone();
+        let reads = || fixture.store.probe_memo.lock().unwrap().reads();
+        // Ask, running out of time once `most` more texts have been read.
+        let ask = |most: usize| {
+            let start = reads();
+            let read = fixture.store.evidence_response().unwrap();
+            let answer = read.mcp_incoming_excluding_bound_elsewhere(
+                &target,
+                0,
+                20,
+                None,
+                None,
+                false,
+                &mut || {
+                    anyhow::ensure!(reads() - start < most, "deadline");
+                    Ok(())
+                },
+            );
+            (answer.is_ok(), reads() - start)
+        };
+        let (finished, all) = ask(usize::MAX);
+        assert!(finished);
+        assert!(all >= 8, "{all}");
+        fixture
+            .store
+            .probe_memo
+            .lock()
+            .unwrap()
+            .limit(facts::MEMO_BYTES);
+        let (finished, first) = ask(3);
+        assert!(!finished);
+        assert!((3..all).contains(&first), "{first} of {all}");
+        assert_eq!(ask(usize::MAX), (true, all - first));
+        assert_eq!(ask(usize::MAX), (true, 0));
+    }
+
     /// The diagnostic this module keys recorded-only gaps on is the one native extraction
     /// writes for a document whose only gaps are opaque token trees.
     #[test]
