@@ -30,7 +30,7 @@ import importlib.util
 
 REPO = Path(__file__).resolve().parents[1]
 DECODER_VERSION = "scip-0.10.0/CapturedScipFactV1/2"
-SCHEMA_VERSION = 59
+SCHEMA_VERSION = 61
 PINNED = REPO / "tools/synthetic-cohorts/manifest-v2.json"
 GENERATOR = REPO / "tools/synthetic-cohorts/generate.mjs"
 BATCH_MODULE = REPO / "tools/semantic-contract/semantic_batch.py"
@@ -1466,8 +1466,9 @@ class SelectedView:
                     body[document]["sourceSetId"] = self.map("source-set", body[document]["sourceSetId"])
             if table == "semantic_producer_references":
                 body["provenanceId"] = cells["provenance_ordinal"]
-                derived = body["derivedFrom"]
-                derived["provenanceId"] = self.map("proof", derived["provenanceId"])
+                # A producer call is also derived from its `useExtension` claim (#1690).
+                for derived in filter(None, (body["derivedFrom"], body.get("extensionDerivedFrom"))):
+                    derived["provenanceId"] = self.map("proof", derived["provenanceId"])
             else:
                 basis = body["basis"]
                 basis["sourceSetId"] = self.map("source-set", basis["sourceSetId"])

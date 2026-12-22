@@ -953,6 +953,48 @@ fn make_claim(
     kind: &str,
     raw: Value,
 ) -> CapturedClaim {
+    make_bound_claim(artifact, d, language, kind, raw, None)
+}
+
+/// The expansion sidecar an extension claim is also bound to: its SHA-256 and the ordinal of
+/// the artifact it pairs with (#1690 B2).
+#[derive(Clone, Copy)]
+pub(crate) struct ExtensionBinding<'a> {
+    pub sha256: &'a str,
+    pub artifact_ordinal: u32,
+}
+
+/// The `useExtension` claim of one annotated occurrence of `d`, and the fact digest of the
+/// occurrence claim it annotates (#1690 C1).
+pub(crate) fn use_extension_claim(
+    artifact: &AuthenticatedArtifact<'_>,
+    d: &types::Document,
+    language: &str,
+    annotated: &types::Occurrence,
+    call: bool,
+    expansion: crate::semantic_records::ProducerExpansion,
+    binding: ExtensionBinding<'_>,
+) -> Result<(CapturedClaim, String), ScipCaptureError> {
+    let raw = occurrence(annotated, &mut Vec::new(), false)?;
+    let occurrence = make_claim(artifact, d, language, "occurrence", raw).fact_digest;
+    let raw = serde_json::to_value(crate::semantic_records::UseExtension {
+        occurrence: occurrence.clone(),
+        call,
+        expansion,
+    })
+    .map_err(|_| invalid("use extension"))?;
+    let claim = make_bound_claim(artifact, d, language, "useExtension", raw, Some(binding));
+    Ok((claim, occurrence))
+}
+
+fn make_bound_claim(
+    artifact: &AuthenticatedArtifact<'_>,
+    d: &types::Document,
+    language: &str,
+    kind: &str,
+    raw: Value,
+    extension: Option<ExtensionBinding<'_>>,
+) -> CapturedClaim {
     let envelope = CapturedScipFactV1 {
         format_version: 1,
         record_kind: kind.into(),
@@ -970,12 +1012,12 @@ fn make_claim(
     }
     let bytes = canonical(&value);
     let fact = digest(b"trellis.semantic-fact.v1\0", &bytes);
-    let proof = digest(
-        b"trellis.capture-proof.v1\0",
-        &canonical(
-            &json!({"producerId":artifact.producer_id,"artifactHash":artifact.artifact_hash,"sourceSetId":artifact.source_set_id,"sourceRevision":artifact.source_revision,"language":language,"relativePath":d.relative_path,"factDigest":fact}),
-        ),
-    );
+    let mut identity = json!({"producerId":artifact.producer_id,"artifactHash":artifact.artifact_hash,"sourceSetId":artifact.source_set_id,"sourceRevision":artifact.source_revision,"language":language,"relativePath":d.relative_path,"factDigest":fact});
+    if let Some(extension) = extension {
+        identity["expansionsHash"] = extension.sha256.into();
+        identity["artifactOrdinal"] = extension.artifact_ordinal.into();
+    }
+    let proof = digest(b"trellis.capture-proof.v1\0", &canonical(&identity));
     CapturedClaim {
         envelope,
         canonical_bytes: bytes,

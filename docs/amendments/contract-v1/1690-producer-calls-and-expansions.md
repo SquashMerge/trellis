@@ -45,3 +45,4 @@ this file by the slices that publish them. Native `Call` and `CallBinding` recor
   and the inherited documents' entries validated, within the batch's budget.
 - **Raw proof record kinds.** `semantic_raw_proofs.record_kind` also admits `useExtension`,
   `generatedUse` and `generatedMember`, for the slices that publish extension records.
+  *Amended by [#1690: staged admission writes `useExtension` claims](1690-producer-calls.md#use-extensions).*

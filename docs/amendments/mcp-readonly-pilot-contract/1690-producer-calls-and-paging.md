@@ -17,6 +17,8 @@ callees sections each page one ordered stream:
 1. the native calls, in #1700's order;
 2. the producer references.
 
+*Amended by [#1690: producer calls are a segment between the two](1690-producer-call-rows.md#the-stream).*
+
 **Reference order.** Within a subject's segment, references are ordered by source path,
 language, start and end, then by target language, path and syntax ID. For callees the
 subject is the owner, so the owner comes first. This replaces #1684's caller order, which
@@ -50,6 +52,7 @@ These rules extend #1700's paging.
   row, native or reference, cannot fit alone fails `range_too_large`; it never returns a
   success that makes no progress. `truncationReason` is `response_bytes` when the bytes cut
   either segment and `limit` when `limit` did.
+  *Amended by [#1690: producer calls are rows of the call list, with their own counters](1690-producer-call-rows.md#call-lists).*
 - **Counts.** `boundSites`, `unprovenSites` and #1700's pinned last-page recount keep their
   native meaning. A pinned page past the native segment recounts the whole native relation.
 - **Basis.** At a pinned basis, pages neither repeat nor skip rows. A page whose
@@ -79,6 +82,8 @@ A callers or callees section's `total` counts the native calls and the whole ref
 segment; a page decodes only its own reference rows, in the order above. `nextOffset`, the
 terminal and past-total rules and the round-robin fit are unchanged.
 
+*Amended by [#1690: typed `producerCalls` rows come before the reference rows](1690-producer-call-rows.md#explore-and-the-graph).*
+
 ## Call graph: a pinned per-subject handoff
 
 A graph has no offset of its own. As in #1684, it samples the producer references of its
@@ -104,6 +109,8 @@ retained expanded subjects, and then adds the required
   whose entry did not fit. Every returned node at or after it is handed off at offset 0; a
   node without producer rows answers an empty last page.
 
+*Amended by [#1690: the sample and the handoff's counts include producer calls](1690-producer-call-rows.md#explore-and-the-graph).*
+
 **Fit.** The header, with `restartFromNode` at worst-case digits, is reserved before the
 native fit, beside #1684's counter reservation; it can move the native byte cut, never the
 fit rule. Subject entries are fitted next, in subject order at worst-case digits, then the
@@ -124,6 +131,7 @@ deadline stops at different points hand off pages that skip nothing. The native 
   tools' descriptions say that they page the calls, then the producer references, and
   that the graph's `producerHandoff` pages the producer references. The call lists'
   failures add `bounded_work`.
+  *Amended by [#1690: shorter sentences, and the handoff pages producer rows](1690-producer-call-rows.md#status-and-catalog).*
 - **Discovery.** `segment` is advertised bare, an enum without a description or default,
   and the call tools' sentences are short, so code-mode discovery of the default catalog
   grows by 96 bytes, to 18,941, inside its unchanged pin; Explore's is unchanged.
