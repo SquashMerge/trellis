@@ -108,6 +108,9 @@ pub enum RecordKind {
     SymbolInformation,
     #[serde(rename = "relationship")]
     Relationship,
+    /// How one occurrence descends into a macro expansion (#1690 C1).
+    #[serde(rename = "useExtension")]
+    UseExtension,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SymbolScope {
@@ -429,7 +432,78 @@ pub struct ProducerReference {
     pub roles: Vec<Role>,
     pub provenance_id: String,
     pub derived_from: DerivedFrom,
+    /// `call` for a producer call (#1690 C1): not a native `Call`, and never merged with one.
+    #[serde(
+        rename = "use",
+        default,
+        skip_serializing_if = "ProducerUseKind::is_reference"
+    )]
+    pub use_kind: ProducerUseKind,
+    /// The macro expansion the use descends into, when the producer reported one (#1690 C2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expansion: Option<ProducerExpansion>,
+    /// The `useExtension` claim behind `use` and `expansion`; one proof unit with
+    /// `derived_from`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_derived_from: Option<DerivedFrom>,
     pub(crate) matched_claims: u64,
+}
+
+/// What a producer reported a use as. A call proof is preferred to a reference proof.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProducerUseKind {
+    Call,
+    #[default]
+    Reference,
+}
+
+impl ProducerUseKind {
+    pub fn is_reference(&self) -> bool {
+        *self == Self::Reference
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProducerExpansion {
+    pub origin: ExpansionOrigin,
+    pub trigger: ExpansionTrigger,
+}
+
+/// Where an expanded token came from, in the order a winning proof prefers them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExpansionOrigin {
+    Source,
+    DefinitionBody,
+    Generated,
+}
+
+/// The source-level macro invocation, attribute or derive that expanded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExpansionTrigger {
+    pub kind: ExpansionTriggerKind,
+    pub range: native::Range,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExpansionTriggerKind {
+    MacroInvocation,
+    Attribute,
+    Derive,
+}
+
+/// The raw fact of a `useExtension` claim (#1690 B2): the occurrence claim it annotates, by
+/// fact digest, whether that use is a call, and its expansion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UseExtension {
+    pub occurrence: String,
+    pub call: bool,
+    pub expansion: ProducerExpansion,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

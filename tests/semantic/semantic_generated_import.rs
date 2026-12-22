@@ -85,10 +85,19 @@ struct Inproc {
 }
 
 fn inproc() -> Inproc {
+    inproc_in(workspace, |_| {})
+}
+
+/// A published checkout of the files `setup` writes, whose native artifact is as `measured`
+/// changes it.
+fn inproc_in(
+    setup: impl FnOnce(&Path),
+    measured: impl FnOnce(&mut trellis::native_evidence::Artifact),
+) -> Inproc {
     let state = tempfile::tempdir().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
-    workspace(&root);
+    setup(&root);
     let store = Store::open_for_tests(state.path(), &root).unwrap();
     let world = Inproc {
         _state: state,
@@ -97,19 +106,20 @@ fn inproc() -> Inproc {
         store,
         cancel: Arc::new(AtomicBool::new(false)),
     };
-    world.publish_native();
+    world.publish_native_with(measured);
     world
 }
 
 impl Inproc {
-    fn publish_native(&self) {
-        let (graph, native, capture) = index_workspace_bundle(
+    fn publish_native_with(&self, measured: impl FnOnce(&mut trellis::native_evidence::Artifact)) {
+        let (graph, mut native, capture) = index_workspace_bundle(
             &IndexOptions::new(self.root.clone()),
             self.store.root_id(),
             &self.cancel,
             |_| {},
         )
         .unwrap();
+        measured(&mut native);
         let leader = self.store.publication_for_tests().unwrap();
         self.store
             .publish_native(
@@ -199,6 +209,19 @@ impl Inproc {
         artifact: impl FnOnce(&str) -> Vec<u8>,
         handed_off: impl FnOnce(&Path) -> Option<ValidatedSidecar>,
     ) -> anyhow::Result<(PathBuf, PathBuf, String)> {
+        self.write_run_delta(row, languages, id, artifact, handed_off, None)
+    }
+
+    /// `write_run_with`, as a delta that re-emits the named documents on the selected base.
+    fn write_run_delta(
+        &self,
+        row: profiles::Row,
+        languages: &[&str],
+        id: &str,
+        artifact: impl FnOnce(&str) -> Vec<u8>,
+        handed_off: impl FnOnce(&Path) -> Option<ValidatedSidecar>,
+        reemitted: Option<&[&str]>,
+    ) -> anyhow::Result<(PathBuf, PathBuf, String)> {
         let state = self.state();
         let dir = fs::canonicalize(state.create_run_dir(id).unwrap()).unwrap();
         let worktree = StageInput::generated(&self.root, GenerationOrigin::TrellisRun, id, &dir)?
@@ -224,6 +247,21 @@ impl Inproc {
         };
         let table = profiles::run_generation(&row, &resolution);
         let head = self.store.index_baseline()?;
+        let delta = reemitted.map(|paths| {
+            let (sha, revision) = self
+                .store
+                .head_selection_base_identity(&pin.name)
+                .unwrap()
+                .expect("a selected base");
+            batch::DeltaSpec {
+                base: trellis::batch_descriptor::DeltaBase {
+                    base_descriptor_sha256: sha,
+                    base_source_revision: revision,
+                },
+                reemitted: paths.iter().map(|path| (*path).to_owned()).collect(),
+                base_expansions: true,
+            }
+        });
         let written = self.store.with_native_reader(head, |reader| {
             batch::write_batch(
                 reader,
@@ -234,7 +272,7 @@ impl Inproc {
                     dir: &dir,
                     generation: batch::run_generation(&table, GenerationOrigin::TrellisRun, id),
                     snapshot: false,
-                    delta: None,
+                    delta,
                     nested: None,
                     expansions: Some(batch::Expansions {
                         root: handoff.as_ref(),
@@ -1551,4 +1589,319 @@ fn a_batch_without_a_resident_handoff_has_no_extensions() {
         .unwrap();
     assert_eq!(Inproc::descriptor(&descriptor).extensions, None);
     assert!(!dir.join(batch::SNAPSHOT_EXPANSIONS_PATH).exists());
+}
+
+// ---------------------------------------------------------------------------------------
+// #1690 slice 4: `useExtension` claims, and the producer calls they prove.
+// ---------------------------------------------------------------------------------------
+
+/// `target` is called inside a macro native measurement leaves opaque, inside one it reads,
+/// named without a call, and called where the producer says nothing about the expansion.
+const MACRO_USES: &str = "macro_rules! pass { ($e:expr) => { $e }; }
+pub fn target() -> bool { true }
+pub fn caller() {
+    pass!(target());
+    assert!(target());
+    pass!(target);
+    pass!(target());
+}
+";
+const TARGET: &str = "rust-analyzer cargo fixture 0.1.0 target().";
+const CALLER: &str = "rust-analyzer cargo fixture 0.1.0 caller().";
+
+fn macro_workspace(root: &Path) {
+    fs::create_dir_all(root.join("src")).unwrap();
+    for (path, text) in [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        ("src/lib.rs", MACRO_USES),
+        ("src/other.rs", "pub fn other() {}\n"),
+        (".gitignore", ".trellis-semantic-batch*/\n"),
+    ] {
+        fs::write(root.join(path), text).unwrap();
+    }
+}
+
+/// One use of `target` on `line`: its SCIP roles, and `call` as the sidecar annotates it.
+type MacroUse = (i32, i32, Option<bool>);
+
+/// What the driver says of [`MACRO_USES`].
+const DRIVEN: [MacroUse; 4] = [
+    (3, 0, Some(true)),
+    (4, 0, Some(true)),
+    (5, 0, Some(false)),
+    (6, 0, None),
+];
+
+/// The columns of `text` in line `line` of [`MACRO_USES`].
+fn columns(line: i32, text: &str) -> (i32, i32) {
+    let start = MACRO_USES
+        .lines()
+        .nth(line as usize)
+        .unwrap()
+        .find(text)
+        .unwrap() as i32;
+    (start, start + text.len() as i32)
+}
+
+fn macro_document(uses: &[MacroUse]) -> DocSpec {
+    let mut document = DocSpec::new("src/lib.rs");
+    for (line, name, symbol) in [(1, "target", TARGET), (2, "caller", CALLER)] {
+        let (start, end) = columns(line, name);
+        document = document
+            .occurrence(&[line, start, end], &[], symbol, 1)
+            .symbol(symbol, 17, &[]);
+    }
+    for (line, roles, _) in uses {
+        let (start, end) = columns(*line, "target");
+        document = document.occurrence(&[*line, start, end], &[], TARGET, *roles);
+    }
+    document
+}
+
+/// A validated sidecar that annotates `uses` of `src/lib.rs`, whose definitions come first.
+fn macro_handoff(root: &Path, dir: &Path, uses: &[MacroUse]) -> Option<ValidatedSidecar> {
+    let artifact = fs::read(dir.join(batch::ARTIFACT_PATH)).unwrap();
+    let documents: Vec<Value> = trellis::expansions::artifact_documents(&artifact)
+        .unwrap()
+        .into_iter()
+        .map(|(path, _)| {
+            let (mut triggers, mut annotated) = (Vec::<Value>::new(), Vec::new());
+            for (index, (line, _, call)) in uses.iter().enumerate() {
+                let Some(call) = call.filter(|_| path == "src/lib.rs") else {
+                    continue;
+                };
+                let source = MACRO_USES.lines().nth(*line as usize).unwrap();
+                let range = json!([line, 4, source.len() - 1]);
+                if triggers.last().is_none_or(|last| last["range"] != range) {
+                    triggers.push(json!({"kind":"fnLike","range":range,"macro":"pass!",
+                        "annotated":null,"expansion":"complete","descended":1,"uses":0,
+                        "generated":0,"members":0,"unresolvedLocal":0,"unrepresentedCalls":0}));
+                }
+                let count = triggers.last_mut().unwrap();
+                count["uses"] = json!(count["uses"].as_u64().unwrap() + 1);
+                let (start, end) = columns(*line, "target");
+                annotated.push(json!({"occurrence":index + 2,"range":[line,start,end],
+                    "call":call,"origin":"source","trigger":triggers.len() - 1}));
+            }
+            json!({"path":path,"sha256":sha256(&fs::read(root.join(&path)).unwrap()),
+                "status":"complete","triggers":triggers,"uses":annotated,"generated":[],
+                "members":[]})
+        })
+        .collect();
+    let mut budget = trellis::expansions::Budget::of(&BatchLimits::PRODUCTION);
+    let validated = trellis::expansions::validate_driver(
+        &artifact,
+        serde_json::to_vec(&json!({"v":1,"documents":documents})).unwrap(),
+        &mut Echoed {
+            root,
+            echoed: &|_, sha| sha,
+        },
+        &mut budget,
+    );
+    Some(validated.unwrap_or_else(|failure| panic!("the handoff validates: {failure}")))
+}
+
+impl Inproc {
+    /// Publishes a resident rust-analyzer run over `documents`: a full one, or a delta that
+    /// re-emits `reemitted`.
+    fn publish_macro_run(
+        &self,
+        id: &str,
+        documents: &[DocSpec],
+        uses: &[MacroUse],
+        reemitted: Option<&[&str]>,
+    ) -> IndexPin {
+        let (dir, descriptor, sha) = self
+            .write_run_delta(
+                rust_row(),
+                &["rust"],
+                id,
+                |worktree| {
+                    let fixture = BatchFixture::from_published(&self.index_db(), &self.root)
+                        .reference("rust-analyzer");
+                    edit_scip(&fixture.scip_bytes("rust", documents), |index| {
+                        let metadata = index.metadata.as_mut().unwrap();
+                        metadata.project_root = worktree.into();
+                        metadata.tool_info.as_mut().unwrap().version =
+                            "1.99.1 (58cf8f9c 2026-10-13)".into();
+                    })
+                },
+                |dir| macro_handoff(&self.root, dir, uses),
+                reemitted,
+            )
+            .unwrap();
+        // A delta's run has its base's settings.
+        use crate::semantic_delta_import::{SETTINGS, record};
+        self.state()
+            .write_run_record(&record(id, TrustProfile::Trusted, Some(SETTINGS)))
+            .unwrap();
+        self.publish_run(id, &dir, &descriptor, &sha)
+    }
+
+    fn publish_uses(&self, uses: &[MacroUse]) -> IndexPin {
+        let documents = [macro_document(uses), DocSpec::new("src/other.rs")];
+        self.publish_macro_run(RUN_ID, &documents, uses, None)
+    }
+
+    /// Each published producer use of `target`: its line, its `use`, and its trigger's kind.
+    fn uses_at(&self, pin: IndexPin) -> Vec<(usize, String, Option<String>)> {
+        let evidence = self
+            .store
+            .producer_reference_evidence_for_tests(pin, "rust-analyzer")
+            .unwrap();
+        evidence
+            .references
+            .iter()
+            .map(|row| {
+                let value = serde_json::to_value(row).unwrap();
+                let line = MACRO_USES[..row.range.start].matches('\n').count();
+                assert_eq!(
+                    row.expansion.is_some(),
+                    row.extension_derived_from.is_some(),
+                    "{value}"
+                );
+                (
+                    line,
+                    value["use"].as_str().unwrap_or("reference").to_owned(),
+                    value["expansion"]["trigger"]["kind"]
+                        .as_str()
+                        .map(str::to_owned),
+                )
+            })
+            .collect()
+    }
+
+    /// The stored tally of producer calls at the head, over its published rows.
+    fn stored_producer_calls(&self) -> (i64, i64) {
+        rusqlite::Connection::open(self.index_db())
+            .unwrap()
+            .query_row(
+                "SELECT (SELECT sum(producer_calls) FROM semantic_payloads),\
+                 (SELECT count(*) FROM semantic_producer_references WHERE is_call=1)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+}
+
+fn row(line: usize, kind: &str, trigger: Option<&str>) -> (usize, String, Option<String>) {
+    (line, kind.to_owned(), trigger.map(str::to_owned))
+}
+
+/// C1: a use the producer calls is a producer call inside a macro native measurement left
+/// opaque; the site it measured keeps its exact native join, and a use without `call`, or
+/// without an annotation, stays a reference. Nothing native changes.
+#[test]
+fn an_annotated_call_inside_a_native_gap_is_a_producer_call() {
+    let publish = |uses: &[MacroUse]| {
+        let world = inproc_in(macro_workspace, |_| {});
+        let pin = world.publish_uses(uses);
+        (world, pin)
+    };
+    let (world, pin) = publish(&DRIVEN);
+    assert_eq!(
+        world.uses_at(pin),
+        [
+            row(3, "call", Some("macroInvocation")),
+            row(5, "reference", Some("macroInvocation")),
+            row(6, "reference", None),
+        ]
+    );
+    assert_eq!(world.stored_producer_calls(), (1, 1));
+
+    let (plain, plain_pin) = publish(&DRIVEN.map(|(line, roles, _)| (line, roles, None)));
+    let native = |world: &Inproc, pin| {
+        let rows = world.store.semantic_at(pin).unwrap();
+        let bound = rows
+            .call_bindings
+            .iter()
+            .filter(|row| row.call_id.is_some());
+        (bound.count(), rows.call_bindings.len(), rows.coverage.len())
+    };
+    assert_eq!(native(&world, pin), native(&plain, plain_pin));
+    assert_eq!(
+        native(&world, pin).0,
+        1,
+        "the call `assert!` holds is native"
+    );
+    assert_eq!(plain.stored_producer_calls(), (0, 0));
+}
+
+/// C1: both native families must have recorded the gap. Without a `callee` gap the use stays a
+/// reference; without a `reference` gap #1684 admits nothing.
+#[test]
+fn a_producer_call_needs_both_native_gaps() {
+    use trellis::native_evidence::MeasurementKind;
+    for (dropped, expected) in [
+        (
+            MeasurementKind::Callee,
+            vec![row(3, "reference", Some("macroInvocation"))],
+        ),
+        (MeasurementKind::Reference, vec![]),
+    ] {
+        let world = inproc_in(macro_workspace, |artifact| {
+            for report in &mut artifact.capability_reports {
+                for family in &mut report.families {
+                    if family.kind == dropped {
+                        family.gaps.clear();
+                    }
+                }
+            }
+        });
+        let pin = world.publish_uses(&DRIVEN[..1]);
+        assert_eq!(world.uses_at(pin), expected, "{dropped:?}");
+        assert_eq!(world.stored_producer_calls(), (0, 0));
+    }
+}
+
+/// C3's order: a call proof wins over a reference proof and an annotated one over an
+/// unannotated one, whichever claim comes first; identical occurrences share one claim, whose
+/// extension is the call.
+#[test]
+fn a_call_proof_wins_one_rows_evidence() {
+    let call = || vec![row(3, "call", Some("macroInvocation"))];
+    let reference = || vec![row(3, "reference", Some("macroInvocation"))];
+    for (uses, expected) in [
+        ([(3, 0, Some(true)), (3, 8, Some(false))], call()),
+        ([(3, 0, Some(false)), (3, 8, Some(true))], call()),
+        ([(3, 0, None), (3, 8, Some(false))], reference()),
+        ([(3, 0, Some(false)), (3, 8, None)], reference()),
+        ([(3, 0, Some(false)), (3, 0, Some(true))], call()),
+    ] {
+        let world = inproc_in(macro_workspace, |_| {});
+        let pin = world.publish_uses(&uses);
+        assert_eq!(world.uses_at(pin), expected, "{uses:?}");
+    }
+}
+
+/// Catch-up over a new native revision, witnessed or by a full rejoin that reads the capture's
+/// stored sidecar, and a delta that inherits the document, all keep its producer calls.
+#[test]
+fn producer_calls_survive_catch_up_and_delta_inheritance() {
+    let world = inproc_in(macro_workspace, |_| {});
+    let pin = world.publish_uses(&DRIVEN);
+    let uses = world.uses_at(pin);
+    assert_eq!(uses.iter().filter(|row| row.1 == "call").count(), 1);
+
+    let delta = [DocSpec::new("src/other.rs")];
+    let pin = world.publish_macro_run(OTHER_ID, &delta, &[], Some(&["src/other.rs"]));
+    assert_eq!(world.uses_at(pin), uses, "delta");
+
+    for full in [false, true] {
+        world
+            .store
+            .update_semantic_test_hooks_for_tests(|hooks| hooks.force_full_rejoin = full);
+        fs::write(
+            world.root.join("unrelated.js"),
+            format!("function unrelated() {{ return {full}; }}\n"),
+        )
+        .unwrap();
+        world.republish_with_rejoin();
+        let pin = world.store.index_baseline().unwrap();
+        assert_eq!(world.uses_at(pin), uses, "full rejoin: {full}");
+    }
 }

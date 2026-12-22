@@ -1135,6 +1135,34 @@ impl<'c> StageClaimSink<'c> {
         })
     }
 
+    /// Adds the extension claims of the already staged document `ord` in one unit, and their
+    /// number to the artifact's claim count (#1690).
+    pub(crate) fn stage_extensions(
+        &mut self,
+        ord: i64,
+        claims: impl IntoIterator<Item = CapturedClaim>,
+    ) -> Result<()> {
+        let before = self.totals.claims;
+        self.conn.execute_batch(UNIT_BEGIN)?;
+        self.current = Some(ord);
+        for claim in claims {
+            if let Err(error) = self.claim(claim) {
+                return Err(self.take_fault().unwrap_or_else(|| error.into()));
+            }
+        }
+        self.current = None;
+        self.conn.execute(
+            "UPDATE artifacts SET claims=claims+?2 WHERE ordinal=?1",
+            params![self.artifact, (self.totals.claims - before) as i64],
+        )?;
+        self.conn.execute_batch(UNIT_COMMIT)?;
+        if self.rows_since_check >= STAGE_CHECK_ROWS {
+            self.rows_since_check = 0;
+            self.budget.check()?;
+        }
+        Ok(())
+    }
+
     /// Writes the artifact's document and claim counts and ends the sink.
     pub fn finish(self) -> Result<SinkTotals> {
         self.conn

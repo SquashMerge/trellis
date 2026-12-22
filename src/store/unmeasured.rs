@@ -95,6 +95,9 @@ pub const GAP_SAMPLE_BYTES: usize = 1024;
 pub struct Candidate {
     pub path: String,
     pub line: u64,
+    /// The bytes of the written name there, `r#` included, unless the place only might spell
+    /// it. They are compared (#1690), never shown.
+    pub written: Option<std::ops::Range<usize>>,
     pub cause: &'static str,
     pub region: &'static str,
 }
@@ -2051,6 +2054,20 @@ fn exact_places<'t>(text: &'t [u8], name: &'t str) -> impl Iterator<Item = usize
         })
 }
 
+/// The token at `at` in `text` when it is exactly `name`, with a raw identifier's `r#`.
+fn written_name(text: &[u8], at: usize, name: &str) -> Option<std::ops::Range<usize>> {
+    let boundary = |byte: Option<&u8>| byte.is_none_or(|&byte| !identifier_byte(byte));
+    let end = at + name.len();
+    if name.is_empty() || text.get(at..end) != Some(name.as_bytes()) || !boundary(text.get(end)) {
+        return None;
+    }
+    let raw = at.checked_sub(2).filter(|&raw| {
+        text[raw..at] == *b"r#" && boundary(raw.checked_sub(1).map(|before| &text[before]))
+    });
+    let start = raw.unwrap_or(at);
+    boundary(start.checked_sub(1).map(|before| &text[before])).then_some(start..end)
+}
+
 /// The first offset in a kept literal's tokens `body` where it spells `name`: as written or,
 /// for a literal that is not raw, as its `text` decodes (at its start). Rust decodes no escape
 /// in a raw literal.
@@ -2326,6 +2343,16 @@ const INCLUDE_BYTES: usize = 8 << 20;
 const INCLUDE_WORDS: usize = 1 << 14;
 
 impl DocumentRegions {
+    /// The document's bytes of the token at `at`, when [`written_name`] reads `name` there.
+    fn written(&self, at: usize, name: &str) -> Option<std::ops::Range<usize>> {
+        let region = self
+            .regions
+            .iter()
+            .find(|region| region.start <= at && at < region.start + region.bytes.len())?;
+        let found = written_name(&region.bytes, at - region.start, name)?;
+        Some(region.start + found.start..region.start + found.end)
+    }
+
     /// #1795: why this document could hold a call spelled `name`, as [`Self::first`] finds it
     /// could: `Some` exactly when `first(Probe::Name(name))` is.
     fn classify(&self, name: &str) -> Option<Class> {
@@ -3066,6 +3093,7 @@ impl EvidenceResponse {
                 let row = Candidate {
                     path: document.path.clone(),
                     line: cause_line(&mut at_line)?,
+                    written: document.written(class.at, name),
                     cause: cause.code(),
                     region: class.region,
                 };

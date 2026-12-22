@@ -220,6 +220,16 @@ impl RetainedBatchRows<'_> {
         ).optional()?)
     }
 
+    /// The expansion sidecar stored with a capture (#1690 B3).
+    pub(crate) fn capture_expansions(&self, capture_id: i64) -> Result<Vec<u8>> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT expansions_bytes FROM semantic_raw_captures WHERE capture_id=?1",
+            )?
+            .query_row([capture_id], |row| row.get(0))?)
+    }
+
     /// How many captures the batch has, counted up to `limit`.
     pub(crate) fn capture_count(&self, limit: i64) -> Result<i64> {
         Ok(self.db.prepare_cached("SELECT COUNT(*) FROM (SELECT ordinal FROM semantic_raw_captures WHERE batch_id=?1 ORDER BY ordinal LIMIT ?2)")?.query_row( params![self.batch_id, limit], |row| row.get(0))?)
