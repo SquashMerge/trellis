@@ -393,7 +393,8 @@ class Asker:
                 "evidenceTier": "producer", "use": "call", "freshness": "fresh", "projection": None, "origin": "trellisRun",
                 "revisionId": self.producer["revisionId"], "targetDocument": {**row["document"], "path": self.asked[symbol]},
                 "lines": {k: source.count(b"\n", 0, row["range"][k]) + 1 for k in ("start", "end")}})
-            kind, trigger, origin = *(row["expansion"]["trigger"][k] for k in ("kind", "range")), row["expansion"]["origin"]
+            expansion = row["expansion"]
+            kind, trigger, origin = expansion["trigger"]["kind"], expansion["trigger"]["range"], expansion["origin"]
             place, at = (Place(path, r["start"], r["end"]) for r in (row["range"], trigger))
             macros, written = self.expansions.get(at, set()), origin == "source"
             bang = {m for m in macros if m.endswith("!") and re.match(rb"[\w:]+!", source[at.start:at.end])}
