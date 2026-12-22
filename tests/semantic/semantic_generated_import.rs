@@ -1945,6 +1945,10 @@ pub fn nested() {
 pub fn unread() {
     body!();
 }
+pub fn holder() {
+    #[derive(Caller)]
+    struct Inner;
+}
 ";
 const HELPER: &str = "rust-analyzer cargo fixture 0.1.0 helper().";
 
@@ -2139,9 +2143,21 @@ fn a_generated_call_is_a_producer_call_at_its_macro() {
     }
 }
 
-/// A derive whose annotated item joins no declaration has no owner; nothing around it stands in.
+/// A derive's owner is the type it annotates, also inside a function. When the annotated item
+/// joins no declaration there is no owner; nothing around it stands in.
 #[test]
 fn a_derives_owner_is_only_its_exact_item() {
+    let (world, ids) = generated_world(|_| {});
+    let inner = Driven {
+        at: (15, "Caller"),
+        annotated: Some((16, "Inner")),
+        ..DERIVE
+    };
+    let rows = world.generated_at(world.publish_generated(&[inner], &[(1, "helper")]));
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].0.contains("derive(Caller)"), "{}", rows[0].0);
+    assert_eq!(rows[0].3.as_ref(), Some(&ids["Inner"]));
+
     let (world, _) = generated_world(|_| {});
     let misplaced = Driven {
         annotated: Some((7, "struct")),
