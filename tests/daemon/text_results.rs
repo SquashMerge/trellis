@@ -243,7 +243,7 @@ fn text_results_carry_the_default_data_in_modern_mode_with_all_tools() {
             "depth":1,"maxCalls":60,"maxNodes":60}),
     );
     assert_eq!(clipped["truncationReason"], "response_bytes");
-    assert!(clipped["data"]["responseOmitted"]["nodes"].as_u64() > Some(0));
+    assert!(clipped["data"]["responseOmitted"]["edges"].as_u64() > Some(0));
     assert!(bytes > RESPONSE_BYTES, "{bytes}");
 }
 
