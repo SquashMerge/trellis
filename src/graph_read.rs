@@ -4,7 +4,7 @@
 //! reads is recorded so a byte-reduced answer can be re-evaluated without SQL (#40).
 mod sequence_callbacks;
 use crate::model::*;
-use crate::store::unmeasured::{ANY, Probe, Unmeasured, callee_gaps};
+use crate::store::unmeasured::{Probe, Unmeasured, callee_gaps};
 use crate::store::{
     AutoRunLabels, EvidenceResponse, ReadRevision, SelectedDocument, SelectedIntegrity, Store,
     V8NativeScope, id_codec, native_first, read_native_calls_v8, read_native_coverage_v8,
@@ -1952,7 +1952,7 @@ impl EvidenceResponse {
                     // A blocker outside the probed scopes matches any probe.
                     let probes = by_scope
                         .get(&(key.source_set_id.clone(), key.language.clone()))
-                        .map_or(&[ANY][..], Vec::as_slice);
+                        .map_or(&[Probe::Within(0, usize::MAX)][..], Vec::as_slice);
                     self.mcp_probe_any(document, probes, &mut unmeasured)
                 })?;
             }

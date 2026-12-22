@@ -296,7 +296,7 @@ pub enum Probe<'a> {
 }
 
 /// A probe that matches anything, for a [`Blocker`] no answer probe reads.
-pub(crate) const ANY: Probe<'static> = Probe::Within(0, usize::MAX);
+const ANY: Probe<'static> = Probe::Within(0, usize::MAX);
 
 /// The coverage diagnostic of a document whose only unmeasured source is its recorded opaque
 /// Rust token-tree gaps, exactly as native extraction (`src/native_evidence/extract.rs`)
