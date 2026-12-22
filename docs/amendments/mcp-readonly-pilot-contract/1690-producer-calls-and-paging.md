@@ -131,6 +131,7 @@ deadline stops at different points hand off pages that skip nothing. The native 
   tools' descriptions say that they page the calls, then the producer references, and
   that the graph's `producerHandoff` pages the producer references. The call lists'
   failures add `bounded_work`.
+  *Amended by [#1690: shorter sentences, and the handoff pages producer rows](1690-producer-call-rows.md#status-and-catalog).*
 - **Discovery.** `segment` is advertised bare, an enum without a description or default,
   and the call tools' sentences are short, so code-mode discovery of the default catalog
   grows by 96 bytes, to 18,941, inside its unchanged pin; Explore's is unchanged.
