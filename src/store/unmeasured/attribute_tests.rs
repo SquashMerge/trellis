@@ -285,7 +285,7 @@ fn attribute_strings_join_the_other_causes() {
 #[test]
 fn a_string_at_every_nesting_level_is_read_once() {
     let level = r#"cfg_attr("p", "#;
-    let count = 16_384;
+    let count = 2 * 1024 * 1024 / level.len();
     let text = format!("#[{}helper(\"target\")", level.repeat(count));
     assert!(spells(&text, "target"));
     assert!(!spells(&text, "p"));

@@ -661,6 +661,8 @@ pub struct Store {
     reconciled_writer: Arc<Mutex<Option<uuid::Uuid>>>,
     retention_clock: Arc<Mutex<RetentionClock>>,
     pub(crate) metrics_memo: Arc<Mutex<crate::metrics_records::MetricsMemo>>,
+    /// #1820: what the completeness probes derived from whole Rust documents.
+    pub(crate) probe_memo: Arc<Mutex<unmeasured::facts::Memo>>,
     /// Set only on an `EvidenceResponse`'s own Store, which is used only with
     /// that response's read snapshot: the pin it admitted and that revision's
     /// header values. A later read of the same pin in the response shares
@@ -1709,6 +1711,8 @@ pub struct EvidenceResponse {
     stable_lookup_keys: std::cell::RefCell<
         BTreeMap<crate::native_records::DocumentKey, Arc<BTreeMap<String, String>>>,
     >,
+    /// #1820: the whole-document facts this response's probes share.
+    pub(crate) facts: unmeasured::facts::Facts,
     /// Runtime labels for automatic producer re-runs (#660); empty unless the daemon sets them.
     auto_run: AutoRunLabels,
 }
@@ -2870,6 +2874,7 @@ impl EvidenceResponse {
             optional_recovery,
             stable_lookup_keys: _,
             auto_run: _,
+            facts: _,
         } = self;
         let snapshot_valid = fence.verify(&store, Some(&db)).is_ok();
         let snapshot = if matches!(policy, EvidenceFencePolicy::ExactPin(_)) {
@@ -13078,6 +13083,9 @@ impl Store {
             metrics_memo: Arc::new(Mutex::new(crate::metrics_records::MetricsMemo::new(
                 64 * 1024 * 1024,
             ))),
+            probe_memo: Arc::new(Mutex::new(unmeasured::facts::Memo::new(
+                unmeasured::facts::MEMO_BYTES,
+            ))),
             admitted: None,
             published_admission: Arc::default(),
             retention_clock: Arc::new(Mutex::new(RetentionClock {
@@ -15124,6 +15132,7 @@ impl Store {
         store.admitted = Some((selected.pin, selected.headers));
         let optional_recovery = OptionalRecovery::new(&store);
         Ok(EvidenceResponse {
+            facts: unmeasured::facts::Facts::new(store.probe_memo.clone()),
             store,
             db,
             fence: ReadFence(selected.pin),
@@ -15184,6 +15193,21 @@ impl Store {
     pub fn native_call_reads_for_tests(&self) -> usize {
         self.native_call_reads
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// #1820: how many whole texts the completeness probes have read to derive facts, and the
+    /// bytes of facts kept.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn probe_memo_for_tests(&self) -> (usize, usize) {
+        let memo = self.probe_memo.lock().unwrap();
+        (memo.reads(), memo.bytes())
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn limit_probe_memo_for_tests(&self, bytes: usize) {
+        self.probe_memo.lock().unwrap().limit(bytes);
     }
 
     #[cfg(feature = "test-support")]
