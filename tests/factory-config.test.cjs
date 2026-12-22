@@ -645,6 +645,29 @@ test("no pull-request workflow runs the ratchet lane", () => {
   assert.deepEqual(triggered, ["pyrefly-driver.yml", "release-candidates.yml", "resident-driver-qualify.yml", "rust-analyzer-driver.yml", "rust.yml"]);
 });
 
+// A pull request that changes an input of the resident-driver qualification must re-run it
+// (#1554): every repository path its steps name, the module of each strict test they select, and
+// the existing files the `trellis` corpus's steps edit are under the workflow's path filter.
+test("the resident-driver qualification triggers on every input its steps name", () => {
+  const text = readFileSync(join(ROOT, ".github/workflows/resident-driver-qualify.yml"), "utf8");
+  const [trigger, jobs] = [text.slice(0, text.indexOf("\njobs:")), text.slice(text.indexOf("\njobs:"))];
+  const filters = [...trigger.matchAll(/^ +- '([^']+)'$/gm)].map((match) => match[1]);
+  const inputs = new Set([/^  PROFILE: (\S+)$/m.exec(trigger)[1]]);
+  for (const step of jobs.split(/^      - /m)) {
+    const fixtures = /^ +fixtures=(\S+)$/m.exec(step)?.[1];
+    const code = step.replace(/^\s*(?:#|fixtures=).*$/gm, "").replaceAll("$fixtures", fixtures ?? "$fixtures");
+    for (const [path] of code.matchAll(/(?<![\w/.-])(?:tools|tests|src|docs)\/[\w./-]+/g)) inputs.add(path);
+    for (const [, module] of code.matchAll(/\bE2E=(\w+)::/g)) inputs.add(`tests/producer/${module}.rs`);
+  }
+  const steps = JSON.parse(readFileSync(join(ROOT, "tests/fixtures/resident-ts/trellis-steps.json"), "utf8"));
+  for (const { path } of steps.flatMap((step) => step.ops)) if (existsSync(join(ROOT, path))) inputs.add(path);
+  assert.ok(inputs.has("tests/fixtures/producers/java-gradle") && inputs.has("tests/producer/producer_e2e_resident.rs"));
+  const listed = (path) => filters.some((filter) =>
+    filter.endsWith("/**") ? `${path}/`.startsWith(filter.slice(0, -2)) : filter === path);
+  assert.deepEqual([...inputs].filter((path) => !listed(path)), []);
+  for (const filter of filters) assert.ok(existsSync(join(ROOT, filter.replace(/\/\*\*$/, ""))), filter);
+});
+
 test("verify cancellation rechecks recorded identities after descending, without PID fallback", () => {
   const source = readFileSync(join(ROOT, "tools/verify"), "utf8");
   const functions = source.slice(source.indexOf("process_identity()"), source.indexOf("# An early lane failure"));

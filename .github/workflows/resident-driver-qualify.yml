@@ -12,19 +12,51 @@ name: Resident driver qualification
 #   tools/resident-ts/qualification-v3-<target>.json
 #   tools/resident-pyrefly/qualification-<tag>-<target>.json
 #   tools/resident-java/qualification-v1-<target>.json
-# A pull request that changes a compiled-in driver, its harness or its probes re-qualifies all
-# three. The rust-analyzer driver has its own workflow, which shards a much longer run.
+# A pull request that changes what these jobs run or read re-qualifies all three: the compiled-in
+# drivers, the harnesses, the corpora and their generator, the pins, and the strict tests with
+# their helpers. tests/factory-config.test.cjs checks that every input a step names is listed.
+# Left out on purpose; dispatch this workflow on the branch when one of them matters:
+# - Trellis's own sources and scripts, which are the `trellis` corpus and the daemon under test:
+#   almost every pull request changes them, and no driver's identity depends on them. Only the
+#   files that corpus's steps edit are listed.
+# - drivers/pyrefly/**: these jobs run its published binary, not a build of the sources
+#   (pyrefly-driver.yml builds those). A source change must re-pin the driver, which changes the
+#   profile listed here.
+# The rust-analyzer driver has its own workflow, which shards a much longer run.
 on:
   workflow_dispatch:
   pull_request:
     paths:
       - '.github/workflows/resident-driver-qualify.yml'
+      # The compiled-in drivers and every producer's pin.
       - 'src/producer/drivers/**'
       - 'src/producer/java_driver.rs'
+      - 'docs/semantic-evidence/hardware/mac-mini-m5-pro-v1.json'
+      # The harnesses, and the SCIP comparison the Java and Pyrefly ones share.
       - 'tools/resident-ts/**'
       - 'tools/resident-java/**'
+      - 'tools/resident-pyrefly/**'
+      - 'tools/resident-ra/scip_read.py'
+      # The corpora: fixtures, the generated cohort, and the files trellis-steps.json edits.
       - 'tests/fixtures/resident-ts/**'
       - 'tests/fixtures/resident-java/**'
+      - 'tests/fixtures/resident-pyrefly/**'
+      - 'tests/fixtures/typescript-mixed/**'
+      - 'tests/fixtures/producers/javascript/**'
+      - 'tests/fixtures/producers/java-gradle/**'
+      - 'tests/fixtures/producers/python/**'
+      - 'tools/synthetic-cohorts/**'
+      - 'tools/selection/compare.mjs'
+      - 'tools/selection/paths.mjs'
+      - 'web/app-state.js'
+      # The strict end-to-end tests and their helpers.
+      - 'tests/producer/producer_e2e_resident.rs'
+      - 'tests/producer/producer_e2e_resident_java.rs'
+      - 'tests/producer/producer_e2e_resident_pyrefly.rs'
+      - 'tests/producer/producer_auto.rs'
+      - 'tests/support/child.rs'
+      - 'tests/support/producer.rs'
+      - 'tests/support/real_producers.rs'
 permissions:
   contents: read
 concurrency:
