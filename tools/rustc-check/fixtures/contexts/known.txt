@@ -22,12 +22,13 @@ duplicate/other: complete but for procMacros: scopes/src/lib.rs:9 `run`
 duplicate/other: producer call: scopes/src/lib.rs:9 `run`
 two-modules/right: missing: modules/src/shared.rs:7 `selected`
 
-# `complete`, and wrong: the call through the second module of a file that two modules load is taken
-# for a call of another package (#1817). These are two effects. Taking back the status removes the
-# first line. The second goes when the answer proves the call; a call listed without a target makes
-# it `unbound`.
-two-modules/shared: false complete: modules/src/lib.rs:5:43 `same`
-two-modules/shared: missing: modules/src/lib.rs:5:43 `same`
+# Two modules load one file, and rust-analyzer gives it the path of one. The call through the other is
+# listed without a target, and keeps the answer below `complete` (#1817). #1819 should prove it.
+two-modules/shared: unbound: modules/src/lib.rs:5:43 `same`
+
+# Every call is listed and proven, but not `complete`: the unproven call above, in another package, has
+# the same name, and an unproven call counts against every function of its name (#1819).
+library-and-binary/shared: textual, where it was complete
 
 # Limits that Trellis states: `aliases` and `reExports`, a function held by a variable, and calls
 # through a trait that could run the function.
