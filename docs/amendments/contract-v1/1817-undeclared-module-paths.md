@@ -21,7 +21,9 @@ a trait `impl` written by hand in one can be taken for a derived one in the othe
 to it is then external ([#1819](https://github.com/SquashMerge/trellis/issues/1819)).
 
 The package is the key's name and version together, so a dependency that shares a checkout
-crate's name at another version is another package.
+crate's name at another version is another package. The crate root counts as
+declared when the artifact has a definition of it. The self type counts only when its definition
+joins a measured declaration, so a type that a macro writes does not.
 
 This does not bind the use: which file the other path names is not resolved here. It also
 says nothing about uses written inside a file that several modules load, which rust-analyzer

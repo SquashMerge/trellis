@@ -16405,8 +16405,10 @@ fn a_rust_call_through_a_files_other_module_path_is_never_external() {
     });
     let artifact = rust_analyzer_artifact_of(&world, RUST_ANALYZER_MODULE_PATHS);
     let mut fixture = world.fixture().reference("rust-analyzer");
-    let docs = fixture.paths("rust");
-    assert_eq!(docs.len(), 11);
+    // rust-analyzer writes no document for the file that `include!` reads.
+    let mut docs = fixture.paths("rust");
+    docs.retain(|doc| doc.path != "src/pulled.rs");
+    assert_eq!(docs.len(), 10);
     let ordinal = fixture.artifact("rust", docs);
     fixture.override_artifact_raw(ordinal, artifact);
     let descriptor = world.write(&fixture);
@@ -16426,7 +16428,6 @@ fn a_rust_call_through_a_files_other_module_path_is_never_external() {
         ("src/lib.rs", "alt::renamed", "Resolved"),
         // A module in a function body, under the key of another at the crate root.
         ("src/lib.rs", "kept::renamed", "Unresolved"),
-        // rust-analyzer defines nothing in an `include!`d file.
         ("src/lib.rs", "pulled::piece", "Unresolved"),
         ("src/lib.rs", "left::nest::below::root", "Resolved"),
         ("src/lib.rs", "left::nest::leaf::tip", "Resolved"),

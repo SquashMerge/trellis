@@ -1089,10 +1089,76 @@ fn a_capture_bound_call_into_a_reemitted_document_equals_a_full_import() {
     testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
 }
 
-/// #1817: an inherited document's external use into a Rust module that a delta leaves
-/// undeclared is settled again, not copied, since the module may now be another path to a file.
-/// Here rust-analyzer moves `src/m.rs` from `m/` to `a/m/`, and `m::made` is an item a macro
-/// writes, which neither run defines.
+/// #1817: an undefined Rust name is external only while its package has no crate root in the
+/// artifact, so a delta that adds or removes the root copies no document. An edit that keeps
+/// the root still copies them.
+#[test]
+fn a_delta_that_adds_or_removes_a_crate_root_settles_the_documents_that_name_its_package() {
+    let world = world_of(
+        &[
+            ("src/lib.rs", "pub mod sub;\n"),
+            ("src/sub.rs", "pub fn f() { m::made(); }\n"),
+        ],
+        "rust",
+    );
+    let artifact = |root: bool, reemitted: bool| {
+        let symbol = |name: &str| format!("rust-analyzer cargo p 0.1.0 {name}");
+        let mut lib = DocSpec::new("src/lib.rs").occurrence(&[0, 8, 11], &[], &symbol("sub/"), 0);
+        if root {
+            lib = lib.symbol(&symbol("crate/"), 29, &[]).occurrence(
+                &[0, 0, 1, 0],
+                &[],
+                &symbol("crate/"),
+                1,
+            );
+        }
+        let mut docs = vec![lib];
+        if !reemitted {
+            docs.push(
+                DocSpec::new("src/sub.rs")
+                    .symbol(&symbol("sub/"), 29, &[])
+                    .occurrence(&[0, 0, 1, 0], &[], &symbol("sub/"), 1)
+                    .occurrence(&[0, 16, 20], &[], &symbol("m/made()."), 0),
+            );
+        }
+        world.artifact_of(&docs)
+    };
+    let run = |bytes: Vec<u8>, delta: Option<BTreeSet<String>>| {
+        world.run_artifact(TrustProfile::Restricted, bytes, delta, Some(SETTINGS))
+    };
+    let resolution = |pin: IndexPin| {
+        let semantic = world.store.semantic_at(pin).unwrap();
+        let [call] = &semantic.call_bindings[..] else {
+            panic!("one call: {:?}", semantic.call_bindings);
+        };
+        format!("{:?}", call.resolution)
+    };
+    let base = world.import(&run(artifact(false, false), None)).unwrap();
+    assert_eq!(resolution(base), "External");
+    let mut text = "pub mod sub;\n".to_owned();
+    let steps = [
+        (true, "Unresolved", false),
+        (true, "Unresolved", true),
+        (false, "External", false),
+    ];
+    for (root, expected, copied) in steps {
+        text.push_str("// edited\n");
+        world.edit(&[("src/lib.rs", Some(&text))]);
+        let reemitted = Some(BTreeSet::from(["src/lib.rs".to_owned()]));
+        let _ = testing::take_settled_documents();
+        let delta = world.import(&run(artifact(root, true), reemitted)).unwrap();
+        let sub = ("rust".to_owned(), "src/sub.rs".to_owned());
+        let work = testing::take_settled_documents();
+        assert_eq!(work.copied.contains(&sub), copied, "root {root}: {work:?}");
+        assert_eq!(resolution(delta), expected, "root {root}");
+        let full = world.import(&run(artifact(root, false), None)).unwrap();
+        testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
+    }
+}
+
+/// #1817: a derived item, which nothing defines, is external only while its type is declared in
+/// the same module. An inherited document that names one is settled again when the type's
+/// document is re-emitted.
 #[test]
 fn a_delta_that_changes_whether_a_type_is_declared_settles_the_documents_that_use_its_derives() {
     const T: &str = "#[derive(Clone)]\npub struct T;\n";

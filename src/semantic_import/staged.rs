@@ -3621,6 +3621,27 @@ fn stage_copy_candidates(
         crate::store::staging::give_up_scan(conn)?;
         return Ok(());
     }
+    // Whether a package's crate root is declared decides whether its undefined names are
+    // external (#1817). The manifest can stay the same while a root file is added or removed,
+    // and any inherited document may name the package, so a root that appears or disappears
+    // copies nothing. The scratch still holds only the base copies' symbols here.
+    if exists(
+        conn,
+        "SELECT 1 FROM scratch.delta_prior_symbols p \
+         WHERE p.symbol GLOB 'rust-analyzer cargo * crate/' \
+         AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.symbol=p.symbol) \
+         UNION ALL \
+         SELECT 1 FROM claims c JOIN coverage v ON v.source_ord=c.source_ord \
+         WHERE v.inherited=0 AND c.symbol GLOB 'rust-analyzer cargo * crate/' \
+         AND NOT EXISTS(SELECT 1 FROM scratch.delta_prior_symbols p WHERE p.symbol=c.symbol) \
+         AND NOT EXISTS(SELECT 1 FROM claims i JOIN coverage w ON w.source_ord=i.source_ord \
+                        WHERE i.symbol=c.symbol AND w.inherited=1) \
+         LIMIT 1",
+        &[],
+    )? {
+        crate::store::staging::give_up_scan(conn)?;
+        return Ok(());
+    }
     // The delta copies' presence symbols join the base copies' in the in-memory scratch,
     // under its cap.
     if !crate::store::staging::scratch_write(conn, || {
