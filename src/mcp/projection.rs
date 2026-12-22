@@ -7,10 +7,38 @@ pub mod native;
 use crate::store::mcp_read::McpProducerReference;
 use std::collections::BTreeMap;
 
+/// The producer rows a page or sample lists (#1690): its producer calls and its producer
+/// references, each with the proofs its own rows need.
 #[derive(Default)]
 pub(super) struct ReferencePage {
+    pub calls: ProducerRows,
+    pub references: ProducerRows,
+}
+
+#[derive(Default)]
+pub(super) struct ProducerRows {
     pub items: Vec<Value>,
     pub provenance: BTreeMap<String, Value>,
+}
+
+impl ProducerRows {
+    fn sidecar(&self, total: usize) -> Value {
+        json!({"total":total,"omitted":total - self.items.len(),"items":self.items,
+            "provenance":self.provenance.values().collect::<Vec<_>>()})
+    }
+
+    /// A standalone page's producer call counters and proofs; its rows are in the call list,
+    /// and compact rows carry no proof.
+    fn counters(&self, total: usize, compact: bool) -> Value {
+        let mut value = self.sidecar(total);
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("items");
+            if compact {
+                fields.remove("provenance");
+            }
+        }
+        value
+    }
 }
 
 impl ReferencePage {
@@ -27,7 +55,17 @@ impl ReferencePage {
         let mut row = json!({"document":fact.document,"revisionId":fact.revision_id,
             "range":fact.range,"targetDocument":fact.target_document,
             "targetSyntaxId":fact.target_syntax_id,"ownerSyntaxId":fact.owner_syntax_id,
-            "roles":fact.roles,"provenanceId":proof.id,"projection":reference.projection});
+            "use":fact.use_kind,"provenanceId":proof.id,"projection":reference.projection});
+        if let Some(expansion) = &fact.expansion {
+            row["expansion"] = json!(expansion);
+        }
+        let rows = if reference.is_call() {
+            producer_call(&mut row, reference)?;
+            &mut self.calls
+        } else {
+            row["roles"] = json!(fact.roles);
+            &mut self.references
+        };
         if let Some(origin) = reference.origin {
             row["origin"] = json!(origin);
         }
@@ -35,7 +73,7 @@ impl ReferencePage {
             row["subjectSyntaxId"] = json!(subject);
         }
         let value = json!(proof);
-        match self.provenance.entry(proof.id.clone()) {
+        match rows.provenance.entry(proof.id.clone()) {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(value);
             }
@@ -44,14 +82,101 @@ impl ReferencePage {
             }
             _ => {}
         }
-        self.items.push(row);
+        rows.items.push(row);
         Ok(())
     }
+}
 
-    fn sidecar(&self, total: usize) -> Value {
-        json!({"total":total,"omitted":total - self.items.len(),"items":self.items,
-            "provenance":self.provenance.values().collect::<Vec<_>>()})
+/// #1690: the fields a producer call adds to a producer row: where it is, what it spells and,
+/// for callers, who calls. It is producer evidence, never a native call: it has no call ID,
+/// ordinal, binding or binding match.
+fn producer_call(row: &mut Value, call: &McpProducerReference) -> Result<(), &'static str> {
+    let site = call
+        .site
+        .as_ref()
+        .ok_or("store_unavailable: producer call without its site")?;
+    row["evidenceTier"] = json!("producer");
+    row["freshness"] = json!(
+        call.projection
+            .as_ref()
+            .map_or(call.provenance.freshness, |projection| projection
+                .effective_freshness(call.provenance.freshness))
+    );
+    row["lines"] = site.lines.map_or(
+        Value::Null,
+        |lines| json!({"start":lines.start,"end":lines.end}),
+    );
+    row["calleeText"] = json!(site.callee_text);
+    if site.callee_text_truncated {
+        row["calleeTextTruncated"] = json!(true);
     }
+    if let Some(caller) = &site.caller {
+        row["callerLookupKey"] = json!(caller.lookup_key);
+        row["callerRole"] = json!(caller.role);
+    }
+    Ok(())
+}
+
+/// #1690: a compact producer call, beside the compact native rows: its location, callee text
+/// and expansion, with its caller's key (the caller's syntax ID without one) or its target.
+/// It writes every value out, so a list's `defaults` never apply to it.
+pub(super) fn compact_producer_call(row: &Value) -> Value {
+    let document = &row["document"];
+    let mut slim = json!({"path":document["path"],"sourceSetId":document["sourceSetId"],
+        "language":document["language"],"line":row["lines"]["start"],
+        "calleeText":row["calleeText"],"evidenceTier":row["evidenceTier"],"use":row["use"],
+        "freshness":row["freshness"]});
+    for field in ["calleeTextTruncated", "origin"] {
+        if let Some(value) = row.get(field) {
+            slim[field] = value.clone();
+        }
+    }
+    if let Some(key) = row.get("callerLookupKey") {
+        slim["callerLookupKey"] = if key.is_null() {
+            row["ownerSyntaxId"].clone()
+        } else {
+            key.clone()
+        };
+        slim["callerRole"] = row["callerRole"].clone();
+    } else {
+        let target = &row["targetDocument"];
+        slim["target"] = json!({"kind":"internal","syntaxId":row["targetSyntaxId"],
+            "path":target["path"],"sourceSetId":target["sourceSetId"],
+            "language":target["language"]});
+    }
+    slim["expansion"] = json!({"origin":row["expansion"]["origin"],
+        "trigger":row["expansion"]["trigger"]["kind"]});
+    slim
+}
+
+/// #1690: mark the gap candidates that are one of the answer's producer calls. An unmarked
+/// candidate says nothing about whether it is one.
+pub(super) fn mark_candidate_calls(
+    completeness: Option<&mut Value>,
+    calls: &std::collections::BTreeSet<(String, u64)>,
+) {
+    if calls.is_empty() {
+        return;
+    }
+    for row in completeness
+        .and_then(|completeness| completeness.get_mut("gapCandidates"))
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter(|row| row["cause"] == "name")
+    {
+        if let (Some(path), Some(line)) = (row["path"].as_str(), row["line"].as_u64())
+            && calls.contains(&(path.to_owned(), line))
+        {
+            row["producerCall"] = json!(true);
+        }
+    }
+}
+
+/// Producer calls and producer references of a relation, over every subject.
+fn segment_totals(relation: &crate::store::mcp_read::McpReferenceRelation) -> (usize, usize) {
+    let calls = relation.call_totals.iter().sum();
+    (calls, relation.totals.iter().sum::<usize>() - calls)
 }
 
 fn frame_fits(name: &str, envelope: &Value, modern: bool, cap: usize) -> bool {
@@ -65,13 +190,17 @@ fn fits_with_reference_reservation(name: &str, envelope: &Value, modern: bool, c
     // choosing a native prefix. Actual counts must not feed back into that choice.
     let mut envelope = envelope.clone();
     let max = super::wire::SAFE_INTEGER;
-    envelope["data"]["references"] = json!({"total":max,"omitted":max,"items":[],"provenance":[]});
+    let empty = json!({"total":max,"omitted":max,"items":[],"provenance":[]});
+    envelope["data"]["producerCalls"] = empty.clone();
+    envelope["data"]["references"] = empty;
     envelope["data"]["referenceCoverage"] = completeness::reference_coverage(max as u64);
     frame_fits(name, &envelope, modern, cap)
 }
 
-fn empty_reference_sidecar(mut envelope: Value) -> Value {
-    envelope["data"]["references"] = ReferencePage::default().sidecar(0);
+fn empty_reference_sidecar(mut envelope: Value, compact: bool) -> Value {
+    let empty = ProducerRows::default();
+    envelope["data"]["producerCalls"] = empty.counters(0, compact);
+    envelope["data"]["references"] = empty.sidecar(0);
     envelope["data"]["referenceCoverage"] = completeness::reference_coverage(0);
     envelope
 }
@@ -83,19 +212,24 @@ pub(super) fn with_references(
     relation: &crate::store::mcp_read::McpReferenceRelation,
     subjects: Option<&[&crate::native_records::Declaration]>,
 ) -> Result<Value, &'static str> {
-    let total: usize = relation.totals.iter().sum();
+    let (calls, references) = segment_totals(relation);
     envelope["data"]["referenceCoverage"] =
         completeness::reference_coverage(relation.unmeasured.documents);
     let mut page = ReferencePage::default();
-    envelope["data"]["references"] = page.sidecar(total);
+    envelope["data"]["producerCalls"] = page.calls.sidecar(calls);
+    envelope["data"]["references"] = page.references.sidecar(references);
     for (index, group) in relation.groups.iter().enumerate() {
         let subject = subjects.map(|subjects| subjects[index].syntax_id.as_str());
         for reference in group {
             page.push(reference, subject)?;
-            let previous =
-                std::mem::replace(&mut envelope["data"]["references"], page.sidecar(total));
+            let (field, sidecar) = if reference.is_call() {
+                ("producerCalls", page.calls.sidecar(calls))
+            } else {
+                ("references", page.references.sidecar(references))
+            };
+            let previous = std::mem::replace(&mut envelope["data"][field], sidecar);
             if !frame_fits(name, &envelope, modern, super::wire::RESPONSE_BYTES) {
-                envelope["data"]["references"] = previous;
+                envelope["data"][field] = previous;
                 return Ok(envelope);
             }
         }
@@ -177,7 +311,7 @@ impl Handoff {
     }
 }
 
-/// #1690 (D4): a call graph's producer reference sample and its handoff. Each retained
+/// #1690 (D4): a call graph's sample of producer calls and references, and its handoff. Each retained
 /// subject with producer rows gets a handoff entry, fitted in subject order at worst-case
 /// digits before any sample row; the sample fills the bytes left; then each entry takes its
 /// real offset, and entries whose subject the sample emitted whole are dropped. Subjects
@@ -207,7 +341,9 @@ pub(super) fn with_graph_references(
     let mut entries = Vec::new();
     let mut restart = None;
     // The sample's counters and coverage take their real values before any entry is fitted.
-    envelope["data"]["references"] = ReferencePage::default().sidecar(relation.totals.iter().sum());
+    let (calls, references) = segment_totals(relation);
+    envelope["data"]["producerCalls"] = ProducerRows::default().sidecar(calls);
+    envelope["data"]["references"] = ProducerRows::default().sidecar(references);
     envelope["data"]["referenceCoverage"] =
         completeness::reference_coverage(relation.unmeasured.documents);
     envelope["data"]["producerHandoff"] = handoff.reserve();
@@ -230,9 +366,9 @@ pub(super) fn with_graph_references(
     }
     let mut envelope = with_references(NAME, envelope, modern, relation, Some(subjects))?;
     let mut emitted = std::collections::BTreeMap::<&str, usize>::new();
-    for item in envelope["data"]["references"]["items"]
-        .as_array()
+    for item in ["producerCalls", "references"]
         .into_iter()
+        .filter_map(|field| envelope["data"][field]["items"].as_array())
         .flatten()
     {
         if let Some(subject) = item["subjectSyntaxId"].as_str() {
@@ -1253,12 +1389,13 @@ fn compact_data(data: &mut Value, items: &str) {
 }
 
 /// #1690: a standalone page's place in its relation's one ordered stream: the native calls
-/// (unless `segment:"producer"`), then the producer references.
+/// (unless `segment:"producer"`), then the producer calls, then the producer references.
 #[derive(Clone, Copy)]
 pub struct Stream<'a> {
     /// The stream starts with the native segment (`segment:"all"`).
     pub native: bool,
-    /// The reference segment as read for this page: its total and its window's rows.
+    /// The producer segments as read for this page, calls before references: their totals and
+    /// their window's rows.
     pub references: &'a crate::store::mcp_read::McpReferenceRelation,
     /// How many of the window's rows the page lists, a prefix of them.
     pub emitted: usize,
@@ -1303,7 +1440,7 @@ impl Paging<'_> {
         stream: None,
     };
 
-    /// The same page listing `emitted` producer references (#1690).
+    /// The same page listing `emitted` producer rows, calls and then references (#1690).
     fn emitting(self, emitted: usize) -> Self {
         match self {
             Self::Standalone {
@@ -1368,6 +1505,16 @@ impl Paging<'_> {
         }
     }
 
+    /// The relation's producer calls, on this page or not (#1690).
+    fn producer_calls(self) -> u64 {
+        match self {
+            Self::Section(section) => section.producer_calls,
+            Self::Standalone { stream, .. } => {
+                stream.map_or(0, |stream| segment_totals(stream.references).0 as u64)
+            }
+        }
+    }
+
     /// Whether this page lists the native segment: not a `segment:"producer"` page (#1690).
     fn native(self) -> bool {
         match self {
@@ -1424,15 +1571,20 @@ impl Paging<'_> {
         }
     }
 
-    /// #1690: the page's producer references and their coverage; an empty sample without a
-    /// stream.
-    fn references(self, mut envelope: Value) -> Result<Value, &'static str> {
+    /// #1690: the page's producer rows: its producer calls after the native rows of `list`,
+    /// its producer references, and their coverage; empty samples without a stream.
+    fn references(
+        self,
+        mut envelope: Value,
+        list: &str,
+        compact: bool,
+    ) -> Result<Value, &'static str> {
         let Self::Standalone {
             stream: Some(stream),
             ..
         } = self
         else {
-            return Ok(empty_reference_sidecar(envelope));
+            return Ok(empty_reference_sidecar(envelope, compact));
         };
         let mut page = ReferencePage::default();
         for reference in stream
@@ -1443,7 +1595,28 @@ impl Paging<'_> {
         {
             page.push(reference, None)?;
         }
-        envelope["data"]["references"] = page.sidecar(stream.total());
+        let (calls, references) = segment_totals(stream.references);
+        envelope["data"]["producerCalls"] = page.calls.counters(calls, compact);
+        envelope["data"]["references"] = page.references.sidecar(references);
+        let rows = envelope["data"][list]
+            .as_array_mut()
+            .ok_or("store_unavailable: call rows")?;
+        let no_native_row = rows.is_empty();
+        rows.extend(page.calls.items.into_iter().map(|row| {
+            if compact {
+                compact_producer_call(&row)
+            } else {
+                row
+            }
+        }));
+        // #1690: the marker rides on the first call row, native or producer.
+        if no_native_row {
+            mark_first_call(&mut envelope["data"], list);
+        }
+        mark_candidate_calls(
+            envelope["data"].get_mut("completeness"),
+            &stream.references.candidate_calls,
+        );
         envelope["data"]["referenceCoverage"] =
             completeness::reference_coverage(stream.references.unmeasured.documents);
         Ok(envelope)
@@ -1650,12 +1823,13 @@ pub fn outgoing_page(
                 range: 0..count,
                 compact: compacted,
                 local_closure: false,
+                producer_calls: 0,
                 paging: Some(paging),
             },
             shown,
         )
         .map(|projection| projection.envelope(id, result.owner.selected.pin, root, catching_up))
-        .and_then(|envelope| paging.references(envelope))
+        .and_then(|envelope| paging.references(envelope, "calls", compacted))
     };
     let fits = |envelope: &Value, cap| {
         fits_with_reference_reservation("trellis_outgoing_calls", envelope, modern, cap)
@@ -1708,9 +1882,10 @@ pub fn outgoing_page(
     Ok(Some(build(count, &shown, compact, emitted)?))
 }
 
-/// #1790: a standalone call list's first native call carries `list`, the answer's status
-/// scoped to its native calls. Producer reference rows (`data.references`) carry none.
-fn mark_native_calls(data: &mut Value, field: &str) {
+/// #1790, #1690: a standalone call list's first call row, native or producer, carries `list`,
+/// the answer's status scoped to its native calls. Producer reference rows
+/// (`data.references`) carry none.
+fn mark_first_call(data: &mut Value, field: &str) {
     if let Some(marker) =
         completeness::list_marker(&data["completeness"], Some(completeness::NATIVE_CALLS))
         && let Some(rows) = data[field].as_array_mut()
@@ -1897,6 +2072,7 @@ fn project_outgoing(
         offset: from,
         graph: None,
         producer_only: !paging.native(),
+        producer_calls: paging.producer_calls(),
         pinned: false,
         omitted_unproven: 0,
     };
@@ -1930,7 +2106,7 @@ fn project_outgoing(
     // `defaults` never holds it; the fitter measures the marked page. An Explore section's
     // rows are marked by the section.
     if marked {
-        mark_native_calls(&mut data, "calls");
+        mark_first_call(&mut data, "calls");
     }
     Ok(native::NativeProjection {
         data,
@@ -2136,7 +2312,14 @@ pub(super) fn call_graph_reserving(
         },
         fits,
     )
-    .map(|envelope| envelope.map(empty_reference_sidecar))
+    .map(|envelope| {
+        envelope.map(|mut envelope| {
+            envelope["data"]["producerCalls"] = ProducerRows::default().sidecar(0);
+            envelope["data"]["references"] = ProducerRows::default().sidecar(0);
+            envelope["data"]["referenceCoverage"] = completeness::reference_coverage(0);
+            envelope
+        })
+    })
 }
 
 /// #1701: the nodes a graph's completeness could name (unproven sites, unexpanded nodes),
@@ -2267,6 +2450,7 @@ fn graph_sites<'a>(
         offset: 0,
         graph: Some(detail),
         producer_only: false,
+        producer_calls: 0,
         pinned: false,
         omitted_unproven: 0,
     }
@@ -2516,6 +2700,7 @@ pub fn incoming_page(
                 range: 0..count,
                 compact,
                 local_closure: false,
+                producer_calls: 0,
                 paging: Some(paging),
             },
             native::IncomingOmitted {
@@ -2525,7 +2710,7 @@ pub fn incoming_page(
             },
         )
         .map(|projection| projection.envelope(id, result.selected.selected.pin, root, catching_up))
-        .and_then(|envelope| paging.references(envelope))
+        .and_then(|envelope| paging.references(envelope, "callers", compact))
     };
     let fits = |envelope: &Value| {
         fits_with_reference_reservation(
@@ -2736,6 +2921,7 @@ fn project_incoming(
         offset: from,
         graph: None,
         producer_only: !paging.native(),
+        producer_calls: paging.producer_calls(),
         pinned,
         omitted_unproven: if result.points_elsewhere_omitted > 0 {
             result.points_elsewhere_unproven
@@ -2811,7 +2997,7 @@ fn project_incoming(
     }
     // #1790: as for outgoing calls, after compaction.
     if marked {
-        mark_native_calls(&mut data, "callers");
+        mark_first_call(&mut data, "callers");
     }
     Ok(native::NativeProjection {
         data,

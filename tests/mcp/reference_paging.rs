@@ -12,7 +12,7 @@ use trellis::mcp::catalog::ToolSet;
 /// Producer references to `target` inside `caller`, after its one native call.
 const REFERENCES: u16 = 24;
 
-fn ask(session: &mut Session, tool: &str, arguments: Value) -> Value {
+pub(super) fn ask(session: &mut Session, tool: &str, arguments: Value) -> Value {
     let answer = session.ask(tool, arguments);
     validate_structured_content(&[json!({"name":tool,"structuredContent":answer})]);
     answer
@@ -37,7 +37,8 @@ fn reference_key(row: &Value) -> String {
     )
 }
 
-/// One page's rows in stream order: its native rows, then its reference rows.
+/// One page's rows in stream order: its native rows, then its producer rows: the calls of its
+/// call list and then its references.
 struct Page {
     answer: Value,
     native: usize,
@@ -61,6 +62,17 @@ fn pages(session: &mut Session, tool: &str, first: Value) -> Vec<Page> {
         assert_eq!(data["completeness"]["truncated"], !next.is_null(), "{data}");
         assert_eq!(answer["truncated"], !next.is_null(), "{answer}");
         let references = data["references"]["items"].as_array().unwrap().clone();
+        let (native, calls): (Vec<Value>, Vec<Value>) = data[native_rows(tool)]
+            .as_array()
+            .unwrap()
+            .iter()
+            .cloned()
+            .partition(|row| row["evidenceTier"] != "producer");
+        assert_eq!(
+            data["producerCalls"]["omitted"],
+            data["producerCalls"]["total"].as_u64().unwrap() as usize - calls.len(),
+            "{data}"
+        );
         let total = data["references"]["total"].as_u64().unwrap() as usize;
         assert_eq!(
             data["references"]["omitted"],
@@ -79,7 +91,8 @@ fn pages(session: &mut Session, tool: &str, first: Value) -> Vec<Page> {
             .map(|row| row["provenanceId"].as_str().unwrap())
             .collect();
         assert_eq!(used, proofs, "{data}");
-        let native = data[native_rows(tool)].as_array().unwrap().len();
+        let native = native.len();
+        let references: Vec<Value> = calls.into_iter().chain(references).collect();
         let listed = native + references.len();
         if let Some(limit) = arguments["limit"].as_u64() {
             assert!(listed <= limit as usize, "{data}");
@@ -404,7 +417,10 @@ pub(super) fn follow_handoff(session: &mut Session, answer: &Value) -> BTreeSet<
     );
     let broadened = !handoff["broadened"].as_array().unwrap().is_empty();
     let mut sample = BTreeMap::<String, Vec<String>>::new();
-    for item in data["references"]["items"].as_array().unwrap() {
+    for item in ["producerCalls", "references"]
+        .iter()
+        .flat_map(|field| data[*field]["items"].as_array().unwrap())
+    {
         sample
             .entry(item["subjectSyntaxId"].as_str().unwrap().to_owned())
             .or_default()

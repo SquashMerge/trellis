@@ -202,11 +202,15 @@ pub fn entry() -> Value {
     // an endpoint's HTTP callers never carry either. The resolved target's kind, not the
     // page's rows or optional native metadata, tells the two apart.
     let reference_tag = json!({"required":["type"],"properties":{"type":{"const":"references"}}});
+    // #1690: a section's producer calls are the call lists' rows, which the amendment
+    // specifies; like its native call rows, they stay open here, within the entry's budget.
+    let producer_tag = json!({"required":["type"],"properties":{
+        "type":{"enum":["producerCalls","references"]}}});
     let calls = json!({"properties":{"aspect":{"enum":["callers","callees"]}}});
     let call_meta = json!({"required":["meta"],
         "properties":{"meta":{"required":["referenceCoverage","referenceProvenance"]}}});
     let http_callers = json!({"properties":{
-        "rows":{"not":{"contains":reference_tag}},
+        "rows":{"not":{"contains":producer_tag}},
         "meta":{"properties":{"referenceCoverage":false,"referenceProvenance":false}}}});
     let mut data = object(
         json!({"resolved":{"type":["object","null"],"required":["kind"],"properties":{"kind":{"enum":KINDS}}},

@@ -355,7 +355,13 @@ pub(in crate::semantic_import) fn producer_reference(
         text(&row.provenance_id),
         text(&row.derived_from.provenance_id),
         text(&row.derived_from.fact_digest),
+        row.extension_derived_from.as_ref().map_or(0, derived_from),
     ])
+}
+
+/// The owned bytes of a derivation, without its root.
+pub(in crate::semantic_import) fn derived_from(value: &semantic::DerivedFrom) -> u64 {
+    text(&value.provenance_id) + text(&value.fact_digest)
 }
 
 pub(in crate::semantic_import) fn producer_use(
