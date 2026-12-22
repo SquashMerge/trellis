@@ -1,0 +1,1 @@
+pub fn windows_only() -> i32 { crate::hidden_call!() }

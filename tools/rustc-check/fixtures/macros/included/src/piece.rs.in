@@ -1,0 +1,3 @@
+pub fn same() -> i32 {
+    selected()
+}

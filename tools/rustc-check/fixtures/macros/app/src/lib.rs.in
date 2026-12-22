@@ -1,0 +1,135 @@
+#![allow(dead_code, unused)]
+#![feature(macro_metavar_expr_concat)]
+// Every function here is a "who calls X" question; ../../cases.toml holds the answers.
+pub fn t_text_only(x: i32) -> i32 { x }
+pub fn t_inc_inactive(x: i32) -> i32 { x }
+pub fn t_plain(x: i32) -> i32 { x }
+pub fn t_dropped(x: i32) -> i32 { x }
+pub fn t_strung(x: i32) -> i32 { x }
+pub fn t_twice(x: i32) -> i32 { x }
+pub fn t_body(x: i32) -> i32 { x }
+pub fn t_never(x: i32) -> i32 { x }
+pub fn t_arm_a(x: i32) -> i32 { x }
+pub fn t_arm_b(x: i32) -> i32 { x }
+pub fn t_method_arg(x: i32) -> i32 { x }
+pub fn t_outdir(x: i32) -> i32 { x }
+pub fn t_outdir_inactive(x: i32) -> i32 { x }
+pub fn t_included(x: i32) -> i32 { x }
+pub fn t_unhygienic(x: i32) -> i32 { x }
+pub fn t_cfg_out(x: i32) -> i32 { x }
+pub fn t_cfg_in_macro(x: i32) -> i32 { x }
+pub fn t_invented(x: i32) -> i32 { x }
+pub fn t_assembled(x: i32) -> i32 { x }
+pub fn t_code(x: i32) -> i32 { x }
+pub fn t_swap_a(x: i32) -> i32 { x }
+pub fn t_swap_b(x: i32) -> i32 { x }
+pub fn t_quoted(x: i32) -> i32 { x }
+pub fn t_attr_invented(x: i32) -> i32 { x }
+pub fn t_gutted(x: i32) -> i32 { x }
+pub fn t_gut_new(x: i32) -> i32 { x }
+pub fn t_derived(x: i32) -> i32 { x }
+pub fn t_helper(x: i32) -> i32 { x }
+pub fn x_renamed(x: i32) -> i32 { x }
+pub fn x(x: i32) -> i32 { x }
+pub fn t_nested(x: i32) -> i32 { x }
+pub fn t_recursive(x: i32) -> i32 { x }
+pub fn t_capture(x: i32) -> i32 { x }
+pub fn t_hidden(x: i32) -> i32 { x }
+pub fn t_inner_template(x: i32) -> i32 { x }
+pub fn t_keep(x: i32) -> i32 { x }
+pub fn t_fnptr(x: i32) -> i32 { x }
+pub fn t_when_extra(x: i32) -> i32 { x }
+pub fn t_select(x: i32) -> i32 { x }
+pub fn t_orphan(x: i32) -> i32 { x }
+pub fn t_orphan_only(x: i32) -> i32 { x }
+pub fn t_pattern(x: i32) -> i32 { x }
+pub fn t_alias(x: i32) -> i32 { x }
+pub fn t_shadow(x: i32) -> i32 { x }
+pub fn t_named(x: i32) -> i32 { x }
+pub fn t_concat(x: i32) -> i32 { x }
+pub fn t_aliased_macro(x: i32) -> i32 { x }
+pub fn t_shadowed_first(x: i32) -> i32 { x }
+pub fn t_shadowed_second(x: i32) -> i32 { x }
+pub fn t_forwarded(x: i32) -> i32 { x }
+pub fn t_mod_macro(x: i32) -> i32 { x }
+pub fn t_lit_only(x: i32) -> i32 { x }
+pub fn t_uncompiled_invention(x: i32) -> i32 { x }
+pub fn t_raw_never(x: i32) -> i32 { x }
+pub fn t_raw_plain(x: i32) -> i32 { x }
+pub fn t_raw_cfg(x: i32) -> i32 { x }
+pub fn t_decl_and_cfg(x: i32) -> i32 { x }
+pub fn t_body_cfg(x: i32) -> i32 { x }
+pub fn t_two_modules(x: i32) -> i32 { x }
+pub fn t_label_cfg(x: i32) -> i32 { x }
+/// A constant: `keep_id!` and `format_args!` below use it, and nothing can call it (#1793).
+pub const PRESENT: i32 = 1;
+macro_rules! keep { ($e:expr) => { $e }; }
+macro_rules! keep_id { ($i:ident) => { let _ = $i; }; }
+macro_rules! drop_it { ($($t:tt)*) => {}; }
+macro_rules! strung { ($($t:tt)*) => { stringify!($($t)*) }; }
+macro_rules! twice { ($e:expr) => { $e + { fn t_twice(x: i32) -> i32 { x } $e } }; }
+macro_rules! body { () => { crate::t_body(1) }; }
+macro_rules! never { () => { crate::t_never(1) }; }
+macro_rules! arms { (a) => { crate::t_arm_a(1) }; (b) => { crate::t_arm_b(1) }; }
+macro_rules! call { ($e:expr, $m:ident) => { $e.$m() }; }
+macro_rules! nested { ($($t:tt)*) => { nested2!($($t)*) }; }
+macro_rules! nested2 { ($f:ident $x:expr) => { crate::$f($x) }; }
+macro_rules! recursive { ($f:ident;) => { 0 }; ($f:ident; $a:tt $($r:tt)*) => { $f($a) + recursive!($f; $($r)*) }; }
+macro_rules! makes_macro { ($name:ident, $e:expr) => { macro_rules! $name { () => { $e }; } }; }
+/// Only cfg'd-out code expands this, so its body stands for a call nothing compiled.
+#[macro_export] macro_rules! hidden_call { () => { $crate::t_hidden(1) }; }
+/// Expanded once here, and again in code no target compiles.
+#[macro_export] macro_rules! orphan_only { () => { $crate::t_orphan_only(1) }; }
+#[cfg(windows)] mod onlywin;
+pub mod generated { include!(concat!(env!("OUT_DIR"), "/generated.rs")); }
+pub struct S; impl S { pub fn meth(&self) -> i32 { 1 } }
+pub mod other { pub fn t_shadow(x: i32) -> i32 { x } }
+pub fn plain() -> i32 { keep!(t_plain(1)) }
+pub fn present() { keep_id!(PRESENT); let _ = format_args!("{PRESENT}"); }
+pub fn dropped() { drop_it!(t_dropped(1)); }
+pub fn strung() -> &'static str { strung!(t_strung(1)) }
+pub fn twice() -> i32 { twice!(t_twice(1)) }
+pub fn body() -> i32 { body!() }
+pub fn arm() -> i32 { arms!(a) }
+pub fn method() -> i32 { call!(S, meth) + keep!(S.meth()) }
+pub fn text_only() -> &'static str { include_str!("../gen/text.js") }
+include!("../gen/inactive.inc");
+pub fn included() -> i32 { include!("../gen/piece.inc") }
+pub fn cross() -> i32 { macros::cross!(t_method_arg(1)) + macros::unhygienic!() }
+#[cfg(feature = "extra")] pub fn cfg_out() -> i32 { keep!(t_cfg_out(1)) }
+pub fn cfg_in_macro() -> i32 { keep!({ #[cfg(feature = "extra")] { t_cfg_in_macro(1); } 0 }) }
+pub fn when_extra() { macros::when_extra!(t_when_extra(1);); }
+pub fn select() -> i32 { cfg_select! { windows => { t_select(1) } _ => { 0 } } }
+pub fn invented() -> i32 { pm::invent!() + pm::assemble!() + pm::code!("crate::t_code(1)") }
+pub fn renamed() -> i32 { pm::rename!(x) }
+pub fn swapped() -> i32 { pm::swap!(t_swap_a t_swap_b) }
+pub fn ignored() -> i32 { pm::ignore!(t_dropped(1)); 0 }
+pub fn quoted() -> &'static str { pm::quote_text!(t_quoted(1)) }
+#[pm::tag] pub fn tagged() -> i32 { 0 }
+#[pm::gut] pub fn gutted() -> i32 { t_gutted(1) }
+#[derive(pm::Caller, Clone, Debug)] #[caller(with = "t_helper")] pub struct Derived;
+pub fn nest() -> i32 { nested!(t_nested 1) + recursive!(t_recursive; 1 2 3) }
+makes_macro!(inner_template, t_inner_template(1));
+pub fn fnptr() -> i32 { [1].into_iter().map(|v| keep!(v)).map(keep!(t_fnptr)).sum() }
+pub fn capture() -> String { let t_named = 1; format!("{PRESENT:>t_named$} {t_capture}", t_capture = t_capture(1)) }
+pub fn pattern(v: Option<i32>) -> bool { matches!(v, Some(n) if t_pattern(n) == 1) }
+pub fn shadow() -> i32 { keep!(other::t_shadow(1)) }
+pub fn alias() -> i32 { use crate::t_alias as renamed_import; keep!(renamed_import(1)) }
+pub fn orphan() -> i32 { orphan_only!() }
+mod rawdoc;
+/// Expanded only through an alias, only where nothing compiles it.
+#[macro_export] macro_rules! aliased_macro { () => { $crate::t_aliased_macro(1) }; }
+#[cfg(feature = "extra")] pub mod aliasing { use crate::aliased_macro as am; pub fn f() -> i32 { am!() } }
+macro_rules! shadowed { () => { crate::t_shadowed_first(1) }; }
+pub fn first() -> i32 { shadowed!() }
+macro_rules! shadowed { () => { crate::t_shadowed_second(1) }; }
+macro_rules! forward { ($m:ident, $($t:tt)*) => { $m!($($t)*) }; }
+pub fn forwarded() -> i32 { forward!(keep, t_forwarded(1)) }
+macro_rules! in_mod { ($n:ident, $e:expr) => { pub mod $n { pub fn g() -> i32 { $e } } }; }
+in_mod!(emitted, crate::t_mod_macro(1));
+mod lit;
+mod kept_and_cfg;
+pub mod twice_a { pub fn pick() -> i32 { crate::t_two_modules(1) } #[path = "shared.rs"] pub mod shared; }
+pub mod twice_b { pub fn pick() -> i32 { 0 } #[path = "../twice_a/shared.rs"] pub mod shared; }
+#[cfg(feature = "extra")] pub fn uncompiled_invention() -> i32 { pm::code_hex!() }
+#[cfg(test)] mod tests { #[test] fn t() { assert_eq!(super::t_plain(1), 1, "{}", super::t_named(2)); } }

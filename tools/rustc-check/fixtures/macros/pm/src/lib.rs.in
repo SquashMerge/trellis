@@ -1,0 +1,85 @@
+//! Proc macros that ignore, rename, invent, re-span and stringify tokens.
+extern crate proc_macro;
+use proc_macro::{Group, Ident, Literal, Span, TokenStream, TokenTree};
+
+/// Drops every token.
+#[proc_macro]
+pub fn ignore(_: TokenStream) -> TokenStream {
+    "()".parse().unwrap()
+}
+/// `rename!(x)` calls `x_renamed` at `x`'s own span.
+#[proc_macro]
+pub fn rename(input: TokenStream) -> TokenStream {
+    let first = input.into_iter().next().unwrap();
+    let mut out: TokenStream = "crate::".parse().unwrap();
+    out.extend([TokenTree::Ident(Ident::new(&format!("{first}_renamed"), first.span()))]);
+    out.extend("(1)".parse::<TokenStream>().unwrap());
+    out
+}
+/// Invents a call to `crate::t_invented`, spelled nowhere in the invocation.
+#[proc_macro]
+pub fn invent(_: TokenStream) -> TokenStream {
+    "crate::t_invented(1)".parse().unwrap()
+}
+/// Invents a call whose name is assembled, at the call site.
+#[proc_macro]
+pub fn assemble(_: TokenStream) -> TokenStream {
+    let name = ["t_", "assem", "bled"].concat();
+    let mut out: TokenStream = "crate::".parse().unwrap();
+    out.extend([TokenTree::Ident(Ident::new(&name, Span::call_site()))]);
+    out.extend("(1)".parse::<TokenStream>().unwrap());
+    out
+}
+/// Turns a string literal into code.
+#[proc_macro]
+pub fn code(input: TokenStream) -> TokenStream {
+    let text = input.into_iter().next().unwrap().to_string();
+    text.trim_matches('"').parse().unwrap()
+}
+/// Emits the first identifier with the second one's span: the source at that place spells a lie.
+#[proc_macro]
+pub fn swap(input: TokenStream) -> TokenStream {
+    let ids: Vec<_> = input.into_iter().filter(|t| matches!(t, TokenTree::Ident(_))).collect();
+    let mut out: TokenStream = "crate::".parse().unwrap();
+    out.extend([TokenTree::Ident(Ident::new(&ids[0].to_string(), ids[1].span()))]);
+    out.extend("(1)".parse::<TokenStream>().unwrap());
+    out
+}
+/// Expands to a string of its tokens.
+#[proc_macro]
+pub fn quote_text(input: TokenStream) -> TokenStream {
+    TokenTree::Literal(Literal::string(&input.to_string())).into()
+}
+/// Keeps the item and adds a sibling that calls `crate::t_attr_invented`.
+#[proc_macro_attribute]
+pub fn tag(_: TokenStream, item: TokenStream) -> TokenStream {
+    let mut out = item;
+    out.extend("const _: fn() -> i32 = || crate::t_attr_invented(1);".parse::<TokenStream>().unwrap());
+    out
+}
+/// Replaces the item's body.
+#[proc_macro_attribute]
+pub fn gut(_: TokenStream, item: TokenStream) -> TokenStream {
+    item.into_iter()
+        .map(|t| match t {
+            TokenTree::Group(g) if g.delimiter() == proc_macro::Delimiter::Brace => {
+                Group::new(g.delimiter(), "crate::t_gut_new(1)".parse().unwrap()).into()
+            }
+            t => t,
+        })
+        .collect()
+}
+/// A derive whose impl calls `crate::t_derived` and the function its helper attribute names.
+#[proc_macro_derive(Caller, attributes(caller))]
+pub fn caller(input: TokenStream) -> TokenStream {
+    let tokens: Vec<_> = input.into_iter().collect();
+    let name = tokens.iter().skip_while(|t| t.to_string() != "struct").nth(1).unwrap().to_string();
+    let text: String = tokens.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" ");
+    let with = text.split("with = \"").nth(1).and_then(|t| t.split('"').next()).unwrap_or("t_derived");
+    format!("impl {name} {{ pub fn run_derived(&self) -> i32 {{ crate::t_derived(1) + crate::{with}(1) }} }}").parse().unwrap()
+}
+/// Invents a name no source text spells; only inactive code invokes it.
+#[proc_macro]
+pub fn code_hex(_: TokenStream) -> TokenStream {
+    ["crate::t_uncompiled_", "invention(1)"].concat().parse().unwrap()
+}
