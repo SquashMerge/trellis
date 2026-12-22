@@ -20,7 +20,7 @@ use super::{
         BasisFor, Bytes, DocumentJoinState, GlobalJoinReads, JoinFacts, JoinSink, JoinStore,
         MethodSummary, OccurrenceRow, ProofIdentities, ProofRef, RelationshipRow,
     },
-    keys::rust_module_symbols,
+    keys::rust_crate_and_impl_type,
     mapped_range, occurrence_endpoints, range_endpoints, rejoin_provenance_id, source_role_sites,
 };
 use crate::{
@@ -716,12 +716,11 @@ fn decode_reserved_claim(
 /// A delta join's copy scan (#1656): the symbols whose global facts the documents the delta
 /// does not inherit may change, held within the scan's own allowance. Captured discovery loads every
 /// document's claims; a candidate (a `delta_copies` row) any of whose claims names one of the
-/// symbols is dropped there, and settled. So is one that names anything in a Rust module they
-/// declare, defined or not: declaring the module decides whether an undefined name is external
+/// symbols is dropped there, and settled. So is one that names an item of a Rust trait `impl` for
+/// one of them: whether the type is declared decides whether an undefined item is external
 /// (#1817).
 struct DeltaScan {
     symbols: HashSet<String>,
-    modules: HashSet<String>,
 }
 
 impl DeltaScan {
@@ -729,9 +728,9 @@ impl DeltaScan {
     fn names(&self, claims: &DocumentClaims) -> bool {
         let scanned = |text: &str| {
             self.symbols.contains(text)
-                || (!self.modules.is_empty()
-                    && rust_module_symbols(text)
-                        .is_some_and(|(module, _)| self.modules.contains(&module)))
+                || rust_crate_and_impl_type(text)
+                    .and_then(|(_, self_type)| self_type)
+                    .is_some_and(|self_type| self.symbols.contains(&self_type))
         };
         claims
             .claims
@@ -2388,30 +2387,20 @@ impl StagedJoin<'_> {
         let allowance = crate::store::staging::scan_allowance();
         let mut held = 0u64;
         let mut symbols = HashSet::new();
-        let mut modules = HashSet::new();
         let mut statement = conn.prepare("SELECT symbol FROM scratch.delta_prior_symbols")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             self.ctx.check_cancel()?;
             let symbol = row.get_ref(0)?.as_str()?;
-            let bytes = sizes::map_entries::<String, ()>(1)?.saturating_add(sizes::text(symbol));
-            // A module is held in both sets. A crate root is never an undeclared module.
-            let module = symbol.ends_with('/')
-                && rust_module_symbols(symbol)
-                    .is_some_and(|(module, root)| module == symbol && module != root);
-            held = held.saturating_add(bytes);
-            if module {
-                held = held.saturating_add(bytes);
-            }
+            held = held
+                .saturating_add(sizes::map_entries::<String, ()>(1)?)
+                .saturating_add(sizes::text(symbol));
             if held > allowance {
                 return Ok(false);
             }
-            if module {
-                modules.insert(symbol.to_owned());
-            }
             symbols.insert(symbol.to_owned());
         }
-        *self.ctx.delta_scan.borrow_mut() = Some(DeltaScan { symbols, modules });
+        *self.ctx.delta_scan.borrow_mut() = Some(DeltaScan { symbols });
         Ok(true)
     }
 

@@ -1,5 +1,11 @@
 pub mod left;
 pub mod right;
+pub mod util;
+#[path = "alt.rs"]
+pub mod alt;
+pub mod pulled {
+    include!("pulled.rs");
+}
 pub mod kept {
     #[derive(Clone)]
     pub struct Item;
@@ -25,4 +31,11 @@ pub fn second() {
 pub fn written(item: &kept::Item) {
     let _ = item.clone();
     made::built();
+}
+pub fn third() {
+    alt::renamed();
+    pulled::piece();
+    #[path = "alt.rs"]
+    mod kept;
+    kept::renamed();
 }

@@ -1094,29 +1094,34 @@ fn a_capture_bound_call_into_a_reemitted_document_equals_a_full_import() {
 /// Here rust-analyzer moves `src/m.rs` from `m/` to `a/m/`, and `m::made` is an item a macro
 /// writes, which neither run defines.
 #[test]
-fn a_delta_that_changes_whether_a_module_is_declared_settles_the_documents_that_use_it() {
-    const M: &str = "macro_rules! w { () => { pub fn made() {} } }\nw!();\n";
+fn a_delta_that_changes_whether_a_type_is_declared_settles_the_documents_that_use_its_derives() {
+    const T: &str = "#[derive(Clone)]\npub struct T;\n";
+    const U: &str = "#[derive(Clone)]\npub struct U;\n";
     let world = world_of(
         &[
-            ("src/lib.rs", "pub fn f() { m::made(); }\n"),
-            ("src/m.rs", M),
+            ("src/lib.rs", "pub fn f(t: &m::T) { t.clone(); }\n"),
+            ("src/m.rs", T),
         ],
         "rust",
     );
-    let artifact = |module: &str, m: &str, reemitted: bool| {
+    let artifact = |module: &str, item: &str, m: &str, reemitted: bool| {
         let symbol = |name: &str| format!("rust-analyzer cargo p 0.1.0 {name}");
         let lines = m.lines().count() as i32;
+        let item = symbol(&format!("{module}{item}"));
         let mut docs = vec![
             DocSpec::new("src/m.rs")
                 .symbol(&symbol(module), 29, &[])
-                .occurrence(&[0, 0, lines, 0], &[], &symbol(module), 1),
+                .occurrence(&[0, 0, lines, 0], &[], &symbol(module), 1)
+                .symbol(&item, 49, &[])
+                .occurrence(&[1, 11, 12], &[], &item, 1),
         ];
         if !reemitted {
+            let clone = symbol("m/impl#[T][Clone]clone().");
             docs.push(
                 DocSpec::new("src/lib.rs")
                     .symbol(&symbol("crate/"), 29, &[])
                     .occurrence(&[0, 0, 1, 0], &[], &symbol("crate/"), 1)
-                    .occurrence(&[0, 16, 20], &[], &symbol("m/made()."), 0),
+                    .occurrence(&[0, 23, 28], &[], &clone, 0),
             );
         }
         world.artifact_of(&docs)
@@ -1131,19 +1136,26 @@ fn a_delta_that_changes_whether_a_module_is_declared_settles_the_documents_that_
         };
         format!("{:?}", call.resolution)
     };
-    let mut text = M.to_owned();
-    let base = world.import(&run(artifact("m/", M, false), None)).unwrap();
+    let base = world
+        .import(&run(artifact("m/", "T#", T, false), None))
+        .unwrap();
     assert_eq!(resolution(base), "External");
-    for (module, expected) in [("a/m/", "Unresolved"), ("m/", "External")] {
-        text.push_str("// edited\n");
+    // The type moves to another module, comes back, and is renamed.
+    let steps = [
+        ("a/m/", "T#", T, "Unresolved"),
+        ("m/", "T#", T, "External"),
+        ("m/", "U#", U, "Unresolved"),
+    ];
+    for (edit, (module, item, text, expected)) in steps.into_iter().enumerate() {
+        let text = format!("{text}// edit {edit}\n");
         world.edit(&[("src/m.rs", Some(&text))]);
         let reemitted = Some(BTreeSet::from(["src/m.rs".to_owned()]));
         let delta = world
-            .import(&run(artifact(module, &text, true), reemitted))
+            .import(&run(artifact(module, item, &text, true), reemitted))
             .unwrap();
-        assert_eq!(resolution(delta), expected, "{module}");
+        assert_eq!(resolution(delta), expected, "{module}{item}");
         let full = world
-            .import(&run(artifact(module, &text, false), None))
+            .import(&run(artifact(module, item, &text, false), None))
             .unwrap();
         testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
     }

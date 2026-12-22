@@ -12,8 +12,8 @@ use super::{
         JoinStore, OccurrenceRow,
     },
     keys::{
-        claim_target, defining_key, in_undeclared_module, scoped_declaration_targets,
-        scoped_symbol_key, using_key,
+        claim_target, defining_key, may_be_declared, scoped_declaration_targets, scoped_symbol_key,
+        using_key,
     },
     measured::{MeasuredFacts, ReferenceGap, ScopedKey},
     memory::{MemoryJoinSink, MemoryJoinStore},
@@ -752,14 +752,14 @@ fn resolve_targets<S: JoinStore, I: DocumentJoinState>(
     let mut asserted = scoped_declaration_targets(store, index, &scoped, operation)?;
     // A symbol the artifact never declares nor describes is external, unless a source of this
     // language wasn't read (#576) or was admitted over a per-document cap with no claims (#634):
-    // the producer saw it, but its claims are dropped. Nor is one in a module of the
-    // artifact's own crates that nothing declares: it may be another path to a file that
-    // several modules load (#1817).
+    // the producer saw it, but its claims are dropped. Nor is one in the artifact's own
+    // crates, unless a derive wrote it: it may be another path to a file that several modules
+    // load (#1817).
     if asserted.is_empty()
         && key.scope == semantic::SymbolScope::Global
         && index.presence(symbol, None)? == (false, false)
         && !store.has_unclaimed_source(&doc.language)?
-        && !in_undeclared_module(store, index, symbol, doc, target.as_ref(), operation)?
+        && !may_be_declared(store, index, symbol, doc, target.as_ref(), operation)?
     {
         store.reserve_operation(operation, || {
             staged::sizes::sum(&[

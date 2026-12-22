@@ -21,6 +21,8 @@ fn fixture() -> (Vec<(String, String)>, Vec<DocSpec>) {
         (path.to_owned(), text)
     };
     let files = std::iter::once(read("Cargo.toml"))
+        // rust-analyzer has no document for the file that `include!` reads.
+        .chain([read("src/pulled.rs")])
         .chain(index.documents.iter().map(|d| read(&d.relative_path)))
         .collect();
     let documents = index
@@ -61,6 +63,8 @@ async fn callers_through_another_module_path_are_listed_and_never_complete() {
         ("src/shared.rs::same", 1, 2, 1),
         ("src/deep/leaf.rs::tip", 2, 1, 0),
         ("src/deep/below.rs::root", 1, 1, 0),
+        ("src/alt.rs::renamed", 1, 2, 0),
+        ("src/pulled.rs::piece", 0, 1, 0),
     ] {
         let incoming = session.ask(
             "trellis_incoming_calls",

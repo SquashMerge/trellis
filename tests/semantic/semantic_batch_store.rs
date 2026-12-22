@@ -16406,7 +16406,7 @@ fn a_rust_call_through_a_files_other_module_path_is_never_external() {
     let artifact = rust_analyzer_artifact_of(&world, RUST_ANALYZER_MODULE_PATHS);
     let mut fixture = world.fixture().reference("rust-analyzer");
     let docs = fixture.paths("rust");
-    assert_eq!(docs.len(), 8);
+    assert_eq!(docs.len(), 11);
     let ordinal = fixture.artifact("rust", docs);
     fixture.override_artifact_raw(ordinal, artifact);
     let descriptor = world.write(&fixture);
@@ -16423,6 +16423,11 @@ fn a_rust_call_through_a_files_other_module_path_is_never_external() {
     let expected = [
         // rust-analyzer describes this derived method here, so it was never external.
         ("src/lib.rs", "item.clone", "Unresolved"),
+        ("src/lib.rs", "alt::renamed", "Resolved"),
+        // A module in a function body, under the key of another at the crate root.
+        ("src/lib.rs", "kept::renamed", "Unresolved"),
+        // rust-analyzer defines nothing in an `include!`d file.
+        ("src/lib.rs", "pulled::piece", "Unresolved"),
         ("src/lib.rs", "left::nest::below::root", "Resolved"),
         ("src/lib.rs", "left::nest::leaf::tip", "Resolved"),
         ("src/lib.rs", "left::shared::same", "Resolved"),
@@ -16434,6 +16439,10 @@ fn a_rust_call_through_a_files_other_module_path_is_never_external() {
         ("src/main.rs", "mine::same", "Unresolved"),
         ("src/main.rs", "old::right::shared::same", "External"),
         ("src/main.rs", "std::process::id", "External"),
+        // The binary loads `alt.rs` as `util`, which in the library is another file.
+        ("src/main.rs", "util::renamed", "Unresolved"),
+        // A derive in the library's `util` wrote it.
+        ("src/main.rs", "Part.clone", "External"),
     ]
     .map(|(document, callee, resolution)| {
         (
