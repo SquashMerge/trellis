@@ -2,20 +2,20 @@
 # missing, and when one is no longer true: a change that fixes a case removes its line. A line isn't
 # in itself a broken promise: only a `false ...` one contradicts a status. See ../../README.md.
 
-# The call is there as a producer reference only, which claims no call. That is honest, and listed
-# calls from the producer (#1690, #1789) should turn these into rows.
-argument/other-crate: reference only: app/src/lib.rs:98 `t_method_arg`
-argument/twice: reference only: app/src/lib.rs:91 `t_twice`
-argument: reference only: app/src/lib.rs:87 `t_plain`
-macro-forwarded: reference only: app/src/lib.rs:127 `t_forwarded`
-macro-makes-module: reference only: app/src/lib.rs:129 `t_mod_macro`
-matches: reference only: app/src/lib.rs:115 `t_pattern`
-method: reference only: app/src/lib.rs:94:35 `meth`
-method: reference only: app/src/lib.rs:94:51 `meth`
-nested: reference only: app/src/lib.rs:111 `t_nested`
-recursion: reference only: app/src/lib.rs:111 `t_recursive`
-same-name/module: reference only: app/src/lib.rs:116 `t_shadow`
-two-modules/first: reference only: app/src/twice_a/shared.rs:3 `pick`
+# rust-analyzer found the call in a macro, and it is listed as a producer call (#1690). That is honest:
+# it isn't counted, and proves nothing. A settled answer (#1789) should turn these into proven rows.
+argument/other-crate: producer call: app/src/lib.rs:98 `t_method_arg`
+argument/twice: producer call: app/src/lib.rs:91 `t_twice`
+argument: producer call: app/src/lib.rs:87 `t_plain`
+macro-forwarded: producer call: app/src/lib.rs:127 `t_forwarded`
+macro-makes-module: producer call: app/src/lib.rs:129 `t_mod_macro`
+matches: producer call: app/src/lib.rs:115 `t_pattern`
+method: producer call: app/src/lib.rs:94:35 `meth`
+method: producer call: app/src/lib.rs:94:51 `meth`
+nested: producer call: app/src/lib.rs:111 `t_nested`
+recursion: producer call: app/src/lib.rs:111 `t_recursive`
+same-name/module: producer call: app/src/lib.rs:116 `t_shadow`
+two-modules/first: producer call: app/src/twice_a/shared.rs:3 `pick`
 
 # One place of the source is calls of two functions, and the second is lost: rust-analyzer resolves
 # the token once. Settling macro gaps must list both, or keep both answers below `complete`.
@@ -34,7 +34,13 @@ proc/attribute/replaced: uncheckable: app/src/lib.rs:109 `t_gutted`
 recovered-file/cfg: uncheckable: app/src/rawdoc.rs:7 `t_raw_cfg`
 
 # Limits that Trellis states: `aliases` and `reExports`, and calls through a trait.
-import-alias: reference only: app/src/lib.rs:117:69 `renamed_import`
+import-alias: producer call: app/src/lib.rs:117:69 `renamed_import`
+
+# Listed as a producer call, and no build makes it: a `cfg` that is off, in the macro's argument, takes the
+# call out of the expanded code. rust-analyzer resolves the name in it all the same. The answer doesn't
+# count it and stays below `complete`, but the row is wrong. These lines go when #1690 leaves it out.
+cfg/argument: wrong producer call: app/src/lib.rs:100 `t_cfg_in_macro`
+cfg/other-crate-macro: wrong producer call: app/src/lib.rs:101 `t_when_extra`
 
 # No token of the source at the call spells the function: a macro's body or a proc macro wrote it,
 # or an included file holds it. An answer may stay below `complete` for these and list nothing.

@@ -22,7 +22,7 @@ import compare
 from compare import Broken, Place
 
 # What each fixture holds: cases, builds, and findings in its `known.txt`. Changing one takes a change here.
-INVENTORY = {"macros": (67, 9, 38), "contexts": (41, 24, 53)}
+INVENTORY = {"macros": (67, 9, 40), "contexts": (41, 24, 54)}
 FIXTURES = tuple(INVENTORY)
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -142,6 +142,9 @@ ROW = {"binding", "bindingMatch", "boundaryReason", "callId", "calleeRange", "ca
 BINDING = {"callId", "candidates", "declaredTarget", "dispatch", "join", "possibleDispatch", "possibleDispatchComplete",
            "provenanceId", "resolution", "staleTarget"}
 DISPLAY = {"list"}
+# A call that rust-analyzer found in a macro, and Trellis has no call of its own for (#1690). It is listed and never counted.
+CALL = {"calleeText", "callerLookupKey", "callerRole", "document", "evidenceTier", "expansion", "freshness", "lines", "origin",
+        "ownerSyntaxId", "projection", "provenanceId", "range", "revisionId", "targetDocument", "targetSyntaxId", "use"}
 
 
 def call_end(source, at):
@@ -319,6 +322,35 @@ class Asker:
                                    "caller": self.owner(row, path)}
         return tags
 
+    def produced_calls(self, symbol, items, provenance, calls):
+        """Adds one page's producer calls: each of this function, by its evidence, and by its innermost caller."""
+        for row in items:
+            path, source, said = row["document"]["path"], self.sources[row["document"]["path"]], f"a producer call {row['range']}"
+            if row.keys() - DISPLAY != CALL or row["targetSyntaxId"] != symbol:
+                raise Broken(f"{said}: other fields than this check knows, or another function: {row}")
+            proofs = [p for p in provenance if p["id"] == row["provenanceId"]]
+            if len(proofs) != 1:
+                raise Broken(f"{said}: without its evidence: {row}")
+            self.own(proofs[0], path)
+            self.own({**proofs[0], **proofs[0]["basis"]}, path)
+            self.agree(said, proofs[0], {"document": row["document"], "evidenceKind": "semanticReference"})
+            self.agree(said, row, {
+                "evidenceTier": "producer", "use": "call", "freshness": "fresh", "projection": None, "origin": "trellisRun",
+                "revisionId": self.producer["revisionId"], "targetDocument": {**row["document"], "path": self.asked[symbol]},
+                "lines": {k: source.count(b"\n", 0, row["range"][k]) + 1 for k in ("start", "end")}})
+            trigger = row["expansion"]["trigger"]["range"]
+            if not trigger["start"] <= row["range"]["start"] <= row["range"]["end"] <= trigger["end"]:
+                raise Broken(f"{said}: outside of what expanded: {row}")
+            key = json.dumps([row["document"], row["range"]], sort_keys=True)
+            if key in calls:
+                raise Broken(f"one producer call twice: {row}")
+            named = self.scopes().get(row["ownerSyntaxId"], {})
+            caller = self.owner({**row, "callId": said, "callerDisplayKey": named.get("displayKey")}, path)
+            if named["stableLookupKey"] != row["callerLookupKey"]:
+                raise Broken(f"{said}: the caller {row['callerLookupKey']} isn't {named['stableLookupKey']}")
+            calls[key] = {"place": token(path, row["range"], row["calleeText"], self.sources), "binding": "producerCall",
+                          "call": key, "caller": caller, "line": row["lines"]["start"]}
+
     @staticmethod
     def counted(symbol, tags, meta):
         said = {tag: meta["bindingMatches"][tag] for tag in compare.BINDINGS}
@@ -359,7 +391,7 @@ class Asker:
         return after
 
     def standalone(self, symbol):
-        rows, references, offset, whole = {}, {}, 0, None
+        rows, calls, references, offset, whole = {}, {}, {}, 0, None
         while offset is not None:
             answer = self.mcp.call("trellis_incoming_calls", symbolId=symbol, limit=PAGE, offset=offset,
                                    expectedBasis=self.basis)
@@ -369,23 +401,29 @@ class Asker:
             self.pinned(answer, data["documents"])
             self.produced(data)
             items = data["references"]["items"]
-            self.counted(symbol, self.rows(symbol, data, data["callers"], rows), data)
+            made = [row for row in data["callers"] if row["evidenceTier"] == "producer"]
+            native = [row for row in data["callers"] if row["evidenceTier"] != "producer"]
+            if data["callers"] != native + made or data["producerCalls"]["omitted"] != data["producerCalls"]["total"] - len(made):
+                raise Broken(f"{symbol}: producer calls before others, or miscounted: {data['producerCalls']}")
+            self.counted(symbol, self.rows(symbol, data, native, rows), data)
+            self.produced_calls(symbol, made, data["producerCalls"]["provenance"], calls)
             self.references(symbol, items, data["references"]["provenance"], references)
-            whole = self.steady(whole, data["completeness"], data["references"]["total"])
+            total = data["producerCalls"]["total"] + data["references"]["total"]
+            whole = self.steady(whole, data["completeness"], total)
             offset = self.following(offset, data["page"], len(data["callers"]) + len(items), more)
             if offset is not None and not more:
                 raise Broken(f"a page that says nothing follows, and goes on at {offset}")
-        return self.answer(symbol, rows, references, data, data["completeness"], data["references"]["total"])
+        return self.answer(symbol, rows, calls, references, data, data["completeness"], total)
 
     def explore(self, symbol):
         """The same relation as an Explore section."""
-        rows, references, offset, more, whole = {}, {}, 0, True, None
+        rows, made, references, offset, more, whole = {}, {}, {}, 0, True, None
         while offset is not None:
             answer = self.explorer.call("trellis_explore", target=symbol, aspects=["callers"], detail="full", limit=PAGE,
                                         offset=offset, expectedBasis=self.basis)
             [section] = answer["data"]["sections"]
             native, tagged = section["meta"]["native"], section["rows"]
-            if odd := {t["type"] for t in tagged} - {"incoming_call", "references"}:
+            if odd := {t["type"] for t in tagged} - {"incoming_call", "producerCalls", "references"}:
                 raise Broken(f"{symbol}: Explore lists rows of an unknown type, {sorted(odd)}")
             self.pinned(answer, native["documents"])
             self.produced(native)
@@ -394,22 +432,24 @@ class Asker:
                 raise Broken("calls after a page that says there are no more")
             meta, completeness = native["incoming"], native["incoming"]["completeness"]
             self.counted(symbol, self.rows(symbol, native, calls, rows), meta)
+            self.produced_calls(symbol, [t["row"] for t in tagged if t["type"] == "producerCalls"],
+                                section["meta"]["referenceProvenance"] or [], made)
             self.references(symbol, [t["row"] for t in tagged if t["type"] == "references"], section["meta"]["referenceProvenance"] or [], references)
             whole = self.steady(whole, completeness, section["page"]["total"])
             # A section says whether calls follow; the references after them don't count.
             more = completeness["truncated"]
             offset = self.following(offset, section["page"], len(tagged), more)
-        return self.answer(symbol, rows, references, meta, completeness, section["page"]["total"] - len(rows))
+        return self.answer(symbol, rows, made, references, meta, completeness, section["page"]["total"] - len(rows))
 
     @staticmethod
-    def answer(symbol, rows, references, meta, completeness, total):
+    def answer(symbol, rows, calls, references, meta, completeness, total):
         """One answer from all its pages. The last page's own counts and status must agree with them."""
         bound = sum(row["binding"] == "boundHere" for row in rows.values())
         unproven, omitted = len(rows) - bound, meta.get("pointsElsewhereOmitted", 0)
         causes = {c["cause"]: c["count"] for c in completeness["causes"]}
-        if (completeness["boundSites"], total) != (bound, len(references)):
-            raise Broken(f"{symbol}: the answer counts {completeness['boundSites']} bound calls and {total} references, "
-                         f"but its pages hold {bound} and {len(references)}")
+        if (completeness["boundSites"], total) != (bound, len(calls) + len(references)):
+            raise Broken(f"{symbol}: the answer counts {completeness['boundSites']} bound calls and {total} producer rows, "
+                         f"but its pages hold {bound} and {len(calls) + len(references)}")
         if not unproven <= completeness["unprovenSites"] <= unproven + omitted:
             raise Broken(f"{symbol}: the answer counts {completeness['unprovenSites']} unproven calls, lists {unproven} "
                          f"and leaves out {omitted}")
@@ -424,10 +464,13 @@ class Asker:
         shown = sum(gap["cause"] == "unverifiedInclude" for gap in completeness["gaps"])
         if includes < causes.get("unverifiedInclude", 0) or shown != includes and (shown > includes or len(completeness["gaps"]) < 3):
             raise Broken(f"{symbol}: {includes} unverified includes, {shown} shown, and causes {causes}")
+        lines = {(row["place"].file, row.pop("line")) for row in calls.values()}
+        if odd := [g for g in completeness["gapCandidates"] if g.get("producerCall") and (g["path"], g["line"]) not in lines]:
+            raise Broken(f"{symbol}: marked as a producer call, and none is listed there: {odd}")
         places = lambda kind: sorted((g["path"], g["line"], g["cause"], g.get("region")) for g in completeness[kind])
         return {"status": status, "limits": sorted(completeness["limits"]), "gaps": places("gaps"),
                 "candidates": places("gapCandidates"), "left out": completeness["unprovenSites"] - unproven,
-                "rows": sorted(rows.values(), key=str),
+                "rows": sorted([*rows.values(), *calls.values()], key=str),
                 "references": sorted(references.values())}
 
 

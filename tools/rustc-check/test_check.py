@@ -49,9 +49,16 @@ ROWS = [row("one", 9, 13), row("two", 17, 18), row("three", 22, 23, "noTarget")]
 REFERENCES = [{"document": KEY, "range": {"start": s, "end": s + 1}, "provenanceId": "p", "targetSyntaxId": "s"} for s in (9, 12)]
 
 
+# A call that only rust-analyzer found, inside a macro (#1690).
+MADE = {"document": KEY, "revisionId": "r", "range": {"start": 3, "end": 4}, "lines": {"start": 1, "end": 1}, "calleeText": "a", "use": "call",
+        "ownerSyntaxId": "s", "targetSyntaxId": "s", "targetDocument": KEY, "callerLookupKey": "a.rs::a", "callerRole": "production",
+        "evidenceTier": "producer", "freshness": "fresh", "origin": "trellisRun", "projection": None, "provenanceId": "p",
+        "expansion": {"origin": "source", "trigger": {"kind": "macroInvocation", "range": {"start": 0, "end": 27}}}}
+
+
 def scope(symbol, name, start, end, kind="function"):
     """A declaration, as a search gives it."""
-    return {"symbolId": symbol, "displayKey": f"a.rs#{name}", "kind": kind, "role": "production", "doc": 0, "range": {"start": start, "end": end}}
+    return {"symbolId": symbol, "displayKey": f"a.rs#{name}", "kind": kind, "role": "production", "doc": 0, "stableLookupKey": f"a.rs::{name}", "range": {"start": start, "end": end}}
 
 
 class Fake:
@@ -60,7 +67,8 @@ class Fake:
     It writes only what the reader reads, so `test_each_field_can_break_it` covers all of that.
     """
 
-    def __init__(self, change=lambda offset, answer: None):
+    def __init__(self, change=lambda offset, answer: None, made=()):
+        self.made = list(made)
         self.change, self.scopes, self.most = change, [scope("s", "a", 0, 27), {**scope("d", "x", 9, 20), "kind": "variable"}], 50
 
     def call(self, tool, limit=0, offset=0, query="", **_):
@@ -74,10 +82,10 @@ class Fake:
             answer = json.loads(json.dumps(answer))  # no part is shared
             self.change(0, answer)
             return answer
-        stream = [("incoming_call", r) for r in ROWS] + [("references", r) for r in REFERENCES]
+        stream = [("incoming_call", r) for r in ROWS] + [("producerCalls", r) for r in self.made] + [("references", r) for r in REFERENCES]
         page = stream[offset:offset + limit]
         after = offset + limit if offset + limit < len(stream) else None
-        calls, items = ([r for t, r in page if t == kind] for kind in ("incoming_call", "references"))
+        calls, made, items = ([r for t, r in page if t == kind] for kind in ("incoming_call", "producerCalls", "references"))
         tags = collections.Counter(r["bindingMatch"] for r in calls)
         more = offset + limit < len(ROWS if tool == "trellis_explore" else stream)
         completeness = {
@@ -91,7 +99,7 @@ class Fake:
         # A page holds the evidence of its own rows, and none when it has no such row.
         shared = {"documents": [DOCUMENT], "semanticBases": [BASE] if bound else [], "semanticDocuments": [],
                   "provenance": [proof(f"of {call}", 0) for call in bound]}
-        cited = [{**proof("p", None), "basis": PRODUCER}] if items else []
+        cited = [{**proof("p", None), "basis": PRODUCER}] if items or made else []
         if tool == "trellis_explore":
             answer = {"basis": BASIS, "catchingUp": False, "data": {"sections": [{
                 "rows": [{"type": t, "row": r} for t, r in page],
@@ -99,15 +107,16 @@ class Fake:
                 "meta": {"referenceProvenance": cited, "native": {**shared, "incoming": counts}}}]}}
         else:
             answer = {"evidenceBasis": BASIS, "catchingUp": False, "data": {
-                "symbolId": "s", **shared, "callers": calls, "references": {"items": items, "total": len(REFERENCES), "provenance": cited},
+                "symbolId": "s", **shared, "callers": calls + made,
+                "producerCalls": {"total": len(self.made), "omitted": len(self.made) - len(made), "provenance": cited if made else []}, "references": {"items": items, "total": len(REFERENCES), "provenance": cited},
                 "page": {"offset": offset, "nextOffset": after}, **counts}}
         answer = json.loads(json.dumps(answer))  # no part is shared
         self.change(offset, answer)
         return answer
 
 
-def asker(change=lambda offset, answer: None):
-    fake = Fake(change)
+def asker(change=lambda offset, answer: None, made=()):
+    fake = Fake(change, made)
     reader = check.Asker(fake, fake, BASIS, {"a.rs": TEXT}, PRODUCER)
     reader.asked["s"] = "a.rs"
     return reader
@@ -128,7 +137,7 @@ WRONG = {
         ("a caller cut", on(0, lambda d: d["callers"].pop()), "a page counts"),
         ("a caller that proves nothing cut", on(2, lambda d: d["callers"].pop()), "a page counts"),
         ("a caller and its count cut", on(2, lambda d: (d["callers"].pop(), d["bindingMatches"].update(noTarget=0))), "a page of 1 rows"),
-        ("a reference cut", on(4, lambda d: d["references"].update(items=[])), "2 references"),
+        ("a reference cut", on(4, lambda d: d["references"].update(items=[])), "2 producer rows"),
         ("a jump over a row", on(0, lambda d: d["page"].update(nextOffset=3)), "a page of 2 rows"),
         ("a step back", on(2, lambda d: d["page"].update(nextOffset=3)), "a page of 2 rows"),
         ("no progress", on(0, lambda d: d["page"].update(nextOffset=0)), "a page of 2 rows"),
@@ -136,7 +145,7 @@ WRONG = {
         ("an early end", on(2, lambda d: d["page"].update(nextOffset=None)), "says there are more"),
         ("a page that hides the next one", on(0, lambda d: d["completeness"].update(truncated=False)), "says nothing follows"),
         ("an early end that says so", on(2, lambda d: (d["page"].update(nextOffset=None), d["completeness"].update(truncated=False))),
-         "2 references"),
+         "2 producer rows"),
         ("a caller twice", on(2, lambda d: (d["callers"].append(ROWS[0]), d.update(semanticBases=[BASE], provenance=[proof("of one", 0)]))),
          "one row twice"),
         ("a reference twice", on(4, lambda d: d["references"]["items"].append(REFERENCES[0])), "one reference twice"),
@@ -281,6 +290,65 @@ FOLDS = {
         ("two proofs with one ID", on(0, lambda d: d["provenance"].append(d["provenance"][0])), "without its evidence"),
         ("one row with its evidence and one without", on(0, lambda d: d["provenance"].pop()), "without its evidence")],
 }
+
+
+def made(change):
+    """Changes the producer call, in either form of the answer."""
+    def both(offset, answer):
+        rows = answer["data"].get("callers") or [r["row"] for s in answer["data"].get("sections", []) for r in s["rows"]]
+        for row in rows:
+            if row.get("use") == "call":
+                change(row)
+    return both
+
+
+class ProducerCalls(unittest.TestCase):
+    """#1690: a call that only rust-analyzer found is listed, and proves nothing."""
+
+    def test_it_is_a_row_of_its_own_kind(self):
+        good, plain = asker(made=[MADE]).standalone("s"), asker().standalone("s")
+        self.assertEqual(asker(made=[MADE]).explore("s"), good)
+        [row] = [r for r in good["rows"] if r["binding"] == "producerCall"]
+        self.assertEqual((row["place"], row["caller"]["kind"]), (Place("a.rs", 3, 4), "function"))
+        self.assertEqual({**good, "rows": [r for r in good["rows"] if r != row]}, plain)
+
+    def test_each_field(self):
+        ways = {
+            "document": {**KEY, "path": "b.rs"}, "revisionId": "old", "range": {"start": 4, "end": 5}, "lines": {"start": 1, "end": 2},
+            "calleeText": "b", "use": "reference", "ownerSyntaxId": "t", "targetSyntaxId": "t", "targetDocument": {**KEY, "path": "b.rs"},
+            "callerLookupKey": "a.rs::b", "callerRole": "test", "evidenceTier": "semantic", "freshness": "stale", "origin": "external",
+            "projection": {}, "provenanceId": "x", "expansion": {"trigger": {"range": {"start": 5, "end": 9}}}, "callId": "one"}
+        self.assertEqual(ways.keys() - {"callId"}, check.CALL)
+        for field, value in ways.items():
+            for form in ("standalone", "explore"):
+                with self.subTest(field=field, form=form), self.assertRaises((Broken, LookupError)):
+                    getattr(asker(made(lambda row: row.update({field: value})), [MADE]), form)("s")
+
+    def test_a_nearer_caller(self):
+        for form in ("standalone", "explore"):
+            reader = asker(made=[MADE])
+            reader.mcp.scopes = [*reader.mcp.scopes, scope("c", "a.inner", 2, 6, "anonymousFunction")]
+            with self.subTest(form), self.assertRaisesRegex(Broken, "nearer to the call"):
+                getattr(reader, form)("s")
+
+    def test_the_page_around_it(self):
+        for what, change, message in (
+                ("one missing", on(2, lambda d: d["callers"].pop()), "miscounted"),
+                ("before a call of its own", on(2, lambda d: d["callers"].reverse()), "producer calls before"),
+                ("without its proof", on(2, lambda d: d["producerCalls"].update(provenance=[])), "without its evidence"),
+                ("an older run's", on(2, lambda d: d["producerCalls"]["provenance"][0].update(revisionId="old")), "isn't the checked run's"),
+                ("another total", on(0, lambda d: d["producerCalls"].update(total=2, omitted=2)), "two pages of one answer")):
+            with self.subTest(what), self.assertRaisesRegex(Broken, message):
+                asker(change, [MADE]).standalone("s")
+        with self.assertRaisesRegex(Broken, "twice"):
+            asker(made=[MADE, MADE]).standalone("s")
+
+    def test_a_marked_candidate_has_its_call(self):
+        mark = lambda line: lambda _, answer: [g.update(producerCall=True, line=line) for g in answer["data"]["completeness"]["gapCandidates"]]
+        asker(mark(1), [MADE]).standalone("s")
+        for line, rows in ((2, [MADE]), (1, [])):
+            with self.assertRaisesRegex(Broken, "marked as a producer call"):
+                asker(mark(line), rows).standalone("s")
 
 
 class Pages(unittest.TestCase):

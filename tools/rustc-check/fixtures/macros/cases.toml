@@ -330,6 +330,7 @@ calls = [["forward!(keep, t_forwarded(1))", "t_forwarded"]]
 name = "macro-makes-module"
 ask = "app/src/lib.rs::t_mod_macro"
 calls = [["in_mod!(emitted, crate::t_mod_macro(1))", "t_mod_macro"]]
+callers = [{ at = ["in_mod!(emitted, crate::t_mod_macro(1))", "t_mod_macro"], kind = "module" }]
 
 [[case]]
 name = "recovered-file"

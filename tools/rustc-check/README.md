@@ -68,9 +68,11 @@ makes up for one.
 |---|---|
 | `missing` | the compiled program calls the function there and the answer lists nothing |
 | `reference only` | only a producer reference is there, which isn't a claim that it's a call |
+| `producer call` | the call is listed as one that rust-analyzer found in a macro (#1690), which proves nothing and isn't counted |
+| `wrong producer call` | such a row, where no build calls the function |
 | `unbound` | a call is listed there, without a target |
 | `unproven` | a call is listed there, and names this function without proof |
-| `points elsewhere` | a call is listed there, and names another function. Calls at one place that differ give each of these three |
+| `points elsewhere` | a call is listed there, and names another function. Calls at one place that differ give each of these |
 | `1 of 2` | fewer proven rows than the program has calls there |
 | `extra` | more proven rows than calls |
 | `wrong caller` | a row gives the call to another caller than `cases.toml` does |
@@ -215,6 +217,10 @@ nearer to the call than the one named: a function, method, closure, `impl`, type
 a constant or a variable, whose initializer runs in what is around it. And where the caller isn't simply a function or a
 method in no other, `callers` in `cases.toml` says by hand what it is, by kind and range (`wrong caller`). A row with
 such a caller and no entry stops the run. So a closure that Trellis lost can't pass its call to the function around it.
+
+A producer call has fewer fields, and each is held to its evidence, its bytes, its caller by the same rules, and
+the macro around it. It is of the one build that rust-analyzer analysed. The row doesn't say so, and the comparison
+only asks that some build makes the call. A gap candidate marked `producerCall` must have one on its line.
 
 Not checked: a proof's `derivedFrom`, which names a record of the producer's own artifact, and how far before the
 callee `range` starts. `rustc`'s record names the function whose body was type-checked, which for a closure is the one around it, so it

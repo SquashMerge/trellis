@@ -7,16 +7,19 @@
 block-callee: reference only: dispatch/src/lib.rs:33 `chosen`
 clap/command: reference only: helpers/src/lib.rs:15 `long_version`
 clap/expression: reference only: helpers/src/lib.rs:17 `default_port`
-failed-workspace/loaded: reference only: loaded/src/shared.rs:7 `picked`
-one-token-twice: reference only: scopes/src/lib.rs:22 `doubled`
-recursion: reference only: scopes/src/lib.rs:34 `deep`
-two-modules/left: reference only: modules/src/shared.rs:7 `selected`
+
+# rust-analyzer found the call in a macro, and it is listed as a producer call (#1690). That is honest:
+# it isn't counted, and proves nothing. A settled answer (#1789) should turn these into proven rows.
+failed-workspace/loaded: producer call: loaded/src/shared.rs:7 `picked`
+one-token-twice: producer call: scopes/src/lib.rs:22 `doubled`
+recursion: producer call: scopes/src/lib.rs:34 `deep`
+two-modules/left: producer call: modules/src/shared.rs:7 `selected`
 
 # One place of the source is calls of two functions, and the second is lost: rust-analyzer resolves
 # the token once. Settling macro gaps must list both, or keep both answers below `complete`.
 duplicate/chosen: missing: scopes/src/lib.rs:9 `run`
 duplicate/other: complete but for procMacros: scopes/src/lib.rs:9 `run`
-duplicate/other: reference only: scopes/src/lib.rs:9 `run`
+duplicate/other: producer call: scopes/src/lib.rs:9 `run`
 two-modules/right: missing: modules/src/shared.rs:7 `selected`
 
 # `complete`, and wrong: the call through the second module of a file that two modules load is taken
@@ -73,6 +76,11 @@ names/function: unbound: names/src/lib.rs:6 `target`
 names/nested: unbound: names/src/lib.rs:16 `target`
 test-shadow: missing: shadow/src/lib.rs:13:22 `chosen`
 test-shadow: unbound: shadow/src/lib.rs:13:5 `chosen`
+
+# Listed as a producer call, and no build makes it: a `cfg` that is off, in the macro's argument, takes the
+# call out of the expanded code. rust-analyzer resolves the name in it all the same. The answer doesn't
+# count it and stays below `complete`, but the row is wrong. These lines go when #1690 leaves it out.
+stripped/argument: wrong producer call: stripped/src/lib.rs:17 `stripped_in_argument`
 
 # No token of the source at the call spells the function: a macro's body or a proc macro wrote it,
 # or an included file holds it. An answer may stay below `complete` for these and list nothing.

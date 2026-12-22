@@ -22,7 +22,7 @@ Spot = collections.namedtuple("Spot", "place counts limit")
 # What a caller row says of its target. Only `boundHere` is proof; `pointsHere` names this
 # function without proof, and the other two don't name it.
 BINDINGS = ("boundHere", "pointsHere", "noTarget", "pointsElsewhere")
-UNPROVEN = {"pointsHere": "unproven", "pointsElsewhere": "points elsewhere", "noTarget": "unbound"}
+UNPROVEN = {"pointsHere": "unproven", "pointsElsewhere": "points elsewhere", "noTarget": "unbound", "producerCall": "producer call"}
 # What typeck resolved a callee to. Only the first two are calls of a named function.
 CLASSES = ("function", "slot", "constructor", "value", "implicit")
 # The fields the comparison reads. The probe also writes some for a person to read.
@@ -438,7 +438,7 @@ def judge(want, answer, led_by_build, sources, name):
         raise Broken(f"{want['case']}: status {status!r}")
     rows = collections.defaultdict(collections.Counter)
     for row in answer["rows"]:
-        if row["binding"] not in BINDINGS:
+        if row["binding"] not in (*BINDINGS, "producerCall"):
             raise Broken(f"{want['case']}: binding {row['binding']!r}")
         rows[row["place"]][row["binding"]] += 1
     at_place = lambda place: rows.get(place, collections.Counter())
@@ -521,7 +521,9 @@ def judge(want, answer, led_by_build, sources, name):
         n = max(borne.values(), default=0)
         if rows[place].total() > max(n, 1) and bound <= n:
             found[f"repeated: {at(place)}"] += 1
-        if not n and not bound and not hinted and sources[place.file][place.start:place.end].decode() != word:
+        if rows[place]["producerCall"] and not n:
+            found[f"wrong producer call: {at(place)}"] += 1
+        elif not n and not bound and not hinted and sources[place.file][place.start:place.end].decode() != word:
             found[f"another name: {at(place)}"] += 1
         if not bound and not hinted:
             continue
