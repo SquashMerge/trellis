@@ -796,7 +796,7 @@ pub(super) fn join_generated_use<S: JoinStore, I: DocumentJoinState>(
         });
     };
     let owner = match (trigger.kind, &fact.annotated) {
-        (semantic::ExpansionTriggerKind::MacroInvocation, _) => {
+        (crate::semantic_records::ExpansionTriggerKind::MacroInvocation, _) => {
             store.reference_owner(doc, &trigger.range, operation)?
         }
         (_, None) => None,
@@ -842,7 +842,7 @@ pub(super) fn join_generated_use<S: JoinStore, I: DocumentJoinState>(
         } else {
             semantic::ProducerUseKind::Reference
         },
-        expansion: Some(semantic::ProducerExpansion {
+        expansion: Some(crate::semantic_records::ProducerExpansion {
             origin: fact.expansion.origin,
             trigger,
         }),
