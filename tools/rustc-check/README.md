@@ -31,8 +31,12 @@ For each workspace in `fixtures/`:
    its package, crate, root, type, features, `cfg`s, triple and compiler.
 3. It checks the probe's calls against `cases.toml`, which is **written by hand** from the
    sources. The two must agree exactly, so an error in either one shows.
-4. It indexes the checkout under a home of its own, has the resident driver run, and reads each case's
-   answer from `trellis_incoming_calls` and from Explore, every page at one pin and from that run.
+4. It indexes the checkout under a home of its own and runs the producer by hand, which Trellis follows
+   with one run of the resident driver on the same sources (#1834). Then it reads each case's
+   answer from `trellis_incoming_calls` and from Explore, every page at one pin and with the evidence of that
+   run. The run by hand has the same producer and revision, so the evidence must be of one artifact that the
+   run by hand didn't import. When no run follows, the check stops and says what `producer status` gives as the
+   reason: after 90 seconds in a state that starts no run, and after 10 minutes in any other.
 5. It compares calls and rows in both directions, and compares the findings with
    `known.txt`.
 
@@ -123,7 +127,7 @@ field that the comparison and the reader read, and require that a wrong value of
 | **wrong class** | an unproven row for a proven one (`unproven`, `unbound`, `points elsewhere`); an operator, value or constructor taken for a call, or a trait's method for its implementation (stops) |
 | **wrong file** | other bytes than were compiled, none to compare, a file or place that isn't there or isn't one place (stops) |
 | **wrong page** | a row cut, repeated or jumped over, an early end, counts or a status that don't follow from the rows (stops) |
-| **wrong pin** | another index, other bytes, another producer or run, evidence carried over from an older one (stops) |
+| **wrong pin** | another index, other bytes, another producer or run, the batch of the run by hand, two artifacts, evidence carried over from an older run (stops) |
 | **missing evidence** | a row that claims a proof without its binding, proof or basis, with one of another run, producer, call, function or other bytes, or with a stale one (stops). The same for a reference. "Every field of a caller row" below has the rest |
 | **wrong or absent disclosure** | a status that hides uncompiled code, a dispatch or an operator, a candidate or an include for another place (`false complete`, `false textual`); uncompiled code the case leaves out, compiled code it calls uncompiled (stops) |
 

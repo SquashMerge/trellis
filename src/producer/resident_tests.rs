@@ -8,6 +8,7 @@ use super::auto_gate::Probes;
 use super::exec::ProducerSpec;
 use super::resident::*;
 use super::{GroupStatus, ProcessIdentity};
+use crate::batch_descriptor::ResidentFallback;
 use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::{
@@ -27,7 +28,7 @@ use std::{
 
 const NOW_MS: u64 = 1_800_000_000_000;
 const STUB: &str = "stub";
-const LIMIT: u64 = 1000;
+const LIMIT: u64 = 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(600);
 const TIMEOUT: Duration = Duration::from_secs(60);
 const SAMPLE: Duration = Duration::from_secs(1);
@@ -501,6 +502,171 @@ fn idle_shutdown_is_not_a_failure() {
     assert_eq!(h.spawner.count(), 2);
 }
 
+/// The stop reason names the bound and the option that raises it (#1840).
+const OVER_LIMIT: &str =
+    "limit_exceeded: producer memory over 1 MiB; raise it with --memory-mib on a manual run";
+
+/// #1840: a use learns that its server was stopped for its memory, at once and after the stop.
+#[test]
+fn a_lease_knows_its_server_was_over_its_memory_bound() {
+    let h = H::new();
+    let lease = h.acquire("k").unwrap();
+    assert_eq!(lease.breach(), None);
+    h.spawner.last().rss.store(LIMIT + 1, Ordering::SeqCst);
+    h.advance(SAMPLE);
+    assert_eq!(lease.breach(), Some(OVER_LIMIT));
+    lease.fail("resident: failed (end of output)");
+    h.owner.settle();
+    assert_eq!(h.status()["reason"], OVER_LIMIT);
+
+    h.advance(secs(10));
+    let next = h.acquire("k").unwrap();
+    assert_eq!(next.breach(), None, "a new server starts clean");
+}
+
+/// #1840: a server stopped at its memory bound while it starts is why its run got none, also
+/// when the start's deadline passes before the stop is done.
+#[test]
+fn a_memory_breach_during_a_start_is_its_reason_past_the_deadline_too() {
+    for expires in [false, true] {
+        let h = Arc::new(H::new());
+        let (request, entered, _release) = held_request("k");
+        let waiter = {
+            let h = h.clone();
+            std::thread::spawn(move || {
+                h.owner
+                    .acquire_server(request, &AtomicBool::new(false))
+                    .err()
+            })
+        };
+        entered.recv().unwrap();
+        let server = h.spawner.last();
+        let (stopping, release_stop) = server.hold_stop();
+        server.rss.store(LIMIT + 1, Ordering::SeqCst);
+        h.clock.advance(SAMPLE);
+        h.owner.nudge();
+        stopping.recv().unwrap();
+        if expires {
+            h.clock.advance(TIMEOUT);
+            h.owner.nudge();
+        } else {
+            release_stop.send(()).unwrap();
+        }
+        let refusal = waiter.join().unwrap().unwrap();
+        assert_eq!(refusal, Refusal::StartFailed(OVER_LIMIT.to_owned()));
+        assert_eq!(refusal.fallback(), ResidentFallback::MemoryLimit);
+        drop(release_stop);
+        h.owner.settle();
+    }
+}
+
+/// #1840: a run that waits for a start a superseded run began learns why it failed. One that
+/// comes while that server is already being stopped finds an earlier run's failure: the
+/// back-off.
+#[test]
+fn a_run_waiting_for_an_inherited_start_learns_of_its_memory_breach() {
+    for waits_for_the_start in [true, false] {
+        let h = Arc::new(H::new());
+        let (request, entered, _release) = held_request("k");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let first = {
+            let (h, cancel) = (h.clone(), cancel.clone());
+            std::thread::spawn(move || h.owner.acquire_server(request, &cancel).err())
+        };
+        entered.recv().unwrap();
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(first.join().unwrap(), Some(Refusal::Cancelled));
+
+        let next = || {
+            h.owner.once_waiting(|| {
+                let h = h.clone();
+                std::thread::spawn(move || h.acquire("k").err())
+            })
+        };
+        let server = h.spawner.last();
+        let (stopping, release_stop) = server.hold_stop();
+        let early = waits_for_the_start.then(next);
+        server.rss.store(LIMIT + 1, Ordering::SeqCst);
+        h.clock.advance(SAMPLE);
+        h.owner.nudge();
+        stopping.recv().unwrap();
+        let waiting = early.unwrap_or_else(next);
+        release_stop.send(()).unwrap();
+        let refusal = waiting.join().unwrap().unwrap();
+        if waits_for_the_start {
+            assert_eq!(refusal, Refusal::StartFailed(OVER_LIMIT.to_owned()));
+        } else {
+            assert!(matches!(refusal, Refusal::Backoff { .. }), "{refusal:?}");
+        }
+        h.owner.settle();
+        let later = h.acquire("k").err().unwrap();
+        assert!(matches!(later, Refusal::Backoff { .. }), "{later:?}");
+    }
+}
+
+/// #1840: a run that comes while the server an earlier run used is being stopped at its bound
+/// finds the back-off, not that run's cause.
+#[test]
+fn a_run_after_a_failed_use_finds_the_back_off() {
+    let h = Arc::new(H::new());
+    h.warm("k");
+    let lease = h.acquire("k").unwrap();
+    let server = h.spawner.last();
+    let (stopping, release_stop) = server.hold_stop();
+    server.rss.store(LIMIT + 1, Ordering::SeqCst);
+    h.clock.advance(SAMPLE);
+    h.owner.nudge();
+    stopping.recv().unwrap();
+    assert_eq!(lease.breach(), Some(OVER_LIMIT));
+    drop(lease);
+    let next = h.owner.once_waiting(|| {
+        let h = h.clone();
+        std::thread::spawn(move || h.acquire("k").err())
+    });
+    release_stop.send(()).unwrap();
+    let refusal = next.join().unwrap().unwrap();
+    assert!(matches!(refusal, Refusal::Backoff { .. }), "{refusal:?}");
+}
+
+/// #1840: a run still reads its server's directory after the server was stopped, so the
+/// directory stays until the lease ends.
+#[test]
+fn a_stopped_servers_directory_stays_until_its_lease_ends() {
+    let h = H::new();
+    let id = h.warm("k");
+    let lease = h.acquire("k").unwrap();
+    h.spawner.last().rss.store(LIMIT + 1, Ordering::SeqCst);
+    h.advance(SAMPLE);
+    assert_eq!(h.status()["state"], "backoff");
+    assert_eq!(lease.breach(), Some(OVER_LIMIT));
+    assert!(h.dirs.dir(STUB, &id).exists());
+    drop(lease);
+    assert!(!h.dirs.dir(STUB, &id).exists());
+    assert_eq!(h.status()["consecutiveFailures"], 1);
+}
+
+/// #1840: the cause a batch run records for each refusal.
+#[test]
+fn every_refusal_has_its_fallback_cause() {
+    for (refusal, cause) in [
+        (
+            Refusal::StartFailed(OVER_LIMIT.into()),
+            ResidentFallback::MemoryLimit,
+        ),
+        (
+            Refusal::StartFailed("start failed: handshake".into()),
+            ResidentFallback::StartFailed,
+        ),
+        (Refusal::NotReady, ResidentFallback::StartFailed),
+        (Refusal::Backoff { until_ms: 1 }, ResidentFallback::Backoff),
+        (Refusal::Gated("battery"), ResidentFallback::Gated),
+        (Refusal::Busy, ResidentFallback::Unavailable),
+        (Refusal::Closed, ResidentFallback::Unavailable),
+    ] {
+        assert_eq!(refusal.fallback(), cause, "{refusal:?}");
+    }
+}
+
 #[test]
 fn a_memory_breach_stops_the_server_and_backs_off() {
     let h = H::new();
@@ -512,7 +678,7 @@ fn a_memory_breach_stops_the_server_and_backs_off() {
     h.advance(SAMPLE);
     let status = h.status();
     assert_eq!(status["state"], "backoff");
-    assert_eq!(status["reason"], "limit_exceeded: producer memory");
+    assert_eq!(status["reason"], OVER_LIMIT);
     assert_eq!(status["consecutiveFailures"], 1);
     let until = h.clock.now_ms() + 10_000;
     assert_eq!(status["nextStartAt"], until);

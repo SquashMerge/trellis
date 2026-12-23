@@ -133,23 +133,33 @@ pub(crate) fn head_selection(world: &World) -> (i64, Option<i64>, i64) {
 
 /// The runtime names of the descriptor the selection's base batch was admitted with.
 pub(crate) fn base_runtime(world: &World) -> Vec<String> {
-    let db =
-        Connection::open_with_flags(world.index_db(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let (batch, base, _) = head_selection(world);
-    let bytes: Vec<u8> = db
-        .query_row(
-            "SELECT descriptor_bytes FROM semantic_raw_batches WHERE batch_id=?1",
-            [base.unwrap_or(batch)],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let descriptor: Value = serde_json::from_slice(&bytes).unwrap();
-    descriptor["generation"]["runtime"]
+    generation(world, base.unwrap_or(batch))["runtime"]
         .as_array()
         .unwrap()
         .iter()
         .map(|entry| entry["name"].as_str().unwrap().to_owned())
         .collect()
+}
+
+/// The fallback the selected batch records (#1840), or null.
+pub(crate) fn recorded_fallback(world: &World) -> Value {
+    generation(world, head_selection(world).0)["residentFallback"].clone()
+}
+
+/// The `generation` of batch `batch`'s descriptor.
+fn generation(world: &World, batch: i64) -> Value {
+    let db =
+        Connection::open_with_flags(world.index_db(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let bytes: Vec<u8> = db
+        .query_row(
+            "SELECT descriptor_bytes FROM semantic_raw_batches WHERE batch_id=?1",
+            [batch],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let descriptor: Value = serde_json::from_slice(&bytes).unwrap();
+    descriptor["generation"].clone()
 }
 
 /// A delta artifact for the published head that re-emits only `path`.
@@ -388,8 +398,10 @@ fn a_refused_start_falls_back_to_the_batch_command() {
         records[0]["resident"],
         "resident: start failed (start failed: handshake)"
     );
-    // The batch command's batch: no driver entry.
+    // The batch command's batch: no driver entry, and no fallback, since scip-typescript's
+    // server records nothing its batch command doesn't (#1840).
     assert!(base_runtime(&world).is_empty());
+    assert_eq!(recorded_fallback(&world), Value::Null);
     trellis::testing::wait_until("the failure is counted", || {
         resident(&world)["consecutiveFailures"] == 1
     });

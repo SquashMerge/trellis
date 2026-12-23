@@ -102,7 +102,9 @@ retryable after `retryAfterMs`.
   recent edits, including your own.
 - `semanticStatus` on the call tools lists languages whose semantic evidence is
   `catchingUp` (being refreshed) or `needsReimport` (a producer must re-run). Bindings in
-  those languages may be missing or `possiblyStale`.
+  those languages may be missing or `possiblyStale`. `residentFallback` means callers that
+  macros write may be missing, so search the text for the name too. `trellis_references`
+  has no `semanticStatus`.
 - A call graph edge with a `boundaryReason` was not followed. `catchingUp`, `stale` and
   `missingEvidence` are freshness gaps; `dispatch`, `unresolved` and `ambiguous` are
   resolution gaps; `nodeLimit` is a size cut.

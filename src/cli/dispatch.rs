@@ -14,9 +14,21 @@ use trellis::model::ViewQuery;
 /// The `producer_plan` and `producer_run` payload for `args`, with the caller's declared
 /// environment.
 fn producer_plan_payload(args: &ProducerPlanArgs) -> Result<serde_json::Value> {
+    producer_plan_payload_on(args, trellis::process_info::machine_memory_mib())
+}
+
+/// [`producer_plan_payload`] on a machine with `machine_mib` of memory, which sets the memory
+/// bound the caller did not name (#1840).
+fn producer_plan_payload_on(
+    args: &ProducerPlanArgs,
+    machine_mib: Option<u64>,
+) -> Result<serde_json::Value> {
+    let memory_mib = args.memory_mib.unwrap_or_else(|| {
+        trellis::producer::plan::default_memory_mib(&args.producer, machine_mib)
+    });
     ensure!(
         trellis::producer::plan::TIMEOUT_SECS.contains(&args.timeout_secs)
-            && trellis::producer::plan::MEMORY_MIB.contains(&args.memory_mib),
+            && trellis::producer::plan::MEMORY_MIB.contains(&memory_mib),
         "invalid_request: producer limits"
     );
     let executable = args
@@ -49,7 +61,7 @@ fn producer_plan_payload(args: &ProducerPlanArgs) -> Result<serde_json::Value> {
         "version": 1,
         "producer": args.producer,
         "trustProfile": args.trust,
-        "limits": {"timeoutSecs": args.timeout_secs, "memoryMiB": args.memory_mib},
+        "limits": {"timeoutSecs": args.timeout_secs, "memoryMiB": memory_mib},
         "executable": executable,
         "environment": trellis::producer::detect::Environment::from_process()?,
         "settings": settings,
@@ -669,6 +681,42 @@ fn cli_pin(pin: &str) -> Result<serde_json::Value> {
     }))
     .context("invalid_argument: pin")?;
     Ok(serde_json::to_value(pin)?)
+}
+
+#[cfg(test)]
+mod producer_memory_tests {
+    use super::*;
+    use clap::Parser;
+
+    fn memory(extra: &[&str], machine_mib: Option<u64>) -> serde_json::Value {
+        let argv = ["trellis", "producer", "plan", "--producer"];
+        let cli = crate::Cli::try_parse_from(argv.iter().chain(extra)).unwrap();
+        let Command::Producer(ProducerCommand {
+            action: ProducerAction::Plan(args),
+        }) = &cli.command
+        else {
+            panic!("a producer plan");
+        };
+        let payload = producer_plan_payload_on(args, machine_mib).unwrap();
+        payload["limits"]["memoryMiB"].clone()
+    }
+
+    /// #1840: the machine sets rust-analyzer's default only, and an explicit bound always wins,
+    /// the old default included.
+    #[test]
+    fn the_memory_bound_defaults_by_producer_and_machine() {
+        const GIB: u64 = 1024;
+        assert_eq!(memory(&["rust-analyzer"], Some(64 * GIB)), 16384);
+        assert_eq!(memory(&["rust-analyzer"], Some(24 * GIB)), 12288);
+        assert_eq!(memory(&["rust-analyzer"], Some(8 * GIB)), 8192);
+        assert_eq!(memory(&["rust-analyzer"], None), 8192);
+        assert_eq!(memory(&["scip-typescript"], Some(64 * GIB)), 8192);
+        for explicit in ["8192", "640", "32768"] {
+            let args = ["rust-analyzer", "--memory-mib", explicit];
+            let bound = explicit.parse::<u64>().unwrap();
+            assert_eq!(memory(&args, Some(64 * GIB)), bound);
+        }
+    }
 }
 
 #[cfg(test)]
