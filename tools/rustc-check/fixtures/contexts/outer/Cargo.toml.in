@@ -1,0 +1,10 @@
+# A workspace of its own that Cargo can't load, so nobody can say what it compiles.
+[workspace]
+
+[package]
+name = "outer"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+absent = { path = "../absent" }

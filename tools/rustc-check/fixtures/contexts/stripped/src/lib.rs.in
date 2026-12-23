@@ -1,0 +1,26 @@
+//! Calls a `cfg` takes out during expansion, so the expanded code shows no trace of them.
+macro_rules! keep {
+    ($e:expr) => {
+        $e
+    };
+}
+pub fn stripped_in_argument() -> i32 {
+    1
+}
+pub fn stripped_by_macro() -> i32 {
+    2
+}
+pub fn run() -> i32 {
+    keep!({
+        #[cfg(windows)]
+        {
+            stripped_in_argument();
+        }
+        0
+    }) + pm::gate!(stripped_by_macro)
+}
+
+#[test]
+fn runs() {
+    assert_eq!(run(), 0);
+}

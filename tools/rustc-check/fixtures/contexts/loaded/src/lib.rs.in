@@ -1,0 +1,5 @@
+//! `shared.rs` is a module here, and of `outer`, a workspace that can't be built.
+pub mod shared;
+pub fn picked() -> i32 {
+    1
+}

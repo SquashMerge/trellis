@@ -1,0 +1,28 @@
+//! A proc macro that copies its token.
+extern crate proc_macro;
+use proc_macro::{Delimiter, Group, TokenStream, TokenTree};
+
+/// `duplicate!(run)` calls `run` in two scopes that import different functions under that name.
+#[proc_macro]
+pub fn duplicate(input: TokenStream) -> TokenStream {
+    let run = input.into_iter().next().unwrap();
+    let mut sum = TokenStream::new();
+    for (i, name) in ["other", "chosen"].iter().enumerate() {
+        let mut block: TokenStream = ["use crate::", name, " as"].concat().parse().unwrap();
+        block.extend([run.clone()]);
+        block.extend(";".parse::<TokenStream>().unwrap());
+        block.extend([run.clone()]);
+        block.extend("()".parse::<TokenStream>().unwrap());
+        if i == 1 {
+            sum.extend("+".parse::<TokenStream>().unwrap());
+        }
+        sum.extend([TokenTree::Group(Group::new(Delimiter::Brace, block))]);
+    }
+    TokenTree::Group(Group::new(Delimiter::Parenthesis, sum)).into()
+}
+
+/// `gate!(f)` calls `f` in code a `cfg` it writes itself takes out: no token of `f` is left.
+#[proc_macro]
+pub fn gate(input: TokenStream) -> TokenStream {
+    format!("{{ #[cfg(windows)] {{ crate::{input}(); }} 0 }}").parse().unwrap()
+}

@@ -1,0 +1,10 @@
+//! Macros one crate defines and another expands.
+pub fn t_from_macros_crate(x: i32) -> i32 { x }
+#[macro_export]
+macro_rules! cross { ($e:expr) => { $crate::t_from_macros_crate($e) }; }
+/// Names a function of the crate that invokes it.
+#[macro_export]
+macro_rules! unhygienic { () => { t_unhygienic(1) }; }
+/// Drops its tokens in the default configuration of the invoking crate.
+#[macro_export]
+macro_rules! when_extra { ($($t:tt)*) => { #[cfg(feature = "extra")] { $($t)* } }; }

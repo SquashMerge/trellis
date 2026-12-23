@@ -1,0 +1,394 @@
+# The answers for this fixture, written by hand from its sources. `../contexts/cases.toml` says what
+# the fields mean. The builds have the default features, so `extra` is off and its code is `uncompiled`.
+
+[contexts]
+app = { root = "app/src/lib.rs" }
+app-test = { root = "app/src/lib.rs", test = true }
+app-build = { root = "app/build.rs", crate = "build_script_build", types = ["executable"] }
+macros = { root = "macros/src/lib.rs" }
+macros-test = { root = "macros/src/lib.rs", test = true }
+pm = { root = "pm/src/lib.rs", types = ["procmacro"], repeats = 2 }
+pm-test = { root = "pm/src/lib.rs", test = true }
+included = { root = "included/src/lib.rs" }
+included-test = { root = "included/src/lib.rs", test = true }
+
+[[case]]
+name = "argument"
+ask = "app/src/lib.rs::t_plain"
+calls = [
+    ["keep!(t_plain(1))", "t_plain"],
+    { at = ["super::t_plain(1)", "t_plain"], in = ["app-test"] },
+]
+
+[[case]]
+name = "argument/in-assert"
+ask = "app/src/lib.rs::t_named"
+calls = [{ at = ["super::t_named(2)", "t_named"], in = ["app-test"] }]
+
+[[case]]
+name = "dropped"
+ask = "app/src/lib.rs::t_dropped"
+nothing = "two macros drop their tokens"
+dropped = [["pm::ignore!(t_dropped(1))"]]
+
+[[case]]
+name = "stringified"
+ask = "app/src/lib.rs::t_strung"
+nothing = "`stringify!` makes text of its tokens"
+
+[[case]]
+name = "argument/twice"
+why = "one token, copied to where it names the function and where it names a local one"
+ask = "app/src/lib.rs::t_twice"
+declared = "pub fn t_twice"
+calls = [["twice!(t_twice(1))", "t_twice"]]
+
+[[case]]
+name = "body"
+why = "the macro's own body holds the call"
+ask = "app/src/lib.rs::t_body"
+calls = [["body!()"]]
+
+[[case]]
+name = "body/never-expanded"
+ask = "app/src/lib.rs::t_never"
+uncompiled = [["crate::t_never(1)"]]
+
+[[case]]
+name = "arm"
+ask = "app/src/lib.rs::t_arm_a"
+calls = [["arms!(a)"]]
+
+[[case]]
+name = "arm/never-taken"
+ask = "app/src/lib.rs::t_arm_b"
+uncompiled = [["crate::t_arm_b(1)"]]
+
+[[case]]
+name = "method"
+why = "a method's name as a macro argument"
+ask = "app/src/lib.rs::S::meth"
+calls = [
+    ["call!(S, meth)", "meth"],
+    ["keep!(S.meth())", "meth"],
+]
+
+[[case]]
+name = "argument/other-crate"
+ask = "app/src/lib.rs::t_method_arg"
+calls = [["t_method_arg(1)", "t_method_arg"]]
+
+[[case]]
+name = "body/other-crate"
+ask = "macros/src/lib.rs::t_from_macros_crate"
+calls = [{ file = "app/src/lib.rs", at = ["macros::cross!(t_method_arg(1))"] }]
+
+[[case]]
+name = "body/unhygienic"
+why = "another crate's macro names a function of the crate that expands it"
+ask = "app/src/lib.rs::t_unhygienic"
+calls = [["macros::unhygienic!()"]]
+
+[[case]]
+name = "include/out-dir"
+ask = "app/src/lib.rs::t_outdir"
+calls = [{ file = "OUT_DIR/generated.rs", at = ["crate::t_outdir(1)", "t_outdir"] }]
+# For a row at the `include!`, not at the call.
+callers = [{ at = ["include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"))"], kind = "namespace", text = "pub mod generated { include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\")); }" }]
+
+[[case]]
+name = "include/out-dir-inactive"
+ask = "app/src/lib.rs::t_outdir_inactive"
+uncompiled = [{ file = "OUT_DIR/generated.rs", at = ["crate::t_outdir_inactive(1)"] }]
+callers = [{ at = ["include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"))"], kind = "namespace", text = "pub mod generated { include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\")); }" }]
+
+[[case]]
+name = "include/file"
+ask = "app/src/lib.rs::t_included"
+calls = [{ file = "app/gen/piece.inc", at = ["crate::t_included(1)", "t_included"] }]
+
+[[case]]
+name = "include/file-inactive"
+ask = "app/src/lib.rs::t_inc_inactive"
+uncompiled = [{ file = "app/gen/inactive.inc", at = ["t_inc_inactive(1)"] }]
+
+[[case]]
+name = "include/text"
+ask = "app/src/lib.rs::t_text_only"
+nothing = "`include_str!` reads text, not code"
+dropped = [{ file = "app/gen/text.js", at = ["t_text_only(1)"] }]
+
+[[case]]
+name = "include/literal-inactive"
+why = "only an inactive `cfg` would include the literal"
+ask = "app/src/lib.rs::t_lit_only"
+uncompiled = [{ file = "app/gen/lit.inc", at = ["crate::t_lit_only(1)"] }]
+
+[[case]]
+name = "cfg/item"
+ask = "app/src/lib.rs::t_cfg_out"
+uncompiled = [["keep!(t_cfg_out(1))"]]
+
+[[case]]
+name = "cfg/argument"
+ask = "app/src/lib.rs::t_cfg_in_macro"
+uncompiled = [["t_cfg_in_macro(1)"]]
+
+[[case]]
+name = "cfg/other-crate-macro"
+why = "a macro of another crate puts its tokens behind a `cfg`"
+ask = "app/src/lib.rs::t_when_extra"
+uncompiled = [["macros::when_extra!(t_when_extra(1);)"]]
+
+[[case]]
+name = "cfg/select"
+ask = "app/src/lib.rs::t_select"
+uncompiled = [["t_select(1)"]]
+
+[[case]]
+name = "cfg/declares-too"
+why = "the token is kept, as the name of a module, and dropped as a call"
+ask = "app/src/lib.rs::t_decl_and_cfg"
+uncompiled = [{ file = "app/src/kept_and_cfg.rs", at = ["declares!(t_decl_and_cfg)"], kept = true }]
+
+[[case]]
+name = "cfg/body"
+ask = "app/src/lib.rs::t_body_cfg"
+uncompiled = [{ file = "app/src/kept_and_cfg.rs", at = ["crate::t_body_cfg(1)"] }]
+
+[[case]]
+name = "cfg/local-too"
+why = "the token is kept, as a variable, and dropped as a call"
+ask = "app/src/lib.rs::t_label_cfg"
+uncompiled = [{ file = "app/src/kept_and_cfg.rs", at = ["label_cfg!(t_label_cfg)"], kept = true }]
+
+[[case]]
+name = "cfg/windows"
+why = "only a file no build here compiles expands the macro"
+ask = "app/src/lib.rs::t_hidden"
+uncompiled = [["$crate::t_hidden(1)"]]
+
+[[case]]
+name = "cfg/aliased-macro"
+ask = "app/src/lib.rs::t_aliased_macro"
+uncompiled = [["$crate::t_aliased_macro(1)"]]
+
+[[case]]
+name = "cfg/invents"
+why = "an inactive proc macro can call a name no source spells"
+ask = "app/src/lib.rs::t_uncompiled_invention"
+uncompiled = [{ at = ["pm::code_hex!()"], limit = "procMacros" }]
+
+[[case]]
+name = "orphan-file"
+ask = "app/src/lib.rs::t_orphan"
+uncompiled = [{ file = "app/src/orphan.rs", at = ["keep!(t_orphan(1))"] }]
+
+[[case]]
+name = "orphan-file/macro"
+why = "called here, and again from a file no build compiles"
+ask = "app/src/lib.rs::t_orphan_only"
+calls = [["orphan_only!()"]]
+uncompiled = [{ file = "app/src/orphan.rs", at = ["crate::orphan_only!()"] }]
+
+[[case]]
+name = "proc/invents"
+ask = "app/src/lib.rs::t_invented"
+calls = [{ at = ["pm::invent!()"], limit = "procMacros" }]
+
+[[case]]
+name = "proc/assembles"
+ask = "app/src/lib.rs::t_assembled"
+calls = [{ at = ["pm::assemble!()"], limit = "procMacros" }]
+
+[[case]]
+name = "proc/from-string"
+ask = "app/src/lib.rs::t_code"
+calls = [['pm::code!("crate::t_code(1)")']]
+
+[[case]]
+name = "proc/renames"
+why = "the call has the span of a token that spells another name"
+ask = "app/src/lib.rs::x_renamed"
+calls = [{ at = ["pm::rename!(x)"], limit = "procMacros" }]
+
+[[case]]
+name = "proc/renames/spelled"
+ask = "app/src/lib.rs::x"
+nothing = "the proc macro emits another name at this token"
+
+[[case]]
+name = "proc/swaps"
+ask = "app/src/lib.rs::t_swap_a"
+calls = [["pm::swap!(t_swap_a t_swap_b)"]]
+
+[[case]]
+name = "proc/swaps/spelled"
+ask = "app/src/lib.rs::t_swap_b"
+nothing = "the call at its token is to `t_swap_a`"
+
+[[case]]
+name = "proc/quotes"
+ask = "app/src/lib.rs::t_quoted"
+nothing = "the proc macro makes a string of its tokens"
+dropped = [["pm::quote_text!(t_quoted(1))"]]
+
+[[case]]
+name = "proc/attribute"
+ask = "app/src/lib.rs::t_attr_invented"
+calls = [{ at = ["#[pm::tag]"], limit = "procMacros" }]
+
+[[case]]
+name = "proc/attribute/replaces"
+ask = "app/src/lib.rs::t_gut_new"
+calls = [{ at = ["#[pm::gut]"], limit = "procMacros" }]
+
+[[case]]
+name = "proc/attribute/replaced"
+ask = "app/src/lib.rs::t_gutted"
+nothing = "the attribute replaces the body that calls it"
+dropped = [["t_gutted(1)"]]
+
+[[case]]
+name = "proc/derive"
+ask = "app/src/lib.rs::t_derived"
+calls = [{ at = ["pm::Caller"], limit = "procMacros" }]
+
+[[case]]
+name = "proc/derive/helper"
+why = "the derive calls the function its helper attribute names in a string"
+ask = "app/src/lib.rs::t_helper"
+calls = [["pm::Caller"]]
+
+[[case]]
+name = "nested"
+ask = "app/src/lib.rs::t_nested"
+calls = [["nested!(t_nested 1)", "t_nested"]]
+
+[[case]]
+name = "recursion"
+ask = "app/src/lib.rs::t_recursive"
+calls = [{ at = ["recursive!(t_recursive; 1 2 3)", "t_recursive"], n = 3 }]
+
+[[case]]
+name = "makes-macro"
+why = "the macro this one makes is never expanded"
+ask = "app/src/lib.rs::t_inner_template"
+uncompiled = [["makes_macro!(inner_template, t_inner_template(1))"]]
+
+[[case]]
+name = "value"
+ask = "app/src/lib.rs::t_fnptr"
+nothing = "passed as a value: the call is through it (`functionValues`)"
+
+[[case]]
+name = "format/argument"
+ask = "app/src/lib.rs::t_capture"
+calls = [["t_capture = t_capture(1)", "t_capture"]]
+
+[[case]]
+name = "matches"
+ask = "app/src/lib.rs::t_pattern"
+calls = [["t_pattern(n)", "t_pattern"]]
+
+[[case]]
+name = "same-name/module"
+ask = "app/src/lib.rs::other::t_shadow"
+declared = "pub mod other { pub fn t_shadow"
+calls = [["keep!(other::t_shadow(1))", "t_shadow"]]
+
+[[case]]
+name = "same-name/root"
+ask = "app/src/lib.rs::t_shadow"
+declared = "t_alias(x: i32) -> i32 { x }\npub fn t_shadow"
+nothing = "the only call by this name is to `other::t_shadow`"
+
+[[case]]
+name = "import-alias"
+ask = "app/src/lib.rs::t_alias"
+calls = [{ at = ["keep!(renamed_import(1))", "renamed_import"], limit = "aliases" }]
+
+[[case]]
+name = "concat"
+why = "`${concat(..)}` makes the name"
+ask = "app/src/lib.rs::t_concat"
+calls = [{ file = "app/src/rawdoc.rs", at = ["build_name!(concat)"] }]
+
+[[case]]
+name = "macro-defined-twice/first"
+ask = "app/src/lib.rs::t_shadowed_first"
+calls = [["shadowed!()"]]
+
+[[case]]
+name = "macro-defined-twice/second"
+ask = "app/src/lib.rs::t_shadowed_second"
+uncompiled = [["crate::t_shadowed_second(1)"]]
+
+[[case]]
+name = "macro-forwarded"
+ask = "app/src/lib.rs::t_forwarded"
+calls = [["forward!(keep, t_forwarded(1))", "t_forwarded"]]
+
+[[case]]
+name = "macro-makes-module"
+ask = "app/src/lib.rs::t_mod_macro"
+calls = [["in_mod!(emitted, crate::t_mod_macro(1))", "t_mod_macro"]]
+callers = [{ at = ["in_mod!(emitted, crate::t_mod_macro(1))", "t_mod_macro"], kind = "module" }]
+
+[[case]]
+name = "recovered-file"
+why = "the parser recovers in this file, so Trellis measures none of it"
+ask = "app/src/lib.rs::t_raw_plain"
+calls = [{ file = "app/src/rawdoc.rs", at = ["t_raw_plain(1)", "t_raw_plain"] }]
+
+[[case]]
+name = "recovered-file/never-expanded"
+ask = "app/src/lib.rs::t_raw_never"
+uncompiled = [{ file = "app/src/rawdoc.rs", at = ["t_raw_never(1)"] }]
+
+[[case]]
+name = "recovered-file/cfg"
+ask = "app/src/lib.rs::t_raw_cfg"
+uncompiled = [{ file = "app/src/rawdoc.rs", at = ["t_raw_cfg(1)"] }]
+
+[[case]]
+name = "two-modules/caller"
+ask = "app/src/lib.rs::t_two_modules"
+calls = [["crate::t_two_modules(1)", "t_two_modules"]]
+
+[[case]]
+name = "two-modules/first"
+why = "one place in the source calls a function of each module that holds the file"
+ask = "app/src/lib.rs::twice_a::pick"
+declared = "pub mod twice_a { pub fn pick"
+calls = [{ file = "app/src/twice_a/shared.rs", at = ["same!(super::pick())", "pick"] }]
+
+[[case]]
+name = "two-modules/second"
+ask = "app/src/lib.rs::twice_b::pick"
+declared = "pub mod twice_b { pub fn pick"
+calls = [{ file = "app/src/twice_a/shared.rs", at = ["same!(super::pick())", "pick"] }]
+
+[[case]]
+name = "two-includes/left"
+why = "two modules include one file, and its one call is of a function of each"
+ask = "included/src/lib.rs::left::selected"
+declared = "pub mod left {\n    include!(\"piece.rs\");\n    pub fn selected"
+calls = [{ file = "included/src/piece.rs", at = ["selected()", "selected"] }]
+callers = [{ at = ["pub mod left {\n    include!(\"piece.rs\")", "include!(\"piece.rs\")"], kind = "namespace", text = "pub mod left {\n    include!(\"piece.rs\");\n    pub fn selected() -> i32 {\n        17\n    }\n}" }]
+
+[[case]]
+name = "two-includes/right"
+ask = "included/src/lib.rs::right::selected"
+declared = "pub mod right {\n    include!(\"piece.rs\");\n    pub fn selected"
+calls = [{ file = "included/src/piece.rs", at = ["selected()", "selected"] }]
+callers = [{ at = ["pub mod right {\n    include!(\"piece.rs\")", "include!(\"piece.rs\")"], kind = "namespace", text = "pub mod right {\n    include!(\"piece.rs\");\n    pub fn selected() -> i32 {\n        23\n    }\n}" }]
+
+[[case]]
+name = "two-includes/included"
+ask = "included/src/piece.rs::same"
+shares = ["`left::same` and `right::same`"]
+calls = [
+    { file = "included/src/lib.rs", at = ["left::same()", "same"] },
+    { file = "included/src/lib.rs", at = ["right::same()", "same"] },
+]

@@ -1,0 +1,85 @@
+//! Calls whose callee is a type's choice, not a name's.
+use std::fmt::{self, Display, Formatter};
+
+pub struct Shown;
+impl Display for Shown {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("shown")
+    }
+}
+pub struct Through<T>(pub T);
+macro_rules! forward {
+    ($value:expr, $f:expr) => {
+        $value.fmt($f)
+    };
+}
+/// The standard library's slot; the implementation that runs can be `Shown`'s.
+impl<T: Display> Display for Through<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        forward!(self.0, f)
+    }
+}
+
+pub fn chosen() -> i32 {
+    17
+}
+macro_rules! block_callee {
+    ($f:ident) => {
+        ({ $f })()
+    };
+}
+/// The callee is an expression, and it can only be `chosen`.
+pub fn block() -> i32 {
+    block_callee!(chosen)
+}
+
+pub trait Act {
+    fn act(&self) -> i32;
+    fn plain(&self) -> i32 {
+        self.act()
+    }
+}
+pub struct Both;
+impl Both {
+    pub fn act(&self) -> i32 {
+        1
+    }
+}
+impl Act for Both {
+    fn act(&self) -> i32 {
+        2
+    }
+}
+pub struct Only;
+impl Act for Only {
+    fn act(&self) -> i32 {
+        3
+    }
+}
+/// `act` on the value and `Both::act` are the inherent method; the other two are the trait's.
+pub fn ways(b: &Both) -> i32 {
+    b.act() + Both::act(b) + Act::act(b) + <Both as Act>::act(b)
+}
+pub struct Holder(Both);
+impl std::ops::Deref for Holder {
+    type Target = Both;
+    fn deref(&self) -> &Both {
+        &self.0
+    }
+}
+pub fn through_deref(h: &Holder) -> i32 {
+    h.act()
+}
+pub fn only(o: &Only) -> i32 {
+    o.act()
+}
+pub fn any(a: &dyn Act) -> i32 {
+    a.act()
+}
+
+#[test]
+fn runs() {
+    assert_eq!(Through(Shown).to_string(), "shown");
+    assert_eq!((block(), ways(&Both), through_deref(&Holder(Both))), (17, 6, 1));
+    assert_eq!((only(&Only), any(&Only), Both.plain()), (3, 3, 2));
+}
