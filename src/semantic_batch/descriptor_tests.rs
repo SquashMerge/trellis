@@ -680,6 +680,85 @@ fn origin_rule_binds_job_to_generation() {
     }
 }
 
+/// #1840: `residentFallback` is optional on a run, one of a closed list, never `null`, and
+/// refused on a pickup.
+#[test]
+fn a_resident_fallback_is_a_named_cause_on_a_run() {
+    use crate::batch_descriptor::ResidentFallback;
+    let with = |origin: &str, value: Value| {
+        let mut generation = generation_json(origin);
+        generation["residentFallback"] = value;
+        with_generation(generation)
+    };
+    for (name, cause, words) in [
+        (
+            "memoryLimit",
+            ResidentFallback::MemoryLimit,
+            "stopped (memory limit)",
+        ),
+        (
+            "startFailed",
+            ResidentFallback::StartFailed,
+            "did not start",
+        ),
+        (
+            "useFailed",
+            ResidentFallback::UseFailed,
+            "failed during the run",
+        ),
+        (
+            "backoff",
+            ResidentFallback::Backoff,
+            "was waiting to restart after a failure",
+        ),
+        (
+            "gated",
+            ResidentFallback::Gated,
+            "was held back (battery or load)",
+        ),
+        (
+            "noDriver",
+            ResidentFallback::NoDriver,
+            "has no usable driver",
+        ),
+        (
+            "unavailable",
+            ResidentFallback::Unavailable,
+            "was not available",
+        ),
+    ] {
+        let value = with("trellisRun", json!(name));
+        let parsed = Descriptor::parse(&descriptor_bytes(&value)).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), value);
+        assert_eq!(parsed.generation.unwrap().resident_fallback, Some(cause));
+        assert_eq!(
+            cause.reason(),
+            format!(
+                "calls and references written by macros may be missing: rust-analyzer's resident server {words}"
+            )
+        );
+    }
+    for bad in [Value::Null, json!("other"), json!(true)] {
+        for origin in ["trellisRun", "ownerPickup"] {
+            let value = with(origin, bad.clone());
+            assert!(
+                Descriptor::parse(&descriptor_bytes(&value)).is_err(),
+                "{origin} {bad}"
+            );
+        }
+    }
+    let pickup = with("ownerPickup", json!("memoryLimit"));
+    assert_eq!(
+        admission_detail(
+            Descriptor::parse(&descriptor_bytes(&pickup))
+                .unwrap()
+                .context_profile()
+                .unwrap_err()
+        ),
+        "generation resident fallback"
+    );
+}
+
 #[test]
 fn context_profile_uses_only_supported_real_run_authority() {
     use super::descriptor::ImportOrigin;

@@ -39,6 +39,7 @@
 //! - `mismatchOnce`: file; when it is absent, it is created and the request is answered
 //!   `stateMismatch`;
 //! - `error`: answer every request with this error code and exit 2;
+//! - `alloc`: MiB to allocate and touch when a request arrives;
 //! - `hang`: file; it is created and the stub sleeps without answering;
 //! - `ready`: a JSON object to send instead of the ready line, or `"skip"` to send none;
 //! - `buildData`: file; as in batch mode, the server appends to `$CARGO_TARGET_DIR/stub-runs`
@@ -396,6 +397,9 @@ fn serve_driver(mode_file: Option<&str>, sha: &str, native: Option<&str>) -> ! {
             send(json!({"v": v, "id": id, "type": "error", "code": code, "message": "stub"}));
             std::process::exit(2);
         }
+        let _held = mode["alloc"]
+            .as_u64()
+            .map(|mib| std::hint::black_box(vec![1_u8; mib as usize * 1024 * 1024]));
         if let Some(marker) = mode["hang"].as_str() {
             fs::write(marker, []).expect("hang marker");
             sleep_forever();

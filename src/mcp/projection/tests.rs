@@ -105,6 +105,20 @@ fn semantic_status_lists_the_answers_pending_languages_in_order() {
     assert_eq!(semantic_status(&tiers, ["python"]), json!([]));
     assert_eq!(semantic_status(&tiers, Vec::<&str>::new()), json!([]));
     assert_eq!(semantic_status(&Tiers::default(), ["rust"]), json!([]));
+
+    // #1840: a batch that fell back from the resident server is named, after pending work.
+    use crate::batch_descriptor::ResidentFallback;
+    let mut tiers = tiers;
+    tiers[1].resident_fallback = Some(ResidentFallback::MemoryLimit);
+    assert_eq!(
+        semantic_status(&tiers, ["rust"])[0]["state"],
+        "needsReimport"
+    );
+    tiers[1].pending = None;
+    assert_eq!(
+        semantic_status(&tiers, ["rust"]),
+        json!([{"language":"rust","state":"residentFallback","reason":"calls and references written by macros may be missing: rust-analyzer's resident server stopped (memory limit)"}])
+    );
     assert!(
         crate::mcp::tools::failure(&json!(1), "not_found")
             .get("semanticStatus")
@@ -220,7 +234,7 @@ fn describe_closed_ready_and_missing_head() {
     );
     assert_eq!(ready["evidenceBasis"], basis);
     assert_eq!(ready["data"]["watcherDegraded"], true);
-    assert_eq!(ready["data"]["toolVersion"], 78);
+    assert_eq!(ready["data"]["toolVersion"], 79);
     assert_eq!(
         ready["data"]["languages"][1]["coverage"],
         json!({

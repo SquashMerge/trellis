@@ -17,6 +17,7 @@ use super::profiles::Target;
 pub use super::state::ResidentRecord;
 use super::state::{StateDir, StateLocation};
 use super::{ExitReport, GroupStatus, ProcessIdentity};
+use crate::batch_descriptor::ResidentFallback;
 use crate::native_ids::canonical;
 use crate::store::Store;
 use anyhow::Result;
@@ -350,6 +351,7 @@ pub enum Refusal {
     /// A battery or load gate held the start back.
     Gated(&'static str),
     /// The server this acquisition started failed: `start failed: <code>` or its stop reason.
+    /// Also a server it only waited for, when that one was stopped at its memory bound (#1840).
     StartFailed(String),
     /// The server was not ready within the run's timeout.
     NotReady,
@@ -378,6 +380,24 @@ impl Refusal {
             Self::NotRunning => "resident: not running".to_owned(),
         }
     }
+
+    /// The cause a batch run in the server's place records (#1840).
+    pub fn fallback(&self) -> ResidentFallback {
+        match self {
+            Self::StartFailed(reason) if reason.starts_with(MEMORY_BREACH) => {
+                ResidentFallback::MemoryLimit
+            }
+            Self::StartFailed(_) | Self::NotReady => ResidentFallback::StartFailed,
+            Self::Backoff { .. } => ResidentFallback::Backoff,
+            Self::Gated(_) => ResidentFallback::Gated,
+            Self::Closed
+            | Self::NotRetained(_)
+            | Self::Busy
+            | Self::Cancelled
+            | Self::RunFailed(_)
+            | Self::NotRunning => ResidentFallback::Unavailable,
+        }
+    }
 }
 
 /// One use of a ready server. `complete` returns it ready and clears the failure count; `fail`
@@ -389,6 +409,7 @@ pub struct ResidentLease {
     server_id: String,
     io: Option<ServerIo>,
     end: Option<LeaseEnd>,
+    breach: Arc<OnceLock<String>>,
 }
 
 enum LeaseEnd {
@@ -405,6 +426,13 @@ impl ResidentLease {
 
     pub fn io(&mut self) -> &mut ServerIo {
         self.io.as_mut().expect("a lease holds the server's pipes")
+    }
+
+    /// Why the monitor stopped this lease's server, when it was over its memory bound (#1840).
+    /// It is set before the server is signalled, so a use that ended because of that stop
+    /// always finds it.
+    pub fn breach(&self) -> Option<&str> {
+        self.breach.get().map(String::as_str)
     }
 
     pub fn complete(mut self) {
@@ -565,6 +593,8 @@ struct Server {
     rss: u64,
     peak_rss: u64,
     memory_limit: u64,
+    /// Set once the monitor finds the server over `memory_limit`; its lease reads it.
+    breach: Arc<OnceLock<String>>,
     build_data: Option<String>,
 }
 
@@ -597,6 +627,9 @@ struct State {
     entries: BTreeMap<String, Entry>,
     /// The monitor exited (or never started): the owner closed and every server is gone.
     monitor_done: bool,
+    /// How often an acquisition waited for a server, so a test knows that one does.
+    #[cfg(test)]
+    waits: u64,
 }
 
 impl State {
@@ -738,6 +771,13 @@ impl ResidentOwner {
         }
     }
 
+    /// Whether the configuration and approval keep a server for `producer`.
+    pub(crate) fn retains(&self, producer: &str) -> bool {
+        self.core.get().is_some_and(|core| {
+            matches!(core.lock().policy.get(producer), Retained::Allowed { .. })
+        })
+    }
+
     /// Ask the monitor to stop every server and exit: the runtime is retiring, closing or lost
     /// its root. Never blocks; `ResidentDrain::wait` waits for the cleanup to finish.
     pub fn request_shutdown(&self) {
@@ -786,6 +826,8 @@ impl ResidentOwner {
         } = request;
         let mut launch = Some((prepare, handshake));
         let mut launched: Option<String> = None;
+        // The breach marker of the server this call waits for, whichever run launched it.
+        let mut awaited: Option<Arc<OnceLock<String>>> = None;
         let mut st = core.lock();
         loop {
             if st.closed {
@@ -801,6 +843,9 @@ impl ResidentOwner {
             };
             let now = clock.instant();
             let entry = st.entries.entry(producer.clone()).or_default();
+            if let Some(server) = entry.server.as_ref().filter(|server| server.key == key) {
+                awaited = Some(server.breach.clone());
+            }
             // Cancel and the deadline are checked before every transition this call owns: a
             // cancelled or expired run neither starts a server nor takes a ready one.
             if cancel.load(Ordering::SeqCst) {
@@ -814,7 +859,7 @@ impl ResidentOwner {
                     .last_exit
                     .as_ref()
                     .map_or_else(|| format!("server {id} stopped"), |e| e.reason.clone());
-                return Err(Refusal::StartFailed(reason));
+                return Err(not_lent(&awaited, Refusal::StartFailed(reason)));
             }
             if now >= deadline {
                 // A server this call started that is not ready by the deadline failed to start:
@@ -823,7 +868,7 @@ impl ResidentOwner {
                     launched.as_ref() == Some(&server.id) && !matches!(server.phase, Phase::Ready)
                 });
                 let Some(server) = ours else {
-                    return Err(Refusal::NotReady);
+                    return Err(not_lent(&awaited, Refusal::NotReady));
                 };
                 if !matches!(server.phase, Phase::Stopping) {
                     server
@@ -833,17 +878,19 @@ impl ResidentOwner {
                     drop(st);
                     core.notify();
                 }
-                return Err(Refusal::StartFailed(START_TIMED_OUT.to_owned()));
+                let refusal = Refusal::StartFailed(START_TIMED_OUT.to_owned());
+                return Err(not_lent(&awaited, refusal));
             }
             match entry.server.as_mut() {
                 None => {
                     if !may_start {
-                        return Err(Refusal::NotRunning);
+                        return Err(not_lent(&awaited, Refusal::NotRunning));
                     }
                     if let Some((at, at_ms)) = entry.retry_at
                         && now < at
                     {
-                        return Err(Refusal::Backoff { until_ms: at_ms });
+                        let refusal = Refusal::Backoff { until_ms: at_ms };
+                        return Err(not_lent(&awaited, refusal));
                     }
                     if let Some(gate) = gated(&*core.deps.probes, battery_gate, load_gate) {
                         return Err(Refusal::Gated(gate.reason()));
@@ -882,6 +929,7 @@ impl ResidentOwner {
                         rss: 0,
                         peak_rss: 0,
                         memory_limit: memory_bytes,
+                        breach: Arc::default(),
                         build_data: build_data.clone(),
                     });
                     st.bump();
@@ -919,6 +967,7 @@ impl ResidentOwner {
                         };
                         let io = server.io.take();
                         let id = server.id.clone();
+                        let breach = server.breach.clone();
                         st.bump();
                         drop(st);
                         core.notify();
@@ -928,6 +977,7 @@ impl ResidentOwner {
                             server_id: id,
                             io,
                             end: None,
+                            breach,
                         });
                     }
                     // A use ended with a stop the monitor has not carried out yet, such as a
@@ -935,6 +985,11 @@ impl ResidentOwner {
                     Phase::Busy { .. } if server.stop.is_none() => return Err(Refusal::Busy),
                     _ => {}
                 },
+            }
+            #[cfg(test)]
+            {
+                st.waits += 1;
+                core.notify();
             }
             st = core.wait(st, CANCEL_TICK);
         }
@@ -956,6 +1011,31 @@ impl ResidentOwner {
             })
             .unwrap_or_else(PoisonError::into_inner);
         assert!(!waited.timed_out(), "the resident monitor did not settle");
+    }
+
+    /// Test hook: ask for a monitor pass at the clock's current time without waiting for it, for
+    /// a test that holds the stop the pass starts.
+    #[cfg(test)]
+    pub(crate) fn nudge(&self) {
+        let core = self.core.get().expect("started");
+        core.lock().bump();
+        core.notify();
+    }
+
+    /// Test hook: start `acquire` and return once it waits for a server.
+    #[cfg(test)]
+    pub(crate) fn once_waiting<T>(&self, acquire: impl FnOnce() -> T) -> T {
+        let core = self.core.get().expect("started");
+        let before = core.lock().waits;
+        let started = acquire();
+        let (_st, waited) = core
+            .changed
+            .wait_timeout_while(core.lock(), crate::testing::HANG_BACKSTOP, |st| {
+                st.waits == before
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(!waited.timed_out(), "no acquisition waited");
+        started
     }
 
     /// Test hook: whether the monitor has exited.
@@ -982,6 +1062,16 @@ impl ResidentOwner {
             st.entries.get(producer),
             backoff_until,
         )
+    }
+}
+
+/// `refusal`, unless the server this acquisition waited for was stopped at its memory bound:
+/// then that is why nothing was lent (#1840). The monitor sets the marker under the owner's
+/// lock before it stops the server, so no refusal can miss it.
+fn not_lent(awaited: &Option<Arc<OnceLock<String>>>, refusal: Refusal) -> Refusal {
+    match awaited.as_ref().and_then(|breach| breach.get()) {
+        Some(reason) => Refusal::StartFailed(reason.clone()),
+        None => refusal,
     }
 }
 
@@ -1403,6 +1493,18 @@ fn record_stop(
 
 // --- Monitor ---
 
+/// How the stop reason of a server over its memory bound starts.
+const MEMORY_BREACH: &str = "limit_exceeded: producer memory";
+
+/// The stop reason of a server over its memory bound: the bound and the option that raises it
+/// (#1840). An automatic run takes its bound from the approval, which a manual run writes.
+fn memory_breach(limit_bytes: u64) -> String {
+    format!(
+        "{MEMORY_BREACH} over {} MiB; raise it with --memory-mib on a manual run",
+        limit_bytes / (1024 * 1024)
+    )
+}
+
 /// The reason `server` must stop now, or `None`, with the next time it must be looked at.
 fn check(
     server: &mut Server,
@@ -1431,10 +1533,9 @@ fn check(
         server.peak_rss = server.peak_rss.max(rss);
         server.next_sample = now + sample;
         if rss > server.memory_limit {
-            return Some(StopReason::failure(format!(
-                "limit_exceeded: {}",
-                exec::LimitKind::Memory.reason()
-            )));
+            let reason = memory_breach(server.memory_limit);
+            let _ = server.breach.set(reason.clone());
+            return Some(StopReason::failure(reason));
         }
     }
     let deadline = match server.phase {

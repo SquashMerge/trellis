@@ -38,6 +38,21 @@ pub fn group_resident_bytes(pgid: pid_t) -> u64 {
         .sum()
 }
 
+/// The machine's physical memory in MiB, or `None` when the system does not say.
+pub fn machine_memory_mib() -> Option<u64> {
+    // SAFETY: `sysconf` takes no pointer.
+    let (pages, page) = unsafe {
+        (
+            libc::sysconf(libc::_SC_PHYS_PAGES),
+            libc::sysconf(libc::_SC_PAGESIZE),
+        )
+    };
+    let bytes = u64::try_from(pages)
+        .ok()?
+        .checked_mul(u64::try_from(page).ok()?)?;
+    (bytes > 0).then_some(bytes / (1024 * 1024))
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use libc::{c_int, c_void, pid_t};

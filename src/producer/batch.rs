@@ -347,6 +347,7 @@ pub fn run_generation(
         runtime: table.runtime.clone(),
         observed: table.observed.clone(),
         asserted: table.asserted.clone(),
+        resident_fallback: None,
     }
 }
 

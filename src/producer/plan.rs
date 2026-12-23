@@ -8,7 +8,7 @@ use super::profiles::{self, GenerationTable, Row, Rules, Stub, Target};
 use super::settings::{Overrides, Setting};
 use super::state::{RunRecord, StateDir};
 use super::worktree::{self, RetainedInputs};
-use super::{PLAN_CHANGED, PRODUCER_UNAVAILABLE, TrustProfile};
+use super::{PLAN_CHANGED, PRODUCER_UNAVAILABLE, ProducerName, TrustProfile};
 use crate::model::IndexPin;
 use crate::native_ids::canonical;
 use crate::scip_admission::PinnedProducer;
@@ -23,7 +23,22 @@ use std::path::{Path, PathBuf};
 pub const TIMEOUT_SECS: std::ops::RangeInclusive<u64> = 1..=14400;
 pub const MEMORY_MIB: std::ops::RangeInclusive<u64> = 64..=65536;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
+/// The memory bound of a run that names none, and the least one rust-analyzer gets.
 pub const DEFAULT_MEMORY_MIB: u64 = 8192;
+/// The most memory rust-analyzer gets by default (#1840).
+const RUST_ANALYZER_MEMORY_MIB: u64 = 16384;
+
+/// The memory bound of a run of `producer` that names none, on a machine with `machine_mib` of
+/// memory (`None` when unknown). rust-analyzer gets half of the machine, from 8192 to 16384
+/// (#1840); every other producer 8192, because a Node producer's heap follows the bound.
+pub fn default_memory_mib(producer: &str, machine_mib: Option<u64>) -> u64 {
+    if producer != ProducerName::RustAnalyzer.as_str() {
+        return DEFAULT_MEMORY_MIB;
+    }
+    machine_mib.map_or(DEFAULT_MEMORY_MIB, |machine| {
+        (machine / 2).clamp(DEFAULT_MEMORY_MIB, RUST_ANALYZER_MEMORY_MIB)
+    })
+}
 /// Daemon operation payloads are closed and at most this large.
 pub const MAX_PAYLOAD_BYTES: usize = 16 * 1024;
 const MAX_EXECUTABLE_BYTES: usize = 4096;

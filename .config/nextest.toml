@@ -16,14 +16,15 @@ filter = '(kind(lib) & test(/^(http::(exceptional_recovery_tests|live_tests)|dae
 test-group = 'real-workers'
 
 [[profile.default.overrides]]
-filter = 'binary_id(trellis::producer) & test(/^producer_e2e(_java|_rust)?::/)'
+filter = 'binary_id(trellis::producer) & test(/^producer_e2e(_[a-z_]+)?::/)'
 test-group = 'producer-e2e'
 
-# This one compares the resident Rust driver with the CLI on every fixture. Alone
-# on a busy Mac it takes 281 to 296 seconds, so the default five-minute backstop
-# would act as a speed limit. Give it a 15-minute hang backstop.
+# These two, one of them strict, compare the resident Rust driver with the CLI on
+# six fixtures. Alone on a busy Mac that takes 281 to 296 seconds, so the default
+# five-minute backstop would act as a speed limit. Give them a 15-minute hang
+# backstop.
 [[profile.default.overrides]]
-filter = 'binary_id(=trellis::producer) & test(=producer_e2e_resident_rust::the_resident_driver_equals_the_cli_on_the_fixtures)'
+filter = 'binary_id(=trellis::producer) & test(/^producer_e2e_resident_rust::the_resident_driver_equals_the_cli_on_the_fixtures(_strict)?$/)'
 slow-timeout = { period = "60s", terminate-after = 15 }
 
 # The nightly runs each generated-history property at 256 cases in one test. On

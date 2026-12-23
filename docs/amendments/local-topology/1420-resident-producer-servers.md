@@ -51,6 +51,7 @@ retention apply unchanged.
 **Bounds.**
 - **Memory:** the group's resident set is sampled every 500 ms against the approval's
   memory limit. A breach stops the server with `limit_exceeded: producer memory`.
+  *Amended by [#1840: the reason names the bound and the option](1840-producer-memory-default.md#a-server-stopped-at-its-bound).*
 - **Timeout:** the run's timeout bounds a use and the ready wait, never a server's life.
 - **Idle shutdown:** a server unused for `residentIdleSecs` is stopped.
 - **Other stops:** a server is also stopped when `resident` is turned off, the
