@@ -296,7 +296,7 @@ fn after_manual_run(base: Instant) -> OwnerState {
     let mut head = head("h1", 1, &[]);
     head.full_runs = full_run(ALPHA, "manual");
     s.set_head(head, base);
-    assert!(s.refresh_follow_ups(&*manual_sources(), NOW_MS));
+    s.refresh_follow_ups(&*manual_sources(), NOW_MS);
     s
 }
 
@@ -330,7 +330,7 @@ fn a_manual_import_is_not_due_without_a_resident_server_or_an_approval() {
     let mut unchanged = head("h1", 2, &[]);
     unchanged.full_runs = full_run(ALPHA, "auto");
     other.set_head(unchanged, base);
-    assert!(other.refresh_follow_ups(&*manual_sources(), NOW_MS));
+    other.refresh_follow_ups(&*manual_sources(), NOW_MS);
     for s in [&mut off, &mut other] {
         let decision = at(s, &live(), base, 3600);
         assert_eq!(decision.action, Action::None);
@@ -1669,6 +1669,10 @@ struct Src {
     pin_error: bool,
     /// `repeats_manual_run` fails.
     follow_up_error: bool,
+    /// The manual run's record can't be read.
+    record_unreadable: bool,
+    /// The clock a failing `pin` or `head` moves by the time it was busy.
+    busy: Option<(Arc<FakeClock>, Duration)>,
     follow_up_calls: usize,
     driver_calls: usize,
     configs: VecDeque<ConfigState>,
@@ -1678,6 +1682,14 @@ struct Src {
     pin_calls: usize,
     head_calls: usize,
     config_calls: usize,
+}
+
+impl Src {
+    fn wait_if_busy(&self, fails: bool) {
+        if let Some((clock, time)) = self.busy.as_ref().filter(|_| fails) {
+            clock.advance(*time);
+        }
+    }
 }
 
 struct FakeSources(Mutex<Src>);
@@ -1692,6 +1704,8 @@ impl FakeSources {
             driver: true,
             pin_error: false,
             follow_up_error: false,
+            record_unreadable: false,
+            busy: None,
             follow_up_calls: 0,
             driver_calls: 0,
             configs: VecDeque::from([enabled]),
@@ -1721,6 +1735,7 @@ impl AutoRunSources for FakeSources {
     fn pin(&self) -> Result<IndexPin> {
         let mut src = self.0.lock().unwrap();
         src.pin_calls += 1;
+        src.wait_if_busy(src.pin_error);
         anyhow::ensure!(!src.pin_error, "storage_busy: injected");
         Ok(pin(src.pin_revision))
     }
@@ -1728,6 +1743,7 @@ impl AutoRunSources for FakeSources {
     fn head(&self, producers: &[&str]) -> Result<AutoRunHead> {
         let mut src = self.0.lock().unwrap();
         src.head_calls += 1;
+        src.wait_if_busy(src.head_error);
         anyhow::ensure!(!src.head_error, "storage_busy: injected");
         Ok(AutoRunHead {
             pin: pin(src.pin_revision),
@@ -1772,11 +1788,14 @@ impl AutoRunSources for FakeSources {
         run_id: &str,
         trust: TrustProfile,
         _pin: IndexPin,
-    ) -> Result<bool> {
+    ) -> Result<Option<bool>> {
         let mut src = self.0.lock().unwrap();
         src.follow_up_calls += 1;
         anyhow::ensure!(!src.follow_up_error, "storage_busy: injected");
-        Ok(run_id == "manual" && trust == TrustProfile::Trusted)
+        Ok(
+            (!src.record_unreadable)
+                .then_some(run_id == "manual" && trust == TrustProfile::Trusted),
+        )
     }
 
     fn resident_driver(&self, _producer: &str) -> bool {
@@ -2531,7 +2550,7 @@ fn current_wait(rt: &FakeRuntime) -> Duration {
 
 /// A run ended and the read that would show its import fails: the head from before the run is
 /// no basis for another start, for an edit's run as for a follow-up. The read is tried again
-/// soon, with no signal.
+/// with no signal, after a wait that starts once the busy read, here one of 5 s, gave up.
 #[test]
 fn loop_starts_nothing_on_a_head_it_could_not_read_again() {
     let edited = || FakeSources::new(&[ALPHA], config(&[ALPHA], 10, 60));
@@ -2549,11 +2568,11 @@ fn loop_starts_nothing_on_a_head_it_could_not_read_again() {
             src.due.clear();
             src.full_runs = full_run(ALPHA, "auto");
             src.pin_error = pin_fails;
-            src.head_error = true;
+            src.head_error = !pin_fails;
+            src.busy = Some((harness.clock.clone(), secs(5)));
         });
         rt.finish(finished(AutoOutcome::Imported));
         rt.outcome_applied(1);
-        harness.signal();
         assert_eq!(rt.launches().len(), 1);
         assert_eq!(current_wait(&rt), READ_RETRY);
 
@@ -2574,6 +2593,117 @@ fn loop_starts_nothing_on_a_head_it_could_not_read_again() {
         harness.signal();
         assert_eq!(rt.launches().len(), 1);
     }
+}
+
+/// ALPHA, resident, with a manual import, and BETA, which an edit makes due.
+fn two_sources() -> (Arc<FakeSources>, ConfigState) {
+    let ConfigState::Valid(mut tables) = config(&[ALPHA, BETA], 10, 60) else {
+        unreachable!()
+    };
+    tables.get_mut(ALPHA).unwrap().resident = true;
+    let src = FakeSources::new(&[ALPHA, BETA], ConfigState::Valid(tables.clone()));
+    src.edit(|src| {
+        src.due = vec![BETA.to_owned()];
+        src.full_runs = full_run(ALPHA, "manual");
+    });
+    (src, ConfigState::Valid(tables))
+}
+
+/// Contention over one producer's follow-up starts no other producer either, and the producer
+/// keeps its status and its place.
+#[test]
+fn loop_starts_nothing_while_one_follow_up_is_undecided() {
+    let rt = FakeRuntime::new();
+    rt.with(|state| state.intent = true);
+    let (src, _) = two_sources();
+    src.edit(|src| src.due.clear());
+    let harness = Harness::start(&rt, &src, immediate());
+    rt.quiesce();
+    let before = harness.status(ALPHA);
+    assert_eq!(before.state, AutoState::Scheduled);
+
+    harness.clock.advance(secs(5));
+    src.edit(|src| {
+        src.pin_revision += 1;
+        src.due = vec![BETA.to_owned()];
+        src.follow_up_error = true;
+    });
+    rt.with(|state| state.intent = false);
+    harness.signal();
+    assert!(rt.launches().is_empty());
+    assert_eq!(harness.status(ALPHA), before);
+    assert_eq!(harness.status(BETA).state, AutoState::Scheduled);
+    assert_eq!(current_wait(&rt), READ_RETRY);
+
+    src.edit(|src| src.follow_up_error = false);
+    harness.clock.advance(READ_RETRY);
+    rt.expire();
+    rt.wait_for("the oldest due", |state| state.launches.len() == 1);
+    assert_eq!(rt.launches()[0].0, ALPHA);
+}
+
+/// The same in the recheck just before a start, which reads that ALPHA became resident.
+#[test]
+fn loop_starts_nothing_when_the_recheck_meets_contention() {
+    let rt = FakeRuntime::new();
+    let (src, resident) = two_sources();
+    src.edit(|src| {
+        src.configs = VecDeque::from([config(&[ALPHA, BETA], 10, 60), resident]);
+        src.follow_up_error = true;
+    });
+    let harness = Harness::start(&rt, &src, immediate());
+    assert_eq!(current_wait(&rt), READ_RETRY);
+    assert!(rt.launches().is_empty());
+    src.edit(|src| src.follow_up_error = false);
+    harness.clock.advance(READ_RETRY);
+    rt.expire();
+    rt.wait_for("a launch", |state| state.launches.len() == 1);
+}
+
+/// The approval is read again with a changed pin, also when the first read of that pin failed.
+#[test]
+fn loop_reads_the_approval_after_a_failed_pin_read() {
+    let rt = FakeRuntime::new();
+    let src = manual_sources();
+    src.edit(|src| src.approvals.clear());
+    let harness = Harness::start(&rt, &src, immediate());
+    rt.quiesce();
+    src.edit(|src| {
+        src.pin_error = true;
+        src.pin_revision += 1;
+    });
+    harness.signal();
+    src.edit(|src| {
+        src.pin_error = false;
+        src.approvals = BTreeMap::from([(ALPHA.to_owned(), valid(ALPHA))]);
+    });
+    harness.clock.advance(READ_RETRY);
+    rt.expire();
+    rt.wait_for("the follow-up", |state| state.launches.len() == 1);
+}
+
+/// A record an I/O error hides is asked for again at the next pass, and holds nothing back.
+#[test]
+fn loop_asks_again_for_a_record_it_could_not_read() {
+    let rt = FakeRuntime::new();
+    let src = manual_sources();
+    src.edit(|src| src.record_unreadable = true);
+    let harness = Harness::start(&rt, &src, immediate());
+    assert_eq!(current_wait(&rt), BACKSTOP);
+    assert_eq!(harness.status(ALPHA).state, AutoState::Idle);
+    src.edit(|src| src.record_unreadable = false);
+    harness.clock.advance(BACKSTOP);
+    rt.expire();
+    rt.wait_for("the follow-up", |state| state.launches.len() == 1);
+}
+
+#[test]
+fn only_an_io_error_may_pass() {
+    let io = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    assert!(is_io(&anyhow::Error::new(io).context("read run.json")));
+    assert!(!is_io(&anyhow::anyhow!(
+        "producer_state_corrupt: run record"
+    )));
 }
 
 /// The settings are derived once per selection, however often the owner wakes; contention there

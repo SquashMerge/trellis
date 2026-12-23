@@ -1,6 +1,6 @@
 use super::detect::{
     Declared, DriverCheck, Environment, Exe, SitePackages, Unavailable, UnavailableKind,
-    file_sha256, release_major, resolve, resolve_base, resolve_build_tool, resolve_rust_on,
+    open_sha256, release_major, resolve, resolve_base, resolve_build_tool, resolve_rust_on,
     rustup_toolchain, select_jdk, site_packages,
 };
 use super::profiles::{Stub, Target};
@@ -681,9 +681,9 @@ fn a_driver_check_hashes_an_unchanged_file_once() {
     let check = DriverCheck::default();
     let hashed = std::cell::Cell::new(0);
     let ask = || {
-        check.sha256(&path, |path| {
+        check.sha256(&path, |file| {
             hashed.set(hashed.get() + 1);
-            file_sha256(path)
+            open_sha256(file)
         })
     };
     assert_eq!(ask(), None);

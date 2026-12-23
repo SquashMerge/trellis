@@ -628,8 +628,8 @@ mod auto_run_admission {
             _run_id: &str,
             _trust: crate::producer::TrustProfile,
             _pin: crate::model::IndexPin,
-        ) -> anyhow::Result<bool> {
-            Ok(false)
+        ) -> anyhow::Result<Option<bool>> {
+            Ok(Some(false))
         }
 
         fn resident_driver(&self, _producer: &str) -> bool {

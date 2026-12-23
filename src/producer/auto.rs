@@ -77,15 +77,16 @@ pub(crate) trait AutoRunSources: Send + Sync + 'static {
     fn approval(&self, producer: &str) -> ApprovalRead;
     fn seed(&self) -> BTreeMap<String, Seed>;
     /// Whether run `run_id`, which wrote `producer`'s selected full batch at `pin`, was a manual
-    /// run under `trust` with the settings an automatic run would use there (#1834). An error is
-    /// storage contention: the answer isn't known yet.
+    /// run under `trust` with the settings an automatic run would use there (#1834). `None`: its
+    /// record could not be read this time, so it isn't due but is asked again. An error is
+    /// storage contention: nothing starts until it is answered.
     fn repeats_manual_run(
         &self,
         producer: &str,
         run_id: &str,
         trust: TrustProfile,
         pin: IndexPin,
-    ) -> Result<bool>;
+    ) -> Result<Option<bool>>;
     /// `producer`'s resident driver is present and qualified now (#1834).
     fn resident_driver(&self, producer: &str) -> bool;
 }
@@ -384,6 +385,10 @@ pub(crate) struct OwnerState {
     /// When a failed index read is tried again, and the wait that led there.
     retry: Option<(Instant, Duration)>,
     follow_ups: BTreeMap<String, FollowUp>,
+    /// Producers whose follow-up contention left undecided: nothing starts meanwhile.
+    undecided: BTreeSet<String>,
+    /// The statuses published last, which an undecided producer keeps.
+    statuses: BTreeMap<String, AutoRunStatus>,
     /// A manual run held the slot at the last pass.
     manual_held: bool,
     due_since: BTreeMap<String, u64>,
@@ -409,6 +414,8 @@ impl OwnerState {
             head_dirty: false,
             retry: None,
             follow_ups: BTreeMap::new(),
+            undecided: BTreeSet::new(),
+            statuses: BTreeMap::new(),
             manual_held: false,
             due_since: BTreeMap::new(),
             last_start: BTreeMap::new(),
@@ -535,9 +542,8 @@ impl OwnerState {
     /// Decide which candidates are due a resident run now (#1834). It runs before every
     /// decision, on the configuration and approvals that decision uses. The settings are derived
     /// once per selection; the driver raises no signal, so it is looked at each time.
-    /// `false`: contention left an answer unknown, and that producer is not due yet.
-    fn refresh_follow_ups(&mut self, sources: &dyn AutoRunSources, now_ms: u64) -> bool {
-        let mut known = true;
+    fn refresh_follow_ups(&mut self, sources: &dyn AutoRunSources, now_ms: u64) {
+        let mut undecided = BTreeSet::new();
         let mut follow_ups = BTreeMap::new();
         if let (Some(head), Some(pin)) = (&self.head, self.pin) {
             for producer in head.full_runs.keys() {
@@ -549,9 +555,10 @@ impl OwnerState {
                         old.repeats
                     }
                     _ => match sources.repeats_manual_run(producer, run_id, trust, pin) {
-                        Ok(repeats) => repeats,
+                        Ok(Some(repeats)) => repeats,
+                        Ok(None) => continue,
                         Err(_) => {
-                            known = false;
+                            undecided.insert(producer.clone());
                             continue;
                         }
                     },
@@ -569,10 +576,16 @@ impl OwnerState {
             }
         }
         self.follow_ups = follow_ups;
-        known
+        self.undecided = undecided;
+    }
+
+    /// An index read a decision needs has failed: nothing starts until it succeeds.
+    fn unread(&self) -> bool {
+        self.head_dirty || !self.undecided.is_empty()
     }
 
     /// Schedule the next try of a failed index read, or forget it once every read succeeded.
+    /// `now` is taken after the reads: a busy one can take longer than the wait.
     fn note_reads(&mut self, succeeded: bool, now: Instant) {
         self.retry = match self.retry {
             _ if succeeded => None,
@@ -727,6 +740,7 @@ impl OwnerState {
                 self.due_since.entry(producer.clone()).or_insert(since);
             }
         }
+        self.statuses.clone_from(statuses);
     }
 }
 
@@ -848,7 +862,7 @@ pub(crate) fn decide(
         && live.slot.is_none()
         && !live.intent_pending
         && !hold_active
-        && !s.head_dirty;
+        && !s.unread();
     let mut deferrals = Vec::new();
     let mut start = None;
     if can_start {
@@ -937,6 +951,20 @@ fn evaluate(
     let Some(head) = &s.head else {
         return status(AutoState::Idle, None);
     };
+    if s.undecided.contains(producer) {
+        return match s.statuses.get(producer) {
+            // Its run ended since.
+            Some(last) if last.state == AutoState::Running => AutoRunStatus {
+                due_since: kept,
+                ..status(
+                    AutoState::Scheduled,
+                    Some(crate::store::RERUN_SCHEDULED.to_owned()),
+                )
+            },
+            Some(last) if last.due_since.is_some() => last.clone(),
+            _ => status(AutoState::Idle, None),
+        };
+    }
     // A manual run never uses the resident server, so its import may be due one resident run
     // (#1834). That run's own import ends this, whether the server or the batch command made
     // it; its failure holds at this head as any other does.
@@ -1017,6 +1045,11 @@ const CONTENTION: [&str; 2] = ["storage_busy", "rebuild_in_progress"];
 /// Whether `code` (an `errorCode` or a launch error's message) is storage contention.
 pub(crate) fn is_contention(code: &str) -> bool {
     CONTENTION.contains(&code.split(':').next().unwrap_or_default())
+}
+
+/// Whether an operating-system error, which may pass, caused `error`.
+fn is_io(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<std::io::Error>())
 }
 
 /// SD6: whether a terminal run that ended `outcome` / `error_code` backs off the next attempt.
@@ -1199,34 +1232,40 @@ impl AutoRunSources for StoreSources {
     /// The record's origin, trust profile and settings are written when the run is created and
     /// never change, and the #632 hold keeps the record. The trust profile is compared because
     /// the approval is written after the import publishes: a crash in between leaves an older
-    /// one. A record that is missing or unreadable, or settings that cannot be derived, are
-    /// `false`.
+    /// one. A record that is missing or malformed, or settings that cannot be derived, are
+    /// `false`; an I/O error may pass, so its answer is `None`.
     fn repeats_manual_run(
         &self,
         producer: &str,
         run_id: &str,
         trust: TrustProfile,
         pin: IndexPin,
-    ) -> Result<bool> {
+    ) -> Result<Option<bool>> {
         let (roots, identity) = self.store.state_topology();
-        let record = StateDir::existing(roots, identity)
-            .ok()
-            .flatten()
-            .and_then(|state| state.read_run_record(run_id).ok().flatten())
-            .filter(|record| record.origin == RunOrigin::Manual && record.trust_profile == trust);
-        let Some(used) = record.and_then(|record| record.settings_sha256) else {
-            return Ok(false);
+        let record = StateDir::existing(roots, identity).and_then(|state| match state {
+            Some(state) => state.read_run_record(run_id),
+            None => Ok(None),
+        });
+        let record = match record {
+            Err(error) if is_io(&error) => return Ok(None),
+            record => record.ok().flatten(),
+        };
+        let Some(used) = record
+            .filter(|record| record.origin == RunOrigin::Manual && record.trust_profile == trust)
+            .and_then(|record| record.settings_sha256)
+        else {
+            return Ok(Some(false));
         };
         let Some(row) = self
             .target(producer)
             .and_then(|target| super::profiles::row(target, trust).ok())
         else {
-            return Ok(false);
+            return Ok(Some(false));
         };
         match super::plan::derived_settings_sha256(&self.store, pin, row) {
-            Ok(derived) => Ok(derived == used),
+            Ok(derived) => Ok(Some(derived == used)),
             Err(error) if is_contention(&error.to_string()) => Err(error),
-            Err(_) => Ok(false),
+            Err(_) => Ok(Some(false)),
         }
     }
 
@@ -1532,17 +1571,13 @@ pub(crate) fn run_loop(deps: Deps) {
         let manual_held = live.slot == Some(RunOrigin::Manual);
         let manual_ended = std::mem::replace(&mut s.manual_held, manual_held) && !manual_held;
 
-        let armed = s.armed();
-        let pin_changed = armed
-            && match sources.pin() {
-                Ok(pin) => Some(pin) != s.pin,
-                // An import may have published, such as the one of a run that just ended:
-                // the head this pass knows is no basis for a start.
-                Err(_) => {
-                    s.head_dirty = true;
-                    false
-                }
-            };
+        let pin = s.armed().then(|| sources.pin());
+        let pin_changed = matches!(&pin, Some(Ok(pin)) if Some(*pin) != s.pin);
+        // An import may have published, such as the one of a run that just ended: the head this
+        // pass knows is no basis for a start. The head is read once the pin is, so that a
+        // changed pin is seen and the approval is read again with it.
+        let pin_failed = matches!(pin, Some(Err(_)));
+        s.head_dirty |= pin_failed;
         if s.first || taken || manual_ended || pin_changed || now >= backstop_at {
             s.reload(&**sources);
             runtime.retain_resident(s.resident_policy());
@@ -1551,7 +1586,7 @@ pub(crate) fn run_loop(deps: Deps) {
             }
             s.first = false;
         }
-        if s.armed() && (pin_changed || s.head_dirty) {
+        if s.armed() && !pin_failed && (pin_changed || s.head_dirty) {
             match sources.head(
                 &s.queried_producers()
                     .iter()
@@ -1565,9 +1600,11 @@ pub(crate) fn run_loop(deps: Deps) {
                 Err(_) => s.head_dirty = true,
             }
         }
-        // An unread head keeps the last statuses and starts nothing.
-        let read = !s.armed() || (!s.head_dirty && s.refresh_follow_ups(&**sources, now_ms));
-        s.note_reads(read, now);
+        // A failed read keeps the last statuses and starts nothing.
+        if s.armed() && !s.head_dirty {
+            s.refresh_follow_ups(&**sources, now_ms);
+        }
+        s.note_reads(!s.armed() || !s.unread(), clock.instant());
 
         let mut decision = decide_gated(&mut s, probes, &live, now, now_ms);
         publish(&deps, &mut s, &decision);

@@ -1013,12 +1013,20 @@ fn installed_native_driver(driver: NativeDriver) -> Option<PathBuf> {
     Some(exe.parent()?.join(driver.file()))
 }
 
-/// The SHA-256 of a regular file, read without following its contents anywhere else.
-pub(super) fn file_sha256(path: &Path) -> Option<String> {
+/// `path` opened, if it is a regular file.
+fn open_file(path: &Path) -> Option<File> {
     if !fs::metadata(path).ok()?.is_file() {
         return None;
     }
-    let mut file = File::open(path).ok()?;
+    File::open(path).ok()
+}
+
+/// The SHA-256 of a regular file, read without following its contents anywhere else.
+fn file_sha256(path: &Path) -> Option<String> {
+    open_sha256(&mut open_file(path)?)
+}
+
+pub(super) fn open_sha256(file: &mut File) -> Option<String> {
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 1 << 16];
     loop {
@@ -1041,18 +1049,20 @@ pub struct DriverCheck(Mutex<Option<(PathBuf, FileStamp, String)>>);
 
 impl DriverCheck {
     pub fn qualified(&self, driver: NativeDriver, pin: &PinnedProducer) -> bool {
-        qualified_native_driver(driver, pin, |path| self.sha256(path, file_sha256)).is_ok()
+        qualified_native_driver(driver, pin, |path| self.sha256(path, open_sha256)).is_ok()
     }
 
-    /// `path`'s SHA-256, from `hash` unless its file is the one hashed last. The stamp is read
-    /// before the bytes, so a file replaced in between is hashed again at the next call.
+    /// `path`'s SHA-256, from `hash` unless its file is the one hashed last. The stamp is the
+    /// opened file's, read before its bytes: it names what was hashed, and a file changed or
+    /// replaced meanwhile is hashed again at the next call.
     pub(super) fn sha256(
         &self,
         path: &Path,
-        hash: impl FnOnce(&Path) -> Option<String>,
+        hash: impl FnOnce(&mut File) -> Option<String>,
     ) -> Option<String> {
         use std::os::unix::fs::MetadataExt;
-        let file = fs::metadata(path).ok()?;
+        let mut opened = open_file(path)?;
+        let file = opened.metadata().ok()?;
         let stamp = (
             file.dev(),
             file.ino(),
@@ -1067,7 +1077,7 @@ impl DriverCheck {
         {
             return Some(sha256.clone());
         }
-        let sha256 = hash(path)?;
+        let sha256 = hash(&mut opened)?;
         *known = Some((path.to_owned(), stamp, sha256.clone()));
         Some(sha256)
     }
