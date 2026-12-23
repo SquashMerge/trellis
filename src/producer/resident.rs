@@ -485,6 +485,12 @@ impl Drop for ResidentLease {
     fn drop(&mut self) {
         let core = self.core.clone();
         let mut st = core.lock();
+        if st.lent.remove(&self.server_id) == Some(true) {
+            // The monitor stopped and recorded it during the use, and left its directory.
+            drop(st);
+            let _ = core.deps.dirs.remove(&self.producer, &self.server_id);
+            return;
+        }
         let now = core.deps.clock.instant();
         let now_ms = core.deps.clock.epoch_ms();
         let Some(entry) = st.entries.get_mut(&self.producer) else {
@@ -625,6 +631,9 @@ struct State {
     evaluated: u64,
     policy: ResidentPolicy,
     entries: BTreeMap<String, Entry>,
+    /// The servers lent to a run, by ID, and whether each one's directory is to be removed when
+    /// its lease ends: the run reads it after the server's stop too (#1840).
+    lent: BTreeMap<String, bool>,
     /// The monitor exited (or never started): the owner closed and every server is gone.
     monitor_done: bool,
     /// How often an acquisition waited for a server, so a test knows that one does.
@@ -826,7 +835,9 @@ impl ResidentOwner {
         } = request;
         let mut launch = Some((prepare, handshake));
         let mut launched: Option<String> = None;
-        // The breach marker of the server this call waits for, whichever run launched it.
+        // The breach marker of the start this call waits for, whichever run launched it. A
+        // server that was ready or already being stopped when this call came is an earlier
+        // run's failure.
         let mut awaited: Option<Arc<OnceLock<String>>> = None;
         let mut st = core.lock();
         loop {
@@ -843,7 +854,11 @@ impl ResidentOwner {
             };
             let now = clock.instant();
             let entry = st.entries.entry(producer.clone()).or_default();
-            if let Some(server) = entry.server.as_ref().filter(|server| server.key == key) {
+            if let Some(server) = entry.server.as_ref().filter(|server| {
+                server.key == key
+                    && server.stop.is_none()
+                    && matches!(server.phase, Phase::Launching | Phase::Starting { .. })
+            }) {
                 awaited = Some(server.breach.clone());
             }
             // Cancel and the deadline are checked before every transition this call owns: a
@@ -914,6 +929,8 @@ impl ResidentOwner {
                         return Err(Refusal::NotReady);
                     };
                     let id = Uuid::new_v4().simple().to_string();
+                    let breach = Arc::<OnceLock<String>>::default();
+                    awaited = Some(breach.clone());
                     entry.server = Some(Server {
                         id: id.clone(),
                         key: key.clone(),
@@ -929,7 +946,7 @@ impl ResidentOwner {
                         rss: 0,
                         peak_rss: 0,
                         memory_limit: memory_bytes,
-                        breach: Arc::default(),
+                        breach,
                         build_data: build_data.clone(),
                     });
                     st.bump();
@@ -968,6 +985,7 @@ impl ResidentOwner {
                         let io = server.io.take();
                         let id = server.id.clone();
                         let breach = server.breach.clone();
+                        st.lent.insert(id.clone(), false);
                         st.bump();
                         drop(st);
                         core.notify();
@@ -1613,8 +1631,15 @@ fn monitor(core: &Arc<Core>) {
                         "trellis: resident build data not kept: {error:#}"
                     );
                 }
-                release_dir(deps, &producer, &id, &stopped);
                 let mut st = core.lock();
+                match st.lent.get_mut(&id) {
+                    Some(remove) => *remove = stopped.group_status == GroupStatus::Empty,
+                    None => {
+                        drop(st);
+                        release_dir(deps, &producer, &id, &stopped);
+                        st = core.lock();
+                    }
+                }
                 record_stop(&mut st, deps, &producer, &id, reason, stopped);
                 drop(st);
                 core.notify();

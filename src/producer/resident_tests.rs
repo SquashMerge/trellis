@@ -560,40 +560,89 @@ fn a_memory_breach_during_a_start_is_its_reason_past_the_deadline_too() {
     }
 }
 
-/// #1840: a run that waits for a server a superseded run started learns the same reason, not
-/// the back-off that follows; a later run finds only the back-off.
+/// #1840: a run that waits for a start a superseded run began learns why it failed. One that
+/// comes while that server is already being stopped finds an earlier run's failure: the
+/// back-off.
 #[test]
 fn a_run_waiting_for_an_inherited_start_learns_of_its_memory_breach() {
-    let h = Arc::new(H::new());
-    let (request, entered, _release) = held_request("k");
-    let cancel = Arc::new(AtomicBool::new(false));
-    let first = {
-        let (h, cancel) = (h.clone(), cancel.clone());
-        std::thread::spawn(move || h.owner.acquire_server(request, &cancel).err())
-    };
-    entered.recv().unwrap();
-    cancel.store(true, Ordering::SeqCst);
-    assert_eq!(first.join().unwrap(), Some(Refusal::Cancelled));
+    for waits_for_the_start in [true, false] {
+        let h = Arc::new(H::new());
+        let (request, entered, _release) = held_request("k");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let first = {
+            let (h, cancel) = (h.clone(), cancel.clone());
+            std::thread::spawn(move || h.owner.acquire_server(request, &cancel).err())
+        };
+        entered.recv().unwrap();
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(first.join().unwrap(), Some(Refusal::Cancelled));
 
+        let next = || {
+            h.owner.once_waiting(|| {
+                let h = h.clone();
+                std::thread::spawn(move || h.acquire("k").err())
+            })
+        };
+        let server = h.spawner.last();
+        let (stopping, release_stop) = server.hold_stop();
+        let early = waits_for_the_start.then(next);
+        server.rss.store(LIMIT + 1, Ordering::SeqCst);
+        h.clock.advance(SAMPLE);
+        h.owner.nudge();
+        stopping.recv().unwrap();
+        let waiting = early.unwrap_or_else(next);
+        release_stop.send(()).unwrap();
+        let refusal = waiting.join().unwrap().unwrap();
+        if waits_for_the_start {
+            assert_eq!(refusal, Refusal::StartFailed(OVER_LIMIT.to_owned()));
+        } else {
+            assert!(matches!(refusal, Refusal::Backoff { .. }), "{refusal:?}");
+        }
+        h.owner.settle();
+        let later = h.acquire("k").err().unwrap();
+        assert!(matches!(later, Refusal::Backoff { .. }), "{later:?}");
+    }
+}
+
+/// #1840: a run that comes while the server an earlier run used is being stopped at its bound
+/// finds the back-off, not that run's cause.
+#[test]
+fn a_run_after_a_failed_use_finds_the_back_off() {
+    let h = Arc::new(H::new());
+    h.warm("k");
+    let lease = h.acquire("k").unwrap();
     let server = h.spawner.last();
     let (stopping, release_stop) = server.hold_stop();
     server.rss.store(LIMIT + 1, Ordering::SeqCst);
     h.clock.advance(SAMPLE);
     h.owner.nudge();
     stopping.recv().unwrap();
+    assert_eq!(lease.breach(), Some(OVER_LIMIT));
+    drop(lease);
     let next = h.owner.once_waiting(|| {
         let h = h.clone();
         std::thread::spawn(move || h.acquire("k").err())
     });
     release_stop.send(()).unwrap();
-    assert_eq!(
-        next.join().unwrap(),
-        Some(Refusal::StartFailed(OVER_LIMIT.to_owned()))
-    );
-    h.owner.settle();
-    let later = h.acquire("k").err().unwrap();
-    assert!(matches!(later, Refusal::Backoff { .. }), "{later:?}");
-    assert_eq!(later.fallback(), ResidentFallback::Backoff);
+    let refusal = next.join().unwrap().unwrap();
+    assert!(matches!(refusal, Refusal::Backoff { .. }), "{refusal:?}");
+}
+
+/// #1840: a run still reads its server's directory after the server was stopped, so the
+/// directory stays until the lease ends.
+#[test]
+fn a_stopped_servers_directory_stays_until_its_lease_ends() {
+    let h = H::new();
+    let id = h.warm("k");
+    let lease = h.acquire("k").unwrap();
+    h.spawner.last().rss.store(LIMIT + 1, Ordering::SeqCst);
+    h.advance(SAMPLE);
+    assert_eq!(h.status()["state"], "backoff");
+    assert_eq!(lease.breach(), Some(OVER_LIMIT));
+    assert!(h.dirs.dir(STUB, &id).exists());
+    drop(lease);
+    assert!(!h.dirs.dir(STUB, &id).exists());
+    assert_eq!(h.status()["consecutiveFailures"], 1);
 }
 
 /// #1840: the cause a batch run records for each refusal.
