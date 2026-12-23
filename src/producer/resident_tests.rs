@@ -8,6 +8,7 @@ use super::auto_gate::Probes;
 use super::exec::ProducerSpec;
 use super::resident::*;
 use super::{GroupStatus, ProcessIdentity};
+use crate::batch_descriptor::ResidentFallback;
 use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::{
@@ -521,6 +522,100 @@ fn a_lease_knows_its_server_was_over_its_memory_bound() {
     h.advance(secs(10));
     let next = h.acquire("k").unwrap();
     assert_eq!(next.breach(), None, "a new server starts clean");
+}
+
+/// #1840: a server stopped at its memory bound while it starts is why its run got none, also
+/// when the start's deadline passes before the stop is done.
+#[test]
+fn a_memory_breach_during_a_start_is_its_reason_past_the_deadline_too() {
+    for expires in [false, true] {
+        let h = Arc::new(H::new());
+        let (request, entered, _release) = held_request("k");
+        let waiter = {
+            let h = h.clone();
+            std::thread::spawn(move || {
+                h.owner
+                    .acquire_server(request, &AtomicBool::new(false))
+                    .err()
+            })
+        };
+        entered.recv().unwrap();
+        let server = h.spawner.last();
+        let (stopping, release_stop) = server.hold_stop();
+        server.rss.store(LIMIT + 1, Ordering::SeqCst);
+        h.clock.advance(SAMPLE);
+        h.owner.nudge();
+        stopping.recv().unwrap();
+        if expires {
+            h.clock.advance(TIMEOUT);
+            h.owner.nudge();
+        } else {
+            release_stop.send(()).unwrap();
+        }
+        let refusal = waiter.join().unwrap().unwrap();
+        assert_eq!(refusal, Refusal::StartFailed(OVER_LIMIT.to_owned()));
+        assert_eq!(refusal.fallback(), ResidentFallback::MemoryLimit);
+        drop(release_stop);
+        h.owner.settle();
+    }
+}
+
+/// #1840: a run that waits for a server a superseded run started learns the same reason, not
+/// the back-off that follows; a later run finds only the back-off.
+#[test]
+fn a_run_waiting_for_an_inherited_start_learns_of_its_memory_breach() {
+    let h = Arc::new(H::new());
+    let (request, entered, _release) = held_request("k");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let first = {
+        let (h, cancel) = (h.clone(), cancel.clone());
+        std::thread::spawn(move || h.owner.acquire_server(request, &cancel).err())
+    };
+    entered.recv().unwrap();
+    cancel.store(true, Ordering::SeqCst);
+    assert_eq!(first.join().unwrap(), Some(Refusal::Cancelled));
+
+    let server = h.spawner.last();
+    let (stopping, release_stop) = server.hold_stop();
+    server.rss.store(LIMIT + 1, Ordering::SeqCst);
+    h.clock.advance(SAMPLE);
+    h.owner.nudge();
+    stopping.recv().unwrap();
+    let next = h.owner.once_waiting(|| {
+        let h = h.clone();
+        std::thread::spawn(move || h.acquire("k").err())
+    });
+    release_stop.send(()).unwrap();
+    assert_eq!(
+        next.join().unwrap(),
+        Some(Refusal::StartFailed(OVER_LIMIT.to_owned()))
+    );
+    h.owner.settle();
+    let later = h.acquire("k").err().unwrap();
+    assert!(matches!(later, Refusal::Backoff { .. }), "{later:?}");
+    assert_eq!(later.fallback(), ResidentFallback::Backoff);
+}
+
+/// #1840: the cause a batch run records for each refusal.
+#[test]
+fn every_refusal_has_its_fallback_cause() {
+    for (refusal, cause) in [
+        (
+            Refusal::StartFailed(OVER_LIMIT.into()),
+            ResidentFallback::MemoryLimit,
+        ),
+        (
+            Refusal::StartFailed("start failed: handshake".into()),
+            ResidentFallback::StartFailed,
+        ),
+        (Refusal::NotReady, ResidentFallback::StartFailed),
+        (Refusal::Backoff { until_ms: 1 }, ResidentFallback::Backoff),
+        (Refusal::Gated("battery"), ResidentFallback::Gated),
+        (Refusal::Busy, ResidentFallback::Unavailable),
+        (Refusal::Closed, ResidentFallback::Unavailable),
+    ] {
+        assert_eq!(refusal.fallback(), cause, "{refusal:?}");
+    }
 }
 
 #[test]

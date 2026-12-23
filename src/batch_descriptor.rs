@@ -302,8 +302,19 @@ pub struct Generation {
     pub observed: Vec<GenerationComponent>,
     pub asserted: Vec<GenerationComponent>,
     /// Set only on a run that fell back from the resident rust-analyzer server (#1840).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub resident_fallback: Option<ResidentFallback>,
+}
+
+/// The value of an optional key that is present: `null` is refused, not read as absent.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 impl Generation {

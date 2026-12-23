@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 
 use crate::producer_auto::approve;
 use crate::producer_resident_delta::{
-    USE, base_runtime, delta_artifact, edit, ended, head_selection, mode, rearm, requests, resident,
+    USE, base_runtime, delta_artifact, edit, ended, head_selection, mode, rearm, recorded_fallback,
+    requests, resident,
 };
 use crate::producer_resident_rust::{delta_artifact_of, first_full_use, native_world, opted_in};
 use crate::producer_run::{STUB, World};
@@ -81,6 +82,8 @@ fn a_wrong_echo_from_pyrefly_fails_the_use_and_the_batch_command_runs() {
         records[1]["resident"],
         "resident: failed (analysed text differs from the captured revision)"
     );
+    // Only rust-analyzer's server records what its batch command doesn't (#1840).
+    assert_eq!(recorded_fallback(&world), Value::Null);
     let mut status = Value::Null;
     trellis::testing::wait_until("the server failed", || {
         status = resident(&world);

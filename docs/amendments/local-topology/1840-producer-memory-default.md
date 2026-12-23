@@ -3,7 +3,7 @@
 - **Issue:** [#1840](https://github.com/SquashMerge/trellis/issues/1840)
 - **Owner ruling:** "Default limit for rust-analyzer: 16 GiB, but at most half of the machine's memory, and never below today's 8 GiB." (owner, 2026-12-23, on [#1840](https://github.com/SquashMerge/trellis/issues/1840#issuecomment-7977808888))
 - **Date:** 2026-12-23
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** Ratified by the supervisor on 2026-12-23 ([#1840](https://github.com/SquashMerge/trellis/issues/1840#issuecomment-7982024722)) under the owner's amendment-ratification delegation (2026-11-08)
 - **Amends:** [T09 — Semantic producer orchestration](../../local-topology.md#t09--semantic-producer-orchestration-21), [Automatic producer re-runs (#660)](../../local-topology.md#automatic-producer-re-runs-660)
 
 With the calls that macros write (#1690), rust-analyzer's resident server passed 9 GiB on
@@ -25,7 +25,8 @@ Trellis's own repository. The old default of 8 GiB could stop it partway.
   default would change its plan.
 - **`--memory-mib` always wins**, and its range is unchanged. The bound is still a limit, not a
   reservation. The machine's memory is read by the command that makes the plan, and the plan
-  shows the bound that results.
+  shows the bound that results. A container's own memory limit isn't read: give `--memory-mib`
+  there.
 
 On a machine with 16 GiB or less, a large Rust workspace can still reach the bound. Then the
 run says so, as below.
@@ -47,8 +48,10 @@ bound and the option:
 `limit_exceeded: producer memory over <N> MiB; raise it with --memory-mib on a manual run`.
 
 - A run whose server is stopped for this during a use records
-  `resident: failed (<that reason>)`, not `resident: failed (end of output)`. A server stopped
-  while it starts gives `resident: start failed (<that reason>)`.
+  `resident: failed (<that reason>)`, not `resident: failed (end of output)`. An error in what
+  the server wrote keeps its own reason, even when the server passed its bound meanwhile.
+- A server stopped for this while a run waits for it, as it does while the server starts, gives
+  `resident: start failed (<that reason>)`, whichever run started the server.
 - scip-java's driver applies the bound to its Gradle daemon itself and exits, so such a run
   still records the end of its output. The driver's message is in `lastExit.stderrLines`, as
   before ([#1547](1547-java-resident.md)).

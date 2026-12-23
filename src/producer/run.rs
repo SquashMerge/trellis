@@ -476,6 +476,8 @@ struct Run<'a> {
     /// Why this run publishes its batch command's output although it was to use the resident
     /// rust-analyzer server (#1840).
     resident_fallback: Option<ResidentFallback>,
+    /// The note and cause of the failed nested-only probe of the root's server (#1840).
+    probe_failure: Option<(String, ResidentFallback)>,
 }
 
 /// What a producer phase handed to batch writing.
@@ -1101,11 +1103,8 @@ impl Run<'_> {
     /// Record why the batch command runs in the resident server's place. Only rust-analyzer's
     /// server records what its batch command does not: the calls macros write (#1690).
     fn fell_back(&mut self, cause: ResidentFallback) {
-        if resident_use::native_row(self.prepared.row.target)
-            == Some(super::detect::NativeDriver::RustAnalyzer)
-        {
-            self.resident_fallback = Some(cause);
-        }
+        self.resident_fallback =
+            recorded_fallback(resident_use::native_row(self.prepared.row.target), cause);
     }
 
     /// The run's resident attempt. A native driver's server is stopped and started again once
@@ -1290,7 +1289,14 @@ impl Run<'_> {
             // The run's own state failed while it prepared a server that never started: its
             // typed error, with no fallback and no failure counted.
             Err(Refusal::RunFailed(line)) => return Used::Error(anyhow::anyhow!(line)),
-            Err(refusal) => return Used::Fallback(refusal.code(), refusal.fallback()),
+            // A probe earlier in this run already failed the server: that is why there is none.
+            Err(refusal) => {
+                let (note, cause) = self
+                    .probe_failure
+                    .take()
+                    .unwrap_or_else(|| (refusal.code(), refusal.fallback()));
+                return Used::Fallback(note, cause);
+            }
         };
         test_hook("TRELLIS_TEST_PRODUCER_RESIDENT_LEASED_SOCKET");
         if let Err(error) = self.note_build_scripts(&lease) {
@@ -1347,7 +1353,7 @@ impl Run<'_> {
                     lease.discard(&format!("stopped: run failed ({class})"));
                     return Used::Error(error);
                 }
-                let (note, cause) = use_failed(&lease, &error);
+                let (note, cause) = use_failed(lease.breach(), &error);
                 lease.fail(&note);
                 // The batch command needs a fresh `out/`.
                 if let Err(cleanup) = self.discard_handoff() {
@@ -2395,6 +2401,7 @@ impl ProducerOwner {
                     .unwrap_or(crate::semantic_batch::BatchLimits::PRODUCTION),
             ),
             resident_fallback: None,
+            probe_failure: None,
         };
         let finish = match run.execute() {
             Ok(finish) => finish,
@@ -2528,10 +2535,21 @@ fn resident_failed(error: &anyhow::Error) -> String {
     format!("resident: failed ({code})")
 }
 
-/// The note and cause of a failed use of `lease`: a server stopped at its memory bound says so,
-/// not that its output ended (#1840).
-fn use_failed(lease: &ResidentLease, error: &anyhow::Error) -> (String, ResidentFallback) {
-    match lease.breach() {
+/// What a run whose resident row is `row` records about a fallback (#1840): only
+/// rust-analyzer's server records what its batch command does not.
+fn recorded_fallback(
+    row: Option<super::detect::NativeDriver>,
+    cause: ResidentFallback,
+) -> Option<ResidentFallback> {
+    (row == Some(super::detect::NativeDriver::RustAnalyzer)).then_some(cause)
+}
+
+/// The note and cause of a failed use, `breach` being its lease's: when the stream ended because
+/// the server was stopped at its memory bound, that is the reason (#1840). An error in what the
+/// server wrote keeps its own.
+fn use_failed(breach: Option<&str>, error: &anyhow::Error) -> (String, ResidentFallback) {
+    let ended = error.downcast_ref::<resident_use::StreamEnded>().is_some();
+    match breach.filter(|_| ended) {
         Some(breach) => (
             format!("resident: failed ({breach})"),
             ResidentFallback::MemoryLimit,
@@ -2650,6 +2668,58 @@ mod tests {
 
     fn is_busy(result: Result<()>) -> bool {
         result.is_err_and(|error| error.to_string().starts_with(PRODUCER_BUSY))
+    }
+
+    /// #1840: the memory limit is the reason only when the server's stream ended; an error in
+    /// what it wrote keeps its own, also when the server passed its limit meanwhile.
+    #[test]
+    fn a_failed_use_blames_the_memory_limit_only_when_the_stream_ended() {
+        let limit = "limit_exceeded: producer memory over 1 MiB";
+        let ended = || resident_use::read_line(&mut std::io::empty()).unwrap_err();
+        let written = anyhow::anyhow!("resident: malformed reply");
+        let invalid = anyhow::anyhow!("{}: format", resident_use::EXTENSION_INVALID);
+        for (breach, error, note, cause) in [
+            (
+                Some(limit),
+                ended(),
+                "resident: failed (limit_exceeded: producer memory over 1 MiB)",
+                ResidentFallback::MemoryLimit,
+            ),
+            (
+                None,
+                ended(),
+                "resident: failed (end of output)",
+                ResidentFallback::UseFailed,
+            ),
+            (
+                Some(limit),
+                written,
+                "resident: failed (malformed reply)",
+                ResidentFallback::UseFailed,
+            ),
+            (
+                Some(limit),
+                invalid,
+                "resident: extensions invalid (format)",
+                ResidentFallback::UseFailed,
+            ),
+        ] {
+            assert_eq!(use_failed(breach, &error), (note.to_owned(), cause));
+        }
+    }
+
+    /// #1840: only rust-analyzer's fallback loses evidence, so only its batch records one.
+    #[test]
+    fn only_rust_analyzer_records_a_fallback() {
+        use super::super::detect::NativeDriver;
+        let cause = ResidentFallback::Backoff;
+        assert_eq!(
+            recorded_fallback(Some(NativeDriver::RustAnalyzer), cause),
+            Some(cause)
+        );
+        for other in [Some(NativeDriver::Pyrefly), None] {
+            assert_eq!(recorded_fallback(other, cause), None);
+        }
     }
 
     /// Shutdown before the run takes its slot is not lost: the run installs cancelled

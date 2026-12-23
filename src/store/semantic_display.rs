@@ -1793,26 +1793,33 @@ fn resident_fallback(
     key: &str,
     producer: &str,
 ) -> Result<Option<crate::batch_descriptor::ResidentFallback>> {
-    let cause: Option<String> = db
+    #[derive(serde::Deserialize)]
+    struct Recorded {
+        generation: Option<Generation>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Generation {
+        resident_fallback: Option<crate::batch_descriptor::ResidentFallback>,
+    }
+    let descriptor: Option<Vec<u8>> = db
         .prepare_cached(
-            "SELECT json_extract(CAST(b.descriptor_bytes AS TEXT),'$.generation.residentFallback')
+            "SELECT b.descriptor_bytes
              FROM semantic_revision_raw_selections s
              JOIN semantic_raw_batches b ON b.batch_id=s.batch_id
              WHERE s.revision_id=?1 AND s.producer_id=?2",
         )?
         .query_row(params![key, producer], |row| row.get(0))
-        .optional()?
-        .flatten();
-    cause
-        .map(|cause| {
-            serde_json::from_value(serde_json::Value::String(cause)).map_err(|_| {
-                SelectedIntegrity(
-                    "store_unavailable: invalid selected semantic resident fallback".into(),
-                )
-                .into()
-            })
-        })
-        .transpose()
+        .optional()?;
+    let Some(descriptor) = descriptor else {
+        return Ok(None);
+    };
+    let recorded: Recorded = serde_json::from_slice(&descriptor).map_err(|_| {
+        SelectedIntegrity("store_unavailable: invalid selected semantic batch descriptor".into())
+    })?;
+    Ok(recorded
+        .generation
+        .and_then(|generation| generation.resident_fallback))
 }
 
 /// The five MCP languages in #22 order.
@@ -4061,5 +4068,53 @@ mod site_tests {
             measured_calls(&db, "r").unwrap(),
             BTreeMap::from([("javascript".to_owned(), 0), ("rust".to_owned(), 3)])
         );
+    }
+}
+
+#[cfg(test)]
+mod resident_fallback_tests {
+    use super::*;
+    use crate::batch_descriptor::ResidentFallback;
+
+    /// #1840: the selected batch's own cause, none without one, and a descriptor that can't be
+    /// read as the typed corruption that schedules a rebuild.
+    #[test]
+    fn the_selected_batchs_fallback_is_read_or_typed_corruption() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE semantic_raw_batches(batch_id INTEGER PRIMARY KEY,descriptor_bytes BLOB NOT NULL);
+             CREATE TABLE semantic_revision_raw_selections(revision_id TEXT,producer_id TEXT,batch_id INTEGER);
+             INSERT INTO semantic_revision_raw_selections VALUES('r','rust-analyzer',1);",
+        )
+        .unwrap();
+        let read = |descriptor: &str| {
+            db.execute(
+                "INSERT OR REPLACE INTO semantic_raw_batches VALUES(1,?1)",
+                params![descriptor.as_bytes()],
+            )
+            .unwrap();
+            resident_fallback(&db, "r", "rust-analyzer")
+        };
+        for none in [
+            r#"{"generation":null}"#,
+            r#"{"generation":{"origin":"trellisRun"}}"#,
+        ] {
+            assert_eq!(read(none).unwrap(), None);
+        }
+        let recorded = r#"{"generation":{"residentFallback":"memoryLimit"}}"#;
+        assert_eq!(read(recorded).unwrap(), Some(ResidentFallback::MemoryLimit));
+        assert_eq!(resident_fallback(&db, "r", "pyrefly").unwrap(), None);
+        assert_eq!(
+            resident_fallback(&db, "old", "rust-analyzer").unwrap(),
+            None
+        );
+        for corrupt in [
+            "",
+            r#"{"generation":"#,
+            r#"{"generation":{"residentFallback":"other"}}"#,
+        ] {
+            let error = read(corrupt).unwrap_err();
+            assert!(error.is::<SelectedIntegrity>(), "{corrupt}: {error:#}");
+        }
     }
 }

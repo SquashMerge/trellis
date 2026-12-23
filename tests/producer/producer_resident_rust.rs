@@ -13,7 +13,7 @@ use crate::producer_auto::{
 };
 use crate::producer_resident_delta::{
     FAST, PRESLOT, USE, USED, base_runtime, delta_artifact, edit, ended, head_selection, mode,
-    rearm, requests, resident,
+    rearm, recorded_fallback, requests, resident,
 };
 use crate::producer_run::{STUB, World, reply};
 use crate::support::{self, state_dir};
@@ -169,6 +169,7 @@ fn an_echoed_text_that_is_not_the_captured_revisions_fails_the_use() {
         records[1]["resident"],
         "resident: failed (analysed text differs from the captured revision)"
     );
+    assert_eq!(recorded_fallback(&world), "useFailed");
     let mut status = Value::Null;
     trellis::testing::wait_until("the server failed", || {
         status = resident(&world);
@@ -654,12 +655,11 @@ fn build_scripts_that_recorded_their_output_are_not_named() {
 
 #[test]
 fn without_a_qualified_driver_rust_analyzer_keeps_its_batch_command() {
+    let install = tempfile::tempdir().unwrap();
+    let driver = install.path().join("trellis-rust-analyzer-driver");
     let world = world(
-        &[],
-        &[(
-            "TRELLIS_TEST_RA_DRIVER",
-            "/nonexistent/trellis-rust-analyzer-driver",
-        )],
+        &[USE],
+        &[("TRELLIS_TEST_RA_DRIVER", driver.to_str().unwrap())],
     );
     approve(&world, &[]);
     world.emitting_variant(1);
@@ -678,18 +678,36 @@ fn without_a_qualified_driver_rust_analyzer_keeps_its_batch_command() {
         settled_status(&mut mcp, "first"),
         fallback_status("has no usable driver")
     );
+    assert_eq!(recorded_fallback(&world), "noDriver");
 
-    // With `resident = false` a batch run is what was asked for: nothing to report (#1840).
-    support::enable_auto(&world.checkout.root, STUB, "resident = false");
-    world.emitting_variant(2);
+    // Once a run uses the server, there is nothing to report (#1840).
+    fs::copy(support::stub_path(), &driver).unwrap();
     edit(
         &world,
         "javascript/u00000.js",
         "function second() { g(); }\n",
     );
+    world.wait_hook(USE);
+    let full = world.artifact(|_| {});
+    mode(&world, None, json!({"full": {"emit": full}}));
+    world.release_hook(USE);
     let records = ended(&world, 2);
     assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    assert_eq!(records[1]["resident"], "resident: full (first use)");
     assert_eq!(settled_status(&mut mcp, "second"), json!([]));
+    assert_eq!(recorded_fallback(&world), Value::Null);
+
+    // Nor with `resident = false`: a batch run is what was asked for.
+    support::enable_auto(&world.checkout.root, STUB, "resident = false");
+    world.emitting_variant(2);
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function third() { g(); }\n",
+    );
+    let records = ended(&world, 3);
+    assert_eq!(records[2]["outcome"], "imported", "{}", records[2]);
+    assert_eq!(settled_status(&mut mcp, "third"), json!([]));
 }
 
 /// `semanticStatus` of a declaration answer about `query`, once no semantic work is pending.

@@ -342,6 +342,7 @@ pub enum Refusal {
     /// A battery or load gate held the start back.
     Gated(&'static str),
     /// The server this acquisition started failed: `start failed: <code>` or its stop reason.
+    /// Also a server it only waited for, when that one was stopped at its memory bound (#1840).
     StartFailed(String),
     /// The server was not ready within the run's timeout.
     NotReady,
@@ -617,6 +618,9 @@ struct State {
     entries: BTreeMap<String, Entry>,
     /// The monitor exited (or never started): the owner closed and every server is gone.
     monitor_done: bool,
+    /// How often an acquisition waited for a server, so a test knows that one does.
+    #[cfg(test)]
+    waits: u64,
 }
 
 impl State {
@@ -813,6 +817,8 @@ impl ResidentOwner {
         } = request;
         let mut launch = Some((prepare, handshake));
         let mut launched: Option<String> = None;
+        // The breach marker of the server this call waits for, whichever run launched it.
+        let mut awaited: Option<Arc<OnceLock<String>>> = None;
         let mut st = core.lock();
         loop {
             if st.closed {
@@ -828,6 +834,9 @@ impl ResidentOwner {
             };
             let now = clock.instant();
             let entry = st.entries.entry(producer.clone()).or_default();
+            if let Some(server) = entry.server.as_ref().filter(|server| server.key == key) {
+                awaited = Some(server.breach.clone());
+            }
             // Cancel and the deadline are checked before every transition this call owns: a
             // cancelled or expired run neither starts a server nor takes a ready one.
             if cancel.load(Ordering::SeqCst) {
@@ -841,7 +850,7 @@ impl ResidentOwner {
                     .last_exit
                     .as_ref()
                     .map_or_else(|| format!("server {id} stopped"), |e| e.reason.clone());
-                return Err(Refusal::StartFailed(reason));
+                return Err(not_lent(&awaited, Refusal::StartFailed(reason)));
             }
             if now >= deadline {
                 // A server this call started that is not ready by the deadline failed to start:
@@ -850,7 +859,7 @@ impl ResidentOwner {
                     launched.as_ref() == Some(&server.id) && !matches!(server.phase, Phase::Ready)
                 });
                 let Some(server) = ours else {
-                    return Err(Refusal::NotReady);
+                    return Err(not_lent(&awaited, Refusal::NotReady));
                 };
                 if !matches!(server.phase, Phase::Stopping) {
                     server
@@ -860,17 +869,19 @@ impl ResidentOwner {
                     drop(st);
                     core.notify();
                 }
-                return Err(Refusal::StartFailed(START_TIMED_OUT.to_owned()));
+                let refusal = Refusal::StartFailed(START_TIMED_OUT.to_owned());
+                return Err(not_lent(&awaited, refusal));
             }
             match entry.server.as_mut() {
                 None => {
                     if !may_start {
-                        return Err(Refusal::NotRunning);
+                        return Err(not_lent(&awaited, Refusal::NotRunning));
                     }
                     if let Some((at, at_ms)) = entry.retry_at
                         && now < at
                     {
-                        return Err(Refusal::Backoff { until_ms: at_ms });
+                        let refusal = Refusal::Backoff { until_ms: at_ms };
+                        return Err(not_lent(&awaited, refusal));
                     }
                     if let Some(gate) = gated(&*core.deps.probes, battery_gate, load_gate) {
                         return Err(Refusal::Gated(gate.reason()));
@@ -966,6 +977,11 @@ impl ResidentOwner {
                     _ => {}
                 },
             }
+            #[cfg(test)]
+            {
+                st.waits += 1;
+                core.notify();
+            }
             st = core.wait(st, CANCEL_TICK);
         }
     }
@@ -986,6 +1002,31 @@ impl ResidentOwner {
             })
             .unwrap_or_else(PoisonError::into_inner);
         assert!(!waited.timed_out(), "the resident monitor did not settle");
+    }
+
+    /// Test hook: ask for a monitor pass at the clock's current time without waiting for it, for
+    /// a test that holds the stop the pass starts.
+    #[cfg(test)]
+    pub(crate) fn nudge(&self) {
+        let core = self.core.get().expect("started");
+        core.lock().bump();
+        core.notify();
+    }
+
+    /// Test hook: start `acquire` and return once it waits for a server.
+    #[cfg(test)]
+    pub(crate) fn once_waiting<T>(&self, acquire: impl FnOnce() -> T) -> T {
+        let core = self.core.get().expect("started");
+        let before = core.lock().waits;
+        let started = acquire();
+        let (_st, waited) = core
+            .changed
+            .wait_timeout_while(core.lock(), crate::testing::HANG_BACKSTOP, |st| {
+                st.waits == before
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(!waited.timed_out(), "no acquisition waited");
+        started
     }
 
     /// Test hook: whether the monitor has exited.
@@ -1012,6 +1053,16 @@ impl ResidentOwner {
             st.entries.get(producer),
             backoff_until,
         )
+    }
+}
+
+/// `refusal`, unless the server this acquisition waited for was stopped at its memory bound:
+/// then that is why nothing was lent (#1840). The monitor sets the marker under the owner's
+/// lock before it stops the server, so no refusal can miss it.
+fn not_lent(awaited: &Option<Arc<OnceLock<String>>>, refusal: Refusal) -> Refusal {
+    match awaited.as_ref().and_then(|breach| breach.get()) {
+        Some(reason) => Refusal::StartFailed(reason.clone()),
+        None => refusal,
     }
 }
 
