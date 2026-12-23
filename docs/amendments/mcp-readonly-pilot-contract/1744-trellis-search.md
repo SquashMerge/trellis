@@ -106,6 +106,17 @@ description at most 256. Code-mode discovery of `preview` is at most 2,702 bytes
 `tools/list` frame, with the largest request ID, is at most 16,384 bytes in both protocol
 modes. With `--full-output-schemas` it stays under #1725's catalog cap and headroom.
 
+**Measured** on this repository at `05224af9e`, without an embedding model, over three
+one-word and two multi-word queries, as whole JSON-RPC lines:
+
+| Page | `trellis_search` | Classic tool, `compact:true` |
+|---|---|---|
+| `meaning`, 10 hits | 2,575–2,943 bytes | 4,381–5,222 bytes |
+| `meaning`, 50 hits | 8,898–10,557 bytes | 16,058–17,887 bytes |
+| `name`, 10 hits | 2,839–3,150 bytes | 4,091–4,414 bytes |
+| `auto`, 10 hits | 2,686–3,041 bytes | – |
+| `auto`, 50 hits | 9,902–10,766 bytes | – |
+
 ## Interpretations
 
 The approved design leaves these open. The supervisor accepted the first three on
