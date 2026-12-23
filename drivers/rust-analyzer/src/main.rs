@@ -170,17 +170,17 @@ enum Message {
 /// One emission: the SCIP documents, and the sidecar entry of each written one.
 struct Output {
     emitted: emit::Emitted,
-    expansions: FxHashMap<FileId, Value>,
+    expansions: Entries,
 }
+
+/// Each document's sidecar entry as its encoded JSON. The object tree is several times larger,
+/// and a workspace's entries are kept for as long as the server lives (#1840).
+type Entries = FxHashMap<FileId, Box<str>>;
 
 /// The sidecar entries of `emitted`'s written documents, from the emission's own snapshot.
 /// Panics with [`emit::Cancelled`] when the cancel flag is raised between documents.
-fn extend_all(
-    job: &emit::Job,
-    db: &ide_db::RootDatabase,
-    emitted: &emit::Emitted,
-) -> FxHashMap<FileId, Value> {
-    let mut out = FxHashMap::default();
+fn extend_all(job: &emit::Job, db: &ide_db::RootDatabase, emitted: &emit::Emitted) -> Entries {
+    let mut out = Entries::default();
     for (file_id, document) in &emitted.documents {
         let Some(document) = document else {
             continue;
@@ -198,7 +198,7 @@ fn extend_all(
             .file_line_index(*file_id)
             .unwrap_or_else(|c| unwind(c));
         let entry = extend::document(db, *file_id, &text, &line_index, document, extend::BOUNDS);
-        out.insert(*file_id, entry);
+        out.insert(*file_id, entry.to_string().into_boxed_str());
     }
     out
 }
@@ -350,7 +350,7 @@ struct Emission {
     /// emission and not changed since (`None`: no occurrence).
     outputs: FxHashMap<FileId, Option<scip_types::Document>>,
     /// Document -> its sidecar entry at `revision`, for every written document in `outputs`.
-    expansions: FxHashMap<FileId, Value>,
+    expansions: Entries,
 }
 
 /// Why a delta step became a full emission.
@@ -809,39 +809,48 @@ impl Driver {
         }
     }
 
-    /// Write the index and its sidecar (one entry per written document, in the index's order).
+    /// Write the index and its sidecar (one entry per written document, in the index's order),
+    /// each straight to its file: neither is copied or encoded whole in memory first (#1840).
     /// Returns the sidecar's `{bytes, sha256}` for the reply.
     fn write_output(
         &self,
         request: &Request,
-        index: scip_types::Index,
-        entries: Vec<Value>,
+        documents: &[&scip_types::Document],
+        external_symbols: Vec<scip_types::SymbolInformation>,
+        entries: &[&str],
     ) -> Result<Value> {
-        use protobuf::Message as _;
-        let bytes = index.write_to_bytes().context("encode the index")?;
-        self.write_file(&request.output, &bytes)?;
-        let sidecar = serde_json::to_vec(&json!({"v": extend::FORMAT, "documents": entries}))
-            .context("encode the expansions")?;
-        self.write_file(&request.expansions, &sidecar)?;
-        Ok(json!({"bytes": sidecar.len(), "sha256": hex(&Sha256::digest(&sidecar))}))
+        let mut index = self.create(&request.output)?;
+        write_index(
+            &mut index,
+            emit::metadata(&request.project_root),
+            documents,
+            external_symbols,
+        )
+        .with_context(|| format!("write {}", request.output))?;
+        let mut sidecar = Hashed {
+            out: std::io::BufWriter::new(self.create(&request.expansions)?),
+            bytes: 0,
+            sha256: Sha256::new(),
+        };
+        write_sidecar(&mut sidecar, entries)
+            .with_context(|| format!("write {}", request.expansions))?;
+        Ok(json!({"bytes": sidecar.bytes, "sha256": hex(&sidecar.sha256.finalize())}))
     }
 
-    fn write_file(&self, relative: &str, bytes: &[u8]) -> Result<()> {
+    fn create(&self, relative: &str) -> Result<File> {
         let path = self
             .root
             .as_path()
             .parent()
             .ok_or_else(|| anyhow!("the worktree has no parent"))?
             .join(relative);
-        let mut file = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
             .open(&path)
-            .with_context(|| format!("create {relative}"))?;
-        file.write_all(bytes)
-            .with_context(|| format!("write {relative}"))
+            .with_context(|| format!("create {relative}"))
     }
 
     /// A full emission at `request.revision`, asked for or escalated for `reason`.
@@ -881,33 +890,22 @@ impl Driver {
         let mut emitted_paths = Vec::new();
         let mut written = Vec::new();
         let mut entries = Vec::new();
-        let mut outputs = FxHashMap::default();
         for (file_id, document) in &emitted.documents {
             if let Some(document) = document {
                 emitted_paths.push(document.relative_path.clone());
-                written.push(document.clone());
+                written.push(document);
                 entries.push(entry(&expansions, *file_id)?);
             }
-            outputs.insert(*file_id, document.clone());
         }
         if written.is_empty() {
             bail!("no files got indexed");
         }
-        let sidecar = self.write_output(
-            request,
-            scip_types::Index {
-                metadata: Some(emit::metadata(&request.project_root)).into(),
-                documents: written,
-                external_symbols: emitted.external_symbols,
-                special_fields: Default::default(),
-            },
-            entries,
-        )?;
+        let sidecar = self.write_output(request, &written, emitted.external_symbols, &entries)?;
         self.state = Some(Emission {
             revision: request.revision.clone(),
             history: VecDeque::from([(request.revision.clone(), FxHashSet::default())]),
             order: Arc::new(emitted.added),
-            outputs,
+            outputs: emitted.documents.into_iter().collect(),
             expansions,
         });
         let mut reply = json!({
@@ -1040,7 +1038,7 @@ impl Driver {
             reemitted.insert(path.clone());
             if let Some(Some(document)) = state.outputs.get(file_id) {
                 emitted.push(path.clone());
-                written.push(document.clone());
+                written.push(document);
                 entries.push(entry(&state.expansions, *file_id)?);
             }
         }
@@ -1052,16 +1050,7 @@ impl Driver {
         analysed.extend(missing);
         analysed.extend(affected.iter().copied());
         let documents = self.hashes(&analysed, &paths)?;
-        let sidecar = self.write_output(
-            request,
-            scip_types::Index {
-                metadata: Some(emit::metadata(&request.project_root)).into(),
-                documents: written,
-                external_symbols: Vec::new(),
-                special_fields: Default::default(),
-            },
-            entries,
-        )?;
+        let sidecar = self.write_output(request, &written, Vec::new(), &entries)?;
         send(json!({
             "v": PROTOCOL,
             "id": request.id,
@@ -1302,11 +1291,75 @@ impl Driver {
 }
 
 /// A written document's sidecar entry; the pass makes one for every written document.
-fn entry(expansions: &FxHashMap<FileId, Value>, file_id: FileId) -> Result<Value> {
+fn entry(expansions: &Entries, file_id: FileId) -> Result<&str> {
     expansions
         .get(&file_id)
-        .cloned()
+        .map(|entry| &**entry)
         .ok_or_else(|| anyhow!("a written document without its expansions entry"))
+}
+
+/// The bytes `Index::write_to_bytes` gives for these fields, without building the index.
+fn write_index(
+    out: &mut dyn Write,
+    metadata: scip_types::Metadata,
+    documents: &[&scip_types::Document],
+    external_symbols: Vec<scip_types::SymbolInformation>,
+) -> Result<()> {
+    use protobuf::Message as _;
+    /// `scip.Index.documents`, between `metadata` (1) and `external_symbols` (3).
+    const DOCUMENTS: u32 = 2;
+    let mut out = protobuf::CodedOutputStream::new(out);
+    scip_types::Index {
+        metadata: Some(metadata).into(),
+        ..Default::default()
+    }
+    .write_to(&mut out)?;
+    for document in documents {
+        out.write_tag(DOCUMENTS, protobuf::rt::WireType::LengthDelimited)?;
+        out.write_message_no_tag(*document)?;
+    }
+    scip_types::Index {
+        external_symbols,
+        ..Default::default()
+    }
+    .write_to(&mut out)?;
+    out.flush()?;
+    Ok(())
+}
+
+/// The sidecar `{"v", "documents"}` around entries that are already encoded.
+fn write_sidecar(out: &mut impl Write, entries: &[&str]) -> std::io::Result<()> {
+    let empty = json!({"v": extend::FORMAT, "documents": []}).to_string();
+    let (head, tail) = empty.split_once(']').expect("an empty documents array");
+    out.write_all(head.as_bytes())?;
+    for (at, entry) in entries.iter().enumerate() {
+        if at > 0 {
+            out.write_all(b",")?;
+        }
+        out.write_all(entry.as_bytes())?;
+    }
+    write!(out, "]{tail}")?;
+    out.flush()
+}
+
+/// A writer that counts and hashes what it passes on.
+struct Hashed<W> {
+    out: W,
+    bytes: u64,
+    sha256: Sha256,
+}
+
+impl<W: Write> Write for Hashed<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.out.write(bytes)?;
+        self.sha256.update(&bytes[..written]);
+        self.bytes += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -1315,6 +1368,74 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod extend_tests;
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    use protobuf::Message as _;
+
+    /// What is streamed equals the whole index and sidecar encoded at once.
+    #[test]
+    fn streamed_output_equals_the_whole_encoding() {
+        let symbol = |name: &str| scip_types::SymbolInformation {
+            symbol: name.to_owned(),
+            ..Default::default()
+        };
+        let document = |path: &str, symbols| scip_types::Document {
+            relative_path: path.to_owned(),
+            symbols,
+            ..Default::default()
+        };
+        let documents = [
+            document("a.rs", vec![symbol("a"); 200]),
+            document("", Vec::new()),
+            document("b.rs", vec![symbol("b")]),
+        ];
+        let entries = [
+            json!({"path": "a.rs", "uses": [[1, "\u{e9}\"]"]]}),
+            json!({"path": "b.rs"}),
+        ];
+        for count in 0..=documents.len() {
+            for external_symbols in [vec![], vec![symbol("x"), symbol("y")]] {
+                let index = scip_types::Index {
+                    metadata: Some(emit::metadata("file:///w")).into(),
+                    documents: documents[..count].to_vec(),
+                    external_symbols: external_symbols.clone(),
+                    special_fields: Default::default(),
+                };
+                let mut out = Vec::new();
+                write_index(
+                    &mut out,
+                    emit::metadata("file:///w"),
+                    &documents[..count].iter().collect::<Vec<_>>(),
+                    external_symbols,
+                )
+                .unwrap();
+                assert_eq!(out, index.write_to_bytes().unwrap());
+            }
+        }
+        for count in 0..=entries.len() {
+            let texts: Vec<String> = entries[..count].iter().map(Value::to_string).collect();
+            let mut out = Hashed {
+                out: Vec::new(),
+                bytes: 0,
+                sha256: Sha256::new(),
+            };
+            write_sidecar(
+                &mut out,
+                &texts.iter().map(String::as_str).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let whole = serde_json::to_vec(
+                &json!({"v": extend::FORMAT, "documents": entries[..count].to_vec()}),
+            )
+            .unwrap();
+            assert_eq!(out.out, whole);
+            assert_eq!(out.bytes, whole.len() as u64);
+            assert_eq!(out.sha256.finalize(), Sha256::digest(&whole));
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
