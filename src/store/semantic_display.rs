@@ -304,11 +304,26 @@ impl BindingMatch {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Target lookups that read the index on this thread (#1822 tests).
+    static TARGET_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The target lookups that read the index on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_target_lookups_for_tests() -> usize {
+    TARGET_LOOKUPS.with(|count| count.replace(0))
+}
+
 /// Only `locate` is read by `call_disposition`; it checks an exact target's location.
 struct Locate<'a> {
     db: &'a Connection,
     selected: &'a ReadRevision,
     snapshot: GraphSnapshot,
+    /// #1822: every target already located in this snapshot. One lookup walks all of the
+    /// revision's documents, and many callers share a target.
+    located: BTreeMap<String, Option<DocumentKey>>,
 }
 
 impl GraphSource for Locate<'_> {
@@ -319,7 +334,14 @@ impl GraphSource for Locate<'_> {
         anyhow::bail!("store_unavailable: semantic display reads no producer languages")
     }
     fn locate(&mut self, syntax_id: &str) -> Result<Option<DocumentKey>> {
-        Ok(v8_owner_scope_for(self.db, syntax_id, self.selected)?.map(|scope| scope.key))
+        if let Some(located) = self.located.get(syntax_id) {
+            return Ok(located.clone());
+        }
+        #[cfg(test)]
+        TARGET_LOOKUPS.with(|count| count.set(count.get() + 1));
+        let located = v8_owner_scope_for(self.db, syntax_id, self.selected)?.map(|scope| scope.key);
+        self.located.insert(syntax_id.to_owned(), located.clone());
+        Ok(located)
     }
     fn projection_endpoint(
         &mut self,
@@ -417,6 +439,7 @@ impl<'a> SemanticCalls<'a> {
                     source_set_id: String::new(),
                     revision_id: String::new(),
                 },
+                located: BTreeMap::new(),
             },
         })
     }
@@ -449,9 +472,7 @@ impl<'a> SemanticCalls<'a> {
             || self.selected.key.clone(),
             |projection| semantic_pin_key(projection.semantic_basis_pin),
         );
-        let tuple: Option<i64> = self.db.query_row(
-            "SELECT tuple_id FROM semantic_coverage WHERE revision_id=?1 AND producer_id=?2 AND language=?3 AND path=?4",
-            params![basis_key, producer, language, path], |row| row.get(0),
+        let tuple: Option<i64> = self.db.prepare_cached("SELECT tuple_id FROM semantic_coverage WHERE revision_id=?1 AND producer_id=?2 AND language=?3 AND path=?4")?.query_row(params![basis_key, producer, language, path], |row| row.get(0),
         ).optional()?;
         let tuple = tuple.context(SelectedIntegrity("missing producer coverage tuple".into()))?;
         self.tuples.insert(key, Some(tuple));
@@ -644,9 +665,7 @@ impl<'a> SemanticCalls<'a> {
         type Row = (String, String, bool, String, Option<i64>);
         let row: Option<Row> = self
             .db
-            .query_row(
-                "SELECT r.source_set_id,c.producer_id,c.selected,c.state,c.payload_id FROM semantic_coverage c JOIN native_revisions r ON r.id=c.revision_id WHERE c.tuple_id=?1 AND c.revision_id=?2",
-                params![tuple, basis_key],
+            .prepare_cached("SELECT r.source_set_id,c.producer_id,c.selected,c.state,c.payload_id FROM semantic_coverage c JOIN native_revisions r ON r.id=c.revision_id WHERE c.tuple_id=?1 AND c.revision_id=?2")?.query_row(params![tuple, basis_key],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
@@ -2056,6 +2075,18 @@ impl EvidenceResponse {
         owner_document: &crate::native_records::DocumentKey,
         calls: impl IntoIterator<Item = &'c crate::native_records::Call>,
     ) -> Result<McpSemantic> {
+        self.mcp_call_semantics_of(explicit, owner_document, calls, None)
+    }
+
+    /// [`Self::mcp_call_semantics`] with the calls' bindings when the caller already read them
+    /// from this snapshot with the same producer, in call order (#1822).
+    pub(super) fn mcp_call_semantics_of<'c>(
+        &self,
+        explicit: Option<&str>,
+        owner_document: &crate::native_records::DocumentKey,
+        calls: impl IntoIterator<Item = &'c crate::native_records::Call>,
+        bound: Option<Vec<Option<CallSemantic>>>,
+    ) -> Result<McpSemantic> {
         let selected = self.selected(None)?;
         let mut reader = SemanticCalls::new(&self.db, &selected, explicit)?;
         reader.selection.relabel(&self.auto_run);
@@ -2080,10 +2111,19 @@ impl EvidenceResponse {
                 notes.push(note);
             }
         }
-        let mut semantic = Vec::new();
-        for call in calls {
-            semantic.push(reader.call(call)?);
-        }
+        let semantic = match bound {
+            Some(bound) => {
+                ensure!(
+                    bound.len() == calls.len(),
+                    "store_unavailable: bindings do not match their calls"
+                );
+                bound
+            }
+            None => calls
+                .into_iter()
+                .map(|call| reader.call(call))
+                .collect::<Result<Vec<_>>>()?,
+        };
         let mut documents = Vec::new();
         for document in call_documents {
             let Some(producer) = reader.selection.producer(&document.language) else {
