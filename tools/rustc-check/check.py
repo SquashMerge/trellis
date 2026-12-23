@@ -606,18 +606,12 @@ def index(tools, env, workspace, work):
     """Index the workspace and import what the driver emits for it."""
     log, trellis = work / "trellis.log", tools["trellis"]
     producer = ["--workspace", workspace, "--producer", "rust-analyzer", "--trust", "trusted"]
-    # A run by hand approves the producer. It uses rust-analyzer's own command, so an edit made
-    # before it and undone after it has the daemon run the driver on the sources rustc compiled.
-    edited = workspace / subprocess.run(["git", "ls-files", "*/src/lib.rs"], cwd=workspace, check=True,
-                                        capture_output=True, text=True).stdout.split()[0]
-    text = edited.read_bytes()
-    edited.write_bytes(text + b"// edited\n")
-    try:
-        run([trellis, "index", "--workspace", workspace], env, workspace, log)
-        plan = json.loads(run([trellis, "producer", "plan", *producer], env, workspace, log))
-        run([trellis, "producer", "run", *producer, "--plan-sha256", plan["planSha256"]], env, workspace, log)
-    finally:
-        edited.write_bytes(text)
+    run([trellis, "index", "--workspace", workspace], env, workspace, log)
+    plan = json.loads(run([trellis, "producer", "plan", *producer], env, workspace, log))
+    # A run by hand approves the producer and uses rust-analyzer's own command. The daemon follows its
+    # import with one run of the driver on the same sources (#1834), so nothing is edited: an edit would
+    # supersede that run.
+    run([trellis, "producer", "run", *producer, "--plan-sha256", plan["planSha256"]], env, workspace, log)
     deadline = time.monotonic() + 600
     while time.monotonic() < deadline:
         time.sleep(2)

@@ -717,6 +717,19 @@ class Runs(unittest.TestCase):
             with self.assertRaisesRegex(Broken, "the driver's run"):
                 self.run_with(record=wrong)
 
+    def test_one_run_by_hand_and_then_the_drivers(self):
+        ran, polls, latest = [], [None, None, {"runId": "7"}], {"runId": "7"}
+        real = check.run, check.resident_run, check.time.sleep
+        check.run = lambda argv, *_: ran.append(argv[1:3]) or '{"planSha256": "p"}'
+        check.resident_run, check.time.sleep = lambda *_: polls.pop(0), lambda _: None
+        try:
+            # The workspace doesn't exist, so a read or an edit of a source would fail.
+            self.assertEqual(check.index({"trellis": "t"}, {}, Path("absent"), Path("w")), latest)
+        finally:
+            check.run, check.resident_run, check.time.sleep = real
+        self.assertEqual(ran, [["index", "--workspace"], ["producer", "plan"], ["producer", "run"]])
+        self.assertEqual(polls, [])
+
 
 class Workspaces(unittest.TestCase):
     def test_two_files_with_one_name(self):

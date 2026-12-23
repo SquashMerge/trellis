@@ -31,7 +31,8 @@ For each workspace in `fixtures/`:
    its package, crate, root, type, features, `cfg`s, triple and compiler.
 3. It checks the probe's calls against `cases.toml`, which is **written by hand** from the
    sources. The two must agree exactly, so an error in either one shows.
-4. It indexes the checkout under a home of its own, has the resident driver run, and reads each case's
+4. It indexes the checkout under a home of its own and runs the producer by hand, which Trellis follows
+   with one run of the resident driver on the same sources (#1834). Then it reads each case's
    answer from `trellis_incoming_calls` and from Explore, every page at one pin and from that run.
 5. It compares calls and rows in both directions, and compares the findings with
    `known.txt`.
