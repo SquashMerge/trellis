@@ -9,6 +9,7 @@ use super::settings::{Overrides, Setting};
 use super::state::{RunRecord, StateDir};
 use super::worktree::{self, RetainedInputs};
 use super::{PLAN_CHANGED, PRODUCER_UNAVAILABLE, TrustProfile};
+use crate::model::IndexPin;
 use crate::native_ids::canonical;
 use crate::scip_admission::PinnedProducer;
 use crate::semantic_batch::descriptor::SourceManifestHasher;
@@ -417,6 +418,22 @@ pub(crate) fn settings_sha256(settings: &[Setting]) -> String {
     hex::encode(Sha256::digest(canonical(&Value::Array(effective))))
 }
 
+/// [`settings_sha256`] of the settings an automatic run of `row` would use at `pin`: the ones
+/// derived there, with no override (#1834). It reads the retained inputs, not the document
+/// inventory: the document paths shape a run's generated files, never its settings.
+pub(crate) fn derived_settings_sha256(store: &Store, pin: IndexPin, row: Row) -> Result<String> {
+    let inputs = store.with_native_reader(pin, |reader| RetainedInputs::read(reader))?;
+    let settings = settings_for(
+        row,
+        &mut profiles::rules(&row),
+        &inputs,
+        &[],
+        Path::new(store.workspace_root()),
+        &Overrides::default(),
+    )?;
+    Ok(settings_sha256(&settings))
+}
+
 /// The key of a run's kept build data (#1414), or `None` for a producer that keeps none: the
 /// SHA-256 of everything that changes its build outputs. That is the producer pin and its
 /// verified launcher, the toolchain, the trust profile, the runtime executables, the declared
@@ -452,14 +469,15 @@ pub fn build_data_key(prepared: &Prepared) -> Option<String> {
 
 /// The producer's settings, read from the retained root inputs (and, for a scip-typescript
 /// package `extends`, the checkout's `node_modules`), with `overrides` replacing them.
+/// `requested_paths` are the paths of the documents in the producer's languages.
 pub(crate) fn settings_for(
     row: Row,
     rules: &mut Rules,
-    basis: &Basis,
+    inputs: &RetainedInputs,
+    requested_paths: &[String],
     workspace: &Path,
     overrides: &Overrides,
 ) -> Result<Vec<Setting>> {
-    let inputs = &basis.inputs;
     use super::ProducerName::{Pyrefly, RustAnalyzer, ScipJava, ScipTypescript};
     match row.target {
         Target::Real(ScipTypescript) => {
@@ -474,7 +492,7 @@ pub(crate) fn settings_for(
         }
         Target::Real(Pyrefly) => {
             let settings = super::settings::python(rules, inputs, row.trust, overrides)?;
-            super::settings::pyrefly_module_names(rules, &basis.requested_paths, inputs)?;
+            super::settings::pyrefly_module_names(rules, requested_paths, inputs)?;
             Ok(settings)
         }
         Target::Real(ScipJava) => super::settings::java(
@@ -587,7 +605,8 @@ pub fn prepare(store: &Store, request: &PlanRequest, stub: Option<&Stub>) -> Res
     let settings = settings_for(
         row,
         &mut rules,
-        &basis,
+        &basis.inputs,
+        &basis.requested_paths,
         Path::new(store.workspace_root()),
         &request.settings,
     )?;

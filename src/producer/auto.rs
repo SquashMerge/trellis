@@ -8,9 +8,11 @@
 //! before it wakes the owner, and never touches the producer slot, a lease or a process itself:
 //! the registry implements `AutoRunRuntime::launch`, the only automatic caller of `start_run`.
 
+use super::TrustProfile;
 use super::approval::{self, Approval, ApprovalRead};
 use super::auto_config::{self, AutoConfig, ConfigState};
 use super::auto_gate::{self, Gate, Probes};
+use super::detect::DriverCheck;
 use super::profiles::{Stub, Target};
 use super::resident::{ResidentPolicy, Retained};
 use super::run::{AutoCancel, SupersedeToken, test_hook};
@@ -31,6 +33,10 @@ use std::{
 /// The owner's liveness backstop and the hold after a non-start: the one piece of polling. No
 /// signal exists for `.trellis`, which is never captured, and a timeout is never proof.
 const BACKSTOP: Duration = Duration::from_secs(60);
+
+/// The first wait before a failed index read is tried again; it doubles up to the backstop.
+/// Contention with a CLI process's index work ends with no signal to this process.
+const READ_RETRY: Duration = Duration::from_secs(1);
 
 // --- Seams ---
 
@@ -70,6 +76,19 @@ pub(crate) trait AutoRunSources: Send + Sync + 'static {
     fn config(&self) -> ConfigState;
     fn approval(&self, producer: &str) -> ApprovalRead;
     fn seed(&self) -> BTreeMap<String, Seed>;
+    /// Whether run `run_id`, which wrote `producer`'s selected full batch at `pin`, was a manual
+    /// run under `trust` with the settings an automatic run would use there (#1834). `None`: its
+    /// record could not be read this time, so it isn't due but is asked again. An error is
+    /// storage contention: nothing starts until it is answered.
+    fn repeats_manual_run(
+        &self,
+        producer: &str,
+        run_id: &str,
+        trust: TrustProfile,
+        pin: IndexPin,
+    ) -> Result<Option<bool>>;
+    /// `producer`'s resident driver is present and qualified now (#1834).
+    fn resident_driver(&self, producer: &str) -> bool;
 }
 
 pub(crate) trait Clock: Send + Sync {
@@ -227,6 +246,10 @@ pub(crate) struct AutoRunStatus {
     pub due_since: Option<u64>,
     pub next_earliest_start: Option<u64>,
     pub last_run_id: Option<String>,
+    /// P is due only because a resident run would add to a manual import (#1834). That import
+    /// is current, so a failure here is no reason to re-import: it labels no evidence. Not in
+    /// the status reply.
+    pub evidence_current: bool,
 }
 
 impl AutoRunStatus {
@@ -238,6 +261,7 @@ impl AutoRunStatus {
             due_since: None,
             next_earliest_start: None,
             last_run_id: None,
+            evidence_current: false,
         }
     }
 }
@@ -282,6 +306,21 @@ struct Head {
     due: BTreeMap<String, bool>,
     /// Producers whose selection names a delta, for full reconciliation (#1416).
     deltas: BTreeMap<String, crate::store::DeltaReconcile>,
+    /// The run that wrote each selected full batch a resident run could add to (#1834).
+    full_runs: BTreeMap<String, String>,
+}
+
+/// Whether a producer's selection is due one resident run (#1834), and what that was decided
+/// for: a pass derives the settings again only when one of these changed.
+#[derive(Clone, Debug)]
+struct FollowUp {
+    pin: IndexPin,
+    run_id: String,
+    trust: TrustProfile,
+    /// The manual run did what an automatic run would.
+    repeats: bool,
+    /// Its driver is usable too, as of this pass.
+    due: bool,
 }
 
 impl Head {
@@ -341,7 +380,17 @@ pub(crate) struct OwnerState {
     template_refused: BTreeMap<String, (String, u64)>,
     pin: Option<IndexPin>,
     head: Option<Head>,
+    /// The head may have moved since it was read: nothing starts until a read succeeds.
     head_dirty: bool,
+    /// When a failed index read is tried again, and the wait that led there.
+    retry: Option<(Instant, Duration)>,
+    follow_ups: BTreeMap<String, FollowUp>,
+    /// Producers whose follow-up contention left undecided: nothing starts meanwhile.
+    undecided: BTreeSet<String>,
+    /// The statuses published last, which an undecided producer keeps.
+    statuses: BTreeMap<String, AutoRunStatus>,
+    /// A manual run held the slot at the last pass.
+    manual_held: bool,
     due_since: BTreeMap<String, u64>,
     last_start: BTreeMap<String, u64>,
     last_failure: BTreeMap<String, Failure>,
@@ -363,6 +412,11 @@ impl OwnerState {
             pin: None,
             head: None,
             head_dirty: false,
+            retry: None,
+            follow_ups: BTreeMap::new(),
+            undecided: BTreeSet::new(),
+            statuses: BTreeMap::new(),
+            manual_held: false,
             due_since: BTreeMap::new(),
             last_start: BTreeMap::new(),
             last_failure: BTreeMap::new(),
@@ -461,6 +515,89 @@ impl OwnerState {
         }
     }
 
+    /// The selected run and approved trust profile of `producer`, when only a resident run
+    /// after a manual import could make it due (#1834): its table is `resident`, its approval
+    /// allows a run, no other reason makes it due, and no automatic run failed at this head.
+    fn follow_up_candidate(&self, producer: &str, now_ms: u64) -> Option<(&str, TrustProfile)> {
+        let head = self.head.as_ref()?;
+        let run_id = head.full_runs.get(producer)?;
+        let config = self.cfg(producer)?;
+        let Some(ApprovalRead::Valid(approval)) = self.approvals.get(producer) else {
+            return None;
+        };
+        (config.enabled
+            && config.resident
+            && self.approval_refusal(producer).is_none()
+            && !head.due(producer, now_ms)
+            && !self.failed_at(head, producer))
+        .then_some((run_id.as_str(), approval.trust_profile))
+    }
+
+    fn failed_at(&self, head: &Head, producer: &str) -> bool {
+        self.last_failure
+            .get(producer)
+            .is_some_and(|failure| failure.basis == head.native)
+    }
+
+    /// Decide which candidates are due a resident run now (#1834). It runs before every
+    /// decision, on the configuration and approvals that decision uses. The settings are derived
+    /// once per selection; the driver raises no signal, so it is looked at each time.
+    fn refresh_follow_ups(&mut self, sources: &dyn AutoRunSources, now_ms: u64) {
+        let mut undecided = BTreeSet::new();
+        let mut follow_ups = BTreeMap::new();
+        if let (Some(head), Some(pin)) = (&self.head, self.pin) {
+            for producer in head.full_runs.keys() {
+                let Some((run_id, trust)) = self.follow_up_candidate(producer, now_ms) else {
+                    continue;
+                };
+                let repeats = match self.follow_ups.get(producer) {
+                    Some(old) if old.pin == pin && old.run_id == run_id && old.trust == trust => {
+                        old.repeats
+                    }
+                    _ => match sources.repeats_manual_run(producer, run_id, trust, pin) {
+                        Ok(Some(repeats)) => repeats,
+                        Ok(None) => continue,
+                        Err(_) => {
+                            undecided.insert(producer.clone());
+                            continue;
+                        }
+                    },
+                };
+                follow_ups.insert(
+                    producer.clone(),
+                    FollowUp {
+                        pin,
+                        run_id: run_id.to_owned(),
+                        trust,
+                        repeats,
+                        due: repeats && sources.resident_driver(producer),
+                    },
+                );
+            }
+        }
+        self.follow_ups = follow_ups;
+        self.undecided = undecided;
+    }
+
+    /// An index read a decision needs has failed: nothing starts until it succeeds.
+    fn unread(&self) -> bool {
+        self.head_dirty || !self.undecided.is_empty()
+    }
+
+    /// Schedule the next try of a failed index read, or forget it once every read succeeded.
+    /// `now` is taken after the reads: a busy one can take longer than the wait.
+    fn note_reads(&mut self, succeeded: bool, now: Instant) {
+        self.retry = match self.retry {
+            _ if succeeded => None,
+            Some((at, wait)) if now < at => Some((at, wait)),
+            known => {
+                let wait = known.map_or(READ_RETRY, |(_, wait)| wait * 2);
+                let wait = wait.min(self.intervals.backstop);
+                Some((now + wait, wait))
+            }
+        };
+    }
+
     /// An index read is warranted: some producer is enabled, or a run is active.
     fn armed(&self) -> bool {
         self.active.is_some() || !self.enabled_set().is_empty()
@@ -497,6 +634,7 @@ impl OwnerState {
             seen_at,
             due: head.due,
             deltas: head.deltas,
+            full_runs: head.full_runs,
         });
     }
 
@@ -602,6 +740,7 @@ impl OwnerState {
                 self.due_since.entry(producer.clone()).or_insert(since);
             }
         }
+        self.statuses.clone_from(statuses);
     }
 }
 
@@ -722,7 +861,8 @@ pub(crate) fn decide(
         && live.phase_ready
         && live.slot.is_none()
         && !live.intent_pending
-        && !hold_active;
+        && !hold_active
+        && !s.unread();
     let mut deferrals = Vec::new();
     let mut start = None;
     if can_start {
@@ -808,14 +948,44 @@ fn evaluate(
     if !live.phase_ready {
         return status(AutoState::Idle, Some("runtime not ready".to_owned()));
     }
-    let Some(head) = s.head.as_ref().filter(|head| head.due(producer, now_ms)) else {
+    let Some(head) = &s.head else {
         return status(AutoState::Idle, None);
+    };
+    if s.undecided.contains(producer) {
+        return match s.statuses.get(producer) {
+            // Its run ended since.
+            Some(last) if last.state == AutoState::Running => AutoRunStatus {
+                due_since: kept,
+                ..status(
+                    AutoState::Scheduled,
+                    Some(crate::store::RERUN_SCHEDULED.to_owned()),
+                )
+            },
+            Some(last) if last.due_since.is_some() => last.clone(),
+            _ => status(AutoState::Idle, None),
+        };
+    }
+    // A manual run never uses the resident server, so its import may be due one resident run
+    // (#1834). That run's own import ends this, whether the server or the batch command made
+    // it; its failure holds at this head as any other does.
+    let evidence_current = !head.due(producer, now_ms);
+    let failed = s.failed_at(head, producer);
+    let follow_up = config.resident
+        && if failed {
+            head.full_runs.contains_key(producer)
+        } else {
+            s.follow_ups.get(producer).is_some_and(|run| run.due)
+        };
+    if evidence_current && !follow_up {
+        return status(AutoState::Idle, None);
+    }
+    let status = |state, reason| AutoRunStatus {
+        evidence_current,
+        ..status(state, reason)
     };
     let since = kept.unwrap_or(now_ms);
     let due_since = Some(since);
-    if let Some(failure) = s.last_failure.get(producer)
-        && failure.basis == head.native
-    {
+    if let Some(failure) = s.last_failure.get(producer).filter(|_| failed) {
         return AutoRunStatus {
             due_since,
             ..status(
@@ -875,6 +1045,11 @@ const CONTENTION: [&str; 2] = ["storage_busy", "rebuild_in_progress"];
 /// Whether `code` (an `errorCode` or a launch error's message) is storage contention.
 pub(crate) fn is_contention(code: &str) -> bool {
     CONTENTION.contains(&code.split(':').next().unwrap_or_default())
+}
+
+/// Whether an operating-system error, which may pass, caused `error`.
+fn is_io(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<std::io::Error>())
 }
 
 /// SD6: whether a terminal run that ended `outcome` / `error_code` backs off the next attempt.
@@ -972,11 +1147,16 @@ pub(crate) fn seed_from(runs: &[RunRecord]) -> BTreeMap<String, Seed> {
 pub(crate) struct StoreSources {
     store: Store,
     stub: Option<Stub>,
+    driver: DriverCheck,
 }
 
 impl StoreSources {
     pub(crate) fn new(store: Store, stub: Option<Stub>) -> Self {
-        Self { store, stub }
+        Self {
+            store,
+            stub,
+            driver: DriverCheck::default(),
+        }
     }
 
     fn target(&self, producer: &str) -> Option<Target> {
@@ -995,6 +1175,10 @@ impl AutoRunSources for StoreSources {
             .filter_map(|name| Some((*name, self.target(name)?.languages())))
             .collect();
         let mut head = self.store.auto_run_due(&named)?;
+        head.full_runs.retain(|producer, _| {
+            self.target(producer)
+                .is_some_and(super::resident::adds_evidence)
+        });
         // The base run's end, from the record the #632 hold keeps; unreadable is unknown.
         if !head.deltas.is_empty() {
             let (roots, identity) = self.store.state_topology();
@@ -1043,6 +1227,54 @@ impl AutoRunSources for StoreSources {
             Ok(Some(Ok(runs))) => seed_from(&runs),
             _ => BTreeMap::new(),
         }
+    }
+
+    /// The record's origin, trust profile and settings are written when the run is created and
+    /// never change, and the #632 hold keeps the record. The trust profile is compared because
+    /// the approval is written after the import publishes: a crash in between leaves an older
+    /// one. A record that is missing or malformed, or settings that cannot be derived, are
+    /// `false`; an I/O error may pass, so its answer is `None`.
+    fn repeats_manual_run(
+        &self,
+        producer: &str,
+        run_id: &str,
+        trust: TrustProfile,
+        pin: IndexPin,
+    ) -> Result<Option<bool>> {
+        let (roots, identity) = self.store.state_topology();
+        let record = StateDir::existing(roots, identity).and_then(|state| match state {
+            Some(state) => state.read_run_record(run_id),
+            None => Ok(None),
+        });
+        let record = match record {
+            Err(error) if is_io(&error) => return Ok(None),
+            record => record.ok().flatten(),
+        };
+        let Some(used) = record
+            .filter(|record| record.origin == RunOrigin::Manual && record.trust_profile == trust)
+            .and_then(|record| record.settings_sha256)
+        else {
+            return Ok(Some(false));
+        };
+        let Some(row) = self
+            .target(producer)
+            .and_then(|target| super::profiles::row(target, trust).ok())
+        else {
+            return Ok(Some(false));
+        };
+        match super::plan::derived_settings_sha256(&self.store, pin, row) {
+            Ok(derived) => Ok(Some(derived == used)),
+            Err(error) if is_contention(&error.to_string()) => Err(error),
+            Err(_) => Ok(Some(false)),
+        }
+    }
+
+    fn resident_driver(&self, producer: &str) -> bool {
+        self.target(producer).is_some_and(|target| {
+            super::resident_use::native_row(target)
+                .zip(target.pin())
+                .is_some_and(|(driver, pin)| self.driver.qualified(driver, &pin))
+        })
     }
 }
 
@@ -1139,7 +1371,7 @@ impl AutoRunOwner {
                     (AutoState::Scheduled | AutoState::Running, _) => {
                         labels.catching_up.insert((*language).to_owned());
                     }
-                    (AutoState::Failed, Some(reason)) => {
+                    (AutoState::Failed, Some(reason)) if !status.evidence_current => {
                         labels.failed.insert((*language).to_owned(), reason.clone());
                     }
                     _ => {}
@@ -1260,10 +1492,17 @@ fn publish(deps: &Deps, s: &mut OwnerState, decision: &Decision) {
     }
 }
 
-/// One status's producer (none for the fallback), state, reason and last run.
-type Episode<'a> = (Option<&'a str>, AutoState, Option<&'a str>, Option<&'a str>);
+/// One status's producer (none for the fallback), state, reason, last run and whether the
+/// evidence is current without the run, which decides a failure's label.
+type Episode<'a> = (
+    Option<&'a str>,
+    AutoState,
+    Option<&'a str>,
+    Option<&'a str>,
+    bool,
+);
 
-/// Each status's state, reason and last run: what changes a published episode (#1456).
+/// Each status's state, reason, last run and label: what changes a published episode (#1456).
 fn episodes<'a>(
     statuses: &'a BTreeMap<String, AutoRunStatus>,
     fallback: &'a AutoRunStatus,
@@ -1278,6 +1517,7 @@ fn episodes<'a>(
                 status.state,
                 status.reason.as_deref(),
                 status.last_run_id.as_deref(),
+                status.evidence_current,
             )
         })
         .collect()
@@ -1326,10 +1566,19 @@ pub(crate) fn run_loop(deps: Deps) {
             seen,
         };
         let taken = cell.take().is_some_and(|done| s.apply(done, seen, now));
+        // A manual run writes its approval after its import publishes and before it frees the
+        // slot, whose end is signalled: read the approval again then (#1834).
+        let manual_held = live.slot == Some(RunOrigin::Manual);
+        let manual_ended = std::mem::replace(&mut s.manual_held, manual_held) && !manual_held;
 
-        let armed = s.armed();
-        let pin_changed = armed && matches!(sources.pin(), Ok(pin) if Some(pin) != s.pin);
-        if s.first || taken || pin_changed || now >= backstop_at {
+        let pin = s.armed().then(|| sources.pin());
+        let pin_changed = matches!(&pin, Some(Ok(pin)) if Some(*pin) != s.pin);
+        // An import may have published, such as the one of a run that just ended: the head this
+        // pass knows is no basis for a start. The head is read once the pin is, so that a
+        // changed pin is seen and the approval is read again with it.
+        let pin_failed = matches!(pin, Some(Err(_)));
+        s.head_dirty |= pin_failed;
+        if s.first || taken || manual_ended || pin_changed || now >= backstop_at {
             s.reload(&**sources);
             runtime.retain_resident(s.resident_policy());
             if now >= backstop_at {
@@ -1337,7 +1586,7 @@ pub(crate) fn run_loop(deps: Deps) {
             }
             s.first = false;
         }
-        if s.armed() && (pin_changed || s.head_dirty) {
+        if s.armed() && !pin_failed && (pin_changed || s.head_dirty) {
             match sources.head(
                 &s.queried_producers()
                     .iter()
@@ -1351,6 +1600,11 @@ pub(crate) fn run_loop(deps: Deps) {
                 Err(_) => s.head_dirty = true,
             }
         }
+        // A failed read keeps the last statuses and starts nothing.
+        if s.armed() && !s.head_dirty {
+            s.refresh_follow_ups(&**sources, now_ms);
+        }
+        s.note_reads(!s.armed() || !s.unread(), clock.instant());
 
         let mut decision = decide_gated(&mut s, probes, &live, now, now_ms);
         publish(&deps, &mut s, &decision);
@@ -1360,6 +1614,7 @@ pub(crate) fn run_loop(deps: Deps) {
                 // replaces the first decision.
                 s.reload(&**sources);
                 runtime.retain_resident(s.resident_policy());
+                s.refresh_follow_ups(&**sources, now_ms);
                 let recheck = decide_gated(&mut s, probes, &live, now, now_ms);
                 publish(&deps, &mut s, &recheck);
                 if recheck.action != Action::Start(producer.clone()) {
@@ -1387,9 +1642,10 @@ pub(crate) fn run_loop(deps: Deps) {
             Action::None => {}
         }
 
-        let until = decision
-            .next_deadline
-            .map_or(backstop_at, |at| at.min(backstop_at));
+        let until = [decision.next_deadline, s.retry.map(|(at, _)| at)]
+            .into_iter()
+            .flatten()
+            .fold(backstop_at, Instant::min);
         let timeout = until.saturating_duration_since(clock.instant().max(now));
         if !timeout.is_zero() {
             runtime.wait_state_change(seen, timeout);

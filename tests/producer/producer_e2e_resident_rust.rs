@@ -211,13 +211,12 @@ fn resident_runs(availability: Availability) -> Option<String> {
         Some(reply)
     };
     manual_run(&checkout)?;
-    support::enable_auto(&checkout.root, PRODUCER, "resident = true");
-
     edit(
         &checkout,
         "src/util.rs",
         "pub fn double(value: u32) -> u32 {\n    value * 3\n}\n",
     );
+    support::enable_auto(&checkout.root, PRODUCER, "resident = true");
     let records = ended(&checkout, 1);
     assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
     assert_eq!(records[0]["resident"], "resident: full (first use)");
@@ -263,6 +262,115 @@ fn automatic_runs_use_the_resident_rust_analyzer_driver() {
 #[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
 fn automatic_runs_use_the_resident_rust_analyzer_driver_strict() {
     assert!(resident_runs(Availability::Required).is_some());
+}
+
+/// Waits until the callers of `target` include `count` that only the producer names.
+fn producer_callers(mcp: &mut Mcp, count: u64) {
+    let found = mcp.tool(
+        "trellis_find_symbols",
+        json!({"schemaVersion": 1, "query": "target", "limit": 5}),
+    );
+    let symbol = found["data"]["symbols"][0]["symbolId"].clone();
+    let mut answer = Value::Null;
+    trellis::testing::wait_until(&format!("{count} producer callers"), || {
+        answer = mcp.tool(
+            "trellis_incoming_calls",
+            json!({"schemaVersion": 1, "symbolId": symbol, "limit": 50}),
+        )["data"]
+            .clone();
+        answer["producerCalls"]["total"].as_u64().unwrap_or(0) == count
+    });
+}
+
+/// #1834's table, and a manual run with `--cargo-features`, which no automatic run replaces
+/// without an edit.
+fn calls_written_by_a_macro_return(availability: Availability) -> Option<()> {
+    const LIB: &str = "macro_rules! go {\n    () => {\n        target()\n    };\n}\npub fn target() {}\npub fn caller() {\n    go!();\n}\n";
+    let driver = driver(availability)?;
+    let (name, value) = support::auto_intervals(50, 0, 200);
+    let mut env = real::real_producer_env();
+    env.push((name, value));
+    env.push(support::native_watcher());
+    env.push((
+        "TRELLIS_TEST_RA_DRIVER".to_owned(),
+        driver.display().to_string(),
+    ));
+    let checkout = start_checkout(
+        |root| {
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::create_dir(root.join(".git")).unwrap();
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nextra = []\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("Cargo.lock"),
+                "version = 4\n\n[[package]]\nname = \"macros\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            fs::write(root.join("src/lib.rs"), LIB).unwrap();
+        },
+        &env,
+    );
+    let manual_run = |extra: &[&str]| -> Option<()> {
+        let plan =
+            availability.resolve(PRODUCER, real::plan(&checkout, PRODUCER, "trusted", extra))?;
+        let hash = plan["planSha256"].as_str().unwrap().to_owned();
+        let mut args = vec!["--trust", "trusted", "--plan-sha256", &hash];
+        args.extend_from_slice(extra);
+        let output = real::producer_command(&checkout, "run", PRODUCER, &args)
+            .output()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["outcome"], "imported", "{reply}");
+        Some(())
+    };
+    let mut mcp = Mcp::handshake(Mcp::start_in(
+        &checkout,
+        &[],
+        checkout.temp.path().join("mcp.stderr"),
+    ));
+    manual_run(&[])?;
+    producer_callers(&mut mcp, 0);
+    support::enable_auto(&checkout.root, PRODUCER, "resident = true");
+    let runs = ended(&checkout, 1);
+    assert_eq!(runs[0]["resident"], "resident: full (first use)");
+    producer_callers(&mut mcp, 1);
+    // A second manual run at the same head: the same server's full emission again.
+    manual_run(&[])?;
+    let runs = ended(&checkout, 2);
+    assert_eq!(runs[1]["outcome"], "imported", "{}", runs[1]);
+    producer_callers(&mut mcp, 1);
+    edit(&checkout, "src/lib.rs", &format!("{LIB}// edited\n"));
+    ended(&checkout, 3);
+    producer_callers(&mut mcp, 1);
+    manual_run(&[])?;
+    let runs = ended(&checkout, 4);
+    assert_eq!(runs[3]["outcome"], "imported", "{}", runs[3]);
+    producer_callers(&mut mcp, 1);
+
+    manual_run(&["--cargo-features", "extra"])?;
+    producer_callers(&mut mcp, 0);
+    edit(&checkout, "src/lib.rs", LIB);
+    let head = support::producer_status(&checkout)["head"]["sourceRevision"].clone();
+    let runs = ended(&checkout, 5);
+    assert_eq!(runs.len(), 5, "{runs:?}");
+    assert_eq!(runs[4]["sourceRevision"], head);
+    producer_callers(&mut mcp, 1);
+    println!("E2E-EVIDENCE producer=rust-analyzer macro calls return after a manual run");
+    Some(())
+}
+
+#[test]
+fn calls_written_by_a_macro_return_after_a_manual_run() {
+    calls_written_by_a_macro_return(Availability::SkipIfUnavailable);
+}
+
+#[test]
+#[ignore = "strict real-producer evidence: fails when the producer is unavailable"]
+fn calls_written_by_a_macro_return_after_a_manual_run_strict() {
+    assert!(calls_written_by_a_macro_return(Availability::Required).is_some());
 }
 
 /// A daemon with the resident rust-analyzer driver on the Rust fixture plus a build script
@@ -311,8 +419,8 @@ fn with_build_script(
     .unwrap();
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(reply["outcome"], "imported", "{reply}");
-    support::enable_auto(&checkout.root, PRODUCER, "resident = true");
     edit(&checkout, "src/util.rs", &util(3));
+    support::enable_auto(&checkout.root, PRODUCER, "resident = true");
     let first = ended(&checkout, 1).remove(0);
     assert_eq!(first["outcome"], "imported", "{first}");
     assert_eq!(first["resident"], "resident: full (first use)");

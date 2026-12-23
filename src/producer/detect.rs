@@ -14,6 +14,7 @@ use std::{
     io::Read,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 
 const MAX_PATH_BYTES: usize = 8192;
@@ -953,6 +954,12 @@ impl NativeDriver {
         }
     }
 
+    /// It writes an expansion sidecar beside each artifact (#1690), which its producer's batch
+    /// command never does.
+    pub fn writes_expansions(self) -> bool {
+        self == Self::RustAnalyzer
+    }
+
     /// The key its ready line and replies name the engine version under.
     pub fn engine_key(self) -> &'static str {
         match self {
@@ -1006,12 +1013,20 @@ fn installed_native_driver(driver: NativeDriver) -> Option<PathBuf> {
     Some(exe.parent()?.join(driver.file()))
 }
 
-/// The SHA-256 of a regular file, read without following its contents anywhere else.
-fn file_sha256(path: &Path) -> Option<String> {
+/// `path` opened, if it is a regular file.
+fn open_file(path: &Path) -> Option<File> {
     if !fs::metadata(path).ok()?.is_file() {
         return None;
     }
-    let mut file = File::open(path).ok()?;
+    File::open(path).ok()
+}
+
+/// The SHA-256 of a regular file, read without following its contents anywhere else.
+fn file_sha256(path: &Path) -> Option<String> {
+    open_sha256(&mut open_file(path)?)
+}
+
+pub(super) fn open_sha256(file: &mut File) -> Option<String> {
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 1 << 16];
     loop {
@@ -1024,6 +1039,50 @@ fn file_sha256(path: &Path) -> Option<String> {
     Some(hex::encode(hash.finalize()))
 }
 
+/// What identifies an unchanged file: its device, inode, size, and modification and change times.
+type FileStamp = (u64, u64, u64, (i64, i64), (i64, i64));
+
+/// [`native_resident_driver`]'s answer for a caller that asks often and runs nothing (#1834):
+/// the binary is hashed again only once its file changed.
+#[derive(Default)]
+pub struct DriverCheck(Mutex<Option<(PathBuf, FileStamp, String)>>);
+
+impl DriverCheck {
+    pub fn qualified(&self, driver: NativeDriver, pin: &PinnedProducer) -> bool {
+        qualified_native_driver(driver, pin, |path| self.sha256(path, open_sha256)).is_ok()
+    }
+
+    /// `path`'s SHA-256, from `hash` unless its file is the one hashed last. The stamp is the
+    /// opened file's, read before its bytes: it names what was hashed, and a file changed or
+    /// replaced meanwhile is hashed again at the next call.
+    pub(super) fn sha256(
+        &self,
+        path: &Path,
+        hash: impl FnOnce(&mut File) -> Option<String>,
+    ) -> Option<String> {
+        use std::os::unix::fs::MetadataExt;
+        let mut opened = open_file(path)?;
+        let file = opened.metadata().ok()?;
+        let stamp = (
+            file.dev(),
+            file.ino(),
+            file.len(),
+            (file.mtime(), file.mtime_nsec()),
+            (file.ctime(), file.ctime_nsec()),
+        );
+        let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, seen, sha256)) = &*known
+            && at == path
+            && *seen == stamp
+        {
+            return Some(sha256.clone());
+        }
+        let sha256 = hash(&mut opened)?;
+        *known = Some((path.to_owned(), stamp, sha256.clone()));
+        Some(sha256)
+    }
+}
+
 /// The installed native resident driver and its SHA-256, when the pin's delta mode qualifies it
 /// for this target (#1419 A4, #1508 A4), or the note of why it is not used. In a test-support
 /// daemon, a driver its test variable names stands in qualified. Nothing is executed.
@@ -1031,8 +1090,16 @@ pub fn native_resident_driver(
     driver: NativeDriver,
     pin: &PinnedProducer,
 ) -> std::result::Result<(PathBuf, String), &'static str> {
+    qualified_native_driver(driver, pin, file_sha256)
+}
+
+fn qualified_native_driver(
+    driver: NativeDriver,
+    pin: &PinnedProducer,
+    sha256_of: impl FnOnce(&Path) -> Option<String>,
+) -> std::result::Result<(PathBuf, String), &'static str> {
     let path = installed_native_driver(driver).ok_or(NO_DRIVER)?;
-    let sha256 = file_sha256(&path).ok_or(NO_DRIVER)?;
+    let sha256 = sha256_of(&path).ok_or(NO_DRIVER)?;
     let test_driver = driver.test_driver().is_some();
     if !test_driver && !crate::producer_pin::native_driver_qualified(pin, &sha256) {
         return Err(NOT_QUALIFIED);
