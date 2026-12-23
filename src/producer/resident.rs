@@ -70,6 +70,15 @@ pub fn has_delta_row(target: Target) -> bool {
     has_resident_row(target)
 }
 
+/// Whether a resident run of `target` writes evidence its batch command doesn't, so a manual
+/// run's import, which is always the batch command's, is due one resident run (#1834):
+/// rust-analyzer's driver writes the expansion sidecar (#1690). Every other resident row only
+/// writes what its batch command writes, sooner.
+pub fn adds_evidence(target: Target) -> bool {
+    super::resident_use::native_row(target)
+        .is_some_and(super::resident_use::NativeDriver::writes_expansions)
+}
+
 /// What separates a producer's name from a nested Cargo workspace root's session suffix
 /// (#1636). Producer names hold single `-` only.
 const SESSION_SEPARATOR: &str = "--";

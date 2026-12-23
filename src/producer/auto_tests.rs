@@ -74,6 +74,7 @@ fn head(native: &str, revision: u64, names: &[&str]) -> AutoRunHead {
             .map(|name| ((*name).to_owned(), true))
             .collect(),
         deltas: BTreeMap::new(),
+        full_runs: BTreeMap::new(),
     }
 }
 
@@ -258,6 +259,158 @@ fn delta_count_and_unknown_base_age_make_a_full_run_due() {
     let decision = at(&mut s, &live(), base, 10 * 24 * 3600);
     assert_eq!(decision.action, Action::None);
     assert_eq!(decision.next_deadline, None);
+}
+
+// --- an import a manual run made (#1834) ---
+
+/// `producer`'s selected full batch and whether a resident run is due after it.
+fn full_run(producer: &str, follow_up: FollowUp) -> BTreeMap<String, crate::store::SelectedRun> {
+    BTreeMap::from([(
+        producer.to_owned(),
+        crate::store::SelectedRun {
+            run_id: "0".repeat(32),
+            follow_up,
+        },
+    )])
+}
+
+/// `config` with `producer`'s resident server on.
+fn resident_config(producer: &str, quiet: u64, min_interval: u64) -> ConfigState {
+    let ConfigState::Valid(mut tables) = config(&[producer], quiet, min_interval) else {
+        unreachable!()
+    };
+    tables.get_mut(producer).unwrap().resident = true;
+    ConfigState::Valid(tables)
+}
+
+/// ALPHA approved, with a resident server, at a head no edit makes it due at, whose selection a
+/// manual run imported.
+fn after_manual_run(base: Instant) -> OwnerState {
+    let mut s = ready(&[ALPHA], base);
+    s.config = resident_config(ALPHA, 10, 60);
+    let mut head = head("h1", 1, &[]);
+    head.full_runs = full_run(ALPHA, FollowUp::Due);
+    s.set_head(head, base);
+    s
+}
+
+#[test]
+fn a_manual_import_is_due_a_resident_run_under_the_usual_quiet_time_and_gates() {
+    let base = Instant::now();
+    let mut s = after_manual_run(base);
+    let early = at(&mut s, &live(), base, 9);
+    assert_eq!(early.action, Action::None);
+    assert_eq!(early.statuses[ALPHA].state, AutoState::Scheduled);
+    let gated = at_gated(&mut s, &live(), base, 10, &mut |_| Some(Gate::Battery));
+    assert_eq!(gated.action, Action::None);
+    assert_eq!(gated.statuses[ALPHA].state, AutoState::Deferred);
+    let mut s = after_manual_run(base);
+    s.last_start.insert(ALPHA.into(), NOW_MS);
+    assert_eq!(at(&mut s, &live(), base, 59).action, Action::None);
+    assert_eq!(
+        at(&mut s, &live(), base, 60).action,
+        Action::Start(ALPHA.into())
+    );
+}
+
+#[test]
+fn a_manual_import_is_not_due_without_a_resident_server_or_an_approval() {
+    let base = Instant::now();
+    // Resident off, and an import a resident run adds nothing to: an automatic run's, one with
+    // overrides, or another producer's.
+    let mut off = after_manual_run(base);
+    off.config = config(&[ALPHA], 10, 60);
+    let mut other = after_manual_run(base);
+    let mut unchanged = head("h1", 2, &[]);
+    unchanged.full_runs = full_run(ALPHA, FollowUp::No);
+    other.set_head(unchanged, base);
+    for s in [&mut off, &mut other] {
+        let decision = at(s, &live(), base, 3600);
+        assert_eq!(decision.action, Action::None);
+        assert_eq!(decision.statuses[ALPHA].state, AutoState::Idle);
+        assert_eq!(decision.next_deadline, None);
+    }
+    let mut unapproved = after_manual_run(base);
+    unapproved
+        .approvals
+        .insert(ALPHA.into(), ApprovalRead::Absent);
+    let decision = at(&mut unapproved, &live(), base, 3600);
+    assert_eq!(decision.action, Action::None);
+    assert_eq!(decision.statuses[ALPHA].state, AutoState::NeedsApproval);
+}
+
+/// A failed follow-up stays visible as `failed` and never starts again at that head, before or
+/// after a restart; its manual import is current, so the failure is no re-import reason. The
+/// same failure of a run the head needed is one.
+#[test]
+fn a_failed_follow_up_is_shown_and_not_retried_at_its_head() {
+    let base = Instant::now();
+    let failure = Failure {
+        code: "timed_out".into(),
+        basis: "h1".into(),
+    };
+    let mut s = after_manual_run(base);
+    s.last_failure.insert(ALPHA.into(), failure.clone());
+    let mut restarted = OwnerState::seeded(
+        BTreeMap::from([(
+            ALPHA.to_owned(),
+            Seed {
+                run_id: "run".into(),
+                created_at: NOW_MS,
+                failure: Some(failure.clone()),
+            },
+        )]),
+        NOW_MS,
+        Intervals::default(),
+    );
+    let fresh = after_manual_run(base);
+    restarted.config = fresh.config;
+    restarted.approvals = fresh.approvals;
+    restarted.head = fresh.head;
+    for s in [&mut s, &mut restarted] {
+        let decision = at(s, &live(), base, 24 * 3600);
+        assert_eq!(decision.action, Action::None);
+        let status = &decision.statuses[ALPHA];
+        assert_eq!(status.state, AutoState::Failed);
+        assert_eq!(
+            status.reason.as_deref(),
+            Some("automatic re-run failed: timed_out")
+        );
+        assert!(status.evidence_current);
+    }
+    let mut needed = ready(&[ALPHA], base);
+    needed.last_failure.insert(ALPHA.into(), failure);
+    let status = &at(&mut needed, &live(), base, 3600).statuses[ALPHA];
+    assert_eq!(status.state, AutoState::Failed);
+    assert!(!status.evidence_current);
+}
+
+/// Only a failure of a run the evidence needs is a language's re-import reason; a scheduled
+/// follow-up still says catching up.
+#[test]
+fn a_failed_follow_up_labels_no_language() {
+    let label = |state, evidence_current| {
+        let owner = AutoRunOwner::default();
+        let mut status = AutoRunStatus::bare(true, state, Some("why".into()));
+        status.evidence_current = evidence_current;
+        owner
+            .published
+            .lock()
+            .unwrap()
+            .statuses
+            .insert("rust-analyzer".into(), status);
+        (owner.labels(), owner.attention().len())
+    };
+    let (labels, attention) = label(AutoState::Failed, true);
+    assert_eq!(labels, crate::store::AutoRunLabels::default());
+    assert_eq!(attention, 1, "the failure still needs the owner");
+    assert_eq!(label(AutoState::Failed, false).0.failed["rust"], "why");
+    assert!(
+        label(AutoState::Scheduled, true)
+            .0
+            .catching_up
+            .contains("rust")
+    );
 }
 
 #[test]
@@ -1502,6 +1655,7 @@ struct Src {
     pin_revision: u64,
     native: String,
     due: Vec<String>,
+    full_runs: BTreeMap<String, crate::store::SelectedRun>,
     configs: VecDeque<ConfigState>,
     approvals: BTreeMap<String, ApprovalRead>,
     seed: BTreeMap<String, Seed>,
@@ -1519,6 +1673,7 @@ impl FakeSources {
             pin_revision: 1,
             native: "h1".into(),
             due: names.iter().map(|name| (*name).to_owned()).collect(),
+            full_runs: BTreeMap::new(),
             configs: VecDeque::from([enabled]),
             approvals: names
                 .iter()
@@ -1561,6 +1716,7 @@ impl AutoRunSources for FakeSources {
                 .map(|name| ((*name).to_owned(), src.due.iter().any(|due| due == name)))
                 .collect(),
             deltas: BTreeMap::new(),
+            full_runs: src.full_runs.clone(),
         })
     }
 
@@ -2294,4 +2450,60 @@ fn resident_policy_follows_config_and_approval() {
     );
     s.config = ConfigState::Missing;
     assert_eq!(s.resident_policy(), Default::default());
+}
+
+/// One follow-up per manual import (#1834): the automatic import, resident or fallen back to
+/// the batch command, ends it; a later manual import at the same head is due once more.
+#[test]
+fn loop_starts_one_resident_run_per_manual_import() {
+    let rt = FakeRuntime::new();
+    let src = FakeSources::new(&[], resident_config(ALPHA, 10, 60));
+    src.edit(|src| {
+        src.approvals = BTreeMap::from([(ALPHA.to_owned(), valid(ALPHA))]);
+        src.full_runs = full_run(ALPHA, FollowUp::Due);
+    });
+    let harness = Harness::start(&rt, &src, immediate());
+    for launches in 1..=2 {
+        rt.wait_for("the follow-up", |state| state.launches.len() == launches);
+        // Its import publishes a selection of its own before its outcome is stored.
+        src.edit(|src| {
+            src.pin_revision += 1;
+            src.full_runs = full_run(ALPHA, FollowUp::No);
+        });
+        rt.finish(finished(AutoOutcome::Imported));
+        rt.outcome_applied(launches as u64);
+        harness.signal();
+        harness.signal();
+        assert_eq!(rt.launches().len(), launches);
+        assert_eq!(harness.status(ALPHA).state, AutoState::Idle);
+        if launches == 1 {
+            src.edit(|src| {
+                src.pin_revision += 1;
+                src.full_runs = full_run(ALPHA, FollowUp::Due);
+            });
+            harness.signal();
+        }
+    }
+}
+
+/// Without a usable driver a manual import is not due (#1834). The driver raises no signal when
+/// it is installed: the next backstop finds it.
+#[test]
+fn loop_finds_a_driver_installed_later_at_the_backstop() {
+    let rt = FakeRuntime::new();
+    let src = FakeSources::new(&[], resident_config(ALPHA, 10, 60));
+    src.edit(|src| {
+        src.approvals = BTreeMap::from([(ALPHA.to_owned(), valid(ALPHA))]);
+        src.full_runs = full_run(ALPHA, FollowUp::NeedsDriver);
+    });
+    let harness = Harness::start(&rt, &src, immediate());
+    harness.signal();
+    assert_eq!(harness.status(ALPHA).state, AutoState::Idle);
+    assert!(rt.launches().is_empty());
+    src.edit(|src| src.full_runs = full_run(ALPHA, FollowUp::Due));
+    harness.signal();
+    assert!(rt.launches().is_empty(), "no pass reads the head for it");
+    harness.clock.advance(BACKSTOP);
+    harness.signal();
+    rt.wait_for("the follow-up", |state| state.launches.len() == 1);
 }

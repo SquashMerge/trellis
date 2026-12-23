@@ -596,6 +596,7 @@ mod auto_run_admission {
                     .map(|name| ((*name).to_owned(), true))
                     .collect(),
                 deltas: BTreeMap::new(),
+                full_runs: BTreeMap::new(),
             })
         }
 

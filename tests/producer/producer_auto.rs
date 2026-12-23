@@ -928,7 +928,7 @@ fn hooked_git(sockets: &[&'static str]) -> World {
 }
 
 impl Mcp {
-    fn initialized(world: &World) -> Self {
+    pub(crate) fn initialized(world: &World) -> Self {
         Self::handshake(Self::start(world))
     }
 

@@ -9,6 +9,7 @@ use super::settings::{Overrides, Setting};
 use super::state::{RunRecord, StateDir};
 use super::worktree::{self, RetainedInputs};
 use super::{PLAN_CHANGED, PRODUCER_UNAVAILABLE, TrustProfile};
+use crate::model::IndexPin;
 use crate::native_ids::canonical;
 use crate::scip_admission::PinnedProducer;
 use crate::semantic_batch::descriptor::SourceManifestHasher;
@@ -415,6 +416,21 @@ pub(crate) fn settings_sha256(settings: &[Setting]) -> String {
         .map(|setting| json!({"name": setting.name, "value": setting.value}))
         .collect();
     hex::encode(Sha256::digest(canonical(&Value::Array(effective))))
+}
+
+/// [`settings_sha256`] of the settings an automatic run of `row` would use at `pin`: the ones
+/// derived there, with no override (#1834).
+pub(crate) fn derived_settings_sha256(store: &Store, pin: IndexPin, row: Row) -> Result<String> {
+    let languages = row.target.languages();
+    let basis = store.with_native_reader(pin, |reader| read_basis(reader, languages))?;
+    let settings = settings_for(
+        row,
+        &mut profiles::rules(&row),
+        &basis,
+        Path::new(store.workspace_root()),
+        &Overrides::default(),
+    )?;
+    Ok(settings_sha256(&settings))
 }
 
 /// The key of a run's kept build data (#1414), or `None` for a producer that keeps none: the

@@ -108,6 +108,27 @@ pub struct AutoRunHead {
     /// The producers whose selection names a delta, with what decides whether a full
     /// reconciliation run is due (#1416 delta runs).
     pub deltas: BTreeMap<String, DeltaReconcile>,
+    /// The producers whose selection is the full batch of a `producer run`, with that run.
+    pub full_runs: BTreeMap<String, SelectedRun>,
+}
+
+/// The `producer run` that wrote a producer's selected full batch (#1834).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedRun {
+    pub run_id: String,
+    /// The query leaves this `No`; the daemon decides it from the run's record.
+    pub follow_up: FollowUp,
+}
+
+/// Whether a producer's selected full batch is due one resident automatic run (#1834).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FollowUp {
+    /// A resident run would add nothing, or would replace settings an operator chose.
+    #[default]
+    No,
+    /// A resident run would add evidence, but there is no qualified driver to run it.
+    NeedsDriver,
+    Due,
 }
 
 /// A selected delta's base, for periodic full reconciliation (#1416 delta runs): a full run is
@@ -150,6 +171,12 @@ const SELECTED_DELTA: &str = "SELECT s.deltas_on_base,b.descriptor_bytes
     JOIN semantic_raw_batches b ON b.batch_id=s.base_batch_id
     WHERE s.revision_id=?1 AND s.producer_id=?2 AND s.base_batch_id IS NOT NULL";
 
+// The selected full batch's descriptor, which names the run that wrote it (#1834).
+const SELECTED_FULL: &str = "SELECT b.descriptor_bytes
+    FROM semantic_revision_raw_selections s
+    JOIN semantic_raw_batches b ON b.batch_id=s.batch_id
+    WHERE s.revision_id=?1 AND s.producer_id=?2 AND s.base_batch_id IS NULL";
+
 // A re-import row of this producer, or a producer-less legacy row (#632), for one language.
 // Any producer's import of the language clears a legacy row, so it is due for each of them.
 const REIMPORT_FOR: &str = "SELECT EXISTS(SELECT 1 FROM semantic_reimport
@@ -178,6 +205,18 @@ const INPUTS_DIFFER: &str =
     "SELECT h.config_hash<>c.config_hash OR h.dependency_hash<>c.dependency_hash
     FROM native_revisions h JOIN native_revisions c ON c.id=?2 WHERE h.id=?1";
 
+/// The ID of the `producer run` that wrote the batch of `descriptor`; `None` for a pickup or an
+/// external import.
+fn trellis_run(descriptor: &[u8]) -> Option<String> {
+    crate::batch_descriptor::Descriptor::parse(descriptor)
+        .ok()?
+        .generation
+        .filter(|generation| {
+            generation.origin == crate::semantic_batch::origin::GenerationOrigin::TrellisRun
+        })
+        .map(|generation| generation.generation_id)
+}
+
 impl Store {
     /// Which of `producers` (ID and languages) are due an automatic re-run at the head, read
     /// in one snapshot. Everything is keyed by the producer asked about (#660 AC5): it is due
@@ -185,7 +224,8 @@ impl Store {
     /// or when its own selected batch was captured at another native revision and one of its
     /// languages has different documents, or the config and dependency inputs that freshness
     /// compares differ (#1327). Another producer's row or batch never makes it due. No
-    /// selection and no row is not due.
+    /// selection and no row is not due. The run that wrote a selected full batch is reported
+    /// apart, in `full_runs`: whether it leaves the producer due depends on its record (#1834).
     pub fn auto_run_due(&self, producers: &[(&str, &[&str])]) -> Result<AutoRunHead> {
         self.with_evidence(|db| {
             let pin = self.read_revision(db, None)?.pin;
@@ -197,6 +237,7 @@ impl Store {
             )?;
             let mut due = BTreeMap::new();
             let mut deltas = BTreeMap::new();
+            let mut full_runs = BTreeMap::new();
             for (producer, languages) in producers {
                 let delta: Option<(i64, Vec<u8>)> = db
                     .prepare_cached(SELECTED_DELTA)?
@@ -213,6 +254,19 @@ impl Store {
                             deltas_on_base,
                             base_run,
                             base_finished_at_ms: None,
+                        },
+                    );
+                }
+                let full: Option<Vec<u8>> = db
+                    .prepare_cached(SELECTED_FULL)?
+                    .query_row(params![key, producer], |row| row.get(0))
+                    .optional()?;
+                if let Some(run_id) = full.and_then(|descriptor| trellis_run(&descriptor)) {
+                    full_runs.insert(
+                        (*producer).to_string(),
+                        SelectedRun {
+                            run_id,
+                            follow_up: FollowUp::No,
                         },
                     );
                 }
@@ -254,6 +308,7 @@ impl Store {
                 native_revision_id,
                 due,
                 deltas,
+                full_runs,
             })
         })
     }

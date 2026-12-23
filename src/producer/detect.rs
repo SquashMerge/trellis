@@ -953,6 +953,12 @@ impl NativeDriver {
         }
     }
 
+    /// It writes an expansion sidecar beside each artifact (#1690), which its producer's batch
+    /// command never does.
+    pub fn writes_expansions(self) -> bool {
+        self == Self::RustAnalyzer
+    }
+
     /// The key its ready line and replies name the engine version under.
     pub fn engine_key(self) -> &'static str {
         match self {

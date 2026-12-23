@@ -16,7 +16,7 @@ use super::resident::{ResidentPolicy, Retained};
 use super::run::{AutoCancel, SupersedeToken, test_hook};
 use super::state::{RunOrigin, RunRecord, StateDir, now_millis};
 use crate::model::IndexPin;
-use crate::store::{AutoRunHead, Store};
+use crate::store::{AutoRunHead, FollowUp, Store};
 use anyhow::Result;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -227,6 +227,10 @@ pub(crate) struct AutoRunStatus {
     pub due_since: Option<u64>,
     pub next_earliest_start: Option<u64>,
     pub last_run_id: Option<String>,
+    /// P is due only because a resident run would add to a manual import (#1834). That import
+    /// is current, so a failure here is no reason to re-import: it labels no evidence. Not in
+    /// the status reply.
+    pub evidence_current: bool,
 }
 
 impl AutoRunStatus {
@@ -238,6 +242,7 @@ impl AutoRunStatus {
             due_since: None,
             next_earliest_start: None,
             last_run_id: None,
+            evidence_current: false,
         }
     }
 }
@@ -282,6 +287,9 @@ struct Head {
     due: BTreeMap<String, bool>,
     /// Producers whose selection names a delta, for full reconciliation (#1416).
     deltas: BTreeMap<String, crate::store::DeltaReconcile>,
+    /// Producers whose selection a manual run imported and a resident run would add to, now or
+    /// once its driver is there (#1834).
+    follow_ups: BTreeMap<String, FollowUp>,
 }
 
 impl Head {
@@ -461,6 +469,15 @@ impl OwnerState {
         }
     }
 
+    /// A producer is due a resident run as soon as its driver is there (#1834).
+    fn awaits_driver(&self) -> bool {
+        self.head.as_ref().is_some_and(|head| {
+            head.follow_ups
+                .values()
+                .any(|follow_up| *follow_up == FollowUp::NeedsDriver)
+        })
+    }
+
     /// An index read is warranted: some producer is enabled, or a run is active.
     fn armed(&self) -> bool {
         self.active.is_some() || !self.enabled_set().is_empty()
@@ -497,6 +514,11 @@ impl OwnerState {
             seen_at,
             due: head.due,
             deltas: head.deltas,
+            follow_ups: head
+                .full_runs
+                .into_iter()
+                .map(|(producer, run)| (producer, run.follow_up))
+                .collect(),
         });
     }
 
@@ -808,8 +830,21 @@ fn evaluate(
     if !live.phase_ready {
         return status(AutoState::Idle, Some("runtime not ready".to_owned()));
     }
-    let Some(head) = s.head.as_ref().filter(|head| head.due(producer, now_ms)) else {
+    let Some(head) = &s.head else {
         return status(AutoState::Idle, None);
+    };
+    // A manual run never uses the resident server, so its import may be due one resident run
+    // (#1834). That run's own import ends this, whether the server or the batch command made
+    // it; its failure holds at this head as any other does.
+    let evidence_current = !head.due(producer, now_ms);
+    if evidence_current
+        && !(config.resident && head.follow_ups.get(producer) == Some(&FollowUp::Due))
+    {
+        return status(AutoState::Idle, None);
+    }
+    let status = |state, reason| AutoRunStatus {
+        evidence_current,
+        ..status(state, reason)
     };
     let since = kept.unwrap_or(now_ms);
     let due_since = Some(since);
@@ -979,6 +1014,51 @@ impl StoreSources {
         Self { store, stub }
     }
 
+    /// Whether one resident automatic run is due after the import of `run_id`, `producer`'s
+    /// selection at `pin` (#1834): the producer's resident row writes more than its batch
+    /// command, the run was manual, and it used the settings an automatic run would, so its
+    /// overrides are never replaced without an edit. The driver check is the one the run itself
+    /// makes. The record's origin and settings are written when the run is created and never
+    /// change, and the #632 hold keeps the record. A record that is missing or unreadable, or
+    /// settings that cannot be derived, never make a run due; storage contention is an error, so
+    /// the next wake reads again.
+    fn follow_up(&self, producer: &str, run_id: &str, pin: IndexPin) -> Result<FollowUp> {
+        let Some(target) = self
+            .target(producer)
+            .filter(|target| super::resident::adds_evidence(*target))
+        else {
+            return Ok(FollowUp::No);
+        };
+        let (roots, identity) = self.store.state_topology();
+        let Ok(Some(state)) = StateDir::existing(roots, identity) else {
+            return Ok(FollowUp::No);
+        };
+        let Ok(Some(record)) = state.read_run_record(run_id) else {
+            return Ok(FollowUp::No);
+        };
+        let Some(used) = record
+            .settings_sha256
+            .filter(|_| record.origin == RunOrigin::Manual)
+        else {
+            return Ok(FollowUp::No);
+        };
+        let (Ok(row), Some(producer_pin)) = (
+            super::profiles::row(target, record.trust_profile),
+            target.pin(),
+        ) else {
+            return Ok(FollowUp::No);
+        };
+        match super::plan::derived_settings_sha256(&self.store, pin, row) {
+            Ok(derived) if derived == used => {}
+            Err(error) if is_contention(&error.to_string()) => return Err(error),
+            _ => return Ok(FollowUp::No),
+        }
+        Ok(match super::resident_use::driver(&row, &producer_pin) {
+            Ok(_) => FollowUp::Due,
+            Err(_) => FollowUp::NeedsDriver,
+        })
+    }
+
     fn target(&self, producer: &str) -> Option<Target> {
         Target::parse(producer, self.stub.is_some())
     }
@@ -995,6 +1075,10 @@ impl AutoRunSources for StoreSources {
             .filter_map(|name| Some((*name, self.target(name)?.languages())))
             .collect();
         let mut head = self.store.auto_run_due(&named)?;
+        let pin = head.pin;
+        for (producer, run) in &mut head.full_runs {
+            run.follow_up = self.follow_up(producer, &run.run_id, pin)?;
+        }
         // The base run's end, from the record the #632 hold keeps; unreadable is unknown.
         if !head.deltas.is_empty() {
             let (roots, identity) = self.store.state_topology();
@@ -1139,7 +1223,7 @@ impl AutoRunOwner {
                     (AutoState::Scheduled | AutoState::Running, _) => {
                         labels.catching_up.insert((*language).to_owned());
                     }
-                    (AutoState::Failed, Some(reason)) => {
+                    (AutoState::Failed, Some(reason)) if !status.evidence_current => {
                         labels.failed.insert((*language).to_owned(), reason.clone());
                     }
                     _ => {}
@@ -1260,10 +1344,17 @@ fn publish(deps: &Deps, s: &mut OwnerState, decision: &Decision) {
     }
 }
 
-/// One status's producer (none for the fallback), state, reason and last run.
-type Episode<'a> = (Option<&'a str>, AutoState, Option<&'a str>, Option<&'a str>);
+/// One status's producer (none for the fallback), state, reason, last run and whether the
+/// evidence is current without the run, which decides a failure's label.
+type Episode<'a> = (
+    Option<&'a str>,
+    AutoState,
+    Option<&'a str>,
+    Option<&'a str>,
+    bool,
+);
 
-/// Each status's state, reason and last run: what changes a published episode (#1456).
+/// Each status's state, reason, last run and label: what changes a published episode (#1456).
 fn episodes<'a>(
     statuses: &'a BTreeMap<String, AutoRunStatus>,
     fallback: &'a AutoRunStatus,
@@ -1278,6 +1369,7 @@ fn episodes<'a>(
                 status.state,
                 status.reason.as_deref(),
                 status.last_run_id.as_deref(),
+                status.evidence_current,
             )
         })
         .collect()
@@ -1333,6 +1425,8 @@ pub(crate) fn run_loop(deps: Deps) {
             s.reload(&**sources);
             runtime.retain_resident(s.resident_policy());
             if now >= backstop_at {
+                // An installed driver raises no signal (#1834): look for it again.
+                s.head_dirty |= s.awaits_driver();
                 backstop_at = now + intervals.backstop;
             }
             s.first = false;

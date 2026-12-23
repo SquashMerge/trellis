@@ -58,7 +58,9 @@ pub use semantic_display::{
 pub use semantic_display::{
     set_architecture_semantic_lookups_for_tests, set_architecture_semantic_metadata_for_tests,
 };
-pub use semantic_retention::{AutoRunHead, DeltaReconcile, RECONCILE_BASE_AGE, RECONCILE_DELTAS};
+pub use semantic_retention::{
+    AutoRunHead, DeltaReconcile, FollowUp, RECONCILE_BASE_AGE, RECONCILE_DELTAS, SelectedRun,
+};
 pub(crate) mod symbol_trigrams;
 pub mod topology;
 pub(crate) mod unmeasured;

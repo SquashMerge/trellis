@@ -138,9 +138,9 @@ impl Driver {
         }
     }
 
-    /// rust-analyzer's driver writes an expansion sidecar beside each artifact (#1690).
+    /// Whether the driver writes an expansion sidecar beside each artifact (#1690).
     pub fn writes_expansions(&self) -> bool {
-        self.native() == Some(NativeDriver::RustAnalyzer)
+        self.native().is_some_and(NativeDriver::writes_expansions)
     }
 
     /// The native driver's kind.
