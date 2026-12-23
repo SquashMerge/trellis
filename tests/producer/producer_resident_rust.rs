@@ -9,11 +9,12 @@ use serde_json::{Value, json};
 use std::fs;
 
 use crate::producer_auto::{
-    Mcp, approve, auto_records, auto_state, declaration_semantic_status, records, wait_auto,
+    Mcp, approve, approve_variant, auto_records, auto_state, declaration_semantic_status,
+    pending_status, records, wait_auto,
 };
 use crate::producer_resident_delta::{
     FAST, PRESLOT, USE, USED, base_runtime, delta_artifact, edit, ended, head_selection, mode,
-    rearm, requests, resident,
+    rearm, recorded_fallback, requests, resident,
 };
 use crate::producer_run::{STUB, World, reply};
 use crate::support::{self, state_dir};
@@ -26,7 +27,7 @@ fn world(hooks: &[&'static str], extra: &[(&str, &str)]) -> World {
 
 /// A daemon whose stub speaks the native driver protocol `kind` names
 /// (`TRELLIS_TEST_RESIDENT_DRIVER`), with the stub binary as the driver `variable` names, unless
-/// `extra` names another.
+/// `extra` names another. It is a Git checkout, so the MCP server serves it.
 pub(crate) fn native_world(
     kind: &str,
     variable: &str,
@@ -52,7 +53,7 @@ pub(crate) fn native_world(
         env.push((variable, driver.as_str()));
     }
     env.extend_from_slice(extra);
-    World::with_env(&hooks, &env)
+    World::with_git(&hooks, &env)
 }
 
 /// A delta artifact for the published head that re-emits `paths`.
@@ -175,6 +176,7 @@ fn an_echoed_text_that_is_not_the_captured_revisions_fails_the_use() {
         records[1]["resident"],
         "resident: failed (analysed text differs from the captured revision)"
     );
+    assert_eq!(recorded_fallback(&world), "useFailed");
     let mut status = Value::Null;
     trellis::testing::wait_until("the server failed", || {
         status = resident(&world);
@@ -661,12 +663,11 @@ fn build_scripts_that_recorded_their_output_are_not_named() {
 
 #[test]
 fn without_a_qualified_driver_rust_analyzer_keeps_its_batch_command() {
+    let install = tempfile::tempdir().unwrap();
+    let driver = install.path().join("trellis-rust-analyzer-driver");
     let world = world(
-        &[],
-        &[(
-            "TRELLIS_TEST_RA_DRIVER",
-            "/nonexistent/trellis-rust-analyzer-driver",
-        )],
+        &[USE],
+        &[("TRELLIS_TEST_RA_DRIVER", driver.to_str().unwrap())],
     );
     approve(&world, &[]);
     world.emitting_variant(1);
@@ -680,6 +681,103 @@ fn without_a_qualified_driver_rust_analyzer_keeps_its_batch_command() {
     assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
     assert_eq!(records[0]["resident"], "resident: no driver");
     assert!(requests(&world).is_empty());
+    let mut mcp = Mcp::initialized(&world);
+    assert_eq!(
+        settled_status(&mut mcp, "first"),
+        fallback_status("has no usable driver")
+    );
+    assert_eq!(recorded_fallback(&world), "noDriver");
+
+    // Once a run uses the server, there is nothing to report (#1840).
+    fs::copy(support::stub_path(), &driver).unwrap();
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function second() { g(); }\n",
+    );
+    world.wait_hook(USE);
+    let full = world.artifact(|_| {});
+    mode(&world, None, json!({"full": {"emit": full}}));
+    world.release_hook(USE);
+    let records = ended(&world, 2);
+    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    assert_eq!(records[1]["resident"], "resident: full (first use)");
+    assert_eq!(settled_status(&mut mcp, "second"), json!([]));
+    assert_eq!(recorded_fallback(&world), Value::Null);
+
+    // Nor with `resident = false`: a batch run is what was asked for.
+    support::enable_auto(&world.checkout.root, STUB, "resident = false");
+    world.emitting_variant(2);
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function third() { g(); }\n",
+    );
+    let records = ended(&world, 3);
+    assert_eq!(records[2]["outcome"], "imported", "{}", records[2]);
+    assert_eq!(settled_status(&mut mcp, "third"), json!([]));
+}
+
+/// `semanticStatus` of a declaration answer about `query`, once no semantic work is pending.
+fn settled_status(mcp: &mut Mcp, query: &str) -> Value {
+    let mut status = Value::Null;
+    trellis::testing::wait_until("semantic catch-up published", || {
+        status = declaration_semantic_status(mcp, query);
+        !status
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["state"] == "catchingUp" || item["state"] == "needsReimport")
+    });
+    status
+}
+
+fn fallback_status(cause: &str) -> Value {
+    pending_status(
+        "residentFallback",
+        &format!(
+            "calls and references written by macros may be missing: rust-analyzer's resident server {cause}"
+        ),
+    )
+}
+
+/// #1840: the run that follows a manual import (#1834) has its server stopped at the memory
+/// bound that import approved. The run names the bound and the option that raises it, publishes
+/// its batch command's output, and the answers say what that output lacks. It is not started
+/// again for the same import, before or after a restart.
+#[test]
+fn a_follow_up_whose_server_passes_its_memory_bound_says_so_and_is_not_repeated() {
+    let world = world(&[], &[]);
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    approve_variant(&world, &[], 0, &["--memory-mib", "256"]);
+    let mut mcp = Mcp::initialized(&world);
+    assert_eq!(settled_status(&mut mcp, "first"), json!([]));
+    let hung = world.stub_dir.path().join("hung");
+    mode(
+        &world,
+        Some(world.artifact(|_| {})),
+        json!({"alloc": 400, "hang": hung}),
+    );
+    opt_in(&world);
+    let runs = ended(&world, 1);
+    assert_eq!(runs[0]["outcome"], "imported", "{}", runs[0]);
+    assert_eq!(
+        runs[0]["resident"],
+        "resident: failed (limit_exceeded: producer memory over 256 MiB; raise it with --memory-mib on a manual run)"
+    );
+    idle_after(&world, &runs[0]);
+    assert_eq!(recorded_fallback(&world), "memoryLimit");
+    assert_eq!(
+        settled_status(&mut mcp, "first"),
+        fallback_status("stopped (memory limit)")
+    );
+    drop(mcp);
+    restart(&world);
+    only_the_edits_run_follows(&world, 2);
 }
 
 /// The sidecar each selected capture of the stub stores (#1690 B3): its SHA-256 and length,

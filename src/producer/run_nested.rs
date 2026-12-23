@@ -742,7 +742,13 @@ impl Run<'_> {
         let mut lease = match owner.acquire_server(request, &self.active.cancel) {
             Ok(lease) => lease,
             Err(Refusal::Cancelled) => anyhow::bail!("cancelled"),
-            Err(_) => return Ok(true),
+            Err(refusal) => {
+                // The usual path would only see the back-off of a server stopped at its bound.
+                if refusal.fallback() == ResidentFallback::MemoryLimit {
+                    self.probe_failure = Some((refusal.code(), refusal.fallback()));
+                }
+                return Ok(true);
+            }
         };
         let store = self.ctx.store;
         let (roots, identity) = store.state_topology();
@@ -826,7 +832,9 @@ impl Run<'_> {
                 Ok(true)
             }
             Err(error) => {
-                lease.fail(&resident_failed(&error));
+                let failure = use_failed(lease.breach(), &error);
+                lease.fail(&failure.0);
+                self.probe_failure = Some(failure);
                 Ok(true)
             }
         }
@@ -979,7 +987,8 @@ impl Run<'_> {
                     lease.discard(&format!("stopped: run failed ({class})"));
                     return Err(error);
                 }
-                lease.fail(&resident_failed(&error));
+                let (note, _) = use_failed(lease.breach(), &error);
+                lease.fail(&note);
                 Err(error)
             }
         }

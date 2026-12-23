@@ -279,6 +279,7 @@ fn base(ours: &Ours) -> SelectedBase {
         runtime: ours.runtime.clone(),
         observed: Vec::new(),
         asserted: Vec::new(),
+        resident_fallback: None,
     });
     SelectedBase {
         descriptor_sha256: "b".repeat(64),

@@ -589,24 +589,31 @@ fn scope_incomplete(scope: &[[u64; 5]; 5]) -> Vec<&'static str> {
 }
 
 /// `semanticStatus` (#660): each of the answer's languages whose evidence is still catching
-/// up or needs re-import, in #22 order, from the same committed per-language state describe
-/// reports. `[]` when none is pending.
+/// up or needs re-import, from the same committed per-language state describe reports, else
+/// whose selected batch fell back from the resident rust-analyzer server (#1840), in #22 order.
+/// `[]` when there is none.
 fn semantic_status<'a>(tiers: &Tiers, languages: impl IntoIterator<Item = &'a str>) -> Value {
     use crate::model::SemanticStatus;
     let languages: std::collections::BTreeSet<&str> = languages.into_iter().collect();
+    let state = |tier: &crate::store::LanguageTier| {
+        let pending = tier.pending.as_ref().and_then(|pending| {
+            let state = match pending.status {
+                SemanticStatus::NeedsReimport => "needsReimport",
+                SemanticStatus::CatchingUp => "catchingUp",
+                SemanticStatus::OlderBasis => return None,
+            };
+            Some((state, pending.reason.clone()))
+        });
+        pending.or_else(|| Some(("residentFallback", tier.resident_fallback?.reason())))
+    };
     Value::Array(
         LANGUAGES
             .into_iter()
             .zip(tiers)
             .filter(|(language, _)| languages.contains(language))
             .filter_map(|(language, tier)| {
-                let pending = tier.pending.as_ref()?;
-                let state = match pending.status {
-                    SemanticStatus::NeedsReimport => "needsReimport",
-                    SemanticStatus::CatchingUp => "catchingUp",
-                    SemanticStatus::OlderBasis => return None,
-                };
-                Some(json!({"language":language,"state":state,"reason":pending.reason}))
+                let (state, reason) = state(tier)?;
+                Some(json!({"language":language,"state":state,"reason":reason}))
             })
             .collect(),
     )
