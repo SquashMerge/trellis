@@ -217,13 +217,13 @@ pub fn entry() -> Value {
     let reference_tag = json!({"required":["type"],"properties":{"type":{"const":"references"}}});
     // #1690: a section's producer calls are the call lists' rows, which the amendment
     // specifies; like its native call rows, they stay open here, within the entry's budget.
-    let producer_tag = json!({"required":["type"],"properties":{
-        "type":{"enum":["producerCalls","references"]}}});
+    let no_producer = json!({"properties":{
+        "type":{"not":{"enum":["producerCalls","references"]}}}});
     let calls = json!({"properties":{"aspect":{"enum":["callers","callees"]}}});
     let call_meta = json!({"if":calls,"then":{"required":["meta"],
         "properties":{"meta":{"required":["referenceCoverage","referenceProvenance"]}}}});
     let http_callers = json!({"properties":{
-        "rows":{"not":{"contains":producer_tag}},
+        "rows":{"items":no_producer},
         "meta":{"properties":{"referenceCoverage":false,"referenceProvenance":false}}}});
     let mut data = object(
         json!({"resolved":{"type":["object","null"],"required":["kind"],"properties":{"kind":{"$ref":"#/$defs/Kind"}}},
@@ -231,12 +231,15 @@ pub fn entry() -> Value {
             "sections":{"type":"array","items":{"type":"object",
                 "properties":{
                     "rows":{"type":"array","items":{"type":"object","if":reference_tag,
-                        "then":object(json!({"type":{},"row":{"$ref":"#/$defs/ReferenceItem"}}), &["type","row"])}},
+                        "then":{"additionalProperties":false,"required":["row"],
+                            "properties":{"type":{},"row":{"$ref":"#/$defs/ReferenceItem"}}}}},
                     "meta":{"type":"object","properties":{
                         "referenceCoverage":{"$ref":"#/$defs/ReferenceCoverage"},
                         "referenceProvenance":{"type":"array","items":{"$ref":"#/$defs/ReferenceProof"}}}}
                 },
-                 "if":calls,"else":{"properties":{"meta":{"properties":{"referenceCoverage":false}}}}}},
+                 "if":calls,"else":{"properties":{"meta":{"properties":{"referenceCoverage":false}}}}},
+                // #1672 requires the full schema to describe this rule.
+                "description":"A compact row, and its document and identity, leave out a field equal to its value in the section's meta.defaults."},
             "omitted":{"type":"array","items":{"type":"object"}},"page":page}),
         &["resolved", "candidates", "sections", "omitted", "page"],
     );
@@ -292,12 +295,8 @@ pub fn entry() -> Value {
     };
     error["acceptedKinds"] = json!({"const":KINDS});
     error["attemptedKind"] = json!({"$ref":"#/$defs/Kind"});
-    // A workspace candidate comes alone and unlabelled.
-    let mut candidates =
+    error["candidates"] =
         crate::mcp::lookup_candidates::schema(&["symbol", "file", "layer", "rule", "workspace"]);
-    candidates["if"] = json!({"contains":{"properties":{"kind":{"const":"workspace"}}}});
-    candidates["then"] = json!({"maxItems":1,"items":{"properties":{"label":false}}});
-    error["candidates"] = candidates;
     error["alternative"] = selector(&["directory", "rule"]);
     // Only an explicit workspace's no-head failure adds describe-shaped progress.
     // Architecture building retains its distinct phase/count progress and retry fields.
