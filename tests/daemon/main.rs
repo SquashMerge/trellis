@@ -43,4 +43,5 @@ mod pre_startup_read;
 mod requests;
 mod rules_diff_workspace;
 mod telemetry;
+mod text_results;
 mod watch;

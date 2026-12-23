@@ -198,6 +198,28 @@ Claude Code versions with MCP skills support also get four Trellis skills from t
 }
 ```
 
+**Antigravity (`agy`).** Google's Antigravity shows the model only a tool result's text, so add `--text-results`: without it the agent sees a one-line summary and none of Trellis's data. Put this in `.agents/mcp_config.json` at the root of your repository, or in `~/.gemini/config/mcp_config.json` for every project:
+
+```json
+{
+  "mcpServers": {
+    "trellis": {
+      "command": "/absolute/path/to/trellis",
+      "args": ["mcp", "--workspace", "/absolute/path/to/repo", "--text-results"]
+    }
+  }
+}
+```
+
+With `--text-results`, each result's text is the whole answer as JSON, `structuredContent` is left out and tools advertise no output schemas. The answers hold the same data. Use it for any other client that forwards only the text, and leave it out for the clients above. It works with `--tools explore` and `--tools all`, but not with `--full-output-schemas`.
+
+Limits seen with `agy` 1.6.1:
+
+- **Long answers go to a file.** Antigravity showed the agent a 5 KB answer directly, and saved one of 12 KB to a file for the agent to read. The file holds the whole answer.
+- **One file read stops at 46,080 bytes.** Antigravity tells the agent so, and the agent reads on from there. An answer of 57 KB took two reads, and no rows were lost.
+- **Smaller answers save these extra steps.** Ask for `compact: true` where a tool has it, or use `--tools explore`, which is compact by default.
+- **Timeouts.** Antigravity's documented defaults are 3 minutes for a call and 5 minutes to connect, far longer than Trellis takes to answer.
+
 **In use.** The first call on a new checkout can return `index_not_ready` while it indexes. It's safe to retry after a few seconds. A CLI read (`trellis symbols`, `query`, `references`, `rules check`, `metrics` or `status`) on a new checkout instead starts indexing and waits for it, printing progress to stderr; you never need to run `trellis index` first (owner ruling 2026-11-09, #842). Use Trellis to find symbols, follow calls and references, and check architecture rules. Start with `trellis_workspace_describe` to see what evidence each language has, and open returned paths and lines with your own file reader.
 
 For an excerpt from the indexed snapshot, call `trellis_declaration` with `includeBody:true`.
@@ -302,7 +324,7 @@ trellis producer run --producer rust-analyzer --trust trusted --plan-sha256 "$PL
 - `--trust restricted` is the default and runs none of your repository's code. Java build files, `lsif-java.json`, `pyproject.toml`, `pyrightconfig.json`, `pyrefly.toml`, `.pyrefly.toml` and `mypy.ini` are left out, and Java runs no build. That means calls into third-party dependencies may stay unresolved.
 - `--trust trusted` lets the producer run your repository's build logic, which is not sandboxed. Trusted `pyrefly` runs nothing of yours, but reads the installed packages of the `python3` on your `PATH` (its virtual environment's `site-packages`), so calls into them resolve. Use it only on code you trust. `rust-analyzer` always needs it, because it can't turn off build scripts and proc macros. Trusted `scip-java` runs your Gradle or Maven build in your checkout itself, as running scip-java yourself would: through its `gradlew` or `mvnw` wrapper when that script is executable, else the `gradle` or `mvn` on your `PATH`. It runs the build tool's `clean` first (Gradle `clean`, Maven `clean verify`), so your existing build outputs are removed and rebuilt, and it writes `build/`, `target/` and `.gradle/` there as your build does. If you edit an indexed file while it runs, the run ends `stale_basis` and imports nothing; run it again. If your own Gradle build holds the project's locks, the run fails with `producer_failed: build_tool_busy`. Gradle and Maven keep their downloads in a Trellis-owned cache (`~/Library/Caches/Trellis/producers` on macOS, `~/.cache/trellis/producers` on Linux). Generated sources under `build/` or `target/` are left out of the import, and the run's `buildOutputOmitted` counts them.
 
-Every other run happens in a private copy of the indexed files, and your checkout isn't touched. The defaults are a 30-minute limit and 8 GiB of memory; change them with `--timeout-secs` and `--memory-mib`, on both commands. For scip-typescript, 80% of the memory limit (at least 4 GiB) is Node's heap limit, so raise `--memory-mib` if a run's stderr ends with `JavaScript heap out of memory`.
+Every other run happens in a private copy of the indexed files, and your checkout isn't touched. The defaults are a 30-minute limit and 8 GiB of memory; change them with `--timeout-secs` and `--memory-mib`, on both commands. `rust-analyzer` gets half of your machine's memory instead, from 8 to 16 GiB. For scip-typescript, 80% of the memory limit (at least 4 GiB) is Node's heap limit, so raise `--memory-mib` if a run's stderr ends with `JavaScript heap out of memory`.
 
 If a run fails, `producer run` prints one line saying why, and `.failure` in its output (and in `producer status`'s `lastRun`) has the exit, the peak memory, and the last stderr and stdout lines (`stderrLines`, `stdoutLines`). A build tool such as Maven may report a failure on stdout only. A `node_heap_exhausted` reason means Node ran out of heap: raise `--memory-mib`. `.diagnostics.stderrTail` and `.diagnostics.stdoutTail` have more.
 
@@ -334,13 +356,15 @@ loadGate = true         # don't start while the machine is busy
 
 Only `enabled` is needed; the rest show their defaults. A value out of range isn't clamped: the file is rejected, and `producer status` shows `invalidConfig` with the reason.
 
-**One manual run approves.** The file alone starts nothing. An automatic run needs an approval, and only a manual `producer run` that ends `imported` writes one. It records the trust profile, limits, executable and environment of that run. If you have changed the toolchain since, or the checkout was garbage-collected or replaced, `producer status` shows `needsApproval` with a reason, and you run the producer by hand again.
+**One manual run approves.** The file alone starts nothing. An automatic run needs an approval, and only a manual `producer run` that ends `imported` writes one. It records the trust profile, limits, executable and environment of that run. Automatic runs keep those limits: to change their memory limit, or to get a new default, run the producer by hand again. If you have changed the toolchain since, or the checkout was garbage-collected or replaced, `producer status` shows `needsApproval` with a reason, and you run the producer by hand again.
 
 Trellis starts a run only when the checkout has been quiet for `quietSecs`, no indexing is pending, nothing else is running a producer and at least `minIntervalSecs` have passed since the last automatic start. If you change files while it runs, the run is cancelled and tried again after whichever is later: the next quiet period, or `minIntervalSecs` after the cancelled run started. A manual `producer run` takes priority over an automatic run that hasn't reached its import yet.
 
 **The gates.** Before a start, Trellis skips the run while the machine is on battery or its 1-minute load is at or above its CPU count, and checks again about a minute later. An unknown reading doesn't hold a run back. A gate never stops a run that has begun. Turn one off with `batteryGate = false` or `loadGate = false`.
 
 **What you see.** Each producer in `trellis producer status` has an `autoRun` object with `state` (`off`, `idle`, `scheduled`, `running`, `deferred`, `failed`, `needsApproval` or `invalidConfig`), a `reason` and the times `dueSince` and `nextEarliestStart`. While a run is scheduled or running, evidence that would say **needs re-import** says **catching up** instead. After a failure it keeps **needs re-import** with the reason `automatic re-run failed: <code>`, and Trellis doesn't try again until the checkout changes or `minIntervalSecs` has passed, whichever is later. Storage contention, such as `rebuild_in_progress` while the index is being rebuilt, isn't a failure: the re-run stays `scheduled` and is tried again once the rebuild publishes, or, if the producer had already started, once `minIntervalSecs` has passed too.
+
+**After a manual run.** A manual `producer run` never uses rust-analyzer's resident driver, which finds the calls that macros write. With `resident = true` for `rust-analyzer` and its driver installed (`producer doctor` lists it), Trellis follows each manual run with one automatic run, without an edit, and Rust says **catching up** until it ends. If that run fails, `producer status` shows `failed` with the reason, and the evidence from your manual run stays current. A manual run with other settings, such as `--cargo-features`, isn't followed by one.
 
 **Settings.** An automatic run doesn't use your manual overrides, such as `--cargo-features`. It reads settings from your project's files, as a plain `plan` does. If you rely on an override, automatic runs can differ from yours. See [known limitations](known-limitations.md#automatic-re-runs).
 

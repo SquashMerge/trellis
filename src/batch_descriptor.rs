@@ -249,7 +249,48 @@ pub struct GenerationRuntime {
     pub sha256: String,
 }
 
-/// The closed `generation` object. Every key is required; `trustProfile` may be null.
+/// Why an automatic rust-analyzer run that was to use the resident server published its batch
+/// command's output instead (#1840). The batch command records nothing for macro expansions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ResidentFallback {
+    /// Trellis stopped the server at its memory bound.
+    MemoryLimit,
+    /// The server did not start, or was not ready in time.
+    StartFailed,
+    /// The server started, but the use failed.
+    UseFailed,
+    /// A failed server may not start again yet.
+    Backoff,
+    /// The battery or load gate held the start back.
+    Gated,
+    /// No driver is installed, or the installed one is not qualified.
+    NoDriver,
+    /// Another use held the server, or it was closing.
+    Unavailable,
+}
+
+impl ResidentFallback {
+    /// The `reason` of the `residentFallback` state in `semanticStatus`.
+    pub fn reason(self) -> String {
+        let cause = match self {
+            Self::MemoryLimit => "stopped (memory limit)",
+            Self::StartFailed => "did not start",
+            Self::UseFailed => "failed during the run",
+            Self::Backoff => "was waiting to restart after a failure",
+            Self::Gated => "was held back (battery or load)",
+            Self::NoDriver => "has no usable driver",
+            Self::Unavailable => "was not available",
+        };
+        format!(
+            "calls and references written by macros may be missing: \
+             rust-analyzer's resident server {cause}"
+        )
+    }
+}
+
+/// The closed `generation` object. Every key but `residentFallback` is required; `trustProfile`
+/// may be null.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Generation {
@@ -260,6 +301,20 @@ pub struct Generation {
     pub runtime: Vec<GenerationRuntime>,
     pub observed: Vec<GenerationComponent>,
     pub asserted: Vec<GenerationComponent>,
+    /// Set only on a run that fell back from the resident rust-analyzer server (#1840).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub resident_fallback: Option<ResidentFallback>,
+}
+
+/// The value of an optional key that is present: `null` is refused, not read as absent.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 impl Generation {
@@ -329,6 +384,9 @@ impl Descriptor {
         if generation.origin == GenerationOrigin::OwnerPickup {
             if generation.trust_profile.is_some() {
                 return Err(admission("generation trust profile"));
+            }
+            if generation.resident_fallback.is_some() {
+                return Err(admission("generation resident fallback"));
             }
             return Ok(None);
         }

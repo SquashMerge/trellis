@@ -35,7 +35,8 @@ use trellis::{
 use crate::semantic_batch_support::{DocSpec, edit_descriptor, edit_page, sha256};
 
 const STUB: &str = "trellis-synthetic-scip";
-const SETTINGS: &str = "5e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e77";
+pub(crate) const SETTINGS: &str =
+    "5e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e7715e77";
 
 /// The stub's SCIP for one JavaScript document: each `NAME(...){` (a function or a class
 /// method) defines `pkg NAME.`, and each other `NAME(` uses it. A `// shares NAME` line gives
@@ -220,19 +221,23 @@ impl World {
     /// The stub's artifact over `paths` at their current text. Its project root is left empty,
     /// so equal documents give equal artifact bytes in every run.
     fn artifact(&self, paths: &[String]) -> Vec<u8> {
-        use protobuf::Message;
         let docs: Vec<DocSpec> = paths
             .iter()
             .map(|path| doc_spec(path, &fs::read_to_string(self.root.join(path)).unwrap()))
             .collect();
+        self.artifact_of(&docs)
+    }
+
+    /// The stub's artifact holding exactly `docs`.
+    fn artifact_of(&self, docs: &[DocSpec]) -> Vec<u8> {
+        use protobuf::Message;
         let fixture = crate::semantic_batch_support::BatchFixture::from_published(
             &self.index_db(),
             &self.root,
         )
         .synthetic();
         let mut index =
-            scip::types::Index::parse_from_bytes(&fixture.scip_bytes(self.language, &docs))
-                .unwrap();
+            scip::types::Index::parse_from_bytes(&fixture.scip_bytes(self.language, docs)).unwrap();
         index.metadata.as_mut().unwrap().project_root = String::new();
         index.write_to_bytes().unwrap()
     }
@@ -453,7 +458,7 @@ impl World {
     }
 }
 
-fn record(id: &str, trust: TrustProfile, settings: Option<&str>) -> RunRecord {
+pub(crate) fn record(id: &str, trust: TrustProfile, settings: Option<&str>) -> RunRecord {
     RunRecord {
         version: 1,
         run_id: id.to_owned(),
@@ -1082,6 +1087,142 @@ fn a_capture_bound_call_into_a_reemitted_document_equals_a_full_import() {
     let full = world.import(&world.full()).unwrap();
     assert_eq!(direct(delta), direct(full));
     testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
+}
+
+/// #1817: an undefined Rust name is external only while its package has no crate root in the
+/// artifact, so a delta that adds or removes the root copies no document. An edit that keeps
+/// the root still copies them.
+#[test]
+fn a_delta_that_adds_or_removes_a_crate_root_settles_the_documents_that_name_its_package() {
+    let world = world_of(
+        &[
+            ("src/lib.rs", "pub mod sub;\n"),
+            ("src/sub.rs", "pub fn f() { m::made(); }\n"),
+        ],
+        "rust",
+    );
+    let artifact = |root: bool, reemitted: bool| {
+        let symbol = |name: &str| format!("rust-analyzer cargo p 0.1.0 {name}");
+        // The root's symbol information is there throughout: only its definition declares it.
+        let mut lib = DocSpec::new("src/lib.rs")
+            .symbol(&symbol("crate/"), 29, &[])
+            .occurrence(&[0, 8, 11], &[], &symbol("sub/"), 0);
+        if root {
+            lib = lib.occurrence(&[0, 0, 1, 0], &[], &symbol("crate/"), 1);
+        }
+        let mut docs = vec![lib];
+        if !reemitted {
+            docs.push(
+                DocSpec::new("src/sub.rs")
+                    .symbol(&symbol("sub/"), 29, &[])
+                    .occurrence(&[0, 0, 1, 0], &[], &symbol("sub/"), 1)
+                    .occurrence(&[0, 16, 20], &[], &symbol("m/made()."), 0),
+            );
+        }
+        world.artifact_of(&docs)
+    };
+    let run = |bytes: Vec<u8>, delta: Option<BTreeSet<String>>| {
+        world.run_artifact(TrustProfile::Restricted, bytes, delta, Some(SETTINGS))
+    };
+    let resolution = |pin: IndexPin| {
+        let semantic = world.store.semantic_at(pin).unwrap();
+        let [call] = &semantic.call_bindings[..] else {
+            panic!("one call: {:?}", semantic.call_bindings);
+        };
+        format!("{:?}", call.resolution)
+    };
+    let base = world.import(&run(artifact(false, false), None)).unwrap();
+    assert_eq!(resolution(base), "External");
+    let mut text = "pub mod sub;\n".to_owned();
+    let steps = [
+        (true, "Unresolved", false),
+        (true, "Unresolved", true),
+        (false, "External", false),
+    ];
+    for (root, expected, copied) in steps {
+        text.push_str("// edited\n");
+        world.edit(&[("src/lib.rs", Some(&text))]);
+        let reemitted = Some(BTreeSet::from(["src/lib.rs".to_owned()]));
+        let _ = testing::take_settled_documents();
+        let delta = world.import(&run(artifact(root, true), reemitted)).unwrap();
+        let sub = ("rust".to_owned(), "src/sub.rs".to_owned());
+        let work = testing::take_settled_documents();
+        assert_eq!(work.copied.contains(&sub), copied, "root {root}: {work:?}");
+        assert_eq!(resolution(delta), expected, "root {root}");
+        let full = world.import(&run(artifact(root, false), None)).unwrap();
+        testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
+    }
+}
+
+/// #1817: a derived item, which nothing defines, is external only while its type is declared in
+/// the same module. An inherited document that names one is settled again when the type's
+/// document is re-emitted.
+#[test]
+fn a_delta_that_changes_whether_a_type_is_declared_settles_the_documents_that_use_its_derives() {
+    const T: &str = "#[derive(Clone)]\npub struct T;\n";
+    const U: &str = "#[derive(Clone)]\npub struct U;\n";
+    let world = world_of(
+        &[
+            ("src/lib.rs", "pub fn f(t: &m::T) { t.clone(); }\n"),
+            ("src/m.rs", T),
+        ],
+        "rust",
+    );
+    let artifact = |module: &str, item: &str, m: &str, reemitted: bool| {
+        let symbol = |name: &str| format!("rust-analyzer cargo p 0.1.0 {name}");
+        let lines = m.lines().count() as i32;
+        let item = symbol(&format!("{module}{item}"));
+        let mut docs = vec![
+            DocSpec::new("src/m.rs")
+                .symbol(&symbol(module), 29, &[])
+                .occurrence(&[0, 0, lines, 0], &[], &symbol(module), 1)
+                .symbol(&item, 49, &[])
+                .occurrence(&[1, 11, 12], &[], &item, 1),
+        ];
+        if !reemitted {
+            let clone = symbol("m/impl#[T][Clone]clone().");
+            docs.push(
+                DocSpec::new("src/lib.rs")
+                    .symbol(&symbol("crate/"), 29, &[])
+                    .occurrence(&[0, 0, 1, 0], &[], &symbol("crate/"), 1)
+                    .occurrence(&[0, 23, 28], &[], &clone, 0),
+            );
+        }
+        world.artifact_of(&docs)
+    };
+    let run = |bytes: Vec<u8>, delta: Option<BTreeSet<String>>| {
+        world.run_artifact(TrustProfile::Restricted, bytes, delta, Some(SETTINGS))
+    };
+    let resolution = |pin: IndexPin| {
+        let semantic = world.store.semantic_at(pin).unwrap();
+        let [call] = &semantic.call_bindings[..] else {
+            panic!("one call: {:?}", semantic.call_bindings);
+        };
+        format!("{:?}", call.resolution)
+    };
+    let base = world
+        .import(&run(artifact("m/", "T#", T, false), None))
+        .unwrap();
+    assert_eq!(resolution(base), "External");
+    // The type moves to another module, comes back, and is renamed.
+    let steps = [
+        ("a/m/", "T#", T, "Unresolved"),
+        ("m/", "T#", T, "External"),
+        ("m/", "U#", U, "Unresolved"),
+    ];
+    for (edit, (module, item, text, expected)) in steps.into_iter().enumerate() {
+        let text = format!("{text}// edit {edit}\n");
+        world.edit(&[("src/m.rs", Some(&text))]);
+        let reemitted = Some(BTreeSet::from(["src/m.rs".to_owned()]));
+        let delta = world
+            .import(&run(artifact(module, item, &text, true), reemitted))
+            .unwrap();
+        assert_eq!(resolution(delta), expected, "{module}{item}");
+        let full = world
+            .import(&run(artifact(module, item, &text, false), None))
+            .unwrap();
+        testing::delta_equals_full((&world.store, delta), (&world.store, full), STUB).unwrap();
+    }
 }
 
 /// After a later edit, S re-joins a selected delta over its effective batch (FULL): the

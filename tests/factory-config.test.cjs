@@ -462,6 +462,7 @@ if [ "\${FAKE_VERIFY_FAIL_SEMANTIC:-0}" = 1 ] && [ "$1" = tools/semantic-contrac
         ["python3", "-m", "unittest", "discover", "-s", "tools/resident-ra", "-p", "test_*.py"],
         ["python3", "-m", "unittest", "discover", "-s", "tools/resident-pyrefly", "-p", "test_*.py"],
         ["python3", "-m", "unittest", "discover", "-s", "tools/resident-java", "-p", "test_*.py"],
+        ["python3", "-m", "unittest", "discover", "-s", "tools/rustc-check", "-p", "test_*.py"],
         ["node", "--test", "tests/factory-config.test.cjs"],
         ["node", "docs/semantic-evidence/check-policy.mjs", "--self-test"],
         ["node", "--check", "src/producer/drivers/scip-typescript-resident.cjs"],
@@ -642,7 +643,53 @@ test("no pull-request workflow runs the ratchet lane", () => {
     triggered.push(name);
     assert.ok(!lines.some((line) => /\bratchet\b/.test(line)), `${name} names the ratchet lane`);
   }
-  assert.deepEqual(triggered, ["pyrefly-driver.yml", "release-candidates.yml", "rust-analyzer-driver.yml", "rust.yml"]);
+  assert.deepEqual(triggered, ["pyrefly-driver.yml", "release-candidates.yml", "resident-driver-qualify.yml", "rust-analyzer-driver.yml", "rust.yml", "rustc-check.yml"]);
+});
+
+// A pull request that changes an input of the resident-driver qualification must re-run it
+// (#1554): every repository path or local action its steps name, the existing files the `trellis`
+// corpus's steps edit, and the inputs below, which no step names.
+test("the resident-driver qualification triggers on every input", () => {
+  const indirect = [
+    ".github/workflows/resident-driver-qualify.yml",
+    "tools/resident-ra/scip_read.py", // imported by the Java and Pyrefly harnesses
+    "src/producer/java_driver.rs", // compiled into Trellis, with the next two
+    "src/producer/drivers/scip-java-resident-init.gradle",
+    "src/producer/drivers/scip-typescript-resident.cjs",
+    "build.rs", // hashes both compiled-in drivers
+    "build/extractor_inputs.rs",
+    "docs/semantic-evidence/hardware/mac-mini-m5-pro-v1.json", // the pins, read by build.py too
+    "tests/producer/main.rs", // the strict tests' target, its modules and its fixtures
+    "tests/producer/producer_e2e_resident.rs",
+    "tests/producer/producer_e2e_resident_java.rs",
+    "tests/producer/producer_e2e_resident_pyrefly.rs",
+    "tests/producer/producer_auto.rs",
+    "tests/support/real_producers.rs",
+    "tests/common/mod.rs",
+    "tests/fixtures/producers/python",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".config/nextest.toml",
+  ];
+  const text = readFileSync(join(ROOT, ".github/workflows/resident-driver-qualify.yml"), "utf8");
+  const [trigger, jobs] = text.split(/^jobs:.*$/m);
+  const filters = [...trigger.split(/^ +paths:.*$/m)[1].matchAll(/^ +- +(["']?)([^"'\s#]+)\1(?: +#.*)?$/gm)].map((match) => match[2]);
+  const code = jobs.replace(/^\s*#.*$/gm, "");
+  const named = [
+    ...[...code.matchAll(/(?<![\w/.-])(?:tools|tests|src|docs)\/[\w./-]+/g)].map((match) => match[0]),
+    ...[...code.matchAll(/uses: +["']?\.\/([\w./-]+)/g)].map((match) => match[1]),
+  ];
+  assert.ok(named.includes("tests/fixtures/producers/java-gradle") && named.includes(".github/actions/setup-mold"), named.join(" "));
+  const edited = JSON.parse(readFileSync(join(ROOT, "tests/fixtures/resident-ts/trellis-steps.json"), "utf8"))
+    .flatMap((step) => step.ops.map((op) => op.path)).filter((path) => existsSync(join(ROOT, path)));
+  // GitHub matches files, so a directory is covered only by a glob at or above it, never by its name.
+  const listed = (path) => filters.some((filter) =>
+    filter.endsWith("/**") ? `${path}/`.startsWith(filter.slice(0, -2)) : filter === path && statSync(join(ROOT, path)).isFile());
+  assert.deepEqual([...new Set([...named, ...edited, ...indirect])].filter((path) => !listed(path)), []);
+  for (const path of [...indirect, ...filters.map((filter) => filter.replace(/\/\*\*$/, ""))]) {
+    assert.ok(existsSync(join(ROOT, path)), path);
+  }
 });
 
 test("verify cancellation rechecks recorded identities after descending, without PID fallback", () => {

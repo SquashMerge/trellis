@@ -11,7 +11,10 @@ use super::{
         DocumentJoinState, GlobalDiscoverySink, GlobalJoinReads, IndexedJoinStore, JoinSink,
         JoinStore, OccurrenceRow,
     },
-    keys::{claim_target, defining_key, scoped_declaration_targets, scoped_symbol_key, using_key},
+    keys::{
+        claim_target, defining_key, may_be_declared, scoped_declaration_targets, scoped_symbol_key,
+        using_key,
+    },
     measured::{MeasuredFacts, ReferenceGap, ScopedKey},
     memory::{MemoryJoinSink, MemoryJoinStore},
     relationships::join_type_relationships,
@@ -72,13 +75,17 @@ pub(super) enum ReferenceSkip {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+// Almost every item is a `Reference`, so boxing it would add an allocation per row.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum ProducerUse {
     Reference(semantic::ProducerReference),
     Skip {
         anchor: semantic::MeasuredAnchor,
         raw: String,
         reason: ReferenceSkip,
-        gap_kind: usize,
+        /// The kind of native gap the skip is tallied under. A generated use has none: the
+        /// tallies count names the source has (#1690 C3).
+        gap_kind: Option<usize>,
     },
 }
 
@@ -104,7 +111,7 @@ impl ProducerUse {
                     ReferenceSkip::MissingReferenceTarget | ReferenceSkip::AmbiguousReferenceTarget,
                 gap_kind,
                 ..
-            } => Some(*gap_kind),
+            } => *gap_kind,
             _ => None,
         }
     }
@@ -142,13 +149,18 @@ pub(super) fn prefer_producer_proof(
     candidate: &semantic::ProducerReference,
     current: &semantic::ProducerReference,
 ) -> bool {
-    (
-        &candidate.derived_from.fact_digest,
-        &candidate.derived_from.provenance_id,
-    ) < (
-        &current.derived_from.fact_digest,
-        &current.derived_from.provenance_id,
-    )
+    // One proof gives a row its use, origin and trigger (#1690 C3): a call proof first, then
+    // the nearest origin, then phase 1's order.
+    fn rank(row: &semantic::ProducerReference) -> impl Ord + '_ {
+        (
+            row.use_kind,
+            row.expansion.is_none(),
+            row.expansion.as_ref().map(|expansion| expansion.origin),
+            &row.derived_from.fact_digest,
+            &row.derived_from.provenance_id,
+        )
+    }
+    rank(candidate) < rank(current)
 }
 
 pub(super) fn destination_reference<'a>(
@@ -621,6 +633,7 @@ fn classify_producer_use<S: JoinStore, I: DocumentJoinState>(
         claim,
         doc,
         reference,
+        call,
         ..
     } = occurrence;
     let anchor = &reference.anchor;
@@ -649,9 +662,12 @@ fn classify_producer_use<S: JoinStore, I: DocumentJoinState>(
             anchor: anchor.clone(),
             raw: claim.captured_proof_id.clone(),
             reason: skip,
-            gap_kind: semantic::CoverageReasons::gap_kind(reference.diagnostic.as_deref()),
+            gap_kind: Some(semantic::CoverageReasons::gap_kind(
+                reference.diagnostic.as_deref(),
+            )),
         });
     }
+    let extension = store.use_extension(claim)?;
     let owner = store.reference_owner(doc, &anchor.range, operation)?;
     let Some(semantic::Target::Internal {
         document: target,
@@ -678,8 +694,16 @@ fn classify_producer_use<S: JoinStore, I: DocumentJoinState>(
             staged::sizes::slots::<semantic::Role>(roles.len())?,
             claim.fact_digest.len() as u64,
             64,
+            extension
+                .as_ref()
+                .map_or(0, |(_, proof)| staged::sizes::derived_from(proof)),
         ])
     })?;
+    // A use the producer calls stays a reference unless a recorded `callee` gap also contains
+    // it (#1690 C1): native measurement covered the site otherwise and found no call.
+    let callee_gap =
+        call.status == semantic::JoinStatus::Unsupported && store.measures_calls(doc)?;
+    let (extension, extension_derived_from) = extension.unzip();
     Ok(ProducerUse::Reference(semantic::ProducerReference {
         document: doc.clone(),
         revision_id: anchor.revision_id.clone(),
@@ -699,8 +723,130 @@ fn classify_producer_use<S: JoinStore, I: DocumentJoinState>(
             record_kind: semantic::RecordKind::Occurrence,
             fact_digest: claim.fact_digest.clone(),
         },
+        use_kind: if callee_gap && extension.as_ref().is_some_and(|extension| extension.call) {
+            semantic::ProducerUseKind::Call
+        } else {
+            semantic::ProducerUseKind::Reference
+        },
+        expansion: extension.map(|extension| extension.expansion),
+        extension_derived_from,
         matched_claims: 1,
     }))
+}
+
+/// The producer use a `generatedUse` claim admits (#1690 C3), or its typed skip. It is not a
+/// source occurrence: it takes part in no native join, and its place is the recorded gap that
+/// holds its trigger. `None` when no gap touches the trigger, so nothing there is unmeasured.
+pub(super) fn join_generated_use<S: JoinStore, I: DocumentJoinState>(
+    store: &S,
+    index: &I,
+    claim: &CapturedClaim,
+    doc: &native::DocumentKey,
+    operation: &mut S::Operation,
+) -> Result<Option<ProducerUse>> {
+    let raw = &claim.envelope.raw;
+    let fact = <semantic::GeneratedUse as serde::Deserialize>::deserialize(raw)
+        .context("staged generated use")?;
+    let trigger = fact.expansion.trigger;
+    let anchor = store.anchor_reserved(
+        doc,
+        trigger.range.clone(),
+        semantic::JoinKind::Reference,
+        operation,
+    )?;
+    store.reserve_operation(operation, || {
+        staged::sizes::sum(&[
+            std::mem::size_of::<ProducerUse>() as u64,
+            2 * staged::sizes::document(doc)?,
+            anchor.revision_id.len() as u64,
+            anchor.content_hash.len() as u64,
+            2 * claim.captured_proof_id.len() as u64,
+            claim.fact_digest.len() as u64,
+            64,
+            fact.symbol.as_ref().map_or(0, |symbol| symbol.len() as u64),
+            staged::sizes::slots::<semantic::Role>(1)?,
+        ])
+    })?;
+    let skip = |reason| {
+        Ok(Some(ProducerUse::Skip {
+            anchor: anchor.clone(),
+            raw: claim.captured_proof_id.clone(),
+            reason,
+            gap_kind: None,
+        }))
+    };
+    if store.reference_gap(&anchor)? == ReferenceGap::None {
+        return Ok(None);
+    }
+    let Some(gap) =
+        store.only_gap_containing(doc, semantic::JoinKind::Reference, &trigger.range)?
+    else {
+        return skip(ReferenceSkip::CrossesReferenceGap);
+    };
+    let Some(symbol) = fact.symbol.as_deref() else {
+        return skip(ReferenceSkip::MissingReferenceTarget);
+    };
+    let (_, targets) = resolve_targets(store, index, claim, symbol, doc, operation)?;
+    let Some(semantic::Target::Internal {
+        document: target,
+        syntax_id,
+        ..
+    }) = targets.resolved
+    else {
+        return skip(if targets.resolution == semantic::Resolution::Ambiguous {
+            ReferenceSkip::AmbiguousReferenceTarget
+        } else {
+            ReferenceSkip::MissingReferenceTarget
+        });
+    };
+    let owner = match (trigger.kind, &fact.annotated) {
+        (crate::semantic_records::ExpansionTriggerKind::MacroInvocation, _) => {
+            store.reference_owner(doc, &trigger.range, operation)?
+        }
+        (_, None) => None,
+        (_, Some(name)) => store.exact_candidate(
+            doc,
+            name.clone(),
+            semantic::JoinKind::DeclarationName,
+            operation,
+        )?,
+    };
+    let call = fact.call
+        && store
+            .only_gap_containing(doc, semantic::JoinKind::Callee, &trigger.range)?
+            .is_some();
+    Ok(Some(ProducerUse::Reference(semantic::ProducerReference {
+        document: doc.clone(),
+        revision_id: anchor.revision_id.clone(),
+        content_hash: anchor.content_hash.clone(),
+        range: gap,
+        target_document: target,
+        target_syntax_id: syntax_id,
+        owner_syntax_id: owner,
+        // The role `assign_roles` gives a use in a gap whose producer states none.
+        roles: vec![semantic::Role::Read],
+        provenance_id: super::rejoin_provenance_id(
+            &claim.captured_proof_id,
+            &anchor.revision_id,
+            semantic::EvidenceKind::SemanticReference,
+        ),
+        derived_from: semantic::DerivedFrom {
+            provenance_id: claim.captured_proof_id.clone(),
+            record_kind: semantic::RecordKind::GeneratedUse,
+            fact_digest: claim.fact_digest.clone(),
+        },
+        use_kind: if call {
+            semantic::ProducerUseKind::Call
+        } else {
+            semantic::ProducerUseKind::Reference
+        },
+        expansion: Some(crate::semantic_records::ProducerExpansion {
+            origin: fact.expansion.origin,
+            trigger,
+        }),
+        extension_derived_from: None,
+        matched_claims: 1,
+    })))
 }
 
 /// The occurrence's symbol key and the targets it asserts.
@@ -712,12 +858,8 @@ fn resolve_targets<S: JoinStore, I: DocumentJoinState>(
     doc: &native::DocumentKey,
     operation: &mut S::Operation,
 ) -> Result<(semantic::SymbolKey, Targets)> {
-    let scoped = using_key(
-        index,
-        symbol,
-        doc,
-        claim_target(store.source_set_id(), claim).as_ref(),
-    )?;
+    let target = claim_target(store.source_set_id(), claim);
+    let scoped = using_key(index, symbol, doc, target.as_ref())?;
     store.reserve_operation(operation, || {
         staged::sizes::sum(&[
             std::mem::size_of::<semantic::SymbolKey>() as u64,
@@ -729,11 +871,14 @@ fn resolve_targets<S: JoinStore, I: DocumentJoinState>(
     let mut asserted = scoped_declaration_targets(store, index, &scoped, operation)?;
     // A symbol the artifact never declares nor describes is external, unless a source of this
     // language wasn't read (#576) or was admitted over a per-document cap with no claims (#634):
-    // the producer saw it, but its claims are dropped.
+    // the producer saw it, but its claims are dropped. Nor is one in the artifact's own
+    // crates, unless a derive wrote it: it may be another path to a file that several modules
+    // load (#1817).
     if asserted.is_empty()
         && key.scope == semantic::SymbolScope::Global
         && index.presence(symbol, None)? == (false, false)
         && !store.has_unclaimed_source(&doc.language)?
+        && !may_be_declared(store, index, symbol, doc, target.as_ref(), operation)?
     {
         store.reserve_operation(operation, || {
             staged::sizes::sum(&[

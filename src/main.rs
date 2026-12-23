@@ -458,6 +458,11 @@ struct McpArgs {
     /// code-mode clients put schemas in model context. Calls are always validated in full.
     #[arg(long)]
     full_output_schemas: bool,
+    /// Put each tool result's whole JSON in its text, for clients that show the model only the
+    /// text, such as Google's Antigravity CLI. Results then have no `structuredContent` and
+    /// tools advertise no output schema, so the data is still sent once.
+    #[arg(long, conflicts_with = "full_output_schemas")]
+    text_results: bool,
 }
 #[derive(Args, Clone)]
 struct IndexArgs {
@@ -556,9 +561,11 @@ struct ProducerPlanArgs {
     /// Wall-clock bound in seconds, 1..14400.
     #[arg(long, default_value_t = 1800)]
     timeout_secs: u64,
-    /// Sampled resident-set bound in MiB, 64..65536.
-    #[arg(long, default_value_t = 8192)]
-    memory_mib: u64,
+    /// Sampled resident-set bound in MiB, 64..65536. Default: 8192; for rust-analyzer, half of
+    /// the machine's memory, from 8192 to 16384. Automatic runs keep the bound of the last
+    /// imported manual run, so run the producer by hand again to change theirs.
+    #[arg(long)]
+    memory_mib: Option<u64>,
     /// Launcher to use instead of resolving one on PATH.
     #[arg(long)]
     executable: Option<PathBuf>,
@@ -821,9 +828,16 @@ async fn main() -> Result<()> {
             let stream = client::connect_or_start(&socket, start_daemon, Duration::from_secs(5))
                 .map_err(|_| anyhow::anyhow!("daemon_unavailable"))?;
             let telemetry = trellis::telemetry::init(trellis::telemetry::Process::Mcp);
-            let relayed = client::relay_stdio(stream, &identity, schemas, args.tools, |deadline| {
-                client::connect_or_start_until(&socket, start_daemon, deadline)
-            });
+            let stdout = std::io::stdout().lock();
+            let stdout: Box<dyn std::io::Write> = if args.text_results {
+                Box::new(trellis::mcp::text_results::TextResults::new(stdout))
+            } else {
+                Box::new(stdout)
+            };
+            let relayed =
+                client::relay_stdio(stream, &identity, schemas, args.tools, stdout, |deadline| {
+                    client::connect_or_start_until(&socket, start_daemon, deadline)
+                });
             #[cfg(feature = "test-support")]
             trellis::telemetry::report_for_tests(trellis::telemetry::Process::Mcp);
             // The last spans flush, bounded, before the process exits.
@@ -1351,7 +1365,8 @@ fn dispatch_cli(command: &Command) -> Result<()> {
             "workspace": identity.root, "args": call.payload,
         }),
     );
-    let value = send_daemon(&request, call.read_only)?;
+    let mut value = send_daemon(&request, call.read_only)?;
+    protocol::shared_evidence::restore(&mut value)?;
     report_cli_result(command, &value)
 }
 

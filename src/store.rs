@@ -661,6 +661,8 @@ pub struct Store {
     reconciled_writer: Arc<Mutex<Option<uuid::Uuid>>>,
     retention_clock: Arc<Mutex<RetentionClock>>,
     pub(crate) metrics_memo: Arc<Mutex<crate::metrics_records::MetricsMemo>>,
+    /// #1820: what the completeness probes derived from whole Rust documents.
+    pub(crate) probe_memo: Arc<Mutex<unmeasured::facts::Memo>>,
     /// Set only on an `EvidenceResponse`'s own Store, which is used only with
     /// that response's read snapshot: the pin it admitted and that revision's
     /// header values. A later read of the same pin in the response shares
@@ -1101,11 +1103,11 @@ SELECT (SELECT length(content_hash)+20 FROM class_projections WHERE cid=x.cid)+(
 UNION ALL
 SELECT (SELECT length(content_hash)+20 FROM class_projections WHERE cid=x.cid)+COALESCE(length(CAST(x.id AS BLOB)),0)+39+(CASE WHEN x.target IS NULL THEN 0 ELSE 39 END)+COALESCE(length(CAST(x.payload AS BLOB)),0) AS row_bytes,1 AS class,0 AS read_a FROM class_relations x WHERE x.cid=?2
 )"#;
-const DATABASE_SCHEMA_VERSION: u32 = 59;
+const DATABASE_SCHEMA_VERSION: u32 = 64;
 const EXTRACTOR_VERSION: &str = "native-v6-delta-v1";
 const EVIDENCE_FORMAT: &str = "terminal-native-graph-v1";
-const CACHE_SCHEMA_V59: &str = r#"
-CREATE TABLE index_metadata(singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL CHECK(schema_version=59), extractor_version TEXT NOT NULL CHECK(extractor_version='native-v6-delta-v1'), root_spelling TEXT NOT NULL, root_device TEXT NOT NULL, root_inode TEXT NOT NULL, index_generation TEXT NOT NULL, index_revision INTEGER NOT NULL CHECK(index_revision BETWEEN 0 AND 9007199254740991), last_opened_at INTEGER NOT NULL CHECK(last_opened_at BETWEEN 0 AND 9007199254740991), indexed_at TEXT NOT NULL, stats TEXT NOT NULL, diagnostics TEXT NOT NULL, reconcile_options TEXT);
+const CACHE_SCHEMA_V64: &str = r#"
+CREATE TABLE index_metadata(singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL CHECK(schema_version=64), extractor_version TEXT NOT NULL CHECK(extractor_version='native-v6-delta-v1'), root_spelling TEXT NOT NULL, root_device TEXT NOT NULL, root_inode TEXT NOT NULL, index_generation TEXT NOT NULL, index_revision INTEGER NOT NULL CHECK(index_revision BETWEEN 0 AND 9007199254740991), last_opened_at INTEGER NOT NULL CHECK(last_opened_at BETWEEN 0 AND 9007199254740991), indexed_at TEXT NOT NULL, stats TEXT NOT NULL, diagnostics TEXT NOT NULL, reconcile_options TEXT);
 CREATE TABLE native_producers(id TEXT NOT NULL,version TEXT NOT NULL,executable_hash TEXT NOT NULL CHECK(length(executable_hash)=64),kind TEXT NOT NULL CHECK(kind='native'),position_encoding TEXT NOT NULL CHECK(position_encoding='utf8'),PRIMARY KEY(id,version));
 CREATE TABLE native_producer_languages(producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,inventory_authenticated INTEGER NOT NULL CHECK(inventory_authenticated IN (0,1)),ordinal INTEGER NOT NULL CHECK(ordinal>=0),PRIMARY KEY(producer_id,producer_version,language),UNIQUE(producer_id,producer_version,ordinal),FOREIGN KEY(producer_id,producer_version) REFERENCES native_producers(id,version) DEFERRABLE INITIALLY DEFERRED);
 CREATE TABLE native_producer_inputs(producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,component_name TEXT NOT NULL,ordinal INTEGER NOT NULL CHECK(ordinal>=0),PRIMARY KEY(producer_id,producer_version,language,component_name),UNIQUE(producer_id,producer_version,language,ordinal),FOREIGN KEY(producer_id,producer_version,language) REFERENCES native_producer_languages(producer_id,producer_version,language) DEFERRABLE INITIALLY DEFERRED);
@@ -1177,7 +1179,7 @@ CREATE TABLE semantic_producer_languages(id TEXT NOT NULL,version TEXT NOT NULL,
 CREATE TABLE semantic_revision_producers(revision_id TEXT NOT NULL REFERENCES native_revisions(id),id TEXT NOT NULL,version TEXT NOT NULL,context_mode TEXT NOT NULL CHECK(context_mode IN ('fullCaptured','controlledProfile')),context_trust TEXT,context_input_hash TEXT,CHECK((context_mode='fullCaptured' AND context_trust IS NULL AND context_input_hash IS NULL) OR (context_mode='controlledProfile' AND context_trust IS NOT NULL AND context_trust IN ('restricted','trusted') AND context_input_hash IS NOT NULL AND length(context_input_hash)=64)),PRIMARY KEY(revision_id,id),UNIQUE(revision_id,id,version),FOREIGN KEY(id,version) REFERENCES semantic_producers(id,version));
 CREATE TABLE semantic_requested_producers(revision_id TEXT NOT NULL REFERENCES native_revisions(id),id TEXT NOT NULL,version TEXT NOT NULL,executable_hash TEXT NOT NULL CHECK(length(executable_hash)=64),PRIMARY KEY(revision_id,id));
 CREATE TABLE semantic_requested_producer_languages(revision_id TEXT NOT NULL,id TEXT NOT NULL,language TEXT NOT NULL,ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 0 AND 9007199254740991),PRIMARY KEY(revision_id,id,language),UNIQUE(revision_id,id,ordinal),FOREIGN KEY(revision_id,id) REFERENCES semantic_requested_producers(revision_id,id));
-CREATE TABLE semantic_payloads(payload_id INTEGER PRIMARY KEY,payload_key TEXT UNIQUE CHECK(payload_key IS NULL OR length(payload_key)=64),producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,path TEXT NOT NULL,version_id TEXT NOT NULL,batch_id INTEGER REFERENCES semantic_raw_batches(batch_id),join_inputs TEXT,content_hash BLOB CHECK(content_hash IS NULL OR length(content_hash)=32),bound_calls INTEGER NOT NULL DEFAULT 0 CHECK(bound_calls BETWEEN 0 AND 9007199254740991),unresolved_calls INTEGER NOT NULL DEFAULT 0 CHECK(unresolved_calls BETWEEN 0 AND 9007199254740991),tally TEXT CHECK(tally IS NULL OR json_valid(tally)),CHECK(payload_key IS NULL OR batch_id IS NOT NULL),FOREIGN KEY(producer_id,producer_version,language) REFERENCES semantic_producer_languages(id,version,language));
+CREATE TABLE semantic_payloads(payload_id INTEGER PRIMARY KEY,payload_key TEXT UNIQUE CHECK(payload_key IS NULL OR length(payload_key)=64),producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,path TEXT NOT NULL,version_id TEXT NOT NULL,batch_id INTEGER REFERENCES semantic_raw_batches(batch_id),join_inputs TEXT,content_hash BLOB CHECK(content_hash IS NULL OR length(content_hash)=32),bound_calls INTEGER NOT NULL DEFAULT 0 CHECK(bound_calls BETWEEN 0 AND 9007199254740991),unresolved_calls INTEGER NOT NULL DEFAULT 0 CHECK(unresolved_calls BETWEEN 0 AND 9007199254740991),producer_calls INTEGER NOT NULL DEFAULT 0 CHECK(producer_calls BETWEEN 0 AND 9007199254740991),tally TEXT CHECK(tally IS NULL OR json_valid(tally)),CHECK(payload_key IS NULL OR batch_id IS NOT NULL),FOREIGN KEY(producer_id,producer_version,language) REFERENCES semantic_producer_languages(id,version,language));
 CREATE INDEX semantic_payloads_reuse ON semantic_payloads(batch_id,language,path,version_id);
 CREATE TABLE semantic_coverage(tuple_id INTEGER PRIMARY KEY,revision_id TEXT NOT NULL,producer_id TEXT NOT NULL,producer_version TEXT NOT NULL,language TEXT NOT NULL,path TEXT NOT NULL,requested INTEGER NOT NULL CHECK(requested IN (0,1)),selected INTEGER NOT NULL CHECK(selected IN (0,1)),state TEXT NOT NULL CHECK(state IN ('notRequested','omitted','unsupported','failed','partial','complete')),diagnostic TEXT,payload_id INTEGER REFERENCES semantic_payloads(payload_id),UNIQUE(revision_id,producer_id,language,path),UNIQUE(tuple_id,revision_id),FOREIGN KEY(revision_id) REFERENCES native_revisions(id),FOREIGN KEY(producer_id,producer_version,language) REFERENCES semantic_producer_languages(id,version,language),FOREIGN KEY(revision_id,producer_id,producer_version) REFERENCES semantic_revision_producers(revision_id,id,version),FOREIGN KEY(revision_id,language,path) REFERENCES revision_documents(revision_id,language,path));
 CREATE INDEX semantic_coverage_history ON semantic_coverage(producer_id,language,path,revision_id);
@@ -1225,7 +1227,7 @@ CREATE TABLE semantic_declaration_binding_symbols(binding_id INTEGER NOT NULL RE
 CREATE TABLE semantic_declaration_join_candidates(binding_id INTEGER NOT NULL REFERENCES semantic_declaration_bindings(binding_id),ordinal INTEGER NOT NULL,candidate_id BLOB NOT NULL CHECK(length(candidate_id)=16),PRIMARY KEY(binding_id,ordinal),UNIQUE(binding_id,candidate_id)) WITHOUT ROWID;
 CREATE TABLE semantic_references(payload_id INTEGER NOT NULL,reference_id BLOB NOT NULL CHECK(length(reference_id)=16),ordinal INTEGER NOT NULL,owner_id BLOB NOT NULL CHECK(length(owner_id)=16),start_byte INTEGER NOT NULL,end_byte INTEGER NOT NULL,spelling TEXT NOT NULL,lookup_key TEXT NOT NULL,site TEXT NOT NULL CHECK(site IN ('declaration','use')),resolution TEXT NOT NULL CHECK(resolution IN ('resolved','external','ambiguous','unresolved')),declared_kind TEXT CHECK(declared_kind IS NULL OR declared_kind IN ('internal','external')),declared_internal_syntax_id BLOB,declared_internal_language TEXT,declared_internal_path TEXT,declared_internal_native_revision_id TEXT,declared_external_scheme TEXT,declared_external_symbol TEXT,declared_external_scope TEXT,declared_external_language TEXT,declared_external_path TEXT,provenance_ordinal INTEGER NOT NULL,CHECK((declared_kind IS NULL AND declared_internal_syntax_id IS NULL AND declared_internal_language IS NULL AND declared_internal_path IS NULL AND declared_internal_native_revision_id IS NULL AND declared_external_scheme IS NULL AND declared_external_symbol IS NULL AND declared_external_scope IS NULL AND declared_external_language IS NULL AND declared_external_path IS NULL) OR (declared_kind IS NOT NULL AND declared_kind='internal' AND length(declared_internal_syntax_id)=16 AND declared_internal_language IS NOT NULL AND declared_internal_path IS NOT NULL AND declared_external_scheme IS NULL AND declared_external_symbol IS NULL AND declared_external_scope IS NULL AND declared_external_language IS NULL AND declared_external_path IS NULL) OR (declared_kind IS NOT NULL AND declared_kind='external' AND declared_internal_syntax_id IS NULL AND declared_internal_language IS NULL AND declared_internal_path IS NULL AND declared_internal_native_revision_id IS NULL AND declared_external_scheme IS NOT NULL AND declared_external_symbol IS NOT NULL AND declared_external_scope IN ('global','document') AND ((declared_external_scope='global' AND declared_external_language IS NULL AND declared_external_path IS NULL) OR (declared_external_scope='document' AND declared_external_language IS NOT NULL AND declared_external_path IS NOT NULL)))),PRIMARY KEY(payload_id,reference_id),FOREIGN KEY(payload_id,provenance_ordinal) REFERENCES semantic_provenance(payload_id,ordinal));
 CREATE INDEX semantic_references_owner ON semantic_references(payload_id,owner_id);
-CREATE TABLE semantic_producer_references(payload_id INTEGER NOT NULL REFERENCES semantic_payloads(payload_id), start_byte INTEGER NOT NULL CHECK(start_byte>=0), end_byte INTEGER NOT NULL CHECK(end_byte>start_byte), target_language TEXT NOT NULL, target_path TEXT NOT NULL, target_id BLOB NOT NULL CHECK(length(target_id)=16), owner_id BLOB CHECK(owner_id IS NULL OR length(owner_id)=16), provenance_ordinal INTEGER NOT NULL, body TEXT NOT NULL, UNIQUE(payload_id,start_byte,end_byte,target_language,target_path,target_id), FOREIGN KEY(payload_id,provenance_ordinal) REFERENCES semantic_provenance(payload_id,ordinal));
+CREATE TABLE semantic_producer_references(payload_id INTEGER NOT NULL REFERENCES semantic_payloads(payload_id), start_byte INTEGER NOT NULL CHECK(start_byte>=0), end_byte INTEGER NOT NULL CHECK(end_byte>start_byte), target_language TEXT NOT NULL, target_path TEXT NOT NULL, target_id BLOB NOT NULL CHECK(length(target_id)=16), owner_id BLOB CHECK(owner_id IS NULL OR length(owner_id)=16), provenance_ordinal INTEGER NOT NULL, body TEXT NOT NULL, is_call INTEGER NOT NULL CHECK(is_call IN (0,1)), UNIQUE(payload_id,start_byte,end_byte,target_language,target_path,target_id), FOREIGN KEY(payload_id,provenance_ordinal) REFERENCES semantic_provenance(payload_id,ordinal));
 CREATE INDEX semantic_producer_references_target ON semantic_producer_references(target_id,target_language,target_path,payload_id);
 CREATE INDEX semantic_producer_references_owner ON semantic_producer_references(payload_id,owner_id,start_byte,end_byte);
 CREATE INDEX semantic_producer_references_payload ON semantic_producer_references(payload_id);
@@ -1709,6 +1711,8 @@ pub struct EvidenceResponse {
     stable_lookup_keys: std::cell::RefCell<
         BTreeMap<crate::native_records::DocumentKey, Arc<BTreeMap<String, String>>>,
     >,
+    /// #1820: the whole-document facts this response's probes share.
+    pub(crate) facts: unmeasured::facts::Facts,
     /// Runtime labels for automatic producer re-runs (#660); empty unless the daemon sets them.
     auto_run: AutoRunLabels,
 }
@@ -2721,40 +2725,6 @@ impl EvidenceResponse {
         Ok(manifests.into_values().collect())
     }
 
-    /// The rules bundle a read of revision `pin` (the head for `None`) evaluates under
-    /// (#1569): its nested apps are decided against that revision's retained `Cargo.toml`
-    /// files, so a read of an older revision sees the nested apps it had.
-    pub(crate) fn rules_bundle_at(
-        &self,
-        pin: Option<IndexPin>,
-    ) -> Result<Option<crate::rules::Config>> {
-        crate::rules::load_bundle(Path::new(self.store.workspace_root()), || {
-            self.cargo_manifests_at(pin, &mut || Ok(()))
-        })
-    }
-
-    /// The rules the Architecture owner builds revision `pin` (the head for `None`) under
-    /// (#1569), and whether they did not load: the bundle; else, lenient per file, the root
-    /// file alone when only a nested file fails, so a core keeps the root file's mappings;
-    /// else none.
-    pub(crate) fn owner_rules_at(
-        &self,
-        pin: Option<IndexPin>,
-    ) -> (Option<crate::rules::Config>, bool) {
-        crate::rules::load_owner(Path::new(self.store.workspace_root()), || {
-            self.cargo_manifests_at(pin, &mut || Ok(()))
-        })
-    }
-
-    /// The bundle at `pin` for a reference read, lenient per file (#1569): the bundle when
-    /// every file loads; when only a nested file fails, the root file alone, from the same
-    /// capture; `None` when the root file is missing or does not load.
-    pub(crate) fn rules_lenient_at(&self, pin: Option<IndexPin>) -> Option<crate::rules::Config> {
-        crate::rules::load_lenient(Path::new(self.store.workspace_root()), || {
-            self.cargo_manifests_at(pin, &mut || Ok(()))
-        })
-    }
-
     pub(crate) fn report_index_failure(&self, error: anyhow::Error) -> anyhow::Error {
         self.store.report_index_failure(error)
     }
@@ -2870,6 +2840,7 @@ impl EvidenceResponse {
             optional_recovery,
             stable_lookup_keys: _,
             auto_run: _,
+            facts: _,
         } = self;
         let snapshot_valid = fence.verify(&store, Some(&db)).is_ok();
         let snapshot = if matches!(policy, EvidenceFencePolicy::ExactPin(_)) {
@@ -3670,7 +3641,7 @@ fn expected_cache_objects() -> Result<&'static Vec<CacheObject>> {
     #[cfg(test)]
     EXPECTED_CACHE_SHAPE_BUILDS.with(|count| count.set(count.get() + 1));
     let expected = Connection::open_in_memory()?;
-    expected.execute_batch(CACHE_SCHEMA_V59)?;
+    expected.execute_batch(CACHE_SCHEMA_V64)?;
     let built = cache_objects(&expected)?;
     Ok(EXPECTED.get_or_init(|| built))
 }
@@ -3694,7 +3665,7 @@ mod cache_shape_once_tests {
 
     fn current_schema_db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V59).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V64).unwrap();
         db.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)
             .unwrap();
         db
@@ -6871,11 +6842,9 @@ pub(crate) fn read_semantic_tuple_for_call(
     trusted_admitted_raw: bool,
     call_id: Option<&[u8]>,
 ) -> Result<crate::semantic_records::SemanticSnapshot> {
-    let source_set: String = db.query_row(
-        "SELECT source_set_id FROM native_revisions WHERE id=?1",
-        [key],
-        |r| r.get(0),
-    )?;
+    let source_set: String = db
+        .prepare_cached("SELECT source_set_id FROM native_revisions WHERE id=?1")?
+        .query_row([key], |r| r.get(0))?;
     read_semantic_tuple_with_reasons(
         db,
         key,
@@ -7009,7 +6978,7 @@ fn read_semantic_tuple_with_reasons(
         call_bindings: vec![],
         type_relationships: vec![],
     };
-    let descriptors=db.prepare("SELECT p.id,p.version,p.executable_hash,p.kind,p.position_encoding FROM semantic_revision_producers h JOIN semantic_producers p ON p.id=h.id AND p.version=h.version WHERE h.revision_id=?1 AND (?2 IS NULL OR EXISTS(SELECT 1 FROM semantic_coverage c WHERE c.tuple_id=?2 AND c.revision_id=h.revision_id AND c.producer_id=h.id AND c.producer_version=h.version)) ORDER BY p.id,p.version")?.query_map(params![key, selected_tuple],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let descriptors=db.prepare_cached("SELECT p.id,p.version,p.executable_hash,p.kind,p.position_encoding FROM semantic_revision_producers h JOIN semantic_producers p ON p.id=h.id AND p.version=h.version WHERE h.revision_id=?1 AND (?2 IS NULL OR EXISTS(SELECT 1 FROM semantic_coverage c WHERE c.tuple_id=?2 AND c.revision_id=h.revision_id AND c.producer_id=h.id AND c.producer_version=h.version)) ORDER BY p.id,p.version")?.query_map(params![key, selected_tuple],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, version, executable_hash, kind, encoding) in descriptors {
         let languages = semantic_ordered(
             db,
@@ -7025,7 +6994,7 @@ fn read_semantic_tuple_with_reasons(
             position_encoding: semantic_enum(encoding)?,
         });
     }
-    let tuples=db.prepare("SELECT tuple_id,producer_id,producer_version,language,path,requested,selected,state,diagnostic,payload_id FROM semantic_coverage WHERE revision_id=?1 AND (?2 IS NULL OR tuple_id=?2) ORDER BY tuple_id")?.query_map(params![key, selected_tuple],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,bool>(5)?,r.get::<_,bool>(6)?,r.get::<_,String>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,Option<i64>>(9)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let tuples=db.prepare_cached("SELECT tuple_id,producer_id,producer_version,language,path,requested,selected,state,diagnostic,payload_id FROM semantic_coverage WHERE revision_id=?1 AND (?2 IS NULL OR tuple_id=?2) ORDER BY tuple_id")?.query_map(params![key, selected_tuple],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,bool>(5)?,r.get::<_,bool>(6)?,r.get::<_,String>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,Option<i64>>(9)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (
         tuple,
         producer_id,
@@ -7097,7 +7066,7 @@ fn read_semantic_tuple_with_reasons(
         } else {
             "AND ?5 IS NULL"
         };
-        let rows=db.prepare(&format!("SELECT p.ordinal,pay.content_hash,p.evidence_kind,CASE WHEN p.derived_from_provenance_id IS NULL THEN NULL ELSE lower(hex(p.derived_from_provenance_id)) END,b.producer_id,b.producer_version,b.producer_hash,b.artifact_hash,b.language,b.source_set_id,b.captured_native_revision_id,b.source_manifest_hash,b.toolchain_hash,b.config_hash,b.dependency_hash,b.basis_id,p.capture_id,r.record_kind,r.fact_digest FROM semantic_provenance p LEFT JOIN semantic_payloads pay ON pay.payload_id=p.payload_id JOIN semantic_basis b ON b.payload_id=p.payload_id AND b.basis_id=p.basis_id LEFT JOIN semantic_raw_proofs r ON r.capture_id=p.capture_id AND r.proof_id=p.derived_from_provenance_id WHERE p.payload_id=?1 {call_filter} AND (?2 IS NULL OR p.ordinal IN (SELECT provenance_ordinal FROM semantic_declaration_bindings WHERE payload_id=?1 AND syntax_id=?2 UNION SELECT s.provenance_ordinal FROM semantic_symbols s JOIN semantic_symbol_targets t ON t.symbol_id=s.symbol_id WHERE s.payload_id=?1 AND t.kind='internal' AND t.internal_syntax_id=?2 AND t.internal_language=?3 AND t.internal_path=?4 UNION SELECT provenance_ordinal FROM semantic_type_relationships WHERE payload_id=?1 AND source_kind='internal' AND source_internal_syntax_id=?2 AND source_internal_language=?3 AND source_internal_path=?4)) ORDER BY p.ordinal"))?.query_map(params![payload, history_syntax.and_then(id_codec::encode_sid), language, path, call_id],|r|{
+        let rows=db.prepare_cached(&format!("SELECT p.ordinal,pay.content_hash,p.evidence_kind,CASE WHEN p.derived_from_provenance_id IS NULL THEN NULL ELSE lower(hex(p.derived_from_provenance_id)) END,b.producer_id,b.producer_version,b.producer_hash,b.artifact_hash,b.language,b.source_set_id,b.captured_native_revision_id,b.source_manifest_hash,b.toolchain_hash,b.config_hash,b.dependency_hash,b.basis_id,p.capture_id,r.record_kind,r.fact_digest FROM semantic_provenance p LEFT JOIN semantic_payloads pay ON pay.payload_id=p.payload_id JOIN semantic_basis b ON b.payload_id=p.payload_id AND b.basis_id=p.basis_id LEFT JOIN semantic_raw_proofs r ON r.capture_id=p.capture_id AND r.proof_id=p.derived_from_provenance_id WHERE p.payload_id=?1 {call_filter} AND (?2 IS NULL OR p.ordinal IN (SELECT provenance_ordinal FROM semantic_declaration_bindings WHERE payload_id=?1 AND syntax_id=?2 UNION SELECT s.provenance_ordinal FROM semantic_symbols s JOIN semantic_symbol_targets t ON t.symbol_id=s.symbol_id WHERE s.payload_id=?1 AND t.kind='internal' AND t.internal_syntax_id=?2 AND t.internal_language=?3 AND t.internal_path=?4 UNION SELECT provenance_ordinal FROM semantic_type_relationships WHERE payload_id=?1 AND source_kind='internal' AND source_internal_syntax_id=?2 AND source_internal_language=?3 AND source_internal_path=?4)) ORDER BY p.ordinal"))?.query_map(params![payload, history_syntax.and_then(id_codec::encode_sid), language, path, call_id],|r|{
             Ok((r.get::<_,i64>(0)?,r.get::<_,Option<Vec<u8>>>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,r.get::<_,String>(8)?,r.get::<_,String>(9)?,r.get::<_,String>(10)?,r.get::<_,String>(11)?,r.get::<_,String>(12)?,r.get::<_,String>(13)?,r.get::<_,String>(14)?,r.get::<_,i64>(15)?,r.get::<_,Option<i64>>(16)?,r.get::<_,Option<String>>(17)?,r.get::<_,Option<Vec<u8>>>(18)?))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         for (
@@ -7575,7 +7544,7 @@ fn read_semantic_call_facts(
         ("?2 IS NULL", "ordinal")
     };
     let call_rows = db
-        .prepare(&format!(
+        .prepare_cached(&format!(
             "SELECT * FROM semantic_call_bindings WHERE payload_id=?1 AND {call_filter} ORDER BY {order}"
         ))?
         .query_map(params![tuple, selected_call], |r| {
@@ -9554,10 +9523,21 @@ fn write_semantic_tuple(
             .iter()
             .filter(|b| provenance.contains_key(b.provenance_id.as_str())),
     );
+    // #1690: its producer calls, which are not measured calls.
+    let producer_calls = reference_evidence
+        .references
+        .iter()
+        .filter(|row| !row.use_kind.is_reference())
+        .count();
     let changed = execute_cached(
         db,
-        "UPDATE semantic_payloads SET bound_calls=?2,unresolved_calls=?3 WHERE payload_id=?1",
-        params![payload, i64::try_from(bound)?, i64::try_from(unresolved)?],
+        "UPDATE semantic_payloads SET bound_calls=?2,unresolved_calls=?3,producer_calls=?4 WHERE payload_id=?1",
+        params![
+            payload,
+            i64::try_from(bound)?,
+            i64::try_from(unresolved)?,
+            i64::try_from(producer_calls)?
+        ],
     )?;
     ensure!(changed == 1, "semantic call sites name no payload");
     for (ordinal, relationship) in publication
@@ -10459,7 +10439,7 @@ fn validate_v8_bootstrap(db: &Connection) -> Result<()> {
         indexed_at.is_empty() && options.is_none(),
         "incompatible_index: invalid v8 bootstrap metadata"
     );
-    // Fixed identifiers from CACHE_SCHEMA_V59 only. Do not read table names from
+    // Fixed identifiers from CACHE_SCHEMA_V64 only. Do not read table names from
     // sqlite_master or treat a partial publication as a valid empty bootstrap.
     for name in [
         "class_projections",
@@ -12390,8 +12370,7 @@ pub(crate) fn read_native_coverage_v8(
 ) -> Result<crate::native_records::Coverage> {
     use crate::native_records::Coverage;
     let (requested,selected,state,diagnostic):(bool,bool,String,Option<String>)=
-        db.query_row("SELECT coverage_requested,coverage_selected,coverage_state,coverage_diagnostic FROM revision_documents WHERE revision_id=?1 AND language=?2 AND path=?3 AND vid=?4",
-            params![scope.revision_key,scope.key.language,scope.key.path,scope.vid],
+        db.prepare_cached("SELECT coverage_requested,coverage_selected,coverage_state,coverage_diagnostic FROM revision_documents WHERE revision_id=?1 AND language=?2 AND path=?3 AND vid=?4")?.query_row(params![scope.revision_key,scope.key.language,scope.key.path,scope.vid],
             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     let (mut supported_roles, mut observed_roles) = (vec![], vec![]);
     for row in db.prepare_cached("SELECT role_kind,role,ordinal FROM native_version_coverage_roles WHERE vid=?1 ORDER BY role_kind,ordinal")?
@@ -13067,6 +13046,9 @@ impl Store {
             metrics_memo: Arc::new(Mutex::new(crate::metrics_records::MetricsMemo::new(
                 64 * 1024 * 1024,
             ))),
+            probe_memo: Arc::new(Mutex::new(unmeasured::facts::Memo::new(
+                unmeasured::facts::MEMO_BYTES,
+            ))),
             admitted: None,
             published_admission: Arc::default(),
             retention_clock: Arc::new(Mutex::new(RetentionClock {
@@ -13470,7 +13452,7 @@ impl Store {
             db.pragma_update(None, "synchronous", "FULL")?;
             db.execute_batch("BEGIN IMMEDIATE")?;
             let result = (|| -> Result<()> {
-                db.execute_batch(CACHE_SCHEMA_V59)?;
+                db.execute_batch(CACHE_SCHEMA_V64)?;
                 let age = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
                 ensure!(age <= 9_007_199_254_740_991, "invalid_open_age");
                 db.execute(
@@ -15113,6 +15095,7 @@ impl Store {
         store.admitted = Some((selected.pin, selected.headers));
         let optional_recovery = OptionalRecovery::new(&store);
         Ok(EvidenceResponse {
+            facts: unmeasured::facts::Facts::new(store.probe_memo.clone()),
             store,
             db,
             fence: ReadFence(selected.pin),
@@ -15124,25 +15107,6 @@ impl Store {
 
     pub fn evidence_response(&self) -> Result<EvidenceResponse> {
         self.evidence_response_daemon_local()
-    }
-
-    /// The checkout's rules bundle (#1569, slice 4), its nested apps decided against the
-    /// published head, read in a response of its own. `None` without a root rules file.
-    pub(crate) fn rules_bundle(&self) -> Result<Option<crate::rules::Config>> {
-        self.rules_bundle_at(None)
-    }
-
-    /// The rules bundle of revision `pin` (the head for `None`), read in a response of its
-    /// own (#1569).
-    pub(crate) fn rules_bundle_at(
-        &self,
-        pin: Option<IndexPin>,
-    ) -> Result<Option<crate::rules::Config>> {
-        crate::rules::load_bundle(Path::new(self.workspace_root()), || {
-            let response = self.evidence_response_daemon_local()?;
-            let manifests = response.cargo_manifests_at(pin, &mut || Ok(()))?;
-            response.finish(manifests)
-        })
     }
 
     /// Where this checkout's index database is, for tests that edit it directly.
@@ -15173,6 +15137,21 @@ impl Store {
     pub fn native_call_reads_for_tests(&self) -> usize {
         self.native_call_reads
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// #1820: how many whole texts the completeness probes have read to derive facts, and the
+    /// bytes of facts kept.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn probe_memo_for_tests(&self) -> (usize, usize) {
+        let memo = self.probe_memo.lock().unwrap();
+        (memo.reads(), memo.bytes())
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn limit_probe_memo_for_tests(&self, bytes: usize) {
+        self.probe_memo.lock().unwrap().limit(bytes);
     }
 
     #[cfg(feature = "test-support")]
@@ -22287,7 +22266,7 @@ impl Store {
 #[test]
 fn selected_ancillary_budget_matches_main_text_key_bytes() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V59).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V64).unwrap();
     // The aggregate needs only synthetic child rows; FK behavior is covered by
     // publication/retention tests, not this isolated budget-SQL fixture.
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
@@ -22430,7 +22409,7 @@ fn selected_ancillary_budget_matches_main_text_key_bytes() {
 #[test]
 fn immutable_reference_slot_rejects_changed_payload() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V59).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V64).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     let owner = [0x11u8; 16];
     let original = [0x22u8; 16];
@@ -22497,7 +22476,7 @@ fn immutable_rows(db: &Connection, table: &str) -> Vec<(Option<i64>, Option<i64>
 #[test]
 fn immutable_append_inserts_skips_identical_and_rejects_changed_rows() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(CACHE_SCHEMA_V59).unwrap();
+    db.execute_batch(CACHE_SCHEMA_V64).unwrap();
     db.pragma_update(None, "foreign_keys", "OFF").unwrap();
     let sql = "INSERT INTO native_version_macro_expansions VALUES(?1,?2,?3,?4)";
     let mut append = ImmutableAppend::default();

@@ -263,7 +263,7 @@ pub(crate) fn read_documents_with_references(
                     .context("staged producer reference without provenance")?;
                 ensure!(
                     proof.derived_from.as_ref() == Some(&row.derived_from)
-                        && row.derived_from.record_kind == semantic::RecordKind::Occurrence
+                        && row.proof_form()
                         && proof.evidence_kind == semantic::EvidenceKind::SemanticReference
                         && proof.document == row.document
                         && proof.revision_id == row.revision_id

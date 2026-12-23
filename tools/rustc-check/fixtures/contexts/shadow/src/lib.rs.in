@@ -1,0 +1,19 @@
+//! The test build and the library build call different things at one place.
+pub fn chosen() -> i32 {
+    17
+}
+macro_rules! keep {
+    ($e:expr) => {
+        $e
+    };
+}
+pub fn run() -> i32 {
+    #[cfg(test)]
+    let chosen = || 23;
+    chosen() + keep!(chosen())
+}
+
+#[test]
+fn shadows() {
+    assert_eq!(run(), 46);
+}

@@ -1,0 +1,77 @@
+# What the check observes with the released driver and Trellis today. The check fails when a line is
+# missing, and when one is no longer true: a change that fixes a case removes its line. A line isn't
+# in itself a broken promise: only a `false ...` one contradicts a status. See ../../README.md.
+
+# rust-analyzer found the call in a macro, and it is listed as a producer call (#1690). That is honest:
+# it isn't counted, and proves nothing. A settled answer (#1789) should turn these into proven rows.
+argument/other-crate: producer call: app/src/lib.rs:98 `t_method_arg`
+argument/twice: producer call: app/src/lib.rs:91 `t_twice`
+argument: producer call: app/src/lib.rs:87 `t_plain`
+macro-forwarded: producer call: app/src/lib.rs:127 `t_forwarded`
+macro-makes-module: producer call: app/src/lib.rs:129 `t_mod_macro`
+matches: producer call: app/src/lib.rs:115 `t_pattern`
+method: producer call: app/src/lib.rs:94:35 `meth`
+method: producer call: app/src/lib.rs:94:51 `meth`
+nested: producer call: app/src/lib.rs:111 `t_nested`
+recursion: producer call: app/src/lib.rs:111 `t_recursive`
+same-name/module: producer call: app/src/lib.rs:116 `t_shadow`
+two-modules/first: producer call: app/src/twice_a/shared.rs:3 `pick`
+
+# One place of the source is calls of two functions, and the second is lost: rust-analyzer resolves
+# the token once. Settling macro gaps must list both, or keep both answers below `complete`.
+two-modules/second: missing: app/src/twice_a/shared.rs:3 `pick`
+
+# Two modules include one file. Its call is listed twice: without a target, and as a producer call at
+# the function's own `include!`. The calls of the function in it are listed without a target, since no
+# module that rust-analyzer describes declares it (#1817).
+two-includes/included: unbound: included/src/lib.rs:15:11 `same`
+two-includes/included: unbound: included/src/lib.rs:15:27 `same`
+two-includes/left: repeated: included/src/piece.rs:2 `selected`
+two-includes/left: unbound, producer call: included/src/piece.rs:2 `selected`
+two-includes/right: repeated: included/src/piece.rs:2 `selected`
+two-includes/right: unbound, producer call: included/src/piece.rs:2 `selected`
+
+# A proven call in code no build compiled: an attribute macro replaces the body that holds the first,
+# and a `cfg` takes out the second. The compiler can't bear the proof out, so a settled answer can't count it.
+proc/attribute/replaced: uncheckable: app/src/lib.rs:109 `t_gutted`
+recovered-file/cfg: uncheckable: app/src/rawdoc.rs:7 `t_raw_cfg`
+
+# Limits that Trellis states: `aliases` and `reExports`, and calls through a trait.
+import-alias: producer call: app/src/lib.rs:117:69 `renamed_import`
+
+# Listed as a producer call, and no build makes it: a `cfg` that is off, in the macro's argument, takes the
+# call out of the expanded code. rust-analyzer resolves the name in it all the same. The answer doesn't
+# count it and stays below `complete`, but the row is wrong. These lines go when #1690 leaves it out.
+cfg/argument: wrong producer call: app/src/lib.rs:100 `t_cfg_in_macro`
+cfg/other-crate-macro: wrong producer call: app/src/lib.rs:101 `t_when_extra`
+
+# The same without a token of the call: the `cfg` is in the macro's body or in the included file.
+cfg/body: wrong producer call: app/src/kept_and_cfg.rs:5 `body_cfg!()`
+include/out-dir-inactive: wrong producer call: app/src/lib.rs:84 `include!(concat!(env!("OUT_DIR"), "/generated.rs"))`
+
+# The compiler runs the macro that is defined before the call, and rust-analyzer the later one.
+macro-defined-twice/second: wrong producer call: app/src/lib.rs:124 `shadowed!()`
+
+# No token of the source at the call spells the function: a macro's body, a derive or another proc macro
+# wrote it, or an included file holds it. Trellis lists a producer call at the macro, the attribute or
+# the `include!` (#1690). As above, it isn't counted and proves nothing.
+arm: producer call: app/src/lib.rs:93 `arms!(a)`
+body/other-crate: producer call: app/src/lib.rs:98 `macros::cross!(t_method_arg(1))`
+body/unhygienic: producer call: app/src/lib.rs:98 `macros::unhygienic!()`
+body: producer call: app/src/lib.rs:92 `body!()`
+concat: producer call: app/src/rawdoc.rs:4 `build_name!(concat)`
+include/out-dir: producer call: OUT_DIR/generated.rs:1 `t_outdir`
+orphan-file/macro: producer call: app/src/lib.rs:118 `orphan_only!()`
+proc/assembles: producer call: app/src/lib.rs:103 `pm::assemble!()`
+proc/attribute/replaces: producer call: app/src/lib.rs:109 `#[pm::gut]`
+proc/attribute: producer call: app/src/lib.rs:108 `#[pm::tag]`
+proc/derive/helper: producer call: app/src/lib.rs:110 `pm::Caller`
+proc/derive: producer call: app/src/lib.rs:110 `pm::Caller`
+proc/from-string: producer call: app/src/lib.rs:103 `pm::code!("crate::t_code(1)")`
+proc/invents: producer call: app/src/lib.rs:103 `pm::invent!()`
+proc/renames: producer call: app/src/lib.rs:104 `pm::rename!(x)`
+proc/swaps: producer call: app/src/lib.rs:105 `pm::swap!(t_swap_a t_swap_b)`
+
+# The same, and nothing is listed. For `shadowed!()`, the row is the other function's: see `second` above.
+include/file: missing: app/gen/piece.inc:1 `t_included`
+macro-defined-twice/first: missing: app/src/lib.rs:124 `shadowed!()`

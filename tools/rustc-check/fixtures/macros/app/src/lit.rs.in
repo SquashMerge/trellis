@@ -1,0 +1,3 @@
+//! A literal only an inactive `cfg` would include: it could name anything.
+macro_rules! lit_when_extra { ($l:literal) => { #[cfg(feature = "extra")] { include!($l) } }; }
+pub fn lit_only() { lit_when_extra!("../gen/lit.inc"); }

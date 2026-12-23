@@ -20,6 +20,7 @@ use super::{
         BasisFor, Bytes, DocumentJoinState, GlobalJoinReads, JoinFacts, JoinSink, JoinStore,
         MethodSummary, OccurrenceRow, ProofIdentities, ProofRef, RelationshipRow,
     },
+    keys::rust_crate_and_impl_type,
     mapped_range, occurrence_endpoints, range_endpoints, rejoin_provenance_id, source_role_sites,
 };
 use crate::{
@@ -74,6 +75,8 @@ pub(crate) fn cursor_sql() -> Vec<String> {
     let mut queries = vec![
         document_claim_sql(false),
         document_claim_sql(true),
+        document_extension_sql(false),
+        document_extension_sql(true),
         DOCUMENT_SQL.to_owned(),
         REVERSE_DOCUMENT_SQL.to_owned(),
     ];
@@ -89,7 +92,17 @@ pub(crate) fn target_callable_sql() -> &'static str {
 
 fn document_claim_sql(filtered: bool) -> String {
     format!(
-        "{} WHERE s.language=?1 AND s.path=?2 ORDER BY c.canonical_bytes,c.claim_id",
+        "{} WHERE s.language=?1 AND s.path=?2 AND c.record_kind<>'useExtension' \
+         ORDER BY c.canonical_bytes,c.claim_id",
+        claim_select(filtered)
+    )
+}
+
+/// One document's `useExtension` claims (#1690). They annotate occurrence claims, so the join
+/// reads them beside its claims, never among them.
+fn document_extension_sql(filtered: bool) -> String {
+    format!(
+        "{} WHERE s.language=?1 AND s.path=?2 AND c.record_kind='useExtension'",
         claim_select(filtered)
     )
 }
@@ -460,8 +473,11 @@ struct DocGroup {
     /// Its bytes are part of the group's build reservation either way.
     declaration_keys: std::cell::OnceCell<BTreeMap<Vec<u8>, Vec<usize>>>,
     /// The `reference` family's gaps as a range index, built on first use (only a producer
-    /// reference's eligibility asks). Its bytes are prepaid in the group's retained charge.
+    /// reference's eligibility asks). Its bytes are prepaid in the group's retained charge, as
+    /// are the next one's.
     reference_gaps: std::cell::OnceCell<super::measured::RangeIndex>,
+    /// The same of its `callee` gaps, for the macros that generate calls (#1690).
+    callee_gaps: std::cell::OnceCell<super::measured::RangeIndex>,
     /// The declarations' ranges as a containment index, built on first use (only a producer
     /// reference's owner asks). Its bytes are prepaid in the group's retained charge.
     declaration_spans: std::cell::OnceCell<super::measured::ContainmentIndex>,
@@ -541,6 +557,7 @@ impl DocGroup {
             declaration_ids,
             declaration_keys: std::cell::OnceCell::new(),
             reference_gaps: std::cell::OnceCell::new(),
+            callee_gaps: std::cell::OnceCell::new(),
             declaration_spans: std::cell::OnceCell::new(),
             declaration_names,
             call_ids,
@@ -703,7 +720,9 @@ fn decode_reserved_claim(
 /// A delta join's copy scan (#1656): the symbols whose global facts the documents the delta
 /// does not inherit may change, held within the scan's own allowance. Captured discovery loads every
 /// document's claims; a candidate (a `delta_copies` row) any of whose claims names one of the
-/// symbols is dropped there, and settled.
+/// symbols is dropped there, and settled. So is one that names an item of a Rust trait `impl` for
+/// one of them: whether the type is declared decides whether an undefined item is external
+/// (#1817).
 struct DeltaScan {
     symbols: HashSet<String>,
 }
@@ -711,20 +730,26 @@ struct DeltaScan {
 impl DeltaScan {
     /// Whether any of `claims` names a scanned symbol.
     fn names(&self, claims: &DocumentClaims) -> bool {
+        let scanned = |text: &str| {
+            self.symbols.contains(text)
+                || rust_crate_and_impl_type(text)
+                    .and_then(|(_, self_type)| self_type)
+                    .is_some_and(|self_type| self.symbols.contains(&self_type))
+        };
         claims
             .claims
             .iter()
-            .any(|claim| names_any(&claim.envelope.raw, &self.symbols))
+            .any(|claim| names_any(&claim.envelope.raw, &scanned))
     }
 }
 
-/// Whether any string anywhere in a claim's raw fact is one of `symbols`: its symbol, a
+/// Whether any string anywhere in a claim's raw fact is `scanned`: its symbol, a
 /// relationship's, an enclosing symbol or a signature occurrence's.
-fn names_any(value: &serde_json::Value, symbols: &HashSet<String>) -> bool {
+fn names_any(value: &serde_json::Value, scanned: &impl Fn(&str) -> bool) -> bool {
     match value {
-        serde_json::Value::String(text) => symbols.contains(text),
-        serde_json::Value::Array(items) => items.iter().any(|item| names_any(item, symbols)),
-        serde_json::Value::Object(fields) => fields.values().any(|item| names_any(item, symbols)),
+        serde_json::Value::String(text) => scanned(text),
+        serde_json::Value::Array(items) => items.iter().any(|item| names_any(item, scanned)),
+        serde_json::Value::Object(fields) => fields.values().any(|item| names_any(item, scanned)),
         _ => false,
     }
 }
@@ -735,6 +760,9 @@ struct DocumentClaims {
     symbol_kinds: BTreeMap<String, Option<i64>>,
     /// Claim index and staged `claim_id`, by proof ID.
     by_proof: BTreeMap<String, (usize, i64)>,
+    /// The expansion account of each annotated occurrence claim, by the occurrence's fact
+    /// digest, with the `useExtension` claim that proves it (#1690).
+    extensions: BTreeMap<String, (semantic::UseExtension, semantic::DerivedFrom)>,
     /// The syntax tree role sites were last read from, and the address and length of the
     /// group text it parsed, until the same document join takes it for the document's direct
     /// type bases; `streaming::join_document` drops any it left. One tree at a time, as when
@@ -748,7 +776,12 @@ impl DocumentClaims {
     fn non_information(&self) -> u64 {
         self.claims
             .iter()
-            .filter(|claim| claim.envelope.record_kind != "symbolInformation")
+            .filter(|claim| {
+                !matches!(
+                    claim.envelope.record_kind.as_str(),
+                    "symbolInformation" | "generatedUse"
+                )
+            })
             .count() as u64
     }
 
@@ -842,11 +875,44 @@ impl DocumentClaims {
             }
             claims.push(claim);
         }
+        let mut extensions = BTreeMap::new();
+        side.ctx.charge(1)?;
+        let mut statement = side
+            .ctx
+            .conn
+            .prepare_cached(&document_extension_sql(side.filtered))?;
+        let mut rows = statement.query(params![document.language, document.path])?;
+        while let Some(row) = rows.next()? {
+            side.ctx.charge(1)?;
+            let canonical = row.get_ref(2)?.as_blob()?;
+            // The decoded claim owns three digests; its envelope is dropped with the row.
+            let retained = sizes::sum(&[
+                sizes::map_entries::<String, (semantic::UseExtension, semantic::DerivedFrom)>(1)?,
+                4 * 64,
+            ])?;
+            reservation.grow(retained)?;
+            let _scratch = side.ctx.live.reserve(8 * canonical.len() as u64)?;
+            let claim = build_claim(row)?;
+            let extension: semantic::UseExtension =
+                serde_json::from_value(claim.envelope.raw).context("staged use extension")?;
+            extensions.insert(
+                extension.occurrence.clone(),
+                (
+                    extension,
+                    semantic::DerivedFrom {
+                        provenance_id: claim.captured_proof_id,
+                        record_kind: semantic::RecordKind::UseExtension,
+                        fact_digest: claim.fact_digest,
+                    },
+                ),
+            );
+        }
         Ok(Self {
             claims,
             coordinates: RefCell::new(None),
             symbol_kinds,
             by_proof,
+            extensions,
             parsed: RefCell::new(None),
             reservation: RefCell::new(reservation),
         })
@@ -1093,6 +1159,27 @@ impl<'a> StagedSide<'a> {
     }
 }
 
+impl StagedSide<'_> {
+    /// One lookup in the index of a loaded group's `family` gaps, which are indexed once: a scan
+    /// of every gap per anchor grew with gaps times uses (#1721).
+    fn gap_index<'g>(
+        &self,
+        index: &'g std::cell::OnceCell<super::measured::RangeIndex>,
+        family: Option<&native::MeasurementSupport>,
+    ) -> Result<&'g super::measured::RangeIndex> {
+        self.charge_reference_work(1)?;
+        if index.get().is_none() {
+            // Charged before it is built; its bytes are prepaid in the group's charge.
+            self.charge_reference_work(family.map_or(0, |family| family.gaps.len()))?;
+        }
+        Ok(index.get_or_init(|| {
+            family
+                .map(super::measured::RangeIndex::of_gaps)
+                .unwrap_or_default()
+        }))
+    }
+}
+
 impl JoinFacts for StagedSide<'_> {
     type Operation = Reservation;
     fn operation(&self) -> Result<Reservation> {
@@ -1202,22 +1289,92 @@ impl JoinFacts for StagedSide<'_> {
     ) -> Result<super::measured::ReferenceGap> {
         let group = self.require_group(&anchor.document)?;
         let family = group.support.get(&semantic::JoinKind::Reference);
-        // The document's gaps are indexed once per loaded group, and each anchor is one
-        // lookup: a scan of every gap per anchor grew with gaps times uses (#1721).
-        let gaps = match group.reference_gaps.get() {
-            Some(gaps) => gaps,
-            None => {
-                // Charged before it is built; its bytes are prepaid in the group's charge.
-                self.charge_reference_work(family.map_or(0, |family| family.gaps.len()))?;
-                group.reference_gaps.get_or_init(|| {
-                    family
-                        .map(super::measured::RangeIndex::of_gaps)
-                        .unwrap_or_default()
-                })
-            }
-        };
-        self.charge_reference_work(1)?;
+        let gaps = self.gap_index(&group.reference_gaps, family)?;
         super::measured::reference_gap(self.revision_id(), &group.document, family, gaps, anchor)
+    }
+
+    fn only_gap_containing(
+        &self,
+        document: &native::DocumentKey,
+        kind: semantic::JoinKind,
+        range: &native::Range,
+    ) -> Result<Option<native::Range>> {
+        let group = self.require_group(document)?;
+        let index = match kind {
+            semantic::JoinKind::Reference => &group.reference_gaps,
+            semantic::JoinKind::Callee => &group.callee_gaps,
+            _ => anyhow::bail!("only call and reference gaps are indexed"),
+        };
+        let family = group.support.get(&kind);
+        if !family.is_some_and(|family| family.available) {
+            return Ok(None);
+        }
+        Ok(self.gap_index(index, family)?.only_containing(range))
+    }
+
+    fn anchor_reserved(
+        &self,
+        document: &native::DocumentKey,
+        range: native::Range,
+        kind: semantic::JoinKind,
+        operation: &mut Reservation,
+    ) -> Result<semantic::MeasuredAnchor> {
+        let group = self.require_group(document)?;
+        anyhow::ensure!(
+            group
+                .text
+                .get(range.start..range.end)
+                .is_some_and(|text| !text.is_empty()),
+            "invalid UTF-8 scalar anchor"
+        );
+        operation.grow(sizes::sum(&[
+            std::mem::size_of::<semantic::MeasuredAnchor>() as u64,
+            sizes::document(&group.document.key)?,
+            self.header.revision.id.len() as u64,
+            group.document.content_hash.len() as u64,
+        ])?)?;
+        Ok(semantic::MeasuredAnchor {
+            document: group.document.key.clone(),
+            revision_id: self.header.revision.id.clone(),
+            content_hash: group.document.content_hash.clone(),
+            range,
+            kind,
+        })
+    }
+
+    fn exact_candidate(
+        &self,
+        document: &native::DocumentKey,
+        range: native::Range,
+        kind: semantic::JoinKind,
+        operation: &mut Reservation,
+    ) -> Result<Option<String>> {
+        let group = self.require_group(document)?;
+        let ids = group.candidates.get(&(range.start, range.end, kind));
+        let Some(id) = ids.filter(|ids| ids.len() == 1).and_then(BTreeSet::first) else {
+            return Ok(None);
+        };
+        operation.grow(sizes::text(id))?;
+        Ok(Some(id.clone()))
+    }
+
+    fn measures_calls(&self, document: &native::DocumentKey) -> Result<bool> {
+        let group = self.require_group(document)?;
+        Ok(group
+            .support
+            .get(&semantic::JoinKind::Callee)
+            .is_some_and(|family| family.available))
+    }
+
+    fn use_extension(
+        &self,
+        claim: &CapturedClaim,
+    ) -> Result<Option<(semantic::UseExtension, semantic::DerivedFrom)>> {
+        Ok(self
+            .local_claims
+            .as_ref()
+            .and_then(|claims| claims.extensions.get(&claim.fact_digest))
+            .cloned())
     }
 
     fn charge_reference_work(&self, units: usize) -> Result<()> {
@@ -1983,10 +2140,18 @@ impl StagedJoin<'_> {
              LEFT JOIN claims c ON c.claim_id=p.claim_id AND p.claim_id>0 \
              LEFT JOIN witness_proofs w ON w.identity_id=p.claim_id AND p.claim_id<0 \
              WHERE {scope}(p.kind IS NOT 2 OR \
-             COALESCE(c.record_kind,w.record_kind) IS NOT 'occurrence' OR \
-             json_extract(o.body,'$.derivedFrom.recordKind') IS NOT 'occurrence' OR \
+             COALESCE(c.record_kind,w.record_kind) IS NOT json_extract(o.body,'$.derivedFrom.recordKind') OR \
+             NOT CASE json_extract(o.body,'$.derivedFrom.recordKind') WHEN 'occurrence' THEN 1 \
+             WHEN 'generatedUse' THEN json_extract(o.body,'$.extensionDerivedFrom') IS NULL ELSE 0 END OR \
              COALESCE(c.proof_id,w.proof_id) IS NOT json_extract(o.body,'$.derivedFrom.provenanceId') OR \
-             COALESCE(c.fact_digest,w.fact_digest) IS NOT json_extract(o.body,'$.derivedFrom.factDigest')) \
+             COALESCE(c.fact_digest,w.fact_digest) IS NOT json_extract(o.body,'$.derivedFrom.factDigest') OR \
+             (json_extract(o.body,'$.extensionDerivedFrom') IS NOT NULL AND \
+             NOT EXISTS(SELECT 1 FROM claims e WHERE e.proof_id=json_extract(o.body,'$.extensionDerivedFrom.provenanceId') \
+             AND e.record_kind='useExtension' \
+             AND e.fact_digest=json_extract(o.body,'$.extensionDerivedFrom.factDigest')) AND \
+             NOT EXISTS(SELECT 1 FROM witness_proofs e WHERE e.proof_id=json_extract(o.body,'$.extensionDerivedFrom.provenanceId') \
+             AND e.record_kind='useExtension' \
+             AND e.fact_digest=json_extract(o.body,'$.extensionDerivedFrom.factDigest')))) \
              LIMIT 1"
         );
         let values: Vec<&dyn rusqlite::ToSql> =
@@ -3538,11 +3703,34 @@ fn stage_copy_candidates(
         crate::store::staging::give_up_scan(conn)?;
         return Ok(());
     }
+    // Whether a package's crate root is declared decides whether its undefined names are
+    // external (#1817). The manifest can stay the same while a root file is added or removed,
+    // and any inherited document may name the package, so a root that appears or disappears
+    // copies nothing. Only a definition declares it, as in `may_be_declared`. The scratch still
+    // holds only the base copies' symbols here.
+    if exists(
+        conn,
+        "SELECT 1 FROM scratch.delta_prior_symbols p \
+         WHERE p.symbol GLOB 'rust-analyzer cargo * crate/' AND p.defined \
+         AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.symbol=p.symbol AND c.presence=1) \
+         UNION ALL \
+         SELECT 1 FROM claims c JOIN coverage v ON v.source_ord=c.source_ord \
+         WHERE v.inherited=0 AND c.symbol GLOB 'rust-analyzer cargo * crate/' AND c.presence=1 \
+         AND NOT EXISTS(SELECT 1 FROM scratch.delta_prior_symbols p \
+                        WHERE p.symbol=c.symbol AND p.defined) \
+         AND NOT EXISTS(SELECT 1 FROM claims i JOIN coverage w ON w.source_ord=i.source_ord \
+                        WHERE i.symbol=c.symbol AND i.presence=1 AND w.inherited=1) \
+         LIMIT 1",
+        &[],
+    )? {
+        crate::store::staging::give_up_scan(conn)?;
+        return Ok(());
+    }
     // The delta copies' presence symbols join the base copies' in the in-memory scratch,
     // under its cap.
     if !crate::store::staging::scratch_write(conn, || {
         conn.execute(
-            "INSERT OR IGNORE INTO scratch.delta_prior_symbols SELECT DISTINCT c.symbol FROM claims c \
+            "INSERT OR IGNORE INTO scratch.delta_prior_symbols SELECT DISTINCT c.symbol,0 FROM claims c \
              JOIN coverage v ON v.source_ord=c.source_ord \
              WHERE v.inherited=0 AND c.symbol IS NOT NULL AND substr(c.symbol,1,6)<>'local '",
             [],

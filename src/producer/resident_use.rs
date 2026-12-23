@@ -138,9 +138,9 @@ impl Driver {
         }
     }
 
-    /// rust-analyzer's driver writes an expansion sidecar beside each artifact (#1690).
+    /// Whether the driver writes an expansion sidecar beside each artifact (#1690).
     pub fn writes_expansions(&self) -> bool {
-        self.native() == Some(NativeDriver::RustAnalyzer)
+        self.native().is_some_and(NativeDriver::writes_expansions)
     }
 
     /// The native driver's kind.
@@ -684,6 +684,19 @@ pub fn write_manifest(server: &Path, manifest: &ServerManifest) -> Result<()> {
 
 // --- Protocol ---
 
+/// The server's stream ended or failed, as it does when the server is stopped (#1840). Every
+/// other error is about what the server wrote.
+#[derive(Debug)]
+pub struct StreamEnded(&'static str);
+
+impl std::fmt::Display for StreamEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for StreamEnded {}
+
 /// One line of at most [`MAX_LINE`] bytes, without its newline. End of input, an oversized
 /// line or one that is not UTF-8 is an error: the lease then fails.
 pub fn read_line(reader: &mut dyn BufRead) -> Result<String> {
@@ -691,16 +704,11 @@ pub fn read_line(reader: &mut dyn BufRead) -> Result<String> {
     let read = reader
         .take(MAX_LINE as u64 + 1)
         .read_until(b'\n', &mut line)
-        .context("resident: read")?;
-    ensure!(read > 0, "resident: end of output");
-    ensure!(
-        line.last() == Some(&b'\n'),
-        if line.len() > MAX_LINE {
-            "resident: line over 1 MiB"
-        } else {
-            "resident: end of output"
-        }
-    );
+        .context(StreamEnded("resident: read"))?;
+    if read == 0 || (line.last() != Some(&b'\n') && line.len() <= MAX_LINE) {
+        return Err(StreamEnded("resident: end of output").into());
+    }
+    ensure!(line.last() == Some(&b'\n'), "resident: line over 1 MiB");
     line.pop();
     String::from_utf8(line).map_err(|_| anyhow!("resident: line is not UTF-8"))
 }
@@ -712,7 +720,7 @@ fn write_line(io: &mut ServerIo, value: &Value) -> Result<()> {
     io.input
         .write_all(&bytes)
         .and_then(|()| io.input.flush())
-        .context("resident: write")
+        .context(StreamEnded("resident: write"))
 }
 
 /// The driver's ready line.
@@ -1143,7 +1151,7 @@ pub fn send_cancel(input: &mut (dyn Write + Send), id: &str, protocol: u64) -> R
     input
         .write_all(&bytes)
         .and_then(|()| input.flush())
-        .context("resident: write")
+        .context(StreamEnded("resident: write"))
 }
 
 /// Read the reply to request `id`.

@@ -85,19 +85,17 @@ pub(in crate::store) fn validate_tuple(
     producer: &str,
     payload: Option<i64>,
 ) -> Result<()> {
-    let row: Option<(String, Option<String>, Option<String>)> = db.query_row(
-        "SELECT context_mode,context_trust,context_input_hash FROM semantic_revision_producers WHERE revision_id=?1 AND id=?2",
-        params![key,producer], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    let row: Option<(String, Option<String>, Option<String>)> = db.prepare_cached("SELECT context_mode,context_trust,context_input_hash FROM semantic_revision_producers WHERE revision_id=?1 AND id=?2")?.query_row(params![key,producer], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     let (mode, trust, hash) = row.context(SelectedIntegrity(
         "incompatible_index: semantic context producer missing".into(),
     ))?;
     profile(producer, &mode, trust.as_deref(), hash.as_deref())?;
-    let missing: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM semantic_basis WHERE payload_id=?1)
+    let missing: bool = db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM semantic_basis WHERE payload_id=?1)
         AND NOT EXISTS(SELECT 1 FROM semantic_projection_contexts WHERE payload_id=?1)",
-        [payload],
-        |r| r.get(0),
-    )?;
+        )?
+        .query_row([payload], |r| r.get(0))?;
     selected_ensure!(
         !missing,
         "incompatible_index: semantic context association missing"

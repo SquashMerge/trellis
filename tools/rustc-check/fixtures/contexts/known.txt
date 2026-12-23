@@ -1,0 +1,93 @@
+# What the check observes with the released driver and Trellis today. The check fails when a line is
+# missing, and when one is no longer true: a change that fixes a case removes its line. A line isn't
+# in itself a broken promise: only a `false ...` one contradicts a status. See ../../README.md.
+
+# The call is there as a producer reference only, which claims no call. That is honest, and listed
+# calls from the producer (#1690, #1789) should turn these into rows.
+block-callee: reference only: dispatch/src/lib.rs:33 `chosen`
+clap/command: reference only: helpers/src/lib.rs:15 `long_version`
+clap/expression: reference only: helpers/src/lib.rs:17 `default_port`
+
+# rust-analyzer found the call in a macro, and it is listed as a producer call (#1690). That is honest:
+# it isn't counted, and proves nothing. A settled answer (#1789) should turn these into proven rows.
+failed-workspace/loaded: producer call: loaded/src/shared.rs:7 `picked`
+one-token-twice: producer call: scopes/src/lib.rs:22 `doubled`
+recursion: producer call: scopes/src/lib.rs:34 `deep`
+two-modules/left: producer call: modules/src/shared.rs:7 `selected`
+
+# One place of the source is calls of two functions, and the second is lost: rust-analyzer resolves
+# the token once. Settling macro gaps must list both, or keep both answers below `complete`.
+duplicate/chosen: missing: scopes/src/lib.rs:9 `run`
+duplicate/other: complete but for procMacros: scopes/src/lib.rs:9 `run`
+duplicate/other: producer call: scopes/src/lib.rs:9 `run`
+two-modules/right: missing: modules/src/shared.rs:7 `selected`
+
+# Two modules load one file, and rust-analyzer gives it the path of one. The call through the other is
+# listed without a target, and keeps the answer below `complete` (#1817). #1819 should prove it.
+two-modules/shared: unbound: modules/src/lib.rs:5:43 `same`
+
+# Every call is listed and proven, but not `complete`: the unproven call above, in another package, has
+# the same name, and an unproven call counts against every function of its name (#1819).
+library-and-binary/shared: textual, where it was complete
+
+# Limits that Trellis states: `aliases` and `reExports`, a function held by a variable, and calls
+# through a trait that could run the function.
+implicit/operator: textual but for dynamicDispatch: relations/src/lib.rs:22 `add`
+relations/function: complete but for functionValues: relations/src/lib.rs:34 `f`
+relations/function: missing: relations/src/lib.rs:34 `f`
+relations/implementation: textual but for dynamicDispatch: relations/src/lib.rs:53 `step`
+relations/implementation: textual but for dynamicDispatch: relations/src/lib.rs:66 `step`
+relations/implementation: textual but for dynamicDispatch: relations/src/lib.rs:69 `step`
+relations/trait: textual but for dynamicDispatch: relations/src/lib.rs:63 `step`
+trait-by-build/left: textual but for dynamicDispatch: relations/src/lib.rs:97 `side`
+trait-by-build/right: textual but for dynamicDispatch: relations/src/lib.rs:97 `side`
+names/function: missing: names/src/lib.rs:27 `renamed`
+same-name/only-trait: textual but for dynamicDispatch: dispatch/src/lib.rs:39 `act`
+same-name/only-trait: textual but for dynamicDispatch: dispatch/src/lib.rs:77 `act`
+same-name/trait: textual but for dynamicDispatch: dispatch/src/lib.rs:39 `act`
+same-name/trait: textual but for dynamicDispatch: dispatch/src/lib.rs:77 `act`
+
+# A call through a trait is listed, and names the function without proof (`pointsHere`).
+implicit/operator: unproven: relations/src/lib.rs:16 `add`
+implicit/operator: unproven: relations/src/lib.rs:19 `add`
+relations/implementation: unproven: relations/src/lib.rs:63 `step`
+relations/trait: unproven: relations/src/lib.rs:53 `step`
+relations/trait: unproven: relations/src/lib.rs:66 `step`
+relations/trait: unproven: relations/src/lib.rs:69 `step`
+same-name/only-trait: unproven: dispatch/src/lib.rs:74 `act`
+same-name/trait: unproven: dispatch/src/lib.rs:61:35 `act`
+same-name/trait: unproven: dispatch/src/lib.rs:61:59 `act`
+
+# One token is `Left`'s method in the library and `Right`'s in the test build. The producer sees one of
+# them, so the answer for the other leaves the caller out, and says that it leaves out one it can't prove.
+trait-by-build/left-implementation: missing: relations/src/lib.rs:97 `side`
+trait-by-build/left-implementation: textual but for callers left out: relations/src/lib.rs:97 `side`
+
+# Two builds, or a nested or shadowing name: Trellis leaves the call it lists unbound.
+library-and-binary/binary: missing: twice/src/shared.rs:7:18 `selected`
+library-and-binary/binary: unbound: twice/src/shared.rs:7:39 `selected`
+library-and-binary/library: missing: twice/src/shared.rs:7:18 `selected`
+library-and-binary/library: unbound: twice/src/shared.rs:7:39 `selected`
+names/function: unbound: names/src/lib.rs:6 `target`
+names/nested: unbound: names/src/lib.rs:16 `target`
+test-shadow: missing: shadow/src/lib.rs:13:22 `chosen`
+test-shadow: unbound: shadow/src/lib.rs:13:5 `chosen`
+
+# Listed as a producer call, and no build makes it: a `cfg` that is off, in the macro's argument, takes the
+# call out of the expanded code. rust-analyzer resolves the name in it all the same. The answer doesn't
+# count it and stays below `complete`, but the row is wrong. These lines go when #1690 leaves it out.
+stripped/argument: wrong producer call: stripped/src/lib.rs:17 `stripped_in_argument`
+
+# The same without a token of the call: the proc macro writes the `cfg` itself.
+stripped/by-macro: wrong producer call: stripped/src/lib.rs:20 `pm::gate!(stripped_by_macro)`
+
+# No token of the source at the call spells the function: a macro's body, a derive or another proc macro
+# wrote it, or an included file holds it. Trellis lists a producer call at the macro, the attribute or
+# the `include!` (#1690). As above, it isn't counted and proves nothing.
+serde/default: producer call: helpers/src/lib.rs:43 `"default_name"`
+serde/deserialize-with: producer call: helpers/src/lib.rs:45 `"read_id"`
+serde/module-deserialize: complete but for procMacros: helpers/src/lib.rs:47 `"codec"`
+serde/module-deserialize: producer call: helpers/src/lib.rs:47 `"codec"`
+serde/module-serialize: complete but for procMacros: helpers/src/lib.rs:47 `"codec"`
+serde/module-serialize: producer call: helpers/src/lib.rs:47 `"codec"`
+serde/skip: producer call: helpers/src/lib.rs:41 `Serialize`

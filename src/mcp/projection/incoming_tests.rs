@@ -92,8 +92,13 @@ fn incoming_empty_and_required_item_closed_shape() {
     for modern in [false, true] {
         let empty = project(fixture(0, false, 0), modern).unwrap();
         let data = &empty["data"];
-        // #1700 adds the page; #1684 the reference sample and its coverage.
-        assert_eq!(data.as_object().unwrap().len(), 16);
+        // #1700 adds the page; #1684 the reference sample and its coverage; #1690 the
+        // producer calls.
+        assert_eq!(data.as_object().unwrap().len(), 17);
+        assert_eq!(
+            data["producerCalls"],
+            json!({"total":0,"omitted":0,"provenance":[]})
+        );
         assert_eq!(
             data["references"],
             json!({"total":0,"omitted":0,"items":[],"provenance":[]})
@@ -660,6 +665,7 @@ fn explore_callers_share_the_points_elsewhere_default() {
             range: offset..offset + limit,
             compact: false,
             local_closure: true,
+            producer_calls: 0,
             paging: None,
         },
         IncomingOmitted {

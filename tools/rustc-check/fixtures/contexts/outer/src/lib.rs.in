@@ -1,0 +1,5 @@
+#[path = "../../loaded/src/shared.rs"]
+pub mod shared;
+pub fn picked() -> i32 {
+    2
+}

@@ -6,8 +6,8 @@
 - **Ratification:** Ratified by the supervisor on 2026-12-22 under the owner's amendment-ratification delegation (2026-11-08).
 - **Amends:** [#1584 input](1584-explore.md#session-selection-and-input), [#1584 applicability](1584-explore.md#applicability-and-defaults), [#1584 rows](1584-explore.md#closed-output-and-rows), [#1584 metadata](1584-explore.md#exact-metadata-and-closure), [#1584 source scope](1584-explore.md#source-scope), [#1584 admission and fit](1584-explore.md#admission-hints-and-fit), [#989 population](989-ranked-callable-metrics.md#query-and-population), [#989 lifecycle](989-ranked-callable-metrics.md#result-and-lifecycle), [metrics population](../../metrics.md#aggregation-and-unavailability), [metrics read reuse](../../metrics.md#rows-shared-with-architecture-556)
 
-`toolVersion` is **76**, assigned once for the #1775 batch after
-#1795 takes 75. `schemaVersion` remains 1 and `metricsVersion` remains
+`toolVersion` is **80** (previously 79, #1840), assigned once for the #1775
+batch. `schemaVersion` remains 1 and `metricsVersion` remains
 `metrics:v1`. This amendment adds no tool, profile, scoring rule, persistent
 state or classic selector. The pre-flip catalog memberships and all existing
 kind defaults remain unchanged. It does not activate amendment 7's budgets.

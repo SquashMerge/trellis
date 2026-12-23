@@ -264,6 +264,8 @@ Trellis writes a batch itself in two flows: a producer run (`trellisRun`) and an
 
 **`generation`.** Every descriptor carries the required, nullable field `generation` (owner ruling 2026-10-30 (#21)): `null` for a batch Trellis did not generate, a closed object for one it did. Like every other descriptor key it must be present, so a descriptor without it fails the closed grammar (`invalid_request: closed descriptor`). `formatVersion` stays 1: the closed grammar itself rejects the old shape, and the format is pre-release. Every key of the object is required and unknown keys are rejected: `origin` (`trellisRun` or `ownerPickup`), `generationId` (32 lowercase hex characters, the run's `runId` for a run), `trustProfile` (`restricted`, `trusted` or null; null exactly for `ownerPickup`), `runtime` (a list of `{name, sha256}`, sorted by name, unique), `observed` and `asserted`. Each of the last two is a list of components drawn from `source`, `config`, `dependencyManifests`, `producerVersion`, `producerExecutable`, `runtime` and `externalInputs`; together they partition all seven. `runtime` is non-empty exactly when `runtime` is observed, and empty exactly when it is asserted. "Observed" means Trellis itself wrote, hashed or verified the component the producer consumed; "asserted" means it did not. `externalInputs` is always asserted.
 
+*Amended by [#1840: the optional `residentFallback` key](../amendments/mcp-readonly-pilot-contract/1840-resident-fallback.md#the-batch-records-the-fallback).*
+
 | Origin and producer | observed | `runtime` |
 |---|---|---|
 | `trellisRun`: scip-typescript | source, config, dependencyManifests, producerVersion, runtime | `[node]` |
@@ -345,6 +347,8 @@ Admission records a determined target in each claim's envelope as `cargoTarget: 
 
 *Amended by [#1602: a symbol key the producer shares is left out, not the artifact](../amendments/contract-v1/1602-shared-symbol-keys.md).*
 
+*Amended by [#1817: an undefined name in the checkout's own crates is not external](../amendments/contract-v1/1817-undeclared-module-paths.md).*
+
 ## Measured anchor joins
 
 | Record.field | Type / nullability | Invariant | Failure or disposition |
@@ -396,6 +400,8 @@ Admission records a determined target in each claim's envelope as `cargoTarget: 
 Exact joins require exact source set, document, revision, content hash and span with one compatible measured candidate. UTF-16 or scalar offsets are first converted against the exact source. An enclosing definition, same name, overlapping span, or reference role is insufficient. Ambiguous, unmatched, and unsupported evidence remains explicit.
 
 *Amended by [#1684: admit a separate producer reference inside one recorded native gap](../amendments/contract-v1/1684-producer-references-in-native-gaps.md#admission-and-proof).*
+
+*Amended by [#1690: a producer call inside one recorded call gap is not an exact join](../amendments/contract-v1/1690-producer-calls.md#producer-calls).*
 
 Join checks are concrete and count distinct compatible measured candidate IDs, not producer facts. A declaration-name anchor on exact bytes whose span equals only measured declaration `S1` is `{status:exact,candidateIds:[S1],diagnostic:null}` and can install a declaration binding. Two producer facts at that anchor that both map to `S1` still yield the same exact join with `[S1]`; their separate provenance is preserved. If the exact anchor instead matches distinct compatible measured declarations `S1` and `S2`, the join is `{status:ambiguous,candidateIds:[S1,S2],diagnostic:"two distinct compatible measured declarations"}` and installs no binding. No compatible measured candidate gives `unmatched` with `[]` and a diagnostic; an unavailable position convention gives `unsupported` with `[]` and a diagnostic. A UTF-16 offset that splits a surrogate pair cannot be converted to a scalar-boundary UTF-8 range: it is an invalid location and atomically rejects the artifact, not an ambiguous or unsupported join.
 
@@ -935,5 +941,8 @@ The independent reviewer must mark every finite item before vectors are authored
 
 <a id="automatic-reruns-660"></a>**Automatic producer re-runs (#660).** *Status: implemented (owner ruling 2026-11-08 on #660, D1–D11).* The orchestration (opt-in, approval, trigger, gates, lease) is in [local topology T09](../local-topology.md#automatic-producer-re-runs-660). For evidence meaning:
 - **`catchingUp` also covers a scheduled or running automatic re-run (D10).** While an approved automatic re-run of producer P is `scheduled` or `running` for the checkout, P's documents that would read `needsReimport`, and its changed documents, read `catchingUp` with reason `producer re-run scheduled`. The language itself is listed at language level with that reason whenever P is `scheduled` or `running`, even when no committed document is pending. Otherwise they read `needsReimport` with its typed reason; after a failed automatic run the reason is `automatic re-run failed: <code>` (D8; storage contention such as `rebuild_in_progress` is not a failure, so P stays `scheduled` and reads `catchingUp`, owner ruling 2026-11-18 (#1216)). Only this **label** comes from published runtime state. Evidence, coverage, freshness, projection pins and traversal boundaries still come from the selected committed revision, so a `catchingUp` label never makes old evidence current, and traversal reports the same boundary it reports for `needsReimport`.
+
+  *Amended by [#1834: a manual import is due one resident run](../amendments/local-topology/1834-resident-run-after-manual.md).*
+
 - **Strict basis (D5).** An automatic run's result is a fresh generated import: the strict original basis rule applies, and the #650 retained-recovery exception does not extend to it. No partial or below-head result is published.
 - **Top-level note (D11).** Evidence answers carry a top-level per-language note of these states, projected from the same per-language state that describe reports. Its wire shape is the [MCP #660 amendment](../mcp-readonly-pilot-contract.md#amendment-660-semanticstatus-on-evidence-answers), which is on the wire at `toolVersion` 28.

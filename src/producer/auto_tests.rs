@@ -74,6 +74,7 @@ fn head(native: &str, revision: u64, names: &[&str]) -> AutoRunHead {
             .map(|name| ((*name).to_owned(), true))
             .collect(),
         deltas: BTreeMap::new(),
+        full_runs: BTreeMap::new(),
     }
 }
 
@@ -258,6 +259,165 @@ fn delta_count_and_unknown_base_age_make_a_full_run_due() {
     let decision = at(&mut s, &live(), base, 10 * 24 * 3600);
     assert_eq!(decision.action, Action::None);
     assert_eq!(decision.next_deadline, None);
+}
+
+// --- an import a manual run made (#1834) ---
+
+/// `producer`'s selected full batch, written by run `run_id`.
+fn full_run(producer: &str, run_id: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([(producer.to_owned(), run_id.to_owned())])
+}
+
+/// `config` with `producer`'s resident server on.
+fn resident_config(producer: &str, quiet: u64, min_interval: u64) -> ConfigState {
+    let ConfigState::Valid(mut tables) = config(&[producer], quiet, min_interval) else {
+        unreachable!()
+    };
+    tables.get_mut(producer).unwrap().resident = true;
+    ConfigState::Valid(tables)
+}
+
+/// Sources where ALPHA, approved and with a resident server, is not due for an edit, and its
+/// selection is a manual run's.
+fn manual_sources() -> Arc<FakeSources> {
+    let src = FakeSources::new(&[], resident_config(ALPHA, 10, 60));
+    src.edit(|src| {
+        src.approvals = BTreeMap::from([(ALPHA.to_owned(), valid(ALPHA))]);
+        src.full_runs = full_run(ALPHA, "manual");
+    });
+    src
+}
+
+/// ALPHA approved, with a resident server, at a head no edit makes it due at, whose selection a
+/// manual run imported.
+fn after_manual_run(base: Instant) -> OwnerState {
+    let mut s = ready(&[ALPHA], base);
+    s.config = resident_config(ALPHA, 10, 60);
+    let mut head = head("h1", 1, &[]);
+    head.full_runs = full_run(ALPHA, "manual");
+    s.set_head(head, base);
+    s.refresh_follow_ups(&*manual_sources(), NOW_MS);
+    s
+}
+
+#[test]
+fn a_manual_import_is_due_a_resident_run_under_the_usual_quiet_time_and_gates() {
+    let base = Instant::now();
+    let mut s = after_manual_run(base);
+    let early = at(&mut s, &live(), base, 9);
+    assert_eq!(early.action, Action::None);
+    assert_eq!(early.statuses[ALPHA].state, AutoState::Scheduled);
+    let gated = at_gated(&mut s, &live(), base, 10, &mut |_| Some(Gate::Battery));
+    assert_eq!(gated.action, Action::None);
+    assert_eq!(gated.statuses[ALPHA].state, AutoState::Deferred);
+    let mut s = after_manual_run(base);
+    s.last_start.insert(ALPHA.into(), NOW_MS);
+    assert_eq!(at(&mut s, &live(), base, 59).action, Action::None);
+    assert_eq!(
+        at(&mut s, &live(), base, 60).action,
+        Action::Start(ALPHA.into())
+    );
+}
+
+#[test]
+fn a_manual_import_is_not_due_without_a_resident_server_or_an_approval() {
+    let base = Instant::now();
+    // Resident off, and an import that is not a manual run an automatic one would repeat: an
+    // automatic run's, one with overrides, or one under another trust profile.
+    let mut off = after_manual_run(base);
+    off.config = config(&[ALPHA], 10, 60);
+    let mut other = after_manual_run(base);
+    let mut unchanged = head("h1", 2, &[]);
+    unchanged.full_runs = full_run(ALPHA, "auto");
+    other.set_head(unchanged, base);
+    other.refresh_follow_ups(&*manual_sources(), NOW_MS);
+    for s in [&mut off, &mut other] {
+        let decision = at(s, &live(), base, 3600);
+        assert_eq!(decision.action, Action::None);
+        assert_eq!(decision.statuses[ALPHA].state, AutoState::Idle);
+        assert_eq!(decision.next_deadline, None);
+    }
+    let mut unapproved = after_manual_run(base);
+    unapproved
+        .approvals
+        .insert(ALPHA.into(), ApprovalRead::Absent);
+    let decision = at(&mut unapproved, &live(), base, 3600);
+    assert_eq!(decision.action, Action::None);
+    assert_eq!(decision.statuses[ALPHA].state, AutoState::NeedsApproval);
+}
+
+/// A failed follow-up stays visible as `failed` and never starts again at that head, before or
+/// after a restart; its manual import is current, so the failure is no re-import reason. The
+/// same failure of a run the head needed is one.
+#[test]
+fn a_failed_follow_up_is_shown_and_not_retried_at_its_head() {
+    let base = Instant::now();
+    let failure = Failure {
+        code: "timed_out".into(),
+        basis: "h1".into(),
+    };
+    let mut s = after_manual_run(base);
+    s.last_failure.insert(ALPHA.into(), failure.clone());
+    let mut restarted = OwnerState::seeded(
+        BTreeMap::from([(
+            ALPHA.to_owned(),
+            Seed {
+                run_id: "run".into(),
+                created_at: NOW_MS,
+                failure: Some(failure.clone()),
+            },
+        )]),
+        NOW_MS,
+        Intervals::default(),
+    );
+    let fresh = after_manual_run(base);
+    restarted.config = fresh.config;
+    restarted.approvals = fresh.approvals;
+    restarted.head = fresh.head;
+    for s in [&mut s, &mut restarted] {
+        let decision = at(s, &live(), base, 24 * 3600);
+        assert_eq!(decision.action, Action::None);
+        let status = &decision.statuses[ALPHA];
+        assert_eq!(status.state, AutoState::Failed);
+        assert_eq!(
+            status.reason.as_deref(),
+            Some("automatic re-run failed: timed_out")
+        );
+        assert!(status.evidence_current);
+    }
+    let mut needed = ready(&[ALPHA], base);
+    needed.last_failure.insert(ALPHA.into(), failure);
+    let status = &at(&mut needed, &live(), base, 3600).statuses[ALPHA];
+    assert_eq!(status.state, AutoState::Failed);
+    assert!(!status.evidence_current);
+}
+
+/// Only a failure of a run the evidence needs is a language's re-import reason; a scheduled
+/// follow-up still says catching up.
+#[test]
+fn a_failed_follow_up_labels_no_language() {
+    let label = |state, evidence_current| {
+        let owner = AutoRunOwner::default();
+        let mut status = AutoRunStatus::bare(true, state, Some("why".into()));
+        status.evidence_current = evidence_current;
+        owner
+            .published
+            .lock()
+            .unwrap()
+            .statuses
+            .insert("rust-analyzer".into(), status);
+        (owner.labels(), owner.attention().len())
+    };
+    let (labels, attention) = label(AutoState::Failed, true);
+    assert_eq!(labels, crate::store::AutoRunLabels::default());
+    assert_eq!(attention, 1, "the failure still needs the owner");
+    assert_eq!(label(AutoState::Failed, false).0.failed["rust"], "why");
+    assert!(
+        label(AutoState::Scheduled, true)
+            .0
+            .catching_up
+            .contains("rust")
+    );
 }
 
 #[test]
@@ -1502,6 +1662,19 @@ struct Src {
     pin_revision: u64,
     native: String,
     due: Vec<String>,
+    full_runs: BTreeMap<String, String>,
+    /// The usable resident driver.
+    driver: bool,
+    /// `pin` fails.
+    pin_error: bool,
+    /// `repeats_manual_run` fails.
+    follow_up_error: bool,
+    /// The manual run's record can't be read.
+    record_unreadable: bool,
+    /// The clock a failing `pin` or `head` moves by the time it was busy.
+    busy: Option<(Arc<FakeClock>, Duration)>,
+    follow_up_calls: usize,
+    driver_calls: usize,
     configs: VecDeque<ConfigState>,
     approvals: BTreeMap<String, ApprovalRead>,
     seed: BTreeMap<String, Seed>,
@@ -1509,6 +1682,14 @@ struct Src {
     pin_calls: usize,
     head_calls: usize,
     config_calls: usize,
+}
+
+impl Src {
+    fn wait_if_busy(&self, fails: bool) {
+        if let Some((clock, time)) = self.busy.as_ref().filter(|_| fails) {
+            clock.advance(*time);
+        }
+    }
 }
 
 struct FakeSources(Mutex<Src>);
@@ -1519,6 +1700,14 @@ impl FakeSources {
             pin_revision: 1,
             native: "h1".into(),
             due: names.iter().map(|name| (*name).to_owned()).collect(),
+            full_runs: BTreeMap::new(),
+            driver: true,
+            pin_error: false,
+            follow_up_error: false,
+            record_unreadable: false,
+            busy: None,
+            follow_up_calls: 0,
+            driver_calls: 0,
             configs: VecDeque::from([enabled]),
             approvals: names
                 .iter()
@@ -1546,12 +1735,15 @@ impl AutoRunSources for FakeSources {
     fn pin(&self) -> Result<IndexPin> {
         let mut src = self.0.lock().unwrap();
         src.pin_calls += 1;
+        src.wait_if_busy(src.pin_error);
+        anyhow::ensure!(!src.pin_error, "storage_busy: injected");
         Ok(pin(src.pin_revision))
     }
 
     fn head(&self, producers: &[&str]) -> Result<AutoRunHead> {
         let mut src = self.0.lock().unwrap();
         src.head_calls += 1;
+        src.wait_if_busy(src.head_error);
         anyhow::ensure!(!src.head_error, "storage_busy: injected");
         Ok(AutoRunHead {
             pin: pin(src.pin_revision),
@@ -1561,6 +1753,7 @@ impl AutoRunSources for FakeSources {
                 .map(|name| ((*name).to_owned(), src.due.iter().any(|due| due == name)))
                 .collect(),
             deltas: BTreeMap::new(),
+            full_runs: src.full_runs.clone(),
         })
     }
 
@@ -1586,6 +1779,29 @@ impl AutoRunSources for FakeSources {
 
     fn seed(&self) -> BTreeMap<String, Seed> {
         self.0.lock().unwrap().seed.clone()
+    }
+
+    /// Run `manual` was a manual one, under the approved trust profile and settings.
+    fn repeats_manual_run(
+        &self,
+        _producer: &str,
+        run_id: &str,
+        trust: TrustProfile,
+        _pin: IndexPin,
+    ) -> Result<Option<bool>> {
+        let mut src = self.0.lock().unwrap();
+        src.follow_up_calls += 1;
+        anyhow::ensure!(!src.follow_up_error, "storage_busy: injected");
+        Ok(
+            (!src.record_unreadable)
+                .then_some(run_id == "manual" && trust == TrustProfile::Trusted),
+        )
+    }
+
+    fn resident_driver(&self, _producer: &str) -> bool {
+        let mut src = self.0.lock().unwrap();
+        src.driver_calls += 1;
+        src.driver
     }
 }
 
@@ -2294,4 +2510,311 @@ fn resident_policy_follows_config_and_approval() {
     );
     s.config = ConfigState::Missing;
     assert_eq!(s.resident_policy(), Default::default());
+}
+
+/// One follow-up per manual import (#1834): the automatic import, resident or fallen back to
+/// the batch command, ends it; a later manual import at the same head is due once more.
+#[test]
+fn loop_starts_one_resident_run_per_manual_import() {
+    let rt = FakeRuntime::new();
+    let src = manual_sources();
+    let harness = Harness::start(&rt, &src, immediate());
+    for launches in 1..=2 {
+        rt.wait_for("the follow-up", |state| state.launches.len() == launches);
+        // Its import publishes a selection of its own before its outcome is stored.
+        src.edit(|src| {
+            src.pin_revision += 1;
+            src.full_runs = full_run(ALPHA, "auto");
+        });
+        rt.finish(finished(AutoOutcome::Imported));
+        rt.outcome_applied(launches as u64);
+        harness.signal();
+        harness.signal();
+        assert_eq!(rt.launches().len(), launches);
+        assert_eq!(harness.status(ALPHA).state, AutoState::Idle);
+        if launches == 1 {
+            src.edit(|src| {
+                src.pin_revision += 1;
+                src.full_runs = full_run(ALPHA, "manual");
+            });
+            harness.signal();
+        }
+    }
+}
+
+/// The wait the owner is in, once it has settled.
+fn current_wait(rt: &FakeRuntime) -> Duration {
+    rt.quiesce();
+    rt.state.lock().unwrap().waits.last().unwrap().1
+}
+
+/// A run ended and the read that would show its import fails: the head from before the run is
+/// no basis for another start, for an edit's run as for a follow-up. The read is tried again
+/// with no signal, after a wait that starts once the busy read, here one of 5 s, gave up.
+#[test]
+fn loop_starts_nothing_on_a_head_it_could_not_read_again() {
+    let edited = || FakeSources::new(&[ALPHA], config(&[ALPHA], 10, 60));
+    for (src, pin_fails) in [
+        (manual_sources(), true),
+        (manual_sources(), false),
+        (edited(), true),
+        (edited(), false),
+    ] {
+        let rt = FakeRuntime::new();
+        let harness = Harness::start(&rt, &src, immediate());
+        rt.wait_for("the launch", |state| state.launches.len() == 1);
+        src.edit(|src| {
+            src.pin_revision += 1;
+            src.due.clear();
+            src.full_runs = full_run(ALPHA, "auto");
+            src.pin_error = pin_fails;
+            src.head_error = !pin_fails;
+            src.busy = Some((harness.clock.clone(), secs(5)));
+        });
+        rt.finish(finished(AutoOutcome::Imported));
+        rt.outcome_applied(1);
+        assert_eq!(rt.launches().len(), 1);
+        assert_eq!(current_wait(&rt), READ_RETRY);
+
+        // Each further failure waits longer.
+        harness.clock.advance(READ_RETRY);
+        rt.expire();
+        assert_eq!(current_wait(&rt), READ_RETRY * 2);
+
+        src.edit(|src| {
+            src.pin_error = false;
+            src.head_error = false;
+        });
+        harness.clock.advance(READ_RETRY * 2);
+        rt.expire();
+        rt.quiesce();
+        assert_eq!(harness.status(ALPHA).state, AutoState::Idle);
+        assert_eq!(rt.launches().len(), 1);
+        harness.signal();
+        assert_eq!(rt.launches().len(), 1);
+    }
+}
+
+/// ALPHA, resident, with a manual import, and BETA, which an edit makes due.
+fn two_sources() -> (Arc<FakeSources>, ConfigState) {
+    let ConfigState::Valid(mut tables) = config(&[ALPHA, BETA], 10, 60) else {
+        unreachable!()
+    };
+    tables.get_mut(ALPHA).unwrap().resident = true;
+    let src = FakeSources::new(&[ALPHA, BETA], ConfigState::Valid(tables.clone()));
+    src.edit(|src| {
+        src.due = vec![BETA.to_owned()];
+        src.full_runs = full_run(ALPHA, "manual");
+    });
+    (src, ConfigState::Valid(tables))
+}
+
+/// Contention over one producer's follow-up starts no other producer either, and the producer
+/// keeps its status and its place.
+#[test]
+fn loop_starts_nothing_while_one_follow_up_is_undecided() {
+    let rt = FakeRuntime::new();
+    rt.with(|state| state.intent = true);
+    let (src, _) = two_sources();
+    src.edit(|src| src.due.clear());
+    let harness = Harness::start(&rt, &src, immediate());
+    rt.quiesce();
+    let before = harness.status(ALPHA);
+    assert_eq!(before.state, AutoState::Scheduled);
+
+    harness.clock.advance(secs(5));
+    src.edit(|src| {
+        src.pin_revision += 1;
+        src.due = vec![BETA.to_owned()];
+        src.follow_up_error = true;
+    });
+    rt.with(|state| state.intent = false);
+    harness.signal();
+    assert!(rt.launches().is_empty());
+    assert_eq!(harness.status(ALPHA), before);
+    assert_eq!(harness.status(BETA).state, AutoState::Scheduled);
+    assert_eq!(current_wait(&rt), READ_RETRY);
+
+    src.edit(|src| src.follow_up_error = false);
+    harness.clock.advance(READ_RETRY);
+    rt.expire();
+    rt.wait_for("the oldest due", |state| state.launches.len() == 1);
+    assert_eq!(rt.launches()[0].0, ALPHA);
+}
+
+/// The same in the recheck just before a start, which reads that ALPHA became resident.
+#[test]
+fn loop_starts_nothing_when_the_recheck_meets_contention() {
+    let rt = FakeRuntime::new();
+    let (src, resident) = two_sources();
+    src.edit(|src| {
+        src.configs = VecDeque::from([config(&[ALPHA, BETA], 10, 60), resident]);
+        src.follow_up_error = true;
+    });
+    let harness = Harness::start(&rt, &src, immediate());
+    assert_eq!(current_wait(&rt), READ_RETRY);
+    assert!(rt.launches().is_empty());
+    src.edit(|src| src.follow_up_error = false);
+    harness.clock.advance(READ_RETRY);
+    rt.expire();
+    rt.wait_for("a launch", |state| state.launches.len() == 1);
+}
+
+/// The approval is read again with a changed pin, also when the first read of that pin failed.
+#[test]
+fn loop_reads_the_approval_after_a_failed_pin_read() {
+    let rt = FakeRuntime::new();
+    let src = manual_sources();
+    src.edit(|src| src.approvals.clear());
+    let harness = Harness::start(&rt, &src, immediate());
+    rt.quiesce();
+    src.edit(|src| {
+        src.pin_error = true;
+        src.pin_revision += 1;
+    });
+    harness.signal();
+    src.edit(|src| {
+        src.pin_error = false;
+        src.approvals = BTreeMap::from([(ALPHA.to_owned(), valid(ALPHA))]);
+    });
+    harness.clock.advance(READ_RETRY);
+    rt.expire();
+    rt.wait_for("the follow-up", |state| state.launches.len() == 1);
+}
+
+/// A record an I/O error hides is asked for again at the next pass, and holds nothing back.
+#[test]
+fn loop_asks_again_for_a_record_it_could_not_read() {
+    let rt = FakeRuntime::new();
+    let src = manual_sources();
+    src.edit(|src| src.record_unreadable = true);
+    let harness = Harness::start(&rt, &src, immediate());
+    assert_eq!(current_wait(&rt), BACKSTOP);
+    assert_eq!(harness.status(ALPHA).state, AutoState::Idle);
+    src.edit(|src| src.record_unreadable = false);
+    harness.clock.advance(BACKSTOP);
+    rt.expire();
+    rt.wait_for("the follow-up", |state| state.launches.len() == 1);
+}
+
+#[test]
+fn only_an_io_error_may_pass() {
+    let io = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    assert!(is_io(&anyhow::Error::new(io).context("read run.json")));
+    assert!(!is_io(&anyhow::anyhow!(
+        "producer_state_corrupt: run record"
+    )));
+}
+
+/// The settings are derived once per selection, however often the owner wakes; contention there
+/// is tried again soon.
+#[test]
+fn loop_decides_a_follow_up_once_per_selection_and_retries_contention() {
+    let rt = FakeRuntime::new();
+    let src = manual_sources();
+    src.edit(|src| {
+        src.follow_up_error = true;
+        src.driver = false;
+    });
+    let harness = Harness::start(&rt, &src, immediate());
+    assert_eq!(current_wait(&rt), READ_RETRY);
+    assert_eq!(harness.status(ALPHA).state, AutoState::Idle);
+    src.edit(|src| src.follow_up_error = false);
+    harness.clock.advance(READ_RETRY);
+    rt.expire();
+    rt.quiesce();
+    let calls = src.0.lock().unwrap().follow_up_calls;
+    harness.signal();
+    harness.signal();
+    assert_eq!(src.0.lock().unwrap().follow_up_calls, calls);
+    assert!(rt.launches().is_empty());
+}
+
+/// Nothing is asked about a producer that a follow-up can't be due for: its resident server is
+/// off, it has no valid approval, an edit makes it due, or its run failed at this head.
+#[test]
+fn loop_asks_only_about_a_producer_a_follow_up_could_start() {
+    let off = manual_sources();
+    off.edit(|src| src.configs = VecDeque::from([config(&[ALPHA], 10, 60)]));
+    let unapproved = manual_sources();
+    unapproved.edit(|src| src.approvals.clear());
+    let edited = manual_sources();
+    edited.edit(|src| src.due = vec![ALPHA.to_owned()]);
+    let failed = manual_sources();
+    failed.edit(|src| {
+        src.seed = BTreeMap::from([(
+            ALPHA.to_owned(),
+            Seed {
+                run_id: "run".into(),
+                created_at: NOW_MS,
+                failure: Some(Failure {
+                    code: "timed_out".into(),
+                    basis: "h1".into(),
+                }),
+            },
+        )]);
+    });
+    for (src, state) in [
+        (off, AutoState::Idle),
+        (unapproved, AutoState::NeedsApproval),
+        (edited, AutoState::Running),
+        (failed, AutoState::Failed),
+    ] {
+        let rt = FakeRuntime::new();
+        let harness = Harness::start(&rt, &src, immediate());
+        rt.quiesce();
+        harness.signal();
+        assert_eq!(harness.status(ALPHA).state, state);
+        let src = src.0.lock().unwrap();
+        assert_eq!((src.follow_up_calls, src.driver_calls), (0, 0), "{state:?}");
+    }
+}
+
+/// `resident` is turned on after the driver went away: the driver is looked at when the
+/// decision is made, so nothing starts until it is back. It raises no signal: the backstop
+/// finds it.
+#[test]
+fn loop_needs_the_driver_when_it_decides() {
+    let rt = FakeRuntime::new();
+    let src = manual_sources();
+    src.edit(|src| src.configs = VecDeque::from([config(&[ALPHA], 10, 60)]));
+    let harness = Harness::start(&rt, &src, immediate());
+    rt.quiesce();
+    src.edit(|src| {
+        src.driver = false;
+        src.configs = VecDeque::from([resident_config(ALPHA, 10, 60)]);
+    });
+    harness.clock.advance(BACKSTOP);
+    rt.expire();
+    rt.quiesce();
+    assert_eq!(harness.status(ALPHA).state, AutoState::Idle);
+    assert!(rt.launches().is_empty());
+    src.edit(|src| src.driver = true);
+    harness.clock.advance(BACKSTOP);
+    rt.expire();
+    rt.wait_for("the follow-up", |state| state.launches.len() == 1);
+}
+
+/// The first manual run publishes its import before it writes the approval. Its end, which the
+/// runtime signals, makes the owner read the approval: no wait for the backstop.
+#[test]
+fn loop_reads_the_approval_when_a_manual_run_ends() {
+    let rt = FakeRuntime::new();
+    rt.with(|state| state.slot = Some(RunOrigin::Manual));
+    let src = manual_sources();
+    src.edit(|src| src.approvals.clear());
+    let harness = Harness::start(&rt, &src, immediate());
+    src.edit(|src| src.pin_revision += 1);
+    harness.signal();
+    assert_eq!(harness.status(ALPHA).state, AutoState::NeedsApproval);
+    src.edit(|src| {
+        src.approvals = BTreeMap::from([(ALPHA.to_owned(), valid(ALPHA))]);
+    });
+    rt.with(|state| {
+        state.slot = None;
+        state.version += 1;
+    });
+    rt.wait_for("the follow-up", |state| state.launches.len() == 1);
+    assert_eq!(harness.clock.elapsed(), Duration::ZERO);
+    assert_eq!(rt.state.lock().unwrap().expired, 0);
 }

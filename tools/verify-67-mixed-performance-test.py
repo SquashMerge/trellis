@@ -259,7 +259,7 @@ class SchemaParity(unittest.TestCase):
                                      "factDigest": HEX})
             proof = dict(body, basis={"revisionId": view.r1, "sourceSetId": view.source_set,
                                      "sourceManifestHash": HEX})
-            db.executemany("INSERT INTO semantic_producer_references VALUES(?,1,2,'javascript','js/b.js',?,NULL,0,?)",
+            db.executemany("INSERT INTO semantic_producer_references VALUES(?,1,2,'javascript','js/b.js',?,NULL,0,?,0)",
                            [(row, bytes.fromhex(sid[7:]), json.dumps(fact)) for row in (payload, payload + 1)])
             db.executemany("INSERT INTO semantic_reference_regions VALUES(?,1,2,?)",
                            [(row, json.dumps(proof)) for row in (payload, payload + 1)])

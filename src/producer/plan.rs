@@ -8,7 +8,8 @@ use super::profiles::{self, GenerationTable, Row, Rules, Stub, Target};
 use super::settings::{Overrides, Setting};
 use super::state::{RunRecord, StateDir};
 use super::worktree::{self, RetainedInputs};
-use super::{PLAN_CHANGED, PRODUCER_UNAVAILABLE, TrustProfile};
+use super::{PLAN_CHANGED, PRODUCER_UNAVAILABLE, ProducerName, TrustProfile};
+use crate::model::IndexPin;
 use crate::native_ids::canonical;
 use crate::scip_admission::PinnedProducer;
 use crate::semantic_batch::descriptor::SourceManifestHasher;
@@ -22,7 +23,22 @@ use std::path::{Path, PathBuf};
 pub const TIMEOUT_SECS: std::ops::RangeInclusive<u64> = 1..=14400;
 pub const MEMORY_MIB: std::ops::RangeInclusive<u64> = 64..=65536;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
+/// The memory bound of a run that names none, and the least one rust-analyzer gets.
 pub const DEFAULT_MEMORY_MIB: u64 = 8192;
+/// The most memory rust-analyzer gets by default (#1840).
+const RUST_ANALYZER_MEMORY_MIB: u64 = 16384;
+
+/// The memory bound of a run of `producer` that names none, on a machine with `machine_mib` of
+/// memory (`None` when unknown). rust-analyzer gets half of the machine, from 8192 to 16384
+/// (#1840); every other producer 8192, because a Node producer's heap follows the bound.
+pub fn default_memory_mib(producer: &str, machine_mib: Option<u64>) -> u64 {
+    if producer != ProducerName::RustAnalyzer.as_str() {
+        return DEFAULT_MEMORY_MIB;
+    }
+    machine_mib.map_or(DEFAULT_MEMORY_MIB, |machine| {
+        (machine / 2).clamp(DEFAULT_MEMORY_MIB, RUST_ANALYZER_MEMORY_MIB)
+    })
+}
 /// Daemon operation payloads are closed and at most this large.
 pub const MAX_PAYLOAD_BYTES: usize = 16 * 1024;
 const MAX_EXECUTABLE_BYTES: usize = 4096;
@@ -417,6 +433,22 @@ pub(crate) fn settings_sha256(settings: &[Setting]) -> String {
     hex::encode(Sha256::digest(canonical(&Value::Array(effective))))
 }
 
+/// [`settings_sha256`] of the settings an automatic run of `row` would use at `pin`: the ones
+/// derived there, with no override (#1834). It reads the retained inputs, not the document
+/// inventory: the document paths shape a run's generated files, never its settings.
+pub(crate) fn derived_settings_sha256(store: &Store, pin: IndexPin, row: Row) -> Result<String> {
+    let inputs = store.with_native_reader(pin, |reader| RetainedInputs::read(reader))?;
+    let settings = settings_for(
+        row,
+        &mut profiles::rules(&row),
+        &inputs,
+        &[],
+        Path::new(store.workspace_root()),
+        &Overrides::default(),
+    )?;
+    Ok(settings_sha256(&settings))
+}
+
 /// The key of a run's kept build data (#1414), or `None` for a producer that keeps none: the
 /// SHA-256 of everything that changes its build outputs. That is the producer pin and its
 /// verified launcher, the toolchain, the trust profile, the runtime executables, the declared
@@ -452,14 +484,15 @@ pub fn build_data_key(prepared: &Prepared) -> Option<String> {
 
 /// The producer's settings, read from the retained root inputs (and, for a scip-typescript
 /// package `extends`, the checkout's `node_modules`), with `overrides` replacing them.
+/// `requested_paths` are the paths of the documents in the producer's languages.
 pub(crate) fn settings_for(
     row: Row,
     rules: &mut Rules,
-    basis: &Basis,
+    inputs: &RetainedInputs,
+    requested_paths: &[String],
     workspace: &Path,
     overrides: &Overrides,
 ) -> Result<Vec<Setting>> {
-    let inputs = &basis.inputs;
     use super::ProducerName::{Pyrefly, RustAnalyzer, ScipJava, ScipTypescript};
     match row.target {
         Target::Real(ScipTypescript) => {
@@ -474,7 +507,7 @@ pub(crate) fn settings_for(
         }
         Target::Real(Pyrefly) => {
             let settings = super::settings::python(rules, inputs, row.trust, overrides)?;
-            super::settings::pyrefly_module_names(rules, &basis.requested_paths, inputs)?;
+            super::settings::pyrefly_module_names(rules, requested_paths, inputs)?;
             Ok(settings)
         }
         Target::Real(ScipJava) => super::settings::java(
@@ -587,7 +620,8 @@ pub fn prepare(store: &Store, request: &PlanRequest, stub: Option<&Stub>) -> Res
     let settings = settings_for(
         row,
         &mut rules,
-        &basis,
+        &basis.inputs,
+        &basis.requested_paths,
         Path::new(store.workspace_root()),
         &request.settings,
     )?;

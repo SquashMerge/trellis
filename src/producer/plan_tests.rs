@@ -565,12 +565,11 @@ fn a_real_capture_retains_the_new_inputs_a_plan_reads() {
     )
     .unwrap();
     let mut rules = profiles::rules(&row);
-    let mut with_inputs = basis("revision:v2:a");
-    with_inputs.inputs = inputs;
     let settings = plan::settings_for(
         row,
         &mut rules,
-        &with_inputs,
+        &inputs,
+        &[],
         &root,
         &super::settings::Overrides::default(),
     )

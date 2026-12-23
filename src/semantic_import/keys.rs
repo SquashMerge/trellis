@@ -126,6 +126,92 @@ pub(super) fn using_key<G: GlobalJoinReads>(
     Ok((symbol.to_owned(), library.cloned()))
 }
 
+/// The symbol of the crate root module of a global rust-analyzer `symbol`'s package, and, for
+/// an item of a trait `impl`, the symbol of the `impl`'s self type if the module that holds the
+/// `impl` declares it: `a/T#` for `a/impl#[T][Trait]f().`. `None` for any other producer's
+/// symbol.
+pub(super) fn rust_crate_and_impl_type(symbol: &str) -> Option<(String, Option<String>)> {
+    let mut fields = symbol.splitn(5, ' ');
+    let (scheme, manager) = (fields.next()?, fields.next()?);
+    let (_name, _version, descriptors) = (fields.next()?, fields.next()?, fields.next()?);
+    if (scheme, manager) != ("rust-analyzer", "cargo") {
+        return None;
+    }
+    let header = symbol.len() - descriptors.len();
+    let root = format!("{}crate/", &symbol[..header]);
+    // Past the leading module names: an item at the crate root has none.
+    let mut at = header;
+    while let Some(end) = name_end(symbol, at) {
+        if symbol.as_bytes().get(end) != Some(&b'/') {
+            break;
+        }
+        at = end + 1;
+    }
+    let self_type = symbol[at..].strip_prefix("impl#[").and_then(|_| {
+        let start = at + "impl#[".len();
+        let end = name_end(symbol, start)?;
+        if !symbol[end..].starts_with("][") {
+            return None;
+        }
+        // A generic type is written with its arguments, in backticks: `S<T>`.
+        let name = symbol[start..end].trim_matches('`');
+        let name = name.split('<').next().unwrap_or(name);
+        Some(format!("{}{name}#", &symbol[..at]))
+    });
+    Some((root, self_type))
+}
+
+/// The end of the descriptor name at `at`: plain, or in backticks, where a doubled backtick is
+/// one of its characters. `None` when there is none, or its backtick is never closed.
+fn name_end(symbol: &str, mut at: usize) -> Option<usize> {
+    let bytes = symbol.as_bytes();
+    if bytes.get(at) == Some(&b'`') {
+        at += 1;
+        loop {
+            at += symbol[at..].find('`')? + 1;
+            if bytes.get(at) != Some(&b'`') {
+                return Some(at);
+            }
+            at += 1;
+        }
+    }
+    let length = symbol[at..]
+        .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '+' | '-' | '$'))
+        .unwrap_or(symbol.len() - at);
+    (length > 0).then_some(at + length)
+}
+
+/// Whether a symbol no claim declares may still name a declaration of this artifact (#1817).
+/// rust-analyzer gives a file that several modules load one module path, so a use through
+/// another path names a symbol nothing defines, perhaps in a module that another file declares.
+/// Only an item of a trait `impl` for a type its module declares is taken for one a derive
+/// wrote. The key's package and version must be a crate's of this artifact: any other crate has
+/// no source here.
+pub(super) fn may_be_declared<S: JoinStore, G: GlobalJoinReads>(
+    store: &S,
+    index: &G,
+    symbol: &str,
+    document: &native::DocumentKey,
+    target: Option<&join_store::ClaimTarget>,
+    operation: &mut S::Operation,
+) -> Result<bool> {
+    store.reserve_operation(operation, || Ok(2 * (symbol.len() + "crate/".len()) as u64))?;
+    let Some((root, self_type)) = rust_crate_and_impl_type(symbol) else {
+        return Ok(false);
+    };
+    if !index.presence(&root, None)?.0 {
+        return Ok(false);
+    }
+    let Some(self_type) = self_type else {
+        return Ok(true);
+    };
+    let key = using_key(index, &self_type, document, target)?;
+    let declared = index.declarations(&key, &mut |bytes| {
+        store.reserve_operation(operation, || Ok(bytes))
+    })?;
+    Ok(declared.is_empty())
+}
+
 pub(super) fn declaration_targets<S: JoinStore, G: GlobalJoinReads>(
     store: &S,
     index: &G,
@@ -186,4 +272,49 @@ pub(super) fn declaration_target<S: JoinStore, G: GlobalJoinReads>(
     Ok((items.len() == 1)
         .then(|| items.into_iter().next())
         .flatten())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rust_crate_and_impl_type;
+
+    #[test]
+    fn a_rust_symbol_names_its_crate_and_the_type_a_trait_impl_is_for() {
+        for (symbol, parsed) in [
+            ("a/impl#[T][Clone]clone().", Some(Some("a/T#"))),
+            ("impl#[T][Clone]clone().", Some(Some("T#"))),
+            (
+                "a/b/impl#[`T<'a, U>`][`From<X>`]from().",
+                Some(Some("a/b/T#")),
+            ),
+            (
+                "a/`r#type`/impl#[T][Clone]clone().",
+                Some(Some("a/`r#type`/T#")),
+            ),
+            (
+                "a/`x``/ y`/impl#[T][Clone]clone().",
+                Some(Some("a/`x``/ y`/T#")),
+            ),
+            ("a/impl#[T]new().", Some(None)),
+            ("a/T#field.", Some(None)),
+            ("a/b/f().", Some(None)),
+            ("f().", Some(None)),
+            ("a/", Some(None)),
+            ("crate/", Some(None)),
+            ("a/impl#[`open][Clone]clone().", Some(None)),
+        ] {
+            let package = "rust-analyzer cargo p 0.1.0";
+            assert_eq!(
+                rust_crate_and_impl_type(&format!("{package} {symbol}")),
+                parsed.map(|of: Option<&str>| (
+                    format!("{package} crate/"),
+                    of.map(|of| format!("{package} {of}"))
+                )),
+                "{symbol}"
+            );
+        }
+        for symbol in ["scip-typescript npm p 0.1.0 a/`b.ts`/f().", "local 3"] {
+            assert_eq!(rust_crate_and_impl_type(symbol), None, "{symbol}");
+        }
+    }
 }

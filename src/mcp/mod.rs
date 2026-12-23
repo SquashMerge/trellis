@@ -20,6 +20,7 @@ pub mod search;
 pub mod session;
 pub mod show;
 pub mod skills;
+pub mod text_results;
 pub mod tools;
 pub mod wire;
 pub use wire::uint;

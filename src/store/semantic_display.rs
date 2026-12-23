@@ -304,11 +304,26 @@ impl BindingMatch {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Target lookups that read the index on this thread (#1822 tests).
+    static TARGET_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The target lookups that read the index on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_target_lookups_for_tests() -> usize {
+    TARGET_LOOKUPS.with(|count| count.replace(0))
+}
+
 /// Only `locate` is read by `call_disposition`; it checks an exact target's location.
 struct Locate<'a> {
     db: &'a Connection,
     selected: &'a ReadRevision,
     snapshot: GraphSnapshot,
+    /// #1822: every target already located in this snapshot. One lookup walks all of the
+    /// revision's documents, and many callers share a target.
+    located: BTreeMap<String, Option<DocumentKey>>,
 }
 
 impl GraphSource for Locate<'_> {
@@ -319,7 +334,14 @@ impl GraphSource for Locate<'_> {
         anyhow::bail!("store_unavailable: semantic display reads no producer languages")
     }
     fn locate(&mut self, syntax_id: &str) -> Result<Option<DocumentKey>> {
-        Ok(v8_owner_scope_for(self.db, syntax_id, self.selected)?.map(|scope| scope.key))
+        if let Some(located) = self.located.get(syntax_id) {
+            return Ok(located.clone());
+        }
+        #[cfg(test)]
+        TARGET_LOOKUPS.with(|count| count.set(count.get() + 1));
+        let located = v8_owner_scope_for(self.db, syntax_id, self.selected)?.map(|scope| scope.key);
+        self.located.insert(syntax_id.to_owned(), located.clone());
+        Ok(located)
     }
     fn projection_endpoint(
         &mut self,
@@ -417,6 +439,7 @@ impl<'a> SemanticCalls<'a> {
                     source_set_id: String::new(),
                     revision_id: String::new(),
                 },
+                located: BTreeMap::new(),
             },
         })
     }
@@ -449,9 +472,7 @@ impl<'a> SemanticCalls<'a> {
             || self.selected.key.clone(),
             |projection| semantic_pin_key(projection.semantic_basis_pin),
         );
-        let tuple: Option<i64> = self.db.query_row(
-            "SELECT tuple_id FROM semantic_coverage WHERE revision_id=?1 AND producer_id=?2 AND language=?3 AND path=?4",
-            params![basis_key, producer, language, path], |row| row.get(0),
+        let tuple: Option<i64> = self.db.prepare_cached("SELECT tuple_id FROM semantic_coverage WHERE revision_id=?1 AND producer_id=?2 AND language=?3 AND path=?4")?.query_row(params![basis_key, producer, language, path], |row| row.get(0),
         ).optional()?;
         let tuple = tuple.context(SelectedIntegrity("missing producer coverage tuple".into()))?;
         self.tuples.insert(key, Some(tuple));
@@ -644,9 +665,7 @@ impl<'a> SemanticCalls<'a> {
         type Row = (String, String, bool, String, Option<i64>);
         let row: Option<Row> = self
             .db
-            .query_row(
-                "SELECT r.source_set_id,c.producer_id,c.selected,c.state,c.payload_id FROM semantic_coverage c JOIN native_revisions r ON r.id=c.revision_id WHERE c.tuple_id=?1 AND c.revision_id=?2",
-                params![tuple, basis_key],
+            .prepare_cached("SELECT r.source_set_id,c.producer_id,c.selected,c.state,c.payload_id FROM semantic_coverage c JOIN native_revisions r ON r.id=c.revision_id WHERE c.tuple_id=?1 AND c.revision_id=?2")?.query_row(params![tuple, basis_key],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
@@ -1076,6 +1095,8 @@ pub(super) fn call_sites<'a>(bindings: impl IntoIterator<Item = &'a sem::CallBin
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct SiteCounts {
     calls: [u64; 2],
+    /// Producer calls (#1690), which are not measured calls.
+    producer_calls: u64,
     skips: [u64; 4],
 }
 
@@ -1086,8 +1107,15 @@ impl SiteCounts {
         for (total, part) in self
             .calls
             .iter_mut()
+            .chain([&mut self.producer_calls])
             .chain(&mut self.skips)
-            .zip(other.calls.iter().chain(&other.skips))
+            .zip(
+                other
+                    .calls
+                    .iter()
+                    .chain([&other.producer_calls])
+                    .chain(&other.skips),
+            )
         {
             *total = total
                 .checked_add(*part)
@@ -1107,6 +1135,7 @@ impl SiteCounts {
         if calls
             .max(bound)
             .max(unresolved)
+            .max(self.producer_calls)
             .max(self.skips.into_iter().max().unwrap_or(0))
             > MAX_SITE_COUNT
         {
@@ -1128,6 +1157,7 @@ impl SiteCounts {
             bound,
             unresolved,
             no_evidence,
+            producer_calls: self.producer_calls,
             opaque_skips: crate::model::GapOccurrences {
                 macro_invocation,
                 attribute_item,
@@ -1142,7 +1172,8 @@ impl SiteCounts {
 const MAX_SITE_COUNT: u64 = 9_007_199_254_740_991;
 
 /// The site counts summed over selected complete and partial tuples; `{path}` narrows them.
-const SITE_COUNTS: &str = "SELECT total(p.bound_calls),total(p.unresolved_calls),
+const SITE_COUNTS: &str =
+    "SELECT total(p.bound_calls),total(p.unresolved_calls),total(p.producer_calls),
     total(CASE WHEN c.state='partial' THEN COALESCE(rp.macro_invocation,rt.macro_invocation) END),
     total(CASE WHEN c.state='partial' THEN COALESCE(rp.attribute_item,rt.attribute_item) END),
     total(CASE WHEN c.state='partial' THEN COALESCE(rp.macro_definition,rt.macro_definition) END),
@@ -1158,7 +1189,7 @@ fn read_site_counts(
     sql: &str,
     values: impl rusqlite::Params,
 ) -> Result<SiteCounts> {
-    let row: [f64; 6] = db.prepare_cached(sql)?.query_row(values, |row| {
+    let row: [f64; 7] = db.prepare_cached(sql)?.query_row(values, |row| {
         Ok([
             row.get(0)?,
             row.get(1)?,
@@ -1166,15 +1197,17 @@ fn read_site_counts(
             row.get(3)?,
             row.get(4)?,
             row.get(5)?,
+            row.get(6)?,
         ])
     })?;
-    let mut counts = [0_u64; 6];
+    let mut counts = [0_u64; 7];
     for (count, total) in counts.iter_mut().zip(row) {
         *count = stored_total(total)?;
     }
     Ok(SiteCounts {
         calls: [counts[0], counts[1]],
-        skips: [counts[2], counts[3], counts[4], counts[5]],
+        producer_calls: counts[2],
+        skips: [counts[3], counts[4], counts[5], counts[6]],
     })
 }
 
@@ -1716,6 +1749,9 @@ pub struct LanguageTier {
     pub partial_reasons: Option<crate::model::SemanticCoverageSummary>,
     /// Set when the language has pending semantic evidence, from committed data only.
     pub pending: Option<LanguagePending>,
+    /// Why the selected batch is not the resident rust-analyzer server's, when it was meant to
+    /// be: calls written by macros may be missing (#1840).
+    pub resident_fallback: Option<crate::batch_descriptor::ResidentFallback>,
     /// The language's measured calls by selected semantic evidence (#1637).
     pub sites: crate::model::SiteSummary,
 }
@@ -1770,6 +1806,41 @@ pub(crate) fn partial_reasons(reasons: [Option<bool>; 4]) -> Vec<&'static str> {
     }
 }
 
+/// What the descriptor of `producer`'s selected batch records about a fallback (#1840).
+fn resident_fallback(
+    db: &Connection,
+    key: &str,
+    producer: &str,
+) -> Result<Option<crate::batch_descriptor::ResidentFallback>> {
+    #[derive(serde::Deserialize)]
+    struct Recorded {
+        generation: Option<Generation>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Generation {
+        resident_fallback: Option<crate::batch_descriptor::ResidentFallback>,
+    }
+    let descriptor: Option<Vec<u8>> = db
+        .prepare_cached(
+            "SELECT b.descriptor_bytes
+             FROM semantic_revision_raw_selections s
+             JOIN semantic_raw_batches b ON b.batch_id=s.batch_id
+             WHERE s.revision_id=?1 AND s.producer_id=?2",
+        )?
+        .query_row(params![key, producer], |row| row.get(0))
+        .optional()?;
+    let Some(descriptor) = descriptor else {
+        return Ok(None);
+    };
+    let recorded: Recorded = serde_json::from_slice(&descriptor).map_err(|_| {
+        SelectedIntegrity("store_unavailable: invalid selected semantic batch descriptor".into())
+    })?;
+    Ok(recorded
+        .generation
+        .and_then(|generation| generation.resident_fallback))
+}
+
 /// The five MCP languages in #22 order.
 pub const MCP_LANGUAGES: [&str; 5] = crate::semantic_records::LANGUAGE_ORDER;
 
@@ -1806,6 +1877,7 @@ impl EvidenceResponse {
                 continue;
             };
             tier.producer_id = Some(producer.to_owned());
+            tier.resident_fallback = resident_fallback(&self.db, &selected.key, producer)?;
             // Closed enums decode strictly: a malformed stored value is typed corruption,
             // never healthy availability (#528 review).
             let corrupt = |what: &str| -> anyhow::Error {
@@ -2042,6 +2114,18 @@ impl EvidenceResponse {
         owner_document: &crate::native_records::DocumentKey,
         calls: impl IntoIterator<Item = &'c crate::native_records::Call>,
     ) -> Result<McpSemantic> {
+        self.mcp_call_semantics_of(explicit, owner_document, calls, None)
+    }
+
+    /// [`Self::mcp_call_semantics`] with the calls' bindings when the caller already read them
+    /// from this snapshot with the same producer, in call order (#1822).
+    pub(super) fn mcp_call_semantics_of<'c>(
+        &self,
+        explicit: Option<&str>,
+        owner_document: &crate::native_records::DocumentKey,
+        calls: impl IntoIterator<Item = &'c crate::native_records::Call>,
+        bound: Option<Vec<Option<CallSemantic>>>,
+    ) -> Result<McpSemantic> {
         let selected = self.selected(None)?;
         let mut reader = SemanticCalls::new(&self.db, &selected, explicit)?;
         reader.selection.relabel(&self.auto_run);
@@ -2066,10 +2150,19 @@ impl EvidenceResponse {
                 notes.push(note);
             }
         }
-        let mut semantic = Vec::new();
-        for call in calls {
-            semantic.push(reader.call(call)?);
-        }
+        let semantic = match bound {
+            Some(bound) => {
+                ensure!(
+                    bound.len() == calls.len(),
+                    "store_unavailable: bindings do not match their calls"
+                );
+                bound
+            }
+            None => calls
+                .into_iter()
+                .map(|call| reader.call(call))
+                .collect::<Result<Vec<_>>>()?,
+        };
         let mut documents = Vec::new();
         for document in call_documents {
             let Some(producer) = reader.selection.producer(&document.language) else {
@@ -3774,7 +3867,7 @@ mod site_tests {
     #[test]
     fn site_counts_sum_the_selected_tuples() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V59).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V64).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for (tuple, path, selected, state, bound, unresolved) in [
             (1, "a.rs", 1, "complete", 3, 1),
@@ -3796,7 +3889,11 @@ mod site_tests {
         }
         db.execute("INSERT INTO semantic_coverage_reasons(payload_id,tuple_id,macro_invocation,attribute_item,macro_definition,other,capped,omitted,captured_diagnostics) VALUES(2,NULL,4,1,0,0,0,0,0)", []).unwrap();
         db.execute("INSERT INTO semantic_coverage_reasons(payload_id,tuple_id,macro_invocation,attribute_item,macro_definition,other,capped,omitted,captured_diagnostics) VALUES(NULL,5,0,0,2,3,0,0,0)", []).unwrap();
-        let counts = |calls: [u64; 2], skips: [u64; 4]| SiteCounts { calls, skips };
+        let counts = |calls: [u64; 2], skips: [u64; 4]| SiteCounts {
+            calls,
+            producer_calls: 0,
+            skips,
+        };
         assert_eq!(
             language_site_counts(&db, "r", "p", "rust").unwrap(),
             counts([8, 3], [4, 1, 2, 3])
@@ -3836,6 +3933,7 @@ mod site_tests {
         let counts = SiteCounts {
             calls: [6, 1],
             skips: [7, 2, 1, 0],
+            producer_calls: 5,
         };
         assert_eq!(
             counts.summary(10).unwrap(),
@@ -3843,6 +3941,7 @@ mod site_tests {
                 bound: 6,
                 unresolved: 1,
                 no_evidence: 3,
+                producer_calls: 5,
                 opaque_skips: GapOccurrences {
                     macro_invocation: 7,
                     attribute_item: 2,
@@ -3854,7 +3953,7 @@ mod site_tests {
         assert_eq!(counts.summary(7).unwrap().no_evidence, 0);
         assert_eq!(
             serde_json::to_value(SiteCounts::default().summary(4).unwrap()).unwrap(),
-            json!({"bound":0,"unresolved":0,"noEvidence":4,"opaqueSkips":{"macroInvocation":0,
+            json!({"bound":0,"unresolved":0,"noEvidence":4,"producerCalls":0,"opaqueSkips":{"macroInvocation":0,
                 "attributeItem":0,"macroDefinition":0,"other":0}})
         );
         let error = counts.summary(6).unwrap_err();
@@ -3866,11 +3965,13 @@ mod site_tests {
         // Every combined count stays a wire `UInt`: the maximum plus zero passes, the maximum
         // plus one across two selections fails typed, for each count.
         const MAX: u64 = MAX_SITE_COUNT;
-        for index in 0..6 {
+        for index in 0..7 {
             let at = |value: u64| {
                 let mut counts = SiteCounts::default();
                 if index < 2 {
                     counts.calls[index] = value;
+                } else if index == 6 {
+                    counts.producer_calls = value;
                 } else {
                     counts.skips[index - 2] = value;
                 }
@@ -3890,6 +3991,7 @@ mod site_tests {
         let mut huge = SiteCounts::default();
         let unbounded = SiteCounts {
             calls: [u64::MAX, 0],
+            producer_calls: 0,
             skips: [0; 4],
         };
         assert!(huge.add(unbounded).unwrap_err().is::<SelectedIntegrity>());
@@ -3903,7 +4005,7 @@ mod site_tests {
         const MAX: i64 = 9_007_199_254_740_991;
         const ROWS: i64 = 1_025;
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V59).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V64).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for row in 1..=ROWS {
             let path = format!("f{row}.rs");
@@ -3959,6 +4061,7 @@ mod site_tests {
             document_site_counts(&db, "r", "p", "rust", "f1.rs").unwrap(),
             SiteCounts {
                 calls: [MAX as u64, 0],
+                producer_calls: 0,
                 skips: [MAX as u64, 0, 0, 0],
             }
         );
@@ -3979,7 +4082,7 @@ mod site_tests {
     #[test]
     fn measured_calls_sum_each_language_at_the_revision() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(CACHE_SCHEMA_V59).unwrap();
+        db.execute_batch(CACHE_SCHEMA_V64).unwrap();
         db.pragma_update(None, "foreign_keys", "OFF").unwrap();
         for (ordinal, (revision, language, path, vid, calls)) in [
             ("r", "rust", "a.rs", 1, 2),
@@ -4005,5 +4108,53 @@ mod site_tests {
             measured_calls(&db, "r").unwrap(),
             BTreeMap::from([("javascript".to_owned(), 0), ("rust".to_owned(), 3)])
         );
+    }
+}
+
+#[cfg(test)]
+mod resident_fallback_tests {
+    use super::*;
+    use crate::batch_descriptor::ResidentFallback;
+
+    /// #1840: the selected batch's own cause, none without one, and a descriptor that can't be
+    /// read as the typed corruption that schedules a rebuild.
+    #[test]
+    fn the_selected_batchs_fallback_is_read_or_typed_corruption() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE semantic_raw_batches(batch_id INTEGER PRIMARY KEY,descriptor_bytes BLOB NOT NULL);
+             CREATE TABLE semantic_revision_raw_selections(revision_id TEXT,producer_id TEXT,batch_id INTEGER);
+             INSERT INTO semantic_revision_raw_selections VALUES('r','rust-analyzer',1);",
+        )
+        .unwrap();
+        let read = |descriptor: &str| {
+            db.execute(
+                "INSERT OR REPLACE INTO semantic_raw_batches VALUES(1,?1)",
+                params![descriptor.as_bytes()],
+            )
+            .unwrap();
+            resident_fallback(&db, "r", "rust-analyzer")
+        };
+        for none in [
+            r#"{"generation":null}"#,
+            r#"{"generation":{"origin":"trellisRun"}}"#,
+        ] {
+            assert_eq!(read(none).unwrap(), None);
+        }
+        let recorded = r#"{"generation":{"residentFallback":"memoryLimit"}}"#;
+        assert_eq!(read(recorded).unwrap(), Some(ResidentFallback::MemoryLimit));
+        assert_eq!(resident_fallback(&db, "r", "pyrefly").unwrap(), None);
+        assert_eq!(
+            resident_fallback(&db, "old", "rust-analyzer").unwrap(),
+            None
+        );
+        for corrupt in [
+            "",
+            r#"{"generation":"#,
+            r#"{"generation":{"residentFallback":"other"}}"#,
+        ] {
+            let error = read(corrupt).unwrap_err();
+            assert!(error.is::<SelectedIntegrity>(), "{corrupt}: {error:#}");
+        }
     }
 }

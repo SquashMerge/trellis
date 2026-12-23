@@ -1,0 +1,12 @@
+# The compiler probe of tools/rustc-check. Its own workspace: no Trellis lane compiles it, and it
+# is never shipped. It loads one exact `librustc_driver`, that of the toolchain that builds it.
+[package]
+name = "rustc-check-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[profile.dev]
+opt-level = 1

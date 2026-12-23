@@ -6,7 +6,7 @@
 - **Ratification:** Ratified by the supervisor on 2026-12-22 under the owner's amendment-ratification delegation (2026-11-08).
 - **Amends:** [#1584 input and resolution](1584-explore.md#session-selection-and-input), [#1584 applicability](1584-explore.md#applicability-and-defaults), [#1584 rows](1584-explore.md#closed-output-and-rows), [#1584 metadata](1584-explore.md#exact-metadata-and-closure), [#1584 source scope](1584-explore.md#source-scope), [#1584 admission and fit](1584-explore.md#admission-hints-and-fit), [#1639 lookup failures](1639-explore-lookup-failures.md#lookup-failures), [#1705 kind order](1705-explore-rule-targets.md#rule-targets), [#1705 lookup](1705-explore-rule-targets.md#lookup-failures), [W1 describe](../../mcp-readonly-pilot-contract.md#trellis_workspace_describe-w1), [#780 coverage documents](../../mcp-readonly-pilot-contract.md#amendment-780-describe-pages-the-failed-and-partial-semantic-documents)
 
-`toolVersion` is **76** (after #1795 takes 75), once for the
+`toolVersion` is **80** (previously 79, #1840), once for the
 #1775 batch. `schemaVersion` remains 1. No classic tool is removed, no profile
 membership or default changes, and no later design slice is activated.
 

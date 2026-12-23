@@ -16382,6 +16382,91 @@ fn real_rust_analyzer_key_shared_by_documents_without_a_target_imports_the_rest(
     }
 }
 
+// Real rust-analyzer 1.99.1 output for `tests/fixtures/scip-rust-analyzer-module-paths/workspace`,
+// Metadata unit dropped (#1817), with an `old` crate beside it: package `fixture` 0.2.0, whose
+// `right::shared::same` is another function of the same module path.
+const RUST_ANALYZER_MODULE_PATHS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/scip-rust-analyzer-module-paths"
+);
+
+/// #1817: rust-analyzer gives a file that several modules load one module path. A call through
+/// another path names a symbol nothing defines, and stays unresolved: through a second module of
+/// the crate, a nested `#[path]`, a plain `mod` below one, and the binary's own module. So does
+/// a call into a module a macro wrote. A package of the same name and another version, and the
+/// standard library, are external.
+#[test]
+fn a_rust_call_through_a_files_other_module_path_is_never_external() {
+    let world = world(|root| {
+        copy_tree(
+            &Path::new(RUST_ANALYZER_MODULE_PATHS).join("workspace"),
+            root,
+        )
+    });
+    let artifact = rust_analyzer_artifact_of(&world, RUST_ANALYZER_MODULE_PATHS);
+    let mut fixture = world.fixture().reference("rust-analyzer");
+    // rust-analyzer writes no document for the file that `include!` reads.
+    let mut docs = fixture.paths("rust");
+    docs.retain(|doc| doc.path != "src/pulled.rs");
+    assert_eq!(docs.len(), 10);
+    let ordinal = fixture.artifact("rust", docs);
+    fixture.override_artifact_raw(ordinal, artifact);
+    let descriptor = world.write(&fixture);
+    let staged = rust_analyzer_publications(
+        &world,
+        &descriptor,
+        &BatchLimits::PRODUCTION,
+        "module paths",
+    );
+    let calls: Vec<_> = rust_calls(&world, &staged.call_bindings)
+        .into_iter()
+        .map(|[document, callee, resolution, _]| (document, callee, resolution))
+        .collect();
+    let expected = [
+        // rust-analyzer describes this derived method here, so it was never external.
+        ("src/lib.rs", "item.clone", "Unresolved"),
+        ("src/lib.rs", "alt::renamed", "Resolved"),
+        // A module in a function body, under the key of another at the crate root.
+        ("src/lib.rs", "kept::renamed", "Unresolved"),
+        ("src/lib.rs", "pulled::piece", "Unresolved"),
+        ("src/lib.rs", "left::nest::below::root", "Resolved"),
+        ("src/lib.rs", "left::nest::leaf::tip", "Resolved"),
+        ("src/lib.rs", "left::shared::same", "Resolved"),
+        ("src/lib.rs", "made::built", "Unresolved"),
+        ("src/lib.rs", "right::nest::below::root", "Unresolved"),
+        ("src/lib.rs", "right::nest::leaf::tip", "Unresolved"),
+        ("src/lib.rs", "right::shared::same", "Unresolved"),
+        ("src/main.rs", "fixture::left::nest::leaf::tip", "Resolved"),
+        ("src/main.rs", "mine::same", "Unresolved"),
+        ("src/main.rs", "old::right::shared::same", "External"),
+        ("src/main.rs", "std::process::id", "External"),
+        // The binary loads `alt.rs` as `util`, which in the library is another file.
+        ("src/main.rs", "util::renamed", "Unresolved"),
+        // A derive in the library's `util` wrote it.
+        ("src/main.rs", "Part.clone", "External"),
+    ]
+    .map(|(document, callee, resolution)| {
+        (
+            document.to_owned(),
+            callee.to_owned(),
+            resolution.to_owned(),
+        )
+    });
+    // The anchor is the callee's name token; the call's text gives its path.
+    let last = |(document, callee, resolution): &(String, String, String)| {
+        (
+            document.clone(),
+            callee.rsplit([':', '.']).next().unwrap().to_owned(),
+            resolution.clone(),
+        )
+    };
+    let mut expected: Vec<_> = expected.iter().map(last).collect();
+    let mut calls: Vec<_> = calls.iter().map(last).collect();
+    expected.sort();
+    calls.sort();
+    assert_eq!(calls, expected);
+}
+
 // Real rust-analyzer 1.98.1 output for the two-package workspace in
 // `tests/fixtures/scip-rust-analyzer-packages/workspace`, Metadata unit dropped: libraries
 // `alpha 0.1.0` and `beta 0.2.0` each define `run()`, and beta's test crate calls both.
@@ -16881,7 +16966,7 @@ async fn each_language_selects_its_own_published_producer() {
             .semantic_languages
             .iter()
             .find(|status| status.language == language)
-            .map_or(json!({"bound":0,"unresolved":0,"noEvidence":0,
+            .map_or(json!({"bound":0,"unresolved":0,"noEvidence":0,"producerCalls":0,
                 "opaqueSkips":{"macroInvocation":0,"attributeItem":0,"macroDefinition":0,"other":0}}),
                 |status| serde_json::to_value(&status.sites).unwrap());
         assert_eq!(row["semantic"]["sites"], expected, "{language}: {incoming}");

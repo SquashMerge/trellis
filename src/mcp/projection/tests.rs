@@ -69,12 +69,14 @@ fn producer_reference_origin_is_only_the_authenticated_capture_origin() {
         let mut page = ReferencePage::default();
         page.push(row, None).unwrap();
         assert_eq!(
-            page.items[0].get("origin").and_then(Value::as_str),
+            page.references.items[0]
+                .get("origin")
+                .and_then(Value::as_str),
             expected
         );
-        assert_eq!(page.items[0]["provenanceId"], row.provenance.id);
+        assert_eq!(page.references.items[0]["provenanceId"], row.provenance.id);
         if origin.is_none() {
-            assert!(page.items[0].get("origin").is_none());
+            assert!(page.references.items[0].get("origin").is_none());
         }
     }
 }
@@ -103,6 +105,20 @@ fn semantic_status_lists_the_answers_pending_languages_in_order() {
     assert_eq!(semantic_status(&tiers, ["python"]), json!([]));
     assert_eq!(semantic_status(&tiers, Vec::<&str>::new()), json!([]));
     assert_eq!(semantic_status(&Tiers::default(), ["rust"]), json!([]));
+
+    // #1840: a batch that fell back from the resident server is named, after pending work.
+    use crate::batch_descriptor::ResidentFallback;
+    let mut tiers = tiers;
+    tiers[1].resident_fallback = Some(ResidentFallback::MemoryLimit);
+    assert_eq!(
+        semantic_status(&tiers, ["rust"])[0]["state"],
+        "needsReimport"
+    );
+    tiers[1].pending = None;
+    assert_eq!(
+        semantic_status(&tiers, ["rust"]),
+        json!([{"language":"rust","state":"residentFallback","reason":"calls and references written by macros may be missing: rust-analyzer's resident server stopped (memory limit)"}])
+    );
     assert!(
         crate::mcp::tools::failure(&json!(1), "not_found")
             .get("semanticStatus")
@@ -218,7 +234,7 @@ fn describe_closed_ready_and_missing_head() {
     );
     assert_eq!(ready["evidenceBasis"], basis);
     assert_eq!(ready["data"]["watcherDegraded"], true);
-    assert_eq!(ready["data"]["toolVersion"], 76);
+    assert_eq!(ready["data"]["toolVersion"], 80);
     assert_eq!(
         ready["data"]["languages"][1]["coverage"],
         json!({
@@ -555,6 +571,7 @@ fn language_rows_carry_the_site_summary() {
         bound: 9000,
         unresolved: 40,
         no_evidence: 12,
+        producer_calls: 7,
         opaque_skips: GapOccurrences {
             macro_invocation: 900,
             attribute_item: 40,
@@ -562,9 +579,9 @@ fn language_rows_carry_the_site_summary() {
             other: 1,
         },
     };
-    let expected = json!({"bound":9000,"unresolved":40,"noEvidence":12,
+    let expected = json!({"bound":9000,"unresolved":40,"noEvidence":12,"producerCalls":7,
         "opaqueSkips":{"macroInvocation":900,"attributeItem":40,"macroDefinition":3,"other":1}});
-    let zero = json!({"bound":0,"unresolved":0,"noEvidence":0,
+    let zero = json!({"bound":0,"unresolved":0,"noEvidence":0,"producerCalls":0,
         "opaqueSkips":{"macroInvocation":0,"attributeItem":0,"macroDefinition":0,"other":0}});
     let scope = language_status(&[[0; 5]; 5], &tiers);
     assert_eq!(scope[1]["semantic"]["sites"], expected);
@@ -618,7 +635,7 @@ fn describe_reports_the_imported_semantic_tier_per_language() {
         rust["semantic"],
         json!({"available":true,"producerId":"rust-analyzer","freshness":"fresh","note":null,
             "coverage":{"selected":355,"complete":300,"partial":55,"failed":0,"unselected":0},
-            "partialReasons":null,"reimport":null,"documentStatus":{"olderBasis":0,"catchingUp":0,"needsReimport":0},"sites":{"bound":0,"unresolved":0,"noEvidence":0,"opaqueSkips":{"macroInvocation":0,"attributeItem":0,"macroDefinition":0,"other":0}}})
+            "partialReasons":null,"reimport":null,"documentStatus":{"olderBasis":0,"catchingUp":0,"needsReimport":0},"sites":{"bound":0,"unresolved":0,"noEvidence":0,"producerCalls":0,"opaqueSkips":{"macroInvocation":0,"attributeItem":0,"macroDefinition":0,"other":0}}})
     );
     assert_eq!(
         fresh["data"]["languages"][0]["semantic"]["available"],

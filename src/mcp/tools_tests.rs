@@ -738,7 +738,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         json!(-9007199254740991_i64),
     ];
     let describe_expected = json!({"schemaVersion":1,"requestId":7,"evidenceBasis":null,"data":{
-        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":76,"schemaVersion":1,
+        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":80,"schemaVersion":1,
         "searchIndex":{"backend":null,"unavailableReason":null},
         "apps":{"state":"unavailable","items":[],"noApp":null},
         "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":8}},
@@ -1625,8 +1625,9 @@ fn explore_metrics_1775_schema_and_validation() {
     }
     let startup = crate::mcp::schema_form::expanded(&json!({
         "$defs":authored["outputSchema"]["$defs"],"$ref":"#/$defs/StartupProgress"}));
-    assert_eq!(startup["anyOf"][1]["properties"]["completed"], uint);
-    assert_eq!(startup["anyOf"][1]["properties"]["total"]["anyOf"][0], uint);
+    assert_eq!(startup["type"], json!(["object", "null"]));
+    assert_eq!(startup["properties"]["completed"], uint);
+    assert_eq!(startup["properties"]["total"]["anyOf"][0], uint);
     assert_eq!(
         authored["inputSchema"]["properties"]["limit"],
         json!({"type":"integer","minimum":1,"maximum":50,"description":"At most 50."})
@@ -1666,9 +1667,11 @@ fn explore_failure_branch_is_the_shared_failure() {
             original_error["properties"]["progress"]
         );
         assert_eq!(error["then"]["properties"]["indexState"], false);
+        // Every branch types `progress` or forbids it, so the property itself is open.
+        assert_eq!(error["properties"]["progress"], json!({}));
         assert_eq!(
-            error["properties"]["progress"]["anyOf"][0],
-            json!({"$ref":"#/$defs/BuildingProgress"})
+            error["else"]["then"]["properties"]["progress"],
+            json!({"$ref":"#/$defs/StartupProgress"})
         );
         assert_eq!(error["else"]["if"], json!({"required":["indexState"]}));
         assert_eq!(

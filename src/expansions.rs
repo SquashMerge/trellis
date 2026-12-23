@@ -690,6 +690,37 @@ fn check_entry(
     Ok(())
 }
 
+/// The byte spans of one trigger: its own, and its annotated item's name.
+pub struct TriggerSpans {
+    pub range: crate::native_records::Range,
+    pub annotated: Option<crate::native_records::Range>,
+}
+
+/// The byte spans of each of `entry`'s triggers in its document's `text`, whose entry
+/// [`validate`] has accepted.
+pub fn trigger_spans(
+    entry: &Entry,
+    text: &[u8],
+    encoding: u8,
+) -> Result<Vec<TriggerSpans>, Failure> {
+    let text = std::str::from_utf8(text).map_err(|_| invalid("document text"))?;
+    let offsets = Offsets::of(entry, text, encoding)?;
+    entry
+        .triggers
+        .iter()
+        .map(|trigger| {
+            let span = |range: &[i32]| {
+                let (start, end) = offsets.span(range)?;
+                Ok(crate::native_records::Range { start, end })
+            };
+            Ok(TriggerSpans {
+                range: span(&trigger.range)?,
+                annotated: trigger.annotated.as_deref().map(span).transpose()?,
+            })
+        })
+        .collect()
+}
+
 fn check_symbol(symbol: &str) -> Result<(), Failure> {
     if symbol.is_empty() || symbol.len() > MAX_SYMBOL_BYTES {
         return Err(invalid("symbol"));

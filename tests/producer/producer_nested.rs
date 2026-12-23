@@ -10,7 +10,9 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{fs, path::Path, path::PathBuf};
 
-use crate::producer_resident_delta::{FAST, edit, ended, head_selection, requests};
+use crate::producer_resident_delta::{
+    FAST, edit, ended, head_selection, recorded_fallback, requests,
+};
 use crate::producer_run::{STUB, World, reply, stderr};
 use crate::semantic_batch_support::{BatchFixture, DocSpec, edit_scip};
 use crate::support;
@@ -120,7 +122,12 @@ fn expected(states: &[(&str, &str)]) -> Vec<(String, String)> {
 
 /// The manual run's reply, which must have imported.
 fn imported(world: &World) -> Value {
-    let output = world.run(&[]);
+    imported_with(world, &[])
+}
+
+/// `imported` with `extra` arguments on the run.
+fn imported_with(world: &World, extra: &[&str]) -> Value {
+    let output = world.run(extra);
     let run = reply(&output);
     assert_eq!(run["outcome"], "imported", "{run} {}", stderr(&output));
     run
@@ -365,13 +372,17 @@ fn resident_mode(world: &World, root: &Path, delta: Value, ws: &Path) {
     }));
 }
 
-/// Approve with one manual run, opt in with a resident server, and let the first automatic
-/// run (a full emission of the root server, `ws/` from the cache) end.
+/// Approve with one manual run, edit, opt in with a resident server, and let the first
+/// automatic run (the edit's: a full emission of the root server, `ws/` from the cache) end.
 fn opted_in(world: &World) {
+    opted_in_with(world, &[]);
+}
+
+/// `opted_in` with `extra` arguments on the manual run.
+fn opted_in_with(world: &World, extra: &[&str]) {
     let ws = ws_artifact(world, 0);
     resident_mode(world, &root_artifact(world, 0), json!({}), &ws);
-    imported(world);
-    support::enable_auto(&world.checkout.root, STUB, "resident = true");
+    imported_with(world, extra);
     let root = artifact(world, "root-first.scip", &[("src/main.rs", "pkg first().")]);
     resident_mode(world, &root, json!({}), &ws);
     edit(
@@ -379,6 +390,7 @@ fn opted_in(world: &World) {
         "src/main.rs",
         "fn main() { first(); }\nfn first() {}\n",
     );
+    support::enable_auto(&world.checkout.root, STUB, "resident = true");
     let records = ended(world, 1);
     assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
     assert_eq!(records[0]["resident"], "resident: full (first use)");
@@ -429,6 +441,49 @@ fn an_edit_in_a_nested_root_reemits_only_that_root_through_its_session() {
     let states = coverage(&world);
     assert!(states.contains(&("src/main.rs".into(), "complete".into())));
     assert!(states.contains(&("ws/src/lib.rs".into(), "complete".into())));
+}
+
+/// #1840: a root server stopped at its memory bound while a nested-only delta asks it about the
+/// step is why the run falls back, not the back-off its next acquisition then meets.
+#[test]
+fn a_root_server_stopped_at_its_bound_by_the_probe_is_the_fallbacks_cause() {
+    let world = resident_world();
+    opted_in_with(&world, &["--memory-mib", "256"]);
+    let root = root_artifact(&world, 9);
+    let ws = ws_artifact(&world, 1);
+    world.mode(json!({
+        "emit": root,
+        "driver": {
+            "log": root_log(&world),
+            "alloc": 400,
+            "hang": world.stub_dir.path().join("hung"),
+        },
+        "nested": {"src/lib.rs": {
+            "emit": ws,
+            "driver": {"log": nested_log(&world), "full": {"emit": ws}},
+        }},
+    }));
+    edit(
+        &world,
+        "ws/src/lib.rs",
+        "pub fn ws() { helper(); }\nfn helper() {}\n",
+    );
+    let records = ended(&world, 2);
+    let record = &records[1];
+    assert_eq!(record["outcome"], "imported", "{record}");
+    assert_eq!(
+        record["resident"],
+        "resident: failed (limit_exceeded: producer memory over 256 MiB; raise it with --memory-mib on a manual run)"
+    );
+    assert_eq!(recorded_fallback(&world), "memoryLimit");
+    let probe = requests(&world);
+    assert!(
+        probe.last().unwrap()["from"]
+            .as_str()
+            .unwrap()
+            .starts_with("probe-"),
+        "{probe:?}"
+    );
 }
 
 /// A nested root's session that ran a build script without recording its output names it on

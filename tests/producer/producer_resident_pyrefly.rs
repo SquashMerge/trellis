@@ -9,9 +9,10 @@ use serde_json::{Value, json};
 
 use crate::producer_auto::approve;
 use crate::producer_resident_delta::{
-    USE, base_runtime, delta_artifact, edit, ended, head_selection, mode, rearm, requests, resident,
+    USE, base_runtime, delta_artifact, edit, ended, head_selection, mode, rearm, recorded_fallback,
+    requests, resident,
 };
-use crate::producer_resident_rust::{delta_artifact_of, first_full_use, native_world, opted_in};
+use crate::producer_resident_rust::{approved, delta_artifact_of, first_full_use, native_world};
 use crate::producer_run::{STUB, World};
 use crate::support;
 
@@ -24,7 +25,7 @@ fn world(hooks: &[&'static str], extra: &[(&str, &str)]) -> World {
 #[test]
 fn pyreflys_server_emits_a_full_first_and_then_a_delta_on_its_base() {
     let world = world(&[USE], &[]);
-    opted_in(&world);
+    approved(&world);
     first_full_use(&world);
     // The resident emitter's identity: Pyrefly's driver entry is in the base's runtime.
     assert_eq!(base_runtime(&world), ["trellis-pyrefly-driver"]);
@@ -57,7 +58,7 @@ fn pyreflys_server_emits_a_full_first_and_then_a_delta_on_its_base() {
 #[test]
 fn a_wrong_echo_from_pyrefly_fails_the_use_and_the_batch_command_runs() {
     let world = world(&[USE], &[]);
-    opted_in(&world);
+    approved(&world);
     first_full_use(&world);
 
     rearm(&world, USE);
@@ -81,6 +82,8 @@ fn a_wrong_echo_from_pyrefly_fails_the_use_and_the_batch_command_runs() {
         records[1]["resident"],
         "resident: failed (analysed text differs from the captured revision)"
     );
+    // Only rust-analyzer's server records what its batch command doesn't (#1840).
+    assert_eq!(recorded_fallback(&world), Value::Null);
     let mut status = Value::Null;
     trellis::testing::wait_until("the server failed", || {
         status = resident(&world);
@@ -94,7 +97,7 @@ fn a_wrong_echo_from_pyrefly_fails_the_use_and_the_batch_command_runs() {
 #[test]
 fn a_reload_reply_from_pyrefly_starts_a_new_server() {
     let world = world(&[USE], &[]);
-    opted_in(&world);
+    approved(&world);
     first_full_use(&world);
 
     rearm(&world, USE);
@@ -128,7 +131,7 @@ fn a_reload_reply_from_pyrefly_starts_a_new_server() {
 #[test]
 fn an_acknowledged_cancel_keeps_pyreflys_server_with_its_step_pending() {
     let world = world(&[USE], &[]);
-    opted_in(&world);
+    approved(&world);
     first_full_use(&world);
 
     rearm(&world, USE);
@@ -200,7 +203,7 @@ fn without_a_qualified_driver_pyrefly_keeps_its_batch_command() {
 #[test]
 fn a_new_pytest_config_reaches_the_server_and_restarts_it() {
     let world = world(&[USE], &[]);
-    opted_in(&world);
+    approved(&world);
     first_full_use(&world);
 
     rearm(&world, USE);

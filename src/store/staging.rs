@@ -119,7 +119,7 @@ CREATE TABLE delta_copies(source_ord INTEGER PRIMARY KEY, tuple_id INTEGER NOT N
 /// the analysis then gives up, and every inherited document is settled.
 const SCRATCH_SCHEMA: &str = "
 ATTACH DATABASE ':memory:' AS scratch;
-CREATE TABLE scratch.delta_prior_symbols(symbol TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE scratch.delta_prior_symbols(symbol TEXT PRIMARY KEY, defined INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE scratch.delta_scan_ready(singleton INTEGER PRIMARY KEY CHECK(singleton=1));
 CREATE TABLE scratch.delta_scan_given_up(singleton INTEGER PRIMARY KEY CHECK(singleton=1));
 CREATE TABLE scratch.delta_copy_candidates(source_ord INTEGER PRIMARY KEY, tuple_id INTEGER NOT NULL, payload_id INTEGER NOT NULL, record TEXT NOT NULL, bases TEXT NOT NULL);
@@ -1135,6 +1135,34 @@ impl<'c> StageClaimSink<'c> {
         })
     }
 
+    /// Adds the extension claims of the already staged document `ord` in one unit, and their
+    /// number to the artifact's claim count (#1690). One claim is held at a time.
+    pub(crate) fn stage_extensions(
+        &mut self,
+        ord: i64,
+        claims: impl IntoIterator<Item = std::result::Result<CapturedClaim, ScipCaptureError>>,
+    ) -> Result<()> {
+        let before = self.totals.claims;
+        self.conn.execute_batch(UNIT_BEGIN)?;
+        self.current = Some(ord);
+        for claim in claims {
+            if let Err(error) = claim.and_then(|claim| self.claim(claim)) {
+                return Err(self.take_fault().unwrap_or_else(|| error.into()));
+            }
+        }
+        self.current = None;
+        self.conn.execute(
+            "UPDATE artifacts SET claims=claims+?2 WHERE ordinal=?1",
+            params![self.artifact, (self.totals.claims - before) as i64],
+        )?;
+        self.conn.execute_batch(UNIT_COMMIT)?;
+        if self.rows_since_check >= STAGE_CHECK_ROWS {
+            self.rows_since_check = 0;
+            self.budget.check()?;
+        }
+        Ok(())
+    }
+
     /// Writes the artifact's document and claim counts and ends the sink.
     pub fn finish(self) -> Result<SinkTotals> {
         self.conn
@@ -1154,7 +1182,7 @@ impl<'c> StageClaimSink<'c> {
 impl ClaimSink for StageClaimSink<'_> {
     fn skipped_document(
         &mut self,
-        symbols: Option<&[String]>,
+        symbols: Option<&[(String, bool)]>,
     ) -> std::result::Result<(), ScipCaptureError> {
         let Some(symbols) = symbols else {
             let given_up = give_up_scan(self.conn);
@@ -1163,10 +1191,12 @@ impl ClaimSink for StageClaimSink<'_> {
         };
         let conn = self.conn;
         let written = scratch_write(conn, || {
-            let mut statement = conn
-                .prepare_cached("INSERT OR IGNORE INTO scratch.delta_prior_symbols VALUES(?1)")?;
-            for symbol in symbols {
-                statement.execute([symbol])?;
+            let mut statement = conn.prepare_cached(
+                "INSERT INTO scratch.delta_prior_symbols VALUES(?1,?2) \
+                 ON CONFLICT(symbol) DO UPDATE SET defined=defined|excluded.defined",
+            )?;
+            for (symbol, defined) in symbols {
+                statement.execute(params![symbol, defined])?;
             }
             Ok(())
         });

@@ -1016,11 +1016,12 @@ fn cli_architecture_read(
     match result {
         Ok(payload) => {
             check()?;
-            let value = serde_json::json!({"catchingUp":catching_up,"payload":payload});
-            ensure!(
-                serde_json::to_vec(&value)?.len() <= 64 * 1024 * 1024,
-                "response_too_large"
-            );
+            let mut value = serde_json::json!({"catchingUp":catching_up,"payload":payload});
+            // Only a rules check holds every evidence entry (#1823).
+            if kind == "check" {
+                protocol::shared_evidence::share(&mut value)?;
+            }
+            protocol::shared_evidence::ensure_fits(&value)?;
             check()?;
             finish(value)
         }

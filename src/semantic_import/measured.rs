@@ -507,12 +507,14 @@ pub(super) fn reference_gap(
     })
 }
 
-/// Ranges sorted by start, with the running maximum end, so whether any of them contains or
-/// intersects a span is one binary search instead of a scan of every range.
+/// Ranges sorted by start, with the running two greatest ends, so whether any of them contains
+/// or intersects a span, and which one does when only one contains it, is a binary search
+/// instead of a scan of every range.
 #[derive(Clone, Debug, Default)]
 pub(super) struct RangeIndex {
     ranges: Vec<(usize, usize)>,
     max_end: Vec<usize>,
+    second_end: Vec<usize>,
 }
 
 impl RangeIndex {
@@ -555,18 +557,29 @@ impl RangeIndex {
     #[cfg(test)]
     pub(super) fn heap_bytes(&self) -> u64 {
         (self.ranges.capacity() * std::mem::size_of::<(usize, usize)>()
-            + self.max_end.capacity() * std::mem::size_of::<usize>()) as u64
+            + (self.max_end.capacity() + self.second_end.capacity()) * std::mem::size_of::<usize>())
+            as u64
     }
 
     fn from_vec(mut ranges: Vec<(usize, usize)>) -> Self {
         ranges.sort_unstable();
         let mut max_end = Vec::with_capacity(ranges.len());
-        let mut running = 0;
+        let mut second_end = Vec::with_capacity(ranges.len());
+        let (mut first, mut second) = (0, 0);
         for &(_, end) in &ranges {
-            running = running.max(end);
-            max_end.push(running);
+            if end >= first {
+                (first, second) = (end, first);
+            } else {
+                second = second.max(end);
+            }
+            max_end.push(first);
+            second_end.push(second);
         }
-        Self { ranges, max_end }
+        Self {
+            ranges,
+            max_end,
+            second_end,
+        }
     }
 
     pub(super) fn of_gaps(family: &native::MeasurementSupport) -> Self {
@@ -578,10 +591,10 @@ impl RangeIndex {
         )
     }
 
-    /// The bytes an index of `count` ranges holds: the sorted ranges and their running ends.
+    /// The bytes an index of `count` ranges holds: the sorted ranges and their two running ends.
     pub(super) fn bytes(count: usize) -> u64 {
         (count as u64).saturating_mul(
-            (std::mem::size_of::<(usize, usize)>() + std::mem::size_of::<usize>()) as u64,
+            (std::mem::size_of::<(usize, usize)>() + 2 * std::mem::size_of::<usize>()) as u64,
         )
     }
 
@@ -589,16 +602,45 @@ impl RangeIndex {
         self.ranges.len()
     }
 
+    /// The last of the ranges whose start satisfies `before`, a prefix predicate.
+    fn last_where(&self, mut before: impl FnMut(&(usize, usize)) -> bool) -> Option<usize> {
+        let prefix = self.ranges.partition_point(|range| {
+            #[cfg(test)]
+            complexity_work(|work| work.native_gap_query_records += 1);
+            #[cfg(feature = "test-support")]
+            super::work::note_gap_range_read();
+            before(range)
+        });
+        prefix.checked_sub(1)
+    }
+
     /// The greatest end among the ranges whose start satisfies `before`, a prefix predicate.
     fn max_end_where(&self, before: impl FnMut(&(usize, usize)) -> bool) -> Option<usize> {
-        let prefix = self.ranges.partition_point(before);
-        prefix.checked_sub(1).map(|last| self.max_end[last])
+        self.last_where(before).map(|last| self.max_end[last])
     }
 
     /// Some range `r` has `r.start <= span.start && span.end <= r.end`.
     pub(super) fn contains(&self, span: &native::Range) -> bool {
         self.max_end_where(|(start, _)| *start <= span.start)
             .is_some_and(|end| span.end <= end)
+    }
+
+    /// The range that contains `span`, when exactly one does.
+    pub(super) fn only_containing(&self, span: &native::Range) -> Option<native::Range> {
+        let last = self.last_where(|(start, _)| *start <= span.start)?;
+        if self.max_end[last] < span.end || last > 0 && self.second_end[last] >= span.end {
+            return None;
+        }
+        // The running maximum first reaches `span.end` at the one range that does.
+        let at = self.max_end.partition_point(|end| {
+            #[cfg(test)]
+            complexity_work(|work| work.native_gap_query_records += 1);
+            #[cfg(feature = "test-support")]
+            super::work::note_gap_range_read();
+            *end < span.end
+        });
+        let (start, end) = self.ranges[at];
+        Some(native::Range { start, end })
     }
 
     /// Some range `r` has `intersects(r, span)`.
@@ -786,7 +828,11 @@ pub(crate) fn compose_join(
         support
             .gaps
             .iter()
-            .find(|g| g.range.start <= range.start && range.end <= g.range.end)
+            .find(|g| {
+                #[cfg(feature = "test-support")]
+                super::work::note_gap_range_read();
+                g.range.start <= range.start && range.end <= g.range.end
+            })
             .map(|g| g.diagnostic.as_str())
     };
     let (status, diagnostic) = if ids.len() == 1 {
@@ -820,6 +866,7 @@ pub(crate) fn compose_join(
 
 #[cfg(test)]
 mod range_index_tests {
+    use super::super::{COMPLEXITY_WORK, ComplexityWork};
     use super::{ContainmentIndex, RangeIndex, innermost, intersects};
     use crate::native_evidence::{Declaration, DeclarationRole, DocumentKey, Header, Key, Range};
     use std::sync::Arc;
@@ -888,6 +935,12 @@ mod range_index_tests {
             for span in ranges(seed + 1000, 80) {
                 let contains = |r: &Range| r.start <= span.start && span.end <= r.end;
                 assert_eq!(gaps.contains(&span), indexed.iter().any(contains));
+                let holding: Vec<&Range> = indexed.iter().filter(|r| contains(r)).collect();
+                let only = match holding[..] {
+                    [one] => Some(one.clone()),
+                    _ => None,
+                };
+                assert_eq!(gaps.only_containing(&span), only);
                 assert_eq!(
                     gaps.intersects(&span),
                     indexed.iter().any(|r| intersects(r, &span))
@@ -902,6 +955,32 @@ mod range_index_tests {
                     .collect();
                 assert_eq!(found, expected, "seed {seed}, span {span:?}");
             }
+        }
+    }
+
+    /// #1690: finding the one gap that holds each of many sibling macros is a binary search
+    /// each, also when a gap around all of them holds every one twice.
+    #[test]
+    fn the_only_gap_of_each_of_many_siblings_is_a_binary_search() {
+        const SIBLINGS: usize = 10_000;
+        let sibling = |at: usize| Range {
+            start: 10 * at + 1,
+            end: 10 * at + 9,
+        };
+        for around in [false, true] {
+            let all = around.then_some((0, 10 * SIBLINGS));
+            let gaps = RangeIndex::new(
+                (0..SIBLINGS)
+                    .map(|at| (10 * at + 1, 10 * at + 9))
+                    .chain(all),
+            );
+            COMPLEXITY_WORK.with(|work| *work.borrow_mut() = ComplexityWork::default());
+            for at in 0..SIBLINGS {
+                let only = (!around).then(|| sibling(at));
+                assert_eq!(gaps.only_containing(&sibling(at)), only);
+            }
+            let compared = COMPLEXITY_WORK.with(|work| work.borrow().native_gap_query_records);
+            assert!(compared <= SIBLINGS * 2 * 16, "{compared} comparisons");
         }
     }
 

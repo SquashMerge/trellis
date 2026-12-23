@@ -760,3 +760,19 @@ fn a_literal_keeps_its_whitespace_bytes() {
         );
     }
 }
+
+/// #1820: a default-size file (2 MiB) nested at every level is read in one pass: no walk
+/// over the open groups at each delimiter, word or invocation.
+#[test]
+fn deep_nesting_is_read_in_one_pass() {
+    for (open, close) in [
+        ("(\"p\" ", ")"),
+        ("m!(path ", ")"),
+        ("#[a(path ", ")]"),
+        ("macro_rules! m { (mod ", ")}"),
+    ] {
+        let levels = 2 * 1024 * 1024 / (open.len() + close.len());
+        let read = identity(&format!("{}{}", open.repeat(levels), close.repeat(levels)));
+        assert!(read.inert.is_empty(), "{open}");
+    }
+}

@@ -8,10 +8,13 @@
 use serde_json::{Value, json};
 use std::fs;
 
-use crate::producer_auto::approve;
+use crate::producer_auto::{
+    Mcp, approve, approve_variant, auto_records, auto_state, declaration_semantic_status,
+    pending_status, records, wait_auto,
+};
 use crate::producer_resident_delta::{
     FAST, PRESLOT, USE, USED, base_runtime, delta_artifact, edit, ended, head_selection, mode,
-    rearm, requests, resident,
+    rearm, recorded_fallback, requests, resident,
 };
 use crate::producer_run::{STUB, World, reply};
 use crate::support::{self, state_dir};
@@ -24,7 +27,7 @@ fn world(hooks: &[&'static str], extra: &[(&str, &str)]) -> World {
 
 /// A daemon whose stub speaks the native driver protocol `kind` names
 /// (`TRELLIS_TEST_RESIDENT_DRIVER`), with the stub binary as the driver `variable` names, unless
-/// `extra` names another.
+/// `extra` names another. It is a Git checkout, so the MCP server serves it.
 pub(crate) fn native_world(
     kind: &str,
     variable: &str,
@@ -50,7 +53,7 @@ pub(crate) fn native_world(
         env.push((variable, driver.as_str()));
     }
     env.extend_from_slice(extra);
-    World::with_env(&hooks, &env)
+    World::with_git(&hooks, &env)
 }
 
 /// A delta artifact for the published head that re-emits `paths`.
@@ -75,15 +78,21 @@ pub(crate) fn delta_artifact_of(world: &World, paths: &[&str]) -> std::path::Pat
     file
 }
 
-pub(crate) fn opted_in(world: &World) {
+/// Approve with one manual run. The opt-in follows the first edit: opted in before it, that
+/// run's own import is due a resident run (#1834).
+pub(crate) fn approved(world: &World) {
     approve(world, &[PRESLOT, USE, USED]);
     mode(world, None, json!({}));
+}
+
+fn opt_in(world: &World) {
     support::enable_auto(&world.checkout.root, STUB, "resident = true");
 }
 
-/// A first use that emits a full artifact, ended.
+/// Opted in after an edit: its first use, which emits a full artifact, ended.
 pub(crate) fn first_full_use(world: &World) -> Value {
     edit(world, "javascript/u00000.js", "function first() { g(); }\n");
+    opt_in(world);
     world.wait_hook(USE);
     let full = world.artifact(|_| {});
     mode(world, None, json!({"full": {"emit": full}}));
@@ -97,7 +106,7 @@ pub(crate) fn first_full_use(world: &World) -> Value {
 #[test]
 fn rust_analyzers_server_emits_a_full_first_and_then_a_delta_on_its_base() {
     let world = world(&[USE], &[]);
-    opted_in(&world);
+    approved(&world);
     first_full_use(&world);
     // The resident emitter's identity: rust-analyzer's driver entry is in the base's runtime.
     assert_eq!(base_runtime(&world), ["trellis-rust-analyzer-driver"]);
@@ -135,7 +144,7 @@ fn rust_analyzers_server_emits_a_full_first_and_then_a_delta_on_its_base() {
 #[test]
 fn an_echoed_text_that_is_not_the_captured_revisions_fails_the_use() {
     let world = world(&[USE], &[]);
-    opted_in(&world);
+    approved(&world);
     first_full_use(&world);
 
     rearm(&world, USE);
@@ -167,6 +176,7 @@ fn an_echoed_text_that_is_not_the_captured_revisions_fails_the_use() {
         records[1]["resident"],
         "resident: failed (analysed text differs from the captured revision)"
     );
+    assert_eq!(recorded_fallback(&world), "useFailed");
     let mut status = Value::Null;
     trellis::testing::wait_until("the server failed", || {
         status = resident(&world);
@@ -178,7 +188,7 @@ fn an_echoed_text_that_is_not_the_captured_revisions_fails_the_use() {
 /// field at all, or a document of the artifact left out (#1419 review).
 fn an_unechoed_artifact_fails_the_use(driver: Value) {
     let world = world(&[USE], &[]);
-    opted_in(&world);
+    approved(&world);
     first_full_use(&world);
 
     rearm(&world, USE);
@@ -230,7 +240,7 @@ fn an_emitted_document_without_its_echo_fails_the_use() {
 #[test]
 fn a_captured_document_of_another_language_reaches_the_driver() {
     let world = world(&[USE], &[]);
-    opted_in(&world);
+    approved(&world);
     first_full_use(&world);
 
     rearm(&world, USE);
@@ -263,7 +273,7 @@ fn a_captured_document_of_another_language_reaches_the_driver() {
 #[test]
 fn a_reload_reply_starts_a_new_server() {
     let world = world(&[USE], &[]);
-    opted_in(&world);
+    approved(&world);
     first_full_use(&world);
 
     rearm(&world, USE);
@@ -307,7 +317,7 @@ fn a_reload_reply_starts_a_new_server() {
 #[test]
 fn a_cancel_before_the_request_after_a_sync_discards_the_server() {
     let world = world(&[USE], &[]);
-    opted_in(&world);
+    approved(&world);
     first_full_use(&world);
 
     rearm(&world, USE);
@@ -369,7 +379,7 @@ fn a_cancel_before_the_request_after_a_sync_discards_the_server() {
 #[test]
 fn an_acknowledged_cancel_keeps_the_server_at_the_cancelled_revision() {
     let world = world(&[USE], &[]);
-    opted_in(&world);
+    approved(&world);
     first_full_use(&world);
 
     rearm(&world, USE);
@@ -418,7 +428,7 @@ fn an_acknowledged_cancel_keeps_the_server_at_the_cancelled_revision() {
 #[test]
 fn an_unacknowledged_cancel_stops_the_server_after_the_grace() {
     let world = world(&[], &[]);
-    opted_in(&world);
+    approved(&world);
     let hung = world.stub_dir.path().join("hung");
     // `hang` ignores the in-band cancel.
     mode(&world, None, json!({"hang": hung}));
@@ -427,6 +437,7 @@ fn an_unacknowledged_cancel_stops_the_server_after_the_grace() {
         "javascript/u00000.js",
         "function first() { g(); }\n",
     );
+    opt_in(&world);
     trellis::testing::wait_until("the driver received its request", || hung.exists());
     mode(
         &world,
@@ -451,7 +462,7 @@ fn an_unacknowledged_cancel_stops_the_server_after_the_grace() {
 #[test]
 fn a_change_of_the_servers_inputs_restarts_it() {
     let world = world(&[USE], &[]);
-    opted_in(&world);
+    approved(&world);
     first_full_use(&world);
 
     rearm(&world, USE);
@@ -528,12 +539,12 @@ fn a_server_takes_the_kept_build_data_and_keeps_it_at_a_clean_stop() {
             .push("resident".into());
     });
     world.mode(json!({"driver": {"buildData": report, "full": {"emit": full}}}));
-    support::enable_auto(&world.checkout.root, STUB, "resident = true");
     edit(
         &world,
         "javascript/u00000.js",
         "function first() { g(); }\n",
     );
+    opt_in(&world);
     let records = ended(&world, 1);
     assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
     assert_eq!(runs(), 2, "the server started on the kept build data");
@@ -571,12 +582,12 @@ fn a_build_script_that_recorded_no_output_is_named_in_the_run_record() {
             "full": {"emit": full},
         }),
     );
-    support::enable_auto(&world.checkout.root, STUB, "resident = true");
     edit(
         &world,
         "javascript/u00000.js",
         "function first() { g(); }\n",
     );
+    opt_in(&world);
     let records = ended(&world, 1);
     assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
     assert_eq!(records[0]["resident"], "resident: full (first use)");
@@ -599,12 +610,12 @@ fn an_incomplete_build_script_scan_is_recorded_as_incomplete() {
         None,
         json!({"buildScripts": scripts, "full": {"emit": full}}),
     );
-    support::enable_auto(&world.checkout.root, STUB, "resident = true");
     edit(
         &world,
         "javascript/u00000.js",
         "function first() { g(); }\n",
     );
+    opt_in(&world);
     let records = ended(&world, 1);
     assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
     assert_eq!(
@@ -634,12 +645,12 @@ fn build_scripts_that_recorded_their_output_are_not_named() {
             "full": {"emit": full},
         }),
     );
-    support::enable_auto(&world.checkout.root, STUB, "resident = true");
     edit(
         &world,
         "javascript/u00000.js",
         "function first() { g(); }\n",
     );
+    opt_in(&world);
     let records = ended(&world, 1);
     assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
     assert_eq!(
@@ -652,25 +663,121 @@ fn build_scripts_that_recorded_their_output_are_not_named() {
 
 #[test]
 fn without_a_qualified_driver_rust_analyzer_keeps_its_batch_command() {
+    let install = tempfile::tempdir().unwrap();
+    let driver = install.path().join("trellis-rust-analyzer-driver");
     let world = world(
-        &[],
-        &[(
-            "TRELLIS_TEST_RA_DRIVER",
-            "/nonexistent/trellis-rust-analyzer-driver",
-        )],
+        &[USE],
+        &[("TRELLIS_TEST_RA_DRIVER", driver.to_str().unwrap())],
     );
     approve(&world, &[]);
     world.emitting_variant(1);
-    support::enable_auto(&world.checkout.root, STUB, "resident = true");
     edit(
         &world,
         "javascript/u00000.js",
         "function first() { g(); }\n",
     );
+    opt_in(&world);
     let records = ended(&world, 1);
     assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
     assert_eq!(records[0]["resident"], "resident: no driver");
     assert!(requests(&world).is_empty());
+    let mut mcp = Mcp::initialized(&world);
+    assert_eq!(
+        settled_status(&mut mcp, "first"),
+        fallback_status("has no usable driver")
+    );
+    assert_eq!(recorded_fallback(&world), "noDriver");
+
+    // Once a run uses the server, there is nothing to report (#1840).
+    fs::copy(support::stub_path(), &driver).unwrap();
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function second() { g(); }\n",
+    );
+    world.wait_hook(USE);
+    let full = world.artifact(|_| {});
+    mode(&world, None, json!({"full": {"emit": full}}));
+    world.release_hook(USE);
+    let records = ended(&world, 2);
+    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    assert_eq!(records[1]["resident"], "resident: full (first use)");
+    assert_eq!(settled_status(&mut mcp, "second"), json!([]));
+    assert_eq!(recorded_fallback(&world), Value::Null);
+
+    // Nor with `resident = false`: a batch run is what was asked for.
+    support::enable_auto(&world.checkout.root, STUB, "resident = false");
+    world.emitting_variant(2);
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function third() { g(); }\n",
+    );
+    let records = ended(&world, 3);
+    assert_eq!(records[2]["outcome"], "imported", "{}", records[2]);
+    assert_eq!(settled_status(&mut mcp, "third"), json!([]));
+}
+
+/// `semanticStatus` of a declaration answer about `query`, once no semantic work is pending.
+fn settled_status(mcp: &mut Mcp, query: &str) -> Value {
+    let mut status = Value::Null;
+    trellis::testing::wait_until("semantic catch-up published", || {
+        status = declaration_semantic_status(mcp, query);
+        !status
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["state"] == "catchingUp" || item["state"] == "needsReimport")
+    });
+    status
+}
+
+fn fallback_status(cause: &str) -> Value {
+    pending_status(
+        "residentFallback",
+        &format!(
+            "calls and references written by macros may be missing: rust-analyzer's resident server {cause}"
+        ),
+    )
+}
+
+/// #1840: the run that follows a manual import (#1834) has its server stopped at the memory
+/// bound that import approved. The run names the bound and the option that raises it, publishes
+/// its batch command's output, and the answers say what that output lacks. It is not started
+/// again for the same import, before or after a restart.
+#[test]
+fn a_follow_up_whose_server_passes_its_memory_bound_says_so_and_is_not_repeated() {
+    let world = world(&[], &[]);
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    approve_variant(&world, &[], 0, &["--memory-mib", "256"]);
+    let mut mcp = Mcp::initialized(&world);
+    assert_eq!(settled_status(&mut mcp, "first"), json!([]));
+    let hung = world.stub_dir.path().join("hung");
+    mode(
+        &world,
+        Some(world.artifact(|_| {})),
+        json!({"alloc": 400, "hang": hung}),
+    );
+    opt_in(&world);
+    let runs = ended(&world, 1);
+    assert_eq!(runs[0]["outcome"], "imported", "{}", runs[0]);
+    assert_eq!(
+        runs[0]["resident"],
+        "resident: failed (limit_exceeded: producer memory over 256 MiB; raise it with --memory-mib on a manual run)"
+    );
+    idle_after(&world, &runs[0]);
+    assert_eq!(recorded_fallback(&world), "memoryLimit");
+    assert_eq!(
+        settled_status(&mut mcp, "first"),
+        fallback_status("stopped (memory limit)")
+    );
+    drop(mcp);
+    restart(&world);
+    only_the_edits_run_follows(&world, 2);
 }
 
 /// The sidecar each selected capture of the stub stores (#1690 B3): its SHA-256 and length,
@@ -696,7 +803,7 @@ fn stored_expansions(world: &World) -> Vec<(Option<String>, Option<i64>)> {
 #[test]
 fn a_resident_rust_batch_carries_and_stores_its_expansion_sidecar() {
     let world = world(&[USE], &[]);
-    opted_in(&world);
+    approved(&world);
     first_full_use(&world);
     // The approval's manual run ran the batch command: no sidecar. The resident use's has one.
     let stored = stored_expansions(&world);
@@ -737,7 +844,7 @@ fn a_resident_rust_batch_carries_and_stores_its_expansion_sidecar() {
 /// evidence, with no sidecar.
 fn a_refused_sidecar_falls_back_once(bad: &str, detail: &str) {
     let world = world(&[USE], &[]);
-    opted_in(&world);
+    approved(&world);
     first_full_use(&world);
 
     rearm(&world, USE);
@@ -802,4 +909,271 @@ fn a_sidecar_for_another_text_falls_back_once() {
 #[test]
 fn a_done_reply_without_its_echo_falls_back_once() {
     a_refused_sidecar_falls_back_once("noEcho", "no echo");
+}
+
+// --- an import a manual run made (#1834) ---
+
+/// Whether the stub's selected batch at the head carries the expansion sidecar, which only a
+/// resident run writes: the calls macros write come from it.
+fn selection_has_sidecar(world: &World) -> bool {
+    let (batch, _, _) = head_selection(world);
+    let db = rusqlite::Connection::open_with_flags(
+        world.index_db(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM semantic_raw_captures \
+         WHERE batch_id=?1 AND expansions_sha256 IS NOT NULL)",
+        [batch],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// A full artifact for the published head in its own file, whose bytes `name` makes distinct. A
+/// real producer's name their run's worktree, and no two batches capture the same bytes.
+fn full_artifact(world: &World, name: &str) -> std::path::PathBuf {
+    let artifact = world.artifact(|index| {
+        let tool = index.metadata.as_mut().unwrap().tool_info.as_mut().unwrap();
+        tool.arguments.push(name.into());
+    });
+    let file = world.stub_dir.path().join(format!("{name}.scip"));
+    fs::copy(artifact, &file).unwrap();
+    file
+}
+
+/// The owner idle at a head whose newest automatic run is `record`.
+fn idle_after(world: &World, record: &Value) {
+    trellis::testing::wait_until("autoRun idle after the run", || {
+        let state = auto_state(world);
+        state["state"] == "idle" && state["lastRunId"] == record["runId"]
+    });
+}
+
+fn restart(world: &World) {
+    support::stop_daemon(&world.checkout.home);
+    assert!(world.producer("status", &[]).status.success());
+}
+
+/// Ends the test's automatic runs with one that an edit makes due. Every run started before it
+/// has a record by then, so `count` records in all prove that none was started besides.
+fn only_the_edits_run_follows(world: &World, count: usize) {
+    let path = "javascript/u00002.js";
+    edit(world, path, "function last() { g(); }\n");
+    let head = world.status()["head"]["sourceRevision"].clone();
+    trellis::testing::wait_until("the edit's run ended", || {
+        auto_records(world)
+            .iter()
+            .any(|run| run["sourceRevision"] == head && run["finishedAt"].is_u64())
+    });
+    assert_eq!(
+        auto_records(world).len(),
+        count,
+        "{:?}",
+        auto_records(world)
+    );
+}
+
+/// The issue's table (#1834): a manual import is followed by one resident run with no edit,
+/// a later edit keeps its evidence, and a second manual import is followed by one more.
+#[test]
+fn a_manual_import_is_followed_by_one_resident_run_without_an_edit() {
+    let world = world(&[USE], &[]);
+    approved(&world);
+    assert!(!selection_has_sidecar(&world));
+    let first = full_artifact(&world, "first");
+    mode(&world, None, json!({"full": {"emit": first}}));
+    opt_in(&world);
+    world.wait_hook(USE);
+    world.release_hook(USE);
+    let runs = ended(&world, 1);
+    assert_eq!(runs[0]["outcome"], "imported", "{}", runs[0]);
+    assert_eq!(runs[0]["resident"], "resident: full (first use)");
+    assert!(selection_has_sidecar(&world));
+    idle_after(&world, &runs[0]);
+
+    rearm(&world, USE);
+    let path = "javascript/u00001.js";
+    edit(&world, path, "function edited() { g(); }\n");
+    world.wait_hook(USE);
+    let delta = delta_artifact(&world, path);
+    let batch = full_artifact(&world, "batch");
+    let full = full_artifact(&world, "full");
+    mode(
+        &world,
+        Some(batch),
+        json!({"full": {"emit": full}, "delta": {"emit": delta, "reemitted": [path]}}),
+    );
+    world.release_hook(USE);
+    let runs = ended(&world, 2);
+    assert_eq!(runs[1]["resident"], "resident: delta", "{}", runs[1]);
+    assert!(selection_has_sidecar(&world));
+    idle_after(&world, &runs[1]);
+
+    // A manual run at that head drops the evidence, and one resident run restores it.
+    rearm(&world, USE);
+    let manual = reply(&world.run(&[]));
+    assert_eq!(manual["outcome"], "imported", "{manual}");
+    world.wait_hook(USE);
+    assert!(!selection_has_sidecar(&world));
+    world.release_hook(USE);
+    let runs = ended(&world, 3);
+    assert_eq!(runs[2]["outcome"], "imported", "{}", runs[2]);
+    assert_eq!(runs[2]["sourceRevision"], manual["sourceRevision"]);
+    assert!(selection_has_sidecar(&world));
+    idle_after(&world, &runs[2]);
+    assert_eq!(auto_records(&world).len(), 3);
+
+    // Nothing is due after a restart either.
+    restart(&world);
+    only_the_edits_run_follows(&world, 4);
+}
+
+/// The follow-up's use fails and its run imports the batch command's output, which adds
+/// nothing to the manual run's: it is not started again at that head, before or after a
+/// restart.
+#[test]
+fn a_follow_up_that_falls_back_to_the_batch_command_is_not_repeated() {
+    let world = world(&[], &[]);
+    approved(&world);
+    mode(
+        &world,
+        Some(world.artifact(|_| {})),
+        json!({"error": "boom"}),
+    );
+    opt_in(&world);
+    let runs = ended(&world, 1);
+    assert_eq!(runs[0]["outcome"], "imported", "{}", runs[0]);
+    let note = runs[0]["resident"].as_str().unwrap();
+    assert!(note.starts_with("resident: failed ("), "{note}");
+    assert!(!selection_has_sidecar(&world));
+    idle_after(&world, &runs[0]);
+    restart(&world);
+    only_the_edits_run_follows(&world, 2);
+}
+
+/// Without a driver a follow-up would add nothing, so a manual import is not due one, before
+/// or after a restart. Once the driver is there it is.
+#[test]
+fn a_manual_import_waits_for_a_driver() {
+    let folder = tempfile::tempdir().unwrap();
+    let driver = folder.path().join("trellis-rust-analyzer-driver");
+    let world = world(&[], &[("TRELLIS_TEST_RA_DRIVER", driver.to_str().unwrap())]);
+    approved(&world);
+    let full = world.artifact(|_| {});
+    mode(&world, Some(full.clone()), json!({"full": {"emit": full}}));
+    opt_in(&world);
+    // The first pass that reads the opt-in reads the head too, so `idle` is its decision.
+    assert_eq!(wait_auto(&world, "idle")["enabled"], true);
+    restart(&world);
+    assert_eq!(wait_auto(&world, "idle")["enabled"], true);
+    assert!(auto_records(&world).is_empty());
+
+    let staged = folder.path().join("staged");
+    fs::copy(support::stub_path(), &staged).unwrap();
+    fs::rename(&staged, &driver).unwrap();
+    let runs = ended(&world, 1);
+    assert_eq!(runs[0]["outcome"], "imported", "{}", runs[0]);
+    assert_eq!(runs[0]["resident"], "resident: full (first use)");
+    assert!(selection_has_sidecar(&world));
+    idle_after(&world, &runs[0]);
+    only_the_edits_run_follows(&world, 2);
+}
+
+/// A manual run that used other settings than an automatic run would, such as
+/// `--cargo-features`, is not replaced without an edit. The stub takes no settings, so its
+/// record is given another settings digest. Nor is one whose trust profile the approval does
+/// not hold: a crash after its import left an older approval.
+#[test]
+fn a_manual_import_an_automatic_run_would_not_repeat_is_kept_until_an_edit() {
+    kept_until_an_edit("settingsSha256", &"b".repeat(64));
+    kept_until_an_edit("trustProfile", "trusted");
+}
+
+fn kept_until_an_edit(field: &str, value: &str) {
+    let world = world(&[], &[]);
+    approve(&world, &[]);
+    world.emitting_variant(1);
+    let run = records(&world).remove(0);
+    assert_ne!(run[field], value);
+    let path = world
+        .runs_dir()
+        .join(run["runId"].as_str().unwrap())
+        .join("run.json");
+    let mut record = run.clone();
+    record[field] = json!(value);
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    opt_in(&world);
+    // The first pass that reads the opt-in reads the head too, so `idle` is its decision.
+    assert_eq!(wait_auto(&world, "idle")["enabled"], true);
+    assert!(auto_records(&world).is_empty());
+    only_the_edits_run_follows(&world, 1);
+}
+
+/// With the resident server off, or for a producer whose resident run writes only what its
+/// batch command does, a manual import is not due a run.
+#[test]
+fn a_manual_import_is_not_followed_where_a_resident_run_adds_nothing() {
+    let off = world(&[], &[]);
+    approve(&off, &[]);
+    off.emitting_variant(1);
+    support::enable_auto(&off.checkout.root, STUB, "");
+    let pyrefly = native_world("pyrefly", "TRELLIS_TEST_PYREFLY_DRIVER", &[], &[]);
+    approve(&pyrefly, &[]);
+    pyrefly.emitting_variant(1);
+    opt_in(&pyrefly);
+    for world in [&off, &pyrefly] {
+        assert_eq!(wait_auto(world, "idle")["enabled"], true);
+        only_the_edits_run_follows(world, 1);
+    }
+}
+
+/// A follow-up that fails is reported by `producer status`, before and after a restart, and is
+/// not retried at that head. The manual import is current, so no answer calls it in need of
+/// re-import, and a manual repair run is not followed by another attempt.
+#[test]
+fn a_failed_follow_up_is_reported_without_a_re_import_label() {
+    let (name, value) = support::auto_intervals(FAST.0, FAST.1, FAST.2);
+    let driver = support::stub_path().display().to_string();
+    let world = World::with_git(
+        &[("TRELLIS_TEST_PRODUCER_PRESLOT_SOCKET", PRESLOT)],
+        &[
+            (trellis::testing::NATIVE_WATCHER_ENV, "on"),
+            (name.as_str(), value.as_str()),
+            ("TRELLIS_TEST_RESIDENT_DRIVER", "rust"),
+            ("TRELLIS_TEST_RA_DRIVER", driver.as_str()),
+        ],
+    );
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function edited1() { g(); }\n",
+    );
+    approve(&world, &[PRESLOT]);
+    let mut mcp = Mcp::initialized(&world);
+    world.mode(json!({"stderr": 1, "exit": 1, "driver": {"error": "boom"}}));
+    opt_in(&world);
+    world.wait_hook(PRESLOT);
+    assert_eq!(
+        declaration_semantic_status(&mut mcp, "edited1")[0]["state"],
+        "catchingUp"
+    );
+    world.release_hook(PRESLOT);
+    let failed = wait_auto(&world, "failed");
+    assert_eq!(failed["reason"], "automatic re-run failed: producer_failed");
+    let runs = auto_records(&world);
+    assert_eq!(failed["lastRunId"], runs[0]["runId"]);
+    assert_eq!(declaration_semantic_status(&mut mcp, "edited1"), json!([]));
+    drop(mcp);
+
+    restart(&world);
+    assert_eq!(wait_auto(&world, "failed")["reason"], failed["reason"]);
+    world.emitting_variant(1);
+    let repair = reply(&world.run(&[]));
+    assert_eq!(repair["outcome"], "imported", "{repair}");
+    assert_eq!(wait_auto(&world, "failed")["reason"], failed["reason"]);
+    let mut mcp = Mcp::initialized(&world);
+    assert_eq!(declaration_semantic_status(&mut mcp, "edited1"), json!([]));
+    assert_eq!(auto_records(&world).len(), 1);
 }

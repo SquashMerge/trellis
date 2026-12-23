@@ -178,7 +178,7 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 76);
+  assert.equal(describe.toolVersion.const, 80);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -350,7 +350,7 @@ test("native coverage labels do not claim the selected semantic tier", () => {
     const coverage = { selected: 2, complete: 1, partial: 1, failed: 0, unselected: 0 };
     const documentStatus = { olderBasis: 3, catchingUp: 1, needsReimport: 0 };
     const opaqueSkips = { macroInvocation: 9, attributeItem: 2, macroDefinition: 0, other: 1 };
-    const sites = { bound: 90, unresolved: 3, noEvidence: 7, opaqueSkips };
+    const sites = { bound: 90, unresolved: 3, noEvidence: 7, opaqueSkips, producerCalls: 5 };
     const semantic = { available: true, producerId: "rust-analyzer", freshness: "fresh",
       coverage, note: null, reimport: null, documentStatus, sites };
     if (tool.name === "trellis_workspace_describe") semantic.partialReasons = null;
@@ -380,6 +380,7 @@ test("native coverage labels do not claim the selected semantic tier", () => {
     assert.equal(validate({ ...status, semantic: unsited }), false, tool.name);
     const { noEvidence: ____, ...short } = sites;
     for (const invalid of [short, { ...sites, total: 100 }, { ...sites, bound: -1 },
+      { ...sites, producerCalls: undefined }, { ...sites, producerCalls: -1 },
       { ...sites, opaqueSkips: { ...opaqueSkips, other: "1" } },
       { ...sites, opaqueSkips: { ...opaqueSkips, procMacro: 0 } }]) {
       assert.equal(validate({ ...status, semantic: { ...semantic, sites: invalid } }), false, tool.name);
@@ -500,7 +501,7 @@ test("call graph accepts only its closed, unclamped public input", () => {
   assert.equal(graph.inputSchema.properties.direction.default, "callees");
   for (const direction of ["callees", "callers"]) assert.ok(validate({ ...valid, direction }));
   for (const direction of [null, "incoming", 1]) assert.equal(validate({ ...valid, direction }), false);
-  assert.match(graph.description, /which functions reach X within N calls/);
+  assert.match(graph.description, /what reaches X within N calls/);
   for (const depth of [6, -1, 1.5, null, "2"]) assert.equal(validate({ ...valid, depth }), false, `depth ${depth}`);
   for (const maxNodes of [0, 151, 1.5, null, "2"]) assert.equal(validate({ ...valid, maxNodes }), false, `maxNodes ${maxNodes}`);
   for (const maxCalls of [-1, 501, 1.5, null, "2"]) assert.equal(validate({ ...valid, maxCalls }), false, `maxCalls ${maxCalls}`);
@@ -559,7 +560,8 @@ test("compact call items drop hints and labels; compact incoming keeps at least 
     semantic: { available: false, producerId: null, freshness: "unavailable", coverage: counts, note: null,
       reimport: null, documentStatus: { olderBasis: 0, catchingUp: 0, needsReimport: 0 },
       sites: { bound: 0, unresolved: 0, noEvidence: 4,
-        opaqueSkips: { macroInvocation: 0, attributeItem: 0, macroDefinition: 0, other: 0 } } } });
+        opaqueSkips: { macroInvocation: 0, attributeItem: 0, macroDefinition: 0, other: 0 },
+        producerCalls: 0 } } });
   const languages = ["java", "rust", "python", "javascript", "typescript"];
   assert.ok(scope([row("javascript")]), JSON.stringify(scope.errors));
   assert.ok(scope(languages.map(row)), JSON.stringify(scope.errors));
@@ -1013,8 +1015,11 @@ test("advertised inputs accept every call the full inputs judge, and the full in
 // references make it 15,566 and 1,189. #1698 names `data`'s top-level keys except the
 // bookkeeping ones and #1699 rewrites Explore's description: 18,845 and 1,302 (+3,279 and
 // +113). #1690 adds a bare `segment` to both call lists and names the graph's
-// `producerHandoff`, with shorter call tool sentences: 18,941 and 1,302 (+96). The default pin
-// leaves 256 bytes of headroom over #1698/#1699; the Explore pin rounds up to 64 bytes.
+// `producerHandoff`, with shorter call tool sentences: 18,941 and 1,302 (+96). Its producer
+// calls name `producerCalls` in the three call tools, whose sentences are shorter again:
+// 19,080 and 1,302 (+139). #1775 adds Explore's `workspace` kind, `metrics` aspect and shared
+// rules: 19,080 and 1,436 (toolVersion 80). The default pin leaves 256 bytes of headroom over
+// #1698/#1699; the Explore pin is #1744's (its entry at most 1,664 bytes).
 const DISCOVERY_BYTES = 19_101;
 const EXPLORE_DISCOVERY_BYTES = 1_728;
 test("code-mode discovery of the default and explore catalogs stays small", () => {

@@ -108,6 +108,12 @@ pub enum RecordKind {
     SymbolInformation,
     #[serde(rename = "relationship")]
     Relationship,
+    /// How one occurrence descends into a macro expansion (#1690 C1).
+    #[serde(rename = "useExtension")]
+    UseExtension,
+    /// A use a macro expansion makes that no source token names (#1690 C3).
+    #[serde(rename = "generatedUse")]
+    GeneratedUse,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SymbolScope {
@@ -429,7 +435,111 @@ pub struct ProducerReference {
     pub roles: Vec<Role>,
     pub provenance_id: String,
     pub derived_from: DerivedFrom,
+    /// `call` for a producer call (#1690 C1): not a native `Call`, and never merged with one.
+    #[serde(
+        rename = "use",
+        default,
+        skip_serializing_if = "ProducerUseKind::is_reference"
+    )]
+    pub use_kind: ProducerUseKind,
+    /// The macro expansion the use descends into, when the producer reported one (#1690 C2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expansion: Option<ProducerExpansion>,
+    /// The `useExtension` claim behind `use` and `expansion`; one proof unit with
+    /// `derived_from`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_derived_from: Option<DerivedFrom>,
     pub(crate) matched_claims: u64,
+}
+
+impl ProducerReference {
+    /// Whether the row's proof is one of the admitted forms: an occurrence, with the extension
+    /// that annotates it if any, or a generated use, which carries its own expansion (#1690 C3).
+    pub fn proof_form(&self) -> bool {
+        match self.derived_from.record_kind {
+            RecordKind::Occurrence => {
+                self.expansion.is_some() == self.extension_derived_from.is_some()
+            }
+            RecordKind::GeneratedUse => {
+                self.expansion.is_some() && self.extension_derived_from.is_none()
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the row's range is a name in the source, not a macro's recorded gap.
+    pub fn names_target(&self) -> bool {
+        self.derived_from.record_kind == RecordKind::Occurrence
+    }
+}
+
+/// What a producer reported a use as. A call proof is preferred to a reference proof.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProducerUseKind {
+    Call,
+    #[default]
+    Reference,
+}
+
+impl ProducerUseKind {
+    pub fn is_reference(&self) -> bool {
+        *self == Self::Reference
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProducerExpansion {
+    pub origin: ExpansionOrigin,
+    pub trigger: ExpansionTrigger,
+}
+
+/// Where an expanded token came from, in the order a winning proof prefers them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExpansionOrigin {
+    Source,
+    DefinitionBody,
+    Generated,
+}
+
+/// The source-level macro invocation, attribute or derive that expanded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExpansionTrigger {
+    pub kind: ExpansionTriggerKind,
+    pub range: native::Range,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExpansionTriggerKind {
+    MacroInvocation,
+    Attribute,
+    Derive,
+}
+
+/// The raw fact of a `useExtension` claim (#1690 B2): the occurrence claim it annotates, by
+/// fact digest, whether that use is a call, and its expansion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UseExtension {
+    pub occurrence: String,
+    pub call: bool,
+    pub expansion: ProducerExpansion,
+}
+
+/// The raw fact of a `generatedUse` claim (#1690 C3): the symbol an expansion uses, whether
+/// that use is a call, its expansion, and an annotated item's name range. Without a symbol it
+/// is the trigger's unlocated skip: the expansion uses something no row can name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GeneratedUse {
+    pub symbol: Option<String>,
+    pub call: bool,
+    pub expansion: ProducerExpansion,
+    pub annotated: Option<native::Range>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

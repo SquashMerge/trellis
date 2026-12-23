@@ -953,6 +953,67 @@ fn make_claim(
     kind: &str,
     raw: Value,
 ) -> CapturedClaim {
+    make_bound_claim(artifact, d, language, kind, raw, None)
+}
+
+/// The expansion sidecar an extension claim is also bound to: its SHA-256 and the ordinal of
+/// the artifact it pairs with (#1690 B2).
+#[derive(Clone, Copy)]
+pub(crate) struct ExtensionBinding<'a> {
+    pub sha256: &'a str,
+    pub artifact_ordinal: u32,
+}
+
+/// The `useExtension` claim of one annotated occurrence of `d`, and the fact digest of the
+/// occurrence claim it annotates (#1690 C1).
+pub(crate) fn use_extension_claim(
+    artifact: &AuthenticatedArtifact<'_>,
+    d: &types::Document,
+    language: &str,
+    annotated: &types::Occurrence,
+    call: bool,
+    expansion: crate::semantic_records::ProducerExpansion,
+    binding: ExtensionBinding<'_>,
+) -> Result<(CapturedClaim, String), ScipCaptureError> {
+    let raw = occurrence(annotated, &mut Vec::new(), false)?;
+    let occurrence = make_claim(artifact, d, language, "occurrence", raw).fact_digest;
+    let raw = serde_json::to_value(crate::semantic_records::UseExtension {
+        occurrence: occurrence.clone(),
+        call,
+        expansion,
+    })
+    .map_err(|_| invalid("use extension"))?;
+    let claim = make_bound_claim(artifact, d, language, "useExtension", raw, Some(binding));
+    Ok((claim, occurrence))
+}
+
+/// The `generatedUse` claim of one use an expansion in `d` makes (#1690 C3).
+pub(crate) fn generated_use_claim(
+    artifact: &AuthenticatedArtifact<'_>,
+    d: &types::Document,
+    language: &str,
+    fact: &crate::semantic_records::GeneratedUse,
+    binding: ExtensionBinding<'_>,
+) -> Result<CapturedClaim, ScipCaptureError> {
+    let raw = serde_json::to_value(fact).map_err(|_| invalid("generated use"))?;
+    Ok(make_bound_claim(
+        artifact,
+        d,
+        language,
+        "generatedUse",
+        raw,
+        Some(binding),
+    ))
+}
+
+fn make_bound_claim(
+    artifact: &AuthenticatedArtifact<'_>,
+    d: &types::Document,
+    language: &str,
+    kind: &str,
+    raw: Value,
+    extension: Option<ExtensionBinding<'_>>,
+) -> CapturedClaim {
     let envelope = CapturedScipFactV1 {
         format_version: 1,
         record_kind: kind.into(),
@@ -970,12 +1031,12 @@ fn make_claim(
     }
     let bytes = canonical(&value);
     let fact = digest(b"trellis.semantic-fact.v1\0", &bytes);
-    let proof = digest(
-        b"trellis.capture-proof.v1\0",
-        &canonical(
-            &json!({"producerId":artifact.producer_id,"artifactHash":artifact.artifact_hash,"sourceSetId":artifact.source_set_id,"sourceRevision":artifact.source_revision,"language":language,"relativePath":d.relative_path,"factDigest":fact}),
-        ),
-    );
+    let mut identity = json!({"producerId":artifact.producer_id,"artifactHash":artifact.artifact_hash,"sourceSetId":artifact.source_set_id,"sourceRevision":artifact.source_revision,"language":language,"relativePath":d.relative_path,"factDigest":fact});
+    if let Some(extension) = extension {
+        identity["expansionsHash"] = extension.sha256.into();
+        identity["artifactOrdinal"] = extension.artifact_ordinal.into();
+    }
+    let proof = digest(b"trellis.capture-proof.v1\0", &canonical(&identity));
     CapturedClaim {
         envelope,
         canonical_bytes: bytes,
@@ -1116,31 +1177,36 @@ pub trait ClaimSink {
     fn claim(&mut self, claim: CapturedClaim) -> Result<(), ScipCaptureError>;
     fn end_document(&mut self) -> Result<(), ScipCaptureError>;
     /// A document the resolver skipped (a delta's base copy of a document it does not
-    /// inherit, #1416): the non-local symbols its claims would have given presence to, or
-    /// `None` when they were not read (a capped document). It authors nothing (#1656).
-    fn skipped_document(&mut self, _symbols: Option<&[String]>) -> Result<(), ScipCaptureError> {
+    /// inherit, #1416): the non-local symbols its claims would have given presence to, each with
+    /// whether they define it, or `None` when they were not read (a capped document). It
+    /// authors nothing (#1656).
+    fn skipped_document(
+        &mut self,
+        _symbols: Option<&[(String, bool)]>,
+    ) -> Result<(), ScipCaptureError> {
         Ok(())
     }
 }
 
 /// The non-local symbols a document's claims give presence to (`claim_presence`): each
-/// symbol information's, and each definition occurrence's (#1656).
-fn presence_symbols(d: &types::Document) -> Vec<String> {
-    let mut symbols: BTreeSet<&str> = BTreeSet::new();
+/// symbol information's, and each definition occurrence's (#1656), and whether it
+/// has a definition.
+fn presence_symbols(d: &types::Document) -> Vec<(String, bool)> {
+    let mut symbols: BTreeMap<&str, bool> = BTreeMap::new();
     for o in &d.occurrences {
         if !o.symbol.is_empty() && o.symbol_roles & 1 != 0 {
-            symbols.insert(&o.symbol);
+            symbols.insert(&o.symbol, true);
         }
     }
     for information in &d.symbols {
         if !information.symbol.is_empty() {
-            symbols.insert(&information.symbol);
+            symbols.entry(&information.symbol).or_default();
         }
     }
     symbols
         .into_iter()
-        .filter(|symbol| !symbol.starts_with("local "))
-        .map(str::to_owned)
+        .filter(|(symbol, _)| !symbol.starts_with("local "))
+        .map(|(symbol, defined)| (symbol.to_owned(), defined))
         .collect()
 }
 /// Collects claims in memory; `finish` applies the language/path/bytes sort and dedup and the
@@ -1480,6 +1546,21 @@ fn document_identity(bytes: &[u8]) -> Result<(String, String), ScipCaptureError>
             .to_owned();
     }
     Ok((path, language))
+}
+
+/// The document of admitted wire bytes, with only its path and position encoding: what a claim
+/// of it states. No occurrence, symbol or text is decoded.
+pub(crate) fn document_header(bytes: &[u8]) -> Result<types::Document, ScipCaptureError> {
+    let mut header = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let (number, span, _) = next_field(bytes, at)?;
+        at = span.end;
+        if matches!(number, 1 | 6) {
+            header.extend_from_slice(&bytes[span]);
+        }
+    }
+    types::Document::parse_from_bytes(&header).map_err(|_| invalid("protobuf parse"))
 }
 
 /// The `symbol_roles` of an `Occurrence` accepted by `wire`; the last value wins, as in a parse.
@@ -1894,7 +1975,7 @@ pub(crate) struct ScipDecodeContinuation<R> {
     traversed: usize,
     /// The presence symbols of the document the resolver last skipped; `None` when its
     /// claims were not read.
-    skipped: Option<Vec<String>>,
+    skipped: Option<Vec<(String, bool)>>,
 }
 
 impl<R: Read> ScipDecodeContinuation<R> {

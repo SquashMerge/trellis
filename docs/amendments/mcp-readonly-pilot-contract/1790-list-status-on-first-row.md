@@ -45,6 +45,7 @@ reference and observed-user rows:  list:{status:"complete"|"partial", gapDocumen
     (#1674). It does not cover producer-reference rows, which can share the array (#1684,
     #1690).
   - A producer-reference row never carries a marker.
+  - *Amended by [#1690: the marker rides on the first call row, native or producer](1690-producer-call-rows.md#call-lists).*
   - A reference marker's scope is its row's `view`. An observed-user or `trellis_references`
     marker's scope is the one relation its rows belong to. These markers have no `scope`
     field.
@@ -64,7 +65,8 @@ reference and observed-user rows:  list:{status:"complete"|"partial", gapDocumen
 - **Nowhere else.** No other row carries `list`, and compact `meta.defaults` (#1672) never
   holds it. These carry none:
   - an empty array, or one with no row of the marked relation (for example, a page that
-    starts in the producer segment, or a `segment:"producer"` page);
+    starts in the producer segment, or a `segment:"producer"` page).
+    *Amended by [#1690: this holds only for a page without a call row](1690-producer-call-rows.md#call-lists)*;
   - call graphs;
   - an endpoint's structural callers;
   - every other section and tool.
@@ -103,6 +105,8 @@ names the limits. That covers every tool, the call graph included:
 
 `limits` is unchanged and still names them as codes. This holds in every tool and both
 detail modes.
+
+*Amended by [#1690: a note names the producer calls its counts leave out](1690-producer-call-rows.md#call-lists).*
 
 ## Unchanged
 

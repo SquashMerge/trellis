@@ -1,0 +1,362 @@
+# The answers for this fixture, written by hand from its sources.
+#
+# `contexts`: every build `cargo check --workspace --all-targets` makes. A missing one, or one
+# that isn't here, fails the check, and so does another identity: `package` (the root's first
+# directory), `crate` (the package), `types` (`rlib`, or `executable` for a `test` build),
+# `features` (none). `repeats`: Cargo compiles a proc macro once to check it and once to run it.
+#
+# Each `case` asks "who calls `ask`?" (a Trellis lookup key).
+# - `calls`: where the compiled program calls it. `[text]` is a call whose name is written nowhere,
+#   at that text; `[text, name]` is a call at the name inside the text. `text` occurs once in the
+#   file, which is `ask`'s unless `file` names another. `n`: how many calls (1). `in`: the builds
+#   (every build that compiles the file). `limit`: the limit Trellis states for such a call, so
+#   that a `complete` answer may lack it. The missing call is still a finding.
+# - `dispatch`: calls through a trait whose target the compiler can't name, that could run it. For
+#   a trait's own declaration these are `calls`: it is what they name.
+# - `resolved`: for a trait's own declaration, calls that the compiler resolves to one
+#   implementation. A row for one is neither required nor wrong.
+# - `implicit`: operators and desugarings that run it, or could. No name is there, so none is one of
+#   the `calls`; a `complete` answer may lack them under the limit `implicitCalls`. Autoderef and
+#   `Drop` have no expression, and a case about them expects `nothing`.
+# - `uncompiled`: places no build compiles that could call it. The answer can't be `complete`.
+#   `kept`: the name's token is still there, for another use, and a macro with a `cfg` drops the call.
+# - `unloaded`: like `uncompiled`, for a file some build compiles and the workspace that can't be
+#   loaded (`broken`, below) compiles too, once it can.
+# - `dropped`: places that spell the name and never call it, and that no build keeps.
+# - `literals`: string literals that spell the name, in unmeasured code of the `region` Trellis would
+#   give (`macro`, `attribute`). A `textual` answer tells of a call at one of them by naming its
+#   document as a `literal` candidate at the line of one. It can't tell of a name in code that way.
+# - `callers`: what a row for the call at `at` must give as its caller: the innermost declaration
+#   around it that can run code (contract #801), by its `kind` and whole `text`. A constant's
+#   initializer runs in what is around the constant; without `text` that is the file's module. Each
+#   row needs one here unless its caller is a function or method that is in no other.
+# - `declared`: text that ends with the name's declaration, when the file has several of that name.
+# - `shares`: other functions at the same place of the source. Its answer can't be `complete`
+#   unless it holds the calls of all of them.
+# - `nothing`: why no call is expected, for a case that expects none. The answer may list no call.
+# - `complete`: the answer is `complete` today and right, so it must stay so.
+# - `why`: what the case is for.
+
+# A workspace Cargo must fail to load, because the crate it `lacks` isn't there. Nobody can say what
+# the workspace on disk compiles; in a copy that has the crate, these builds must be what it does.
+[broken]
+workspace = "outer"
+lacks = "absent"
+[broken.contexts]
+outer = { root = "outer/src/lib.rs" }
+outer-test = { root = "outer/src/lib.rs", test = true }
+
+[contexts]
+pm = { root = "pm/src/lib.rs", types = ["procmacro"], repeats = 2 }
+pm-test = { root = "pm/src/lib.rs", test = true }
+scopes = { root = "scopes/src/lib.rs" }
+scopes-test = { root = "scopes/src/lib.rs", test = true }
+shadow = { root = "shadow/src/lib.rs" }
+shadow-test = { root = "shadow/src/lib.rs", test = true }
+twice = { root = "twice/src/lib.rs" }
+twice-test = { root = "twice/src/lib.rs", test = true }
+twice-bin = { root = "twice/src/main.rs", types = ["executable"] }
+twice-bin-test = { root = "twice/src/main.rs", test = true }
+modules = { root = "modules/src/lib.rs" }
+modules-test = { root = "modules/src/lib.rs", test = true }
+dispatch = { root = "dispatch/src/lib.rs" }
+dispatch-test = { root = "dispatch/src/lib.rs", test = true }
+helpers = { root = "helpers/src/lib.rs" }
+helpers-test = { root = "helpers/src/lib.rs", test = true }
+names = { root = "names/src/lib.rs" }
+names-test = { root = "names/src/lib.rs", test = true }
+stripped = { root = "stripped/src/lib.rs" }
+stripped-test = { root = "stripped/src/lib.rs", test = true }
+loaded = { root = "loaded/src/lib.rs" }
+loaded-test = { root = "loaded/src/lib.rs", test = true }
+relations = { root = "relations/src/lib.rs" }
+relations-test = { root = "relations/src/lib.rs", test = true }
+
+[[case]]
+name = "duplicate/other"
+why = "one token copied into two scopes, where it names two functions"
+ask = "scopes/src/lib.rs::other"
+calls = [{ at = ["pm::duplicate!(run)", "run"], limit = "procMacros" }]
+
+[[case]]
+name = "duplicate/chosen"
+why = "the same token's second function, which the released driver loses"
+ask = "scopes/src/lib.rs::chosen"
+calls = [{ at = ["pm::duplicate!(run)", "run"], limit = "procMacros" }]
+
+[[case]]
+name = "one-token-twice"
+ask = "scopes/src/lib.rs::doubled"
+calls = [{ at = ["twice!(doubled())", "doubled"], n = 2 }]
+
+[[case]]
+name = "recursion"
+why = "a macro that recurses past a depth of 16"
+ask = "scopes/src/lib.rs::deep"
+calls = [{ at = ["count!(deep; 1", "deep"], n = 20 }]
+
+[[case]]
+name = "test-shadow"
+why = "the library calls the function where the test build calls a closure"
+ask = "shadow/src/lib.rs::chosen"
+calls = [
+    { at = ["chosen() + keep!", "chosen"], in = ["shadow"] },
+    { at = ["keep!(chosen())", "chosen"], in = ["shadow"] },
+]
+
+[[case]]
+name = "library-and-binary/library"
+why = "one file in two crates: each has its own `selected`"
+ask = "twice/src/lib.rs::selected"
+calls = [
+    { file = "twice/src/shared.rs", at = ["keep!(crate::selected())", "selected"], in = ["twice", "twice-test"] },
+    { file = "twice/src/shared.rs", at = ["+ crate::selected()", "selected"], in = ["twice", "twice-test"] },
+]
+
+[[case]]
+name = "library-and-binary/binary"
+ask = "twice/src/main.rs::selected"
+calls = [
+    { file = "twice/src/shared.rs", at = ["keep!(crate::selected())", "selected"], in = ["twice-bin", "twice-bin-test"] },
+    { file = "twice/src/shared.rs", at = ["+ crate::selected()", "selected"], in = ["twice-bin", "twice-bin-test"] },
+]
+
+[[case]]
+name = "library-and-binary/shared"
+why = "one place in the source is two functions, one for each crate"
+ask = "twice/src/shared.rs::same"
+complete = true
+shares = ["the library's and the binary's `shared::same`"]
+calls = [
+    { file = "twice/src/main.rs", at = ["shared::same() + twice", "same"] },
+    { file = "twice/src/main.rs", at = ["twice::shared::same()", "same"] },
+]
+
+[[case]]
+name = "two-modules/left"
+why = "one file in two modules of one crate"
+ask = "modules/src/left.rs::selected"
+calls = [{ file = "modules/src/shared.rs", at = ["super::selected()", "selected"] }]
+
+[[case]]
+name = "two-modules/right"
+ask = "modules/src/right.rs::selected"
+calls = [{ file = "modules/src/shared.rs", at = ["super::selected()", "selected"] }]
+
+[[case]]
+name = "two-modules/shared"
+why = "one place in the source is two functions of one crate"
+ask = "modules/src/shared.rs::same"
+shares = ["`left::shared::same` and `right::shared::same`"]
+calls = [
+    { file = "modules/src/lib.rs", at = ["left::shared::same()", "same"] },
+    { file = "modules/src/lib.rs", at = ["right::shared::same()", "same"] },
+]
+
+[[case]]
+name = "external-slot"
+why = "a macro calls the standard library's `Display::fmt`, which can run this one"
+ask = "dispatch/src/lib.rs::Shown::fmt"
+declared = "impl Display for Shown {\n    fn fmt"
+dispatch = [["forward!(self.0, f)"]]
+
+[[case]]
+name = "external-slot/generic"
+ask = "dispatch/src/lib.rs::Through::fmt"
+declared = "impl<T: Display> Display for Through<T> {\n    fn fmt"
+dispatch = [["forward!(self.0, f)"]]
+
+[[case]]
+name = "block-callee"
+why = "`({ chosen })()`: no path is the callee, and the callee can only be `chosen`"
+ask = "dispatch/src/lib.rs::chosen"
+calls = [["block_callee!(chosen)", "chosen"]]
+
+[[case]]
+name = "same-name/inherent"
+why = "an inherent and a trait method of one name, on the value, by type, and through `Deref`"
+ask = "dispatch/src/lib.rs::Both::act"
+declared = "impl Both {\n    pub fn act"
+calls = [["b.act()", "act"], ["Both::act(b)", "act"], ["h.act()", "act"]]
+
+[[case]]
+name = "same-name/trait"
+ask = "dispatch/src/lib.rs::Both::act"
+declared = "impl Act for Both {\n    fn act"
+calls = [["+ Act::act(b)", "act"], ["<Both as Act>::act(b)", "act"]]
+dispatch = [["self.act()", "act"], ["a.act()", "act"]]
+
+[[case]]
+name = "same-name/only-trait"
+ask = "dispatch/src/lib.rs::Only::act"
+declared = "impl Act for Only {\n    fn act"
+calls = [["o.act()", "act"]]
+dispatch = [["self.act()", "act"], ["a.act()", "act"]]
+
+[[case]]
+name = "clap/expression"
+why = "clap's derive calls the expression in its attribute, in two methods"
+ask = "helpers/src/lib.rs::default_port"
+calls = [{ at = ["default_value_t = default_port()", "default_port"], n = 2 }]
+
+[[case]]
+name = "clap/command"
+ask = "helpers/src/lib.rs::long_version"
+calls = [{ at = ["version = long_version()", "long_version"], n = 2 }]
+
+[[case]]
+name = "clap/value"
+ask = "helpers/src/lib.rs::parse_level"
+nothing = "clap passes the function on as a value: no call names it (`functionValues`)"
+
+[[case]]
+name = "serde/default"
+why = "serde calls the function a string names (#1813)"
+ask = "helpers/src/lib.rs::default_name"
+calls = [{ at = ['"default_name"'], n = 2 }]
+literals = [{ at = ['"default_name"'], region = "attribute" }]
+
+[[case]]
+name = "serde/deserialize-with"
+ask = "helpers/src/lib.rs::read_id"
+calls = [{ at = ['"read_id"'], n = 2 }]
+literals = [{ at = ['"read_id"'], region = "attribute" }]
+
+[[case]]
+name = "serde/skip"
+ask = "helpers/src/lib.rs::is_zero"
+calls = [{ at = ["Serialize)]\npub struct Config", "Serialize"], limit = "procMacros", n = 2 }]
+
+[[case]]
+name = "serde/module-serialize"
+why = "the string names a module, not the function"
+ask = "helpers/src/lib.rs::codec::serialize"
+calls = [{ at = ['"codec"'], limit = "procMacros" }]
+
+[[case]]
+name = "serde/module-deserialize"
+ask = "helpers/src/lib.rs::codec::deserialize"
+calls = [{ at = ['"codec"'], limit = "procMacros", n = 2 }]
+
+[[case]]
+name = "names/function"
+why = "a closure, a nested function, a parameter and a variable of the same name"
+ask = "names/src/lib.rs::target"
+declared = "in another.\npub fn target"
+calls = [["pub fn direct() -> i32 {\n    target()", "target"], { at = ["renamed()\n", "renamed"], limit = "reExports" }]
+
+[[case]]
+name = "names/nested"
+ask = "names/src/lib.rs::nested::target"
+declared = "pub fn nested() -> i32 {\n    fn target"
+calls = [["3\n    }\n    target()", "target"]]
+
+[[case]]
+name = "names/other-module"
+ask = "names/src/lib.rs::elsewhere::target"
+declared = "pub mod elsewhere {\n    pub fn target"
+calls = [["pub fn local() -> i32 {\n        target()", "target"]]
+
+[[case]]
+name = "stripped/argument"
+why = "a `cfg` in the argument takes the call out before anything walks the expanded code"
+ask = "stripped/src/lib.rs::stripped_in_argument"
+uncompiled = [["stripped_in_argument();"]]
+
+[[case]]
+name = "stripped/by-macro"
+why = "the proc macro writes the `cfg` that takes out the call it makes"
+ask = "stripped/src/lib.rs::stripped_by_macro"
+uncompiled = [["pm::gate!(stripped_by_macro)"]]
+
+[[case]]
+name = "failed-workspace/loaded"
+why = "one build loads the file once, and a workspace that can't be loaded has it too"
+ask = "loaded/src/lib.rs::picked"
+calls = [{ file = "loaded/src/shared.rs", at = ["keep!(crate::picked())", "picked"] }]
+
+[[case]]
+name = "failed-workspace/outer"
+why = "the failed workspace's own function: the one load that was seen says nothing about it"
+ask = "outer/src/lib.rs::picked"
+unloaded = [{ file = "loaded/src/shared.rs", at = ["keep!(crate::picked())", "picked"] }]
+
+[[case]]
+name = "trait-by-build/left"
+why = "one token is `Left`'s method in the library and `Right`'s in the test build, each resolved"
+ask = "relations/src/lib.rs::traits::Left::side"
+declared = "pub trait Left {\n        fn side"
+resolved = [{ at = ["Selected.side()", "side"], in = ["relations"] }]
+
+[[case]]
+name = "trait-by-build/right"
+ask = "relations/src/lib.rs::traits::Right::side"
+declared = "pub trait Right {\n        fn side"
+resolved = [{ at = ["Selected.side()", "side"], in = ["relations-test"] }]
+
+[[case]]
+name = "trait-by-build/left-implementation"
+ask = "relations/src/lib.rs::Selected::side"
+declared = "impl traits::Left for Selected {\n    fn side"
+calls = [{ at = ["Selected.side()", "side"], in = ["relations"] }]
+
+[[case]]
+name = "implicit/operator"
+why = "`a + b` runs `add` and names nothing; `Add::add(a, b)` is a call of it"
+ask = "relations/src/lib.rs::Num::add"
+calls = [["Add::add(Num(3)", "add"], ["<Num as Add>::add(", "add"]]
+dispatch = [["a.add(b)", "add"]]
+implicit = [["Num(1) + Num(2)"], ["a + b"]]
+
+[[case]]
+name = "implicit/autoderef"
+ask = "relations/src/lib.rs::Guard::deref"
+nothing = "autoderef runs it, and no expression calls it (`implicitCalls`)"
+
+[[case]]
+name = "implicit/drop"
+ask = "relations/src/lib.rs::Guard::drop"
+nothing = "the end of a scope runs it, and no expression calls it (`implicitCalls`)"
+
+[[case]]
+name = "relations/function"
+why = "through an inferred `let`, and in closures, constants, a nested function and other places a caller can be; a `fn` pointer's call is not one"
+ask = "relations/src/lib.rs::settled"
+calls = [
+    { at = ["f()\n", "f"], limit = "functionValues" },
+    ["settled() + 1", "settled"],
+    ["settled() + 2", "settled"],
+    ["settled() + 3", "settled"],
+    ["settled() + 4", "settled"],
+    ["settled() + 5", "settled"],
+    ["settled() + 6", "settled"],
+    ["settled() + 7", "settled"],
+    ["settled() + 8", "settled"],
+    ["settled() + 9", "settled"],
+]
+callers = [
+    { at = ["settled() + 1", "settled"], kind = "anonymousFunction", text = "|| settled() + 1" },
+    { at = ["settled() + 2", "settled"], kind = "module" },
+    { at = ["settled() + 3", "settled"], kind = "function", text = "pub fn inline() -> i32 {\n    const { settled() + 3 }\n}" },
+    { at = ["settled() + 4", "settled"], kind = "function", text = "fn inward() -> i32 {\n        settled() + 4\n    }" },
+    { at = ["settled() + 5", "settled"], kind = "method", text = "fn within() -> i32 {\n            settled() + 5\n        }" },
+    { at = ["settled() + 6", "settled"], kind = "implementation", text = "impl Up {\n    pub const TOP: i32 = settled() + 6;\n}" },
+    { at = ["settled() + 7", "settled"], kind = "module" },
+    { at = ["settled() + 8", "settled"], kind = "function", text = "pub fn later() -> impl std::future::Future<Output = i32> {\n    async { settled() + 8 }\n}" },
+    { at = ["settled() + 9", "settled"], kind = "anonymousFunction", text = "|| settled() + 9" },
+]
+
+[[case]]
+name = "relations/trait"
+why = "the trait's own declaration: calls of the method that no type settles"
+ask = "relations/src/lib.rs::Step::step"
+declared = "pub trait Step {\n    fn step"
+calls = [["self.step()", "step"], ["t.step() + 20", "step"], ["t.step() + 30", "step"]]
+resolved = [["u.step()", "step"]]
+
+[[case]]
+name = "relations/implementation"
+ask = "relations/src/lib.rs::Up::step"
+declared = "impl Step for Up {\n    fn step"
+calls = [["u.step()", "step"]]
+dispatch = [["self.step()", "step"], ["t.step() + 20", "step"], ["t.step() + 30", "step"]]

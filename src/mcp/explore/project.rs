@@ -212,9 +212,9 @@ fn reference_labels(meta: &Value, semantic: bool) -> Result<Value> {
 
 /// #1790: a page's first row of each completeness-bearing relation carries `list`, inside its
 /// tagged `row` so that `rows.map(x => x.row)` keeps it:
-/// - the first native call (`incoming_call`, `outgoing_call`), scoped to the native call
-///   relation; producer reference rows carry none, and structural endpoint callers have no
-///   summary;
+/// - the first call row, native (`incoming_call`, `outgoing_call`) or producer
+///   (`producerCalls`, #1690), scoped to the native call relation; producer reference rows
+///   carry none, and structural endpoint callers have no summary;
 /// - the first reference row of each `view`, from that view's header (the row names its view);
 /// - the first `observed_user` row, from the `users` header.
 fn mark_rows(rows: &mut [Value], meta: &Value) {
@@ -231,7 +231,7 @@ fn mark_rows(rows: &mut [Value], meta: &Value) {
             };
             mark_first(
                 rows.iter_mut()
-                    .filter(|row| row["type"] == tag)
+                    .filter(|row| row["type"] == tag || row["type"] == "producerCalls")
                     .map(|row| &mut row["row"]),
                 |_| true,
                 &marker,
@@ -314,6 +314,7 @@ fn append_references(
     range: &std::ops::Range<usize>,
     calls: usize,
     references: &McpReferenceRelation,
+    compact: bool,
 ) -> Result<()> {
     // #1690: the read holds only the page's window of the segment, from `offset`.
     let window = references.groups.first().map_or(&[][..], Vec::as_slice);
@@ -336,10 +337,31 @@ fn append_references(
     for reference in listed {
         page.push(reference, None).map_err(anyhow::Error::msg)?;
     }
-    rows.extend(page.items.into_iter().map(|row| tagged("references", row)));
+    // #1690: the stream's order: native calls, producer calls, producer references.
+    rows.extend(
+        page.calls
+            .items
+            .into_iter()
+            .map(|row| tagged("producerCalls", row)),
+    );
+    rows.extend(
+        page.references
+            .items
+            .into_iter()
+            .map(|row| tagged("references", row)),
+    );
+    projection::mark_candidate_calls(
+        meta.pointer_mut("/native/incoming/completeness"),
+        &references.candidate_calls,
+    );
     meta["referenceCoverage"] =
         projection::completeness::reference_coverage(references.unmeasured.documents);
-    meta["referenceProvenance"] = json!(page.provenance.into_values().collect::<Vec<_>>());
+    // A compact producer call carries no proof ID, so its proof is left out with it.
+    let mut provenance = page.references.provenance;
+    if !compact {
+        provenance.extend(page.calls.provenance);
+    }
+    meta["referenceProvenance"] = json!(provenance.into_values().collect::<Vec<_>>());
     Ok(())
 }
 
@@ -464,6 +486,7 @@ impl Section {
                         range: window.clone(),
                         compact: false,
                         local_closure: true,
+                        producer_calls: references.call_totals.iter().sum::<usize>() as u64,
                         paging: None,
                     },
                     projection::native::IncomingOmitted {
@@ -498,7 +521,14 @@ impl Section {
                         tagged("incoming_call", row)
                     })
                     .collect();
-                append_references(&mut rows, &mut meta, &range, calls, references)?;
+                append_references(
+                    &mut rows,
+                    &mut meta,
+                    &range,
+                    calls,
+                    references,
+                    self.compact,
+                )?;
                 rows
             }
             Rows::Outgoing {
@@ -524,6 +554,7 @@ impl Section {
                         range: window,
                         compact: false,
                         local_closure: true,
+                        producer_calls: references.call_totals.iter().sum::<usize>() as u64,
                         paging: None,
                     },
                     &shown,
@@ -540,7 +571,14 @@ impl Section {
                     .cloned()
                     .map(|row| tagged("outgoing_call", row))
                     .collect();
-                append_references(&mut rows, &mut meta, &range, calls, references)?;
+                append_references(
+                    &mut rows,
+                    &mut meta,
+                    &range,
+                    calls,
+                    references,
+                    self.compact,
+                )?;
                 rows
             }
             Rows::Check {
@@ -1399,6 +1437,8 @@ mod tests {
                 references: McpReferenceRelation {
                     groups: Vec::new(),
                     totals: Vec::new(),
+                    call_totals: Vec::new(),
+                    candidate_calls: Default::default(),
                     offset: 0,
                     unmeasured: Default::default(),
                 },
@@ -1445,7 +1485,8 @@ mod tests {
             (0, "partial", "More sites: page with offset 1"),
             (1, "complete", "All 2 name-matched call sites are bound"),
         ] {
-            let facts = read
+            crate::store::semantic_display::take_target_lookups_for_tests();
+            let mut facts = read
                 .mcp_native_incoming(
                     &root.syntax_id,
                     Some(fixture.pin),
@@ -1456,14 +1497,15 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let semantic = read
-                .mcp_native_call_semantics(
-                    producer,
-                    &root.document,
-                    facts.relation.calls.iter().map(|call| &call.call),
-                    std::iter::empty(),
-                    &mut || Ok(()),
-                )
+                .mcp_native_incoming_semantics(&mut facts, &mut || Ok(()))
                 .unwrap();
+            // #1822: both callers are bound to one target, which the scan looks up once.
+            // `test-support` builds look it up once more, to check the scan's bindings.
+            assert_eq!(facts.relation.calls.len(), 2);
+            assert_eq!(
+                crate::store::semantic_display::take_target_lookups_for_tests(),
+                1 + usize::from(cfg!(feature = "test-support"))
+            );
             let section = Section {
                 aspect: "callers",
                 rows: Rows::Incoming {
@@ -1473,6 +1515,8 @@ mod tests {
                     references: McpReferenceRelation {
                         groups: Vec::new(),
                         totals: Vec::new(),
+                        call_totals: Vec::new(),
+                        candidate_calls: Default::default(),
                         offset: 0,
                         unmeasured: Default::default(),
                     },
@@ -1557,6 +1601,8 @@ mod tests {
                     references: McpReferenceRelation {
                         groups: Vec::new(),
                         totals: Vec::new(),
+                        call_totals: Vec::new(),
+                        candidate_calls: Default::default(),
                         offset: 0,
                         unmeasured: Default::default(),
                     },

@@ -5,6 +5,10 @@
 use super::*;
 
 #[cfg(test)]
+mod attribute_tests;
+mod attributes;
+pub(crate) mod facts;
+#[cfg(test)]
 mod inert_tests;
 mod macros;
 
@@ -37,7 +41,7 @@ pub enum Cause {
     Name,
     /// The name only in literals a user macro keeps, but its candidate row did not fit.
     Bounds,
-    /// The name only in literals a user macro keeps.
+    /// The name only in literals a user macro keeps, or in a helper attribute's string (#1813).
     Literal,
     /// Owner ruling 10: an unverified `OUT_DIR` include, and nothing above.
     UnverifiedInclude,
@@ -92,6 +96,9 @@ pub const GAP_SAMPLE_BYTES: usize = 1024;
 pub struct Candidate {
     pub path: String,
     pub line: u64,
+    /// The bytes of the written name there, `r#` included, unless the place only might spell
+    /// it. They are compared (#1690), never shown.
+    pub written: Option<std::ops::Range<usize>>,
     pub cause: &'static str,
     pub region: &'static str,
 }
@@ -788,13 +795,22 @@ enum Group {
     Definition,
 }
 
-impl Group {
-    /// Whether a literal directly inside this group stays a literal.
-    fn keeps_literals(self) -> bool {
-        matches!(
-            self,
-            Group::Plain | Group::Trusted | Group::Inert | Group::Definition
-        )
+/// The kinds of group open at one point, as a set: a scan never walks its open groups.
+#[derive(Clone, Copy, Default)]
+struct Open(u8);
+
+impl Open {
+    fn with(self, group: Group) -> Self {
+        Self(self.0 | 1 << group as u8)
+    }
+
+    fn has(self, group: Group) -> bool {
+        self.0 & 1 << group as u8 != 0
+    }
+
+    /// Whether any open group is not a plain one.
+    fn in_macro(self) -> bool {
+        self.0 & !Self::default().with(Group::Plain).0 != 0
     }
 }
 
@@ -813,6 +829,9 @@ struct Scan {
     /// The range of each string literal kept as code (#1795: a name there is a `literal`),
     /// with its text's range when it is not raw: only that text has escapes to decode.
     kept: Vec<Kept>,
+    /// #1813: each identifier that a helper attribute's string spells, at its offset. The
+    /// string is blank in both copies: it holds these names and no other.
+    named: Vec<(usize, String)>,
     /// The first include-capable signal, which could hold any name: (#1788 C4) a `mod` token in
     /// a macro's tokens or an invocation of a macro whose body has one, (#1802) the word
     /// `include` handed to a macro, a macro named `include` that is not the built-in, `$m!`,
@@ -843,7 +862,8 @@ struct Scan {
 ///   judged by its decoded value. A region that is one string literal is a format string
 ///   (Decision 0019 item 4), blanked unless an untrusted format macro name is invoked in the
 ///   document. Literals outside any macro (attributes, `macro_rules!` bodies, `matches!`
-///   patterns) are blanked too.
+///   patterns) are blanked too. A helper attribute's string is noted on its own (#1813): it
+///   holds the names it spells, and no other.
 /// - **Inside any other macro**, literals stay code and the scan notes them, and the macro
 ///   itself: such a macro may emit any call, forward a literal to `include!`, or concatenate
 ///   it into an identifier. A literal-inert local macro is still noted as a macro, since it may
@@ -904,14 +924,18 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
         code_literal: None,
         code_string: None,
         kept: Vec::new(),
+        named: Vec::new(),
         signal: None,
         untrusted_macro: None,
         includes: Vec::new(),
         placeholders: Vec::new(),
     };
+    // Read in step with the tokens below, which are the same.
+    let mut helpers = attributes::helper_strings(text).into_iter().peekable();
     // Each open delimiter; the macro path being read: its words, the colons since the last
     // one, and whether a `!` followed it; and whether the path is a `macro_rules!` name.
-    let mut groups: Vec<Group> = Vec::new();
+    // The kinds of group open at each depth, the outer ones included.
+    let mut groups: Vec<Open> = Vec::new();
     let mut path: Vec<(usize, usize)> = Vec::new();
     let mut colons = 0_u8;
     let mut bang = false;
@@ -935,6 +959,7 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
         } else {
             std::mem::take(&mut dollar)
         };
+        let open = groups.last().copied().unwrap_or_default();
         let token = match lexeme {
             Lexeme::Quote => {
                 path.clear();
@@ -944,14 +969,14 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
             Lexeme::Word => {
                 let word = &text[at..end];
                 // C4: a module item a macro could emit.
-                if word == b"mod" && groups.iter().any(|group| *group != Group::Plain) {
+                if word == b"mod" && open.in_macro() {
                     scan.signal.get_or_insert(at);
                 }
                 // #1802: `include` handed to a macro that could invoke it with any tokens.
                 if stripped(word) == b"include"
-                    && groups.iter().any(|group| {
-                        matches!(group, Group::Untrusted | Group::Inert | Group::Definition)
-                    })
+                    && [Group::Untrusted, Group::Inert, Group::Definition]
+                        .iter()
+                        .any(|&group| open.has(group))
                 {
                     scan.signal.get_or_insert(at);
                 }
@@ -996,8 +1021,7 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
                         if group == Group::Include
                             && let Some(&(_, to)) = path.last()
                         {
-                            let nested = groups.iter().any(|group| *group != Group::Plain);
-                            scan.includes.push((to - b"include".len(), nested));
+                            scan.includes.push((to - b"include".len(), open.in_macro()));
                         }
                         if bang
                             && let Some(&(from, to)) = path.last()
@@ -1024,7 +1048,7 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
                             // C4: the macro's body could load a module file here.
                             scan.signal.get_or_insert(path[0].0);
                         }
-                        groups.push(group);
+                        groups.push(open.with(group));
                         path.clear();
                         (colons, bang) = (0, false);
                     }
@@ -1044,6 +1068,7 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
             }
             token => token,
         };
+        let helper = helpers.next_if_eq(&at).is_some();
         let skip = match token {
             Lexeme::Comment => true,
             _ => {
@@ -1051,11 +1076,12 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
                 (colons, bang, defining) = (0, false, false);
                 let bare = at == 0 && end == text.len() && matches!(token, Lexeme::Str(..));
                 let skip = trust
-                    && groups.iter().all(|group| group.keeps_literals())
+                    && !open.has(Group::Untrusted)
+                    && !open.has(Group::Include)
                     && !(bare && identity.format_untrusted);
                 // A built-in `include!`'s own argument, its `concat!` and `env!` included, is
                 // judged as an include.
-                if !skip && !groups.contains(&Group::Include) {
+                if !skip && !open.has(Group::Include) {
                     scan.code_literal.get_or_insert(at);
                     if let Lexeme::Str(open, close, raw) = token {
                         scan.code_string.get_or_insert(at);
@@ -1069,6 +1095,14 @@ fn rust_masks(text: &[u8], start: usize, identity: &Identity, trust: bool) -> Sc
             scan.calls[at..end].fill(b' ');
             scan.references[at..end].fill(b' ');
             if let Lexeme::Str(open, close, raw) = token {
+                // A helper's string holds only its value's names, for either probe (#1813).
+                if helper {
+                    let kind = (!raw).then_some(text[at]);
+                    let names = attributes::identifiers(&text[open..close], kind);
+                    scan.named
+                        .extend(names.into_iter().map(|(at, name)| (open + at, name)));
+                    continue;
+                }
                 for (from, to) in
                     keep_placeholders(&text[open..close], &mut scan.references[open..close], raw)
                 {
@@ -1146,6 +1180,7 @@ fn rust_regions(regions: Vec<(usize, Vec<u8>)>, path: &str, identity: &Identity)
                     code_literal: scan.code_literal,
                     code_string: scan.code_string,
                     kept: scan.kept,
+                    named: scan.named,
                     signal: scan.signal,
                     untrusted_macro: scan.untrusted_macro,
                     placeholders: scan.placeholders,
@@ -1321,8 +1356,19 @@ impl Identity {
     }
 
     /// This scope read inside an includer that does not prove every name: nothing is proved.
-    fn inherited(self) -> Self {
-        Self::poisoned(self.module_macros)
+    fn inherited(&self) -> Self {
+        Self::poisoned(self.module_macros.clone())
+    }
+
+    /// About how many bytes this holds in memory.
+    fn bytes(&self) -> usize {
+        let names = |names: &BTreeSet<Vec<u8>>| -> usize {
+            names.iter().map(|name| name.capacity() + 40).sum()
+        };
+        std::mem::size_of::<Self>()
+            + names(&self.untrusted)
+            + names(&self.module_macros)
+            + self.inert.len() * 16
     }
 
     /// A scope where no listed macro, `include!` or local macro is proved, and every lone
@@ -2020,6 +2066,20 @@ fn exact_places<'t>(text: &'t [u8], name: &'t str) -> impl Iterator<Item = usize
         })
 }
 
+/// The token at `at` in `text` when it is exactly `name`, with a raw identifier's `r#`.
+fn written_name(text: &[u8], at: usize, name: &str) -> Option<std::ops::Range<usize>> {
+    let boundary = |byte: Option<&u8>| byte.is_none_or(|&byte| !identifier_byte(byte));
+    let end = at + name.len();
+    if name.is_empty() || text.get(at..end) != Some(name.as_bytes()) || !boundary(text.get(end)) {
+        return None;
+    }
+    let raw = at.checked_sub(2).filter(|&raw| {
+        text[raw..at] == *b"r#" && boundary(raw.checked_sub(1).map(|before| &text[before]))
+    });
+    let start = raw.unwrap_or(at);
+    boundary(start.checked_sub(1).map(|before| &text[before])).then_some(start..end)
+}
+
 /// The first offset in a kept literal's tokens `body` where it spells `name`: as written or,
 /// for a literal that is not raw, as its `text` decodes (at its start). Rust decodes no escape
 /// in a raw literal.
@@ -2066,9 +2126,20 @@ struct Masks {
     code_literal: Option<usize>,
     code_string: Option<usize>,
     kept: Vec<Kept>,
+    named: Vec<(usize, String)>,
     signal: Option<usize>,
     untrusted_macro: Option<usize>,
     placeholders: Vec<(usize, usize)>,
+}
+
+impl Masks {
+    /// #1813: the first offset where a helper attribute's string spells `name`.
+    fn named(&self, name: &str) -> Option<usize> {
+        self.named
+            .iter()
+            .find(|(_, spelled)| spelled == name)
+            .map(|(at, _)| *at)
+    }
 }
 
 /// One built-in `include!` in an opaque Rust region: what its included text could hold.
@@ -2109,6 +2180,8 @@ struct Spelled {
     literal: bool,
     calls: Words,
     references: Words,
+    /// The identifiers its helper attributes' strings spell (#1813).
+    named: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -2168,6 +2241,9 @@ impl Spelled {
             };
             spelled.calls.add(&masks.calls);
             spelled.references.add(&masks.references);
+            spelled
+                .named
+                .extend(masks.named.iter().map(|(_, name)| name.clone()));
             spelled.literal |= masks.code_string.is_some();
             spelled.unknown |= masks.signal.is_some();
             for (_, include) in &masks.includes {
@@ -2182,15 +2258,18 @@ impl Spelled {
                         spelled.unknown |= inner.unknown;
                         spelled.literal |= inner.literal;
                         let mut walk = scope.walk.borrow_mut();
-                        walk.words = walk
-                            .words
-                            .saturating_add(inner.calls.words.len() + inner.references.words.len());
+                        walk.words = walk.words.saturating_add(
+                            inner.calls.words.len()
+                                + inner.references.words.len()
+                                + inner.named.len(),
+                        );
                         if walk.words > INCLUDE_WORDS {
                             spelled.unknown = true;
                             continue;
                         }
                         spelled.calls.merge(&inner.calls);
                         spelled.references.merge(&inner.references);
+                        spelled.named.extend(inner.named.iter().cloned());
                     }
                 }
             }
@@ -2208,8 +2287,12 @@ impl Include {
                 text.unknown
                     || text.literal
                     || match probe {
-                        Probe::Name(name) => text.calls.could_spell(name),
-                        Probe::Reference(name) => text.references.could_spell(name),
+                        Probe::Name(name) => {
+                            text.calls.could_spell(name) || text.named.contains(name)
+                        }
+                        Probe::Reference(name) => {
+                            text.references.could_spell(name) || text.named.contains(name)
+                        }
                         Probe::Contains(_) | Probe::CallWithin(..) | Probe::Within(..) => true,
                     }
             }
@@ -2272,6 +2355,16 @@ const INCLUDE_BYTES: usize = 8 << 20;
 const INCLUDE_WORDS: usize = 1 << 14;
 
 impl DocumentRegions {
+    /// The document's bytes of the token at `at`, when [`written_name`] reads `name` there.
+    fn written(&self, at: usize, name: &str) -> Option<std::ops::Range<usize>> {
+        let region = self
+            .regions
+            .iter()
+            .find(|region| region.start <= at && at < region.start + region.bytes.len())?;
+        let found = written_name(&region.bytes, at - region.start, name)?;
+        Some(region.start + found.start..region.start + found.end)
+    }
+
     /// #1795: why this document could hold a call spelled `name`, as [`Self::first`] finds it
     /// could: `Some` exactly when `first(Probe::Name(name))` is.
     fn classify(&self, name: &str) -> Option<Class> {
@@ -2326,6 +2419,10 @@ impl DocumentRegions {
                 }
                 code[from..to].fill(b' ');
             }
+            *steps += masks.named.len();
+            if let Some(at) = masks.named(name) {
+                note(Cause::Literal, start + at, kind);
+            }
             for at in exact_places(&code, name) {
                 *steps += 1;
                 let cause = if followed_by_as(&code, at + name.len()) {
@@ -2346,7 +2443,7 @@ impl DocumentRegions {
                     Include::Text(text, searched) => {
                         if text.unknown {
                             note(Cause::Include, at, "include");
-                        } else if text.calls.could_spell(name) {
+                        } else if text.calls.could_spell(name) || text.named.contains(name) {
                             let cause = if *searched {
                                 Cause::Included
                             } else {
@@ -2432,15 +2529,22 @@ impl DocumentRegions {
                 // An included text's sites are counted where that text is measured, under
                 // its own document; a string literal a user macro keeps could be forwarded to
                 // `include!` and name any file.
-                Probe::Name(_) | Probe::Reference(_) => min(
+                Probe::Name(name) | Probe::Reference(name) => [
                     masks
                         .includes
                         .iter()
                         .filter(|(_, include)| include.could_hold(probe))
-                        .map(|(at, _)| start + at)
+                        .map(|(at, _)| *at)
                         .min(),
-                    min(masks.code_string, masks.signal).map(|at| start + at),
-                ),
+                    masks.code_string,
+                    masks.signal,
+                    // A helper attribute's string holds only the names it spells (#1813).
+                    masks.named(name),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|at| start + at)
+                .min(),
                 // A call in included text is never attributed to the declaration that
                 // includes it; a user macro may emit any call, or build one from a literal.
                 Probe::CallWithin(..) => [
@@ -2479,7 +2583,7 @@ impl EvidenceResponse {
         version_id: &str,
         coverage: &crate::native_records::Coverage,
     ) -> Result<Option<DocumentRegions>> {
-        unmeasured_regions(&self.db, version_id, coverage)
+        unmeasured_regions(&self.db, &self.facts, version_id, coverage)
     }
 }
 
@@ -2489,6 +2593,7 @@ impl EvidenceResponse {
 /// inside one declaration, where every `include!` is a gap, so none is followed.
 pub(crate) fn unmeasured_regions(
     db: &Connection,
+    facts: &facts::Facts,
     version_id: &str,
     coverage: &crate::native_records::Coverage,
 ) -> Result<Option<DocumentRegions>> {
@@ -2519,6 +2624,7 @@ pub(crate) fn unmeasured_regions(
     let mut blob = None;
     let mut regions = read_regions(
         db,
+        facts,
         &mut blob,
         vid,
         usize::try_from(length)?,
@@ -2536,6 +2642,7 @@ pub(crate) fn unmeasured_regions(
 /// language, could spell, read whole within `scope`'s bounds. Anything else is a gap.
 fn included(
     db: &Connection,
+    facts: &facts::Facts,
     key: &crate::native_records::DocumentKey,
     path: String,
     parent: bool,
@@ -2616,6 +2723,7 @@ fn included(
     let mut blob = None;
     let text = read_region_bytes(
         db,
+        facts,
         &mut blob,
         vid,
         length,
@@ -2638,6 +2746,7 @@ fn included(
 #[allow(clippy::too_many_arguments)]
 fn read_regions<'b>(
     db: &'b Connection,
+    facts: &facts::Facts,
     blob: &mut Option<rusqlite::blob::Blob<'b>>,
     vid: i64,
     length: usize,
@@ -2647,12 +2756,13 @@ fn read_regions<'b>(
     scope: Option<&IncludeScope<'_>>,
 ) -> Result<DocumentRegions> {
     let ranges = ranges(recorded, length, gaps)?;
-    read_region_bytes(db, blob, vid, length, key, recorded, ranges, scope)
+    read_region_bytes(db, facts, blob, vid, length, key, recorded, ranges, scope)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn read_region_bytes<'b>(
     db: &'b Connection,
+    facts: &facts::Facts,
     blob: &mut Option<rusqlite::blob::Blob<'b>>,
     vid: i64,
     length: usize,
@@ -2681,20 +2791,23 @@ fn read_region_bytes<'b>(
     let rust_opaque = key.language == "rust" && recorded;
     let (regions, whole) = if rust_opaque {
         // The whole text says which macro names the document defines or imports.
-        let mut document = vec![0; length];
-        handle.read_at_exact(&mut document, 0)?;
+        let mut identity = facts.identity(&content_hash(db, vid)?, || {
+            let mut document = vec![0; length];
+            handle.read_at_exact(&mut document, 0)?;
+            Ok(Identity::of(&document))
+        })?;
+        if scope.is_some_and(|scope| scope.inherited.get()) {
+            identity = Arc::new(identity.inherited());
+        }
         let regions = ranges
             .into_iter()
-            .map(|(start, end)| (start, document[start..end].to_vec()))
-            .collect();
-        let identity = Identity::of(&document);
-        let identity = if scope.is_some_and(|scope| scope.inherited.get()) {
-            identity.inherited()
-        } else {
-            identity
-        };
+            .map(|(start, end)| {
+                let mut bytes = vec![0; end - start];
+                handle.read_at_exact(&mut bytes, start)?;
+                Ok((start, bytes))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut regions = rust_regions(regions, &key.path, &identity);
-        drop(document);
         for masks in regions
             .iter_mut()
             .filter_map(|region| region.masks.as_mut())
@@ -2710,7 +2823,9 @@ fn read_region_bytes<'b>(
                 };
                 let (path, (from, to), parent) = (std::mem::take(path), *literal, *parent);
                 let include = match scope {
-                    Some(scope) => included(db, key, path, parent, scope, !identity.clean())?,
+                    Some(scope) => {
+                        included(db, facts, key, path, parent, scope, !identity.clean())?
+                    }
                     None => Include::Gap,
                 };
                 if matches!(include, Include::Text(..)) {
@@ -2743,7 +2858,12 @@ fn read_region_bytes<'b>(
             .then(|| regions.iter().find(|region| region.start == 0))
             .flatten()
             .filter(|region| region.bytes.len() == length)
-            .map(|region| whole_region(&region.bytes, &key.path));
+            .map(|region| {
+                let hash = content_hash(db, vid)?;
+                let identity = facts.identity(&hash, || Ok(Identity::of(&region.bytes)))?;
+                Ok::<_, anyhow::Error>(whole_region(&region.bytes, &key.path, &identity))
+            })
+            .transpose()?;
         (regions, whole)
     };
     Ok(DocumentRegions {
@@ -2759,11 +2879,16 @@ fn read_region_bytes<'b>(
     })
 }
 
+fn content_hash(db: &Connection, vid: i64) -> Result<String> {
+    Ok(db
+        .prepare_cached("SELECT content_hash FROM document_versions WHERE vid=?1")?
+        .query_row([vid], |row| row.get(0))?)
+}
+
 /// A Rust document read whole, as one recorded region under its own identity. Its includes
 /// are not followed: a path is an `include` gap.
-fn whole_region(text: &[u8], path: &str) -> Region {
-    let identity = Identity::of(text);
-    rust_regions(vec![(0, text.to_vec())], path, &identity)
+fn whole_region(text: &[u8], path: &str, identity: &Identity) -> Region {
+    rust_regions(vec![(0, text.to_vec())], path, identity)
         .pop()
         .expect("one region in, one out")
 }
@@ -2811,9 +2936,12 @@ fn include_rename(text: &[u8]) -> Option<usize> {
 /// Rust documents; then, one at a time and after a deadline check, an unread one counts as is,
 /// and any other is searched for the bytes `include` in its own statement, and read and scanned
 /// by [`include_rename`] only when it holds them. `check` runs every [`CHECK_ROWS`] grouped rows
-/// and before each document, so the deadline bounds the scan between documents.
+/// and before each document, so the deadline bounds the scan between documents. The grouped read
+/// also checks that each document's bytes are as long as published, from the row alone, so a
+/// known rename never hides damaged source (#1820).
 fn rust_blockers(
     db: &Connection,
+    facts: &facts::Facts,
     selected: &ReadRevision,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<BTreeMap<crate::native_records::DocumentKey, Blocker>> {
@@ -2821,7 +2949,8 @@ fn rust_blockers(
     let mut candidates = Vec::new();
     {
         let mut statement = db.prepare_cached(
-            "SELECT s.id,m.path,m.vid,d.byte_length,m.coverage_diagnostic
+            "SELECT s.id,m.path,m.vid,d.byte_length,m.coverage_diagnostic,d.content_hash,
+                    typeof(d.source_bytes)='blob' AND length(d.source_bytes)=d.byte_length
              FROM revision_documents m
              JOIN native_revisions r ON r.id=m.revision_id
              JOIN native_source_sets s ON s.id=r.source_set_id
@@ -2848,6 +2977,8 @@ fn rust_blockers(
                 row.get::<_, i64>(2)?,
                 usize::try_from(row.get::<_, i64>(3)?)?,
                 unread,
+                row.get::<_, String>(5)?,
+                row.get::<_, bool>(6)?,
             ));
         }
     }
@@ -2857,15 +2988,8 @@ fn rust_blockers(
     // so no one SQLite step scans the whole inventory (trellisbot on #1805).
     let mut holds =
         db.prepare_cached("SELECT instr(source_bytes,?2)>0 FROM document_versions WHERE vid=?1")?;
-    for (key, vid, length, unread) in candidates {
+    for (key, vid, length, unread, hash, intact) in candidates {
         check()?;
-        if !unread
-            && !holds.query_row(params![vid, b"include".as_slice()], |row| {
-                row.get::<_, bool>(0)
-            })?
-        {
-            continue;
-        }
         if unread {
             blockers.insert(
                 key,
@@ -2877,26 +3001,34 @@ fn rust_blockers(
             );
             continue;
         }
-        let handle = match &mut blob {
-            Some(handle) => {
-                handle.reopen(vid)?;
-                handle
-            }
-            None => blob.insert(db.blob_open(
-                rusqlite::MAIN_DB,
-                "document_versions",
-                "source_bytes",
-                vid,
-                true,
-            )?),
-        };
         ensure!(
-            handle.len() == length,
+            intact,
             SelectedIntegrity("store_unavailable: unmeasured source length".into())
         );
-        let mut text = vec![0; length];
-        handle.read_at_exact(&mut text, 0)?;
-        if let Some(at) = include_rename(&text) {
+        let rename = facts.rename(&hash, || {
+            if !holds.query_row(params![vid, b"include".as_slice()], |row| {
+                row.get::<_, bool>(0)
+            })? {
+                return Ok(None);
+            }
+            let handle = match &mut blob {
+                Some(handle) => {
+                    handle.reopen(vid)?;
+                    handle
+                }
+                None => blob.insert(db.blob_open(
+                    rusqlite::MAIN_DB,
+                    "document_versions",
+                    "source_bytes",
+                    vid,
+                    true,
+                )?),
+            };
+            let mut text = vec![0; length];
+            handle.read_at_exact(&mut text, 0)?;
+            Ok(include_rename(&text))
+        })?;
+        if let Some(at) = rename {
             blockers.insert(
                 key,
                 Blocker {
@@ -3001,6 +3133,7 @@ impl EvidenceResponse {
                 let row = Candidate {
                     path: document.path.clone(),
                     line: cause_line(&mut at_line)?,
+                    written: document.written(class.at, name),
                     cause: cause.code(),
                     region: class.region,
                 };
@@ -3200,7 +3333,7 @@ impl EvidenceResponse {
         };
         let scope = follow.then(|| IncludeScope::new(&selected.key, &tick, Some(keep)));
         let found = if blockers {
-            rust_blockers(&self.db, selected, &tick)?
+            rust_blockers(&self.db, &self.facts, selected, &tick)?
         } else {
             BTreeMap::new()
         };
@@ -3232,6 +3365,7 @@ impl EvidenceResponse {
             document_gaps.sort_unstable();
             let mut regions = read_regions(
                 &self.db,
+                &self.facts,
                 &mut blob,
                 vid,
                 length,
@@ -3254,6 +3388,41 @@ impl EvidenceResponse {
     }
 }
 
+/// The reference gaps of revision `?1`, for the selected producers `?2` and, when not null,
+/// only the documents in the JSON array `?3`. That list is read once: a subquery that names
+/// an outer column would parse it again for every document (#1820).
+const REFERENCE_GAPS: &str = "SELECT n.source_set_id,m.language,m.path,m.vid,v.byte_length,m.coverage_state,
+                    m.coverage_diagnostic,f.available,
+                    EXISTS(SELECT 1 FROM native_version_capability_gaps known WHERE known.vid=m.vid),
+                    g.start_byte,g.end_byte,proof.start_byte IS NOT NULL
+             FROM revision_documents m
+             JOIN native_revisions n ON n.id=m.revision_id
+             JOIN document_versions v ON v.vid=m.vid
+             LEFT JOIN native_version_capability_families f ON f.vid=m.vid AND f.kind='reference'
+             LEFT JOIN native_version_capability_gaps g ON g.vid=m.vid AND g.kind='reference'
+             LEFT JOIN json_each(?2) producer ON producer.key=m.language
+             LEFT JOIN semantic_coverage c ON c.revision_id=m.revision_id AND c.producer_id=producer.value
+                AND c.language=m.language AND c.path=m.path AND c.requested=1 AND c.selected=1
+                AND c.state IN ('complete','partial')
+             LEFT JOIN semantic_payloads p ON p.payload_id=c.payload_id AND p.version_id=v.id
+             LEFT JOIN semantic_reference_regions proof ON proof.payload_id=p.payload_id
+                AND proof.start_byte=g.start_byte AND proof.end_byte=g.end_byte
+                AND m.language<>'rust'
+                AND NOT EXISTS (
+                    SELECT 1 FROM semantic_projection_origins o
+                    WHERE o.revision_id=c.revision_id AND o.producer_id=c.producer_id
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM semantic_coverage_freshness cf
+                    WHERE cf.revision_id=c.revision_id AND cf.tuple_id=c.tuple_id AND cf.freshness<>'fresh'
+                )
+             WHERE m.revision_id=?1 AND m.coverage_selected=1
+               AND (m.coverage_state IN ('partial','failed') OR f.available IS NOT 1 OR g.vid IS NOT NULL)
+               AND (?3 IS NULL OR (n.source_set_id,m.language,m.path) IN
+                   (SELECT value->>'sourceSetId',value->>'language',value->>'path'
+                    FROM json_each(?3)))
+             ORDER BY m.path,m.language,g.start_byte,g.end_byte";
+
 impl EvidenceResponse {
     /// Probe the union of reference-relevant documents for the subjects actually retained
     /// by the display. A single subject uses exactly the same inventory and proof read.
@@ -3261,12 +3430,12 @@ impl EvidenceResponse {
         &self,
         selected: &ReadRevision,
         producers: &str,
-        direction: crate::graph_query::GraphDirection,
+        direction: crate::call_selection::GraphDirection,
         subjects: &[&crate::native_records::Declaration],
         scope: &super::mcp_read::McpReferenceScope<'_>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Unmeasured> {
-        use crate::{graph_query::GraphDirection, native_records::DeclarationRole};
+        use crate::{call_selection::GraphDirection, native_records::DeclarationRole};
         let mut names = BTreeMap::<_, Vec<_>>::new();
         let mut owners = BTreeMap::<_, Vec<_>>::new();
         for subject in subjects {
@@ -3337,43 +3506,11 @@ impl EvidenceResponse {
         });
         // #1802: every blocker of the revision counts for a Rust name, whatever is searched.
         let mut found = if names.keys().any(|(_, language)| *language == "rust") {
-            rust_blockers(&self.db, selected, &tick)?
+            rust_blockers(&self.db, &self.facts, selected, &tick)?
         } else {
             BTreeMap::new()
         };
-        let mut statement = self.db.prepare_cached(
-            "SELECT n.source_set_id,m.language,m.path,m.vid,v.byte_length,m.coverage_state,
-                    m.coverage_diagnostic,f.available,
-                    EXISTS(SELECT 1 FROM native_version_capability_gaps known WHERE known.vid=m.vid),
-                    g.start_byte,g.end_byte,proof.start_byte IS NOT NULL
-             FROM revision_documents m
-             JOIN native_revisions n ON n.id=m.revision_id
-             JOIN document_versions v ON v.vid=m.vid
-             LEFT JOIN native_version_capability_families f ON f.vid=m.vid AND f.kind='reference'
-             LEFT JOIN native_version_capability_gaps g ON g.vid=m.vid AND g.kind='reference'
-             LEFT JOIN json_each(?2) producer ON producer.key=m.language
-             LEFT JOIN semantic_coverage c ON c.revision_id=m.revision_id AND c.producer_id=producer.value
-                AND c.language=m.language AND c.path=m.path AND c.requested=1 AND c.selected=1
-                AND c.state IN ('complete','partial')
-             LEFT JOIN semantic_payloads p ON p.payload_id=c.payload_id AND p.version_id=v.id
-             LEFT JOIN semantic_reference_regions proof ON proof.payload_id=p.payload_id
-                AND proof.start_byte=g.start_byte AND proof.end_byte=g.end_byte
-                AND m.language<>'rust'
-                AND NOT EXISTS (
-                    SELECT 1 FROM semantic_projection_origins o
-                    WHERE o.revision_id=c.revision_id AND o.producer_id=c.producer_id
-                )
-                AND NOT EXISTS (
-                    SELECT 1 FROM semantic_coverage_freshness cf
-                    WHERE cf.revision_id=c.revision_id AND cf.tuple_id=c.tuple_id AND cf.freshness<>'fresh'
-                )
-             WHERE m.revision_id=?1 AND m.coverage_selected=1
-               AND (m.coverage_state IN ('partial','failed') OR f.available IS NOT 1 OR g.vid IS NOT NULL)
-               AND (?3 IS NULL OR (m.language,m.path) IN
-                   (SELECT value->>'language',value->>'path' FROM json_each(?3)
-                    WHERE value->>'sourceSetId'=n.source_set_id))
-             ORDER BY m.path,m.language,g.start_byte,g.end_byte",
-        )?;
+        let mut statement = self.db.prepare_cached(REFERENCE_GAPS)?;
         let mut rows = statement.query(params![selected.key, producers, candidates])?;
         let mut next = rows.next()?;
         let mut blob = None;
@@ -3429,6 +3566,7 @@ impl EvidenceResponse {
             };
             let mut document = read_region_bytes(
                 &self.db,
+                &self.facts,
                 &mut blob,
                 vid,
                 length,
@@ -3690,6 +3828,7 @@ pub(crate) fn probe_any(
 /// nodes; a Sequence view probes the bodies it searched.
 pub(crate) fn callee_gaps<'d>(
     db: &Connection,
+    facts: &facts::Facts,
     selected: &ReadRevision,
     declarations: impl IntoIterator<Item = &'d crate::native_records::Declaration>,
     check: &mut dyn FnMut() -> Result<()>,
@@ -3711,71 +3850,11 @@ pub(crate) fn callee_gaps<'d>(
             SelectedIntegrity("store_unavailable: graph node scope absent".into())
         })?;
         let coverage = read_native_coverage_v8(db, &scope)?;
-        if let Some(document) = unmeasured_regions(db, &scope.version_id, &coverage)? {
+        if let Some(document) = unmeasured_regions(db, facts, &scope.version_id, &coverage)? {
             probe_any(db, &document, &probes, &mut unmeasured)?;
         }
     }
     Ok(unmeasured)
-}
-
-impl EvidenceResponse {
-    /// #1674: the documents whose unmeasured source could hold a site of a node the graph
-    /// expanded: the nodes whose relation it searched below the requested depth (#1701), never
-    /// a node at the depth bound, whose sites would lie past it, or one a deadline left
-    /// unsearched. Callee mode probes each node's own range for a call; caller mode probes the
-    /// node's searched scope (its source set and language) for a call spelled with its name.
-    /// Each document counts once, however many nodes it could hold a site of.
-    pub fn mcp_graph_unmeasured(
-        &self,
-        result: &crate::graph_query::GraphResult,
-        pin: IndexPin,
-        check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<Unmeasured> {
-        use crate::graph_query::GraphDirection;
-        let selected = self.selected(Some(pin))?;
-        let searched: BTreeSet<&str> = result.expanded.iter().map(String::as_str).collect();
-        let expanded = result
-            .nodes
-            .iter()
-            .map(|node| &node.declaration)
-            .filter(|declaration| searched.contains(declaration.syntax_id.as_str()));
-        let mut unmeasured = Unmeasured::default();
-        match result.request.direction {
-            GraphDirection::Callees => {
-                unmeasured = callee_gaps(&self.db, &selected, expanded, check)?;
-            }
-            GraphDirection::Callers => {
-                let mut by_scope: BTreeMap<(String, String), Vec<Probe<'_>>> = BTreeMap::new();
-                for declaration in expanded {
-                    if let Some(name) = declaration.lookup_key.as_deref() {
-                        by_scope
-                            .entry((
-                                declaration.document.source_set_id.clone(),
-                                declaration.document.language.clone(),
-                            ))
-                            .or_default()
-                            .push(Probe::Name(name));
-                    }
-                }
-                // The graph admits callers only in the `app` filter's files (#851), so only
-                // their unmeasured source could hide one.
-                let app = result.request.app_paths.as_deref();
-                let keep = |key: &crate::native_records::DocumentKey| {
-                    by_scope.contains_key(&(key.source_set_id.clone(), key.language.clone()))
-                        && app.is_none_or(|files| files.contains(&key.path))
-                };
-                let rust = by_scope.keys().any(|(_, language)| language == "rust");
-                self.mcp_scope_each(&selected, &keep, true, rust, check, &mut |key, document| {
-                    // A blocker outside the probed scopes matches any probe.
-                    let probes = by_scope
-                        .get(&(key.source_set_id.clone(), key.language.clone()))
-                        .map_or(&[ANY][..], Vec::as_slice);
-                    self.mcp_probe_any(document, probes, &mut unmeasured)
-                })?;
-            }
-        }
-        Ok(unmeasured)
-    }
 }
 
 #[cfg(test)]
@@ -3835,6 +3914,162 @@ mod tests {
             first_match("é".as_bytes(), "rust", true, Probe::Name("é")),
             Some(0)
         );
+    }
+
+    /// #1820: a list of searched documents is read once, not once for every document.
+    #[test]
+    fn a_document_list_is_read_once() {
+        use crate::store::mcp_read::explore_semantic_tests::PublishedFixture;
+        let fixture = PublishedFixture::new(&[("src/a.rs", "fn A() {}\n")], &[]);
+        let read = fixture.store.evidence_response().unwrap();
+        let plan: Vec<String> = read
+            .db
+            .prepare(&format!("EXPLAIN QUERY PLAN {REFERENCE_GAPS}"))
+            .unwrap()
+            .query_map(params!["", "{}", "[]"], |row| row.get(3))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        let lists: Vec<_> = plan.iter().filter(|step| step.contains("LIST")).collect();
+        assert!(!lists.is_empty(), "{plan:?}");
+        assert!(
+            lists.iter().all(|step| !step.contains("CORRELATED")),
+            "{plan:?}"
+        );
+    }
+
+    /// #1820: the list selects the rows the earlier, per-document subquery did, in the same
+    /// order, whatever the list holds.
+    #[test]
+    fn a_document_list_selects_the_same_gaps() {
+        use crate::store::mcp_read::explore_semantic_tests::PublishedFixture;
+        const LIST: &str = "(n.source_set_id,m.language,m.path) IN
+                   (SELECT value->>'sourceSetId',value->>'language',value->>'path'
+                    FROM json_each(?3))";
+        let earlier = REFERENCE_GAPS.replace(
+            LIST,
+            "(m.language,m.path) IN (SELECT value->>'language',value->>'path' FROM json_each(?3)
+                WHERE value->>'sourceSetId'=n.source_set_id)",
+        );
+        assert_ne!(earlier, REFERENCE_GAPS);
+        let fixture = PublishedFixture::new(
+            &[
+                ("src/a.rs", "fn A() { quiet!(1); quiet!(2); }\n"),
+                ("src/b.rs", "fn B() { quiet!(3); }\n"),
+                ("src/c.rs", "fn C() {}\n"),
+            ],
+            &[],
+        );
+        let read = fixture.store.evidence_response().unwrap();
+        let (revision, source_set): (String, String) = read
+            .db
+            .query_row(
+                "SELECT m.revision_id,n.source_set_id FROM revision_documents m
+                 JOIN native_revisions n ON n.id=m.revision_id
+                 ORDER BY n.published_index_revision DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let key = |set: &str, language: &str, path: &str| serde_json::json!({"sourceSetId":set,"language":language,"path":path});
+        let [a, b, c] =
+            ["src/a.rs", "src/b.rs", "src/c.rs"].map(|path| key(&source_set, "rust", path));
+        let missing = key(&source_set, "rust", "src/missing.rs");
+        let elsewhere = key("source-set:v1:other", "rust", "src/a.rs");
+        let python = key(&source_set, "python", "src/a.rs");
+        for (list, gaps) in [
+            (None, 3),
+            (Some(vec![]), 0),
+            (Some(vec![&a]), 2),
+            (Some(vec![&c]), 0),
+            (Some(vec![&b, &b, &a, &b]), 3),
+            (Some(vec![&missing]), 0),
+            (Some(vec![&missing, &b]), 1),
+            (Some(vec![&elsewhere, &python]), 0),
+            (Some(vec![&a, &b, &c]), 3),
+        ] {
+            let list = list.map(|list| serde_json::to_string(&list).unwrap());
+            let rows = |sql: &str| {
+                read.db
+                    .prepare(sql)
+                    .unwrap()
+                    .query_map(params![revision, "{}", list], |row| {
+                        (0..12)
+                            .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+            };
+            let found = rows(REFERENCE_GAPS);
+            assert_eq!(found, rows(&earlier), "{list:?}");
+            let measured = found
+                .iter()
+                .filter(|row| row[9] != rusqlite::types::Value::Null)
+                .count();
+            assert_eq!(measured, gaps, "{list:?}");
+        }
+    }
+
+    /// #1820: a question that runs out of time leaves what it read to the next one.
+    #[test]
+    fn a_retry_continues_after_a_question_ran_out_of_time() {
+        use crate::store::mcp_read::explore_semantic_tests::PublishedFixture;
+        let files: Vec<(String, String)> = (0..8)
+            .map(|n| {
+                (
+                    format!("src/m{n}.rs"),
+                    format!("fn F{n}() {{ other!({n}); }}\n"),
+                )
+            })
+            .collect();
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let fixture = PublishedFixture::new(&files, &[]);
+        let target = fixture
+            .native
+            .declarations
+            .iter()
+            .find(|declaration| declaration.name.as_deref() == Some("F0"))
+            .unwrap()
+            .syntax_id
+            .clone();
+        let reads = || fixture.store.probe_memo.lock().unwrap().reads();
+        // Ask, running out of time once `most` more texts have been read.
+        let ask = |most: usize| {
+            let start = reads();
+            let read = fixture.store.evidence_response().unwrap();
+            let answer = read.mcp_incoming_excluding_bound_elsewhere(
+                &target,
+                0,
+                20,
+                None,
+                None,
+                false,
+                &mut || {
+                    anyhow::ensure!(reads() - start < most, "deadline");
+                    Ok(())
+                },
+            );
+            (answer.is_ok(), reads() - start)
+        };
+        let (finished, all) = ask(usize::MAX);
+        assert!(finished);
+        assert!(all >= 8, "{all}");
+        fixture
+            .store
+            .probe_memo
+            .lock()
+            .unwrap()
+            .limit(facts::MEMO_BYTES);
+        let (finished, first) = ask(3);
+        assert!(!finished);
+        assert!((3..all).contains(&first), "{first} of {all}");
+        assert_eq!(ask(usize::MAX), (true, all - first));
+        assert_eq!(ask(usize::MAX), (true, 0));
     }
 
     /// The diagnostic this module keys recorded-only gaps on is the one native extraction
@@ -4074,7 +4309,11 @@ mod tests {
                 masks: None,
             }],
             any_at: None,
-            whole: Some(whole_region(text.as_bytes(), "src/a.rs")),
+            whole: Some(whole_region(
+                text.as_bytes(),
+                "src/a.rs",
+                &Identity::of(text.as_bytes()),
+            )),
             searched: true,
         }
     }
@@ -4475,7 +4714,8 @@ mod tests {
             "other!(// open_for_tests()\n1)",
             "other!(/* outer /* open_for_tests() */ still open_for_tests() */ 1)",
             "/// open_for_tests()\nconst A: u8 = 1;",
-            r#"#[serde(default = "open_for_tests")]"#,
+            r#"#[doc = "open_for_tests"]"#,
+            r#"#[serde(rename = "open")]"#,
         ] {
             assert_eq!(call(text, "open_for_tests"), None, "{text}");
         }
@@ -5040,7 +5280,7 @@ mod tests {
     #[test]
     fn rust_gap_seals_earn_no_reference_credit() {
         use crate::{
-            graph_query::GraphDirection::{Callees, Callers},
+            call_selection::GraphDirection::{Callees, Callers},
             native_records::Range,
             store::mcp_read::{
                 McpReferenceScope,
@@ -5213,7 +5453,7 @@ mod tests {
     #[test]
     fn reference_coverage_uses_the_same_selected_regions_for_single_and_grouped_probes() {
         use crate::{
-            graph_query::GraphDirection::{Callees, Callers},
+            call_selection::GraphDirection::{Callees, Callers},
             store::mcp_read::{McpReferenceScope, producer_reference_tests::ReferenceFixture},
         };
         let fixture = ReferenceFixture::split();

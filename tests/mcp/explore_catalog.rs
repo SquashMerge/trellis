@@ -221,6 +221,11 @@ impl Checkout {
         )
     }
 
+    pub async fn runtime(&self) -> Arc<trellis::daemon::registry::CheckoutRuntime> {
+        let registry = self.registry.lock().await;
+        registry.runtime(&self.identity.root_key).unwrap()
+    }
+
     pub fn session(&self, selection: ToolSet) -> Session {
         self.hooked(selection, Default::default())
     }

@@ -99,6 +99,28 @@ impl Counter<'_> {
         }
         Ok(0)
     }
+    /// `null`, or what `value` reads.
+    fn nullable(&mut self, value: fn(&mut Self) -> Result<u64>) -> Result<u64> {
+        if self.peek() == Some(b'n') {
+            self.literal(b"null")?;
+            return Ok(0);
+        }
+        value(self)
+    }
+    /// A byte range of the source.
+    fn bytes_range(&mut self) -> Result<u64> {
+        self.literal(b"{\"end\":")?;
+        let end = self.integer()?;
+        self.literal(b",\"start\":")?;
+        let start = self.integer()?;
+        self.literal(b"}")?;
+        sizes::sum(&[
+            end,
+            start,
+            "endstart".len() as u64,
+            super::heap::btree::<String, serde_json::Value>(2),
+        ])
+    }
     fn range(&mut self) -> Result<u64> {
         if self.peek() == Some(b'n') {
             self.literal(b"null")?;
@@ -221,6 +243,35 @@ impl Counter<'_> {
                     4,
                     "displayNameenclosingSymbolkindsymbol".len(),
                     sizes::sum(&[display, enclosing, kind, symbol])?,
+                )
+            } else if self.bytes[self.offset..].starts_with(b"\"annotated\":") {
+                // A `generatedUse` fact (#1690 C3).
+                self.literal(b"\"annotated\":")?;
+                let annotated = self.nullable(Self::bytes_range)?;
+                self.literal(b",\"call\":")?;
+                self.boolean()?;
+                self.literal(b",\"expansion\":{\"origin\":")?;
+                let origin = self.string()?;
+                self.literal(b",\"trigger\":{\"kind\":")?;
+                let kind = self.string()?;
+                self.literal(b",\"range\":")?;
+                let range = self.bytes_range()?;
+                self.literal(b"}},\"symbol\":")?;
+                let symbol = self.nullable(Self::string)?;
+                (
+                    4,
+                    "annotatedcallexpansionsymbol".len(),
+                    sizes::sum(&[
+                        annotated,
+                        origin,
+                        kind,
+                        range,
+                        symbol,
+                        "origintriggerkindrange".len() as u64,
+                        // The `expansion` object and its `trigger`.
+                        super::heap::btree::<String, serde_json::Value>(2),
+                        super::heap::btree::<String, serde_json::Value>(2),
+                    ])?,
                 )
             } else {
                 self.literal(b"\"isDefinition\":")?;
@@ -353,6 +404,31 @@ mod tests {
             serde_json::json!({"displayName":"é\n\"\\🙂","enclosingSymbol":"","kind":17,"symbol":"pkg a."}),
             serde_json::json!({"isDefinition":true,"isImplementation":false,"isReference":false,"isTypeDefinition":true,"sourceSymbol":"pkg a.","targetSymbol":"pkg b."}),
         ];
+        for (symbol, annotated) in [
+            (Some("pkg é."), None),
+            (
+                None,
+                Some(crate::native_records::Range { start: 7, end: 12 }),
+            ),
+        ] {
+            use crate::semantic_records::{
+                ExpansionOrigin, ExpansionTrigger, ExpansionTriggerKind, GeneratedUse,
+                ProducerExpansion,
+            };
+            let fact = GeneratedUse {
+                symbol: symbol.map(str::to_owned),
+                call: symbol.is_some(),
+                expansion: ProducerExpansion {
+                    origin: ExpansionOrigin::DefinitionBody,
+                    trigger: ExpansionTrigger {
+                        kind: ExpansionTriggerKind::Derive,
+                        range: crate::native_records::Range { start: 0, end: 105 },
+                    },
+                },
+                annotated,
+            };
+            raws.push(serde_json::to_value(fact).unwrap());
+        }
         for range in ranges {
             for enclosing in [serde_json::Value::Null, range.clone()] {
                 raws.push(serde_json::json!({"enclosingRange":enclosing,"range":range,"symbol":"pkg é.","symbolRoles":1,"syntaxKind":0}));
