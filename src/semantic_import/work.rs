@@ -28,6 +28,19 @@ pub(super) fn complexity_work(update: impl FnOnce(&mut ComplexityWork)) {
 }
 
 #[cfg(feature = "test-support")]
+thread_local! { static GAP_RANGES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// One recorded native gap compared with a range, by a scan or a binary search (#1690).
+#[cfg(feature = "test-support")]
+pub(super) fn note_gap_range_read() {
+    GAP_RANGES_READ.with(|read| read.set(read.get() + 1));
+}
+/// The recorded native gaps joins on this thread compared with a range since the last call.
+#[cfg(feature = "test-support")]
+pub fn take_gap_ranges_read_for_tests() -> usize {
+    GAP_RANGES_READ.with(|read| read.replace(0))
+}
+
+#[cfg(feature = "test-support")]
 #[derive(Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PublicationWork {

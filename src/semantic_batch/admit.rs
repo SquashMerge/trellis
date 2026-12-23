@@ -289,6 +289,7 @@ impl<'a> CheckoutPackages<'a> {
         artifact: u32,
         cargo_targets: &'a scip_raw::CargoTargets,
         budget: &mut crate::expansions::Budget,
+        cancel: &CancelFlag,
     ) -> Result<Self> {
         let mut packages = Self {
             cargo: cargo_targets.packages(),
@@ -302,6 +303,7 @@ impl<'a> CheckoutPackages<'a> {
         let mut rows =
             statement.query(params![artifact, crate::store::staging::PRESENCE_DECLARED])?;
         while let Some(row) = rows.next()? {
+            check_cancel(cancel)?;
             if let Some(name) = symbol_package(row.get_ref(0)?.as_str()?)
                 && !packages.defined.contains(&name)
             {
@@ -824,7 +826,8 @@ impl Passes<'_> {
         };
         let wires = crate::expansions::artifact_documents(scip)?;
         let mut sink = StageClaimSink::new(conn, &self.budget, side.ordinal);
-        let mut packages = CheckoutPackages::new(conn, side.ordinal, cargo_targets, budget)?;
+        // Read once, at the first document that has a generated use to check.
+        let mut packages: Option<CheckoutPackages> = None;
         for ((path, wire), entry) in wires.iter().zip(&sidecar.documents) {
             let generates = !entry.generated.is_empty()
                 || entry
@@ -896,7 +899,17 @@ impl Passes<'_> {
             if !generates {
                 continue;
             }
-            let facts = generated_uses(entry, &spans, &mut packages, budget, self.cancel)?;
+            if packages.is_none() {
+                packages = Some(CheckoutPackages::new(
+                    conn,
+                    side.ordinal,
+                    cargo_targets,
+                    budget,
+                    self.cancel,
+                )?);
+            }
+            let packages = packages.as_mut().expect("just read");
+            let facts = generated_uses(entry, &spans, packages, budget, self.cancel)?;
             let claims = facts.map(|fact| {
                 check_cancel(self.cancel)?;
                 let language = &assigned.language;
@@ -905,7 +918,7 @@ impl Passes<'_> {
             sink.stage_extensions(assigned.ord, claims)?;
         }
         budget.release(crate::expansions::Budget {
-            memory: packages.held,
+            memory: packages.map_or(0, |packages| packages.held),
             ..Default::default()
         });
         Ok(())
@@ -1503,6 +1516,82 @@ mod generated_use_tests {
         });
         assert_eq!(nested.unwrap(), vec![false; SIBLINGS]);
         assert_eq!(inspected, SIBLINGS);
+    }
+
+    /// A stage's `claims`, each declaring a symbol of one of `packages`.
+    fn declared(packages: &[&str]) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE claims(artifact INTEGER, symbol TEXT, presence INTEGER)")
+            .unwrap();
+        for package in packages {
+            conn.execute(
+                "INSERT INTO claims VALUES(0,?1,?2)",
+                params![symbol(package), crate::store::staging::PRESENCE_DECLARED],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    fn symbol(package: &str) -> String {
+        format!("rust-analyzer cargo {package} 0.1.0 helper().")
+    }
+
+    fn budget(memory: u64) -> crate::expansions::Budget {
+        crate::expansions::Budget {
+            memory,
+            ..Default::default()
+        }
+    }
+
+    /// The package filter reserves each entry before it keeps it: a budget one byte short is
+    /// refused, both while it reads the artifact's packages and when it remembers a symbol.
+    #[test]
+    fn the_package_filter_is_refused_before_it_exceeds_its_memory() {
+        let conn = declared(&["one", "other"]);
+        let targets = scip_raw::CargoTargets::default();
+        let cancel = CancelFlag::default();
+        let mut ample = budget(u64::MAX);
+        let read = CheckoutPackages::new(&conn, 0, &targets, &mut ample, &cancel).unwrap();
+        let needed = read.held;
+        assert_eq!(ample.memory, u64::MAX - needed);
+        assert!(needed > 0);
+
+        let refused = |error: anyhow::Error| {
+            assert_eq!(
+                error.downcast_ref::<ScipCaptureError>(),
+                Some(&ScipCaptureError::LimitExceeded("extension memory".into()))
+            );
+        };
+        let short = CheckoutPackages::new(&conn, 0, &targets, &mut budget(needed - 1), &cancel);
+        refused(short.err().unwrap());
+
+        let mut exact = budget(needed);
+        let mut packages = CheckoutPackages::new(&conn, 0, &targets, &mut exact, &cancel).unwrap();
+        assert_eq!(exact.memory, 0);
+        let (one, absent) = (symbol("one"), symbol("absent"));
+        refused(packages.holds(&one, &mut exact).unwrap_err().into());
+        assert!(packages.known.is_empty(), "nothing is kept unreserved");
+        assert_eq!(packages.held, needed);
+        let mut more = budget(1 << 20);
+        assert!(packages.holds(&one, &mut more).unwrap());
+        assert!(!packages.holds(&absent, &mut more).unwrap());
+        assert_eq!(packages.held - needed, (1 << 20) - more.memory);
+    }
+
+    #[test]
+    fn the_package_filter_stops_when_cancelled() {
+        let conn = declared(&["one"]);
+        let targets = scip_raw::CargoTargets::default();
+        let cancel = CancelFlag::default();
+        cancel.store(true, Ordering::Relaxed);
+        let error = CheckoutPackages::new(&conn, 0, &targets, &mut budget(u64::MAX), &cancel)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.downcast_ref::<ScipCaptureError>(),
+            Some(&ScipCaptureError::Cancelled)
+        );
     }
 }
 
