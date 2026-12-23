@@ -3,7 +3,7 @@
 - **Issue:** [#1840](https://github.com/SquashMerge/trellis/issues/1840)
 - **Owner ruling:** "Default limit for rust-analyzer: 16 GiB, but at most half of the machine's memory, and never below today's 8 GiB." (owner, 2026-12-23, on [#1840](https://github.com/SquashMerge/trellis/issues/1840#issuecomment-7977808888))
 - **Date:** 2026-12-23
-- **Ratification:** Ratified by the supervisor on 2026-12-23 ([#1840](https://github.com/SquashMerge/trellis/issues/1840#issuecomment-7982024722)) under the owner's amendment-ratification delegation (2026-11-08)
+- **Ratification:** Ratified by the supervisor on 2026-12-23 ([#1840](https://github.com/SquashMerge/trellis/issues/1840#issuecomment-7982024722)) under the owner's amendment-ratification delegation (2026-11-08). The supervisor ratified the sentence on a server stopped while a run waits for its start, as narrowed in the follow-up to #1844, on 2026-12-23 under the same delegation.
 - **Amends:** [T09 — Semantic producer orchestration](../../local-topology.md#t09--semantic-producer-orchestration-21), [Automatic producer re-runs (#660)](../../local-topology.md#automatic-producer-re-runs-660)
 
 With the calls that macros write (#1690), rust-analyzer's resident server passed 9 GiB on
@@ -50,8 +50,9 @@ bound and the option:
 - A run whose server is stopped for this during a use records
   `resident: failed (<that reason>)`, not `resident: failed (end of output)`. An error in what
   the server wrote keeps its own reason, even when the server passed its bound meanwhile.
-- A server stopped for this while a run waits for it, as it does while the server starts, gives
-  `resident: start failed (<that reason>)`, whichever run started the server.
+- A server stopped for this while a run waits for its start gives
+  `resident: start failed (<that reason>)`, whichever run started the server. A run that comes
+  once the server is being stopped finds an earlier run's failure: the back-off.
 - scip-java's driver applies the bound to its Gradle daemon itself and exits, so such a run
   still records the end of its output. The driver's message is in `lastExit.stderrLines`, as
   before ([#1547](1547-java-resident.md)).
