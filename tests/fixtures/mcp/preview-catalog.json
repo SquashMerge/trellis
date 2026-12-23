@@ -1,0 +1,317 @@
+[
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Resolve one literal indexed `target` (or Rust path `a::b::f`) and read its sections. Compact (default) answers: keys, locations, binding, freshness. `detail:\"full\"` is only for provenance or proofs. `offset` needs one aspect; `callerLookupKey` is a target.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "if": {
+        "required": [
+          "offset"
+        ]
+      },
+      "properties": {
+        "aspects": {
+          "items": {
+            "enum": [
+              "declaration",
+              "callers",
+              "callees",
+              "references",
+              "rules",
+              "endpoints",
+              "source"
+            ]
+          },
+          "type": "array"
+        },
+        "detail": {
+          "default": "compact",
+          "enum": [
+            "compact",
+            "full"
+          ],
+          "type": "string"
+        },
+        "expectedBasis": {
+          "additionalProperties": false,
+          "properties": {
+            "indexGeneration": {
+              "type": "string"
+            },
+            "indexRevision": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "indexGeneration",
+            "indexRevision"
+          ],
+          "type": "object"
+        },
+        "instance": {
+          "type": "object"
+        },
+        "kind": {
+          "enum": [
+            "symbol",
+            "file",
+            "directory",
+            "endpoint",
+            "layer",
+            "app",
+            "rule"
+          ]
+        },
+        "limit": {
+          "description": "At most 50.",
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "schemaVersion": {
+          "const": 1
+        },
+        "target": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "target"
+      ],
+      "then": {
+        "properties": {
+          "aspects": {}
+        },
+        "required": [
+          "aspects"
+        ]
+      },
+      "type": "object"
+    },
+    "name": "trellis_explore",
+    "outputSchema": {
+      "properties": {
+        "basis": {
+          "type": "object"
+        },
+        "catchingUp": {
+          "type": "boolean"
+        },
+        "data": {
+          "properties": {
+            "candidates": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "omitted": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "page": {
+              "type": "object"
+            },
+            "resolved": {
+              "type": [
+                "null",
+                "object"
+              ]
+            },
+            "sections": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "error": {
+          "type": "object"
+        },
+        "partial": {
+          "type": "boolean"
+        },
+        "requestId": {},
+        "schemaVersion": {
+          "type": "number"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Find declarations. `auto`: exact names, then meaning. `name`: name or ID substring, no `role`. Pass a hit's `target` to trellis_explore; fields it omits are in `defaults`.",
+    "inputSchema": {
+      "$defs": {
+        "Basis": {
+          "additionalProperties": false,
+          "properties": {
+            "indexGeneration": {
+              "type": "string"
+            },
+            "indexRevision": {
+              "$ref": "#/$defs/UInt"
+            }
+          },
+          "required": [
+            "indexGeneration",
+            "indexRevision"
+          ],
+          "type": "object"
+        },
+        "UInt": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "match": {
+            "const": "name"
+          }
+        },
+        "required": [
+          "match"
+        ]
+      },
+      "properties": {
+        "app": {
+          "type": "string"
+        },
+        "expectedBasis": {
+          "$ref": "#/$defs/Basis"
+        },
+        "limit": {
+          "default": 10,
+          "description": "At most 50.",
+          "type": "integer"
+        },
+        "match": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "name",
+            "meaning"
+          ]
+        },
+        "query": {
+          "description": "1024 bytes; 256 for name.",
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "any",
+            "production",
+            "test"
+          ]
+        },
+        "schemaVersion": {
+          "const": 1
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "query"
+      ],
+      "then": {
+        "not": {
+          "required": [
+            "role"
+          ]
+        },
+        "properties": {
+          "query": {}
+        }
+      },
+      "type": "object"
+    },
+    "name": "trellis_search",
+    "outputSchema": {
+      "properties": {
+        "catchingUp": {
+          "type": "boolean"
+        },
+        "data": {
+          "properties": {
+            "completeness": {
+              "type": "object"
+            },
+            "defaults": {
+              "type": "object"
+            },
+            "exactName": {
+              "type": "object"
+            },
+            "hits": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "match": {
+              "type": "string"
+            },
+            "searchIndex": {
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "error": {
+          "type": "object"
+        },
+        "evidenceBasis": {
+          "type": "object"
+        },
+        "partial": {
+          "type": "boolean"
+        },
+        "requestId": {
+          "type": [
+            "number",
+            "string"
+          ]
+        },
+        "schemaVersion": {
+          "type": "number"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    }
+  }
+]

@@ -4720,6 +4720,232 @@
       "keyword": "maxItems",
       "pointer": "/then/properties/aspects/maxItems",
       "tool": "trellis_explore"
+    },
+    {
+      "arguments": {
+        "app": "",
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "limit": 5,
+        "match": "auto",
+        "query": "q",
+        "role": "test",
+        "schemaVersion": 1,
+        "workspace": "/checkout"
+      },
+      "code": "invalid_request",
+      "keyword": "minLength",
+      "pointer": "/properties/app/minLength",
+      "tool": "trellis_search"
+    },
+    {
+      "arguments": {
+        "app": {
+          "$repeat": [
+            "a",
+            4097
+          ]
+        },
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "limit": 5,
+        "match": "auto",
+        "query": "q",
+        "role": "test",
+        "schemaVersion": 1,
+        "workspace": "/checkout"
+      },
+      "code": "invalid_request",
+      "keyword": "maxLength",
+      "pointer": "/properties/app/maxLength",
+      "tool": "trellis_search"
+    },
+    {
+      "arguments": {
+        "app": "app",
+        "expectedBasis": {
+          "indexGeneration": "123E4567-E89B-42D3-A456-426614174000",
+          "indexRevision": 7
+        },
+        "limit": 5,
+        "match": "auto",
+        "query": "q",
+        "role": "test",
+        "schemaVersion": 1,
+        "workspace": "/checkout"
+      },
+      "code": "invalid_request",
+      "keyword": "pattern",
+      "pointer": "/$defs/Basis/properties/indexGeneration/pattern",
+      "tool": "trellis_search"
+    },
+    {
+      "arguments": {
+        "app": "app",
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": -1
+        },
+        "limit": 5,
+        "match": "auto",
+        "query": "q",
+        "role": "test",
+        "schemaVersion": 1,
+        "workspace": "/checkout"
+      },
+      "code": "invalid_request",
+      "keyword": "minimum",
+      "pointer": "/$defs/UInt/minimum",
+      "tool": "trellis_search"
+    },
+    {
+      "arguments": {
+        "app": "app",
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 9007199254740992
+        },
+        "limit": 5,
+        "match": "auto",
+        "query": "q",
+        "role": "test",
+        "schemaVersion": 1,
+        "workspace": "/checkout"
+      },
+      "code": "invalid_request",
+      "keyword": "maximum",
+      "pointer": "/$defs/UInt/maximum",
+      "tool": "trellis_search"
+    },
+    {
+      "arguments": {
+        "app": "app",
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "limit": 0,
+        "match": "auto",
+        "query": "q",
+        "role": "test",
+        "schemaVersion": 1,
+        "workspace": "/checkout"
+      },
+      "code": "range_too_large",
+      "keyword": "minimum",
+      "pointer": "/properties/limit/minimum",
+      "tool": "trellis_search"
+    },
+    {
+      "arguments": {
+        "app": "app",
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "limit": 51,
+        "match": "auto",
+        "query": "q",
+        "role": "test",
+        "schemaVersion": 1,
+        "workspace": "/checkout"
+      },
+      "code": "range_too_large",
+      "keyword": "maximum",
+      "pointer": "/properties/limit/maximum",
+      "tool": "trellis_search"
+    },
+    {
+      "arguments": {
+        "app": "app",
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "limit": 5,
+        "match": "auto",
+        "query": "",
+        "role": "test",
+        "schemaVersion": 1,
+        "workspace": "/checkout"
+      },
+      "code": "invalid_request",
+      "keyword": "minLength",
+      "pointer": "/properties/query/minLength",
+      "tool": "trellis_search"
+    },
+    {
+      "arguments": {
+        "app": "app",
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "limit": 5,
+        "match": "auto",
+        "query": {
+          "$repeat": [
+            "a",
+            1025
+          ]
+        },
+        "role": "test",
+        "schemaVersion": 1,
+        "workspace": "/checkout"
+      },
+      "code": "invalid_request",
+      "keyword": "maxLength",
+      "pointer": "/properties/query/maxLength",
+      "tool": "trellis_search"
+    },
+    {
+      "arguments": {
+        "app": "app",
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "limit": 5,
+        "match": "auto",
+        "query": "q",
+        "role": "test",
+        "schemaVersion": 1,
+        "workspace": {
+          "$repeat": [
+            "a",
+            4097
+          ]
+        }
+      },
+      "code": "invalid_request",
+      "keyword": "maxLength",
+      "pointer": "/properties/workspace/maxLength",
+      "tool": "trellis_search"
+    },
+    {
+      "arguments": {
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "match": "name",
+        "query": {
+          "$repeat": [
+            "a",
+            257
+          ]
+        },
+        "schemaVersion": 1,
+        "workspace": "/checkout"
+      },
+      "code": "invalid_request",
+      "keyword": "maxLength",
+      "pointer": "/then/properties/query/maxLength",
+      "tool": "trellis_search"
     }
   ],
   "overlap": {
@@ -7915,6 +8141,194 @@
         "type": "object"
       }
     },
+    "trellis_search": {
+      "advertised": {
+        "$defs": {
+          "Basis": {
+            "additionalProperties": false,
+            "properties": {
+              "indexGeneration": {
+                "type": "string"
+              },
+              "indexRevision": {
+                "$ref": "#/$defs/UInt"
+              }
+            },
+            "required": [
+              "indexGeneration",
+              "indexRevision"
+            ],
+            "type": "object"
+          },
+          "UInt": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false,
+        "if": {
+          "properties": {
+            "match": {
+              "const": "name"
+            }
+          },
+          "required": [
+            "match"
+          ]
+        },
+        "properties": {
+          "app": {
+            "type": "string"
+          },
+          "expectedBasis": {
+            "$ref": "#/$defs/Basis"
+          },
+          "limit": {
+            "default": 10,
+            "description": "At most 50.",
+            "type": "integer"
+          },
+          "match": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "name",
+              "meaning"
+            ]
+          },
+          "query": {
+            "description": "1024 bytes; 256 for name.",
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "any",
+              "production",
+              "test"
+            ]
+          },
+          "schemaVersion": {
+            "const": 1
+          },
+          "workspace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schemaVersion",
+          "query"
+        ],
+        "then": {
+          "not": {
+            "required": [
+              "role"
+            ]
+          },
+          "properties": {
+            "query": {}
+          }
+        },
+        "type": "object"
+      },
+      "full": {
+        "$defs": {
+          "Basis": {
+            "additionalProperties": false,
+            "properties": {
+              "indexGeneration": {
+                "pattern": "^(?![0-]+$)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])",
+                "type": "string"
+              },
+              "indexRevision": {
+                "$ref": "#/$defs/UInt"
+              }
+            },
+            "required": [
+              "indexGeneration",
+              "indexRevision"
+            ],
+            "type": "object"
+          },
+          "UInt": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false,
+        "if": {
+          "properties": {
+            "match": {
+              "const": "name"
+            }
+          },
+          "required": [
+            "match"
+          ]
+        },
+        "properties": {
+          "app": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "expectedBasis": {
+            "$ref": "#/$defs/Basis"
+          },
+          "limit": {
+            "default": 10,
+            "description": "At most 50.",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "match": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "name",
+              "meaning"
+            ]
+          },
+          "query": {
+            "description": "1024 bytes; 256 for name.",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "any",
+              "production",
+              "test"
+            ]
+          },
+          "schemaVersion": {
+            "const": 1
+          },
+          "workspace": {
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
+        "required": [
+          "schemaVersion",
+          "query"
+        ],
+        "then": {
+          "not": {
+            "required": [
+              "role"
+            ]
+          },
+          "properties": {
+            "query": {
+              "maxLength": 256
+            }
+          }
+        },
+        "type": "object"
+      }
+    },
     "trellis_search_symbols": {
       "advertised": {
         "$defs": {
@@ -9170,6 +9584,35 @@
         "workspace": "/checkout"
       },
       "tool": "trellis_explore"
+    },
+    {
+      "arguments": {
+        "app": "app",
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "limit": 5,
+        "match": "auto",
+        "query": "q",
+        "role": "test",
+        "schemaVersion": 1,
+        "workspace": "/checkout"
+      },
+      "tool": "trellis_search"
+    },
+    {
+      "arguments": {
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "match": "name",
+        "query": "q",
+        "schemaVersion": 1,
+        "workspace": "/checkout"
+      },
+      "tool": "trellis_search"
     }
   ]
 }
