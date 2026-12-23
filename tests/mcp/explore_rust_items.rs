@@ -99,7 +99,7 @@ fn document(path: &str, source: &str, occurrences: &[(&str, &str, &str, i32)]) -
     doc
 }
 
-async fn semantic_checkout(
+pub(crate) async fn semantic_checkout(
     files: &[(&str, &str)],
     documents: Vec<DocSpec>,
 ) -> (Checkout, std::sync::mpsc::Sender<()>) {

@@ -11,7 +11,10 @@ use super::{
         DocumentJoinState, GlobalDiscoverySink, GlobalJoinReads, IndexedJoinStore, JoinSink,
         JoinStore, OccurrenceRow,
     },
-    keys::{claim_target, defining_key, scoped_declaration_targets, scoped_symbol_key, using_key},
+    keys::{
+        claim_target, defining_key, may_be_declared, scoped_declaration_targets, scoped_symbol_key,
+        using_key,
+    },
     measured::{MeasuredFacts, ReferenceGap, ScopedKey},
     memory::{MemoryJoinSink, MemoryJoinStore},
     relationships::join_type_relationships,
@@ -855,12 +858,8 @@ fn resolve_targets<S: JoinStore, I: DocumentJoinState>(
     doc: &native::DocumentKey,
     operation: &mut S::Operation,
 ) -> Result<(semantic::SymbolKey, Targets)> {
-    let scoped = using_key(
-        index,
-        symbol,
-        doc,
-        claim_target(store.source_set_id(), claim).as_ref(),
-    )?;
+    let target = claim_target(store.source_set_id(), claim);
+    let scoped = using_key(index, symbol, doc, target.as_ref())?;
     store.reserve_operation(operation, || {
         staged::sizes::sum(&[
             std::mem::size_of::<semantic::SymbolKey>() as u64,
@@ -872,11 +871,14 @@ fn resolve_targets<S: JoinStore, I: DocumentJoinState>(
     let mut asserted = scoped_declaration_targets(store, index, &scoped, operation)?;
     // A symbol the artifact never declares nor describes is external, unless a source of this
     // language wasn't read (#576) or was admitted over a per-document cap with no claims (#634):
-    // the producer saw it, but its claims are dropped.
+    // the producer saw it, but its claims are dropped. Nor is one in the artifact's own
+    // crates, unless a derive wrote it: it may be another path to a file that several modules
+    // load (#1817).
     if asserted.is_empty()
         && key.scope == semantic::SymbolScope::Global
         && index.presence(symbol, None)? == (false, false)
         && !store.has_unclaimed_source(&doc.language)?
+        && !may_be_declared(store, index, symbol, doc, target.as_ref(), operation)?
     {
         store.reserve_operation(operation, || {
             staged::sizes::sum(&[
