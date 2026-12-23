@@ -6842,11 +6842,9 @@ pub(crate) fn read_semantic_tuple_for_call(
     trusted_admitted_raw: bool,
     call_id: Option<&[u8]>,
 ) -> Result<crate::semantic_records::SemanticSnapshot> {
-    let source_set: String = db.query_row(
-        "SELECT source_set_id FROM native_revisions WHERE id=?1",
-        [key],
-        |r| r.get(0),
-    )?;
+    let source_set: String = db
+        .prepare_cached("SELECT source_set_id FROM native_revisions WHERE id=?1")?
+        .query_row([key], |r| r.get(0))?;
     read_semantic_tuple_with_reasons(
         db,
         key,
@@ -6980,7 +6978,7 @@ fn read_semantic_tuple_with_reasons(
         call_bindings: vec![],
         type_relationships: vec![],
     };
-    let descriptors=db.prepare("SELECT p.id,p.version,p.executable_hash,p.kind,p.position_encoding FROM semantic_revision_producers h JOIN semantic_producers p ON p.id=h.id AND p.version=h.version WHERE h.revision_id=?1 AND (?2 IS NULL OR EXISTS(SELECT 1 FROM semantic_coverage c WHERE c.tuple_id=?2 AND c.revision_id=h.revision_id AND c.producer_id=h.id AND c.producer_version=h.version)) ORDER BY p.id,p.version")?.query_map(params![key, selected_tuple],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let descriptors=db.prepare_cached("SELECT p.id,p.version,p.executable_hash,p.kind,p.position_encoding FROM semantic_revision_producers h JOIN semantic_producers p ON p.id=h.id AND p.version=h.version WHERE h.revision_id=?1 AND (?2 IS NULL OR EXISTS(SELECT 1 FROM semantic_coverage c WHERE c.tuple_id=?2 AND c.revision_id=h.revision_id AND c.producer_id=h.id AND c.producer_version=h.version)) ORDER BY p.id,p.version")?.query_map(params![key, selected_tuple],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, version, executable_hash, kind, encoding) in descriptors {
         let languages = semantic_ordered(
             db,
@@ -6996,7 +6994,7 @@ fn read_semantic_tuple_with_reasons(
             position_encoding: semantic_enum(encoding)?,
         });
     }
-    let tuples=db.prepare("SELECT tuple_id,producer_id,producer_version,language,path,requested,selected,state,diagnostic,payload_id FROM semantic_coverage WHERE revision_id=?1 AND (?2 IS NULL OR tuple_id=?2) ORDER BY tuple_id")?.query_map(params![key, selected_tuple],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,bool>(5)?,r.get::<_,bool>(6)?,r.get::<_,String>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,Option<i64>>(9)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let tuples=db.prepare_cached("SELECT tuple_id,producer_id,producer_version,language,path,requested,selected,state,diagnostic,payload_id FROM semantic_coverage WHERE revision_id=?1 AND (?2 IS NULL OR tuple_id=?2) ORDER BY tuple_id")?.query_map(params![key, selected_tuple],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,bool>(5)?,r.get::<_,bool>(6)?,r.get::<_,String>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,Option<i64>>(9)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (
         tuple,
         producer_id,
@@ -7068,7 +7066,7 @@ fn read_semantic_tuple_with_reasons(
         } else {
             "AND ?5 IS NULL"
         };
-        let rows=db.prepare(&format!("SELECT p.ordinal,pay.content_hash,p.evidence_kind,CASE WHEN p.derived_from_provenance_id IS NULL THEN NULL ELSE lower(hex(p.derived_from_provenance_id)) END,b.producer_id,b.producer_version,b.producer_hash,b.artifact_hash,b.language,b.source_set_id,b.captured_native_revision_id,b.source_manifest_hash,b.toolchain_hash,b.config_hash,b.dependency_hash,b.basis_id,p.capture_id,r.record_kind,r.fact_digest FROM semantic_provenance p LEFT JOIN semantic_payloads pay ON pay.payload_id=p.payload_id JOIN semantic_basis b ON b.payload_id=p.payload_id AND b.basis_id=p.basis_id LEFT JOIN semantic_raw_proofs r ON r.capture_id=p.capture_id AND r.proof_id=p.derived_from_provenance_id WHERE p.payload_id=?1 {call_filter} AND (?2 IS NULL OR p.ordinal IN (SELECT provenance_ordinal FROM semantic_declaration_bindings WHERE payload_id=?1 AND syntax_id=?2 UNION SELECT s.provenance_ordinal FROM semantic_symbols s JOIN semantic_symbol_targets t ON t.symbol_id=s.symbol_id WHERE s.payload_id=?1 AND t.kind='internal' AND t.internal_syntax_id=?2 AND t.internal_language=?3 AND t.internal_path=?4 UNION SELECT provenance_ordinal FROM semantic_type_relationships WHERE payload_id=?1 AND source_kind='internal' AND source_internal_syntax_id=?2 AND source_internal_language=?3 AND source_internal_path=?4)) ORDER BY p.ordinal"))?.query_map(params![payload, history_syntax.and_then(id_codec::encode_sid), language, path, call_id],|r|{
+        let rows=db.prepare_cached(&format!("SELECT p.ordinal,pay.content_hash,p.evidence_kind,CASE WHEN p.derived_from_provenance_id IS NULL THEN NULL ELSE lower(hex(p.derived_from_provenance_id)) END,b.producer_id,b.producer_version,b.producer_hash,b.artifact_hash,b.language,b.source_set_id,b.captured_native_revision_id,b.source_manifest_hash,b.toolchain_hash,b.config_hash,b.dependency_hash,b.basis_id,p.capture_id,r.record_kind,r.fact_digest FROM semantic_provenance p LEFT JOIN semantic_payloads pay ON pay.payload_id=p.payload_id JOIN semantic_basis b ON b.payload_id=p.payload_id AND b.basis_id=p.basis_id LEFT JOIN semantic_raw_proofs r ON r.capture_id=p.capture_id AND r.proof_id=p.derived_from_provenance_id WHERE p.payload_id=?1 {call_filter} AND (?2 IS NULL OR p.ordinal IN (SELECT provenance_ordinal FROM semantic_declaration_bindings WHERE payload_id=?1 AND syntax_id=?2 UNION SELECT s.provenance_ordinal FROM semantic_symbols s JOIN semantic_symbol_targets t ON t.symbol_id=s.symbol_id WHERE s.payload_id=?1 AND t.kind='internal' AND t.internal_syntax_id=?2 AND t.internal_language=?3 AND t.internal_path=?4 UNION SELECT provenance_ordinal FROM semantic_type_relationships WHERE payload_id=?1 AND source_kind='internal' AND source_internal_syntax_id=?2 AND source_internal_language=?3 AND source_internal_path=?4)) ORDER BY p.ordinal"))?.query_map(params![payload, history_syntax.and_then(id_codec::encode_sid), language, path, call_id],|r|{
             Ok((r.get::<_,i64>(0)?,r.get::<_,Option<Vec<u8>>>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,r.get::<_,String>(8)?,r.get::<_,String>(9)?,r.get::<_,String>(10)?,r.get::<_,String>(11)?,r.get::<_,String>(12)?,r.get::<_,String>(13)?,r.get::<_,String>(14)?,r.get::<_,i64>(15)?,r.get::<_,Option<i64>>(16)?,r.get::<_,Option<String>>(17)?,r.get::<_,Option<Vec<u8>>>(18)?))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         for (
@@ -7546,7 +7544,7 @@ fn read_semantic_call_facts(
         ("?2 IS NULL", "ordinal")
     };
     let call_rows = db
-        .prepare(&format!(
+        .prepare_cached(&format!(
             "SELECT * FROM semantic_call_bindings WHERE payload_id=?1 AND {call_filter} ORDER BY {order}"
         ))?
         .query_map(params![tuple, selected_call], |r| {
@@ -12372,8 +12370,7 @@ pub(crate) fn read_native_coverage_v8(
 ) -> Result<crate::native_records::Coverage> {
     use crate::native_records::Coverage;
     let (requested,selected,state,diagnostic):(bool,bool,String,Option<String>)=
-        db.query_row("SELECT coverage_requested,coverage_selected,coverage_state,coverage_diagnostic FROM revision_documents WHERE revision_id=?1 AND language=?2 AND path=?3 AND vid=?4",
-            params![scope.revision_key,scope.key.language,scope.key.path,scope.vid],
+        db.prepare_cached("SELECT coverage_requested,coverage_selected,coverage_state,coverage_diagnostic FROM revision_documents WHERE revision_id=?1 AND language=?2 AND path=?3 AND vid=?4")?.query_row(params![scope.revision_key,scope.key.language,scope.key.path,scope.vid],
             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     let (mut supported_roles, mut observed_roles) = (vec![], vec![]);
     for row in db.prepare_cached("SELECT role_kind,role,ordinal FROM native_version_coverage_roles WHERE vid=?1 ORDER BY role_kind,ordinal")?

@@ -98,7 +98,14 @@ fn planned_with_paths(
     };
     let mut rules = profiles::rules(&row);
     let workspace = tempfile::tempdir().unwrap();
-    let settings = plan::settings_for(row, &mut rules, &basis, workspace.path(), overrides)?;
+    let settings = plan::settings_for(
+        row,
+        &mut rules,
+        &basis.inputs,
+        &basis.requested_paths,
+        workspace.path(),
+        overrides,
+    )?;
     let pin = row.target.pin().unwrap();
     let exe = |path: &str| Exe {
         path: PathBuf::from(path),
@@ -2597,4 +2604,22 @@ fn a_gradle_plan_lists_the_resident_exclusions_of_the_workspace() {
         named(&settings, "java.residentExcludeTasks").value,
         serde_json::json!([])
     );
+}
+
+/// #1834: an override equal to what the project gives is the same settings; another is not.
+#[test]
+fn only_a_changing_override_gives_another_settings_digest() {
+    let digest = |features: Option<&[String]>| {
+        let mut rules = profiles::rules(
+            &profiles::row(
+                Target::Real(ProducerName::RustAnalyzer),
+                TrustProfile::Trusted,
+            )
+            .unwrap(),
+        );
+        let inputs = RetainedInputs::default();
+        plan::settings_sha256(&settings::rust(&mut rules, &inputs, features).unwrap())
+    };
+    assert_eq!(digest(None), digest(Some(&[])));
+    assert_ne!(digest(None), digest(Some(&["extra".to_owned()])));
 }

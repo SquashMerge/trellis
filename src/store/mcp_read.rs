@@ -1741,9 +1741,66 @@ impl EvidenceResponse {
         evidence_documents: impl IntoIterator<Item = &'d crate::native_records::DocumentKey>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<McpSemantic> {
+        self.mcp_native_call_semantics_of(producer, owner, calls, None, evidence_documents, check)
+    }
+
+    /// The bindings of an incoming relation's kept callers, taken from the scan that kept them
+    /// (#1822), with the status of their documents. They were read with the relation's producer
+    /// and pin, so this response must read the same pin; they can be taken once.
+    pub fn mcp_native_incoming_semantics(
+        &self,
+        facts: &mut McpNativeIncoming,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<McpSemantic> {
+        check()?;
+        let KeptBindings {
+            producer,
+            pin,
+            calls: bound,
+        } = facts
+            .bindings
+            .take()
+            .context("store_unavailable: the incoming bindings were already taken")?;
+        ensure!(
+            pin == self.selected(None)?.pin,
+            "store_unavailable: the incoming bindings were read at another basis"
+        );
+        let producer = producer.as_deref();
+        let calls = &facts.relation.calls;
+        // Every test that reads Explore's callers checks that the scan's bindings are the ones a
+        // second read gives.
+        #[cfg(feature = "test-support")]
+        {
+            let owner = &facts.relation.selected.selected.declaration.document;
+            let read =
+                self.mcp_call_semantics(producer, owner, calls.iter().map(|call| &call.call))?;
+            ensure!(
+                format!("{:?}", read.calls) == format!("{bound:?}"),
+                "store_unavailable: the incoming scan's bindings disagree with the call reader"
+            );
+        }
+        self.mcp_native_call_semantics_of(
+            producer,
+            &facts.relation.selected.selected.declaration.document,
+            calls.iter().map(|call| &call.call),
+            Some(bound),
+            calls.iter().map(|call| call.call.document.as_ref()),
+            check,
+        )
+    }
+
+    fn mcp_native_call_semantics_of<'c, 'd>(
+        &self,
+        producer: Option<&str>,
+        owner: &crate::native_records::DocumentKey,
+        calls: impl IntoIterator<Item = &'c crate::native_records::Call>,
+        bound: Option<Vec<Option<super::CallSemantic>>>,
+        evidence_documents: impl IntoIterator<Item = &'d crate::native_records::DocumentKey>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<McpSemantic> {
         check()?;
         let selected = self.selected(None)?;
-        let mut semantic = self.mcp_call_semantics(producer, owner, calls)?;
+        let mut semantic = self.mcp_call_semantics_of(producer, owner, calls, bound)?;
         let mut reader =
             super::semantic_display::SemanticCalls::new(&self.db, &selected, producer)?;
         reader.selection.relabel(&self.auto_run);
@@ -3697,6 +3754,25 @@ pub struct McpNativeIncoming {
     pub elsewhere_before: Vec<u64>,
     /// #1674: of those, the ones whose binding does not prove another target.
     pub unproven_elsewhere_before: Vec<u64>,
+    /// #1822: for [`EvidenceResponse::mcp_native_incoming_semantics`], which takes them.
+    bindings: Option<KeptBindings>,
+}
+
+/// Each kept caller's selected binding, as the scan read it to keep the caller (#1822), with
+/// the producer and the pin it was read with.
+struct KeptBindings {
+    producer: Option<String>,
+    pin: IndexPin,
+    calls: Vec<Option<super::CallSemantic>>,
+}
+
+/// What a scan records beside each kept caller, for [`McpNativeIncoming`].
+#[derive(Default)]
+struct KeptIncoming {
+    excluded_before: Vec<u64>,
+    elsewhere_before: Vec<u64>,
+    unproven_elsewhere_before: Vec<u64>,
+    bindings: Vec<Option<super::CallSemantic>>,
 }
 
 impl McpNativeIncoming {
@@ -3945,9 +4021,8 @@ impl EvidenceResponse {
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpNativeIncoming>> {
         check()?;
-        let mut excluded_before = Vec::new();
-        let mut elsewhere_before = Vec::new();
-        let mut unproven_elsewhere_before = Vec::new();
+        let mut kept = KeptIncoming::default();
+        let pin = self.selected(None)?.pin;
         Ok(self
             .mcp_incoming_scan_scoped(
                 symbol_id,
@@ -3957,18 +4032,19 @@ impl EvidenceResponse {
                 Some(producer),
                 true,
                 sources,
-                Some((
-                    &mut excluded_before,
-                    &mut elsewhere_before,
-                    &mut unproven_elsewhere_before,
-                )),
+                Some(&mut kept),
                 check,
             )?
             .map(|relation| McpNativeIncoming {
                 relation,
-                excluded_before,
-                elsewhere_before,
-                unproven_elsewhere_before,
+                excluded_before: kept.excluded_before,
+                elsewhere_before: kept.elsewhere_before,
+                unproven_elsewhere_before: kept.unproven_elsewhere_before,
+                bindings: Some(KeptBindings {
+                    producer: producer.map(str::to_owned),
+                    pin,
+                    calls: kept.bindings,
+                }),
             }))
     }
 
@@ -3982,7 +4058,7 @@ impl EvidenceResponse {
         exclude: Option<Option<&str>>,
         omit_elsewhere: bool,
         sources: Option<&BTreeSet<crate::native_records::DocumentKey>>,
-        mut excluded_before: Option<(&mut Vec<u64>, &mut Vec<u64>, &mut Vec<u64>)>,
+        mut kept: Option<&mut KeptIncoming>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpIncomingWithLines>> {
         use crate::native_records::{DeclarationRole, DocumentKey, Provenance};
@@ -4054,8 +4130,9 @@ impl EvidenceResponse {
                 }
                 _ => false,
             };
-            let manifest: (bool, String) = self.db.query_row(
+            let manifest: (bool, String) = self.db.prepare_cached(
                 "SELECT m.coverage_selected,m.coverage_state FROM revision_documents m JOIN document_versions d ON d.vid=m.vid JOIN native_source_sets s ON s.id=?3 WHERE m.revision_id=?1 AND d.id=?2 AND m.language=?4 AND m.path=?5",
+            )?.query_row(
                 params![selected.key, scope.version_id, key.source_set_id, key.language, key.path],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
@@ -4147,8 +4224,9 @@ impl EvidenceResponse {
                 if !matches!(coverages[version].state.as_str(), "complete" | "partial") {
                     continue;
                 }
-                let count: i64 = self.db.query_row(
+                let count: i64 = self.db.prepare_cached(
                     "SELECT count(*) FROM native_version_declarations n JOIN document_versions d ON d.vid=n.vid WHERE d.id=?1 AND n.lookup_key=?2 AND n.name IS NOT NULL",
+                )?.query_row(
                     params![version, lookup], |r| r.get(0)
                 )?;
                 same_name_declarations += u64::try_from(count)?;
@@ -4198,7 +4276,7 @@ impl EvidenceResponse {
                 directory,
                 // Excluded callers do not fill the page, so an excluding scan reads the
                 // ranked rows until it has `offset + limit + 1` kept callers.
-                if bindings.is_some() || excluded_before.is_some() {
+                if bindings.is_some() || kept.is_some() {
                     -1
                 } else {
                     i64::try_from(offset.saturating_add(limit).saturating_add(1)).unwrap_or(-1)
@@ -4248,13 +4326,17 @@ impl EvidenceResponse {
                         .into_iter()
                         .map(|c| (c.id.clone(), c))
                         .collect::<BTreeMap<_, _>>();
-                    let hash: String = self.db.query_row(
+                    let hash: String = self.db.prepare_cached(
                         "SELECT content_hash FROM document_versions d JOIN native_source_sets s ON s.id=?2 WHERE d.id=?1 AND d.language=?3 AND d.path=?4",
+                    )?.query_row(
                         params![version, scope.key.source_set_id, scope.key.language, scope.key.path], |r| r.get(0)
                     )?;
-                    loaded.insert(version.clone(), (declarations, measured, hash));
+                    loaded.insert(
+                        version.clone(),
+                        (declarations, measured, hash, scope.proof_id()),
+                    );
                 }
-                let (declarations, measured, hash) = &loaded[&version];
+                let (declarations, measured, hash, proof_id) = &loaded[&version];
                 let caller = declarations.get(&caller_id).ok_or_else(|| {
                     self.corrupt_evidence("store_unavailable: incoming caller absent")
                 })?;
@@ -4264,11 +4346,11 @@ impl EvidenceResponse {
                 if !(caller.role == role
                     && *caller.document == scope.key
                     && *caller.revision_id == *scope.native_revision_id
-                    && *caller.provenance_id == *scope.proof_id()
+                    && *caller.provenance_id == **proof_id
                     && call.owner_syntax_id == caller.syntax_id
                     && *call.document == scope.key
                     && *call.revision_id == *scope.native_revision_id
-                    && *call.provenance_id == *scope.proof_id())
+                    && *call.provenance_id == **proof_id)
                 {
                     return Err(self.corrupt_evidence(
                         "store_unavailable: incoming call or caller proof mismatch",
@@ -4325,7 +4407,7 @@ impl EvidenceResponse {
                     continue;
                 }
                 let provenance = Provenance {
-                    id: scope.proof_id(),
+                    id: proof_id.clone(),
                     producer_id: scope.producer_id.clone(),
                     document: scope.key.clone(),
                     revision_id: scope.native_revision_id.clone(),
@@ -4355,10 +4437,12 @@ impl EvidenceResponse {
                     })?
                     .to_owned();
                 if calls.len() < limit {
-                    if let Some((bound, elsewhere, unproven)) = excluded_before.as_mut() {
-                        bound.push(bound_elsewhere_omitted);
-                        elsewhere.push(points_elsewhere_omitted);
-                        unproven.push(points_elsewhere_unproven);
+                    if let Some(kept) = kept.as_mut() {
+                        kept.excluded_before.push(bound_elsewhere_omitted);
+                        kept.elsewhere_before.push(points_elsewhere_omitted);
+                        kept.unproven_elsewhere_before
+                            .push(points_elsewhere_unproven);
+                        kept.bindings.push(kept_binding);
                     }
                     calls.push(McpIncomingCallWithLines {
                         call: call.clone(),
@@ -4380,10 +4464,11 @@ impl EvidenceResponse {
         // past them continues the producer references after them; the reader decides whether
         // the offset is past the whole stream.
         let end = (!has_more).then_some(skipped + calls.len());
-        if let Some((bound, elsewhere, unproven)) = excluded_before {
-            bound.push(bound_elsewhere_omitted);
-            elsewhere.push(points_elsewhere_omitted);
-            unproven.push(points_elsewhere_unproven);
+        if let Some(kept) = kept {
+            kept.excluded_before.push(bound_elsewhere_omitted);
+            kept.elsewhere_before.push(points_elsewhere_omitted);
+            kept.unproven_elsewhere_before
+                .push(points_elsewhere_unproven);
         }
         Ok(Some(McpIncomingWithLines {
             selected: McpDeclarationWithLines {
@@ -6124,6 +6209,120 @@ pub(crate) mod explore_semantic_tests {
         assert_eq!(all.excluded_before, [1, 2, 3, 4]);
         assert_eq!(all.relation.bound_elsewhere_omitted, 4);
         assert_eq!(all.bound_elsewhere_omitted(3, 1), 4);
+    }
+
+    /// #1822: one read remembers the targets it has located. With a caller bound to each of two
+    /// targets and one unbound, every binding is the one a reader without that memory gives, and
+    /// its target is where a direct lookup finds it.
+    #[test]
+    fn remembered_targets_are_the_ones_a_direct_lookup_finds() {
+        let fixture = PublishedFixture::new(
+            &[
+                ("defs/target.rs", "fn Target() {}\n"),
+                ("defs/other.rs", "fn Target() {}\n"),
+                ("src/a_here.rs", "fn A() { Target(); }\n"),
+                ("src/b_else.rs", "fn B() { Target(); }\n"),
+                ("src/c_unbound.rs", "fn C() { Target(); }\n"),
+                ("src/d_here.rs", "fn D() { Target(); }\n"),
+                ("src/e_else.rs", "fn E() { Target(); }\n"),
+            ],
+            &[
+                ("src/a_here.rs", "defs/target.rs"),
+                ("src/b_else.rs", "defs/other.rs"),
+                ("src/d_here.rs", "defs/target.rs"),
+                ("src/e_else.rs", "defs/other.rs"),
+            ],
+        );
+        let read = fixture.store.evidence_response().unwrap();
+        let selected = read.selected(None).unwrap();
+        let reader = || {
+            crate::store::semantic_display::SemanticCalls::new(&read.db, &selected, Some(PRODUCER))
+                .unwrap()
+        };
+        let call = |path: &str| {
+            let mut calls = fixture.native.calls.iter();
+            calls.find(|call| call.document.path == path).unwrap()
+        };
+        // A reader for one call has nothing to remember.
+        let direct = |path: &str| {
+            let bound = reader().call(call(path)).unwrap();
+            if let Some(target) = bound.as_ref().and_then(|bound| bound.target_id.as_deref()) {
+                let scope = crate::store::v8_owner_scope_for(&read.db, target, &selected)
+                    .unwrap()
+                    .unwrap();
+                let Some(crate::semantic_records::Target::Internal { document, .. }) =
+                    &bound.as_ref().unwrap().binding.declared_target
+                else {
+                    panic!("{bound:?}");
+                };
+                assert_eq!(&scope.key, document);
+            }
+            bound
+        };
+        let target = |path: &str| direct(path).and_then(|bound| bound.target_id);
+        let here = fixture.declaration("defs/target.rs", "Target");
+        let other = fixture.declaration("defs/other.rs", "Target");
+        assert_eq!(target("src/a_here.rs").as_ref(), Some(&here.syntax_id));
+        assert_eq!(target("src/b_else.rs").as_ref(), Some(&other.syntax_id));
+        assert_eq!(target("src/c_unbound.rs"), None);
+
+        let mut shared = reader();
+        crate::store::semantic_display::take_target_lookups_for_tests();
+        let read_shared = fixture
+            .native
+            .calls
+            .iter()
+            .map(|call| (call.document.path.as_str(), shared.call(call).unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(read_shared.len(), 5);
+        assert_eq!(
+            crate::store::semantic_display::take_target_lookups_for_tests(),
+            2
+        );
+        for (path, bound) in &read_shared {
+            assert_eq!(
+                format!("{bound:?}"),
+                format!("{:?}", direct(path)),
+                "{path}"
+            );
+        }
+
+        // The scan leaves out the callers bound to the other declaration; it keeps the rest
+        // with their own bindings.
+        let mut facts = read
+            .mcp_native_incoming(
+                &here.syntax_id,
+                Some(fixture.pin),
+                Some(PRODUCER),
+                None,
+                &mut || Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(facts.relation.bound_elsewhere_omitted, 2);
+        let semantic = read
+            .mcp_native_incoming_semantics(&mut facts, &mut || Ok(()))
+            .unwrap();
+        let kept = facts.relation.calls.iter().zip(&semantic.calls);
+        let mut paths = Vec::new();
+        for (row, bound) in kept {
+            let path = row.call.document.path.as_str();
+            assert_eq!(
+                format!("{bound:?}"),
+                format!("{:?}", direct(path)),
+                "{path}"
+            );
+            paths.push(path);
+        }
+        assert_eq!(
+            paths,
+            ["src/a_here.rs", "src/c_unbound.rs", "src/d_here.rs"]
+        );
+        // The bindings go with one relation, once.
+        assert!(
+            read.mcp_native_incoming_semantics(&mut facts, &mut || Ok(()))
+                .is_err()
+        );
     }
 
     /// #1638: the external-target shortcut keeps the per-call reader's typed corruption

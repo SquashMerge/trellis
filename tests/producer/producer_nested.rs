@@ -372,8 +372,8 @@ fn resident_mode(world: &World, root: &Path, delta: Value, ws: &Path) {
     }));
 }
 
-/// Approve with one manual run, opt in with a resident server, and let the first automatic
-/// run (a full emission of the root server, `ws/` from the cache) end.
+/// Approve with one manual run, edit, opt in with a resident server, and let the first
+/// automatic run (the edit's: a full emission of the root server, `ws/` from the cache) end.
 fn opted_in(world: &World) {
     opted_in_with(world, &[]);
 }
@@ -383,7 +383,6 @@ fn opted_in_with(world: &World, extra: &[&str]) {
     let ws = ws_artifact(world, 0);
     resident_mode(world, &root_artifact(world, 0), json!({}), &ws);
     imported_with(world, extra);
-    support::enable_auto(&world.checkout.root, STUB, "resident = true");
     let root = artifact(world, "root-first.scip", &[("src/main.rs", "pkg first().")]);
     resident_mode(world, &root, json!({}), &ws);
     edit(
@@ -391,6 +390,7 @@ fn opted_in_with(world: &World, extra: &[&str]) {
         "src/main.rs",
         "fn main() { first(); }\nfn first() {}\n",
     );
+    support::enable_auto(&world.checkout.root, STUB, "resident = true");
     let records = ended(world, 1);
     assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
     assert_eq!(records[0]["resident"], "resident: full (first use)");
