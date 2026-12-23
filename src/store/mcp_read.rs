@@ -1741,9 +1741,54 @@ impl EvidenceResponse {
         evidence_documents: impl IntoIterator<Item = &'d crate::native_records::DocumentKey>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<McpSemantic> {
+        self.mcp_native_call_semantics_of(producer, owner, calls, None, evidence_documents, check)
+    }
+
+    /// The bindings of an incoming relation's kept callers, taken from the scan that kept them
+    /// (#1822), with the status of their documents. `producer` is the one the relation was read
+    /// with.
+    pub fn mcp_native_incoming_semantics(
+        &self,
+        producer: Option<&str>,
+        facts: &mut McpNativeIncoming,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<McpSemantic> {
+        let bound = std::mem::take(&mut facts.bindings);
+        let calls = &facts.relation.calls;
+        // Every test that reads Explore's callers checks that the scan's bindings are the ones a
+        // second read gives.
+        #[cfg(feature = "test-support")]
+        {
+            let owner = &facts.relation.selected.selected.declaration.document;
+            let read =
+                self.mcp_call_semantics(producer, owner, calls.iter().map(|call| &call.call))?;
+            ensure!(
+                format!("{:?}", read.calls) == format!("{bound:?}"),
+                "store_unavailable: the incoming scan's bindings disagree with the call reader"
+            );
+        }
+        self.mcp_native_call_semantics_of(
+            producer,
+            &facts.relation.selected.selected.declaration.document,
+            calls.iter().map(|call| &call.call),
+            Some(bound),
+            calls.iter().map(|call| call.call.document.as_ref()),
+            check,
+        )
+    }
+
+    fn mcp_native_call_semantics_of<'c, 'd>(
+        &self,
+        producer: Option<&str>,
+        owner: &crate::native_records::DocumentKey,
+        calls: impl IntoIterator<Item = &'c crate::native_records::Call>,
+        bound: Option<Vec<Option<super::CallSemantic>>>,
+        evidence_documents: impl IntoIterator<Item = &'d crate::native_records::DocumentKey>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<McpSemantic> {
         check()?;
         let selected = self.selected(None)?;
-        let mut semantic = self.mcp_call_semantics(producer, owner, calls)?;
+        let mut semantic = self.mcp_call_semantics_of(producer, owner, calls, bound)?;
         let mut reader =
             super::semantic_display::SemanticCalls::new(&self.db, &selected, producer)?;
         reader.selection.relabel(&self.auto_run);
@@ -3697,6 +3742,17 @@ pub struct McpNativeIncoming {
     pub elsewhere_before: Vec<u64>,
     /// #1674: of those, the ones whose binding does not prove another target.
     pub unproven_elsewhere_before: Vec<u64>,
+    /// #1822: each kept caller's selected binding, as the scan read it to keep the caller.
+    pub bindings: Vec<Option<super::CallSemantic>>,
+}
+
+/// What a scan records beside each kept caller, for [`McpNativeIncoming`].
+#[derive(Default)]
+struct KeptIncoming {
+    excluded_before: Vec<u64>,
+    elsewhere_before: Vec<u64>,
+    unproven_elsewhere_before: Vec<u64>,
+    bindings: Vec<Option<super::CallSemantic>>,
 }
 
 impl McpNativeIncoming {
@@ -3945,9 +4001,7 @@ impl EvidenceResponse {
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpNativeIncoming>> {
         check()?;
-        let mut excluded_before = Vec::new();
-        let mut elsewhere_before = Vec::new();
-        let mut unproven_elsewhere_before = Vec::new();
+        let mut kept = KeptIncoming::default();
         Ok(self
             .mcp_incoming_scan_scoped(
                 symbol_id,
@@ -3957,18 +4011,15 @@ impl EvidenceResponse {
                 Some(producer),
                 true,
                 sources,
-                Some((
-                    &mut excluded_before,
-                    &mut elsewhere_before,
-                    &mut unproven_elsewhere_before,
-                )),
+                Some(&mut kept),
                 check,
             )?
             .map(|relation| McpNativeIncoming {
                 relation,
-                excluded_before,
-                elsewhere_before,
-                unproven_elsewhere_before,
+                excluded_before: kept.excluded_before,
+                elsewhere_before: kept.elsewhere_before,
+                unproven_elsewhere_before: kept.unproven_elsewhere_before,
+                bindings: kept.bindings,
             }))
     }
 
@@ -3982,7 +4033,7 @@ impl EvidenceResponse {
         exclude: Option<Option<&str>>,
         omit_elsewhere: bool,
         sources: Option<&BTreeSet<crate::native_records::DocumentKey>>,
-        mut excluded_before: Option<(&mut Vec<u64>, &mut Vec<u64>, &mut Vec<u64>)>,
+        mut kept: Option<&mut KeptIncoming>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<McpIncomingWithLines>> {
         use crate::native_records::{DeclarationRole, DocumentKey, Provenance};
@@ -4054,8 +4105,9 @@ impl EvidenceResponse {
                 }
                 _ => false,
             };
-            let manifest: (bool, String) = self.db.query_row(
+            let manifest: (bool, String) = self.db.prepare_cached(
                 "SELECT m.coverage_selected,m.coverage_state FROM revision_documents m JOIN document_versions d ON d.vid=m.vid JOIN native_source_sets s ON s.id=?3 WHERE m.revision_id=?1 AND d.id=?2 AND m.language=?4 AND m.path=?5",
+            )?.query_row(
                 params![selected.key, scope.version_id, key.source_set_id, key.language, key.path],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
@@ -4147,8 +4199,9 @@ impl EvidenceResponse {
                 if !matches!(coverages[version].state.as_str(), "complete" | "partial") {
                     continue;
                 }
-                let count: i64 = self.db.query_row(
+                let count: i64 = self.db.prepare_cached(
                     "SELECT count(*) FROM native_version_declarations n JOIN document_versions d ON d.vid=n.vid WHERE d.id=?1 AND n.lookup_key=?2 AND n.name IS NOT NULL",
+                )?.query_row(
                     params![version, lookup], |r| r.get(0)
                 )?;
                 same_name_declarations += u64::try_from(count)?;
@@ -4198,7 +4251,7 @@ impl EvidenceResponse {
                 directory,
                 // Excluded callers do not fill the page, so an excluding scan reads the
                 // ranked rows until it has `offset + limit + 1` kept callers.
-                if bindings.is_some() || excluded_before.is_some() {
+                if bindings.is_some() || kept.is_some() {
                     -1
                 } else {
                     i64::try_from(offset.saturating_add(limit).saturating_add(1)).unwrap_or(-1)
@@ -4248,13 +4301,17 @@ impl EvidenceResponse {
                         .into_iter()
                         .map(|c| (c.id.clone(), c))
                         .collect::<BTreeMap<_, _>>();
-                    let hash: String = self.db.query_row(
+                    let hash: String = self.db.prepare_cached(
                         "SELECT content_hash FROM document_versions d JOIN native_source_sets s ON s.id=?2 WHERE d.id=?1 AND d.language=?3 AND d.path=?4",
+                    )?.query_row(
                         params![version, scope.key.source_set_id, scope.key.language, scope.key.path], |r| r.get(0)
                     )?;
-                    loaded.insert(version.clone(), (declarations, measured, hash));
+                    loaded.insert(
+                        version.clone(),
+                        (declarations, measured, hash, scope.proof_id()),
+                    );
                 }
-                let (declarations, measured, hash) = &loaded[&version];
+                let (declarations, measured, hash, proof_id) = &loaded[&version];
                 let caller = declarations.get(&caller_id).ok_or_else(|| {
                     self.corrupt_evidence("store_unavailable: incoming caller absent")
                 })?;
@@ -4264,11 +4321,11 @@ impl EvidenceResponse {
                 if !(caller.role == role
                     && *caller.document == scope.key
                     && *caller.revision_id == *scope.native_revision_id
-                    && *caller.provenance_id == *scope.proof_id()
+                    && *caller.provenance_id == **proof_id
                     && call.owner_syntax_id == caller.syntax_id
                     && *call.document == scope.key
                     && *call.revision_id == *scope.native_revision_id
-                    && *call.provenance_id == *scope.proof_id())
+                    && *call.provenance_id == **proof_id)
                 {
                     return Err(self.corrupt_evidence(
                         "store_unavailable: incoming call or caller proof mismatch",
@@ -4325,7 +4382,7 @@ impl EvidenceResponse {
                     continue;
                 }
                 let provenance = Provenance {
-                    id: scope.proof_id(),
+                    id: proof_id.clone(),
                     producer_id: scope.producer_id.clone(),
                     document: scope.key.clone(),
                     revision_id: scope.native_revision_id.clone(),
@@ -4355,10 +4412,12 @@ impl EvidenceResponse {
                     })?
                     .to_owned();
                 if calls.len() < limit {
-                    if let Some((bound, elsewhere, unproven)) = excluded_before.as_mut() {
-                        bound.push(bound_elsewhere_omitted);
-                        elsewhere.push(points_elsewhere_omitted);
-                        unproven.push(points_elsewhere_unproven);
+                    if let Some(kept) = kept.as_mut() {
+                        kept.excluded_before.push(bound_elsewhere_omitted);
+                        kept.elsewhere_before.push(points_elsewhere_omitted);
+                        kept.unproven_elsewhere_before
+                            .push(points_elsewhere_unproven);
+                        kept.bindings.push(kept_binding);
                     }
                     calls.push(McpIncomingCallWithLines {
                         call: call.clone(),
@@ -4380,10 +4439,11 @@ impl EvidenceResponse {
         // past them continues the producer references after them; the reader decides whether
         // the offset is past the whole stream.
         let end = (!has_more).then_some(skipped + calls.len());
-        if let Some((bound, elsewhere, unproven)) = excluded_before {
-            bound.push(bound_elsewhere_omitted);
-            elsewhere.push(points_elsewhere_omitted);
-            unproven.push(points_elsewhere_unproven);
+        if let Some(kept) = kept {
+            kept.excluded_before.push(bound_elsewhere_omitted);
+            kept.elsewhere_before.push(points_elsewhere_omitted);
+            kept.unproven_elsewhere_before
+                .push(points_elsewhere_unproven);
         }
         Ok(Some(McpIncomingWithLines {
             selected: McpDeclarationWithLines {

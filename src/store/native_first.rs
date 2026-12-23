@@ -438,23 +438,19 @@ pub(crate) fn semantic_projection_for(
     path: &str,
 ) -> Result<Option<SemanticProjection>> {
     let key = semantic_pin_key(pin);
-    let row: Option<(String,String,bool)> = db.query_row("SELECT o.basis_pin,b.native_revision_id,d.pending FROM semantic_projection_origins o JOIN native_revisions b ON b.id=o.basis_pin JOIN semantic_projection_documents d ON d.revision_id=o.revision_id AND d.producer_id=o.producer_id WHERE o.revision_id=?1 AND o.producer_id=?2 AND d.language=?3 AND d.path=?4",params![key,producer,language,path],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    let row: Option<(String,String,bool)> = db.prepare_cached("SELECT o.basis_pin,b.native_revision_id,d.pending FROM semantic_projection_origins o JOIN native_revisions b ON b.id=o.basis_pin JOIN semantic_projection_documents d ON d.revision_id=o.revision_id AND d.producer_id=o.producer_id WHERE o.revision_id=?1 AND o.producer_id=?2 AND d.language=?3 AND d.path=?4")?.query_row(params![key,producer,language,path],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     if row.is_none() {
-        let required: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM semantic_projection_origins o JOIN semantic_revision_producers p ON p.revision_id=o.revision_id AND p.id=o.producer_id JOIN semantic_producer_languages l ON l.id=p.id AND l.version=p.version AND l.language=?3 JOIN revision_documents d ON d.revision_id=o.revision_id AND d.language=?3 AND d.path=?4 WHERE o.revision_id=?1 AND o.producer_id=?2)",params![key,producer,language,path],|r|r.get(0))?;
+        let required: bool = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM semantic_projection_origins o JOIN semantic_revision_producers p ON p.revision_id=o.revision_id AND p.id=o.producer_id JOIN semantic_producer_languages l ON l.id=p.id AND l.version=p.version AND l.language=?3 JOIN revision_documents d ON d.revision_id=o.revision_id AND d.language=?3 AND d.path=?4 WHERE o.revision_id=?1 AND o.producer_id=?2)")?.query_row(params![key,producer,language,path],|r|r.get(0))?;
         selected_ensure!(
             !required,
             "incompatible_index: projection document disposition missing"
         );
     }
-    let retained: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM semantic_revision_raw_selections WHERE revision_id=?1 AND producer_id=?2)",
-        params![key, producer],
+    let retained: bool = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM semantic_revision_raw_selections WHERE revision_id=?1 AND producer_id=?2)")?.query_row(params![key, producer],
         |r| r.get(0),
     )?;
     row.map(|(basis, native, pending)| {
-        let payload: Option<Option<i64>> = db.query_row(
-            "SELECT payload_id FROM semantic_coverage WHERE revision_id=?1 AND producer_id=?2 AND language=?3 AND path=?4",
-            params![basis,producer,language,path], |r|r.get(0)).optional()?;
+        let payload: Option<Option<i64>> = db.prepare_cached("SELECT payload_id FROM semantic_coverage WHERE revision_id=?1 AND producer_id=?2 AND language=?3 AND path=?4")?.query_row(params![basis,producer,language,path], |r|r.get(0)).optional()?;
         if let Some(payload) = payload {
             context::validate_tuple(db, &basis, producer, payload)?;
         }

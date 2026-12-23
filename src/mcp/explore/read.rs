@@ -785,20 +785,10 @@ pub(super) fn attempt(
             }
             "callers" => {
                 let symbol = symbol.context("not_found")?;
-                let facts = response
+                let mut facts = response
                     .mcp_native_incoming(symbol, None, None, Some(&sources), check)?
                     .context("not_found")?;
-                let semantic = response.mcp_native_call_semantics(
-                    None,
-                    &facts.relation.selected.selected.declaration.document,
-                    facts.relation.calls.iter().map(|call| &call.call),
-                    facts
-                        .relation
-                        .calls
-                        .iter()
-                        .map(|call| call.call.document.as_ref()),
-                    check,
-                )?;
+                let semantic = response.mcp_native_incoming_semantics(None, &mut facts, check)?;
                 // #1671: a compact caller row names its caller by the key Explore accepts.
                 // A page never extends past the requested window, so only its callers need one.
                 let keys = if compact {

@@ -1380,7 +1380,8 @@ mod tests {
             (0, "partial", "More sites: page with offset 1"),
             (1, "complete", "All 2 name-matched call sites are bound"),
         ] {
-            let facts = read
+            crate::store::semantic_display::take_target_lookups_for_tests();
+            let mut facts = read
                 .mcp_native_incoming(
                     &root.syntax_id,
                     Some(fixture.pin),
@@ -1391,14 +1392,15 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let semantic = read
-                .mcp_native_call_semantics(
-                    producer,
-                    &root.document,
-                    facts.relation.calls.iter().map(|call| &call.call),
-                    std::iter::empty(),
-                    &mut || Ok(()),
-                )
+                .mcp_native_incoming_semantics(producer, &mut facts, &mut || Ok(()))
                 .unwrap();
+            // #1822: both callers are bound to one target, which is looked up once by the scan
+            // and once by the re-read that test builds check it with.
+            assert_eq!(facts.relation.calls.len(), 2);
+            assert_eq!(
+                crate::store::semantic_display::take_target_lookups_for_tests(),
+                2
+            );
             let section = Section {
                 aspect: "callers",
                 rows: Rows::Incoming {
