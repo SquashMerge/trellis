@@ -547,9 +547,11 @@ struct ProducerPlanArgs {
     /// Wall-clock bound in seconds, 1..14400.
     #[arg(long, default_value_t = 1800)]
     timeout_secs: u64,
-    /// Sampled resident-set bound in MiB, 64..65536.
-    #[arg(long, default_value_t = 8192)]
-    memory_mib: u64,
+    /// Sampled resident-set bound in MiB, 64..65536. Default: 8192; for rust-analyzer, half of
+    /// the machine's memory, from 8192 to 16384. Automatic runs keep the bound of the last
+    /// imported manual run, so run the producer by hand again to change theirs.
+    #[arg(long)]
+    memory_mib: Option<u64>,
     /// Launcher to use instead of resolving one on PATH.
     #[arg(long)]
     executable: Option<PathBuf>,

@@ -154,7 +154,12 @@ pub(crate) fn approve(world: &World, rearm_after: &[&str]) -> Value {
     approve_variant(world, rearm_after, 0, &[])
 }
 
-fn approve_variant(world: &World, rearm_after: &[&str], variant: u32, extra: &[&str]) -> Value {
+pub(crate) fn approve_variant(
+    world: &World,
+    rearm_after: &[&str],
+    variant: u32,
+    extra: &[&str],
+) -> Value {
     let held: Vec<&str> = [PRESLOT, SPAWNED, ENQUEUED]
         .into_iter()
         .filter(|socket| {
@@ -928,7 +933,7 @@ fn hooked_git(sockets: &[&'static str]) -> World {
 }
 
 impl Mcp {
-    fn initialized(world: &World) -> Self {
+    pub(crate) fn initialized(world: &World) -> Self {
         Self::handshake(Self::start(world))
     }
 
@@ -1010,7 +1015,7 @@ fn settled_views(world: &World, mcp: &mut Mcp, edit: u32) -> (Value, Value, Valu
 
 const SCHEDULED_REASON: &str = "producer re-run scheduled";
 
-fn pending_status(state: &str, reason: &str) -> Value {
+pub(crate) fn pending_status(state: &str, reason: &str) -> Value {
     json!([{"language": "javascript", "state": state, "reason": reason}])
 }
 

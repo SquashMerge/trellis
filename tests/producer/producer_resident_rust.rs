@@ -8,7 +8,9 @@
 use serde_json::{Value, json};
 use std::fs;
 
-use crate::producer_auto::approve;
+use crate::producer_auto::{
+    Mcp, approve, approve_variant, declaration_semantic_status, pending_status,
+};
 use crate::producer_resident_delta::{
     FAST, PRESLOT, USE, USED, base_runtime, delta_artifact, edit, ended, head_selection, mode,
     rearm, requests, resident,
@@ -24,7 +26,7 @@ fn world(hooks: &[&'static str], extra: &[(&str, &str)]) -> World {
 
 /// A daemon whose stub speaks the native driver protocol `kind` names
 /// (`TRELLIS_TEST_RESIDENT_DRIVER`), with the stub binary as the driver `variable` names, unless
-/// `extra` names another.
+/// `extra` names another. It is a Git checkout, so the MCP server serves it.
 pub(crate) fn native_world(
     kind: &str,
     variable: &str,
@@ -50,7 +52,7 @@ pub(crate) fn native_world(
         env.push((variable, driver.as_str()));
     }
     env.extend_from_slice(extra);
-    World::with_env(&hooks, &env)
+    World::with_git(&hooks, &env)
 }
 
 /// A delta artifact for the published head that re-emits `paths`.
@@ -671,6 +673,76 @@ fn without_a_qualified_driver_rust_analyzer_keeps_its_batch_command() {
     assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
     assert_eq!(records[0]["resident"], "resident: no driver");
     assert!(requests(&world).is_empty());
+    let mut mcp = Mcp::initialized(&world);
+    assert_eq!(
+        settled_status(&mut mcp, "first"),
+        fallback_status("has no usable driver")
+    );
+
+    // With `resident = false` a batch run is what was asked for: nothing to report (#1840).
+    support::enable_auto(&world.checkout.root, STUB, "resident = false");
+    world.emitting_variant(2);
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function second() { g(); }\n",
+    );
+    let records = ended(&world, 2);
+    assert_eq!(records[1]["outcome"], "imported", "{}", records[1]);
+    assert_eq!(settled_status(&mut mcp, "second"), json!([]));
+}
+
+/// `semanticStatus` of a declaration answer about `query`, once no semantic work is pending.
+fn settled_status(mcp: &mut Mcp, query: &str) -> Value {
+    let mut status = Value::Null;
+    trellis::testing::wait_until("semantic catch-up published", || {
+        status = declaration_semantic_status(mcp, query);
+        !status
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["state"] == "catchingUp" || item["state"] == "needsReimport")
+    });
+    status
+}
+
+fn fallback_status(cause: &str) -> Value {
+    pending_status(
+        "residentFallback",
+        &format!(
+            "calls and references written by macros may be missing: rust-analyzer's resident server {cause}"
+        ),
+    )
+}
+
+/// #1840: a server stopped at its memory bound during a use. The run names the bound and the
+/// option that raises it, publishes its batch command's output, and the answers say what that
+/// output lacks.
+#[test]
+fn a_server_over_its_memory_bound_is_named_in_the_run_and_the_answers() {
+    let world = world(&[USE], &[]);
+    approve_variant(&world, &[USE], 0, &["--memory-mib", "256"]);
+    support::enable_auto(&world.checkout.root, STUB, "resident = true");
+    edit(
+        &world,
+        "javascript/u00000.js",
+        "function first() { g(); }\n",
+    );
+    world.wait_hook(USE);
+    let fallback = world.artifact(|_| {});
+    let hung = world.stub_dir.path().join("hung");
+    mode(&world, Some(fallback), json!({"alloc": 400, "hang": hung}));
+    world.release_hook(USE);
+    let records = ended(&world, 1);
+    assert_eq!(records[0]["outcome"], "imported", "{}", records[0]);
+    assert_eq!(
+        records[0]["resident"],
+        "resident: failed (limit_exceeded: producer memory over 256 MiB; raise it with --memory-mib on a manual run)"
+    );
+    assert_eq!(
+        settled_status(&mut Mcp::initialized(&world), "first"),
+        fallback_status("stopped (memory limit)")
+    );
 }
 
 /// The sidecar each selected capture of the stub stores (#1690 B3): its SHA-256 and length,

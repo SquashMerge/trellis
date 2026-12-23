@@ -22,6 +22,7 @@ use super::{
     ProcessIdentity, ROOT_CHANGED, TrustProfile,
 };
 use crate::{
+    batch_descriptor::ResidentFallback,
     semantic_batch::{
         BatchCounters, StageInput, StageOwner, descriptor::GenerationOrigin, stage_batch,
     },
@@ -472,6 +473,9 @@ struct Run<'a> {
     /// What the run's expansion sidecars may still take, all parts together (#1690 B2): each
     /// part is charged before it is kept.
     expansions: crate::expansions::Budget,
+    /// Why this run publishes its batch command's output although it was to use the resident
+    /// rust-analyzer server (#1840).
+    resident_fallback: Option<ResidentFallback>,
 }
 
 /// What a producer phase handed to batch writing.
@@ -497,8 +501,9 @@ enum Used {
     Produced(Box<(Produced, ResidentLease)>),
     /// The producer may not keep a server: the run is an ordinary batch run, with no note.
     NotRetained,
-    /// The run falls back to the batch command (#1417 ruling 7), with this note.
-    Fallback(String),
+    /// The run falls back to the batch command (#1417 ruling 7), with this note and the cause
+    /// its batch records (#1840).
+    Fallback(String, ResidentFallback),
     /// The run itself failed while it held the server, for this typed error.
     Error(anyhow::Error),
     /// The resident build failed, for this typed error, with what the build printed last
@@ -774,6 +779,9 @@ impl Run<'_> {
             } else if let Err(note) = driver {
                 // A producer without a qualified native driver keeps its batch command (#1419,
                 // #1508).
+                if owner.retains(row.target.name()) {
+                    self.fell_back(ResidentFallback::NoDriver);
+                }
                 Some(note.to_owned())
             } else if let Ok(driver) = driver {
                 // A nested-only step leaves the root workspace's server alone (#1636).
@@ -802,7 +810,10 @@ impl Run<'_> {
                         return Ok(self.finish_from_error(&error, Some(&diagnostics)));
                     }
                     Used::NotRetained => None,
-                    Used::Fallback(note) => Some(note),
+                    Used::Fallback(note, cause) => {
+                        self.fell_back(cause);
+                        Some(note)
+                    }
                     // `use_resident` restarts at most once and reports what came of it.
                     Used::Restart => None,
                 }
@@ -1087,15 +1098,26 @@ impl Run<'_> {
         }
     }
 
+    /// Record why the batch command runs in the resident server's place. Only rust-analyzer's
+    /// server records what its batch command does not: the calls macros write (#1690).
+    fn fell_back(&mut self, cause: ResidentFallback) {
+        if resident_use::native_row(self.prepared.row.target)
+            == Some(super::detect::NativeDriver::RustAnalyzer)
+        {
+            self.resident_fallback = Some(cause);
+        }
+    }
+
     /// The run's resident attempt. A native driver's server is stopped and started again once
     /// when its inputs (manifests, lockfiles, configs, settings) changed since it loaded them, or
     /// when it asks for that (`reload`; #1419 Q7, #1508).
     fn use_resident(&mut self, owner: &ResidentOwner, driver: &resident_use::Driver) -> Used {
         match self.use_resident_once(owner, driver, false) {
             Used::Restart => match self.use_resident_once(owner, driver, true) {
-                Used::Restart => {
-                    Used::Fallback("resident: failed (inputs changed after a restart)".to_owned())
-                }
+                Used::Restart => Used::Fallback(
+                    "resident: failed (inputs changed after a restart)".to_owned(),
+                    ResidentFallback::UseFailed,
+                ),
                 used => used,
             },
             used => used,
@@ -1126,7 +1148,9 @@ impl Run<'_> {
             driver,
         ) {
             Ok(command) => command,
-            Err(error) => return Used::Fallback(resident_failed(&error)),
+            Err(error) => {
+                return Used::Fallback(resident_failed(&error), ResidentFallback::StartFailed);
+            }
         };
         let template = plan::template_sha256(prepared, self.environment);
         let trust = match row.trust {
@@ -1266,12 +1290,12 @@ impl Run<'_> {
             // The run's own state failed while it prepared a server that never started: its
             // typed error, with no fallback and no failure counted.
             Err(Refusal::RunFailed(line)) => return Used::Error(anyhow::anyhow!(line)),
-            Err(refusal) => return Used::Fallback(refusal.code()),
+            Err(refusal) => return Used::Fallback(refusal.code(), refusal.fallback()),
         };
         test_hook("TRELLIS_TEST_PRODUCER_RESIDENT_LEASED_SOCKET");
         if let Err(error) = self.note_build_scripts(&lease) {
             lease.complete();
-            return Used::Fallback(resident_failed(&error));
+            return Used::Fallback(resident_failed(&error), ResidentFallback::UseFailed);
         }
         // Until the worktree is touched the server is as it was: a cancel returns it ready.
         match self.transition(RunState::Running) {
@@ -1282,7 +1306,7 @@ impl Run<'_> {
             }
             Err(error) => {
                 lease.complete();
-                return Used::Fallback(resident_failed(&error));
+                return Used::Fallback(resident_failed(&error), ResidentFallback::UseFailed);
             }
         }
         match self.drive(&mut lease, driver, restarted) {
@@ -1323,13 +1347,13 @@ impl Run<'_> {
                     lease.discard(&format!("stopped: run failed ({class})"));
                     return Used::Error(error);
                 }
-                let note = resident_failed(&error);
+                let (note, cause) = use_failed(&lease, &error);
                 lease.fail(&note);
                 // The batch command needs a fresh `out/`.
                 if let Err(cleanup) = self.discard_handoff() {
                     return Used::Error(cleanup);
                 }
-                Used::Fallback(note)
+                Used::Fallback(note, cause)
             }
         }
     }
@@ -1964,7 +1988,8 @@ impl Run<'_> {
         if let Some(driver) = &driver {
             table = resident_generation(table, driver);
         }
-        let generation = batch::run_generation(&table, GenerationOrigin::TrellisRun, &run_id);
+        let mut generation = batch::run_generation(&table, GenerationOrigin::TrellisRun, &run_id);
+        generation.resident_fallback = self.resident_fallback;
         let written = store.with_native_reader(store.index_baseline()?, |reader| {
             // Test-support fault: a batch carrying nested documents is refused while it is
             // written (#1636).
@@ -2369,6 +2394,7 @@ impl ProducerOwner {
                     .batch_limits()
                     .unwrap_or(crate::semantic_batch::BatchLimits::PRODUCTION),
             ),
+            resident_fallback: None,
         };
         let finish = match run.execute() {
             Ok(finish) => finish,
@@ -2500,6 +2526,18 @@ fn resident_failed(error: &anyhow::Error) -> String {
     }
     let code = line.strip_prefix("resident: ").unwrap_or(&line);
     format!("resident: failed ({code})")
+}
+
+/// The note and cause of a failed use of `lease`: a server stopped at its memory bound says so,
+/// not that its output ended (#1840).
+fn use_failed(lease: &ResidentLease, error: &anyhow::Error) -> (String, ResidentFallback) {
+    match lease.breach() {
+        Some(breach) => (
+            format!("resident: failed ({breach})"),
+            ResidentFallback::MemoryLimit,
+        ),
+        None => (resident_failed(error), ResidentFallback::UseFailed),
+    }
 }
 
 /// `table` with the resident driver's entry in `runtime`, which is then observed (#1417).

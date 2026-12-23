@@ -27,7 +27,7 @@ use std::{
 
 const NOW_MS: u64 = 1_800_000_000_000;
 const STUB: &str = "stub";
-const LIMIT: u64 = 1000;
+const LIMIT: u64 = 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(600);
 const TIMEOUT: Duration = Duration::from_secs(60);
 const SAMPLE: Duration = Duration::from_secs(1);
@@ -501,6 +501,28 @@ fn idle_shutdown_is_not_a_failure() {
     assert_eq!(h.spawner.count(), 2);
 }
 
+/// The stop reason names the bound and the option that raises it (#1840).
+const OVER_LIMIT: &str =
+    "limit_exceeded: producer memory over 1 MiB; raise it with --memory-mib on a manual run";
+
+/// #1840: a use learns that its server was stopped for its memory, at once and after the stop.
+#[test]
+fn a_lease_knows_its_server_was_over_its_memory_bound() {
+    let h = H::new();
+    let lease = h.acquire("k").unwrap();
+    assert_eq!(lease.breach(), None);
+    h.spawner.last().rss.store(LIMIT + 1, Ordering::SeqCst);
+    h.advance(SAMPLE);
+    assert_eq!(lease.breach(), Some(OVER_LIMIT));
+    lease.fail("resident: failed (end of output)");
+    h.owner.settle();
+    assert_eq!(h.status()["reason"], OVER_LIMIT);
+
+    h.advance(secs(10));
+    let next = h.acquire("k").unwrap();
+    assert_eq!(next.breach(), None, "a new server starts clean");
+}
+
 #[test]
 fn a_memory_breach_stops_the_server_and_backs_off() {
     let h = H::new();
@@ -512,7 +534,7 @@ fn a_memory_breach_stops_the_server_and_backs_off() {
     h.advance(SAMPLE);
     let status = h.status();
     assert_eq!(status["state"], "backoff");
-    assert_eq!(status["reason"], "limit_exceeded: producer memory");
+    assert_eq!(status["reason"], OVER_LIMIT);
     assert_eq!(status["consecutiveFailures"], 1);
     let until = h.clock.now_ms() + 10_000;
     assert_eq!(status["nextStartAt"], until);

@@ -979,7 +979,8 @@ impl Run<'_> {
                     lease.discard(&format!("stopped: run failed ({class})"));
                     return Err(error);
                 }
-                lease.fail(&resident_failed(&error));
+                let (note, _) = use_failed(&lease, &error);
+                lease.fail(&note);
                 Err(error)
             }
         }

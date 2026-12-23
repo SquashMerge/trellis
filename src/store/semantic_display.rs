@@ -1730,6 +1730,9 @@ pub struct LanguageTier {
     pub partial_reasons: Option<crate::model::SemanticCoverageSummary>,
     /// Set when the language has pending semantic evidence, from committed data only.
     pub pending: Option<LanguagePending>,
+    /// Why the selected batch is not the resident rust-analyzer server's, when it was meant to
+    /// be: calls written by macros may be missing (#1840).
+    pub resident_fallback: Option<crate::batch_descriptor::ResidentFallback>,
     /// The language's measured calls by selected semantic evidence (#1637).
     pub sites: crate::model::SiteSummary,
 }
@@ -1784,6 +1787,34 @@ pub(crate) fn partial_reasons(reasons: [Option<bool>; 4]) -> Vec<&'static str> {
     }
 }
 
+/// What the descriptor of `producer`'s selected batch records about a fallback (#1840).
+fn resident_fallback(
+    db: &Connection,
+    key: &str,
+    producer: &str,
+) -> Result<Option<crate::batch_descriptor::ResidentFallback>> {
+    let cause: Option<String> = db
+        .prepare_cached(
+            "SELECT json_extract(CAST(b.descriptor_bytes AS TEXT),'$.generation.residentFallback')
+             FROM semantic_revision_raw_selections s
+             JOIN semantic_raw_batches b ON b.batch_id=s.batch_id
+             WHERE s.revision_id=?1 AND s.producer_id=?2",
+        )?
+        .query_row(params![key, producer], |row| row.get(0))
+        .optional()?
+        .flatten();
+    cause
+        .map(|cause| {
+            serde_json::from_value(serde_json::Value::String(cause)).map_err(|_| {
+                SelectedIntegrity(
+                    "store_unavailable: invalid selected semantic resident fallback".into(),
+                )
+                .into()
+            })
+        })
+        .transpose()
+}
+
 /// The five MCP languages in #22 order.
 pub const MCP_LANGUAGES: [&str; 5] = crate::semantic_records::LANGUAGE_ORDER;
 
@@ -1820,6 +1851,7 @@ impl EvidenceResponse {
                 continue;
             };
             tier.producer_id = Some(producer.to_owned());
+            tier.resident_fallback = resident_fallback(&self.db, &selected.key, producer)?;
             // Closed enums decode strictly: a malformed stored value is typed corruption,
             // never healthy availability (#528 review).
             let corrupt = |what: &str| -> anyhow::Error {

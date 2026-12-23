@@ -17,6 +17,7 @@ use super::profiles::Target;
 pub use super::state::ResidentRecord;
 use super::state::{StateDir, StateLocation};
 use super::{ExitReport, GroupStatus, ProcessIdentity};
+use crate::batch_descriptor::ResidentFallback;
 use crate::native_ids::canonical;
 use crate::store::Store;
 use anyhow::Result;
@@ -369,6 +370,24 @@ impl Refusal {
             Self::NotRunning => "resident: not running".to_owned(),
         }
     }
+
+    /// The cause a batch run in the server's place records (#1840).
+    pub fn fallback(&self) -> ResidentFallback {
+        match self {
+            Self::StartFailed(reason) if reason.starts_with(MEMORY_BREACH) => {
+                ResidentFallback::MemoryLimit
+            }
+            Self::StartFailed(_) | Self::NotReady => ResidentFallback::StartFailed,
+            Self::Backoff { .. } => ResidentFallback::Backoff,
+            Self::Gated(_) => ResidentFallback::Gated,
+            Self::Closed
+            | Self::NotRetained(_)
+            | Self::Busy
+            | Self::Cancelled
+            | Self::RunFailed(_)
+            | Self::NotRunning => ResidentFallback::Unavailable,
+        }
+    }
 }
 
 /// One use of a ready server. `complete` returns it ready and clears the failure count; `fail`
@@ -380,6 +399,7 @@ pub struct ResidentLease {
     server_id: String,
     io: Option<ServerIo>,
     end: Option<LeaseEnd>,
+    breach: Arc<OnceLock<String>>,
 }
 
 enum LeaseEnd {
@@ -396,6 +416,13 @@ impl ResidentLease {
 
     pub fn io(&mut self) -> &mut ServerIo {
         self.io.as_mut().expect("a lease holds the server's pipes")
+    }
+
+    /// Why the monitor stopped this lease's server, when it was over its memory bound (#1840).
+    /// It is set before the server is signalled, so a use that ended because of that stop
+    /// always finds it.
+    pub fn breach(&self) -> Option<&str> {
+        self.breach.get().map(String::as_str)
     }
 
     pub fn complete(mut self) {
@@ -556,6 +583,8 @@ struct Server {
     rss: u64,
     peak_rss: u64,
     memory_limit: u64,
+    /// Set once the monitor finds the server over `memory_limit`; its lease reads it.
+    breach: Arc<OnceLock<String>>,
     build_data: Option<String>,
 }
 
@@ -729,6 +758,13 @@ impl ResidentOwner {
         }
     }
 
+    /// Whether the configuration and approval keep a server for `producer`.
+    pub(crate) fn retains(&self, producer: &str) -> bool {
+        self.core.get().is_some_and(|core| {
+            matches!(core.lock().policy.get(producer), Retained::Allowed { .. })
+        })
+    }
+
     /// Ask the monitor to stop every server and exit: the runtime is retiring, closing or lost
     /// its root. Never blocks; `ResidentDrain::wait` waits for the cleanup to finish.
     pub fn request_shutdown(&self) {
@@ -873,6 +909,7 @@ impl ResidentOwner {
                         rss: 0,
                         peak_rss: 0,
                         memory_limit: memory_bytes,
+                        breach: Arc::default(),
                         build_data: build_data.clone(),
                     });
                     st.bump();
@@ -910,6 +947,7 @@ impl ResidentOwner {
                         };
                         let io = server.io.take();
                         let id = server.id.clone();
+                        let breach = server.breach.clone();
                         st.bump();
                         drop(st);
                         core.notify();
@@ -919,6 +957,7 @@ impl ResidentOwner {
                             server_id: id,
                             io,
                             end: None,
+                            breach,
                         });
                     }
                     // A use ended with a stop the monitor has not carried out yet, such as a
@@ -1394,6 +1433,18 @@ fn record_stop(
 
 // --- Monitor ---
 
+/// How the stop reason of a server over its memory bound starts.
+const MEMORY_BREACH: &str = "limit_exceeded: producer memory";
+
+/// The stop reason of a server over its memory bound: the bound and the option that raises it
+/// (#1840). An automatic run takes its bound from the approval, which a manual run writes.
+fn memory_breach(limit_bytes: u64) -> String {
+    format!(
+        "{MEMORY_BREACH} over {} MiB; raise it with --memory-mib on a manual run",
+        limit_bytes / (1024 * 1024)
+    )
+}
+
 /// The reason `server` must stop now, or `None`, with the next time it must be looked at.
 fn check(
     server: &mut Server,
@@ -1422,10 +1473,9 @@ fn check(
         server.peak_rss = server.peak_rss.max(rss);
         server.next_sample = now + sample;
         if rss > server.memory_limit {
-            return Some(StopReason::failure(format!(
-                "limit_exceeded: {}",
-                exec::LimitKind::Memory.reason()
-            )));
+            let reason = memory_breach(server.memory_limit);
+            let _ = server.breach.set(reason.clone());
+            return Some(StopReason::failure(reason));
         }
     }
     let deadline = match server.phase {

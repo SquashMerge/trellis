@@ -740,7 +740,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 78
+                  "const": 79
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -4323,7 +4323,8 @@
                   "state": {
                     "enum": [
                       "catchingUp",
-                      "needsReimport"
+                      "needsReimport",
+                      "residentFallback"
                     ]
                   }
                 },
@@ -6996,7 +6997,8 @@
                   "state": {
                     "enum": [
                       "catchingUp",
-                      "needsReimport"
+                      "needsReimport",
+                      "residentFallback"
                     ]
                   }
                 },
@@ -10088,7 +10090,8 @@
                   "state": {
                     "enum": [
                       "catchingUp",
-                      "needsReimport"
+                      "needsReimport",
+                      "residentFallback"
                     ]
                   }
                 },
@@ -13446,7 +13449,8 @@
                   "state": {
                     "enum": [
                       "catchingUp",
-                      "needsReimport"
+                      "needsReimport",
+                      "residentFallback"
                     ]
                   }
                 },
