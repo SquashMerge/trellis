@@ -1392,14 +1392,14 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let semantic = read
-                .mcp_native_incoming_semantics(producer, &mut facts, &mut || Ok(()))
+                .mcp_native_incoming_semantics(&mut facts, &mut || Ok(()))
                 .unwrap();
-            // #1822: both callers are bound to one target, which is looked up once by the scan
-            // and once by the re-read that test builds check it with.
+            // #1822: both callers are bound to one target, which the scan looks up once.
+            // `test-support` builds look it up once more, to check the scan's bindings.
             assert_eq!(facts.relation.calls.len(), 2);
             assert_eq!(
                 crate::store::semantic_display::take_target_lookups_for_tests(),
-                2
+                1 + usize::from(cfg!(feature = "test-support"))
             );
             let section = Section {
                 aspect: "callers",

@@ -1745,15 +1745,27 @@ impl EvidenceResponse {
     }
 
     /// The bindings of an incoming relation's kept callers, taken from the scan that kept them
-    /// (#1822), with the status of their documents. `producer` is the one the relation was read
-    /// with.
+    /// (#1822), with the status of their documents. They were read with the relation's producer
+    /// and pin, so this response must read the same pin; they can be taken once.
     pub fn mcp_native_incoming_semantics(
         &self,
-        producer: Option<&str>,
         facts: &mut McpNativeIncoming,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<McpSemantic> {
-        let bound = std::mem::take(&mut facts.bindings);
+        check()?;
+        let KeptBindings {
+            producer,
+            pin,
+            calls: bound,
+        } = facts
+            .bindings
+            .take()
+            .context("store_unavailable: the incoming bindings were already taken")?;
+        ensure!(
+            pin == self.selected(None)?.pin,
+            "store_unavailable: the incoming bindings were read at another basis"
+        );
+        let producer = producer.as_deref();
         let calls = &facts.relation.calls;
         // Every test that reads Explore's callers checks that the scan's bindings are the ones a
         // second read gives.
@@ -3742,8 +3754,16 @@ pub struct McpNativeIncoming {
     pub elsewhere_before: Vec<u64>,
     /// #1674: of those, the ones whose binding does not prove another target.
     pub unproven_elsewhere_before: Vec<u64>,
-    /// #1822: each kept caller's selected binding, as the scan read it to keep the caller.
-    pub bindings: Vec<Option<super::CallSemantic>>,
+    /// #1822: for [`EvidenceResponse::mcp_native_incoming_semantics`], which takes them.
+    bindings: Option<KeptBindings>,
+}
+
+/// Each kept caller's selected binding, as the scan read it to keep the caller (#1822), with
+/// the producer and the pin it was read with.
+struct KeptBindings {
+    producer: Option<String>,
+    pin: IndexPin,
+    calls: Vec<Option<super::CallSemantic>>,
 }
 
 /// What a scan records beside each kept caller, for [`McpNativeIncoming`].
@@ -4002,6 +4022,7 @@ impl EvidenceResponse {
     ) -> Result<Option<McpNativeIncoming>> {
         check()?;
         let mut kept = KeptIncoming::default();
+        let pin = self.selected(None)?.pin;
         Ok(self
             .mcp_incoming_scan_scoped(
                 symbol_id,
@@ -4019,7 +4040,11 @@ impl EvidenceResponse {
                 excluded_before: kept.excluded_before,
                 elsewhere_before: kept.elsewhere_before,
                 unproven_elsewhere_before: kept.unproven_elsewhere_before,
-                bindings: kept.bindings,
+                bindings: Some(KeptBindings {
+                    producer: producer.map(str::to_owned),
+                    pin,
+                    calls: kept.bindings,
+                }),
             }))
     }
 
@@ -6184,6 +6209,120 @@ pub(crate) mod explore_semantic_tests {
         assert_eq!(all.excluded_before, [1, 2, 3, 4]);
         assert_eq!(all.relation.bound_elsewhere_omitted, 4);
         assert_eq!(all.bound_elsewhere_omitted(3, 1), 4);
+    }
+
+    /// #1822: one read remembers the targets it has located. With a caller bound to each of two
+    /// targets and one unbound, every binding is the one a reader without that memory gives, and
+    /// its target is where a direct lookup finds it.
+    #[test]
+    fn remembered_targets_are_the_ones_a_direct_lookup_finds() {
+        let fixture = PublishedFixture::new(
+            &[
+                ("defs/target.rs", "fn Target() {}\n"),
+                ("defs/other.rs", "fn Target() {}\n"),
+                ("src/a_here.rs", "fn A() { Target(); }\n"),
+                ("src/b_else.rs", "fn B() { Target(); }\n"),
+                ("src/c_unbound.rs", "fn C() { Target(); }\n"),
+                ("src/d_here.rs", "fn D() { Target(); }\n"),
+                ("src/e_else.rs", "fn E() { Target(); }\n"),
+            ],
+            &[
+                ("src/a_here.rs", "defs/target.rs"),
+                ("src/b_else.rs", "defs/other.rs"),
+                ("src/d_here.rs", "defs/target.rs"),
+                ("src/e_else.rs", "defs/other.rs"),
+            ],
+        );
+        let read = fixture.store.evidence_response().unwrap();
+        let selected = read.selected(None).unwrap();
+        let reader = || {
+            crate::store::semantic_display::SemanticCalls::new(&read.db, &selected, Some(PRODUCER))
+                .unwrap()
+        };
+        let call = |path: &str| {
+            let mut calls = fixture.native.calls.iter();
+            calls.find(|call| call.document.path == path).unwrap()
+        };
+        // A reader for one call has nothing to remember.
+        let direct = |path: &str| {
+            let bound = reader().call(call(path)).unwrap();
+            if let Some(target) = bound.as_ref().and_then(|bound| bound.target_id.as_deref()) {
+                let scope = crate::store::v8_owner_scope_for(&read.db, target, &selected)
+                    .unwrap()
+                    .unwrap();
+                let Some(crate::semantic_records::Target::Internal { document, .. }) =
+                    &bound.as_ref().unwrap().binding.declared_target
+                else {
+                    panic!("{bound:?}");
+                };
+                assert_eq!(&scope.key, document);
+            }
+            bound
+        };
+        let target = |path: &str| direct(path).and_then(|bound| bound.target_id);
+        let here = fixture.declaration("defs/target.rs", "Target");
+        let other = fixture.declaration("defs/other.rs", "Target");
+        assert_eq!(target("src/a_here.rs").as_ref(), Some(&here.syntax_id));
+        assert_eq!(target("src/b_else.rs").as_ref(), Some(&other.syntax_id));
+        assert_eq!(target("src/c_unbound.rs"), None);
+
+        let mut shared = reader();
+        crate::store::semantic_display::take_target_lookups_for_tests();
+        let read_shared = fixture
+            .native
+            .calls
+            .iter()
+            .map(|call| (call.document.path.as_str(), shared.call(call).unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(read_shared.len(), 5);
+        assert_eq!(
+            crate::store::semantic_display::take_target_lookups_for_tests(),
+            2
+        );
+        for (path, bound) in &read_shared {
+            assert_eq!(
+                format!("{bound:?}"),
+                format!("{:?}", direct(path)),
+                "{path}"
+            );
+        }
+
+        // The scan leaves out the callers bound to the other declaration; it keeps the rest
+        // with their own bindings.
+        let mut facts = read
+            .mcp_native_incoming(
+                &here.syntax_id,
+                Some(fixture.pin),
+                Some(PRODUCER),
+                None,
+                &mut || Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(facts.relation.bound_elsewhere_omitted, 2);
+        let semantic = read
+            .mcp_native_incoming_semantics(&mut facts, &mut || Ok(()))
+            .unwrap();
+        let kept = facts.relation.calls.iter().zip(&semantic.calls);
+        let mut paths = Vec::new();
+        for (row, bound) in kept {
+            let path = row.call.document.path.as_str();
+            assert_eq!(
+                format!("{bound:?}"),
+                format!("{:?}", direct(path)),
+                "{path}"
+            );
+            paths.push(path);
+        }
+        assert_eq!(
+            paths,
+            ["src/a_here.rs", "src/c_unbound.rs", "src/d_here.rs"]
+        );
+        // The bindings go with one relation, once.
+        assert!(
+            read.mcp_native_incoming_semantics(&mut facts, &mut || Ok(()))
+                .is_err()
+        );
     }
 
     /// #1638: the external-target shortcut keeps the per-call reader's typed corruption

@@ -788,7 +788,7 @@ pub(super) fn attempt(
                 let mut facts = response
                     .mcp_native_incoming(symbol, None, None, Some(&sources), check)?
                     .context("not_found")?;
-                let semantic = response.mcp_native_incoming_semantics(None, &mut facts, check)?;
+                let semantic = response.mcp_native_incoming_semantics(&mut facts, check)?;
                 // #1671: a compact caller row names its caller by the key Explore accepts.
                 // A page never extends past the requested window, so only its callers need one.
                 let keys = if compact {
