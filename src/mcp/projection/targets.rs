@@ -157,7 +157,7 @@ fn envelope(
             )
         }
         Evidence::Ranked(index, exact) => {
-            // The model's identity stays with `trellis_search_symbols`.
+            // How far the answer's retrieval reached; status and describe name the model.
             data["searchIndex"] = json!({"state":index.state,"declarations":index.declarations,
                 "embedded":index.embedded,"lexical":index.lexical,
                 "unavailableReason":index.unavailable_reason()});
