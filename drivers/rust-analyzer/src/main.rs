@@ -1476,7 +1476,13 @@ mod output_tests {
             ..Default::default()
         };
         let index = |out: &mut Failing| {
-            write_index(out, emit::metadata("file:///w"), &[&document], Vec::new())
+            // The large document is written through. This small last field stays in protobuf's
+            // buffer until its flush.
+            let last = scip_types::SymbolInformation {
+                symbol: "x".to_owned(),
+                ..Default::default()
+            };
+            write_index(out, emit::metadata("file:///w"), &[&document], vec![last])
                 .map_err(|error| format!("{error:#}"))
         };
         let entry = json!({"path": "a".repeat(20 * 1024)}).to_string();
