@@ -3430,12 +3430,12 @@ impl EvidenceResponse {
         &self,
         selected: &ReadRevision,
         producers: &str,
-        direction: crate::graph_query::GraphDirection,
+        direction: crate::call_selection::GraphDirection,
         subjects: &[&crate::native_records::Declaration],
         scope: &super::mcp_read::McpReferenceScope<'_>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Unmeasured> {
-        use crate::{graph_query::GraphDirection, native_records::DeclarationRole};
+        use crate::{call_selection::GraphDirection, native_records::DeclarationRole};
         let mut names = BTreeMap::<_, Vec<_>>::new();
         let mut owners = BTreeMap::<_, Vec<_>>::new();
         for subject in subjects {
@@ -3855,66 +3855,6 @@ pub(crate) fn callee_gaps<'d>(
         }
     }
     Ok(unmeasured)
-}
-
-impl EvidenceResponse {
-    /// #1674: the documents whose unmeasured source could hold a site of a node the graph
-    /// expanded: the nodes whose relation it searched below the requested depth (#1701), never
-    /// a node at the depth bound, whose sites would lie past it, or one a deadline left
-    /// unsearched. Callee mode probes each node's own range for a call; caller mode probes the
-    /// node's searched scope (its source set and language) for a call spelled with its name.
-    /// Each document counts once, however many nodes it could hold a site of.
-    pub fn mcp_graph_unmeasured(
-        &self,
-        result: &crate::graph_query::GraphResult,
-        pin: IndexPin,
-        check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<Unmeasured> {
-        use crate::graph_query::GraphDirection;
-        let selected = self.selected(Some(pin))?;
-        let searched: BTreeSet<&str> = result.expanded.iter().map(String::as_str).collect();
-        let expanded = result
-            .nodes
-            .iter()
-            .map(|node| &node.declaration)
-            .filter(|declaration| searched.contains(declaration.syntax_id.as_str()));
-        let mut unmeasured = Unmeasured::default();
-        match result.request.direction {
-            GraphDirection::Callees => {
-                unmeasured = callee_gaps(&self.db, &self.facts, &selected, expanded, check)?;
-            }
-            GraphDirection::Callers => {
-                let mut by_scope: BTreeMap<(String, String), Vec<Probe<'_>>> = BTreeMap::new();
-                for declaration in expanded {
-                    if let Some(name) = declaration.lookup_key.as_deref() {
-                        by_scope
-                            .entry((
-                                declaration.document.source_set_id.clone(),
-                                declaration.document.language.clone(),
-                            ))
-                            .or_default()
-                            .push(Probe::Name(name));
-                    }
-                }
-                // The graph admits callers only in the `app` filter's files (#851), so only
-                // their unmeasured source could hide one.
-                let app = result.request.app_paths.as_deref();
-                let keep = |key: &crate::native_records::DocumentKey| {
-                    by_scope.contains_key(&(key.source_set_id.clone(), key.language.clone()))
-                        && app.is_none_or(|files| files.contains(&key.path))
-                };
-                let rust = by_scope.keys().any(|(_, language)| language == "rust");
-                self.mcp_scope_each(&selected, &keep, true, rust, check, &mut |key, document| {
-                    // A blocker outside the probed scopes matches any probe.
-                    let probes = by_scope
-                        .get(&(key.source_set_id.clone(), key.language.clone()))
-                        .map_or(&[ANY][..], Vec::as_slice);
-                    self.mcp_probe_any(document, probes, &mut unmeasured)
-                })?;
-            }
-        }
-        Ok(unmeasured)
-    }
 }
 
 #[cfg(test)]
@@ -5340,7 +5280,7 @@ mod tests {
     #[test]
     fn rust_gap_seals_earn_no_reference_credit() {
         use crate::{
-            graph_query::GraphDirection::{Callees, Callers},
+            call_selection::GraphDirection::{Callees, Callers},
             native_records::Range,
             store::mcp_read::{
                 McpReferenceScope,
@@ -5513,7 +5453,7 @@ mod tests {
     #[test]
     fn reference_coverage_uses_the_same_selected_regions_for_single_and_grouped_probes() {
         use crate::{
-            graph_query::GraphDirection::{Callees, Callers},
+            call_selection::GraphDirection::{Callees, Callers},
             store::mcp_read::{McpReferenceScope, producer_reference_tests::ReferenceFixture},
         };
         let fixture = ReferenceFixture::split();

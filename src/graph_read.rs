@@ -4,6 +4,7 @@
 //! reads is recorded so a byte-reduced answer can be re-evaluated without SQL (#40).
 mod sequence_callbacks;
 use crate::model::*;
+use crate::store::unmeasured::{Probe, Unmeasured, callee_gaps};
 use crate::store::{
     AutoRunLabels, EvidenceResponse, ReadRevision, SelectedDocument, SelectedIntegrity, Store,
     V8NativeScope, id_codec, native_first, read_native_calls_v8, read_native_coverage_v8,
@@ -1900,6 +1901,63 @@ impl EvidenceResponse {
             result.scope_to_sites(&answer.gaps);
         }
         Ok(answer)
+    }
+
+    /// #1674: the documents whose unmeasured source could hold a site of a node the graph
+    /// expanded: the nodes whose relation it searched below the requested depth (#1701), never
+    /// a node at the depth bound, whose sites would lie past it, or one a deadline left
+    /// unsearched. Callee mode probes each node's own range for a call; caller mode probes the
+    /// node's searched scope (its source set and language) for a call spelled with its name.
+    /// Each document counts once, however many nodes it could hold a site of.
+    pub fn mcp_graph_unmeasured(
+        &self,
+        result: &crate::graph_query::GraphResult,
+        pin: IndexPin,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Unmeasured> {
+        let selected = self.selected(Some(pin))?;
+        let searched: BTreeSet<&str> = result.expanded.iter().map(String::as_str).collect();
+        let expanded = result
+            .nodes
+            .iter()
+            .map(|node| &node.declaration)
+            .filter(|declaration| searched.contains(declaration.syntax_id.as_str()));
+        let mut unmeasured = Unmeasured::default();
+        match result.request.direction {
+            GraphDirection::Callees => {
+                unmeasured = callee_gaps(&self.db, &self.facts, &selected, expanded, check)?;
+            }
+            GraphDirection::Callers => {
+                let mut by_scope: BTreeMap<(String, String), Vec<Probe<'_>>> = BTreeMap::new();
+                for declaration in expanded {
+                    if let Some(name) = declaration.lookup_key.as_deref() {
+                        by_scope
+                            .entry((
+                                declaration.document.source_set_id.clone(),
+                                declaration.document.language.clone(),
+                            ))
+                            .or_default()
+                            .push(Probe::Name(name));
+                    }
+                }
+                // The graph admits callers only in the `app` filter's files (#851), so only
+                // their unmeasured source could hide one.
+                let app = result.request.app_paths.as_deref();
+                let keep = |key: &DocumentKey| {
+                    by_scope.contains_key(&(key.source_set_id.clone(), key.language.clone()))
+                        && app.is_none_or(|files| files.contains(&key.path))
+                };
+                let rust = by_scope.keys().any(|(_, language)| language == "rust");
+                self.mcp_scope_each(&selected, &keep, true, rust, check, &mut |key, document| {
+                    // A blocker outside the probed scopes matches any probe.
+                    let probes = by_scope
+                        .get(&(key.source_set_id.clone(), key.language.clone()))
+                        .map_or(&[Probe::Within(0, usize::MAX)][..], Vec::as_slice);
+                    self.mcp_probe_any(document, probes, &mut unmeasured)
+                })?;
+            }
+        }
+        Ok(unmeasured)
     }
 
     /// The engine's answer before the #1687 probe, reading documents lean or whole (#1701):

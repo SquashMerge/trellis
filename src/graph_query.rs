@@ -17,9 +17,9 @@ use std::{
 };
 
 pub use crate::call_selection::{
-    DefaultProducers, DocumentFacts, GraphBudget, GraphIntegrity, GraphSnapshot, GraphSource,
-    HistoryFacts, IncomingFilter, IncomingSite, IncomingVisitor, LANGUAGE_NOTE, NO_PRODUCER_NOTE,
-    SemanticDocument, multiple_producers_note,
+    DefaultProducers, DocumentFacts, GraphBudget, GraphDirection, GraphIntegrity, GraphSnapshot,
+    GraphSource, HistoryFacts, IncomingFilter, IncomingSite, IncomingVisitor, LANGUAGE_NOTE,
+    NO_PRODUCER_NOTE, SemanticDocument, multiple_producers_note,
 };
 pub(crate) use crate::call_selection::{call_disposition, valid_producer_id};
 use crate::call_selection::{call_disposition_at, endpoint_reason, fresh_direct_target, integrity};
@@ -105,13 +105,6 @@ fn failure(code: GraphErrorCode, field: &str, message: &str) -> GraphError {
         message: message.to_string(),
         field: Some(field.to_string()),
     }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum GraphDirection {
-    #[default]
-    Callees,
-    Callers,
 }
 
 impl GraphDirection {
