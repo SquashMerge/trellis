@@ -45,7 +45,7 @@ const LOOKUP_TOOLS: [&str; 4] = [
 ];
 /// A tool this server implements, in any tool set. A connection accepts only its own set.
 pub fn known(name: &str) -> bool {
-    NAMES.contains(&name) || name == super::explore::NAME
+    NAMES.contains(&name) || matches!(name, super::explore::NAME | super::target_search::NAME)
 }
 
 /// Which tools a connection advertises and accepts, independent of schema detail.
@@ -59,6 +59,8 @@ pub enum ToolSet {
     All,
     /// Only `trellis_explore`, the composite that resolves one target and returns sections (#1584).
     Explore,
+    /// Explore and `trellis_search`: the next default set, before it becomes the default (#1744).
+    Preview,
 }
 impl ToolSet {
     pub fn allows(self, name: &str) -> bool {
@@ -66,6 +68,9 @@ impl ToolSet {
             Self::Default => NAMES.contains(&name) && name != "trellis_read_source",
             Self::All => NAMES.contains(&name),
             Self::Explore => name == super::explore::NAME,
+            Self::Preview => {
+                matches!(name, super::explore::NAME | super::target_search::NAME)
+            }
         }
     }
 }
@@ -467,10 +472,9 @@ pub(super) fn definition_closure<'a>(
 }
 /// The full catalog: `authored()` with each output schema in its published form.
 pub fn entries() -> Vec<Value> {
-    let catalog = published();
-    catalog[..catalog.len() - 1].to_vec()
+    published()[..NAMES.len()].to_vec()
 }
-/// `authored()` and then `trellis_explore`, with each output definition inlined wherever that
+/// `authored()`, then `trellis_explore` and `trellis_search`, with each output definition inlined wherever that
 /// makes the schema smaller (#1645). Input schemas, which clients convert for models, stay as
 /// written. Inlining is deterministic, so a catalog is built once, on first use.
 pub(crate) struct PublishedCatalog {
@@ -494,6 +498,7 @@ impl PublishedCatalog {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let mut entries = authored();
             entries.push(super::explore::entry());
+            entries.push(super::target_search::entry());
             for entry in &mut entries {
                 super::schema_form::inline_definitions(&mut entry["outputSchema"]);
             }
@@ -554,10 +559,10 @@ pub(crate) fn advertised_from(
             .cloned()
             .collect();
     }
-    let mut entries = if matches!(tools, ToolSet::Explore) {
-        vec![super::explore::entry()]
-    } else {
-        authored()
+    let mut entries = match tools {
+        ToolSet::Explore => vec![super::explore::entry()],
+        ToolSet::Preview => vec![super::explore::entry(), super::target_search::entry()],
+        ToolSet::Default | ToolSet::All => authored(),
     };
     entries.retain(allowed);
     for entry in &mut entries {
@@ -735,6 +740,15 @@ mod tests {
             include_str!("../../tests/fixtures/mcp/explore-catalog.json"),
         );
         assert_eq!(explore.as_array().unwrap().len(), 1);
+        // #1744: `--tools preview` adds search after Explore's own entry.
+        let preview = golden(
+            OutputSchemas::Envelope,
+            ToolSet::Preview,
+            "preview-catalog.json",
+            include_str!("../../tests/fixtures/mcp/preview-catalog.json"),
+        );
+        assert_eq!(preview.as_array().unwrap().len(), 2);
+        assert_eq!(preview[0], explore[0]);
         assert_eq!(entries(), full.as_array().unwrap().to_vec());
         assert_eq!(
             NAMES.map(str::to_owned).to_vec(),
@@ -766,6 +780,7 @@ mod tests {
             (OutputSchemas::Envelope, ToolSet::All, json!(all_envelopes)),
             (OutputSchemas::Full, ToolSet::All, full),
             (OutputSchemas::Envelope, ToolSet::Explore, explore),
+            (OutputSchemas::Envelope, ToolSet::Preview, preview),
         ] {
             for modern in [false, true] {
                 let result = list(modern, schemas, tools);
@@ -916,6 +931,22 @@ mod tests {
         assert!(full_bytes <= 12_288, "{full_bytes}");
     }
 
+    /// #1744 §4: the preview frame's budget, and its full schemas within #1725's line.
+    #[test]
+    fn preview_catalog_keeps_its_frame_budgets() {
+        const FRAME: usize = 16_384;
+        for modern in [false, true] {
+            let small = largest_frame(modern, OutputSchemas::Envelope, ToolSet::Preview);
+            assert!(small.len() <= FRAME, "{} bytes", small.len());
+            let full = largest_frame(modern, OutputSchemas::Full, ToolSet::Preview);
+            assert!(
+                full.len() <= CATALOG_BYTES - 16 * 1024,
+                "{} bytes",
+                full.len()
+            );
+        }
+    }
+
     /// Full schemas are opt-in, stay self-contained, and remain transport-bounded.
     #[test]
     fn catalog_schemas_stay_self_contained() {
@@ -947,8 +978,9 @@ mod tests {
         use crate::mcp::schema_form::expanded;
         let mut written = authored();
         written.push(crate::mcp::explore::entry());
+        written.push(crate::mcp::target_search::entry());
         let mut published = entries();
-        published.extend(advertised(OutputSchemas::Full, ToolSet::Explore));
+        published.extend(advertised(OutputSchemas::Full, ToolSet::Preview));
         assert_eq!(published.len(), written.len());
         for (published, written) in published.iter().zip(&written) {
             let name = &written["name"];

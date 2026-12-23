@@ -1542,11 +1542,19 @@ fn explore_tool_set_lists_and_accepts_only_explore() {
     // Every implemented tool is known to the relay; each connection accepts only its set.
     let implemented: Vec<_> = SPECS
         .iter()
-        .chain([&EXPLORE_SPEC])
+        .chain([&EXPLORE_SPEC, &TARGET_SEARCH_SPEC])
         .map(|spec| spec.name)
         .collect();
     assert!(implemented.iter().all(|name| catalog::known(name)));
-    assert_eq!(implemented.len(), catalog::NAMES.len() + 1);
+    assert_eq!(implemented.len(), catalog::NAMES.len() + 2);
+    for set in [ToolSet::Default, ToolSet::All, ToolSet::Explore] {
+        assert!(!set.allows("trellis_search"), "{set:?}");
+    }
+    let preview: Vec<_> = implemented
+        .iter()
+        .filter(|name| ToolSet::Preview.allows(name))
+        .collect();
+    assert_eq!(preview, [&"trellis_explore", &"trellis_search"]);
 }
 
 /// #1584: the single-tool catalog is a small fraction of the default one. The advertised

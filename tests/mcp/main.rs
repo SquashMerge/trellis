@@ -53,4 +53,5 @@ mod sequence_columns;
 mod sequence_incidental;
 mod sequence_match_order;
 mod show;
+mod target_search;
 mod unassigned_rules;

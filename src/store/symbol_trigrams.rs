@@ -87,8 +87,18 @@ impl Search<'_> {
         limit: i64,
         values: &[&dyn rusqlite::ToSql],
     ) -> Result<Vec<(String, String)>> {
+        self.ranked_hits(db, query, limit, values).map(unranked)
+    }
+
+    fn ranked_hits(
+        &self,
+        db: &Connection,
+        query: &str,
+        limit: i64,
+        values: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<(String, String, i64)>> {
         let Some(expression) = match_expression(query) else {
-            return ranked(db, &self.sql(self.source), values).map(unranked);
+            return ranked(db, &self.sql(self.source), values);
         };
         let id_shaped = self.ids.is_some() && can_match_an_id(query);
         let mut values = values.to_vec();
@@ -114,9 +124,7 @@ impl Search<'_> {
         if limit > 0 && (count > threshold || force_ordered) {
             #[cfg(test)]
             ORDERED_SEARCHES.set(ORDERED_SEARCHES.get() + 1);
-            return self
-                .ordered_hits(db, query, limit, id_shaped, &values)
-                .map(unranked);
+            return self.ordered_hits(db, query, limit, id_shaped, &values);
         }
         let alias = self.source.rsplit(' ').next().unwrap_or_default();
         let table = self.source.split(' ').next().unwrap_or_default();
@@ -128,7 +136,7 @@ impl Search<'_> {
         );
         let hits = ranked(db, &self.sql(&names), &values)?;
         if !id_shaped || names_decide(&hits, limit) {
-            return Ok(unranked(hits));
+            return Ok(hits);
         }
         #[cfg(test)]
         ID_SCANS.set(ID_SCANS.get() + 1);
@@ -139,7 +147,7 @@ impl Search<'_> {
             ids = self.ids.expect("ID matching is enabled"),
             p = self.match_parameter,
         );
-        ranked(db, &self.sql(&both), &values).map(unranked)
+        ranked(db, &self.sql(&both), &values)
     }
 
     fn literal(&self) -> String {
@@ -362,6 +370,59 @@ pub(super) fn w2_hits(
     w2_search().hits(db, query, lookahead, &[&revision, &query, &lookahead])
 }
 
+/// Fields, variants, parameters and variables rank after every other kind (#665; variants by
+/// owner ruling 2026-11-19, #1234).
+macro_rules! w2_class {
+    () => {
+        "CASE WHEN d.kind IN ('field','variant','parameter','variable') THEN 1 ELSE 0 END"
+    };
+}
+
+/// The exact-name rows among W2's first `lookahead` hits, in W2's order, and whether that
+/// scan stopped before its ranked names ran out (#1744).
+pub(super) fn w2_exact_hits(
+    db: &Connection,
+    revision: &str,
+    query: &str,
+    lookahead: i64,
+) -> Result<(Vec<(String, String)>, bool)> {
+    let hits = w2_search().ranked_hits(db, query, lookahead, &[&revision, &query, &lookahead])?;
+    let stopped = i64::try_from(hits.len())? >= lookahead;
+    // The match tier is the rank within its kind class.
+    let exact = hits.into_iter().filter(|(_, _, rank)| rank % 3 == 0);
+    Ok((unranked(exact.collect()), stopped))
+}
+
+/// Every exact-name row of `role`, as W2 matches and orders them, at most `lookahead`:
+/// `(vid, syntax_id)` (#1744). The folded-name index finds them, so no scan bounds it.
+pub(super) fn w2_exact_names(
+    db: &Connection,
+    revision: &str,
+    query: &str,
+    role: Option<&str>,
+    lookahead: i64,
+) -> Result<Vec<(i64, String)>> {
+    let raw: Vec<(i64, Vec<u8>)> = storage_result((|| {
+        db.prepare(concat!(
+            "SELECT d.vid,d.syntax_id FROM native_version_declarations d
+                INDEXED BY native_version_declarations_search_folded
+                CROSS JOIN revision_documents m ON m.vid=d.vid AND m.revision_id=?1
+                WHERE lower(d.name)=lower(?2) AND (?3 IS NULL OR d.role=?3)
+                ORDER BY ",
+            w2_class!(),
+            ",CASE d.role WHEN 'production' THEN 0 ELSE 1 END,d.name COLLATE BINARY,d.syntax_id
+                LIMIT ?4"
+        ))?
+        .query_map(rusqlite::params![revision, query, role, lookahead], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect()
+    })())?;
+    raw.into_iter()
+        .map(|(vid, id)| Ok((vid, super::id_codec::decode_sid(&id)?)))
+        .collect()
+}
+
 /// Explore similarity only probes names; ID substrings cannot improve name distance.
 pub(super) fn w2_name_hits(
     db: &Connection,
@@ -374,14 +435,6 @@ pub(super) fn w2_name_hits(
         ..w2_search()
     }
     .hits(db, query, lookahead, &[&revision, &query, &lookahead])
-}
-
-/// Fields, variants, parameters and variables rank after every other kind (#665; variants by
-/// owner ruling 2026-11-19, #1234).
-macro_rules! w2_class {
-    () => {
-        "CASE WHEN d.kind IN ('field','variant','parameter','variable') THEN 1 ELSE 0 END"
-    };
 }
 
 fn w2_search() -> Search<'static> {

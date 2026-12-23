@@ -494,7 +494,7 @@ const SPECS: [ToolSpec; TOOLS.len()] = [
 fn spec(name: &str) -> Option<&'static ToolSpec> {
     SPECS
         .iter()
-        .chain([&EXPLORE_SPEC])
+        .chain([&EXPLORE_SPEC, &TARGET_SEARCH_SPEC])
         .find(|spec| spec.name == name)
 }
 const EXPLORE_SPEC: ToolSpec = ToolSpec {
@@ -516,6 +516,35 @@ const EXPLORE_SPEC: ToolSpec = ToolSpec {
     validate: explore_args,
     summary: Summary::Custom(explore_count, "rows"),
 };
+const TARGET_SEARCH_SPEC: ToolSpec = ToolSpec {
+    name: super::target_search::NAME,
+    fields: &[
+        "schemaVersion",
+        "query",
+        "workspace",
+        "match",
+        "role",
+        "app",
+        "limit",
+        "expectedBasis",
+    ],
+    required: &["schemaVersion", "query"],
+    validate: target_search_args,
+    summary: Summary::Count(&[(&["hits"], "search hits")], "hits"),
+};
+fn target_search_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
+    let mode = super::target_search::mode(o).ok_or_else(|| r.bad("match"))?;
+    query(o, r, super::target_search::QUERY_BYTES)?;
+    role(o, r)?;
+    if mode == "name" {
+        query(o, r, FIND_QUERY_BYTES).map_err(|_| r.bad("query:name"))?;
+        // W2 has no role filter.
+        if o.contains_key("role") {
+            return Err(r.bad("role:name"));
+        }
+    }
+    limit(o).map_err(|code| r.coded("limit", code))
+}
 fn explore_count(envelope: &Value) -> usize {
     envelope["data"]["sections"]
         .as_array()
@@ -685,8 +714,15 @@ fn field_message(name: &str, field: &str) -> &'static str {
              sourceSetId, language, package, standardLibrary} or {kind:\"endpoint\", method, \
              pathTemplate}"
         }
-        ("trellis_search_symbols", "query") => {
+        ("trellis_search_symbols" | "trellis_search", "query") => {
             "`query` must be a nonempty string of at most 1024 bytes"
+        }
+        (_, "match") => "`match` must be \"auto\", \"name\" or \"meaning\"",
+        (_, "query:name") => {
+            "`query` must be a nonempty string of at most 256 bytes with `match` \"name\""
+        }
+        (_, "role:name") => {
+            "`role` goes only with `match` \"auto\" or \"meaning\": name matching has no role filter"
         }
         (_, "query") => "`query` must be a nonempty string of at most 256 bytes",
         (_, "query|lookupKey") => "Pass `query` or `lookupKey`, not both",
@@ -1061,14 +1097,19 @@ fn find_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     }
     limit(o).map_err(|code| r.coded("limit", code))
 }
-fn search_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
-    query(o, r, 1024)?;
-    if !o
-        .get("role")
+/// A search `role`: absent, `any`, `production` or `test`.
+fn role(o: &Args, r: &Reject) -> Result<(), Rejection> {
+    if o.get("role")
         .is_none_or(|role| matches!(role.as_str(), Some("any" | "production" | "test")))
     {
-        return Err(r.bad("role"));
+        Ok(())
+    } else {
+        Err(r.bad("role"))
     }
+}
+fn search_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
+    query(o, r, 1024)?;
+    role(o, r)?;
     limit(o).map_err(|code| r.coded("limit", code))
 }
 fn show_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
