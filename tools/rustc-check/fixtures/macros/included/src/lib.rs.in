@@ -1,0 +1,21 @@
+//! `piece.rs` is no module: two modules include its text.
+pub mod left {
+    include!("piece.rs");
+    pub fn selected() -> i32 {
+        17
+    }
+}
+pub mod right {
+    include!("piece.rs");
+    pub fn selected() -> i32 {
+        23
+    }
+}
+pub fn sum() -> i32 {
+    left::same() + right::same()
+}
+
+#[test]
+fn sums() {
+    assert_eq!(sum(), 40);
+}

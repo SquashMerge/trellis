@@ -52,6 +52,9 @@ pub const ROOT_CONFIG_INPUTS: &[&str] = &[
     "tox.ini",
 ];
 
+/// The checkout's architecture rules file. Capture checks its type but does not fingerprint it.
+pub const RULES_PATH: &str = ".trellis/rules.toml";
+
 /// Root toolchain selectors: each is a `toolchain:` input.
 pub const ROOT_TOOLCHAIN_INPUTS: &[&str] = &["rust-toolchain", "rust-toolchain.toml"];
 

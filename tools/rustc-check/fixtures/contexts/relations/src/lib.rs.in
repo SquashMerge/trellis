@@ -1,0 +1,150 @@
+//! What is a call of a named function, and what isn't.
+use std::ops::{Add, Deref};
+
+pub struct Num(pub i32);
+impl Add for Num {
+    type Output = i32;
+    fn add(self, other: Num) -> i32 {
+        self.0 - -other.0
+    }
+}
+/// The operator runs `Num`'s `add` and names nothing.
+pub fn by_operator() -> i32 {
+    Num(1) + Num(2)
+}
+pub fn by_name() -> i32 {
+    Add::add(Num(3), Num(4))
+}
+pub fn by_type() -> i32 {
+    <Num as Add>::add(Num(5), Num(6))
+}
+pub fn by_any_type<T: Add<Output = i32>>(a: T, b: T) -> i32 {
+    a.add(b)
+}
+pub fn by_any_operator<T: Add<Output = i32>>(a: T, b: T) -> i32 {
+    a + b
+}
+
+pub const fn settled() -> i32 {
+    17
+}
+/// `f` has the type of `settled` itself, so the call can only be to it.
+pub fn inferred() -> i32 {
+    let f = settled;
+    f()
+}
+/// `p` could hold any function.
+pub fn pointer() -> i32 {
+    let p: fn() -> i32 = settled;
+    p()
+}
+pub fn in_closure() -> i32 {
+    let run = || settled() + 1;
+    run()
+}
+pub const NAMED: i32 = settled() + 2;
+pub fn inline() -> i32 {
+    const { settled() + 3 }
+}
+
+pub trait Step {
+    fn step(&self) -> i32;
+    fn twice(&self) -> i32 {
+        self.step() * 2
+    }
+}
+pub struct Up;
+impl Step for Up {
+    fn step(&self) -> i32 {
+        1
+    }
+}
+pub fn up(u: &Up) -> i32 {
+    u.step() + 10
+}
+pub fn any(t: &impl Step) -> i32 {
+    t.step() + 20
+}
+pub fn object(t: &dyn Step) -> i32 {
+    t.step() + 30
+}
+
+/// Two traits with one method name; each build has one of them in reach.
+pub mod traits {
+    pub trait Left {
+        fn side(&self) -> i32;
+    }
+    pub trait Right {
+        fn side(&self) -> i32;
+    }
+}
+pub struct Selected;
+impl traits::Left for Selected {
+    fn side(&self) -> i32 {
+        17
+    }
+}
+impl traits::Right for Selected {
+    fn side(&self) -> i32 {
+        23
+    }
+}
+pub fn by_build() -> i32 {
+    #[cfg(not(test))]
+    use traits::Left as _;
+    #[cfg(test)]
+    use traits::Right as _;
+    Selected.side()
+}
+
+/// Autoderef runs `deref` and the end of the scope runs `drop`; no expression calls either.
+pub struct Guard(Up);
+impl Deref for Guard {
+    type Target = Up;
+    fn deref(&self) -> &Up {
+        &self.0
+    }
+}
+impl Drop for Guard {
+    fn drop(&mut self) {}
+}
+pub fn guarded() -> i32 {
+    let g = Guard(Up);
+    up(&g)
+}
+
+/// Calls that the function around them doesn't make, or that no function makes.
+pub fn outward() -> i32 {
+    fn inward() -> i32 {
+        settled() + 4
+    }
+    inward()
+}
+pub fn at_home() -> i32 {
+    struct Home;
+    impl Home {
+        fn within() -> i32 {
+            settled() + 5
+        }
+    }
+    Home::within()
+}
+impl Up {
+    pub const TOP: i32 = settled() + 6;
+}
+pub static KEPT: i32 = settled() + 7;
+pub fn later() -> impl std::future::Future<Output = i32> {
+    async { settled() + 8 }
+}
+pub fn twofold() -> i32 {
+    (|| (|| settled() + 9)())()
+}
+
+#[test]
+fn runs() {
+    assert_eq!((by_operator(), by_name(), by_type()), (3, 7, 11));
+    assert_eq!((inferred(), pointer(), in_closure(), NAMED, inline()), (17, 17, 18, 19, 20));
+    assert_eq!(by_build(), 23);
+    assert_eq!((outward(), at_home(), Up::TOP, KEPT, twofold()), (21, 22, 23, 24, 26));
+    assert_eq!((up(&Up), any(&Up), object(&Up), guarded()), (11, 21, 31, 11));
+}

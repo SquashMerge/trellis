@@ -3,7 +3,7 @@ use super::*;
 
 use crate::{
     batch_descriptor::GenerationOrigin,
-    graph_query::GraphDirection,
+    call_selection::GraphDirection,
     native_records::{Declaration, DocumentKey},
     semantic_records as sem,
 };
@@ -199,6 +199,14 @@ impl EvidenceResponse {
         let mut call_totals = vec![0_usize; subjects.len()];
         // The gap candidates that are exactly the callee of a counted producer call.
         let mut candidate_calls = BTreeSet::new();
+        // Only an occurrence is a name in the source; a generated use's range is a macro's gap.
+        let mut occurrence = self.db.prepare_cached(
+            "SELECT raw.record_kind='occurrence' FROM semantic_producer_references r
+             JOIN semantic_provenance p ON p.payload_id=r.payload_id AND p.ordinal=r.provenance_ordinal
+             JOIN semantic_raw_proofs raw ON raw.capture_id=p.capture_id
+                 AND raw.proof_id=p.derived_from_provenance_id
+             WHERE r.rowid=?1",
+        )?;
         let mut window = BTreeSet::new();
         let owners = scope
             .owners
@@ -234,17 +242,24 @@ impl EvidenceResponse {
                 totals[key.subject] += 1;
                 if key.call {
                     call_totals[key.subject] += 1;
-                    candidate_calls.extend(
-                        scope
-                            .candidates
-                            .iter()
-                            .filter(|(path, _, written)| {
-                                *path == key.document.path
-                                    && written.start == key.range.start
-                                    && written.end == key.range.end
-                            })
-                            .map(|(path, line, _)| (path.clone(), *line)),
-                    );
+                    let mut written = scope
+                        .candidates
+                        .iter()
+                        .filter(|(path, _, written)| {
+                            *path == key.document.path
+                                && written.start == key.range.start
+                                && written.end == key.range.end
+                        })
+                        .peekable();
+                    if written.peek().is_some()
+                        && occurrence
+                            .query_row([key.fact_row], |row| row.get(0))
+                            .optional()?
+                            == Some(true)
+                    {
+                        candidate_calls
+                            .extend(written.map(|(path, line, _)| (path.clone(), *line)));
+                    }
                 }
                 if position >= scope.window.offset && window.len() < scope.window.limit {
                     window.insert((key.subject, key.fact_row));
@@ -374,7 +389,7 @@ impl EvidenceResponse {
         self.read_producer_references(&selected, &producers, None, paths, check, |_, _, row| {
             if keep(&row.fact.document, &row.fact.target_document) {
                 ensure!(
-                    references.len() < crate::references::site_limit(),
+                    references.len() < crate::references::work::site_limit(),
                     "bounded_work: reference site count"
                 );
                 references.push(row);
@@ -434,7 +449,7 @@ impl EvidenceResponse {
             return Ok(());
         }
         let (filter, subject_rows) = self.reference_subjects(direction, subjects, check)?;
-        let limit = crate::references::site_limit();
+        let limit = crate::references::work::site_limit();
         let matched: i64 = self
             .db
             .prepare_cached(&reference_bound_sql(filter))?
@@ -5058,6 +5073,50 @@ pub(crate) mod producer_reference_tests {
                 (measured[0].1, measured[0].2),
                 "work is flat in the documents: {count} vs 64, {measured:?}"
             );
+        }
+    }
+
+    /// #1690: a gap candidate is a producer call only when the call's record is an occurrence,
+    /// a name in the source. A generated use at the very same range marks nothing.
+    #[test]
+    fn only_an_occurrence_marks_a_gap_candidate() {
+        let fixture = ReferenceFixture::new();
+        let db = Connection::open(fixture.store.index_db_path_for_tests()).unwrap();
+        let (start, end): (u32, u32) = db
+            .query_row(
+                "SELECT start_byte,end_byte FROM semantic_producer_references",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        db.execute("UPDATE semantic_producer_references SET is_call=1", [])
+            .unwrap();
+        let candidates = [("src/lib.rs".to_owned(), 7, start as usize..end as usize)];
+        for (kind, marked) in [("occurrence", 1), ("generatedUse", 0)] {
+            db.execute(
+                "UPDATE semantic_raw_proofs SET record_kind=?1 WHERE (capture_id,proof_id) IN
+                    (SELECT p.capture_id,p.derived_from_provenance_id
+                     FROM semantic_producer_references r JOIN semantic_provenance p
+                       ON p.payload_id=r.payload_id AND p.ordinal=r.provenance_ordinal)",
+                [kind],
+            )
+            .unwrap();
+            // An empty window: the row's body still says what the producer recorded.
+            let relation = fixture.relation(
+                fixture.pin,
+                GraphDirection::Callers,
+                &[&fixture.target],
+                &McpReferenceScope {
+                    window: ReferenceWindow {
+                        offset: 0,
+                        limit: 0,
+                    },
+                    candidates: &candidates,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(relation.call_totals, [1], "{kind}");
+            assert_eq!(relation.candidate_calls.len(), marked, "{kind}");
         }
     }
 

@@ -65,6 +65,8 @@ pub(crate) use staged::cursor_sql as staged_cursor_sql;
 pub use staged::join_staged;
 #[cfg(feature = "test-support")]
 pub(crate) use staged::target_callable_sql as staged_target_callable_sql;
+#[cfg(feature = "test-support")]
+pub use work::take_gap_ranges_read_for_tests;
 #[cfg(test)]
 use work::{COMPLEXITY_WORK, ComplexityWork};
 #[cfg(feature = "test-support")]

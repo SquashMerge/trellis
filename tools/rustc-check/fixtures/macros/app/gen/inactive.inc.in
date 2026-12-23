@@ -1,0 +1,1 @@
+#[cfg(feature = "extra")] pub fn inc_inactive() -> i32 { t_inc_inactive(1) }

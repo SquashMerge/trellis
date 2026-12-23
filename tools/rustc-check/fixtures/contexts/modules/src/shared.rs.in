@@ -1,0 +1,8 @@
+macro_rules! keep {
+    ($e:expr) => {
+        $e
+    };
+}
+pub fn same() -> i32 {
+    keep!(super::selected())
+}

@@ -1,0 +1,42 @@
+//! A name that is a function in one place and something else in another.
+pub fn target() -> i32 {
+    1
+}
+pub fn direct() -> i32 {
+    target()
+}
+pub fn closure() -> i32 {
+    let target = || 2;
+    target()
+}
+pub fn nested() -> i32 {
+    fn target() -> i32 {
+        3
+    }
+    target()
+}
+pub fn parameter(target: fn() -> i32) -> i32 {
+    target()
+}
+pub fn variable() -> i32 {
+    let target: fn() -> i32 = target;
+    target()
+}
+pub use target as renamed;
+pub fn by_other_name() -> i32 {
+    renamed()
+}
+pub mod elsewhere {
+    pub fn target() -> i32 {
+        4
+    }
+    pub fn local() -> i32 {
+        target()
+    }
+}
+
+#[test]
+fn runs() {
+    assert_eq!((direct(), closure(), nested(), parameter(target), variable()), (1, 2, 3, 1, 1));
+    assert_eq!((by_other_name(), elsewhere::local()), (1, 4));
+}

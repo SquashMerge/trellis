@@ -607,6 +607,8 @@ impl RangeIndex {
         let prefix = self.ranges.partition_point(|range| {
             #[cfg(test)]
             complexity_work(|work| work.native_gap_query_records += 1);
+            #[cfg(feature = "test-support")]
+            super::work::note_gap_range_read();
             before(range)
         });
         prefix.checked_sub(1)
@@ -633,6 +635,8 @@ impl RangeIndex {
         let at = self.max_end.partition_point(|end| {
             #[cfg(test)]
             complexity_work(|work| work.native_gap_query_records += 1);
+            #[cfg(feature = "test-support")]
+            super::work::note_gap_range_read();
             *end < span.end
         });
         let (start, end) = self.ranges[at];
@@ -824,7 +828,11 @@ pub(crate) fn compose_join(
         support
             .gaps
             .iter()
-            .find(|g| g.range.start <= range.start && range.end <= g.range.end)
+            .find(|g| {
+                #[cfg(feature = "test-support")]
+                super::work::note_gap_range_read();
+                g.range.start <= range.start && range.end <= g.range.end
+            })
             .map(|g| g.diagnostic.as_str())
     };
     let (status, diagnostic) = if ids.len() == 1 {

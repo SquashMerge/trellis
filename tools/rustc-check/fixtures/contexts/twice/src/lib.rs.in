@@ -1,0 +1,5 @@
+//! `shared.rs` is a module of the library and of the binary.
+pub mod shared;
+pub fn selected() -> i32 {
+    17
+}
