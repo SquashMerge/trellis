@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tree_sitter::{Node, Tree};
-use work::{Work, owner_step};
+use work::{SITES, Work, owner_step, site_limit};
 
 pub(crate) mod callers;
 mod canonical;
@@ -41,7 +41,8 @@ pub(crate) use incremental::{
 };
 #[cfg(feature = "test-support")]
 pub use work::{
-    ReferenceWorkLimitForTests, ReferenceWorkLimitGuardForTests, set_reference_work_limit_for_tests,
+    ReferenceWorkLimitForTests, ReferenceWorkLimitGuardForTests, SiteLimitGuardForTests,
+    set_reference_work_limit_for_tests, set_site_limit_for_tests,
 };
 pub(crate) mod parallel_check;
 mod python;
@@ -55,7 +56,6 @@ pub(crate) const FOLLOW: usize = 4;
 
 const SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const TOTAL_BYTES: usize = 256 * 1024 * 1024;
-const SITES: usize = 250_000;
 
 pub use crate::architecture_inputs::{
     DocumentInput, DocumentSemantic, SemanticAnchor, SemanticMetadata, SemanticOutcome,
@@ -977,50 +977,6 @@ pub fn project_with_workers(
         check,
     )
     .map(|(projection, _)| projection)
-}
-
-#[cfg(feature = "test-support")]
-thread_local! {
-    static TEST_SITE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(SITES) };
-}
-
-/// Restore the applying thread's previous site budget, including on unwinding.
-#[cfg(feature = "test-support")]
-#[must_use]
-pub struct SiteLimitGuardForTests {
-    previous: usize,
-    thread: std::marker::PhantomData<std::rc::Rc<()>>,
-}
-
-#[cfg(feature = "test-support")]
-impl SiteLimitGuardForTests {
-    pub fn set(&mut self, limit: usize) {
-        TEST_SITE_LIMIT.set(limit);
-    }
-}
-
-#[cfg(feature = "test-support")]
-impl Drop for SiteLimitGuardForTests {
-    fn drop(&mut self) {
-        TEST_SITE_LIMIT.set(self.previous);
-    }
-}
-
-/// Lower this thread's site budget until the guard drops. To cross a build-worker
-/// boundary, capture and apply [`ReferenceWorkLimitForTests`], which carries both budgets.
-#[cfg(feature = "test-support")]
-pub fn set_site_limit_for_tests(limit: usize) -> SiteLimitGuardForTests {
-    SiteLimitGuardForTests {
-        previous: TEST_SITE_LIMIT.replace(limit),
-        thread: std::marker::PhantomData,
-    }
-}
-
-pub(crate) fn site_limit() -> usize {
-    #[cfg(feature = "test-support")]
-    return TEST_SITE_LIMIT.get();
-    #[cfg(not(feature = "test-support"))]
-    SITES
 }
 
 /// The most sites a reference read may sample per edge.

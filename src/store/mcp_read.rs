@@ -3,7 +3,7 @@ use super::*;
 
 use crate::{
     batch_descriptor::GenerationOrigin,
-    graph_query::GraphDirection,
+    call_selection::GraphDirection,
     native_records::{Declaration, DocumentKey},
     semantic_records as sem,
 };
@@ -389,7 +389,7 @@ impl EvidenceResponse {
         self.read_producer_references(&selected, &producers, None, paths, check, |_, _, row| {
             if keep(&row.fact.document, &row.fact.target_document) {
                 ensure!(
-                    references.len() < crate::references::site_limit(),
+                    references.len() < crate::references::work::site_limit(),
                     "bounded_work: reference site count"
                 );
                 references.push(row);
@@ -449,7 +449,7 @@ impl EvidenceResponse {
             return Ok(());
         }
         let (filter, subject_rows) = self.reference_subjects(direction, subjects, check)?;
-        let limit = crate::references::site_limit();
+        let limit = crate::references::work::site_limit();
         let matched: i64 = self
             .db
             .prepare_cached(&reference_bound_sql(filter))?

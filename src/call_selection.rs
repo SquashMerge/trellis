@@ -17,6 +17,14 @@ use std::{
     sync::Arc,
 };
 
+/// Which way a call graph or a reference read goes from its subject.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GraphDirection {
+    #[default]
+    Callees,
+    Callers,
+}
+
 /// Corrupt or contradictory snapshot data. The store reader maps it to its own integrity error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphIntegrity(pub String);
