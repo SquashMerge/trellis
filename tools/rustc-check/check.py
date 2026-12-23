@@ -31,6 +31,10 @@ UNSTABLE = "app"
 DRIVER = "trellis-rust-analyzer-driver"
 PRODUCER = "rust-analyzer"
 PAGE = 2
+# What `autoRun` says while a run is on its way. The daemon looks again every 60 seconds at least, so any other state
+# that holds for longer than that is its last word.
+COMING = {"scheduled", "deferred", "running"}
+SETTLED = 90
 
 
 def run(argv, env, cwd, log, timeout=2400):
@@ -220,12 +224,14 @@ CAUSES = BLOCKING | {"literal", "unverifiedInclude", "included", "macroText"}
 class Asker:
     """Reads both forms of an answer, every page at one pin, and checks each page's own numbers.
 
-    `producer` is the run the answers must come from: its `producerId` and `revisionId`.
+    `producer` is the run the answers must come from: its `producerId` and `revisionId`. The run by hand has the
+    same two, so `by_hand` is what tells them apart: the hashes of the artifacts it imported.
     `expansions` are the compiler's own.
     """
 
-    def __init__(self, mcp, explorer, basis, sources, producer, expansions):
+    def __init__(self, mcp, explorer, basis, sources, producer, by_hand, expansions):
         self.mcp, self.explorer, self.basis, self.sources, self.producer, self.expansions = mcp, explorer, basis, sources, producer, expansions
+        self.by_hand, self.artifact = by_hand, None
         self.asked, self.containers = {}, None
 
     def pinned(self, answer, documents):
@@ -245,8 +251,18 @@ class Asker:
             here = {k: basis[k] for k in self.producer}
             if here != self.producer:
                 raise Broken(f"evidence from {here}, not from the checked run's {self.producer}")
+            self.imported(basis)
         if data["semanticDocuments"]:
             raise Broken(f"evidence from an older basis: {data['semanticDocuments']}")
+
+    def imported(self, basis):
+        """The evidence is of the one artifact that the driver's run imported, and not of one from the run by hand."""
+        artifact = basis["artifactHash"]
+        if artifact in self.by_hand:
+            raise Broken(f"evidence from the batch of the run by hand, artifact {artifact}, not from the driver's")
+        self.artifact = self.artifact or artifact
+        if artifact != self.artifact:
+            raise Broken(f"evidence from two artifacts, {self.artifact} and {artifact}")
 
     def declaration(self, case):
         """The function a case asks about: its ID, and where its name is declared, as the sources say."""
@@ -388,6 +404,7 @@ class Asker:
                 raise Broken(f"{said}: without its evidence: {row}")
             self.own(proofs[0], path)
             self.own({**proofs[0], **proofs[0]["basis"]}, path)
+            self.imported(proofs[0]["basis"])
             self.agree(said, proofs[0], {"document": row["document"], "evidenceKind": "semanticReference"})
             self.agree(said, row, {
                 "evidenceTier": "producer", "use": "call", "freshness": "fresh", "projection": None, "origin": "trellisRun",
@@ -439,6 +456,7 @@ class Asker:
             self.own(proofs[0], item["document"]["path"])
             self.agree(f"a reference {item['range']}", proofs[0], {"document": item["document"], "evidenceKind": "semanticReference"})
             self.own({**proofs[0], **proofs[0]["basis"]}, item["document"]["path"])
+            self.imported(proofs[0]["basis"])
             key = json.dumps([item["document"], item["range"], item["provenanceId"]], sort_keys=True)
             if key in references:
                 raise Broken(f"one reference twice: {item}")
@@ -603,7 +621,7 @@ loadGate = false
 
 
 def index(tools, env, workspace, work):
-    """Index the workspace and import what the driver emits for it."""
+    """Index the workspace and import what the driver emits for it: that run, and the artifacts of the one by hand."""
     log, trellis = work / "trellis.log", tools["trellis"]
     producer = ["--workspace", workspace, "--producer", "rust-analyzer", "--trust", "trusted"]
     run([trellis, "index", "--workspace", workspace], env, workspace, log)
@@ -611,23 +629,38 @@ def index(tools, env, workspace, work):
     # A run by hand approves the producer and uses rust-analyzer's own command. The daemon follows its
     # import with one run of the driver on the same sources (#1834), so nothing is edited: an edit would
     # supersede that run.
-    run([trellis, "producer", "run", *producer, "--plan-sha256", plan["planSha256"]], env, workspace, log)
-    deadline = time.monotonic() + 600
-    while time.monotonic() < deadline:
+    manual = json.loads(run([trellis, "producer", "run", *producer, "--plan-sha256", plan["planSha256"]], env, workspace, log))
+    by_hand = {artifact["artifactHash"] for artifact in manual["import"]["report"]["artifacts"]}
+    if not by_hand:
+        raise Broken("the run by hand names no artifact, so its batch can't be told from the driver's")
+    started = since = time.monotonic()
+    state = None
+    while time.monotonic() - started < 600:
         time.sleep(2)
         if latest := resident_run(tools, env, workspace, work):
-            return latest
-    raise Broken("the driver's run never came")
+            return latest, by_hand
+        automatic = status(tools, env, workspace, work)[1]["autoRun"]
+        if state != (state := (automatic["state"], automatic["reason"])):
+            since = time.monotonic()
+        if state[0] not in COMING and time.monotonic() - since > SETTLED:
+            break
+    raise Broken(f"the driver's run never came: automatic runs are {state[0]}, reason: {state[1]}")
+
+
+def status(tools, env, workspace, work):
+    """What `producer status` says of the whole checkout, and of rust-analyzer."""
+    now = json.loads(run([tools["trellis"], "producer", "status", "--workspace", workspace], env, workspace, work / "trellis.log", 60))
+    return now, next(p for p in now["producers"] if p["name"] == PRODUCER)
 
 
 def resident_run(tools, env, workspace, work):
     """The driver's last run, once it is imported for the sources Trellis has now; None before that."""
-    status = [tools["trellis"], "producer", "status", "--workspace", workspace]
-    now = json.loads(run(status, env, workspace, work / "trellis.log", 60))
-    last = next(p["lastRun"] for p in now["producers"] if p["name"] == "rust-analyzer")
+    now, producer = status(tools, env, workspace, work)
+    last = producer["lastRun"]
     if last["origin"] == "manual" or last["finishedAt"] is None:
         return None
-    record = json.loads(run([*status, "--run", last["runId"]], env, workspace, work / "trellis.log", 60))["run"]
+    record = json.loads(run([tools["trellis"], "producer", "status", "--workspace", workspace, "--run", last["runId"]], env, workspace,
+                            work / "trellis.log", 60))["run"]
     if record["outcome"] != "imported" or not re.match(r"resident: (full|delta)", record["resident"] or ""):
         raise Broken(f"the driver's run: {json.dumps(record, indent=1)}")
     if record["sourceRevision"] != now["head"]["sourceRevision"]:
@@ -687,14 +720,14 @@ def check(fixture, tools, work):
     env = {**tools["env"], "HOME": str(home), "TRELLIS_TEST_RA_DRIVER": str(tools["driver"])}
     found, statuses, proved, places = collections.Counter(), collections.Counter(), 0, 0
     try:
-        latest = index(tools, env, workspace, work)
+        latest, by_hand = index(tools, env, workspace, work)
         indexed = time.monotonic()
         session = lambda which: Mcp([tools["trellis"], "mcp", "--tools", which, "--workspace", str(workspace)], env, workspace,
                                     work / "mcp.log")
         with session("all") as mcp, session("explore") as explorer:
             basis = mcp.call("trellis_workspace_describe")["evidenceBasis"]
             asker = Asker(mcp, explorer, basis, sources, {"producerId": PRODUCER, "revisionId": latest["sourceRevision"]},
-                          compare.expansions([*by_build.values(), *repaired.values()], name))
+                          by_hand, compare.expansions([*by_build.values(), *repaired.values()], name))
             for case in cases["case"]:
                 symbol, asked = asker.declaration(case)
                 want = compare.truth(case, asked, by_build, sources, name, repaired)
@@ -709,6 +742,8 @@ def check(fixture, tools, work):
                 for finding, n in judged.items():
                     found[f"{case['name']}: {finding}"] += n
             after = mcp.call("trellis_workspace_describe")["evidenceBasis"]
+        if asker.artifact is None:
+            raise Broken("no answer has evidence, so none shows which run it comes from")
         unchanged({"index": basis, "producer run": latest, "sources": sources},
                   {"index": after, "producer run": resident_run(tools, env, workspace, work),
                    "sources": read_sources(ledgers, workspace, name)})

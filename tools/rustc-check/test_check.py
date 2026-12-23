@@ -10,7 +10,9 @@ import re
 import sys
 import tempfile
 import time
+import types
 import unittest
+import unittest.mock
 
 import check
 import compare
@@ -22,7 +24,8 @@ BASIS = {"indexGeneration": "g", "indexRevision": 1}
 PRODUCER = {"producerId": "ra", "revisionId": "r"}
 KEY = {"language": "rust", "path": "a.rs", "sourceSetId": "o"}
 DOCUMENT = {"document": KEY, "contentHash": hashlib.sha256(TEXT).hexdigest()}
-BASE = {"ref": 0, **PRODUCER}
+IMPORTED = {**PRODUCER, "artifactHash": "the driver's"}
+BASE = {"ref": 0, **IMPORTED}
 
 
 def proof(name, ref):
@@ -107,7 +110,7 @@ class Fake:
         # A page holds the evidence of its own rows, and none when it has no such row.
         shared = {"documents": [DOCUMENT], "semanticBases": [BASE] if bound else [], "semanticDocuments": [],
                   "provenance": [proof(f"of {call}", 0) for call in bound]}
-        cited = [{**proof("p", None), "basis": PRODUCER}] if items or made else []
+        cited = [{**proof("p", None), "basis": IMPORTED}] if items or made else []
         if tool == "trellis_explore":
             answer = {"basis": BASIS, "catchingUp": False, "data": {"sections": [{
                 "rows": [{"type": t, "row": r} for t, r in page],
@@ -123,9 +126,9 @@ class Fake:
         return answer
 
 
-def asker(change=lambda offset, answer: None, made=()):
+def asker(change=lambda offset, answer: None, made=(), by_hand=("by hand",)):
     fake = Fake(change, made)
-    reader = check.Asker(fake, fake, BASIS, {"a.rs": TEXT}, PRODUCER, expanded(TEXT))
+    reader = check.Asker(fake, fake, BASIS, {"a.rs": TEXT}, PRODUCER, set(by_hand), expanded(TEXT))
     reader.asked["s"] = "a.rs"
     return reader
 
@@ -177,6 +180,9 @@ WRONG = {
         ("a file that isn't there", lambda o, a: a["data"]["documents"][0].update(document={"path": "b.rs"}), "doesn't have"),
         ("another run", lambda o, a: a["data"]["semanticBases"][0].update(revisionId="old"), "checked run"),
         ("another producer", lambda o, a: a["data"]["semanticBases"][0].update(producerId="x"), "checked run"),
+        ("the batch of the run by hand", lambda o, a: a["data"]["semanticBases"][0].update(artifactHash="by hand"), "run by hand"),
+        ("a reference from that batch", on(4, lambda d: d["references"]["provenance"][0]["basis"].update(artifactHash="by hand")), "run by hand"),
+        ("two batches", on(4, lambda d: d["references"]["provenance"][0]["basis"].update(artifactHash="x")), "two artifacts"),
         ("evidence carried over", lambda o, a: a["data"]["semanticDocuments"].append({"path": "a.rs"}), "older basis"),
         ("a range that isn't the callee's", on(0, lambda d: d["callers"][0]["calleeRange"].update(end=12)), "doesn't agree"),
     ],
@@ -277,7 +283,7 @@ WRONG["missing evidence"] = [
     ("a proof in another language", on(0, lambda d: d["provenance"][0].update(document={**KEY, "language": "c"})), "doesn't agree"),
     ("a proof in another source set", on(0, lambda d: d["provenance"][0].update(document={**KEY, "sourceSetId": "p"})), "doesn't agree"),
     ("a reference without its proof", on(2, lambda d: d["references"].update(provenance=[])), "without its evidence"),
-    ("a reference from an older run", on(4, lambda d: d["references"]["provenance"][0].update(basis={**PRODUCER, "revisionId": "old"})), "isn't the checked run's"),
+    ("a reference from an older run", on(4, lambda d: d["references"]["provenance"][0].update(basis={**IMPORTED, "revisionId": "old"})), "isn't the checked run's"),
     ("a reference to another function", on(4, lambda d: d["references"]["items"][0].update(targetSyntaxId="t")), "another function"),
 ]
 
@@ -308,6 +314,28 @@ def made(change):
             if row.get("use") == "call":
                 change(row)
     return both
+
+
+class Batches(unittest.TestCase):
+    """The run by hand has the driver's producer and revision, so only the artifact tells their batches apart."""
+
+    def test_answers_that_stay_on_the_batch_of_the_run_by_hand(self):
+        for method in ("standalone", "explore"):
+            for made in ((), [MADE]):
+                with self.subTest(method, made=len(made)), self.assertRaisesRegex(Broken, "run by hand"):
+                    getattr(asker(made=made, by_hand=[IMPORTED["artifactHash"]]), method)("s")
+        # A page with only references, or only a producer call, has its evidence elsewhere.
+        reader = asker(by_hand=[IMPORTED["artifactHash"]])
+        for read in (lambda: reader.references("s", REFERENCES, [{**proof("p", None), "basis": IMPORTED}], {}),
+                     lambda: reader.produced_calls("s", [MADE], [{**proof("p", None), "basis": IMPORTED}], {})):
+            with self.assertRaisesRegex(Broken, "run by hand"):
+                read()
+
+    def test_the_artifact_is_known_once_an_answer_has_evidence(self):
+        reader = asker()
+        self.assertIsNone(reader.artifact)
+        reader.standalone("s")
+        self.assertEqual(reader.artifact, IMPORTED["artifactHash"])
 
 
 class ProducerCalls(unittest.TestCase):
@@ -411,7 +439,7 @@ class ProducerCalls(unittest.TestCase):
                 row["expansion"]["trigger"]["range"] = trigger
                 reader = asker()
                 reader.sources, reader.expansions = {"a.rs": text}, expanded(text)
-                own = {**proof("p", None), "basis": PRODUCER, "contentHash": hashlib.sha256(text).hexdigest()}
+                own = {**proof("p", None), "basis": IMPORTED, "contentHash": hashlib.sha256(text).hexdigest()}
                 with self.subTest(kind=kind, trigger=trigger), self.assertRaisesRegex(Broken, "not where the compiler expanded"):
                     reader.produced_calls("s", [row], [own], {})
 
@@ -717,18 +745,34 @@ class Runs(unittest.TestCase):
             with self.assertRaisesRegex(Broken, "the driver's run"):
                 self.run_with(record=wrong)
 
+    def index(self, polls, automatic=(), artifacts=("h",)):
+        """`check.index` on a clock of its own: what it returns, what it ran and how long it took."""
+        ran, now, automatic = [], [0], list(automatic)
+        reply = {"planSha256": "p", "import": {"report": {"artifacts": [{"artifactHash": a} for a in artifacts]}}}
+        fakes = {"run": lambda argv, *_: ran.append(argv[1:3]) or check.json.dumps(reply), "resident_run": lambda *_: polls.pop(0) if polls else None,
+                 "status": lambda *_: ({}, {"autoRun": dict(zip(("state", "reason"), automatic.pop(0) if len(automatic) > 1 else automatic[0]))}),
+                 "time": types.SimpleNamespace(monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))}
+        with unittest.mock.patch.multiple(check, **fakes):
+            try:
+                # The workspace doesn't exist, so a read or an edit of a source would fail.
+                return check.index({"trellis": "t"}, {}, Path("absent"), Path("w")), ran, now[0]
+            except Broken as problem:
+                return str(problem), ran, now[0]
+
     def test_one_run_by_hand_and_then_the_drivers(self):
-        ran, polls, latest = [], [None, None, {"runId": "7"}], {"runId": "7"}
-        real = check.run, check.resident_run, check.time.sleep
-        check.run = lambda argv, *_: ran.append(argv[1:3]) or '{"planSha256": "p"}'
-        check.resident_run, check.time.sleep = lambda *_: polls.pop(0), lambda _: None
-        try:
-            # The workspace doesn't exist, so a read or an edit of a source would fail.
-            self.assertEqual(check.index({"trellis": "t"}, {}, Path("absent"), Path("w")), latest)
-        finally:
-            check.run, check.resident_run, check.time.sleep = real
+        latest = {"runId": "7"}
+        found, ran, _ = self.index([None, None, latest], [("idle", None), ("running", None)])
+        self.assertEqual(found, (latest, {"h"}))
         self.assertEqual(ran, [["index", "--workspace"], ["producer", "plan"], ["producer", "run"]])
-        self.assertEqual(polls, [])
+        self.assertIn("names no artifact", self.index([latest], artifacts=())[0])
+
+    def test_a_run_that_never_comes(self):
+        for last, least, most in (("idle", None), 90, 100), (("needsApproval", "no approval record"), 90, 100), (("deferred", "on battery"), 600, 610):
+            problem, _, took = self.index([], [last])
+            self.assertIn(f"automatic runs are {last[0]}, reason: {last[1]}", problem)
+            self.assertTrue(least <= took <= most, took)
+        # A state counts from when it began.
+        self.assertGreater(self.index([], [("scheduled", None)] * 50 + [("failed", "why")])[2], 180)
 
 
 class Workspaces(unittest.TestCase):
