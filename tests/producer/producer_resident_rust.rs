@@ -985,19 +985,26 @@ fn a_manual_import_waits_for_a_driver() {
 
 /// A manual run that used other settings than an automatic run would, such as
 /// `--cargo-features`, is not replaced without an edit. The stub takes no settings, so its
-/// record is given another settings digest.
+/// record is given another settings digest. Nor is one whose trust profile the approval does
+/// not hold: a crash after its import left an older approval.
 #[test]
-fn a_manual_import_with_other_settings_is_kept_until_an_edit() {
+fn a_manual_import_an_automatic_run_would_not_repeat_is_kept_until_an_edit() {
+    kept_until_an_edit("settingsSha256", &"b".repeat(64));
+    kept_until_an_edit("trustProfile", "trusted");
+}
+
+fn kept_until_an_edit(field: &str, value: &str) {
     let world = world(&[], &[]);
     approve(&world, &[]);
     world.emitting_variant(1);
     let run = records(&world).remove(0);
+    assert_ne!(run[field], value);
     let path = world
         .runs_dir()
         .join(run["runId"].as_str().unwrap())
         .join("run.json");
     let mut record = run.clone();
-    record["settingsSha256"] = json!("b".repeat(64));
+    record[field] = json!(value);
     fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
     opt_in(&world);
     // The first pass that reads the opt-in reads the head too, so `idle` is its decision.

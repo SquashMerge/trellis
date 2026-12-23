@@ -98,7 +98,14 @@ fn planned_with_paths(
     };
     let mut rules = profiles::rules(&row);
     let workspace = tempfile::tempdir().unwrap();
-    let settings = plan::settings_for(row, &mut rules, &basis, workspace.path(), overrides)?;
+    let settings = plan::settings_for(
+        row,
+        &mut rules,
+        &basis.inputs,
+        &basis.requested_paths,
+        workspace.path(),
+        overrides,
+    )?;
     let pin = row.target.pin().unwrap();
     let exe = |path: &str| Exe {
         path: PathBuf::from(path),

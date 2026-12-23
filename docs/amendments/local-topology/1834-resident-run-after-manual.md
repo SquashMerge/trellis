@@ -21,6 +21,9 @@ due at the head when all of these hold:
 - P's resident driver is present and qualified when the decision is made, by the check the run
   itself makes ([#1419](1419-rust-analyzer-resident.md)). Without one, a run would add nothing.
   A driver installed later is found at the next evaluation, within the 60 s backstop.
+- P's approval has the trust profile that manual run used. The approval is written after the
+  import publishes, so a crash in between leaves an older one, whose trust must not apply to
+  a run that replaces this import.
 - P's selected raw batch at the head is a full batch written by a manual `producer run`: the
   run its descriptor names has `origin: manual` in its run record.
 - That run used the settings an automatic run would use at the head: the record's
@@ -30,6 +33,14 @@ due at the head when all of these hold:
 
 A run record that is missing or can't be read, or settings that can't be derived, never make P
 due. A pickup or an external import never does.
+
+These are evaluated only for a P whose approval is valid, that no other reason makes due, and
+that has no failed automatic run at the head.
+
+**No start on an unread head.** The owner starts nothing, for this reason or D4's, while a read
+of the head that it needs has failed. After an automatic run's import, it so never decides on
+the head from before it. It tries the read again at the next signal or after 1 s, a wait that
+doubles up to the 60 s backstop.
 
 **What does not change.** The approval, the quiet period, `minIntervalSecs`, the gates, the
 strict basis, supersession and preemption apply as to any automatic run. A manual run still
@@ -46,8 +57,8 @@ from the published head and the run records, so a restart decides the same.
 `producer status` and is not started again at that head, before or after a restart. When P is
 due for this reason only, its selected import is current, so the failure is not a re-import
 reason: P's languages do not read `needsReimport` for it. The same holds after a manual run
-that repairs a failed automatic run at the same head: the label goes, and `producer status`
-keeps showing the failure until the head changes. While the run is `scheduled` or `running`,
-P's languages read `catchingUp`, as for any automatic run.
+that repairs a failed automatic run at the same head, with whatever settings: the label goes,
+and `producer status` keeps showing the failure until the head changes. While the run is
+`scheduled` or `running`, P's languages read `catchingUp`, as for any automatic run.
 
 The MCP schemas, the database schema and the run record keep their form.

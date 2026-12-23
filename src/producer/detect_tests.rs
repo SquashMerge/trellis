@@ -1,6 +1,7 @@
 use super::detect::{
-    Declared, Environment, Exe, SitePackages, Unavailable, UnavailableKind, release_major, resolve,
-    resolve_base, resolve_build_tool, resolve_rust_on, rustup_toolchain, select_jdk, site_packages,
+    Declared, DriverCheck, Environment, Exe, SitePackages, Unavailable, UnavailableKind,
+    file_sha256, release_major, resolve, resolve_base, resolve_build_tool, resolve_rust_on,
+    rustup_toolchain, select_jdk, site_packages,
 };
 use super::profiles::{Stub, Target};
 use super::{ProducerName, TrustProfile};
@@ -670,4 +671,32 @@ fn the_scip_typescript_package_root_skips_the_dist_manifest() {
         super::detect::scip_typescript_package(&root.join("dist/src/main.js")),
         Some(root)
     );
+}
+
+/// #1834: the driver is hashed again only once its file changed, in place or by a rename.
+#[test]
+fn a_driver_check_hashes_an_unchanged_file_once() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("driver");
+    let check = DriverCheck::default();
+    let hashed = std::cell::Cell::new(0);
+    let ask = || {
+        check.sha256(&path, |path| {
+            hashed.set(hashed.get() + 1);
+            file_sha256(path)
+        })
+    };
+    assert_eq!(ask(), None);
+    fs::write(&path, "one").unwrap();
+    let one = ask();
+    assert!(one.is_some());
+    assert_eq!(ask(), one);
+    assert_eq!(hashed.get(), 1);
+    let staged = folder.path().join("staged");
+    fs::write(&staged, "two").unwrap();
+    fs::rename(&staged, &path).unwrap();
+    assert!(ask().is_some_and(|two| Some(two) != one));
+    assert_eq!(hashed.get(), 2);
+    fs::remove_file(&path).unwrap();
+    assert_eq!(ask(), None);
 }

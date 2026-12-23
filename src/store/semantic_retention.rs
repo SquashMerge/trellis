@@ -108,27 +108,8 @@ pub struct AutoRunHead {
     /// The producers whose selection names a delta, with what decides whether a full
     /// reconciliation run is due (#1416 delta runs).
     pub deltas: BTreeMap<String, DeltaReconcile>,
-    /// The producers whose selection is the full batch of a `producer run`, with that run.
-    pub full_runs: BTreeMap<String, SelectedRun>,
-}
-
-/// The `producer run` that wrote a producer's selected full batch (#1834).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SelectedRun {
-    pub run_id: String,
-    /// The query leaves this `No`; the daemon decides it from the run's record.
-    pub follow_up: FollowUp,
-}
-
-/// Whether a producer's selected full batch is due one resident automatic run (#1834).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FollowUp {
-    /// A resident run would add nothing, or would replace settings an operator chose.
-    #[default]
-    No,
-    /// A resident run would add evidence, but there is no qualified driver to run it.
-    NeedsDriver,
-    Due,
+    /// The producers whose selection is the full batch of a `producer run`, with that run's ID.
+    pub full_runs: BTreeMap<String, String>,
 }
 
 /// A selected delta's base, for periodic full reconciliation (#1416 delta runs): a full run is
@@ -262,13 +243,7 @@ impl Store {
                     .query_row(params![key, producer], |row| row.get(0))
                     .optional()?;
                 if let Some(run_id) = full.and_then(|descriptor| trellis_run(&descriptor)) {
-                    full_runs.insert(
-                        (*producer).to_string(),
-                        SelectedRun {
-                            run_id,
-                            follow_up: FollowUp::No,
-                        },
-                    );
+                    full_runs.insert((*producer).to_string(), run_id);
                 }
                 let mut is_due = false;
                 for language in languages.iter() {

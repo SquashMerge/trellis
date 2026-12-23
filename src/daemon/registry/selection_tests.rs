@@ -621,6 +621,20 @@ mod auto_run_admission {
         fn seed(&self) -> BTreeMap<String, auto::Seed> {
             BTreeMap::new()
         }
+
+        fn repeats_manual_run(
+            &self,
+            _producer: &str,
+            _run_id: &str,
+            _trust: crate::producer::TrustProfile,
+            _pin: crate::model::IndexPin,
+        ) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+
+        fn resident_driver(&self, _producer: &str) -> bool {
+            false
+        }
     }
 
     struct NoProbes;
