@@ -646,10 +646,14 @@ fn field_message(name: &str, field: &str) -> &'static str {
              {indexGeneration, indexRevision}"
         }
         (_, "limit") => "`limit` must be an integer from 1 to 50",
+        ("trellis_explore", "offset") => {
+            "`offset` must be a non-negative integer with exactly one aspect; above 0, \
+             \"metrics\" also needs `expectedBasis`"
+        }
         (_, "offset") => "`offset` must be a non-negative integer, such as page.nextOffset",
         ("trellis_explore", "target") => "`target` must be a nonempty literal indexed selector",
         ("trellis_explore", "kind") => {
-            "`kind` must be symbol, file, directory, endpoint, layer, app or rule"
+            "`kind` must be symbol, file, directory, endpoint, layer, app, rule or workspace"
         }
         ("trellis_explore", "instance") => {
             "`instance` must be a rule instance as a rules row's nextCall gives it: {target, \

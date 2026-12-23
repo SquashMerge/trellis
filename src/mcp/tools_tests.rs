@@ -1576,6 +1576,15 @@ fn explore_entry_stays_within_its_budget() {
     for field in ["schemaVersion", "catchingUp", "basis", "data", "error"] {
         assert!(output["properties"].get(field).is_some(), "{field}: {text}");
     }
+    // #1672: the full schema says where a field that a compact row leaves out is read.
+    let sections = "/outputSchema/oneOf/0/properties/data/properties/sections/description";
+    let described = full[0].pointer(sections).and_then(Value::as_str);
+    assert!(
+        described
+            .is_some_and(|text| text.contains("leave out a field equal to")
+                && text.contains("meta.defaults")),
+        "{described:?}"
+    );
     // #1698: the advertised `data` names its top-level keys with coarse types.
     let object = json!({"type":"object"});
     let objects = json!({"type":"array","items":object});
@@ -1608,6 +1617,18 @@ fn explore_metrics_1775_schema_and_validation() {
     ] {
         check(name, &bad, "invalid_request");
     }
+    let message = |args: Value| {
+        let rejection = super::check(name, Some(&args)).unwrap_err();
+        assert_eq!(rejection.code, "invalid_request");
+        rejection.message.unwrap().into_owned()
+    };
+    let kinds = message(json!({"schemaVersion":1,"target":".","kind":"Workspace"}));
+    for kind in crate::mcp::explore::KINDS {
+        assert!(kinds.contains(kind), "{kind}: {kinds}");
+    }
+    let unpinned =
+        message(json!({"schemaVersion":1,"target":".","aspects":["metrics"],"offset":20}));
+    assert!(unpinned.contains("`expectedBasis`"), "{unpinned}");
     let authored = crate::mcp::explore::entry();
     assert_eq!(
         authored["inputSchema"]["properties"]["metric"],
