@@ -738,7 +738,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         json!(-9007199254740991_i64),
     ];
     let describe_expected = json!({"schemaVersion":1,"requestId":7,"evidenceBasis":null,"data":{
-        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":80,"schemaVersion":1,
+        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":82,"schemaVersion":1,
         "searchIndex":{"backend":null,"unavailableReason":null},
         "apps":{"state":"unavailable","items":[],"noApp":null},
         "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":8}},
@@ -1623,8 +1623,9 @@ fn explore_metrics_1775_schema_and_validation() {
             uint
         );
     }
-    let startup = crate::mcp::schema_form::expanded(&json!({
-        "$defs":authored["outputSchema"]["$defs"],"$ref":"#/$defs/StartupProgress"}));
+    // #1783: each progress shape has one use, so it is written there.
+    let failure = &output["oneOf"][1]["properties"]["error"];
+    let startup = &failure["else"]["then"]["properties"]["progress"];
     assert_eq!(startup["type"], json!(["object", "null"]));
     assert_eq!(startup["properties"]["completed"], uint);
     assert_eq!(startup["properties"]["total"]["anyOf"][0], uint);
@@ -1632,6 +1633,67 @@ fn explore_metrics_1775_schema_and_validation() {
         authored["inputSchema"]["properties"]["limit"],
         json!({"type":"integer","minimum":1,"maximum":50,"description":"At most 50."})
     );
+}
+
+/// #1783: `depth` needs explicit `structure`, and an endpoint instance needs its basis and
+/// exactly a candidate's identity.
+#[test]
+fn explore_structure_and_endpoint_instance_validation() {
+    let name = crate::mcp::explore::NAME;
+    let with = |fields: Value| {
+        let mut args = json!({"schemaVersion":1,"target":"src"});
+        args.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        args
+    };
+    for depth in [1, 32] {
+        for aspects in [json!(["structure"]), json!(["declaration", "structure"])] {
+            assert_eq!(
+                validate(name, Some(&with(json!({"aspects":aspects,"depth":depth})))),
+                Ok(())
+            );
+        }
+    }
+    for bad in [
+        json!({"depth":1}),
+        json!({"depth":1,"aspects":["references"]}),
+        json!({"depth":0,"aspects":["structure"]}),
+        json!({"depth":33,"aspects":["structure"]}),
+        json!({"depth":"1","aspects":["structure"]}),
+        json!({"depth":null,"aspects":["structure"]}),
+    ] {
+        check(name, &with(bad), "invalid_request");
+    }
+    let basis = json!({"indexGeneration":"g","indexRevision":1});
+    let configured = json!({"ordinal":1,"configuration":{"path":".trellis/rules.toml",
+        "contentHash":"a","rulesVersion":"architecture-rules:v1"}});
+    for instance in [&configured, &json!({"ordinal":0,"configuration":null})] {
+        assert_eq!(
+            validate(
+                name,
+                Some(&with(
+                    json!({"kind":"endpoint","instance":instance,"expectedBasis":basis})
+                ))
+            ),
+            Ok(())
+        );
+    }
+    for bad in [
+        json!({"kind":"endpoint","instance":configured}),
+        json!({"kind":"endpoint","instance":{"ordinal":1},"expectedBasis":basis}),
+        json!({"kind":"endpoint","instance":{"configuration":null},"expectedBasis":basis}),
+        json!({"kind":"endpoint","instance":{"ordinal":-1,"configuration":null},
+            "expectedBasis":basis}),
+        json!({"kind":"endpoint","instance":{"ordinal":1,"configuration":{}},
+            "expectedBasis":basis}),
+        json!({"kind":"endpoint","instance":{"ordinal":1,"configuration":null,"x":1},
+            "expectedBasis":basis}),
+        json!({"kind":"file","instance":configured,"expectedBasis":basis}),
+        json!({"instance":configured,"expectedBasis":basis}),
+    ] {
+        check(name, &with(bad), "invalid_request");
+    }
 }
 
 /// #1684 (supervisor ruling 2026-12-15): the full schema's last `oneOf` branch is still the
@@ -1660,18 +1722,14 @@ fn explore_failure_branch_is_the_shared_failure() {
         let error = &mut ours["properties"]["error"];
         assert_eq!(
             error["then"]["properties"]["progress"],
-            json!({"$ref":"#/$defs/BuildingProgress"})
-        );
-        assert_eq!(
-            schema["$defs"]["BuildingProgress"],
             original_error["properties"]["progress"]
         );
         assert_eq!(error["then"]["properties"]["indexState"], false);
         // Every branch types `progress` or forbids it, so the property itself is open.
         assert_eq!(error["properties"]["progress"], json!({}));
         assert_eq!(
-            error["else"]["then"]["properties"]["progress"],
-            json!({"$ref":"#/$defs/StartupProgress"})
+            error["else"]["then"]["properties"]["progress"]["type"],
+            json!(["object", "null"])
         );
         assert_eq!(error["else"]["if"], json!({"required":["indexState"]}));
         assert_eq!(

@@ -3,6 +3,7 @@ pub(super) mod compact;
 mod lookup_failure;
 mod project;
 mod read;
+mod structure;
 
 use serde_json::{Value, json};
 
@@ -33,7 +34,7 @@ pub const DEPENDENCY_ROWS: usize = 100_000;
 /// Evidence entries an explained rule instance keeps without a `limit`, as
 /// `trellis_rules_explain`'s default (#1705).
 pub(super) const EXPLAIN_EVIDENCE: usize = 5;
-pub const ASPECTS: [&str; 8] = [
+pub const ASPECTS: [&str; 9] = [
     "declaration",
     "callers",
     "callees",
@@ -42,6 +43,7 @@ pub const ASPECTS: [&str; 8] = [
     "endpoints",
     "source",
     "metrics",
+    "structure",
 ];
 #[cfg(feature = "test-support")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,6 +156,7 @@ pub fn applicable(kind: &str, aspect: &str, handler: bool) -> bool {
         "references" => matches!(kind, "file" | "directory" | "layer" | "app"),
         "source" => matches!(kind, "symbol" | "file") || (kind == "endpoint" && handler),
         "metrics" => matches!(kind, "workspace" | "file" | "directory" | "layer" | "app"),
+        "structure" => matches!(kind, "workspace" | "directory" | "layer" | "app"),
         _ => false,
     }
 }
@@ -194,6 +197,8 @@ pub fn entry() -> Value {
             "detail":{"enum":DETAILS,"default":"compact"},
             "limit":{"type":"integer","minimum":1,"maximum":50,"description":"At most 50."},
             "metric":{"enum":["cognitive","cyclomatic","loc","parameters"],"default":"cognitive"},
+            // #1783: the server requires `structure` in explicit aspects.
+            "depth":{"type":"integer","minimum":1,"maximum":32},
             "offset":uint,"expectedBasis":basis,
             // #1705: a rules row's `nextCall` carries the instance; the server checks it.
             "instance":{"type":"object"}}),
@@ -308,18 +313,16 @@ pub fn entry() -> Value {
     error["properties"]["indexState"] = json!({"enum":["indexing","reconciling"]});
     // Each branch of the conditions below types `progress` or forbids it.
     error["properties"]["progress"] = json!({});
-    error["then"]["properties"]["progress"] = json!({"$ref":"#/$defs/BuildingProgress"});
+    error["then"]["properties"]["progress"] = building_progress;
     error["then"]["properties"]["indexState"] = json!(false);
     error["else"] = json!({
         "if":{"required":["indexState"]},
         "then":{"required":["progress"],"properties":{
             "code":{"const":"index_not_ready"},"retryable":{"const":true},
             "currentBasis":{"const":null},"currentContentHash":{"const":null},
-            "progress":{"$ref":"#/$defs/StartupProgress"},"retryAfterMs":false}},
+            "progress":startup_progress,"retryAfterMs":false}},
         "else":{"properties":{"progress":false,"retryAfterMs":false}}
     });
-    closure.insert("BuildingProgress".into(), building_progress);
-    closure.insert("StartupProgress".into(), startup_progress);
     closure.insert("Kind".into(), json!({"enum":KINDS}));
     closure.insert("CallMeta".into(), call_meta);
     json!({"name":NAME,

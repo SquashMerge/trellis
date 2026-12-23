@@ -609,8 +609,8 @@ async fn explore_call_page_continues_after_native_rows_without_call_truncation()
             json!({"offset":0,"nextOffset":1,"total":2})
         );
         assert_eq!(
-            first["meta"]["native"]["outgoing"]["completeness"]["truncated"],
-            false
+            first["meta"]["native"]["outgoing"]["completeness"]["truncated"], true,
+            "#1783: a page with a next offset is never the whole section"
         );
         assert_eq!(first["meta"]["referenceProvenance"], json!([]));
         arguments["offset"] = first["page"]["nextOffset"].clone();

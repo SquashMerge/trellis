@@ -51,6 +51,7 @@ In the 2026-12-10 hard benchmark (#1377), one lookup of the free function `path`
     changes #1584's rule that an empty calls page has four zero `bindingMatches` counters:
     an empty callers page, terminal or over budget, still counts the `pointsElsewhere`
     callers its virtual scan left out. Explore has no opt-in input.
+    *Proposed amendment [#1744: Explore leaves out only proven callers](1744-explore-parity.md#callers-and-callees).*
   - `trellis_call_graph` with `direction:"callers"` ([#1598](1598-call-graph-callers.md))
     does not share this path: it expands only `boundHere` callers, so it never listed a
     `pointsElsewhere` caller and is unchanged.

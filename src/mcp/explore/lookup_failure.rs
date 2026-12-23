@@ -20,7 +20,7 @@ pub(super) fn answer(
     if let Some(answer) = unsupported(id, literal, documents, configuration) {
         return Ok(answer);
     }
-    let candidates = lookup_candidates::candidates(
+    let mut candidates = lookup_candidates::candidates(
         literal,
         response,
         Some(Inventories {
@@ -29,6 +29,11 @@ pub(super) fn answer(
         }),
         check,
     )?;
+    // #1783: without a kind, a path the index does not hold may be a file about to be written.
+    if kind.is_none() && crate::rules::valid_rules_for_path(literal) {
+        candidates.truncate(lookup_candidates::SUGGESTIONS - 1);
+        candidates.push(json!({"kind":"file","target":literal}));
+    }
     let mut result = tools::failure(id, "not_found");
     let error = &mut result["error"];
     error["acceptedKinds"] = json!(KINDS);

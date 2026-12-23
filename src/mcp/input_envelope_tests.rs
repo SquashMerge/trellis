@@ -382,6 +382,7 @@ fn valid_calls(tool: &str) -> Vec<Value> {
                 json!({"target":".","kind":"workspace","aspects":["metrics"],
                 "metric":"parameters","offset":3}),
             ),
+            with(json!({"target":"src","kind":"directory","aspects":["structure"],"depth":2})),
         ],
         other => panic!("no valid calls for {other}"),
     }

@@ -15,8 +15,21 @@ pub struct RetainedRows<'a> {
     /// standalone page counts its own stream's.
     pub producer_calls: u64,
     /// #1700: a standalone page's place in its relation (`Paging::Standalone`); `None` is
-    /// the first page. A section computes its own.
+    /// the first page.
     pub paging: Option<Paging<'a>>,
+    /// #1783: a `local_closure` page's place in its section's stream; `None` is an unpinned
+    /// page of the native calls alone.
+    pub section: Option<completeness::SectionPage>,
+}
+
+impl RetainedRows<'_> {
+    fn page(&self, calls: usize) -> completeness::SectionPage {
+        self.section.unwrap_or(completeness::SectionPage {
+            offset: self.range.start,
+            next: (self.range.end < calls).then_some(self.range.end),
+            pinned: false,
+        })
+    }
 }
 
 /// Uncapped DTO rows, their evidence tables and labels. No transport fitting occurs here.
@@ -197,7 +210,7 @@ pub fn outgoing_rows(
             before: None,
             end: None,
         };
-        let next = (selection.range.end < facts.calls.len()).then_some(selection.range.end);
+        let page = selection.page(facts.calls.len());
         let whole = outgoing_sites(whole_semantic, 0..facts.calls.len());
         project_outgoing(
             &retained,
@@ -207,7 +220,7 @@ pub fn outgoing_rows(
             count,
             shown,
             Paging::Section(completeness::Section {
-                next,
+                page,
                 whole,
                 producer_calls: selection.producer_calls,
             }),
@@ -280,7 +293,7 @@ pub fn incoming_rows(
             before: None,
             end: None,
         };
-        let next = (selection.range.end < facts.calls.len()).then_some(selection.range.end);
+        let page = selection.page(facts.calls.len());
         let whole = incoming_sites(facts, whole_semantic, 0..facts.calls.len());
         project_incoming(
             &retained,
@@ -289,7 +302,7 @@ pub fn incoming_rows(
             selection.compact,
             count,
             Paging::Section(completeness::Section {
-                next,
+                page,
                 whole,
                 producer_calls: selection.producer_calls,
             }),

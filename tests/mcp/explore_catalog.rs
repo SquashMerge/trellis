@@ -589,7 +589,7 @@ async fn explore_catalog_answers_and_failures_validate_against_both_schemas() {
         ),
         // #1705: a rule name under another kind, the rules file, and a rule-name miss.
         (
-            json!({"schemaVersion":1,"target":"$layers","kind":"file"}),
+            json!({"schemaVersion":1,"target":"$layers","kind":"layer"}),
             Some("unsupported_target"),
         ),
         (

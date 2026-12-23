@@ -46,6 +46,7 @@ pub(super) enum Rows {
         apps: Vec<Value>,
     },
     References(Vec<Value>),
+    Structure(super::structure::Structure),
     Source(Option<crate::store::mcp_read::McpSourceLines>),
     Declarations {
         rows: Vec<Value>,
@@ -159,6 +160,7 @@ impl Rows {
                 rows.len()
             }
             Self::Check { rows, .. } => rows.len(),
+            Self::Structure(structure) => structure.len(),
             Self::Source(source) => source.as_ref().map_or(0, |source| source.total_lines()),
             Self::Incoming {
                 facts, references, ..
@@ -178,6 +180,8 @@ pub(super) struct Section {
     pub offset: usize,
     pub limit: usize,
     pub architecture: bool,
+    /// Whether the call named an `expectedBasis` (#1700).
+    pub pinned: bool,
 }
 
 pub(super) fn structural_labels(semantic: bool) -> Value {
@@ -216,7 +220,9 @@ fn reference_labels(meta: &Value, semantic: bool) -> Result<Value> {
 ///   (`producerCalls`, #1690), scoped to the native call relation; producer reference rows
 ///   carry none, and structural endpoint callers have no summary;
 /// - the first reference row of each `view`, from that view's header (the row names its view);
-/// - the first `observed_user` row, from the `users` header.
+/// - the first `observed_user` row, from the `users` header;
+/// - the first `reference_group` row, from the `out` header (#1783): every group sums that one
+///   relation.
 fn mark_rows(rows: &mut [Value], meta: &Value) {
     use projection::completeness::{NATIVE_CALLS, list_marker, mark_first};
     for direction in ["incoming", "outgoing"] {
@@ -253,14 +259,16 @@ fn mark_rows(rows: &mut [Value], meta: &Value) {
             );
         }
     }
-    if let Some(marker) = list_marker(&meta["references"]["users"]["completeness"], None) {
-        mark_first(
-            rows.iter_mut()
-                .filter(|row| row["type"] == "observed_user")
-                .map(|row| &mut row["row"]),
-            |_| true,
-            &marker,
-        );
+    for (header, tag) in [("users", "observed_user"), ("out", "reference_group")] {
+        if let Some(marker) = list_marker(&meta["references"][header]["completeness"], None) {
+            mark_first(
+                rows.iter_mut()
+                    .filter(|row| row["type"] == tag)
+                    .map(|row| &mut row["row"]),
+                |_| true,
+                &marker,
+            );
+        }
     }
 }
 
@@ -378,6 +386,20 @@ impl Section {
         self.rows.len()
     }
 
+    fn next(&self, range: &std::ops::Range<usize>) -> Option<usize> {
+        (range.end < self.total()).then_some(range.end)
+    }
+
+    /// #1783: a call page's place in the section's stream, which decides whether its counts
+    /// may claim the whole relation (#1700).
+    fn place(&self, range: &std::ops::Range<usize>) -> projection::completeness::SectionPage {
+        projection::completeness::SectionPage {
+            offset: range.start,
+            next: self.next(range),
+            pinned: self.pinned,
+        }
+    }
+
     fn project(&self, count: usize, tiers: &projection::Tiers, hints: usize) -> Result<Value> {
         self.project_range(self.offset..self.offset + count, tiers, hints)
     }
@@ -414,6 +436,11 @@ impl Section {
                         .is_some_and(|count| count > 0)
                 });
                 meta["labels"] = reference_labels(&meta, semantic)?;
+                rows
+            }
+            Rows::Structure(structure) => {
+                let (rows, packages) = structure.page(range.clone(), self.compact);
+                meta["structure"]["externalPackages"] = json!(packages);
                 rows
             }
             Rows::Source(source) => {
@@ -488,12 +515,13 @@ impl Section {
                         local_closure: true,
                         producer_calls: references.call_totals.iter().sum::<usize>() as u64,
                         paging: None,
+                        section: Some(self.place(&range)),
                     },
                     projection::native::IncomingOmitted {
                         bound_elsewhere: facts.bound_elsewhere_omitted(window.start, self.limit),
                         points_elsewhere: facts.points_elsewhere_omitted(window.start, self.limit),
-                        points_elsewhere_unproven: facts
-                            .points_elsewhere_unproven(window.start, self.limit),
+                        // #1783: every left-out caller is proven to call something else.
+                        points_elsewhere_unproven: 0,
                     },
                 )
                 .map_err(anyhow::Error::msg)?;
@@ -556,6 +584,7 @@ impl Section {
                         local_closure: true,
                         producer_calls: references.call_totals.iter().sum::<usize>() as u64,
                         paging: None,
+                        section: Some(self.place(&range)),
                     },
                     &shown,
                 )
@@ -633,7 +662,7 @@ impl Section {
                     .collect()
             }
         };
-        let next = (range.end < self.total()).then_some(range.end);
+        let next = self.next(&range);
         if next.is_some()
             && !matches!(self.rows, Rows::Workspace { .. })
             && !self.architecture
@@ -796,6 +825,9 @@ fn merge_labels(sections: &[Value]) -> Result<Value> {
     Ok(combined)
 }
 
+/// How a call selects one of an ambiguity answer's endpoint candidates (#1783).
+const SELECT_ENDPOINT: &str = "To select an endpoint, repeat the call with kind \"endpoint\", instance set to its identity, and expectedBasis set to this answer's basis";
+
 /// The response frame a `detail:"full"` answer stays under (#1699): below the 51,200-byte
 /// tool-output cap of a code-mode host. Rows past it are cut as at the wire bound, with the
 /// section's `nextOffset` and an `over_budget` omission. Compact answers keep the wire bound.
@@ -846,8 +878,13 @@ impl Frame<'_> {
         );
         let mut count = 0;
         let build = |count| -> Result<Value> {
+            let mut listed = candidates[offset..offset + count].to_vec();
+            // #1783: routes can share one literal, so the page says how to select one.
+            if let Some(route) = listed.iter_mut().find(|row| row["kind"] == "endpoint") {
+                route["note"] = json!(SELECT_ENDPOINT);
+            }
             let mut envelope=self.envelope(json!({"resolved":null,
-                "candidates":candidates[offset..offset+count],"sections":[],"omitted":[],
+                "candidates":listed,"sections":[],"omitted":[],
                 "page":{"offset":offset,"nextOffset":(offset+count<candidates.len()).then_some(offset+count),
                     "total":candidates.len()}}),&[])?;
             if offset + count < candidates.len() {
@@ -1164,6 +1201,7 @@ mod tests {
                 offset,
                 limit: 1,
                 architecture: false,
+                pinned: true,
             };
             let resolved = |padding: usize| {
                 json!({"kind":"symbol","path":fixture.caller.document.path,
@@ -1268,6 +1306,7 @@ mod tests {
                 offset,
                 limit: if near_cap { 2 } else { 1 },
                 architecture: false,
+                pinned: true,
             };
             let padding = |section: &mut Section, bytes| {
                 let Rows::Outgoing { references, .. } = &mut section.rows else {
@@ -1376,6 +1415,7 @@ mod tests {
                     offset: 0,
                     limit: 2,
                     architecture: false,
+                    pinned: true,
                 };
                 let envelope = frame
                     .sections(&resolved, &[section, source], &[], &mut check)
@@ -1395,7 +1435,7 @@ mod tests {
     /// `bindingMatches.pointsElsewhere` (the #1584 four-zero rule's exception).
     #[test]
     fn explore_all_points_elsewhere_callers_page_is_empty_and_counted() {
-        let mut fixture = PublishedFixture::new(
+        let fixture = PublishedFixture::new(
             &[
                 ("defs/target.rs", "fn Target() {}\n"),
                 ("defs/other.rs", "fn Target() {}\n"),
@@ -1403,13 +1443,16 @@ mod tests {
                 ("src/d_else.rs", "fn D() { Target(); }\n"),
             ],
             &[
-                ("src/b_else.rs", "defs/other.rs"),
-                ("src/d_else.rs", "defs/other.rs"),
+                (
+                    "src/b_else.rs",
+                    "external:rust-analyzer cargo std 1.0.0 Target().",
+                ),
+                (
+                    "src/d_else.rs",
+                    "external:rust-analyzer cargo std 1.0.0 Target().",
+                ),
             ],
         );
-        // An unrelated native publication: both bindings are possibly stale, so neither
-        // caller is proven bound elsewhere; both point elsewhere.
-        fixture.advance_native();
         let read = fixture.store.evidence_response().unwrap();
         let root = fixture.declaration("defs/target.rs", "Target");
         let facts = read
@@ -1448,6 +1491,7 @@ mod tests {
             offset: 0,
             limit: 6,
             architecture: false,
+            pinned: true,
         };
         let page = section.project(0, &Default::default(), 0).unwrap();
         assert_eq!(page["rows"], json!([]), "{page}");
@@ -1460,6 +1504,149 @@ mod tests {
             "{page}"
         );
         assert_eq!(page["meta"]["native"]["documents"], json!([]), "{page}");
+    }
+
+    /// #1783 (owner answer 6): a caller that points elsewhere is left out only when its fresh
+    /// binding proves its one other target. Every other name match is listed once. The
+    /// expected relation is written out here, not read from the standalone tool. The pinned
+    /// last page recounts all of it, and an unpinned one does not.
+    #[test]
+    fn explore_callers_omit_only_proven_elsewhere_and_recount_on_a_pinned_last_page() {
+        let sources = [
+            ("a_here", "defs/target.rs", Some("boundHere")),
+            ("b_fresh_elsewhere", "defs/other.rs", None),
+            (
+                "c_external",
+                "external:rust-analyzer cargo std 1.0.0 Target().",
+                None,
+            ),
+            (
+                "d_dispatch",
+                "dispatch:defs/other.rs",
+                Some("pointsElsewhere"),
+            ),
+            (
+                "e_ambiguous",
+                "ambiguous:defs/target.rs|defs/other.rs",
+                Some("noTarget"),
+            ),
+            ("f_unbound", "", Some("noTarget")),
+            (
+                "g_dispatch_here",
+                "dispatch:defs/target.rs",
+                Some("pointsHere"),
+            ),
+        ];
+        let paths: Vec<_> = sources
+            .iter()
+            .map(|(name, ..)| format!("src/{name}.rs"))
+            .collect();
+        let mut files = vec![
+            ("defs/target.rs", "fn Target() {}\n"),
+            ("defs/other.rs", "fn Target() {}\n"),
+        ];
+        files.extend(
+            paths
+                .iter()
+                .map(|path| (path.as_str(), "fn Caller() { Target(); }\n")),
+        );
+        let targets: Vec<_> = paths
+            .iter()
+            .zip(&sources)
+            .filter(|(_, (_, target, _))| !target.is_empty())
+            .map(|(path, (_, target, _))| (path.as_str(), *target))
+            .collect();
+        let fixture = PublishedFixture::new(&files, &targets);
+        let read = fixture.store.evidence_response().unwrap();
+        let root = fixture.declaration("defs/target.rs", "Target");
+        let producer = Some(crate::store::mcp_read::explore_semantic_tests::PRODUCER);
+        let expected: Vec<_> = paths
+            .iter()
+            .zip(&sources)
+            .filter_map(|(path, (_, _, tag))| tag.map(|tag| (path.clone(), tag.to_owned())))
+            .collect();
+        let project = |offset: usize, limit: usize, pinned: bool| {
+            let mut facts = read
+                .mcp_native_incoming(
+                    &root.syntax_id,
+                    Some(fixture.pin),
+                    producer,
+                    None,
+                    &mut || Ok(()),
+                )
+                .unwrap()
+                .unwrap();
+            let semantic = read
+                .mcp_native_incoming_semantics(&mut facts, &mut || Ok(()))
+                .unwrap();
+            let total = facts.relation.calls.len();
+            assert_eq!(total, expected.len());
+            let section = Section {
+                aspect: "callers",
+                rows: Rows::Incoming {
+                    facts: Box::new(facts),
+                    semantic,
+                    keys: BTreeMap::new(),
+                    references: McpReferenceRelation {
+                        groups: Vec::new(),
+                        totals: Vec::new(),
+                        call_totals: Vec::new(),
+                        candidate_calls: Default::default(),
+                        offset: 0,
+                        unmeasured: Default::default(),
+                    },
+                },
+                meta: meta(),
+                compact: false,
+                offset,
+                limit,
+                architecture: false,
+                pinned,
+            };
+            section
+                .project(limit.min(total - offset), &Default::default(), 0)
+                .unwrap()
+        };
+        let whole = project(0, 50, false);
+        let listed: Vec<_> = whole["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let row = &row["row"];
+                let documents = &whole["meta"]["native"]["documents"];
+                let path = row["path"].as_str().map_or_else(
+                    || {
+                        documents[row["doc"].as_u64().unwrap() as usize]["document"]["path"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned()
+                    },
+                    str::to_owned,
+                );
+                (path, row["bindingMatch"].as_str().unwrap().to_owned())
+            })
+            .collect();
+        assert_eq!(listed, expected, "{whole}");
+        let incoming = &whole["meta"]["native"]["incoming"];
+        assert_eq!(incoming["boundElsewhereOmitted"], 1, "{whole}");
+        assert_eq!(incoming["pointsElsewhereOmitted"], 1, "{whole}");
+        let completeness = &incoming["completeness"];
+        assert_eq!(completeness["boundSites"], 1, "{whole}");
+        assert_eq!(completeness["unprovenSites"], 4, "{whole}");
+        // The last page of two, pinned and not.
+        let last =
+            |pinned| project(3, 50, pinned)["meta"]["native"]["incoming"]["completeness"].clone();
+        let pinned = last(true);
+        for field in ["status", "boundSites", "unprovenSites", "gapDocuments"] {
+            assert_eq!(pinned[field], completeness[field], "{field}: {pinned}");
+        }
+        let unpinned = last(false);
+        assert_eq!(unpinned["status"], "partial", "{unpinned}");
+        assert!(
+            unpinned["note"].as_str().unwrap().contains("expectedBasis"),
+            "{unpinned}"
+        );
     }
 
     /// #1674: a callers page that holds less than the relation is partial, and its summary
@@ -1526,6 +1713,7 @@ mod tests {
                 offset,
                 limit: 1,
                 architecture: false,
+                pinned: true,
             };
             let page = section.project(1, &Default::default(), 0).unwrap();
             let completeness = &page["meta"]["native"]["incoming"]["completeness"];
@@ -1612,6 +1800,7 @@ mod tests {
                 offset: 0,
                 limit: 10,
                 architecture: false,
+                pinned: true,
             };
             let page = section.project(1, &Default::default(), 0).unwrap();
             let completeness = &page["meta"]["native"]["incoming"]["completeness"];
@@ -1768,6 +1957,7 @@ mod tests {
             offset,
             limit,
             architecture: true,
+            pinned: true,
         }
     }
 
@@ -1861,6 +2051,7 @@ mod tests {
             offset: 0,
             limit: 2,
             architecture: false,
+            pinned: true,
         };
         let sections = [references, source];
         let envelope = page_with_probe_at_the_cap(&sections, &sections[0], 1).unwrap();

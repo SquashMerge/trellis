@@ -44,11 +44,21 @@ fn miss(
     (failure, text)
 }
 
+/// An Explore miss's ranked candidates. #1783: without a kind, a valid path is also the last
+/// candidate, as a file.
+fn ranked<'a>(failure: &'a Value, target: &str) -> &'a [Value] {
+    let candidates = failure["error"]["candidates"].as_array().unwrap();
+    let (last, ranked) = candidates.split_last().unwrap();
+    assert_eq!(last, &json!({"kind":"file","target":target}), "{failure}");
+    ranked
+}
+
 fn labels(failure: &Value) -> Vec<&str> {
     failure["error"]["candidates"]
         .as_array()
         .unwrap()
         .iter()
+        .filter(|candidate| candidate["kind"] != "file")
         .map(|candidate| candidate["label"].as_str().unwrap())
         .collect()
 }
@@ -64,7 +74,7 @@ async fn explore_miss_candidates_carry_stable_key_labels() {
         "trellis_explore",
         json!({"schemaVersion":1,"target":"DestinationMutatoins"}),
     );
-    let candidates = failure["error"]["candidates"].as_array().unwrap();
+    let candidates = ranked(&failure, "DestinationMutatoins");
     assert_eq!(candidates.len(), 1, "{failure}");
     let candidate = &candidates[0];
     assert_eq!(candidate["kind"], "symbol");
@@ -88,7 +98,7 @@ async fn explore_miss_candidates_carry_stable_key_labels() {
     let (failure, _) = miss(
         &mut session,
         "trellis_explore",
-        json!({"schemaVersion":1,"target":"src/rejoin.r","kind":"file"}),
+        json!({"schemaVersion":1,"target":"src/rejoin.r"}),
     );
     assert_eq!(
         failure["error"]["candidates"][0],
@@ -249,7 +259,7 @@ async fn type_member_lookup_runs_past_the_fuzzy_cutoff() {
         "trellis_explore",
         json!({"schemaVersion":1,"target":key}),
     );
-    let candidates = failure["error"]["candidates"].as_array().unwrap();
+    let candidates = ranked(&failure, &key);
     assert_eq!(candidates.len(), 1, "{failure}");
     assert_eq!(
         candidates[0]["label"],

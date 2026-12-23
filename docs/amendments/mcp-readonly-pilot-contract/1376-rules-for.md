@@ -37,6 +37,7 @@ their answers are unchanged, except that describe's `toolVersion` is the constan
   (with its located `diagnostic`), `rules_not_found`, `bounded_work`,
   `response_too_large` and `workspace_selection_failed`. The tool reads no architecture core,
   so it never answers `building`.
+  *Proposed amendment [#1744: an Explore file target takes the same paths](1744-explore-parity.md#prospective-files); this tool is unchanged.*
 - **Clients.** `tools/mcp-smoke` calls the tool once, with the path of the symbol it found
   and a path that does not exist.
 

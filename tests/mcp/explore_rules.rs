@@ -484,7 +484,8 @@ async fn explore_rules_routing_is_deterministic() {
                 "references",
                 "endpoints",
                 "source",
-                "metrics"
+                "metrics",
+                "structure"
             ]
         );
         assert_eq!(
