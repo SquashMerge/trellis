@@ -213,13 +213,17 @@ pub(crate) fn stop_fixture_daemon(home: &Path) {
 }
 
 fn socket_under(home: &Path) -> Option<PathBuf> {
+    Some(trellis::daemon::SocketPaths::new(&data_under(home)?).socket)
+}
+/// The data directory of a daemon that has run under `home`.
+pub(crate) fn data_under(home: &Path) -> Option<PathBuf> {
     let mut dirs = vec![home.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(dir).ok()?.flatten() {
             let path = entry.path();
             let meta = fs::symlink_metadata(&path).ok()?;
             if meta.is_file() && path.file_name().is_some_and(|name| name == "daemon.lock") {
-                return Some(trellis::daemon::SocketPaths::new(path.parent()?.parent()?).socket);
+                return Some(path.parent()?.parent()?.to_path_buf());
             }
             if meta.is_dir() {
                 dirs.push(path);
