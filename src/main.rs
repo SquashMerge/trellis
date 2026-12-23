@@ -77,7 +77,7 @@ enum Command {
     /// Serve the authenticated loopback API and browser inspector. Indexing starts on first use; the watcher then keeps the index current.
     Serve(Box<ServeArgs>),
     /// Print the current published index status.
-    Status(WorkspaceArgs),
+    Status(StatusArgs),
     /// Search indexed symbol names and IDs (literal substring).
     Symbols(SymbolsArgs),
     /// Compute pinned source complexity metrics without writing the index.
@@ -171,6 +171,9 @@ enum EventsCommand {
 }
 #[derive(Args)]
 struct EventsPendingArgs {
+    /// Select guidance for this poll only; omitted, keep classic guidance.
+    #[arg(long, value_enum)]
+    tools: Option<trellis::mcp::catalog::ToolSet>,
     /// The client's session ID, such as Claude Code's `session_id`: 1 to 128 bytes of
     /// printable ASCII.
     #[arg(
@@ -430,6 +433,17 @@ struct WorkspaceArgs {
     /// Existing workspace directory; defaults to the nearest Git checkout from cwd.
     #[arg(long)]
     workspace: Option<PathBuf>,
+}
+#[derive(Args, Clone)]
+struct StatusArgs {
+    #[command(flatten)]
+    workspace: WorkspaceArgs,
+    /// List all failed and partial semantic documents, with typed reasons.
+    #[arg(long)]
+    coverage_documents: bool,
+    /// Restrict coverage documents to one language.
+    #[arg(long, requires = "coverage_documents", value_parser = ["java", "rust", "python", "javascript", "typescript"])]
+    language: Option<String>,
 }
 #[derive(Args, Clone)]
 struct McpArgs {

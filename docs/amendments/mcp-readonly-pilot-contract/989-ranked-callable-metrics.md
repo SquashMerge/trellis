@@ -12,6 +12,8 @@ response or catalog caps, scoring, topology, or CI failure policy.
 
 ## Query and population
 
+*Proposed amendment [#1744: Explore's document-scoped measured callable population](1744-explore-metrics.md#input-and-population); classic selectors and ranking are unchanged.*
+
 Append `trellis_metrics` after `trellis_rules_for`, making
 sixteen tools and `toolVersion:53`. It is read-only,
 nondestructive, idempotent and closed-world. Its entry follows the #1455 exact
@@ -91,6 +93,8 @@ The basis pins code, not live rules. For app scope, any rules edit invalidates
 accumulated pages: discard them and restart at offset zero using the new rules.
 The server does not detect rules changes between calls or reject them; callers
 must not continue an app scan across a rules edit.
+
+*Proposed amendment [#1744: Explore metrics detail, paging and app/layer rules-edit restart](1744-explore-metrics.md#paging-admission-and-failures).*
 
 One native admitted read uses the shared ranked runtime query, with the existing
 workspace selection, admission, capacity, cancellation, five-second deadline,

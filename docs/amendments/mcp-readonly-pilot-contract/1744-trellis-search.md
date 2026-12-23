@@ -4,7 +4,7 @@
 - **Owner ruling:** a new `trellis_search` subsumes `trellis_search_symbols` and `trellis_find_symbols` and returns Explore-ready targets; the owner accepted the approved design's recommendations on 2026-12-17 ([design](../../design/1744-explore-first-surface.md), [PR #1751](https://github.com/SquashMerge/trellis/pull/1751))
 - **Date:** 2026-12-17
 - **Ratification:** proposed, for ratification under the supervisor's delegation
-- **Amends:** [`trellis_find_symbols` (W2)](../../mcp-readonly-pilot-contract.md#trellis_find_symbols-w2), [`trellis_search_symbols` (#211)](../../mcp-readonly-pilot-contract.md#trellis_search_symbols-211), [#715 compact find and search](../../mcp-readonly-pilot-contract.md#amendment-715-compact-find-and-search-result-language-scope-rows), [#1674 labels](1674-answer-completeness.md#labels), [#1702 candidate labels](1702-labelled-lookup-candidates.md#candidate-labels), [#1597 tool catalog](1597-default-catalog-without-read-source.md#tool-catalog)
+- **Amends:** [`trellis_find_symbols` (W2)](../../mcp-readonly-pilot-contract.md#trellis_find_symbols-w2), [`trellis_search_symbols` (#211)](../../mcp-readonly-pilot-contract.md#trellis_search_symbols-211), [#715 compact find and search](../../mcp-readonly-pilot-contract.md#amendment-715-compact-find-and-search-result-language-scope-rows), [#1674 labels](1674-answer-completeness.md#labels), [#1702 candidate labels](1702-labelled-lookup-candidates.md#candidate-labels), [#1597 tool catalog](1597-default-catalog-without-read-source.md#tool-catalog), [#1744 hook rendering selection](1744-explore-profile-text.md#events-and-hook-rendering)
 
 `trellis_search` finds declarations by name or by meaning and returns targets for
 `trellis_explore`. It exists only in the new `preview` tool set. The two classic tools, their
@@ -94,12 +94,13 @@ The envelope is the common one, with `evidenceBasis`. Its `coverageIncomplete` a
 
 `trellis mcp --tools preview` lists and accepts exactly `trellis_explore` and
 `trellis_search`, in both protocol modes. It is the next default set, offered for trial: no
-other route selects it. `trellis install` has no way to write it, and doctor never recommends
+other route selects its tools. `trellis install` has no way to write it, and doctor never recommends
 it. No other set gains `trellis_search`.
 
 Its text is the `explore` set's: no skills (an empty list, and a skill URI is the protocol
 error `-32602`), and event, prompt and `nextCall` text that names Explore calls only, never
-`trellis_search`.
+`trellis_search`. `trellis events pending --tools`, and the daemon's `toolSet` for it, also
+accept `preview`, which renders `explore`'s sentences; nothing else about the poll changes.
 
 **Budgets.** `trellis_search`'s code-mode discovery entry is at most 1,000 bytes and its
 description at most 256. Code-mode discovery of `preview` is at most 2,702 bytes. Its
@@ -123,8 +124,8 @@ The approved design leaves these open. The supervisor accepted the first three o
 2026-12-23.
 
 1. **`searchIndex` has five fields.** It leaves out #211's `modelId`, `modelName` and
-   `backend`, which say nothing about an answer's coverage. `trellis status` and
-   `trellis_workspace_describe` still report the model's name and revision and the backend.
+   `backend`, which say nothing about an answer's coverage. `trellis status`,
+   Explore's workspace `declaration` and `trellis_workspace_describe` still report the model's name and revision and the backend.
    **The model's ID (`modelId`) is reported only by `trellis_search_symbols`,** so slice 9,
    which removes that tool, must first give it another home or drop it on purpose.
 2. **The basis key is `evidenceBasis`,** the contract's common key; Explore spells its own
@@ -134,3 +135,6 @@ The approved design leaves these open. The supervisor accepted the first three o
    Such a hit still has its `target`.
 4. **`defaults`** takes #1672's rule as it stands (the most common value of at least two),
    which the design cites, not only values that every row shares.
+5. **`trellis events pending --tools preview` is accepted,** although the design says that
+   `preview` is reachable only through `trellis mcp --tools preview`. It selects one poll's
+   wording, not a tool set.

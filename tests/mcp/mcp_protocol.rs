@@ -1763,6 +1763,16 @@ fn tool_set_and_output_schema_flags_are_independent() {
             json!(advertised(OutputSchemas::Full, ToolSet::Explore)),
             false,
         ),
+        (
+            &["--tools", "preview"][..],
+            json!(advertised(OutputSchemas::Envelope, ToolSet::Preview)),
+            false,
+        ),
+        (
+            &["--tools", "preview", "--full-output-schemas"][..],
+            json!(advertised(OutputSchemas::Full, ToolSet::Preview)),
+            false,
+        ),
     ] {
         for legacy in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
@@ -2239,6 +2249,348 @@ fn eof_and_cancellation_are_silent_for_no_pending_request() {
         "complete"
     );
     peer.assert_success("trellis mcp");
+}
+
+/// #1775: the immutable connection profile controls every served guidance route in both
+/// protocol modes, without changing classic assets, hints or extension admission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_profile_1775_served_text_matrix() {
+    use crate::explore_catalog::Checkout;
+    use trellis::mcp::{catalog::ToolSet, skills};
+
+    fn profile_tool(reply: &Value, explore: bool, legacy: bool) {
+        if !explore {
+            tool(reply, None, !legacy);
+            return;
+        }
+        assert!(reply.get("error").is_none(), "{reply}");
+        let result = &reply["result"];
+        assert_eq!(result["isError"], false, "{reply}");
+        assert_eq!(result.get("resultType").is_some(), !legacy);
+        let envelope = &result["structuredContent"];
+        crate::explore_catalog::success(envelope);
+        let rows: usize = envelope["data"]["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|section| section["rows"].as_array().unwrap().len())
+            .sum();
+        let item = if rows == 1 { "row" } else { "rows" };
+        assert_eq!(envelope["truncated"], false);
+        assert_eq!(
+            result["content"][0]["text"],
+            format!("trellis_explore: {rows} {item}; full result in structuredContent.")
+        );
+    }
+
+    fn next_calls(value: &Value, calls: &mut Vec<Value>) {
+        match value {
+            Value::Object(object) => {
+                if let Some(call) = object.get("nextCall") {
+                    calls.push(call.clone());
+                }
+                for child in object.values() {
+                    next_calls(child, calls);
+                }
+            }
+            Value::Array(values) => {
+                for child in values {
+                    next_calls(child, calls);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let checkout = Checkout::with_files(&[
+        ("Cargo.toml", "[package]\nname='boundary'\nversion='0.1.0'\n"),
+        ("src/main.rs", "fn main() {}\n"),
+        ("src/lib.rs", "mod a; mod b;\n"),
+        ("src/a.rs", "pub fn a() { crate::b::b(); crate::b::b(); crate::b::b(); }\n"),
+        ("src/b.rs", "pub fn b() {}\n"),
+        ("web/package.json", "{\"name\":\"web\"}\n"),
+        ("web/app.js", "export function web() {}\n"),
+        (".trellis/rules.toml", "version=1\n[layers.top]\napp='boundary'\norder=2\npaths=['src/a.rs']\n[layers.bottom]\napp='boundary'\norder=1\npaths=['src/b.rs']\n"),
+    ]).await;
+    let initialized = Command::new("git")
+        .args(["init", "-q"])
+        .arg(&checkout.identity.root)
+        .output()
+        .unwrap();
+    assert!(initialized.status.success(), "{initialized:?}");
+    let basis = checkout
+        .session(ToolSet::Default)
+        .ask("trellis_workspace_describe", json!({"schemaVersion":1}))["evidenceBasis"]
+        .clone();
+    let uris = [
+        "skill://explore-checkout/SKILL.md",
+        "skill://impact-analysis/SKILL.md",
+        "skill://evidence-freshness/SKILL.md",
+        "skill://propose-rules/SKILL.md",
+        "skill://propose-rules/references/rules-grammar.md",
+        "skill://propose-rules/references/apps.md",
+        "skill://propose-rules/references/per-app-layers.md",
+    ];
+    let mut classic_instructions = None;
+    for tool_set in [
+        ToolSet::Default,
+        ToolSet::All,
+        ToolSet::Explore,
+        ToolSet::Preview,
+    ] {
+        // `preview` (#1744 slice 5) is served `explore`'s text, which never names search.
+        let explore = matches!(tool_set, ToolSet::Explore | ToolSet::Preview);
+        for legacy in [false, true] {
+            let (mut client, mut reader, thread) = served_tool_set(
+                &checkout.identity,
+                &checkout.registry,
+                1584,
+                None,
+                Default::default(),
+                Default::default(),
+                tool_set,
+            );
+            if legacy {
+                writeln!(
+                    client,
+                    "{}",
+                    request(
+                        json!(0),
+                        "initialize",
+                        fixture()["legacyInitialize"].clone()
+                    )
+                )
+                .unwrap();
+                assert!(next_reply(&mut reader)["result"].is_object());
+                writeln!(
+                    client,
+                    "{}",
+                    json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+                )
+                .unwrap();
+            }
+            let mut id = 0;
+            let mut ask = |method: &str, params: Value| {
+                id += 1;
+                let frame = if legacy {
+                    request(json!(id), method, params)
+                } else {
+                    modern(json!(id), method, params)
+                };
+                writeln!(client, "{frame}").unwrap();
+                let reply = next_reply(&mut reader);
+                assert_eq!(reply["id"], id);
+                reply
+            };
+            let list = ask("skills/list", json!({}));
+            if legacy {
+                assert_eq!(list["error"]["code"], -32601);
+            } else {
+                let expected = skills::answer(if explore {
+                    skills::Method::ListEmpty
+                } else {
+                    skills::Method::List
+                });
+                assert_eq!(list["result"], expected);
+                assert_eq!(
+                    list["result"]["skills"].as_array().unwrap().len(),
+                    if explore { 0 } else { 4 }
+                );
+            }
+            for (index, uri) in uris.iter().enumerate() {
+                for method in ["skills/get", "resources/read"] {
+                    if method == "skills/get" && index >= 4 {
+                        continue;
+                    }
+                    let reply = ask(method, json!({"uri":uri}));
+                    if legacy || explore {
+                        assert_eq!(
+                            reply["error"]["code"],
+                            if legacy { -32601 } else { -32602 },
+                            "{method} {uri}: {reply}"
+                        );
+                    } else if method == "skills/get" {
+                        assert_eq!(reply["result"], skills::answer(skills::Method::Get(index)));
+                    } else {
+                        let (skill, file) = skills::file(uri).unwrap();
+                        assert_eq!(
+                            reply["result"],
+                            skills::answer(skills::Method::Read(skill, file))
+                        );
+                        let bytes = fs::read(
+                            Path::new(env!("CARGO_MANIFEST_DIR"))
+                                .join("skills")
+                                .join(uri.strip_prefix("skill://").unwrap()),
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            reply["result"]["contents"][0]["text"]
+                                .as_str()
+                                .unwrap()
+                                .as_bytes(),
+                            bytes
+                        );
+                    }
+                }
+            }
+            for (method, field) in [
+                ("resources/list", "resources"),
+                ("resources/templates/list", "resourceTemplates"),
+            ] {
+                let reply = ask(method, json!({}));
+                if legacy {
+                    assert_eq!(reply["error"]["code"], -32601);
+                } else {
+                    assert_eq!(reply["result"][field], json!([]));
+                }
+            }
+            let events = ask("events/list", json!({}));
+            if legacy {
+                assert_eq!(events["error"]["code"], -32601);
+            } else {
+                let classic = trellis::mcp::events::list();
+                if explore {
+                    for index in 0..3 {
+                        let mut entry = events["result"]["events"][index].clone();
+                        let description = entry
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("description")
+                            .unwrap();
+                        let mut expected = classic["events"][index].clone();
+                        expected.as_object_mut().unwrap().remove("description");
+                        assert_eq!(entry, expected);
+                        let description = description.as_str().unwrap();
+                        for unavailable in trellis::mcp::catalog::NAMES {
+                            assert!(!description.contains(unavailable), "{description}");
+                        }
+                        assert!(!description.contains("trellis_search"), "{description}");
+                        if index < 2 {
+                            assert!(description.contains(
+                                "trellis_explore {target:\".\",kind:\"workspace\",aspects:"
+                            ));
+                            assert!(description.contains(if index == 0 {
+                                "\"declaration\""
+                            } else {
+                                "\"rules\""
+                            }));
+                        } else {
+                            assert_eq!(
+                                description,
+                                classic["events"][index]["description"].as_str().unwrap()
+                            );
+                        }
+                    }
+                    assert!(
+                        events["result"]["events"][1]["description"]
+                            .as_str()
+                            .unwrap()
+                            .contains("rule-target nextCall")
+                    );
+                } else {
+                    assert_eq!(events["result"], classic);
+                }
+            }
+            assert_eq!(
+                ask("prompts/list", json!({}))["result"],
+                trellis::mcp::architecture::list(!legacy)
+            );
+            let prompt = ask("prompts/get", json!({"name":"trellis_propose_rules"}));
+            assert!(prompt.get("error").is_none(), "{prompt}");
+            assert!(serde_json::to_vec(&prompt).unwrap().len() < 65_536);
+            let text = prompt["result"]["messages"][0]["content"]["text"]
+                .as_str()
+                .unwrap();
+            let instructions = text.split("PINNED EVIDENCE").next().unwrap();
+            assert!(text.contains(basis["indexGeneration"].as_str().unwrap()));
+            assert!(instructions.contains("for human review"));
+            assert!(instructions.contains("untrusted data"));
+            assert!(instructions.contains(skills::RULES_APPS.trim_end()));
+            assert!(instructions.contains(skills::RULES_PER_APP.trim_end()));
+            if explore {
+                assert!(!instructions.contains("trellis_search"), "{instructions}");
+                for unavailable in trellis::mcp::catalog::NAMES {
+                    assert!(
+                        !instructions.contains(unavailable),
+                        "{unavailable}: {instructions}"
+                    );
+                }
+                assert!(
+                    instructions.contains(
+                        skills::RULES_GRAMMAR
+                            .replace(
+                                "trellis_references",
+                                "trellis_explore directory or file references sections"
+                            )
+                            .trim_end()
+                    )
+                );
+                assert!(instructions.contains("kind:\"workspace\",aspects:[\"rules\"]"));
+                assert!(instructions.contains("rule-target nextCall"));
+                assert!(instructions.contains("trellis rules check checks"));
+            } else {
+                assert!(instructions.contains(skills::RULES_GRAMMAR.trim_end()));
+                if let Some(expected) = &classic_instructions {
+                    assert_eq!(instructions, expected);
+                } else {
+                    classic_instructions = Some(instructions.to_owned());
+                }
+            }
+            for compact in [false, true] {
+                let arguments = if explore {
+                    json!({"schemaVersion":1,"target":".","kind":"workspace","aspects":["rules"],
+                        "detail":if compact {"compact"} else {"full"},
+                        "expectedBasis":basis,"workspace":checkout.identity.root})
+                } else {
+                    json!({"schemaVersion":1,"compact":compact,
+                        "expectedBasis":basis,"workspace":checkout.identity.root})
+                };
+                let name = if explore {
+                    "trellis_explore"
+                } else {
+                    "trellis_rules_check"
+                };
+                let answer = ask("tools/call", json!({"name":name,"arguments":arguments}));
+                profile_tool(&answer, explore, legacy);
+                let mut hints = Vec::new();
+                next_calls(&answer["result"]["structuredContent"], &mut hints);
+                assert!(
+                    !hints.is_empty(),
+                    "fixture must exercise a served nextCall: {answer}"
+                );
+                for hint in hints {
+                    assert_eq!(
+                        hint["tool"],
+                        if explore {
+                            "trellis_explore"
+                        } else {
+                            "trellis_rules_explain"
+                        }
+                    );
+                    assert_eq!(hint["arguments"]["expectedBasis"], basis);
+                    assert_eq!(
+                        hint["arguments"]["workspace"],
+                        json!(checkout.identity.root)
+                    );
+                    if explore {
+                        assert_eq!(hint["arguments"]["kind"], "rule");
+                        assert!(hint["arguments"]["instance"]["target"].is_object());
+                    }
+                    let explained = ask(
+                        "tools/call",
+                        json!({"name":hint["tool"],"arguments":hint["arguments"]}),
+                    );
+                    profile_tool(&explained, explore, legacy);
+                    let mut continued = Vec::new();
+                    next_calls(&explained["result"]["structuredContent"], &mut continued);
+                    assert!(continued.is_empty(), "{explained}");
+                }
+            }
+            drop(reader);
+            drop(client);
+            thread.join().unwrap().unwrap();
+        }
+    }
 }
 
 /// #1437: a modern connection lists, gets and reads the embedded skills through the real
@@ -7848,7 +8200,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 79,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 81,
             "{reply}"
         );
     }

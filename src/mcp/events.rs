@@ -81,6 +81,10 @@ fn nullable(schema: Value) -> Value {
 
 /// The `events/list` result: three push-only types with closed schemas.
 pub fn list() -> Value {
+    list_for(super::catalog::ToolSet::Default)
+}
+
+pub fn list_for(tool_set: super::catalog::ToolSet) -> Value {
     let input = json!({"type":"object","additionalProperties":false,
         "properties":{"workspace":{"type":"string","maxLength":4096,
             "description":"The checkout to watch, as a tool's workspace argument names it. Omitted: the launch checkout."}}});
@@ -117,7 +121,7 @@ pub fn list() -> Value {
         json!({"name":kind.name(),"description":description,"delivery":["push"],
             "inputSchema":input,"payloadSchema":payload})
     };
-    json!({"resultType":"complete","events":[
+    let mut result = json!({"resultType":"complete","events":[
         entry(Kind::EvidenceFresh,
             "A language's semantic evidence became fresh at the checkout's published head, for example after a producer import. Read-only: it reports state and starts nothing. Delivery is at most once (cursor null); after subscribing or an events error, re-read with trellis_workspace_describe.",
             fresh),
@@ -127,7 +131,16 @@ pub fn list() -> Value {
         entry(Kind::AttentionNeeded,
             "A producer's automatic re-run failed, needs the owner's approval (a manual producer run), or its configuration is invalid. Trellis never starts a producer because of it. Read-only; at most once. Details: trellis producer status.",
             attention),
-    ]})
+    ]});
+    if tool_set.explore_text() {
+        result["events"][0]["description"] = json!(
+            "A language's semantic evidence became fresh at the checkout's published head, for example after a producer import. Read-only: it reports state and starts nothing. Delivery is at most once (cursor null); after subscribing or an events error, re-read with trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"declaration\"]}."
+        );
+        result["events"][1]["description"] = json!(
+            "A newly published revision introduced or fixed rules deviations. Counts are summed over the publications one event covers; complete is false when some were missed. Read-only; at most once. Details: trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"rules\"]}, then a row's rule-target nextCall."
+        );
+    }
+    result
 }
 
 fn invalid(id: &Value) -> ProtocolError {

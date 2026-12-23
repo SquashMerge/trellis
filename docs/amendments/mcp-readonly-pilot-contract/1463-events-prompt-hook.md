@@ -11,12 +11,14 @@ adds a CLI command that a client's prompt hook runs; the hook's output becomes p
 agent's next prompt. #1456's event types, their meaning, coalescing and read-only rules are
 unchanged, and so is everything an MCP session sees.
 
-- **Command.** `trellis events pending --session <id> [--workspace <path>] [--format
+- <a id="command"></a>**Command.** `trellis events pending --session <id> [--workspace <path>] [--format
   text|json]` prints the events not yet delivered to that client session, and printing them
   marks them delivered. With nothing pending it prints nothing and exits 0, in either format.
   `--workspace` selects the checkout as other CLI commands do (omitted: the nearest Git
   checkout from the working directory); the daemon resolves it read-only, as an event stream's
   `workspace` (#1456): no marker, attachment, activation or Git, and only a Git checkout.
+
+  *Proposed amendment [#1744: explicit optional rendering profile](1744-explore-profile-text.md#events-and-hook-rendering).*
 - **Session identity.** The client's own session ID, passed explicitly; Trellis never
   generates one. It is 1 to 128 bytes of printable ASCII (0x20–0x7E), checked by the CLI before
   it connects and again by the daemon; anything else is `invalid_request`. In Claude Code the
@@ -35,7 +37,7 @@ unchanged, and so is everything an MCP session sees.
   all checkouts; registering another evicts the one polled least recently. This limit is
   separate from the eight streams of an MCP connection. Hook sessions never keep the daemon or
   a checkout alive.
-- **Output.** Text is one sentence per event, each at most 512 bytes, written by Trellis from
+- <a id="output"></a>**Output.** Text is one sentence per event, each at most 512 bytes, written by Trellis from
   its own vocabulary and numbers: a language name, an index revision, counts and a state. No
   path, rule ID, producer name, run ID or reason from the checkout appears. The sentences
   report state, name a read-only tool or `trellis producer status` for details, and never ask
@@ -43,6 +45,8 @@ unchanged, and so is everything an MCP session sees.
   timestamp, message}`, where `name` is the event type and `timestamp` #1456's. One poll prints
   at most 16 items; past that, the 16th says how many more were not shown (the types' own
   bounds keep a poll below it).
+
+  *Proposed amendment [#1744: profile-safe hook sentences](1744-explore-profile-text.md#events-and-hook-rendering).*
 - **Failures.** The command never starts the daemon. It connects once, and one 2 s deadline
   covers the whole exchange: the connect, the request write and every reply read. The connect
   is a single non-blocking attempt, so a listener with a full accept queue fails it at once;
@@ -55,7 +59,7 @@ unchanged, and so is everything an MCP session sees.
 - **Read-only.** A poll reports published state. It never starts, approves, retries or
   cancels a producer, enqueues work, writes the index, takes an admission lease, or activates
   or attaches a checkout.
-- **Daemon protocol.** The CLI sends `events_pending` with the closed payload
+- <a id="daemon-protocol"></a>**Daemon protocol.** The CLI sends `events_pending` with the closed payload
   `{session, workspace}`; the reply is `{events, registered, ready}`. `ready` is true when
   every one of the session's three subscriptions has a baseline. A subscription adopts the
   hub's current state as its baseline at registration when that type is already observed
@@ -64,6 +68,8 @@ unchanged, and so is everything an MCP session sees.
   reading after it. From `ready` on, the changes the owner publishes are pending for it, subject
   to #1456's coalescing and reset rules: a rules reset is silent, and an attention episode that
   ended before the next poll is not reported.
+
+  *Proposed amendment [#1744: optional toolSet without a session change](1744-explore-profile-text.md#events-and-hook-rendering).*
 - **Not here.** `trellis install` (#1378) will register the hook later; the other agent
   hooks (#1375, #1379) are separate. This amendment documents the hook snippet only
   ([quickstart](../../quickstart.md#events-in-the-prompt-clients-without-mcp-events)).

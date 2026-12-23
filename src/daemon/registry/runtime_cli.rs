@@ -64,6 +64,47 @@ impl CheckoutRuntime {
     /// CLI calls share the activated checkout's Store and scheduler; they never
     /// reopen a second Store or independently elect a leader.
     pub fn cli_status(&self) -> anyhow::Result<serde_json::Value> {
+        self.cli_status_with_args(&serde_json::json!({}))
+    }
+
+    /// Status and opt-in #780 coverage documents share one admitted evidence response.
+    /// The no-argument entry point remains the plain status read for runtime callers.
+    pub fn cli_status_with_args(
+        &self,
+        args: &serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        let fields = args
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("invalid_argument: status args must be an object"))?;
+        anyhow::ensure!(
+            fields
+                .keys()
+                .all(|key| matches!(key.as_str(), "coverageDocuments" | "language")),
+            "invalid_argument: unknown status argument"
+        );
+        let coverage_documents = match fields.get("coverageDocuments") {
+            None => false,
+            Some(serde_json::Value::Bool(true)) => true,
+            Some(_) => {
+                anyhow::bail!("invalid_argument: coverageDocuments must be true when supplied")
+            }
+        };
+        let language = match fields.get("language") {
+            None => None,
+            Some(value) => {
+                let language = value
+                    .as_str()
+                    .filter(|language| crate::semantic_records::LANGUAGE_ORDER.contains(language))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("invalid_argument: unsupported status language")
+                    })?;
+                anyhow::ensure!(
+                    coverage_documents,
+                    "invalid_argument: language requires coverageDocuments"
+                );
+                Some(language)
+            }
+        };
         let resources = self.resources()?;
         resources.store.verify_root()?;
         if let Some(blocker) = resources.scheduler.recovery_blocker() {
@@ -75,11 +116,36 @@ impl CheckoutRuntime {
         status.catching_up = catching_up;
         status.watcher = Some(self.resources()?.scheduler.checkout_watcher_witness());
         let search_head = self.search_head_coverage(&response, status.revision, &mut || Ok(()))?;
-        let mut status = serde_json::to_value(response.finish(status)?)?;
+        let documents = if coverage_documents {
+            let tiers = response
+                .mcp_language_tiers()
+                .map_err(|error| response.report_index_failure(error))?;
+            Some(
+                response
+                    .mcp_coverage_documents(&tiers, language)
+                    .map_err(|error| response.report_index_failure(error))?
+                    .into_iter()
+                    .map(|document| {
+                        serde_json::json!({
+                            "language": document.language,
+                            "path": document.path,
+                            "state": if document.failed { "failed" } else { "partial" },
+                            "reasons": document.reasons,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        };
+        let mut status = serde_json::to_value(status)?;
+        if let Some(documents) = documents {
+            status["coverageDocuments"] = serde_json::json!(documents);
+        }
         status["build"] = serde_json::to_value(crate::build_info::current())?;
         status["searchIndex"] =
             serde_json::to_value(self.search_availability().with_head(search_head))?;
-        Ok(status)
+        response.finish(status)
     }
 
     /// The plan of one producer run. Reads and hashes files and the retained

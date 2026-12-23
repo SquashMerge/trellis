@@ -511,6 +511,7 @@ const EXPLORE_SPEC: ToolSpec = ToolSpec {
         "offset",
         "expectedBasis",
         "instance",
+        "metric",
     ],
     required: &["schemaVersion", "target"],
     validate: explore_args,
@@ -608,8 +609,30 @@ fn explore_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     }) {
         return Err(r.bad("detail"));
     }
+    if !o.get("metric").is_none_or(|metric| {
+        metric.as_str().is_some_and(|metric| {
+            metric
+                .parse::<crate::metrics_ranked::RankedMetric>()
+                .is_ok()
+        }) && o
+            .get("aspects")
+            .and_then(Value::as_array)
+            .is_some_and(|aspects| aspects.iter().any(|aspect| aspect == "metrics"))
+    }) {
+        return Err(r.bad("metric"));
+    }
     if o.contains_key("offset")
         && o.get("aspects").and_then(Value::as_array).map(Vec::len) != Some(1)
+    {
+        return Err(r.bad("offset"));
+    }
+    if o.get("offset")
+        .and_then(super::wire::uint)
+        .is_some_and(|offset| offset > 0)
+        && o.get("aspects")
+            .and_then(Value::as_array)
+            .is_some_and(|aspects| aspects.iter().any(|aspect| aspect == "metrics"))
+        && !o.contains_key("expectedBasis")
     {
         return Err(r.bad("offset"));
     }
@@ -652,10 +675,14 @@ fn field_message(name: &str, field: &str) -> &'static str {
              {indexGeneration, indexRevision}"
         }
         (_, "limit") => "`limit` must be an integer from 1 to 50",
+        ("trellis_explore", "offset") => {
+            "`offset` must be a non-negative integer with exactly one aspect; above 0, \
+             \"metrics\" also needs `expectedBasis`"
+        }
         (_, "offset") => "`offset` must be a non-negative integer, such as page.nextOffset",
         ("trellis_explore", "target") => "`target` must be a nonempty literal indexed selector",
         ("trellis_explore", "kind") => {
-            "`kind` must be symbol, file, directory, endpoint, layer, app or rule"
+            "`kind` must be symbol, file, directory, endpoint, layer, app, rule or workspace"
         }
         ("trellis_explore", "instance") => {
             "`instance` must be a rule instance as a rules row's nextCall gives it: {target, \
@@ -665,6 +692,10 @@ fn field_message(name: &str, field: &str) -> &'static str {
             "`aspects` must be a nonempty array of distinct exploration aspects"
         }
         ("trellis_explore", "detail") => "`detail` must be \"compact\" or \"full\"",
+        ("trellis_explore", "metric") => {
+            "`metric` must be cognitive, cyclomatic, loc or parameters, with explicit \
+             aspects containing \"metrics\""
+        }
         ("trellis_rules_for", "paths") => {
             "`paths` must be 1 to 20 distinct checkout-relative file paths, not globs: no `*` \
              or `?`, no empty, `.` or `..` segment, each at most 4096 bytes"
