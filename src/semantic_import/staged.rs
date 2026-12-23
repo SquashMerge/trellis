@@ -20,6 +20,7 @@ use super::{
         BasisFor, Bytes, DocumentJoinState, GlobalJoinReads, JoinFacts, JoinSink, JoinStore,
         MethodSummary, OccurrenceRow, ProofIdentities, ProofRef, RelationshipRow,
     },
+    keys::rust_crate_and_impl_type,
     mapped_range, occurrence_endpoints, range_endpoints, rejoin_provenance_id, source_role_sites,
 };
 use crate::{
@@ -719,7 +720,9 @@ fn decode_reserved_claim(
 /// A delta join's copy scan (#1656): the symbols whose global facts the documents the delta
 /// does not inherit may change, held within the scan's own allowance. Captured discovery loads every
 /// document's claims; a candidate (a `delta_copies` row) any of whose claims names one of the
-/// symbols is dropped there, and settled.
+/// symbols is dropped there, and settled. So is one that names an item of a Rust trait `impl` for
+/// one of them: whether the type is declared decides whether an undefined item is external
+/// (#1817).
 struct DeltaScan {
     symbols: HashSet<String>,
 }
@@ -727,20 +730,26 @@ struct DeltaScan {
 impl DeltaScan {
     /// Whether any of `claims` names a scanned symbol.
     fn names(&self, claims: &DocumentClaims) -> bool {
+        let scanned = |text: &str| {
+            self.symbols.contains(text)
+                || rust_crate_and_impl_type(text)
+                    .and_then(|(_, self_type)| self_type)
+                    .is_some_and(|self_type| self.symbols.contains(&self_type))
+        };
         claims
             .claims
             .iter()
-            .any(|claim| names_any(&claim.envelope.raw, &self.symbols))
+            .any(|claim| names_any(&claim.envelope.raw, &scanned))
     }
 }
 
-/// Whether any string anywhere in a claim's raw fact is one of `symbols`: its symbol, a
+/// Whether any string anywhere in a claim's raw fact is `scanned`: its symbol, a
 /// relationship's, an enclosing symbol or a signature occurrence's.
-fn names_any(value: &serde_json::Value, symbols: &HashSet<String>) -> bool {
+fn names_any(value: &serde_json::Value, scanned: &impl Fn(&str) -> bool) -> bool {
     match value {
-        serde_json::Value::String(text) => symbols.contains(text),
-        serde_json::Value::Array(items) => items.iter().any(|item| names_any(item, symbols)),
-        serde_json::Value::Object(fields) => fields.values().any(|item| names_any(item, symbols)),
+        serde_json::Value::String(text) => scanned(text),
+        serde_json::Value::Array(items) => items.iter().any(|item| names_any(item, scanned)),
+        serde_json::Value::Object(fields) => fields.values().any(|item| names_any(item, scanned)),
         _ => false,
     }
 }
@@ -3694,11 +3703,34 @@ fn stage_copy_candidates(
         crate::store::staging::give_up_scan(conn)?;
         return Ok(());
     }
+    // Whether a package's crate root is declared decides whether its undefined names are
+    // external (#1817). The manifest can stay the same while a root file is added or removed,
+    // and any inherited document may name the package, so a root that appears or disappears
+    // copies nothing. Only a definition declares it, as in `may_be_declared`. The scratch still
+    // holds only the base copies' symbols here.
+    if exists(
+        conn,
+        "SELECT 1 FROM scratch.delta_prior_symbols p \
+         WHERE p.symbol GLOB 'rust-analyzer cargo * crate/' AND p.defined \
+         AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.symbol=p.symbol AND c.presence=1) \
+         UNION ALL \
+         SELECT 1 FROM claims c JOIN coverage v ON v.source_ord=c.source_ord \
+         WHERE v.inherited=0 AND c.symbol GLOB 'rust-analyzer cargo * crate/' AND c.presence=1 \
+         AND NOT EXISTS(SELECT 1 FROM scratch.delta_prior_symbols p \
+                        WHERE p.symbol=c.symbol AND p.defined) \
+         AND NOT EXISTS(SELECT 1 FROM claims i JOIN coverage w ON w.source_ord=i.source_ord \
+                        WHERE i.symbol=c.symbol AND i.presence=1 AND w.inherited=1) \
+         LIMIT 1",
+        &[],
+    )? {
+        crate::store::staging::give_up_scan(conn)?;
+        return Ok(());
+    }
     // The delta copies' presence symbols join the base copies' in the in-memory scratch,
     // under its cap.
     if !crate::store::staging::scratch_write(conn, || {
         conn.execute(
-            "INSERT OR IGNORE INTO scratch.delta_prior_symbols SELECT DISTINCT c.symbol FROM claims c \
+            "INSERT OR IGNORE INTO scratch.delta_prior_symbols SELECT DISTINCT c.symbol,0 FROM claims c \
              JOIN coverage v ON v.source_ord=c.source_ord \
              WHERE v.inherited=0 AND c.symbol IS NOT NULL AND substr(c.symbol,1,6)<>'local '",
             [],

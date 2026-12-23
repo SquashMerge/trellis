@@ -345,6 +345,8 @@ Admission records a determined target in each claim's envelope as `cargoTarget: 
 
 *Amended by [#1602: a symbol key the producer shares is left out, not the artifact](../amendments/contract-v1/1602-shared-symbol-keys.md).*
 
+*Amended by [#1817: an undefined name in the checkout's own crates is not external](../amendments/contract-v1/1817-undeclared-module-paths.md).*
+
 ## Measured anchor joins
 
 | Record.field | Type / nullability | Invariant | Failure or disposition |

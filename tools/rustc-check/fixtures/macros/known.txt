@@ -22,10 +22,10 @@ two-modules/first: producer call: app/src/twice_a/shared.rs:3 `pick`
 two-modules/second: missing: app/src/twice_a/shared.rs:3 `pick`
 
 # Two modules include one file. Its call is listed twice: without a target, and as a producer call at
-# the function's own `include!`. The calls of the function in it are taken for calls of something
-# else and left out.
-two-includes/included: missing: included/src/lib.rs:15:11 `same`
-two-includes/included: missing: included/src/lib.rs:15:27 `same`
+# the function's own `include!`. The calls of the function in it are listed without a target, since no
+# module that rust-analyzer describes declares it (#1817).
+two-includes/included: unbound: included/src/lib.rs:15:11 `same`
+two-includes/included: unbound: included/src/lib.rs:15:27 `same`
 two-includes/left: repeated: included/src/piece.rs:2 `selected`
 two-includes/left: unbound, producer call: included/src/piece.rs:2 `selected`
 two-includes/right: repeated: included/src/piece.rs:2 `selected`
