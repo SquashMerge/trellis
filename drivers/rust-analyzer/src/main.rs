@@ -1308,21 +1308,24 @@ fn write_index(
     use protobuf::Message as _;
     /// `scip.Index.documents`, between `metadata` (1) and `external_symbols` (3).
     const DOCUMENTS: u32 = 2;
-    let mut out = protobuf::CodedOutputStream::new(out);
+    let mut coded = protobuf::CodedOutputStream::new(&mut *out);
     scip_types::Index {
         metadata: Some(metadata).into(),
         ..Default::default()
     }
-    .write_to(&mut out)?;
+    .write_to(&mut coded)?;
     for document in documents {
-        out.write_tag(DOCUMENTS, protobuf::rt::WireType::LengthDelimited)?;
-        out.write_message_no_tag(*document)?;
+        coded.write_tag(DOCUMENTS, protobuf::rt::WireType::LengthDelimited)?;
+        coded.write_message_no_tag(*document)?;
     }
     scip_types::Index {
         external_symbols,
         ..Default::default()
     }
-    .write_to(&mut out)?;
+    .write_to(&mut coded)?;
+    // This hands its bytes to `out`, but does not flush `out`.
+    coded.flush()?;
+    drop(coded);
     out.flush()?;
     Ok(())
 }
@@ -1386,8 +1389,11 @@ mod output_tests {
             symbols,
             ..Default::default()
         };
+        // Larger than the stream's 8 KiB buffer, so it is written in several parts.
+        let long = document("a.rs", vec![symbol(&"a".repeat(80)); 250]);
+        assert!(long.write_to_bytes().unwrap().len() > 16 * 1024);
         let documents = [
-            document("a.rs", vec![symbol("a"); 200]),
+            long,
             document("", Vec::new()),
             document("b.rs", vec![symbol("b")]),
         ];
@@ -1434,6 +1440,70 @@ mod output_tests {
             assert_eq!(out.bytes, whole.len() as u64);
             assert_eq!(out.sha256.finalize(), Sha256::digest(&whole));
         }
+    }
+
+    /// A file that takes `room` bytes, and then fails, or that fails when flushed.
+    struct Failing {
+        room: usize,
+        flushes: bool,
+    }
+
+    impl Write for Failing {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.room == 0 {
+                return Err(std::io::Error::other("write failed"));
+            }
+            let written = bytes.len().min(self.room);
+            self.room -= written;
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.flushes {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("flush failed"))
+            }
+        }
+    }
+
+    /// A failed write or flush is returned, at whichever byte it happens, so no `done` follows
+    /// a short file. The sidecar goes through the buffer the driver gives it.
+    #[test]
+    fn a_failed_write_or_flush_is_returned() {
+        let document = scip_types::Document {
+            relative_path: "a".repeat(20 * 1024),
+            ..Default::default()
+        };
+        let index = |out: &mut Failing| {
+            write_index(out, emit::metadata("file:///w"), &[&document], Vec::new())
+                .map_err(|error| format!("{error:#}"))
+        };
+        let entry = json!({"path": "a".repeat(20 * 1024)}).to_string();
+        let sidecar = |out: &mut Failing| {
+            let mut out = Hashed {
+                out: std::io::BufWriter::new(out),
+                bytes: 0,
+                sha256: Sha256::new(),
+            };
+            write_sidecar(&mut out, &[&entry]).map_err(|error| error.to_string())
+        };
+        failures_are_returned(index);
+        failures_are_returned(sidecar);
+    }
+
+    fn failures_are_returned(write: impl Fn(&mut Failing) -> Result<(), String>) {
+        let file = |room, flushes| Failing { room, flushes };
+        let mut whole = file(usize::MAX, true);
+        write(&mut whole).unwrap();
+        let length = usize::MAX - whole.room;
+        write(&mut file(length, true)).unwrap();
+        for room in [0, 1, 10 * 1024, length - 1] {
+            let error = write(&mut file(room, true)).unwrap_err();
+            assert!(error.contains("write failed"), "{room}: {error}");
+        }
+        let error = write(&mut file(length, false)).unwrap_err();
+        assert!(error.contains("flush failed"), "{error}");
     }
 }
 
