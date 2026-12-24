@@ -906,6 +906,7 @@ impl SelectedRead<'_> {
                 checkout,
                 &identity.root_key,
                 &trellis::daemon::hook_turn::TurnArgs::parse(args)?,
+                &std::time::Instant::now,
                 request_deadline,
             ),
             Operation::Index => cli_index(checkout, identity, args),

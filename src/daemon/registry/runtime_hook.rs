@@ -7,6 +7,9 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// The clock a turn's deadline is on.
+type TurnClock<'a> = &'a (dyn Fn() -> Instant + Sync);
+
 impl CheckoutRegistry {
     fn turn_now(&self) -> Instant {
         self.clock_override.unwrap_or_else(Instant::now)
@@ -24,7 +27,7 @@ impl CheckoutRegistry {
     }
 
     /// Record `key`'s baseline for `turn`, for the begin that took `ticket`, with the turn
-    /// start's `borrowed` result within the daemon's cap, unless `deadline` has passed: the
+    /// start's `borrowed` result within the daemon's cap, unless `at` is past `deadline`: the
     /// client stopped waiting, and the turn may already be under way. Either refusal leaves the
     /// key without a baseline: `timeout` past the deadline, `no_baseline` when a later begin
     /// started meanwhile. `Ok` says whether the baseline kept the result.
@@ -37,9 +40,10 @@ impl CheckoutRegistry {
         pin: IndexPin,
         rules_hash: Option<String>,
         borrowed: Option<turn::Borrowed>,
+        at: Instant,
         deadline: Instant,
     ) -> Result<bool, Reason> {
-        if Instant::now() >= deadline {
+        if at >= deadline {
             return Err(Reason::Timeout);
         }
         let now = self.turn_now();
@@ -127,13 +131,14 @@ impl CheckoutRuntime {
         &self,
         head: IndexPin,
         rules_hash: Option<&str>,
+        now: TurnClock<'_>,
         cutoff: Instant,
     ) -> Option<turn::Borrowed> {
         let hash = rules_hash?;
         let scheduler = self.resources().ok()?.scheduler.clone();
-        let wait = cutoff.saturating_duration_since(Instant::now());
+        let wait = cutoff.saturating_duration_since(now());
         let mut check = || {
-            anyhow::ensure!(Instant::now() < cutoff, "deadline_exceeded");
+            anyhow::ensure!(now() < cutoff, "deadline_exceeded");
             Ok(())
         };
         scheduler
@@ -161,21 +166,20 @@ impl CheckoutRuntime {
         base: IndexPin,
         borrowed: Option<&turn::Borrowed>,
         start_rules: Option<&str>,
+        now: TurnClock<'_>,
         deadline: Instant,
     ) -> anyhow::Result<Result<Value, (Reason, Option<String>)>> {
         let args = json!({ "base": base });
         let head_only = json!({});
         let mut check = || {
-            anyhow::ensure!(Instant::now() < deadline, "deadline_exceeded");
+            anyhow::ensure!(now() < deadline, "deadline_exceeded");
             Ok(())
         };
         // One cutoff for every wait for the owner, base and head together, which keeps the
         // reserve for the diff.
-        let owner_cutoff = deadline
-            .checked_sub(turn::DIFF_RESERVE)
-            .unwrap_or_else(Instant::now);
+        let owner_cutoff = deadline.checked_sub(turn::DIFF_RESERVE).unwrap_or_else(now);
         let error = loop {
-            let wait = owner_cutoff.saturating_duration_since(Instant::now());
+            let wait = owner_cutoff.saturating_duration_since(now());
             // Chosen again on each pass: a rules edit meanwhile moves the diff to the pin route.
             let current = self.rules_hash();
             let route = borrowed.filter(|borrowed| {
@@ -318,12 +322,16 @@ fn not_settled(error: NotSettled) -> Value {
 ///
 /// An `Err` is an invalid request or external SQLite contention, which the caller retries
 /// within its deadline.
+///
+/// `now` is the clock that `deadline` is on: the daemon passes the real one. Only the settle
+/// always reads the real one, and a test's clock moves only after it (#1887).
 pub fn hook_turn(
     registry: &Arc<tokio::sync::Mutex<CheckoutRegistry>>,
     handle: &tokio::runtime::Handle,
     checkout: &CheckoutRuntime,
     key: &str,
     args: &TurnArgs,
+    now: TurnClock<'_>,
     deadline: Instant,
 ) -> anyhow::Result<Value> {
     let key = TurnKey {
@@ -344,15 +352,16 @@ pub fn hook_turn(
                 Err(error) => return Ok(not_settled(error)),
             };
             // A settle that ended at the deadline is too late to start the turn from.
-            if Instant::now() >= deadline {
+            if now() >= deadline {
                 return Ok(turn::not_checked(Reason::Timeout, None));
             }
+            reached(registry, handle, "begin_settled");
             let rules_hash = checkout.rules_hash();
             // The head's result, with time kept to record the baseline without it.
             let cutoff = deadline
                 .checked_sub(turn::BORROW_RESERVE)
-                .unwrap_or_else(Instant::now);
-            let borrowed = checkout.borrow_head(head, rules_hash.as_deref(), cutoff);
+                .unwrap_or_else(now);
+            let borrowed = checkout.borrow_head(head, rules_hash.as_deref(), now, cutoff);
             reached(registry, handle, "begin_committing");
             // The deadline is checked again under the registry lock, at the commit.
             let recorded = handle.block_on(async {
@@ -363,6 +372,7 @@ pub fn hook_turn(
                     head,
                     rules_hash,
                     borrowed,
+                    now(),
                     deadline,
                 )
             });
@@ -402,6 +412,7 @@ pub fn hook_turn(
                 baseline.pin,
                 baseline.borrowed.as_ref(),
                 baseline.rules_hash.as_deref(),
+                now,
                 deadline,
             )? {
                 Ok(diff) => diff,
