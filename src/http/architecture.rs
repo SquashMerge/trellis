@@ -161,7 +161,8 @@ struct OwnerState {
     retry_at: Option<Instant>,
     retries: u32,
     /// When the live head and rules, whose build last failed in a way that may pass, are due
-    /// another attempt.
+    /// another attempt. `None` once they change: a failure that answers them then, published
+    /// before the change, is due at once.
     later: Option<Later>,
     /// The head whose build this owner skipped because a semantic catch-up of that same head
     /// was queued (#1313 T10b): the catch-up's publication supersedes it. The semantic
@@ -228,13 +229,14 @@ impl OwnerState {
     }
 
     /// Whether the published failure of the head and rules last read may pass, and is due
-    /// another attempt.
+    /// another attempt. `publish_passing` schedules each failure of the live ones, a panic
+    /// too, so an attempt that fails again is never due at once.
     fn later_due(&self) -> bool {
         self.live_answer().is_some_and(|p| p.report_once)
             && self
                 .later
                 .as_ref()
-                .is_some_and(|later| later.due <= Instant::now())
+                .is_none_or(|later| later.due <= Instant::now())
     }
 
     /// Whether the head and rules last read need a build: nothing published answers them, or
@@ -251,6 +253,13 @@ impl OwnerState {
         self.live
             .as_ref()
             .is_some_and(|live| self.deferred != Some(live.key.pin) && self.unanswered())
+    }
+
+    /// Whether `key` was the head's build, and a step read its head or rules as changed
+    /// meanwhile. Its failure is of an old input: it is not published, and uses none of the
+    /// new one's retries (#1877).
+    fn moved(&self, key: &CoreKey) -> bool {
+        self.head == Some(key.pin) && self.live.as_ref().is_some_and(|live| live.key != *key)
     }
 
     /// Publish a failure that may pass, and set when the live head and rules are tried again.
@@ -558,7 +567,9 @@ impl ArchitectureOwner {
                         pin: running.pin,
                         rules_hash: running.rules_hash,
                     };
-                    state.publish_passing(key, CoreFailure::panicked(), running.specifiers);
+                    if !state.moved(&key) {
+                        state.publish_passing(key, CoreFailure::panicked(), running.specifiers);
+                    }
                 }
                 drop(state);
                 self.changed.notify_all();
@@ -1314,7 +1325,7 @@ impl DaemonState {
             // #1376 part 2: a proposal is built only once the head's own core is.
             state.proposal.retain_current(head, &head_key.rules_hash);
             let key = if building_head && !defer {
-                if state.later_due() {
+                if state.later.is_some() && state.later_due() {
                     // One build: its quick retries were used up before it was published.
                     state.retries = CONTENTION_RETRIES;
                 }
@@ -1462,9 +1473,7 @@ impl DaemonState {
         // the hook proves this operation is still current afterwards.
         let built = recheck_build(check().and(built), || self.architecture_current_rules(&key));
         let mut state = owner.state.lock().unwrap();
-        // The head's build, whose head or rules a step read as changed meanwhile: its failure
-        // is of an old input, so it uses none of the new one's retries (#1877).
-        let moved = pin == head && state.live.as_ref().is_some_and(|live| live.key != key);
+        let moved = state.moved(&key);
         let finished = state.finish_running();
         let built = if built.as_ref().is_err_and(cancelled) {
             built
@@ -2516,6 +2525,46 @@ mod tests {
             later.failures
         }
 
+        /// Wait for the owner to settle, making each quick retry due at once.
+        fn settle_retrying_at_once(&self) {
+            let owner = &self.state.architecture.0;
+            let deadline = Instant::now() + crate::testing::HANG_BACKSTOP;
+            let mut state = owner.state.lock().unwrap();
+            while state.hinted || state.stepping || state.retry_at.is_some() {
+                if state.retry_at.is_some() {
+                    state.retry_at = Some(Instant::now());
+                    owner.changed.notify_all();
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "the owner did not settle");
+                state = owner.changed.wait_timeout(state, left).unwrap().0;
+            }
+        }
+
+        /// Read the head and rules as a step does, without giving the owner a turn.
+        fn observe_only(&self) {
+            let response = self.state.store.evidence_response_daemon_local().unwrap();
+            let rules = response.owner_rules_at(None);
+            let live = Live::new(response.selected_pin(None).unwrap(), &rules);
+            self.state
+                .architecture
+                .0
+                .state
+                .lock()
+                .unwrap()
+                .observe(live);
+        }
+
+        /// Rules A, whose build failed in a way that may pass. The next build succeeds.
+        fn failed_a(&self) {
+            self.write("", Some("a"));
+            self.fail_next_build("an ordinary fault");
+            self.step();
+            self.state.await_architecture_idle_for_tests();
+            assert!(self.explored().is_err());
+            self.stop_failing();
+        }
+
         fn stop_failing(&self) {
             self.state.set_architecture_hook_for_tests(Arc::new(|_| {}));
         }
@@ -2713,6 +2762,74 @@ mod tests {
         assert_eq!(minutes, [1, 2, 4, 8, 16, 32, 60, 60, 60, 60]);
     }
 
+    /// #1877: rules A fail, change to B or to a file that does not load, and return before
+    /// anything else is built. Their failure answers again, and is built again at once.
+    #[test]
+    fn a_failure_whose_rules_return_is_built_again() {
+        for other in [Some("b"), None] {
+            let edits = RulesEdits::new();
+            let builds = edits.builds();
+            edits.failed_a();
+            edits.write("", other);
+            edits.observe_only();
+            edits.write("", Some("a"));
+            edits.step();
+            edits.answered(builds + 2);
+        }
+    }
+
+    /// #1877: a directory's structure reads the core of no rules while the file does not load.
+    /// The failure of the file's earlier rules does not stand in for that core.
+    #[test]
+    fn a_broken_file_after_a_failure_that_may_pass_gets_its_core() {
+        let edits = RulesEdits::new();
+        let builds = edits.builds();
+        edits.failed_a();
+        edits.write("", None);
+        edits.step();
+        edits.state.await_architecture_idle_for_tests();
+        assert_eq!(edits.builds(), builds + 2);
+        let pin = head(&edits.state);
+        let structure = edits.state.architecture_published_mapped(
+            pin,
+            &[],
+            CoreRules::Exactly(None),
+            &mut || Ok(()),
+        );
+        assert!(structure.is_ok(), "{:?}", structure.err());
+        assert!(!edits.state.architecture_owes(pin));
+        edits.write("", Some("a"));
+        edits.step();
+        edits.answered(builds + 3);
+    }
+
+    /// #1877: a build that panics every time waits for its next attempt like any failure that
+    /// may pass, also when its rules changed and returned.
+    #[test]
+    fn a_build_that_panics_every_time_is_not_built_in_a_loop() {
+        let edits = RulesEdits::new();
+        let builds = edits.builds();
+        edits.write("", Some("a"));
+        edits.state.set_architecture_hook_for_tests(Arc::new(|at| {
+            assert_ne!(at, "resolving", "injected build panic");
+        }));
+        let fails_once_more = |builds: usize, failures: u32| {
+            for _ in 0..3 {
+                edits.step();
+                edits.state.await_architecture_idle_for_tests();
+                assert_eq!(edits.builds(), builds);
+            }
+            assert!(edits.explored().is_err());
+            assert_eq!(edits.make_later_due(), failures);
+        };
+        fails_once_more(builds + 1, 1);
+        fails_once_more(builds + 2, 2);
+        edits.write("", Some("b"));
+        edits.observe_only();
+        edits.write("", Some("a"));
+        fails_once_more(builds + 3, 1);
+    }
+
     /// #1877: a failure that the same head and rules repeat is never built again.
     #[test]
     fn a_failure_that_repeats_is_not_built_again() {
@@ -2767,13 +2884,10 @@ mod tests {
         let edits = RulesEdits::new();
         let builds = edits.builds();
         edits.write("", Some("old"));
-        let owner = &edits.state.architecture.0;
+        edits.observe_only();
         {
             // The old rules' last retry is due soon.
-            let mut state = owner.state.lock().unwrap();
-            let response = edits.state.store.evidence_response_daemon_local().unwrap();
-            let rules = response.owner_rules_at(None);
-            state.observe(Live::new(response.selected_pin(None).unwrap(), &rules));
+            let mut state = edits.state.architecture.0.state.lock().unwrap();
             state.retries = CONTENTION_RETRIES;
             state.retry_at = Some(Instant::now() + CONTENTION_RETRY);
         }
@@ -2782,6 +2896,7 @@ mod tests {
             .state
             .set_architecture_fault_for_tests("prepare", "storage_busy: test".into());
         edits.step();
+        edits.settle_retrying_at_once();
         edits.answered(builds + 2);
     }
 
@@ -2818,8 +2933,42 @@ mod tests {
                     }
                 }));
             drop(release);
+            edits.settle_retrying_at_once();
             edits.answered(builds + 3);
         }
+    }
+
+    /// #1877: a panic in a build whose rules changed meanwhile is a failure of old rules. It is
+    /// not published, where it would take the place of a core.
+    #[test]
+    fn a_panic_after_the_rules_changed_is_not_published() {
+        let edits = RulesEdits::new();
+        let builds = edits.builds();
+        let (entered, reached) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let once = Mutex::new(Some((entered, held)));
+        edits
+            .state
+            .set_architecture_hook_for_tests(Arc::new(move |at| {
+                if at != "resolving" {
+                    return;
+                }
+                let first = once.lock().unwrap().take();
+                if let Some((entered, held)) = first {
+                    entered.send(()).unwrap();
+                    let _ = held.recv_timeout(crate::testing::HANG_BACKSTOP);
+                    panic!("injected build panic");
+                }
+            }));
+        edits.write("", Some("old"));
+        edits.step();
+        reached.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
+        edits.write("", Some("new"));
+        edits.step();
+        drop(release);
+        edits.answered(builds + 2);
+        let state = edits.state.architecture.0.state.lock().unwrap();
+        assert!(state.published.iter().all(|p| p.outcome.is_ok()));
     }
 
     /// #1877: context added to a busy error does not make it an ordinary fault, and text that
