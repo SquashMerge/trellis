@@ -806,12 +806,20 @@ fn warnings(short: &Value, whole: &Value, found: &mut Vec<String>) {
         })
         .collect();
     let detail = &whole["meta"];
-    if given.contains_key("coverageIncomplete")
-        && ["endpoints", "rules", "metrics"]
-            .iter()
-            .any(|observed| detail[*observed].is_object())
-    {
+    // `meta.rules` alone is only the rules file that a declaration or a symbol names.
+    let observed = [
+        &detail["endpoints"],
+        &detail["metrics"],
+        &detail["rules"]["check"],
+    ]
+    .iter()
+    .any(|observed| observed.is_object());
+    if observed && given.contains_key("coverageIncomplete") {
         found.push("an observed section is not explained by observedOnly".to_owned());
+    }
+    // The rules of a symbol, or of a file that isn't indexed.
+    if whole["aspect"] == "rules" && !observed && given.contains_key("observedOnly") {
+        found.push("rules that nothing was checked for have observedOnly".to_owned());
     }
     for warning in detail["labels"]["warnings"].as_array().unwrap() {
         let code = warning["code"].as_str().unwrap();

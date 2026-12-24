@@ -347,6 +347,7 @@ async fn explore_short_every_partial_answer_says_why() {
         ("symbol", "src/lib.rs::hides", "callees", "unmeasuredSource"),
         ("file", "src/lib.rs", "references", "unmeasuredSource"),
         ("file", "web/bad.js", "metrics", "unmeasuredSource"),
+        ("file", "web/bad.js", "declaration", "coverageIncomplete"),
         ("workspace", ".", "metrics", "unmeasuredSource"),
         ("file", "src/lib.rs", "metrics", "observedOnly"),
         ("file", "src/lib.rs", "rules", "observedOnly"),

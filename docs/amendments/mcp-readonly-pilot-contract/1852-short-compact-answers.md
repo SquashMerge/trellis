@@ -53,7 +53,7 @@ envelope only.
 | `macroText` | callers: the gaps left don't spell the name in code: other macro text, the name in a string, or a followed include. Never beside the two codes above | documents |
 | `unverifiedInclude` | callers: an `OUT_DIR` include wasn't verified, so the file it includes could hold a call. This is beyond the `textual` claim (#1795) | documents, whatever else they hold |
 | `earlierSitesUncounted` | callers and callees: this is the last page, read without `expectedBasis`, so the sites of earlier pages aren't in its counts and it can't prove the whole list. Pass `expectedBasis` to count them all (#1700) | none |
-| `observedOnly` | rules, endpoints, metrics and structure report what the index holds, not a whole relation | none |
+| `observedOnly` | rules, endpoints, metrics and structure report what the index holds, not a whole relation; for an endpoint's call lists, which function handles it | none |
 | `unjudgedReferences` | rules: unresolved references that access rules didn't judge | references |
 | `unjudgedEndpointCalls` | rules: endpoint calls that access rules didn't judge, as their endpoint is unresolved | calls |
 | `unjudgedCalls` | rules: calls that access rules didn't judge, as their inheritance isn't proved | calls |
@@ -71,9 +71,10 @@ envelope only.
   says it more exactly.
 - `observedOnly` comes with every rules, endpoints and metrics section, except the rules of a
   symbol or of a file that isn't indexed. It also comes with an endpoint's `declaration`,
-  `callers` and `callees`, and with a partial structure section. So it is no news by itself.
-  What the answer counts as not read or not judged has its own code beside it. An endpoint's
-  `callees` can be `complete` for the handler that was found: the code is about finding it.
+  `callers` and `callees`, and with a structure section whose references are partial. So it is
+  no news by itself. What the answer counts as not read or not judged has its own code beside
+  it. An endpoint's `callees` can be `complete` for the handler that was found: the code is
+  about finding it.
 - The relation `noFileSelected` concerns has `noFileSelected` in its `limits`.
 - Counts of the same code add up across an envelope's sections. A document that several
   sections count is counted once for each.
