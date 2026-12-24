@@ -32,6 +32,8 @@ file to search although the target exists. That relation's `completeness.status`
 matches `paths`. The section's labels are `partial`, with a `noFileSelected` warning of the
 same text. The counts are those of an empty relation: a file that wasn't searched adds no gap.
 
+*Amended by [#1852: a compact answer has the code in the relation's `limits` and in its warnings, without the text](1852-short-compact-answers.md#warnings-are-codes).*
+
 | Header | Has no file to search when `paths` select |
 | --- | --- |
 | `meta.references.out`, also in `structure`, where a workspace target's files are all files | none of the target's files |

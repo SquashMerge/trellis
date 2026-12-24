@@ -8,8 +8,9 @@ use crate::store::unmeasured::{Probe, Unmeasured, callee_gaps};
 use crate::store::{
     AutoRunLabels, EvidenceResponse, ReadRevision, SelectedDocument, SelectedIntegrity, Store,
     V8NativeScope, id_codec, native_first, read_native_calls_v8, read_native_coverage_v8,
-    read_native_declarations_v8, read_semantic_history, read_semantic_tuple_for_call,
-    semantic_display, semantic_payload, semantic_pin_key, v8_native_scope_for, v8_owner_scope_for,
+    read_native_declarations_v8, read_native_macro_expansions, read_semantic_history,
+    read_semantic_tuple_for_call, semantic_display, semantic_payload, semantic_pin_key,
+    v8_native_scope_for, v8_owner_scope_for,
 };
 use crate::{
     graph_query::{
@@ -227,6 +228,7 @@ impl SnapshotGraphSource<'_> {
             key: key.clone(),
             declarations,
             calls,
+            macro_expansions: read_native_macro_expansions(self.db, &scope)?,
             native_coverage,
             native_provenance,
             semantic,
@@ -1672,6 +1674,7 @@ impl Enrichment<'_, '_> {
             });
             self.edges.push(GraphEdge {
                 call_site_count: 1,
+                macro_call_sites: 0,
                 call: call.clone(),
                 from: call.owner_syntax_id.clone(),
                 to: step.target.clone(),

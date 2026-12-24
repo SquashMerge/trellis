@@ -1309,11 +1309,14 @@ pub struct McpItemSource {
     pub document: McpDocumentVersion,
     pub lines: Option<McpLines>,
     pub stable_lookup_key: Option<String>,
+    /// #1852: the item is in the token tree of a macro call that the parser measured.
+    pub in_macro: bool,
 }
 
 struct McpCheckedSource {
     document: McpDocumentVersion,
     lines: McpSelectedLines,
+    macro_expansions: Vec<crate::native_records::Range>,
 }
 
 impl McpCheckedSource {
@@ -1322,6 +1325,7 @@ impl McpCheckedSource {
             document: self.document.clone(),
             lines: self.lines.range(range)?,
             stable_lookup_key: None,
+            in_macro: crate::native_evidence::in_macro_expansion(&self.macro_expansions, range),
         })
     }
 }
@@ -1435,6 +1439,7 @@ impl EvidenceResponse {
                 provenance_id: declaration.provenance_id.to_string(),
             },
             lines: McpSelectedLines::new(bytes),
+            macro_expansions: super::read_native_macro_expansions(&self.db, &scope)?,
         })
     }
 }

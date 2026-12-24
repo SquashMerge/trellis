@@ -4,7 +4,7 @@
 - **Owner ruling:** 2026-12-23, owner: a references answer over nothing no longer says `complete` ([#1856](1856-references-no-file.md)); #1863 applies it to the sections #1856 left out
 - **Date:** 2026-12-23
 - **Ratification:** proposed, for ratification under the supervisor's delegation
-- **Amends:** [#1856 Explore](1856-references-no-file.md#explore), [#1744 structure rows and metadata](1744-explore-structure.md#rows-and-metadata)
+- **Amends:** [#1856 Explore](1856-references-no-file.md#explore), [#1744 structure rows and metadata](1744-explore-structure.md#rows-and-metadata), [#1852 warnings are codes](1852-short-compact-answers.md#warnings-are-codes), [#1852 metadata](1852-short-compact-answers.md#metadata)
 
 ## Sections that read the target's files
 
@@ -16,11 +16,25 @@ out every file of the target:
 - `declaration`, except for a workspace or an endpoint target;
 - `rules` of a symbol target.
 
-They claim no completeness, so there is no `note`. A file that was read and is empty gets no
+They claim no completeness, so there is no `note`, and no `limits` in a compact answer. A file that was read and is empty gets no
 warning, nor does a target that has no files.
 
 Unchanged: a [prospective file](1744-explore-parity.md#prospective-files) outside `paths` still
 gives an empty `rules` section with total 0, without a warning.
+
+## Compact answers
+
+Notes and messages are in full detail only (#1852). A compact answer has the code instead:
+
+- `noFileSelected` when `paths` left a relation no file to search, or leave out every file of
+  the target;
+- `indexEmpty` when the index has no files, with or without `paths`, because no filter is at
+  fault there. Full detail says `noFileSelected`, with the message.
+
+A completeness has the code in its `limits` too. With several sections, each section's own
+`meta.labels.warnings` says which section a code belongs to; with one, the envelope's `warnings`
+are that section's. So `meta.source` no longer has `contentHash:null` when `paths` left the file
+out: its section's `noFileSelected` says it.
 
 ## An index without files
 

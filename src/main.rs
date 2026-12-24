@@ -834,10 +834,15 @@ async fn main() -> Result<()> {
             } else {
                 Box::new(stdout)
             };
-            let relayed =
-                client::relay_stdio(stream, &identity, schemas, args.tools, stdout, |deadline| {
-                    client::connect_or_start_until(&socket, start_daemon, deadline)
-                });
+            let relayed = client::relay_stdio(
+                stream,
+                &identity,
+                schemas,
+                args.tools,
+                args.text_results,
+                stdout,
+                |deadline| client::connect_or_start_until(&socket, start_daemon, deadline),
+            );
             #[cfg(feature = "test-support")]
             trellis::telemetry::report_for_tests(trellis::telemetry::Process::Mcp);
             // The last spans flush, bounded, before the process exits.

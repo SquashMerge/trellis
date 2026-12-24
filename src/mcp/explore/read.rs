@@ -480,7 +480,7 @@ fn unsearched(
     documents: &[DocumentKey],
     sources: &BTreeSet<DocumentKey>,
     members: &BTreeSet<DocumentKey>,
-) -> Vec<(Option<&'static str>, String)> {
+) -> Vec<project::NoFile> {
     use crate::references::completeness::{no_file, no_relation_file};
     let relations = [
         (
@@ -506,7 +506,11 @@ fn unsearched(
     .filter(|(view, ..)| !meta["references"][*view].is_null());
     if documents.is_empty() {
         return relations
-            .map(|(_, _, pointer, _)| (Some(pointer), no_file(&json!({}))))
+            .map(|(_, _, pointer, _)| project::NoFile {
+                pointer: Some(pointer),
+                code: "indexEmpty",
+                message: no_file(&json!({})),
+            })
             .collect();
     }
     if !filtered {
@@ -536,7 +540,11 @@ fn unsearched(
     );
     unsearched
         .into_iter()
-        .map(|(relation, pointer)| (Some(pointer), no_relation_file(relation)))
+        .map(|(relation, pointer)| project::NoFile {
+            pointer: Some(pointer),
+            code: "noFileSelected",
+            message: no_relation_file(relation),
+        })
         .collect()
 }
 
@@ -690,6 +698,7 @@ pub(super) fn attempt(
         modern: cx.modern,
         tiers: &tiers,
         compact,
+        text_results: cx.text_results,
     };
     let offset = args
         .get("offset")
@@ -1346,10 +1355,11 @@ pub(super) fn attempt(
             _ => false,
         };
         if filtered && reads_target && included.is_empty() && !members.is_empty() {
-            no_file.push((
-                None,
-                crate::references::completeness::no_target_file(aspect),
-            ));
+            no_file.push(project::NoFile {
+                pointer: None,
+                code: "noFileSelected",
+                message: crate::references::completeness::no_target_file(aspect),
+            });
         }
         sections.push(Section {
             aspect,
@@ -1455,6 +1465,7 @@ fn prospective_attempt(
         modern: cx.modern,
         tiers: &Default::default(),
         compact,
+        text_results: cx.text_results,
     };
     let resolved = candidate("file", path, path, json!({"path":path,"indexed":false}));
     frame.sections(&resolved, &sections, &omitted, check)
@@ -1529,6 +1540,7 @@ fn workspace_attempt(
         modern: cx.modern,
         tiers: &Default::default(),
         compact,
+        text_results: cx.text_results,
     };
     let label = cx
         .root

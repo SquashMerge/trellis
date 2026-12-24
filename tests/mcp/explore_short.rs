@@ -1,0 +1,972 @@
+#![cfg(feature = "test-support")]
+//! #1852: a compact Explore answer says what the full one says, in fewer bytes: the same rows
+//! and counts, every sign of incompleteness as a code, and a page that fits a text client.
+use crate::explore_catalog::{
+    Checkout, Session, codes, completeness, expanded_rows, files, rows, section, success,
+    typed_rows,
+};
+use crate::explore_restore;
+use crate::graph_fixtures::{Publisher, Spec, bind};
+use crate::graph_query_store::ReferenceCheckout;
+use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
+use trellis::{
+    mcp::catalog::ToolSet,
+    store::topology::{TopologyRoots, WorkspaceIdentity},
+};
+
+/// Every row tag an Explore section can hold.
+const TAGS: [&str; 28] = [
+    "app",
+    "configured_dependency",
+    "declaration",
+    "endpoint",
+    "endpoint_site",
+    "governance",
+    "handler",
+    "incoming_call",
+    "language",
+    "membership",
+    "metric",
+    "no_app",
+    "observed_user",
+    "outgoing_call",
+    "producerCalls",
+    "reference_external_package",
+    "reference_group",
+    "reference_module",
+    "reference_production",
+    "reference_test",
+    "reference_unresolved",
+    "references",
+    "rule_external_package",
+    "rule_instance",
+    "rule_test_only",
+    "rule_unassigned",
+    "source_line",
+    "workspace_status",
+];
+
+pub(super) async fn published(spec: &Spec) -> Checkout {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("checkout");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let identity = WorkspaceIdentity::discover(Some(&root), &root)
+        .unwrap()
+        .attach_marker()
+        .unwrap();
+    let mut publisher = Publisher::open(temp.path(), &root);
+    publisher
+        .store
+        .mcp_prepare_virgin_queue_for_tests()
+        .unwrap();
+    publisher.publish(spec);
+    drop(publisher);
+    let topology =
+        TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
+    Checkout::published(temp, identity, topology).await
+}
+
+/// Ask for one aspect in both detail modes and compare them. Adds the row tags it saw.
+fn compare(session: &mut Session, mut arguments: Value, seen: &mut BTreeSet<String>) -> Value {
+    arguments["schemaVersion"] = json!(1);
+    let compact = session.explore(arguments.clone());
+    arguments["detail"] = json!("full");
+    let full = session.explore(arguments.clone());
+    success(&compact);
+    success(&full);
+    for field in ["partial", "truncated"] {
+        if compact["data"]["sections"][0]["page"] == full["data"]["sections"][0]["page"] {
+            assert_eq!(
+                compact.get(field).unwrap_or(&json!(false)),
+                &full[field],
+                "{field}: {compact}"
+            );
+        }
+    }
+    let mut short = compact["data"]["sections"][0].clone();
+    let whole = &full["data"]["sections"][0];
+    // One section's labels are the envelope's.
+    short["meta"]["labels"] = json!({"warnings":compact["warnings"]});
+    explore_restore::same_section(&short, whole);
+    let count = short["rows"].as_array().unwrap().len();
+    let detailed = whole["rows"].as_array().unwrap().len();
+    assert!(count >= detailed, "{arguments}");
+    if full["truncated"] == false {
+        assert_eq!(count, detailed, "{arguments}");
+    }
+    seen.extend(
+        typed_rows(&short)
+            .iter()
+            .map(|row| row["type"].as_str().unwrap().to_owned()),
+    );
+    explained(&compact);
+    compact
+}
+
+/// Nothing hides that an answer is incomplete: a partial or truncated section says so in the
+/// envelope, and a partial one has a code or is cut.
+fn explained(answer: &Value) {
+    if answer["partial"] == true {
+        assert!(
+            !codes(answer).is_empty() || answer["truncated"] == true,
+            "{answer}"
+        );
+    }
+    for warning in answer["warnings"].as_array().into_iter().flatten() {
+        let fields: Vec<_> = warning.as_object().unwrap().keys().collect();
+        assert!(
+            fields == ["code"] || fields == ["code", "count"],
+            "{warning}"
+        );
+    }
+}
+
+/// Restoring the defaults of a compact answer gives back what full detail says, for every row
+/// type and every section.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_restores_every_section_from_its_defaults() {
+    let mut seen = BTreeSet::new();
+    let mut sources = files();
+    sources.retain(|(path, _)| {
+        !["web/package.json", "web/app.js", ".trellis/rules.toml"].contains(path)
+    });
+    sources.extend([
+        // A declared package has its manifest as evidence, with proofs that only full detail has.
+        (
+            "web/package.json",
+            "{\"name\":\"web\",\"dependencies\":{\"react\":\"^19.0.0\"}}\n",
+        ),
+        (
+            "web/app.js",
+            "import './missing.js';\nimport 'node:fs';\nimport 'react';\nimport {util} from './util.js';\n\
+             export async function load() { await fetch('/health'); await fetch('/missing'); util(); }\n",
+        ),
+        ("web/app.test.js", "import {util} from './util.js';\ntest('u', () => { util(); });\n"),
+        ("loose/free.js", "import {util} from '../web/util.js';\nexport function free() { util(); }\n"),
+        (
+            ".trellis/rules.toml",
+            "version = 1\n\
+             [layers.server]\napp = \"srv\"\norder = 1\npaths = [\"src/**\", \"tests/**\"]\n\
+             [layers.web]\napp = \"web\"\norder = 2\npaths = [\"web/app.js\", \"web/app.test.js\"]\n\
+             [layers.util]\napp = \"web\"\norder = 3\npaths = [\"web/util.js\"]\n",
+        ),
+    ]);
+    let checkout = Checkout::with_files(&sources).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for (kind, target, aspects) in [
+        (
+            "workspace",
+            ".",
+            &["declaration", "rules", "endpoints", "metrics", "structure"][..],
+        ),
+        (
+            "directory",
+            "web",
+            &[
+                "declaration",
+                "references",
+                "rules",
+                "endpoints",
+                "metrics",
+                "structure",
+            ],
+        ),
+        (
+            "file",
+            "web/app.js",
+            &[
+                "declaration",
+                "references",
+                "rules",
+                "endpoints",
+                "source",
+                "metrics",
+            ],
+        ),
+        ("file", "web/util.js", &["references", "rules"]),
+        ("layer", "util", &["declaration", "references", "rules"]),
+        (
+            "app",
+            "web",
+            &["declaration", "references", "rules", "structure"],
+        ),
+        ("rule", "$layers", &["rules"]),
+        (
+            "symbol",
+            "src/lib.rs::target",
+            &["declaration", "callers", "rules", "source"],
+        ),
+        ("symbol", "src/lib.rs::caller", &["callees"]),
+        (
+            "endpoint",
+            "GET /health",
+            &["declaration", "callers", "callees", "rules"],
+        ),
+    ] {
+        for aspect in aspects {
+            let answer = compare(
+                &mut session,
+                json!({"kind":kind,"target":target,"aspects":[aspect],"limit":50}),
+                &mut seen,
+            );
+            // The packages its rows name, a declared one with its manifest.
+            if *aspect == "structure" {
+                let packages =
+                    &section(&answer, "structure")["meta"]["structure"]["externalPackages"];
+                assert!(
+                    packages.to_string().contains("web/package.json"),
+                    "{answer}"
+                );
+            }
+        }
+    }
+    // Producer calls and references, which only a semantic import gives.
+    let ReferenceCheckout {
+        temp,
+        identity,
+        topology,
+        ..
+    } = ReferenceCheckout::publish_expanded(true, 5, 3);
+    let checkout = Checkout::published(temp, identity, topology).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for (target, aspect) in [
+        ("src/endpoint.rs::target", "callers"),
+        ("src/lib.rs::caller", "callees"),
+    ] {
+        compare(
+            &mut session,
+            json!({"kind":"symbol","target":target,"aspects":[aspect],"limit":50}),
+            &mut seen,
+        );
+    }
+    let missing: Vec<_> = TAGS.iter().filter(|tag| !seen.contains(**tag)).collect();
+    assert!(missing.is_empty(), "never compared: {missing:?}");
+}
+
+/// Every way a section is partial today, and the code that says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_every_partial_answer_says_why() {
+    let macros = "macro_rules! wrap { ($($t:tt)*) => { $($t)* }; }\n";
+    let hidden = format!("{macros}fn hides() {{ wrap!(helper()); }}\n");
+    let text = "fn says() { let _ = relay!(\"read failed\"); }\n".to_owned();
+    // The file it includes is not in the snapshot, and could hold a caller.
+    let output =
+        "fn built() { let _ = include!(concat!(env!(\"OUT_DIR\"), \"/x.rs\")); }\n".to_owned();
+    let beside = format!("{output}fn says() {{ let _ = relay!(\"helper failed\"); }}\n");
+    let blocked = format!("{output}{hidden}");
+    let missing = "include!(concat!(env!(\"OUT_DIR\"), \"/none.rs\"));\nfn other() {}\n";
+    // The callers of `helper`: what is off, and the codes it gives.
+    for (name, extra, bound, expected) in [
+        ("proved", None, true, vec![]),
+        ("unbound", None, false, vec!["unprovenSites"]),
+        (
+            "name in a macro",
+            Some(&hidden),
+            true,
+            vec!["unprovenMentions"],
+        ),
+        ("a macro's text", Some(&text), true, vec!["macroText"]),
+        (
+            "an unverified include",
+            Some(&output),
+            true,
+            vec!["unverifiedInclude"],
+        ),
+        (
+            "an unverified include and a name in a string",
+            Some(&beside),
+            true,
+            vec!["macroText", "unverifiedInclude"],
+        ),
+        (
+            "an unverified include and a name in a macro",
+            Some(&blocked),
+            true,
+            vec!["unprovenMentions", "unverifiedInclude"],
+        ),
+        (
+            "both",
+            Some(&hidden),
+            false,
+            vec!["unprovenSites", "unprovenMentions"],
+        ),
+    ] {
+        let mut sources = vec![("a.rs", "fn run() { helper(); }\nfn helper() {}\n")];
+        if let Some(extra) = extra {
+            sources.push(("b.rs", extra.as_str()));
+        }
+        let mut spec = Spec::new(&sources);
+        if bound {
+            spec.bindings = vec![bind("run", 0, "helper")];
+        }
+        let checkout = published(&spec).await;
+        let answer = compare(
+            &mut checkout.session(ToolSet::Explore),
+            json!({"kind":"symbol","target":"a.rs::helper","aspects":["callers"]}),
+            &mut BTreeSet::new(),
+        );
+        assert_eq!(codes(&answer), expected, "{name}: {answer}");
+        for warning in answer["warnings"].as_array().into_iter().flatten() {
+            assert_eq!(warning["count"], 1, "{name}: {answer}");
+        }
+    }
+    let checkout = published(&Spec::syntax_only(&[
+        ("src/lib.rs", missing),
+        ("src/a.rs", "pub fn helper() {}\n"),
+    ]))
+    .await;
+    let answer = compare(
+        &mut checkout.session(ToolSet::Explore),
+        json!({"kind":"symbol","target":"src/a.rs::helper","aspects":["callers"]}),
+        &mut BTreeSet::new(),
+    );
+    assert_eq!(answer["partial"], true, "{answer}");
+    assert!(codes(&answer).contains(&"unreadSource"), "{answer}");
+
+    // A callee list whose own body has unmeasured source, and what always is observed only.
+    let sources = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"srv\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", hidden.as_str()),
+        ("src/main.rs", "fn main() {}\n"),
+        ("web/bad.js", "const broken = ;\n"),
+        (
+            ".trellis/rules.toml",
+            "version = 1\n[layers.code]\norder = 1\npaths = [\"src/**\"]\n",
+        ),
+    ];
+    let checkout = Checkout::with_files(&sources).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let routes = Checkout::with_files(&files()).await;
+    let mut routes = routes.session(ToolSet::Explore);
+    let mut missing = Vec::new();
+    for (kind, target, aspect, code) in [
+        ("symbol", "src/lib.rs::hides", "callees", "unmeasuredSource"),
+        ("file", "src/lib.rs", "references", "unmeasuredSource"),
+        ("file", "web/bad.js", "metrics", "unmeasuredSource"),
+        ("workspace", ".", "metrics", "unmeasuredSource"),
+        ("file", "src/lib.rs", "metrics", "observedOnly"),
+        ("file", "src/lib.rs", "rules", "observedOnly"),
+        ("file", "src/lib.rs", "endpoints", "observedOnly"),
+        ("workspace", ".", "declaration", "unmeasuredSource"),
+        ("workspace", ".", "rules", "observedOnly"),
+        ("endpoint", "GET /health", "declaration", "observedOnly"),
+    ] {
+        let session = if kind == "endpoint" {
+            &mut routes
+        } else {
+            &mut session
+        };
+        let answer = compare(
+            session,
+            json!({"kind":kind,"target":target,"aspects":[aspect]}),
+            &mut BTreeSet::new(),
+        );
+        assert_eq!(answer["partial"], true, "{target} {aspect}: {answer}");
+        if !codes(&answer).contains(&code) {
+            missing.push(format!("{target} {aspect} lacks {code}: {answer}"));
+        }
+    }
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+
+    // `paths` that leave a relation no file to search (#1856).
+    for (kind, target, aspect) in [
+        ("symbol", "src/lib.rs::hides", "callers"),
+        ("symbol", "src/lib.rs::hides", "callees"),
+        ("file", "src/lib.rs", "references"),
+        ("workspace", ".", "structure"),
+    ] {
+        let answer = compare(
+            &mut session,
+            json!({"kind":kind,"target":target,"aspects":[aspect],"paths":["nowhere/**"]}),
+            &mut BTreeSet::new(),
+        );
+        assert_eq!(answer["partial"], true, "{aspect}: {answer}");
+        assert!(codes(&answer).contains(&"noFileSelected"), "{answer}");
+        assert!(
+            section(&answer, aspect)["meta"]
+                .to_string()
+                .contains("noFileSelected"),
+            "{answer}"
+        );
+    }
+}
+
+/// What the checker could not judge has a code and its count, beside verdicts that are all
+/// clear.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_counts_what_the_rules_did_not_judge() {
+    let checkout = Checkout::with_files(&[
+        ("web/package.json", "{\"name\":\"web\"}\n"),
+        ("bad/package.json", "{\"name\": broken\n"),
+        ("bad/x.js", "export const x = 1;\n"),
+        ("web/util.js", "export function util() {}\n"),
+        (
+            "web/app.js",
+            "import './gone.js';\nimport './lost.js';\nimport {util} from './util.js';\nutil();\n",
+        ),
+        (
+            ".trellis/rules.toml",
+            "version = 1\n[layers.util]\norder = 1\npaths = [\"web/util.js\"]\n\
+             [[access_rules]]\nid = \"util\"\nselect = [{layer = \"util\"}]\n\
+             allow_only_from = [\"web/**\"]\n",
+        ),
+    ])
+    .await;
+    let answer = compare(
+        &mut checkout.session(ToolSet::Explore),
+        json!({"kind":"workspace","target":".","aspects":["rules"]}),
+        &mut BTreeSet::new(),
+    );
+    let check = &section(&answer, "rules")["meta"]["rules"]["check"];
+    assert_eq!(check["counts"]["deviates"], 0, "{answer}");
+    assert!(check.get("limitations").is_none(), "{answer}");
+    let warnings = answer["warnings"].as_array().unwrap();
+    for warning in [
+        json!({"code":"observedOnly"}),
+        json!({"code":"unjudgedReferences","count":2}),
+        json!({"code":"unreadManifests","count":1}),
+    ] {
+        assert!(warnings.contains(&warning), "{warning}: {answer}");
+    }
+    assert!(!codes(&answer).contains(&"unjudgedCalls"), "{answer}");
+}
+
+/// Ten files spell the name only in a macro's strings: eight are listed, and the total is
+/// there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_says_how_many_places_it_does_not_list() {
+    let paths: Vec<String> = (0..10).map(|at| format!("s{at}.rs")).collect();
+    let mut sources = vec![("a.rs", "fn run() { helper(); }\nfn helper() {}\n")];
+    for path in &paths {
+        sources.push((path, "fn says() { let _ = relay!(\"helper failed\"); }\n"));
+    }
+    let mut spec = Spec::new(&sources);
+    spec.bindings = vec![bind("run", 0, "helper")];
+    let checkout = published(&spec).await;
+    let answer = compare(
+        &mut checkout.session(ToolSet::Explore),
+        json!({"kind":"symbol","target":"a.rs::helper","aspects":["callers"]}),
+        &mut BTreeSet::new(),
+    );
+    let summary = completeness(section(&answer, "callers"));
+    assert_eq!(summary["gapCandidates"].as_array().unwrap().len(), 8);
+    assert_eq!(summary["gapCandidateCount"], 10, "{answer}");
+}
+
+/// A compact answer that rests on evidence of an older revision says so on the rows and in a
+/// code; one that is cut says where to go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_shows_stale_and_truncated_answers() {
+    let sources = [("a.rs", "fn run() { helper(); helper(); }\nfn helper() {}\n")];
+    let mut spec = Spec::new(&sources);
+    spec.bindings = vec![bind("run", 0, "helper"), bind("run", 1, "helper")];
+    spec.requested_version = "v2".into();
+    let checkout = published(&spec).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for (target, aspect) in [("a.rs::helper", "callers"), ("a.rs::run", "callees")] {
+        let answer = compare(
+            &mut session,
+            json!({"kind":"symbol","target":target,"aspects":[aspect]}),
+            &mut BTreeSet::new(),
+        );
+        assert!(codes(&answer).contains(&"staleEvidence"), "{answer}");
+        for row in expanded_rows(section(&answer, aspect)) {
+            assert_eq!(row["row"]["freshness"], "possiblyStale", "{row}");
+        }
+    }
+    let answer = compare(
+        &mut session,
+        json!({"kind":"symbol","target":"a.rs::helper","aspects":["callers"],"limit":1}),
+        &mut BTreeSet::new(),
+    );
+    assert_eq!(answer["truncated"], true, "{answer}");
+    assert_eq!(answer["truncationReason"], "limit", "{answer}");
+    let callers = section(&answer, "callers");
+    assert_eq!(callers["page"]["nextOffset"], 1, "{callers}");
+    assert_eq!(callers["page"]["total"], 2);
+}
+
+/// Which function handles an endpoint is only observed, so its call lists say so, whatever
+/// else they report. A complete list of the handler's calls has no gap to report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_endpoint_calls_say_that_the_handler_was_observed() {
+    let mut calling = files();
+    for (path, text) in &mut calling {
+        if *path == "src/main.rs" {
+            *text = "async fn health() { check(); }\nfn check() {}\nfn router() -> Router { Router::new().route(\"/health\", get(health)) }\nfn main() {}\n";
+        }
+    }
+    for (sources, status, expected) in [
+        (files(), "complete", vec!["observedOnly", "syntaxOnly"]),
+        (
+            calling,
+            "partial",
+            vec!["unprovenSites", "observedOnly", "syntaxOnly"],
+        ),
+    ] {
+        let checkout = Checkout::with_files(&sources).await;
+        let mut session = checkout.session(ToolSet::Explore);
+        let mut ask = |aspect: &str| {
+            compare(
+                &mut session,
+                json!({"kind":"endpoint","target":"GET /health","aspects":[aspect]}),
+                &mut BTreeSet::new(),
+            )
+        };
+        let answer = ask("callees");
+        assert_eq!(
+            completeness(section(&answer, "callees"))["status"],
+            status,
+            "{answer}"
+        );
+        assert_eq!(answer["partial"], true, "{answer}");
+        assert_eq!(codes(&answer), expected, "{answer}");
+        let answer = ask("callers");
+        assert!(codes(&answer).contains(&"observedOnly"), "{answer}");
+    }
+}
+
+/// The `source` of a file that `paths` leave out is not that of an empty file: its code says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_tells_a_file_left_out_from_an_empty_one() {
+    let checkout = Checkout::with_files(&[("a.rs", "fn run() {}\n"), ("empty.rs", "")]).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for (target, paths, expected) in [
+        (
+            "a.rs",
+            json!(["nowhere/**"]),
+            json!({"path":"a.rs","totalLines":0}),
+        ),
+        (
+            "empty.rs",
+            json!([]),
+            json!({"path":"empty.rs","totalLines":0}),
+        ),
+        ("a.rs", json!([]), json!({"path":"a.rs","totalLines":1})),
+    ] {
+        let answer = compare(
+            &mut session,
+            json!({"kind":"file","target":target,"aspects":["source"],"paths":paths}),
+            &mut BTreeSet::new(),
+        );
+        assert_eq!(
+            codes(&answer).contains(&"noFileSelected"),
+            paths != json!([]),
+            "{answer}"
+        );
+        assert_eq!(
+            section(&answer, "source")["meta"]["source"],
+            expected,
+            "{answer}"
+        );
+    }
+}
+
+/// A last page read without `expectedBasis` doesn't count the sites of earlier pages, and says so
+/// beside any other reason. One read at a basis counts them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_last_page_says_when_it_does_not_count_earlier_sites() {
+    let sources = [
+        ("a.rs", "fn run() { helper(); helper(); }\nfn helper() {}\n"),
+        ("b.rs", "fn says() { let _ = relay!(\"helper failed\"); }\n"),
+    ];
+    let mut spec = Spec::new(&sources);
+    spec.bindings = vec![bind("run", 0, "helper"), bind("run", 1, "helper")];
+    let checkout = published(&spec).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for (target, aspect, other) in [
+        ("a.rs::helper", "callers", vec!["macroText"]),
+        ("a.rs::run", "callees", vec![]),
+    ] {
+        let mut page = |offset: usize, basis: Option<&Value>| {
+            let mut args = json!({"kind":"symbol","target":target,"aspects":[aspect],
+                "offset":offset,"limit":1});
+            if let Some(basis) = basis {
+                args["expectedBasis"] = basis.clone();
+            }
+            compare(&mut session, args, &mut BTreeSet::new())
+        };
+        let first = page(0, None);
+        assert_eq!(first["truncated"], true, "{first}");
+        assert_eq!(codes(&first), other, "{first}");
+        let last = page(1, None);
+        assert_eq!(last["partial"], true, "{last}");
+        assert_eq!(
+            codes(&last),
+            [other.clone(), vec!["earlierSitesUncounted"]].concat(),
+            "{last}"
+        );
+        let summary = completeness(section(&last, aspect));
+        assert_eq!(summary["boundSites"], 1, "{last}");
+        let pinned = page(1, Some(&first["basis"]));
+        assert_eq!(codes(&pinned), other, "{pinned}");
+        let summary = completeness(section(&pinned, aspect));
+        assert_eq!(summary["boundSites"], 2, "{pinned}");
+    }
+}
+
+/// With several sections, only the ones with something to report carry labels, and the
+/// envelope has them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_labels_name_the_section_they_are_about() {
+    let checkout = Checkout::new().await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
+        "target":"src/lib.rs::target","aspects":["declaration","callers"]}));
+    success(&answer);
+    assert_eq!(answer["partial"], true, "{answer}");
+    assert!(answer.get("catchingUp").is_none(), "{answer}");
+    let declaration = section(&answer, "declaration");
+    assert_eq!(
+        declaration["meta"]["labels"],
+        json!({"warnings":[{"code":"syntaxOnly"}]})
+    );
+    let labels = &section(&answer, "callers")["meta"]["labels"];
+    assert_eq!(labels["partial"], true, "{labels}");
+    assert_eq!(codes(labels), codes(&answer));
+    // The sections that weren't asked for are one entry.
+    assert_eq!(
+        answer["data"]["omitted"],
+        json!([{"reason":"not_requested","aspects":["callees","references","rules",
+            "endpoints","source","metrics","structure"]}])
+    );
+}
+
+/// #1783: a compact answer about a file that isn't indexed still says so, and unresolved sites
+/// stay a row whose target is null.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_keeps_unindexed_files_and_unresolved_groups_visible() {
+    let mut sources = files();
+    sources.push(("web/lost.js", "import './missing.js';\n"));
+    let checkout = Checkout::with_files(&sources).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let answer = compare(
+        &mut session,
+        json!({"kind":"file","target":"src/new.rs","aspects":["rules"]}),
+        &mut BTreeSet::new(),
+    );
+    assert_eq!(
+        answer["data"]["resolved"]["identity"],
+        json!({"path":"src/new.rs","indexed":false}),
+        "{answer}"
+    );
+    let answer = compare(
+        &mut session,
+        json!({"kind":"workspace","target":".","aspects":["structure"],"limit":50}),
+        &mut BTreeSet::new(),
+    );
+    let unresolved = answer["data"]["sections"][0]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["row"].get("target") == Some(&Value::Null))
+        .count();
+    // `srv` and `web` each have an unresolved import.
+    assert_eq!(unresolved, 2, "{answer}");
+}
+
+/// The example of #1852: a call in a macro's arguments is marked wherever Trellis lists it, and
+/// one outside has no new field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_calls_in_macros_are_marked() {
+    let source = "pub struct Cart {\n    units: Vec<u32>,\n}\n\n\
+        pub fn price(units: u32) -> u32 {\n    units * 3\n}\n\n\
+        impl Cart {\n    pub fn direct(&self) -> u32 {\n        price(1)\n    }\n\n    \
+        pub fn in_macro(&self) {\n        assert!(price(1) > 0);\n    }\n\n    \
+        pub fn both(&self) {\n        price(2);\n        assert!(price(2) > 0);\n    }\n\n    \
+        pub fn mixed(&self) {\n        price(3);\n        assert!(price(3) > 0);\n    }\n\n    \
+        pub fn macros(&self) {\n        assert!(price(4) > 0);\n        assert!(price(4) > 1);\n    }\n}\n";
+    let mut spec = Spec::new(&[("src/lib.rs", source)]);
+    spec.bindings = vec![
+        bind("direct", 0, "price"),
+        bind("in_macro", 0, "price"),
+        bind("both", 0, "price"),
+        bind("both", 1, "price"),
+        bind("mixed", 0, "price"),
+        bind("mixed", 1, "price"),
+        bind("macros", 0, "price"),
+        bind("macros", 1, "price"),
+    ];
+    // One proof for a caller's two calls makes them one graph edge.
+    for call in &mut spec.bindings[4..] {
+        call.provenance = format!("call-{}", call.caller);
+    }
+    let checkout = published(&spec).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let mut tools = checkout.session(ToolSet::Default);
+    let marks = |rows: Vec<Value>| -> Vec<(String, bool)> {
+        rows.into_iter()
+            .map(|row| {
+                let key = row["callerLookupKey"].as_str().unwrap_or_default();
+                let marked = row.get("inMacro").is_some();
+                assert!(!marked || row["inMacro"] == true, "{row}");
+                (key.replace("src/lib.rs::Cart::", ""), marked)
+            })
+            .collect()
+    };
+    let expected = [
+        ("direct".to_owned(), false),
+        ("in_macro".to_owned(), true),
+        ("both".to_owned(), false),
+        ("both".to_owned(), true),
+        ("mixed".to_owned(), false),
+        ("mixed".to_owned(), true),
+        ("macros".to_owned(), true),
+        ("macros".to_owned(), true),
+    ];
+    let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
+        "target":"src/lib.rs::price","aspects":["callers"],"limit":50}));
+    assert_eq!(
+        marks(rows(section(&answer, "callers"), "incoming_call")),
+        expected
+    );
+    for compact in [true, false] {
+        let listed = tools.ask(
+            "trellis_incoming_calls",
+            json!({"schemaVersion":1,"lookupKey":"src/lib.rs::price","compact":compact,"limit":50}),
+        );
+        let listed = listed["data"]["callers"].as_array().unwrap().clone();
+        let marked: Vec<_> = marks(listed)
+            .into_iter()
+            .map(|(_, marked)| marked)
+            .collect();
+        assert_eq!(
+            marked,
+            [false, true, false, true, false, true, true, true],
+            "compact:{compact}"
+        );
+        let listed = tools.ask(
+            "trellis_outgoing_calls",
+            json!({"schemaVersion":1,"lookupKey":"src/lib.rs::Cart::both","compact":compact}),
+        );
+        let listed = listed["data"]["calls"].as_array().unwrap().clone();
+        let marked: Vec<_> = marks(listed)
+            .into_iter()
+            .map(|(_, marked)| marked)
+            .collect();
+        assert_eq!(marked, [false, true], "compact:{compact}");
+        // A graph edge is marked only when every one of its sites is in a macro.
+        for (caller, marked) in [
+            ("direct", vec![false]),
+            ("in_macro", vec![true]),
+            ("both", vec![false, true]),
+            ("mixed", vec![false]),
+            ("macros", vec![true]),
+        ] {
+            let graph = tools.ask(
+                "trellis_call_graph",
+                json!({"schemaVersion":1,"lookupKey":format!("src/lib.rs::Cart::{caller}"),
+                    "depth":1,"compact":compact}),
+            );
+            let edges = graph["data"]["result"]["edges"].as_array().unwrap();
+            let marks: Vec<_> = edges
+                .iter()
+                .map(|edge| edge.get("inMacro").is_some())
+                .collect();
+            assert_eq!(marks, marked, "{caller}: {graph}");
+            if ["mixed", "macros"].contains(&caller) {
+                assert_eq!(edges[0]["callSiteCount"], 2, "{graph}");
+            }
+        }
+    }
+}
+
+/// The bytes of the text a `--text-results` client shows, as its relay writes it.
+fn text(answer: &Value) -> usize {
+    answer.to_string().len()
+}
+
+/// Follow `nextOffset` from the start, checking each page's bytes, and return every row.
+fn follow(session: &mut Session, mut arguments: Value) -> Vec<Value> {
+    arguments["schemaVersion"] = json!(1);
+    let mut all = Vec::new();
+    loop {
+        arguments["offset"] = json!(all.len());
+        if !all.is_empty() && arguments.get("expectedBasis").is_none() {
+            panic!("a continuation needs its basis");
+        }
+        let answer = session.explore(arguments.clone());
+        success(&answer);
+        explained(&answer);
+        arguments["expectedBasis"] = answer["basis"].clone();
+        let page = &answer["data"]["sections"][0];
+        let rows = typed_rows(page);
+        assert!(
+            text(&answer) <= 10_240 || rows.len() <= 1,
+            "{} rows in {} bytes",
+            rows.len(),
+            text(&answer)
+        );
+        all.extend(expanded_rows(page));
+        let next = &page["page"]["nextOffset"];
+        if next.is_null() {
+            assert_eq!(page["page"]["total"], all.len());
+            return all;
+        }
+        assert!(!rows.is_empty(), "{answer}");
+        assert_eq!(*next, all.len());
+    }
+}
+
+/// With `--text-results` no compact page passes 10,240 bytes, and following `nextOffset`
+/// gives the default mode's rows, each once and in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_text_pages_fit_and_reach_every_row() {
+    let checkout = crate::explore_row_bytes::checkout().await;
+    let mut wide = checkout.session(ToolSet::Explore);
+    let mut narrow = checkout.text_session();
+    // The marker, a value only one page's rows share and a next call's pin are facts of the
+    // page.
+    let facts = |rows: Vec<Value>| -> Vec<Value> {
+        rows.into_iter()
+            .map(|mut row| {
+                strip(
+                    &mut row,
+                    &["list", "sourceSetId", "language", "expectedBasis"],
+                );
+                row
+            })
+            .collect()
+    };
+    let mut cut = 0;
+    for (kind, target, aspect) in [
+        (
+            "symbol",
+            "src/call_selection.rs::call_disposition",
+            "callers",
+        ),
+        ("symbol", "src/call_selection.rs::classify_all", "callees"),
+        ("file", "src/call_selection.rs", "references"),
+        ("file", "src/graph_read/hub.rs", "source"),
+        ("directory", "src/graph_read", "declaration"),
+        ("directory", "src/graph_read", "rules"),
+        ("directory", "src/graph_read", "metrics"),
+    ] {
+        let arguments = json!({"kind":kind,"target":target,"aspects":[aspect],"limit":50});
+        let mut first = arguments.clone();
+        first["schemaVersion"] = json!(1);
+        cut += usize::from(text(&wide.explore(first)) > 10_240);
+        let expected = facts(follow_any(&mut wide, arguments.clone()));
+        assert!(!expected.is_empty(), "{target} {aspect}");
+        assert_eq!(
+            facts(follow(&mut narrow, arguments)),
+            expected,
+            "{target} {aspect}"
+        );
+    }
+    assert!(cut > 0, "every page already fits");
+    // An answer with several sections fits as a whole, and each goes on where it stopped.
+    for (kind, target) in [
+        ("symbol", "src/call_selection.rs::classify_all"),
+        ("file", "src/call_selection.rs"),
+        ("directory", "src/graph_read"),
+    ] {
+        let answer = narrow.explore(json!({"schemaVersion":1,"kind":kind,"target":target,
+            "limit":50}));
+        success(&answer);
+        explained(&answer);
+        assert!(text(&answer) <= 10_240, "{target}: {} bytes", text(&answer));
+        for page in answer["data"]["sections"].as_array().unwrap() {
+            let count = page["rows"].as_array().unwrap().len();
+            let next = &page["page"]["nextOffset"];
+            assert!(next.is_null() || *next == count, "{page}");
+            if next.is_null() {
+                assert_eq!(page["page"]["total"], count, "{page}");
+            }
+        }
+    }
+    // The mode changes nothing in full detail.
+    let arguments = json!({"schemaVersion":1,"kind":"symbol",
+        "target":"src/call_selection.rs::call_disposition","aspects":["callers"],
+        "detail":"full","limit":50});
+    let mut full = narrow.explore(arguments.clone());
+    let default = wide.explore(arguments);
+    full["requestId"] = default["requestId"].clone();
+    assert_eq!(full, default);
+}
+
+/// With `--text-results` a row larger than the page is a page of its own, and a list of
+/// candidates pages like rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_text_pages_take_a_large_row_and_page_candidates() {
+    let long = format!("// {}\nfn after() {{}}\n", "x".repeat(12_000));
+    let folder = "deep/".repeat(30);
+    let same: Vec<String> = (0..50).map(|at| format!("{folder}m{at:02}.rs")).collect();
+    let mut sources = vec![("src/long.rs", long.as_str())];
+    sources.extend(same.iter().map(|path| (path.as_str(), "fn twin() {}\n")));
+    let checkout = published(&Spec::syntax_only(&sources)).await;
+    let mut session = checkout.text_session();
+    let mut arguments = json!({"schemaVersion":1,"kind":"file","target":"src/long.rs",
+        "aspects":["source"],"limit":50});
+    let answer = session.explore(arguments.clone());
+    success(&answer);
+    assert!(text(&answer) > 10_240, "{} bytes", text(&answer));
+    let page = section(&answer, "source");
+    assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(page["page"]["nextOffset"], 1, "{page}");
+    assert_eq!(answer["truncated"], true);
+    arguments["kind"] = json!("file");
+    let rows = follow(&mut session, arguments);
+    assert_eq!(rows.len(), 2);
+
+    let mut seen = Vec::new();
+    let mut arguments = json!({"schemaVersion":1,"kind":"symbol","target":"twin",
+        "aspects":["declaration"],"limit":50});
+    loop {
+        arguments["offset"] = json!(seen.len());
+        let answer = session.explore(arguments.clone());
+        success(&answer);
+        assert!(text(&answer) <= 10_240, "{} bytes", text(&answer));
+        arguments["expectedBasis"] = answer["basis"].clone();
+        let candidates = answer["data"]["candidates"].as_array().unwrap();
+        assert!(!candidates.is_empty(), "{answer}");
+        seen.extend(candidates.iter().map(|row| row["lookupKey"].clone()));
+        let next = &answer["data"]["page"]["nextOffset"];
+        if next.is_null() {
+            break;
+        }
+        assert_eq!(*next, seen.len(), "{answer}");
+        assert_eq!(answer["truncationReason"], "response_bytes", "{answer}");
+    }
+    let expected: Vec<_> = same
+        .iter()
+        .map(|path| json!(format!("{path}::twin")))
+        .collect();
+    assert_eq!(seen, expected);
+}
+
+/// As [`follow`], without the page bound.
+fn follow_any(session: &mut Session, mut arguments: Value) -> Vec<Value> {
+    arguments["schemaVersion"] = json!(1);
+    let mut all = Vec::new();
+    loop {
+        arguments["offset"] = json!(all.len());
+        let answer = session.explore(arguments.clone());
+        success(&answer);
+        arguments["expectedBasis"] = answer["basis"].clone();
+        let page = &answer["data"]["sections"][0];
+        all.extend(expanded_rows(page));
+        if page["page"]["nextOffset"].is_null() {
+            return all;
+        }
+    }
+}
+
+fn strip(value: &mut Value, fields: &[&str]) {
+    match value {
+        Value::Object(map) => {
+            let kept: Map<String, Value> = std::mem::take(map)
+                .into_iter()
+                .filter(|(field, _)| !fields.contains(&field.as_str()))
+                .collect();
+            *map = kept;
+            map.values_mut().for_each(|value| strip(value, fields));
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| strip(item, fields)),
+        _ => {}
+    }
+}

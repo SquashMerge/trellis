@@ -623,6 +623,7 @@ fn attach_mcp(
     workspace: &crate::store::topology::WorkspaceIdentity,
     schemas: crate::mcp::catalog::OutputSchemas,
     tool_set: crate::mcp::catalog::ToolSet,
+    text_results: bool,
     attachments: &[protocol::McpAttachment],
     deadline: Instant,
 ) -> io::Result<UnixStream> {
@@ -640,6 +641,8 @@ fn attach_mcp(
             // `trellis mcp --full-output-schemas` (#1590).
             "fullOutputSchemas": schemas == crate::mcp::catalog::OutputSchemas::Full,
             "toolSet": tool_set,
+            // `trellis mcp --text-results`: compact Explore pages fit its text (#1852).
+            "textResults": text_results,
         }),
     };
     // One absolute deadline for the request and its reply (#1293).
@@ -2100,6 +2103,7 @@ pub fn relay_stdio(
     workspace: &crate::store::topology::WorkspaceIdentity,
     schemas: crate::mcp::catalog::OutputSchemas,
     tool_set: crate::mcp::catalog::ToolSet,
+    text_results: bool,
     stdout: impl io::Write,
     mut reconnect: impl FnMut(Instant) -> io::Result<UnixStream>,
 ) -> io::Result<()> {
@@ -2113,7 +2117,15 @@ pub fn relay_stdio(
               attachments: &[protocol::McpAttachment],
               deadline: Instant|
               -> io::Result<DaemonConnection> {
-            let stream = attach_mcp(stream?, workspace, schemas, tool_set, attachments, deadline)?;
+            let stream = attach_mcp(
+                stream?,
+                workspace,
+                schemas,
+                tool_set,
+                text_results,
+                attachments,
+                deadline,
+            )?;
             stream.set_read_timeout(None)?;
             spawn_reply_reader(&stream, generation, reply_sender.clone(), doorbell.clone())?;
             Ok(DaemonConnection { stream, generation })
@@ -2736,6 +2748,7 @@ mod reply_gate_tests {
                 assert_eq!(request.payload["mcpIdentity"], protocol::mcp_identity());
                 assert_eq!(request.payload["fullOutputSchemas"], false);
                 assert_eq!(request.payload["toolSet"], "default");
+                assert_eq!(request.payload["textResults"], true);
                 let mut payload = json!({"result":true});
                 if let Some(identity) = identity {
                     payload["mcpIdentity"] = identity;
@@ -2757,6 +2770,7 @@ mod reply_gate_tests {
                 &fixture.workspace,
                 crate::mcp::catalog::OutputSchemas::Envelope,
                 Default::default(),
+                true,
                 &[],
                 Instant::now() + ATTACH_TIMEOUT,
             );

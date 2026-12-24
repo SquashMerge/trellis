@@ -1,5 +1,5 @@
 #![cfg(feature = "test-support")]
-use crate::explore_catalog::{Checkout, rows, section, success};
+use crate::explore_catalog::{Checkout, completeness, expanded_rows, rows, section, success};
 use crate::graph_fixtures::{Publisher, Spec, bind};
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::AtomicBool};
@@ -94,7 +94,7 @@ fn explore_full_schema_retains_typed_failures_and_lookup_selectors() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explore_reference_only_sections_keep_page_local_proof_in_both_modes() {
+async fn explore_reference_only_sections_keep_page_local_proof_in_full_detail() {
     use crate::graph_query_store::ReferenceCheckout;
     use trellis::mcp::catalog::{OutputSchemas, advertised};
     let ReferenceCheckout {
@@ -115,6 +115,23 @@ async fn explore_reference_only_sections_keep_page_local_proof_in_both_modes() {
             let answer = session.explore(json!({"schemaVersion":1,"target":target,
                 "kind":"symbol","aspects":[aspect],"detail":detail}));
             success(&answer);
+            if detail == "compact" {
+                // #1852: the row, the gap it sits in and one status; its proof is full-only.
+                let page = section(&answer, aspect);
+                let references = rows(page, "references");
+                assert_eq!(references.len(), 1, "{page}");
+                assert_eq!(references[0]["document"]["path"], "src/lib.rs");
+                assert!(references[0].get("provenanceId").is_none(), "{page}");
+                assert_eq!(page["meta"]["referenceCoverage"]["gapDocuments"], 1);
+                assert!(page["meta"].get("referenceProvenance").is_none(), "{page}");
+                assert_eq!(completeness(page)["status"], "partial");
+                let mut bare = answer.clone();
+                let meta = bare["data"]["sections"][0]["meta"].as_object_mut().unwrap();
+                meta.remove("completeness");
+                pairs.push(json!({"name":"trellis_explore","structuredContent":answer,
+                    "fullSchema":full,"invalidVariants":{"no completeness":bare}}));
+                continue;
+            }
             let mut invalid = serde_json::Map::new();
             for field in ["referenceCoverage", "referenceProvenance"] {
                 let mut bad = answer.clone();
@@ -211,6 +228,12 @@ async fn explore_reference_only_sections_keep_page_local_proof_in_both_modes() {
                 .expect("producer reference edge");
             let site = &edge["value"]["sites"][0];
             assert_eq!(site["relationKind"], "reference");
+            if detail == "compact" {
+                assert!(site.get("provenanceId").is_none(), "{site}");
+                pairs.push(json!({"name":"trellis_explore","structuredContent":answer,
+                    "fullSchema":full}));
+                continue;
+            }
             assert_eq!(
                 site["provenanceId"],
                 page["meta"]["referenceProvenance"][0]["id"]
@@ -250,15 +273,15 @@ async fn architecture_explore_distinguishes_recovered_and_native_joined_sites() 
             success(&answer);
             assert!(!answer.to_string().contains("_recoveredDisplaySite"));
             let page = section(&answer, aspect);
-            let edges: Vec<_> = if aspect == "rules" {
-                rows(page, "observed_user")
-            } else {
-                rows(page, "reference_production")
-                    .into_iter()
-                    .chain(rows(page, "reference_test"))
-                    .filter(|edge| edge["view"] == view)
-                    .collect()
-            };
+            let edges: Vec<Value> = expanded_rows(page)
+                .into_iter()
+                .filter(|row| match row["type"].as_str().unwrap() {
+                    "observed_user" => aspect == "rules",
+                    "reference_production" | "reference_test" => row["row"]["view"] == view,
+                    _ => false,
+                })
+                .map(|mut row| row["row"].take())
+                .collect();
             let mut recovered = BTreeSet::new();
             let mut native = false;
             let mut roles = BTreeSet::new();
@@ -271,8 +294,13 @@ async fn architecture_explore_distinguishes_recovered_and_native_joined_sites() 
                     };
                     if site["origin"] == "ownerPickup" {
                         assert_eq!(site["relationKind"], "reference");
-                        assert!(site["range"].is_object());
-                        recovered.insert(site["provenanceId"].as_str().unwrap());
+                        // A compact site is told apart by its place (#1852).
+                        assert_eq!(site.get("range").is_some(), detail == "full");
+                        recovered.insert(if detail == "full" {
+                            site["provenanceId"].to_string()
+                        } else {
+                            format!("{} {}", edge["value"]["source"], site["line"])
+                        });
                         if aspect == "rules" {
                             roles.insert(edge["role"].as_str().unwrap());
                         }
@@ -302,6 +330,14 @@ async fn architecture_explore_distinguishes_recovered_and_native_joined_sites() 
             }
             assert!(native, "{page}");
             assert_eq!(recovered.len(), if view == "out" { 1 } else { 2 }, "{page}");
+            if detail == "compact" {
+                assert!(page["meta"].get("referenceProvenance").is_none());
+                if aspect == "rules" {
+                    assert_eq!(roles, BTreeSet::from(["production", "test"]));
+                    checks.push(page["meta"]["rules"]["check"]["counts"].clone());
+                }
+                continue;
+            }
             // The outbound view can share a page with inbound self-edges. Every
             // proof must close over some emitted site, and the selected view's
             // recovered sites must all appear in that table.
@@ -309,7 +345,7 @@ async fn architecture_explore_distinguishes_recovered_and_native_joined_sites() 
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|proof| proof["id"].as_str().unwrap())
+                .map(|proof| proof["id"].to_string())
                 .collect();
             assert_eq!(recovered, proof_ids);
             if aspect == "rules" {
@@ -424,13 +460,18 @@ pub fn target() {}
                 .iter()
                 .position(|page| page["aspect"] == "callees")
                 .unwrap();
-            for key in ["referenceCoverage", "referenceProvenance"] {
+            let required: &[&str] = if detail == "full" {
+                &["referenceCoverage", "referenceProvenance"]
+            } else {
+                &["completeness"]
+            };
+            for key in required {
                 let mut bad = endpoint.clone();
                 let meta = bad["data"]["sections"][callee_index]["meta"]
                     .as_object_mut()
                     .unwrap();
                 meta.remove("native");
-                meta.remove(key);
+                meta.remove(*key);
                 invalid.insert(format!("handler callees without {key}"), bad);
             }
             pairs.push(
@@ -444,7 +485,7 @@ pub fn target() {}
             assert_eq!(sites.len(), 1);
             // #1740: structural endpoint callers carry no native completeness, so their page
             // repeats none; the handler's callees, a native relation, do.
-            assert!(callers["meta"]["native"].is_null(), "{callers}");
+            assert!(completeness(callers).is_null(), "{callers}");
             assert_eq!(
                 callers["page"],
                 json!({"offset":0,"nextOffset":null,"total":1}),
@@ -468,8 +509,8 @@ pub fn target() {}
                 assert_eq!(both.len(), 2, "{owner}");
                 assert_eq!(selected[0], both[0], "the other arm shares the same owner");
                 assert_eq!(
-                    selected[0]["provenanceId"],
-                    callees["meta"]["referenceProvenance"][0]["id"]
+                    selected[0].get("provenanceId"),
+                    callees["meta"]["referenceProvenance"][0].get("id")
                 );
             }
         }
@@ -508,20 +549,23 @@ async fn explore_detail_default_keeps_navigation_and_unresolved_status() {
     let callers = section(&default, "callers");
     let incoming = rows(callers, "incoming_call");
     assert_eq!(incoming.len(), 5);
+    assert_eq!(callers["meta"]["defaults"]["bindingMatch"], "noTarget");
     for row in &incoming {
         assert_eq!(value(callers, row, "freshness"), "fresh");
-        assert_eq!(row["bindingMatch"], "noTarget");
+        assert_eq!(value(callers, row, "bindingMatch"), "noTarget");
         assert_eq!(value(callers, row, "disposition"), "unresolved");
         assert_eq!(value(callers, row, "boundaryReason"), "missingEvidence");
         // #1672: the caller's key is its handle; IDs and ranges are full-only.
         assert!(row["callerLookupKey"].is_string());
         assert!(row.get("callId").is_none() && row.get("ownerSyntaxId").is_none());
-        assert!(row["path"].is_string() && row["line"].is_number());
+        // The key starts with the path (#1852).
+        assert!(row.get("path").is_none() && row["line"].is_number());
         assert!(row.get("doc").is_none() && row.get("document").is_none());
     }
+    assert_eq!(completeness(callers)["unprovenSites"], 5);
     assert_eq!(
-        callers["meta"]["native"]["incoming"]["bindingMatches"]["noTarget"],
-        5
+        default["warnings"],
+        json!([{"code":"unprovenSites","count":5},{"code":"syntaxOnly"}])
     );
     assert_no_proofs(&default);
 
@@ -541,7 +585,7 @@ async fn explore_detail_keeps_current_target_selectors() {
     let calls = rows(callees, "outgoing_call");
     assert_eq!(calls.len(), 2);
     assert_eq!(value(callees, &calls[0], "freshness"), "fresh");
-    assert_eq!(calls[0]["disposition"], "resolved");
+    assert_eq!(value(callees, &calls[0], "disposition"), "resolved");
     assert_eq!(calls[0]["target"]["kind"], "internal");
     assert!(calls[0]["target"]["syntaxId"].is_string());
     assert!(calls[0].get("targetId").is_none());
@@ -639,6 +683,7 @@ async fn explore_detail_keeps_effective_stale_status_without_a_target_claim() {
             success(answer);
             assert_eq!(answer["partial"], true, "{answer}");
             assert_eq!(answer["truncated"], false, "{answer}");
+            assert!(crate::explore_catalog::codes(answer).contains(&"staleEvidence"));
             let calls_section = section(answer, aspect);
             let calls = rows(calls_section, tag);
             assert_eq!(calls.len(), count);
@@ -690,7 +735,11 @@ async fn explore_detail_compacts_projected_rule_constraints() {
     }
     let compact_rules = section(&compact, "rules");
     assert_no_proofs(&compact_rules["rows"]);
-    let compact_rows = rows(compact_rules, "rule_instance");
+    let compact_rows: Vec<Value> = expanded_rows(compact_rules)
+        .into_iter()
+        .filter(|row| row["type"] == "rule_instance")
+        .map(|mut row| row["row"].take())
+        .collect();
     let full_rows = rows(section(&full, "rules"), "rule_instance");
     let rule = |row: &&Value| row["rule"] == "entry-calls-helper";
     let compact_row = compact_rows.iter().find(rule).unwrap();
@@ -713,8 +762,8 @@ async fn explore_detail_compacts_projected_rule_constraints() {
     assert_eq!(compact_row["status"], full_row["status"]);
     assert_eq!(compact_constraint["status"], full_constraint["status"]);
     assert_eq!(
-        compact_constraint["unresolved"],
-        full_constraint["unresolved"]
+        compact_constraint.get("unresolved").unwrap_or(&json!([])),
+        &full_constraint["unresolved"]
     );
 }
 
@@ -767,17 +816,21 @@ async fn explore_detail_compacts_architecture_and_source_rows() {
     assert!(references["meta"]["references"]["out"]["counts"]["mappedSites"].is_number());
 
     let rules = section(&file, "rules");
+    assert_eq!(rules["meta"]["rules"]["rulesFile"], ".trellis/rules.toml");
     let governance = &rows(rules, "governance")[0];
     assert_eq!(governance["paths"][0]["path"], "web/app.js");
     assert!(governance.get("layerPolicy").is_none());
     assert!(rules["meta"]["rules"]["governance"]["layerPolicy"].is_object());
     assert!(rules["meta"]["rules"]["check"]["testCounts"].is_object());
-    let instances = rows(rules, "rule_instance");
+    let instances: Vec<_> = expanded_rows(rules)
+        .into_iter()
+        .filter(|row| row["type"] == "rule_instance")
+        .collect();
     assert!(!instances.is_empty());
     for instance in instances {
-        assert!(instance["status"].is_string());
-        assert!(instance["freshness"].is_string());
-        assert!(instance["target"].is_object());
+        assert!(instance["row"]["status"].is_string());
+        assert_eq!(instance["row"]["freshness"], "fresh");
+        assert!(instance["row"]["target"].is_object());
     }
 
     let endpoints = rows(section(&file, "endpoints"), "endpoint");
@@ -786,16 +839,17 @@ async fn explore_detail_compacts_architecture_and_source_rows() {
         .find(|row| row["pathTemplate"] == "/missing")
         .unwrap();
     assert_eq!(missing["callSites"][0]["confidence"], "unresolved");
-    assert_eq!(missing["callSites"][0]["freshness"], "fresh");
+    assert!(missing["callSites"][0].get("freshness").is_none());
     let source = section(&file, "source");
     let first = &rows(source, "source_line")[0];
-    assert_eq!(first["path"], "web/app.js");
-    assert_eq!(first["startLine"], 1);
-    assert_eq!(first["freshness"], "fresh");
-    assert_eq!(first["evidenceTier"], "syntax");
-    assert!(first["text"].as_str().unwrap().contains("./missing.js"));
-    assert!(first.get("contentHash").is_none());
-    assert!(source["meta"]["source"]["contentHash"].is_string());
+    assert_eq!(first["line"], 1);
+    assert_eq!(first["text"], "import './missing.js';\n");
+    assert_eq!(first.as_object().unwrap().len(), 2, "{first}");
+    assert_eq!(source["meta"]["defaults"]["evidenceTier"], "syntax");
+    assert_eq!(
+        source["meta"]["source"],
+        json!({"path":"web/app.js","totalLines":4})
+    );
 
     let endpoint = session.explore(
         json!({"schemaVersion":1,"kind":"endpoint","target":"GET /health",
@@ -805,13 +859,12 @@ async fn explore_detail_compacts_architecture_and_source_rows() {
     assert_no_proofs(&endpoint);
     let handlers = rows(section(&endpoint, "declaration"), "handler");
     assert_eq!(handlers[0]["stableLookupKey"], "src/main.rs::health");
-    assert_eq!(handlers[0]["freshness"], "fresh");
+    assert!(handlers[0].get("syntaxId").is_none());
     let sites = rows(section(&endpoint, "callers"), "endpoint_site");
     assert_eq!(
         sites[0]["site"]["caller"]["stableLookupKey"],
         "web/app.js::load"
     );
-    assert_eq!(sites[0]["site"]["freshness"], "fresh");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -885,7 +938,8 @@ async fn explore_detail_compact_next_calls_work_as_given() {
 }
 
 /// #1672: a page whose keys mix languages restores, from `meta.defaults`, exactly the
-/// document keys and identities of the full projection.
+/// document keys and identities of the full projection. All its rows are in one source set, so
+/// it names none (#1852).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_detail_compact_identities_restore_the_full_keys() {
     let checkout = Checkout::new().await;
@@ -907,7 +961,7 @@ async fn explore_detail_compact_identities_restore_the_full_keys() {
     for (row, whole) in restored.iter().zip(detailed) {
         assert_eq!(row["type"], whole["type"]);
         let document = &whole["row"]["document"];
-        for field in ["path", "sourceSetId", "language"] {
+        for field in ["path", "language"] {
             assert_eq!(row["row"][field], document[field], "{field}: {row}");
         }
         languages.insert(document["language"].as_str().unwrap().to_owned());
@@ -944,7 +998,7 @@ async fn explore_detail_compact_identities_restore_the_full_keys() {
         };
         for end in ends {
             let (key, whole) = (&row["row"]["value"][end], &whole["row"]["value"][end]);
-            for field in ["path", "package", "sourceSetId", "language"] {
+            for field in ["path", "package", "language"] {
                 assert_eq!(key.get(field), whole.get(field), "{end}.{field}: {row}");
             }
             checked += 1;
@@ -995,7 +1049,7 @@ async fn explore_detail_defaults_never_add_a_field_a_row_lacks() {
                     assert_eq!(value[field], whole[field], "{field}: {row}");
                 }
                 for end in ["source", "target"] {
-                    for field in ["path", "package", "sourceSetId", "language"] {
+                    for field in ["path", "package", "language"] {
                         assert_eq!(
                             value[end].get(field),
                             whole[end].get(field),
@@ -1009,7 +1063,7 @@ async fn explore_detail_defaults_never_add_a_field_a_row_lacks() {
                 assert!(value.get("evidenceTier").is_none(), "{row}");
                 assert!(whole.get("evidenceTier").is_none(), "{whole}");
                 assert_eq!(value["reason"], whole["reason"]);
-                for field in ["path", "sourceSetId", "language"] {
+                for field in ["path", "language"] {
                     assert_eq!(value["source"].get(field), whole["source"].get(field));
                 }
             }
@@ -1030,11 +1084,19 @@ fn section_rows(answer: &Value, aspect: &str) -> Vec<Value> {
     section(answer, aspect)["rows"].as_array().unwrap().clone()
 }
 
-/// A compact row's field, or its section's default when the row leaves it out (#1672).
+/// A compact row's field, or its section's default when the row leaves it out (#1672), or the
+/// quiet value that a missing field stands for (#1852).
 fn value(section: &Value, row: &Value, field: &str) -> Value {
+    let quiet = match field {
+        "freshness" => json!("fresh"),
+        "disposition" => json!("resolved"),
+        "boundaryReason" => json!("none"),
+        _ => Value::Null,
+    };
     row.get(field)
-        .unwrap_or(&section["meta"]["defaults"][field])
-        .clone()
+        .or_else(|| section["meta"]["defaults"].get(field))
+        .cloned()
+        .unwrap_or(quiet)
 }
 
 fn assert_no_proofs(value: &Value) {

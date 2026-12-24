@@ -55,6 +55,8 @@ call sites are bound…".
 
 *Amended by [#1690: calls a macro expansion generates are listed at the macro](1690-generated-use-rows.md).*
 
+*Amended by [#1852: a producer call written in a macro call has `inMacro`](1852-short-compact-answers.md#calls-inside-a-macro).*
+
 ## Gap candidates
 
 A `gapCandidates` row whose place is exactly the callee of a producer call of the same
@@ -77,6 +79,8 @@ response cap.
   bounded sample in the full form, each item with its `subjectSyntaxId`. Each subject's calls
   are sampled before its references. The handoff's `offset` and `total` count both. Nodes,
   edges, `callSiteCount` and the frontiers stay native.
+
+*Amended by [#1852: shorter compact rows in Explore, and `inMacro` on edges](1852-short-compact-answers.md#rows).*
 
 ## Status and catalog
 

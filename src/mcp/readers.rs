@@ -56,6 +56,8 @@ pub(super) struct ReadCx<'a> {
     /// The answering root.
     pub root: &'a std::path::Path,
     pub modern: bool,
+    /// `trellis mcp --text-results` (#1825): the client shows the model the answer's text.
+    pub text_results: bool,
     pub deadline: std::time::Instant,
     /// When the coordinator accepted the call: `deadline - call_deadline`.
     pub accepted: std::time::Instant,

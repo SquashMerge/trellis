@@ -88,22 +88,28 @@ pub(crate) fn assert_call_list_marked(answer: &Value) {
 /// direction's summary; the first row of each reference view, from that view's header; the
 /// first observed user, from the users header.
 fn section_markers(section: &Value) -> BTreeMap<usize, Value> {
-    let rows = section["rows"].as_array().unwrap();
+    let rows = &crate::explore_catalog::typed_rows(section);
     let meta = &section["meta"];
+    // A compact header is its completeness (#1852).
+    let header = |view: &str| {
+        let header = &meta["references"][view];
+        header.get("completeness").unwrap_or(header)
+    };
     let mut expected = BTreeMap::new();
     let mut first = |matches: &dyn Fn(&Value) -> bool, marker: Value| {
         if let Some(index) = rows.iter().position(matches) {
             expected.insert(index, marker);
         }
     };
-    for (direction, tag) in [("incoming", "incoming_call"), ("outgoing", "outgoing_call")] {
-        let summary = &meta["native"][direction]["completeness"];
-        if summary.is_object() {
-            first(&|row| row["type"] == tag, marker(summary, true));
-        }
+    let summary = crate::explore_catalog::completeness(section);
+    if summary.is_object() {
+        first(
+            &|row| row["type"] == "incoming_call" || row["type"] == "outgoing_call",
+            marker(summary, true),
+        );
     }
     for view in ["out", "in"] {
-        let summary = &meta["references"][view]["completeness"];
+        let summary = header(view);
         if summary.is_object() {
             first(
                 &|row| {
@@ -116,7 +122,7 @@ fn section_markers(section: &Value) -> BTreeMap<usize, Value> {
             );
         }
     }
-    let summary = &meta["references"]["users"]["completeness"];
+    let summary = header("users");
     if summary.is_object() {
         first(
             &|row| row["type"] == "observed_user",
@@ -318,7 +324,9 @@ fn section_pages(session: &mut Session, arguments: Value, whole: u64) {
     for _ in 0..whole {
         let answer = session.explore(arguments.clone());
         assert!(answer.get("error").is_none(), "{answer}");
-        assert_smaller_than_pre_1740(&answer);
+        if arguments["detail"] == "full" {
+            assert_smaller_than_pre_1740(&answer);
+        }
         let section = crate::explore_catalog::section(&answer, &aspect);
         let page = section_cursor(section);
         let status = section_rows_status(section);
@@ -357,7 +365,9 @@ async fn list_status_explore_sections_keep_partial_and_complete_on_their_first_r
         let answer = session.explore(json!({"schemaVersion":1,"target":CALLEE,
             "aspects":["declaration","callers","callees"],"detail":detail}));
         assert!(answer.get("error").is_none(), "{answer}");
-        assert_smaller_than_pre_1740(&answer);
+        if detail == "full" {
+            assert_smaller_than_pre_1740(&answer);
+        }
         for section in answer["data"]["sections"].as_array().unwrap() {
             assert_section_marked(section);
             if section["aspect"] == "declaration" {

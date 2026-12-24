@@ -29,7 +29,7 @@ const PROOF_FIELDS: &[&str] = &[
 
 /// Call row fields a page writes once in `meta.defaults` (#1672). The binding outcome
 /// (`bindingMatch`, or an outgoing call's `disposition`) and the location stay on each row.
-const INCOMING_DEFAULTS: &[&str] = &[
+pub(super) const INCOMING_DEFAULTS: &[&str] = &[
     "callerRole",
     "calleeText",
     "disposition",
@@ -38,14 +38,11 @@ const INCOMING_DEFAULTS: &[&str] = &[
     "freshness",
 ];
 /// An outgoing call's `path` is its owner's, the section root's file, on every row.
-const OUTGOING_DEFAULTS: &[&str] = &["path", "boundaryReason", "evidenceTier", "freshness"];
-/// Declaration and reference fields hoisted the same way, at their row's value.
-const DECLARATION_DEFAULTS: &[&str] = &["evidenceTier", "freshness"];
-/// An edge's `source` or `target` is often the selected file on every row of its view.
-const EDGE_DEFAULTS: &[&str] = &["evidenceTier", "freshness", "source", "target"];
-/// An unresolved row has no target and no evidence tier: only fields it carries default.
-const UNRESOLVED_DEFAULTS: &[&str] = &["freshness", "source"];
+pub(super) const OUTGOING_DEFAULTS: &[&str] =
+    &["path", "boundaryReason", "evidenceTier", "freshness"];
 
+/// Project a page's rows to their compact form. What they share is written once after
+/// [`super::short`] has shortened them, in one pass over the page (#1852).
 pub(super) fn page(rows: &mut [Value], meta: &mut Value) -> Result<()> {
     let documents = meta["native"]
         .as_object_mut()
@@ -54,59 +51,6 @@ pub(super) fn page(rows: &mut [Value], meta: &mut Value) -> Result<()> {
     let root = meta["native"]["root"]["symbolId"].clone();
     for row in rows.iter_mut() {
         project_row(row, &documents, &root, &mut meta["rules"])?;
-    }
-    // #1672: values the page's rows share are written once.
-    let mut defaults = Map::new();
-    // Keys first: a row is a key by its `path`, which an outgoing call's row then defaults.
-    identity_defaults(rows, &mut defaults);
-    hoist(
-        rows,
-        "incoming_call",
-        "/row",
-        INCOMING_DEFAULTS,
-        &mut defaults,
-    );
-    hoist(
-        rows,
-        "outgoing_call",
-        "/row",
-        OUTGOING_DEFAULTS,
-        &mut defaults,
-    );
-    hoist(
-        rows,
-        "declaration",
-        "/row/value",
-        DECLARATION_DEFAULTS,
-        &mut defaults,
-    );
-    hoist(
-        rows,
-        "declaration",
-        "/row/value/declaration",
-        &["kind", "role"],
-        &mut defaults,
-    );
-    for tag in ["reference_production", "reference_test", "observed_user"] {
-        hoist(rows, tag, "/row/value", EDGE_DEFAULTS, &mut defaults);
-    }
-    hoist(
-        rows,
-        "reference_unresolved",
-        "/row/value",
-        UNRESOLVED_DEFAULTS,
-        &mut defaults,
-    );
-    hoist(
-        rows,
-        "membership",
-        "/row",
-        &["app", "layer", "freshness"],
-        &mut defaults,
-    );
-    hoist(rows, "reference_group", "/row", &["view"], &mut defaults);
-    if !defaults.is_empty() {
-        meta["defaults"] = Value::Object(defaults);
     }
     omit(
         &mut meta["native"],
@@ -149,7 +93,7 @@ pub(super) fn page(rows: &mut [Value], meta: &mut Value) -> Result<()> {
 /// #1700: compact `trellis_incoming_calls` and `trellis_outgoing_calls` rows, the same rows as
 /// an Explore section's `tag` rows: each full call DTO in `rows` (an incoming one with its
 /// `callerLookupKey`) is slimmed by [`call`] against the answer's `documents` table and root,
-/// and the values the rows share go once in the returned defaults, as [`page`] writes them.
+/// and the values the rows share go once in the returned defaults.
 pub(in crate::mcp) fn call_rows(
     rows: Vec<Value>,
     tag: &str,
@@ -336,6 +280,7 @@ fn call(row: &mut Value, documents: &Value, root: &Value) -> Result<()> {
         "boundaryReason",
         "evidenceTier",
         "freshness",
+        "inMacro",
     ] {
         if let Some(value) = source.get(field) {
             slim.insert(field.to_owned(), value.clone());
@@ -490,51 +435,18 @@ fn member(target: &mut Value) {
     *target = json!({"kind":target["kind"],"name":name});
 }
 
-/// #1672: the document and identity keys of a compact row whose `sourceSetId` and
-/// `language` the page shares: at these places, an object with a `path` or `package`.
-/// Nothing else in a row is touched, so a ready-made `nextCall` and the checker,
-/// governance and endpoint rows keep their keys whole.
+/// #1672: the document keys of a compact call row, whose `sourceSetId` and `language` the
+/// answer shares: the row, its target and its name hints, where they have a `path`.
 fn identity_keys(tagged: &Value) -> Vec<String> {
-    let row = &tagged["row"];
-    let each = |array: &Value, prefix: &str, suffix: &str| -> Vec<String> {
-        (0..array.as_array().map_or(0, Vec::len))
-            .map(|index| format!("{prefix}/{index}{suffix}"))
-            .collect()
-    };
-    let mut keys: Vec<String> = match tagged["type"].as_str().unwrap_or_default() {
-        "incoming_call" | "outgoing_call" => {
-            let mut keys = vec!["/row".to_owned(), "/row/target".to_owned()];
-            keys.extend(each(
-                &row["nativeCandidates"]["items"],
-                "/row/nativeCandidates/items",
-                "",
-            ));
-            keys
-        }
-        "declaration" | "membership" => vec!["/row".to_owned()],
-        "reference_module" | "reference_external_package" => {
-            vec!["/row/value/identity".to_owned()]
-        }
-        "reference_production" | "reference_test" | "observed_user" => {
-            let mut keys = vec![
-                "/row/value/source".to_owned(),
-                "/row/value/target".to_owned(),
-            ];
-            keys.extend(each(&row["value"]["sites"], "/row/value/sites", "/target"));
-            keys
-        }
-        // An external target; a native group's end is no document key.
-        "reference_group" => vec!["/row/target".to_owned()],
-        "reference_unresolved" => vec![
-            "/row/value/source".to_owned(),
-            "/row/value/site/target".to_owned(),
-        ],
-        _ => Vec::new(),
-    };
+    let hints = tagged["row"]["nativeCandidates"]["items"]
+        .as_array()
+        .map_or(0, Vec::len);
+    let mut keys = vec!["/row".to_owned(), "/row/target".to_owned()];
+    keys.extend((0..hints).map(|index| format!("/row/nativeCandidates/items/{index}")));
     keys.retain(|pointer| {
         tagged
             .pointer(pointer)
-            .is_some_and(|key| key.get("path").is_some() || key.get("package").is_some())
+            .is_some_and(|key| key.get("path").is_some())
     });
     keys
 }
@@ -685,11 +597,10 @@ fn items(value: &mut Value) -> impl Iterator<Item = &mut Value> {
 mod tests {
     use serde_json::{Map, Value, json};
 
-    /// #1672: keys of two source sets and three languages, nested in targets, hints and
-    /// sites, restore exactly from `meta.defaults`; a checker row and its `nextCall` are
-    /// never touched.
+    /// #1672: keys of two source sets and three languages, nested in targets and
+    /// hints, restore exactly from an answer's `defaults`.
     #[test]
-    fn identity_defaults_restore_mixed_keys_and_leave_next_calls_whole() {
+    fn identity_defaults_restore_mixed_keys() {
         let key = |path: &str, set: &str, language: &str| json!({"path":path,"sourceSetId":set,"language":language});
         let call = |path: &str, set: &str, language: &str, target: Value| {
             let mut row = key(path, set, language);
@@ -701,8 +612,6 @@ mod tests {
         hinted["row"].as_object_mut().unwrap().remove("target");
         hinted["row"]["nativeCandidates"] = json!({"items":[key("d.rs", "s1", "rust"), key("e.py", "s2", "python")],
                 "omitted":0,"complete":false});
-        let target = json!({"rule":"layers","target":{"path":"a.rs","sid":"sid:v1:0",
-            "sourceSetId":"s1","language":"rust"}});
         let rows = vec![
             call("a.rs", "s1", "rust", {
                 let mut target = key("b.js", "s2", "javascript");
@@ -716,32 +625,17 @@ mod tests {
                 json!({"kind":"external","symbol":{"symbol":"x"}}),
             ),
             hinted,
-            json!({"type":"reference_production","row":{"view":"out","value":{
-                "source":key("a.rs", "s1", "rust"),
-                "target":{"kind":"externalPackage","package":"serde","standardLibrary":false,
-                    "sourceSetId":"s1","language":"rust"},
-                "sites":[{"line":2,"target":key("f.js", "s2", "javascript")},
-                    {"line":3,"target":{"syntaxId":"sid:v1:1","line":4}}]}}}),
-            json!({"type":"rule_instance","row":{
-                "target":target["target"],"nextCall":{"tool":"trellis_rules_explain",
-                "arguments":target}}}),
         ];
         let mut page = rows.clone();
         let mut defaults = Map::new();
         super::identity_defaults(&mut page, &mut defaults);
         assert_eq!(defaults["sourceSetId"], "s1");
         assert_eq!(defaults["language"], "rust");
-        // Only defaulted values left the keys; the checker row is unchanged.
         assert_ne!(page, rows);
-        assert_eq!(page[4], rows[4]);
         assert!(page[0]["row"].get("sourceSetId").is_none());
         assert_eq!(page[0]["row"]["target"]["sourceSetId"], "s2");
-        assert_eq!(
-            page[3]["row"]["value"]["sites"][1],
-            rows[3]["row"]["value"]["sites"][1]
-        );
-        // Restoring the defaults at each key (an object with a path or package at the
-        // listed places) gives back every original value.
+        // Restoring the defaults at each key (an object with a path at the listed
+        // places) gives back every original value.
         for row in &mut page {
             for pointer in super::identity_keys(row) {
                 let key = row.pointer_mut(&pointer).unwrap().as_object_mut().unwrap();

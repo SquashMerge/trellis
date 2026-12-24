@@ -159,10 +159,13 @@ async fn explore_row_bytes_fifty_callers_fit_a_small_page() {
     assert!(size < SECTION_BYTES, "callers section {size} B: {callers}");
     // Everything an agent acts on is on the row; the shared values are written once.
     let defaults = &callers["meta"]["defaults"];
-    assert_eq!(defaults["freshness"], "fresh", "{defaults}");
+    // A fresh row says nothing about freshness, and its key starts with its path (#1852).
+    assert!(defaults.get("freshness").is_none(), "{defaults}");
     assert_eq!(defaults["evidenceTier"], "semantic", "{defaults}");
+    assert_eq!(defaults["bindingMatch"], "boundHere", "{defaults}");
+    assert_eq!(defaults["type"], "incoming_call", "{defaults}");
     for row in &incoming {
-        assert!(row["path"].as_str().unwrap().starts_with("src/graph_read/"));
+        assert!(row.get("path").is_none(), "{row}");
         assert_eq!(row["line"], 4, "{row}");
         assert!(
             row["callerLookupKey"]
@@ -170,8 +173,8 @@ async fn explore_row_bytes_fifty_callers_fit_a_small_page() {
                 .unwrap()
                 .contains("::resolve_callback_variant_")
         );
-        assert_eq!(row["bindingMatch"], "boundHere");
         for field in [
+            "bindingMatch",
             "callId",
             "ownerSyntaxId",
             "callerDisplayKey",
@@ -283,7 +286,7 @@ async fn explore_row_bytes_fifty_callees_fit_a_small_page() {
     assert_eq!(callees["meta"]["defaults"]["path"], "src/call_selection.rs");
     for row in &outgoing {
         assert!(row.get("path").is_none(), "{row}");
-        assert_eq!(row["disposition"], "resolved");
+        assert!(row.get("disposition").is_none(), "{row}");
         assert!(row["target"]["syntaxId"].is_string(), "{row}");
         for field in ["callId", "ownerSyntaxId", "targetId", "range", "ordinal"] {
             assert!(row.get(field).is_none(), "{field}: {row}");
@@ -303,22 +306,24 @@ async fn explore_row_bytes_references_and_members_fit_a_small_page() {
     report("references compact", references);
     report("references full", section(&full, "references"));
     // One page, fitted by its 24 KiB target, of the file's incoming edges from the
-    // sixty caller files. The support modules come first, so take the page after them.
+    // sixty caller files. The support modules come first, so take the page with most edges.
     let query = |offset: u64| {
         json!({"schemaVersion":1,"kind":"file","target":"src/call_selection.rs",
             "aspects":["references"],"paths":["src/graph_read/**"],"limit":1,"offset":offset})
     };
-    let mut offset = 0;
-    let (page, edges) = loop {
-        let answer = explore(&mut session, query(offset), false);
+    let mut offset = Some(0);
+    let mut pages = Vec::new();
+    while let Some(at) = offset {
+        let answer = explore(&mut session, query(at), false);
         let page = section(&answer, "references").clone();
         let edges = rows(&page, "reference_production");
-        let modules = rows(&page, "reference_module").len();
-        if modules == 0 || page["page"]["nextOffset"].is_null() {
-            break (page, edges);
-        }
-        offset = page["page"]["nextOffset"].as_u64().unwrap();
-    };
+        offset = page["page"]["nextOffset"].as_u64();
+        pages.push((page, edges));
+    }
+    let (page, edges) = pages
+        .into_iter()
+        .max_by_key(|(_, edges)| edges.len())
+        .unwrap();
     let size = report("one references page of edges", &page);
     let edge_bytes: usize = edges.iter().map(bytes).sum();
     println!(
@@ -354,7 +359,7 @@ async fn explore_row_bytes_references_and_members_fit_a_small_page() {
     for header in ["out", "in"] {
         let header = &references["meta"]["references"][header];
         assert!(header.get("limitations").is_none(), "{header}");
-        assert!(header["limitationCodes"].is_array(), "{header}");
+        assert!(header["limits"].is_array(), "{header}");
     }
     let detailed = section(&full, "references");
     assert!(detailed["meta"]["references"]["in"]["limitations"].is_array());

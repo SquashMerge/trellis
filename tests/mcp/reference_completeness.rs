@@ -53,8 +53,8 @@ fn references(session: &mut crate::explore_catalog::Session, arguments: Value) -
 fn codes(envelope: &Value) -> Vec<&str> {
     envelope["warnings"]
         .as_array()
-        .unwrap()
-        .iter()
+        .into_iter()
+        .flatten()
         .map(|warning| warning["code"].as_str().unwrap())
         .collect()
 }
@@ -242,8 +242,10 @@ async fn reference_completeness_scopes_inbound_answers() {
 async fn reference_completeness_covers_observed_users() {
     let checkout = Checkout::with_files(&files()).await;
     let mut explore = checkout.session(ToolSet::Explore);
-    let answer = explore
-        .explore(json!({"schemaVersion":1,"target":"core","kind":"layer","aspects":["rules"]}));
+    let answer = explore.explore(
+        json!({"schemaVersion":1,"target":"core","kind":"layer","aspects":["rules"],
+            "detail":"full"}),
+    );
     success(&answer);
     let rules = section(&answer, "rules");
     let users = &rules["meta"]["references"]["users"]["completeness"];
@@ -482,11 +484,16 @@ async fn reference_completeness_without_a_file_covers_apps_and_an_empty_index() 
 async fn explore_sections_without_a_selected_file_are_not_complete() {
     let checkout = Checkout::with_files(&files()).await;
     let mut explore = checkout.session(ToolSet::Explore);
-    let none = |completeness: &Value| {
-        completeness["note"]
-            .as_str()
-            .unwrap()
-            .starts_with("No indexed file")
+    // A compact header (#1852) has no note: its `limits` say it.
+    let none = |completeness: &Value| match completeness["note"].as_str() {
+        Some(note) => note.starts_with("No indexed file"),
+        None => completeness["limits"]
+            .as_array()
+            .is_some_and(|limits| limits.contains(&json!("noFileSelected"))),
+    };
+    let compact_header = |header: &Value| {
+        let full = &header["completeness"];
+        if full.is_object() { full } else { header }.clone()
     };
     for detail in ["compact", "full"] {
         for (paths, out_none, in_none) in [
@@ -500,7 +507,7 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
             success(&answer);
             let meta = &section(&answer, "references")["meta"];
             for (view, expected) in [("out", out_none), ("in", in_none)] {
-                let completeness = &meta["references"][view]["completeness"];
+                let completeness = &compact_header(&meta["references"][view]);
                 assert_eq!(none(completeness), expected, "{view} {paths}: {answer}");
                 if expected {
                     assert_eq!(completeness["status"], "partial", "{view}: {answer}");
@@ -508,17 +515,21 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
             }
             // The facade is searched and has no gap, whatever `out` says.
             if paths == "src/facade.rs" {
-                let incoming = &meta["references"]["in"]["completeness"];
+                let incoming = &compact_header(&meta["references"]["in"]);
                 assert_eq!(incoming["status"], "complete", "{answer}");
             }
             let any = out_none || in_none;
             assert_eq!(codes(&answer).contains(&"noFileSelected"), any, "{answer}");
             // The warning names the relation that had no file, so the other one isn't doubted.
             let named = answer["warnings"].to_string();
-            assert_eq!(named.contains("outbound references"), out_none, "{answer}");
-            assert_eq!(named.contains("inbound references"), in_none, "{answer}");
+            if detail == "full" {
+                assert_eq!(named.contains("outbound references"), out_none, "{answer}");
+                assert_eq!(named.contains("inbound references"), in_none, "{answer}");
+            }
             if any {
-                assert_eq!(meta["labels"]["partial"], true, "{answer}");
+                if detail == "full" {
+                    assert_eq!(meta["labels"]["partial"], true, "{answer}");
+                }
                 assert_eq!(answer["partial"], true, "{answer}");
             }
         }
@@ -530,7 +541,7 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
                     "kind":kind,"aspects":["structure"],"detail":detail,"paths":[paths]}));
                 success(&answer);
                 let meta = &section(&answer, "structure")["meta"];
-                let completeness = &meta["references"]["out"]["completeness"];
+                let completeness = &compact_header(&meta["references"]["out"]);
                 assert_eq!(none(completeness), expected, "{kind} {paths}: {answer}");
                 assert_eq!(
                     codes(&answer).contains(&"noFileSelected"),
@@ -539,7 +550,7 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
                 );
                 if expected {
                     assert_eq!(completeness["status"], "partial", "{kind}: {answer}");
-                    assert_eq!(meta["labels"]["partial"], true, "{kind}: {answer}");
+                    assert_eq!(answer["partial"], true, "{kind}: {answer}");
                 }
             }
         }
@@ -547,7 +558,8 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
         let users = explore.explore(json!({"schemaVersion":1,"target":"core","kind":"layer",
             "aspects":["rules"],"detail":detail,"paths":["nowhere/**"]}));
         success(&users);
-        let completeness = &section(&users, "rules")["meta"]["references"]["users"]["completeness"];
+        let completeness =
+            &compact_header(&section(&users, "rules")["meta"]["references"]["users"]);
         assert_eq!(completeness["status"], "partial", "{users}");
         assert!(none(completeness), "{users}");
         assert!(codes(&users).contains(&"noFileSelected"), "{users}");
@@ -557,9 +569,8 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
                 "target":"src/clean.rs::clean","aspects":["callers","callees"],
                 "detail":detail,"paths":paths}));
             success(&calls);
-            for (aspect, direction) in [("callers", "incoming"), ("callees", "outgoing")] {
-                let completeness =
-                    &section(&calls, aspect)["meta"]["native"][direction]["completeness"];
+            for aspect in ["callers", "callees"] {
+                let completeness = crate::explore_catalog::completeness(section(&calls, aspect));
                 assert_eq!(none(completeness), expected, "{aspect}: {calls}");
                 if expected {
                     assert_eq!(completeness["status"], "partial", "{aspect}: {calls}");
@@ -573,7 +584,7 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
             // The relation itself is empty: searched, it is still complete.
             if !expected {
                 assert_eq!(
-                    section(&calls, "callees")["meta"]["native"]["outgoing"]["completeness"]["status"],
+                    crate::explore_catalog::completeness(section(&calls, "callees"))["status"],
                     "complete",
                     "{calls}"
                 );
@@ -603,7 +614,9 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
         success(&answer);
         let callers = &section(&answer, "callers")["meta"];
         assert!(
-            !none(&callers["native"]["incoming"]["completeness"]),
+            !none(crate::explore_catalog::completeness(section(
+                &answer, "callers"
+            ))),
             "{answer}"
         );
         assert!(
@@ -611,7 +624,7 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
             "{answer}"
         );
         let callees = &section(&answer, "callees")["meta"];
-        let completeness = &callees["native"]["outgoing"]["completeness"];
+        let completeness = crate::explore_catalog::completeness(section(&answer, "callees"));
         assert_eq!(none(completeness), !searched, "{answer}");
         assert_eq!(
             completeness["gapDocuments"],
@@ -619,7 +632,7 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
             "{answer}"
         );
         assert_eq!(
-            callees["labels"].to_string().contains("coverageIncomplete"),
+            callees["labels"].to_string().contains("unmeasuredSource"),
             searched,
             "{answer}"
         );
@@ -631,7 +644,7 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
     let answer = explore.explore(json!({"schemaVersion":1,"target":"src/lib.rs::target",
         "aspects":["callers"],"paths":["web/**"]}));
     success(&answer);
-    let completeness = &section(&answer, "callers")["meta"]["native"]["incoming"]["completeness"];
+    let completeness = crate::explore_catalog::completeness(section(&answer, "callers"));
     assert_eq!(completeness["status"], "partial", "{answer}");
     assert!(none(completeness), "{answer}");
 }
@@ -667,25 +680,20 @@ async fn explore_sections_that_paths_leave_empty_say_so() {
                 success(&answer);
                 let read = section(&answer, aspect);
                 assert_eq!(read["page"]["total"] == 0, empty, "{answer}");
-                let notes: Vec<_> = answer["warnings"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|warning| warning["code"] == "noFileSelected")
-                    .map(|warning| warning["message"].as_str().unwrap().to_owned())
-                    .collect();
+                let message =
+                    format!("`{aspect}` is empty: `paths` leave out every file of the target.");
+                let expected = match (empty, detail) {
+                    (false, _) => vec![],
+                    (true, "full") => vec![json!({"code":"noFileSelected","message":message,
+                        "provenanceId":null})],
+                    (true, _) => vec![json!({"code":"noFileSelected"})],
+                };
+                assert_eq!(warned(&answer, "noFileSelected"), expected, "{answer}");
                 if empty {
-                    assert_eq!(
-                        notes,
-                        [format!(
-                            "`{aspect}` is empty: `paths` leave out every file of the target."
-                        )],
-                        "{answer}"
-                    );
-                    assert_eq!(read["meta"]["labels"]["partial"], true, "{answer}");
                     assert_eq!(answer["partial"], true, "{answer}");
-                } else {
-                    assert_eq!(notes, [] as [&str; 0], "{answer}");
+                }
+                if empty && detail == "full" {
+                    assert_eq!(read["meta"]["labels"]["partial"], true, "{answer}");
                 }
             }
         }
@@ -696,9 +704,40 @@ async fn explore_sections_that_paths_leave_empty_say_so() {
             success(&answer);
             assert_eq!(section(&answer, "source")["page"]["total"], 0, "{answer}");
             assert!(!codes(&answer).contains(&"noFileSelected"), "{answer}");
-            assert_eq!(answer["partial"], false, "{answer}");
+            assert_ne!(answer["partial"], true, "{answer}");
+        }
+        // Of several sections, each one's own labels say which had no file: `callers` searched
+        // another file of the language.
+        let answer = session.explore(
+            json!({"schemaVersion":1,"target":"src/main.rs::health","kind":"symbol",
+            "aspects":["declaration","source","callers","callees","rules"],"detail":detail,
+            "paths":["src/lib.rs"]}),
+        );
+        success(&answer);
+        for (aspect, empty) in [
+            ("declaration", true),
+            ("source", true),
+            ("callers", false),
+            ("callees", true),
+            ("rules", true),
+        ] {
+            let labels = &section(&answer, aspect)["meta"]["labels"];
+            assert_eq!(
+                warned(labels, "noFileSelected").len(),
+                usize::from(empty),
+                "{aspect}: {answer}"
+            );
         }
     }
+}
+
+/// The warnings of an envelope or of a section's labels that have `code`.
+fn warned(labels: &Value, code: &str) -> Vec<Value> {
+    let warnings = labels["warnings"].as_array().into_iter().flatten();
+    warnings
+        .filter(|warning| warning["code"] == code)
+        .cloned()
+        .collect()
 }
 
 /// #1863: over an index without files, no Explore relation is complete. Without `paths`, the
@@ -734,22 +773,29 @@ async fn explore_relations_over_an_empty_index_are_not_complete() {
                 "aspects":[aspect],"detail":detail,"paths":paths}));
             success(&answer);
             for view in views {
-                let completeness =
-                    &section(&answer, aspect)["meta"]["references"][view]["completeness"];
+                let header = &section(&answer, aspect)["meta"]["references"][view];
+                if detail == "compact" {
+                    assert_eq!(header["status"], "partial", "{answer}");
+                    let limits = header["limits"].as_array().unwrap();
+                    assert!(limits.contains(&json!("indexEmpty")), "{answer}");
+                    continue;
+                }
+                let completeness = &header["completeness"];
                 assert_eq!(completeness["status"], "partial", "{answer}");
                 assert_eq!(completeness["note"], "The index has no files.", "{answer}");
-                if kind == "workspace" && paths == json!([]) && detail == "full" {
+                if kind == "workspace" && paths == json!([]) {
                     assert_eq!(completeness, &classic["data"]["completeness"], "{answer}");
                 }
             }
-            let none: Vec<_> = answer["warnings"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|warning| warning["code"] == "noFileSelected")
-                .map(|warning| warning["message"].as_str().unwrap())
-                .collect();
-            assert_eq!(none, ["The index has no files."], "{answer}");
+            let none = json!({"code":"noFileSelected","message":"The index has no files.",
+                "provenanceId":null});
+            let (full, compact) = if detail == "full" {
+                (vec![none], vec![])
+            } else {
+                (vec![], vec![json!({"code":"indexEmpty"})])
+            };
+            assert_eq!(warned(&answer, "noFileSelected"), full, "{answer}");
+            assert_eq!(warned(&answer, "indexEmpty"), compact, "{answer}");
             assert_eq!(answer["partial"], true, "{answer}");
         }
     }
