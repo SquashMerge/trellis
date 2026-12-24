@@ -77,10 +77,10 @@ mode the call asked for.
 The envelope is the common one, with `evidenceBasis`. Its `coverageIncomplete` and
 `syntaxOnly` warnings are find's for `name` and search's for the other modes.
 
-- **`truncated`** is true for three causes only: a clip by bytes, more matches than `limit`,
-  or an `exactName` status of `more` or `unknown`. `truncationReason` is `response_bytes` when
-  bytes clipped the page, else `limit`. As in #211, a match past an arm's depth cutoff is not
-  flagged.
+- **`truncated`** is true for four causes only: a clip by bytes; more matches than `limit`;
+  an `exactName` status of `more` or `unknown`; or, for `name` with `app`, a full 500-name
+  scan, even when no hit is listed. `truncationReason` is `response_bytes` when bytes clipped
+  the page, else `limit`. As in #211, a match past an arm's depth cutoff is not flagged.
 - **`partial`** follows `completeness.status` for `name`. For the other modes it is #211's
   whole-scope rule, or `truncated`.
 - **Fit.** The answer is the longest prefix of the page whose JSON-RPC line fits 65,536
