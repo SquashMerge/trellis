@@ -16,7 +16,7 @@ use trellis::{
 };
 
 /// Every row tag an Explore section can hold.
-const TAGS: [&str; 27] = [
+const TAGS: [&str; 28] = [
     "app",
     "configured_dependency",
     "declaration",
@@ -33,6 +33,7 @@ const TAGS: [&str; 27] = [
     "outgoing_call",
     "producerCalls",
     "reference_external_package",
+    "reference_group",
     "reference_module",
     "reference_production",
     "reference_test",
@@ -150,12 +151,19 @@ async fn explore_short_restores_every_section_from_its_defaults() {
         (
             "workspace",
             ".",
-            &["declaration", "rules", "endpoints", "metrics"][..],
+            &["declaration", "rules", "endpoints", "metrics", "structure"][..],
         ),
         (
             "directory",
             "web",
-            &["declaration", "references", "rules", "endpoints", "metrics"],
+            &[
+                "declaration",
+                "references",
+                "rules",
+                "endpoints",
+                "metrics",
+                "structure",
+            ],
         ),
         (
             "file",
@@ -171,7 +179,11 @@ async fn explore_short_restores_every_section_from_its_defaults() {
         ),
         ("file", "web/util.js", &["references", "rules"]),
         ("layer", "util", &["declaration", "references", "rules"]),
-        ("app", "web", &["declaration", "references", "rules"]),
+        (
+            "app",
+            "web",
+            &["declaration", "references", "rules", "structure"],
+        ),
         ("rule", "$layers", &["rules"]),
         (
             "symbol",
@@ -459,8 +471,41 @@ async fn explore_short_labels_name_the_section_they_are_about() {
     assert_eq!(
         answer["data"]["omitted"],
         json!([{"reason":"not_requested","aspects":["callees","references","rules",
-            "endpoints","source","metrics"]}])
+            "endpoints","source","metrics","structure"]}])
     );
+}
+
+/// #1783: a compact answer about a file that isn't indexed still says so, and unresolved sites
+/// stay a row whose target is null.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_keeps_unindexed_files_and_unresolved_groups_visible() {
+    let mut sources = files();
+    sources.push(("web/lost.js", "import './missing.js';\n"));
+    let checkout = Checkout::with_files(&sources).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let answer = compare(
+        &mut session,
+        json!({"kind":"file","target":"src/new.rs","aspects":["rules"]}),
+        &mut BTreeSet::new(),
+    );
+    assert_eq!(
+        answer["data"]["resolved"]["identity"],
+        json!({"path":"src/new.rs","indexed":false}),
+        "{answer}"
+    );
+    let answer = compare(
+        &mut session,
+        json!({"kind":"workspace","target":".","aspects":["structure"],"limit":50}),
+        &mut BTreeSet::new(),
+    );
+    let unresolved = answer["data"]["sections"][0]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["row"].get("target") == Some(&Value::Null))
+        .count();
+    // `srv` and `web` each have an unresolved import.
+    assert_eq!(unresolved, 2, "{answer}");
 }
 
 /// The example of #1852: a call in a macro's arguments is marked wherever Trellis lists it, and

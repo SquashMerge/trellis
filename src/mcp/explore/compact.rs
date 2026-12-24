@@ -74,6 +74,13 @@ pub(super) fn page(rows: &mut [Value], meta: &mut Value) -> Result<()> {
             limitation_codes(header);
         }
     }
+    if let Some(structure) = meta.get_mut("structure") {
+        for package in items(&mut structure["externalPackages"]) {
+            for evidence in items(&mut package["evidence"]) {
+                omit(evidence, PROOF_FIELDS);
+            }
+        }
+    }
     for warning in items(&mut meta["labels"]["warnings"]) {
         omit(warning, &["provenanceId"]);
     }
@@ -124,7 +131,7 @@ fn project_row(
     let tag = tagged["type"].as_str().unwrap_or_default().to_owned();
     let row = &mut tagged["row"];
     match tag.as_str() {
-        "workspace_status" | "no_app" | "metric" => {}
+        "workspace_status" | "no_app" | "metric" | "reference_group" => {}
         "language" => {
             if let Some(fields) = row.as_object_mut() {
                 fields

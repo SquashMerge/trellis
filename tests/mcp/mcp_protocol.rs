@@ -7415,6 +7415,43 @@ pub(crate) fn hooked_session(
     )
 }
 
+/// Pauses `runtime`'s MCP call clock and gives the connection hooks that read it, so a
+/// call's deadline and budgets pass only when the test advances the clock, however loaded
+/// the host is (#197). The origin is past, so an accidental real-clock check fails. The
+/// connection then has no expiry timer: after advancing, send a frame to wake it.
+pub(crate) fn paused_clock_hooks(
+    runtime: &std::sync::Arc<trellis::daemon::registry::CheckoutRuntime>,
+) -> trellis::mcp::TransportHooksForTests {
+    runtime
+        .freeze_mcp_call_clock_for_tests(std::time::Instant::now() - trellis::mcp::CALL_DEADLINE);
+    let clock = runtime.clone();
+    trellis::mcp::TransportHooksForTests {
+        paused_clock_for_tests: Some(std::sync::Arc::new(move || {
+            clock.mcp_call_clock_now_for_tests()
+        })),
+        ..Default::default()
+    }
+}
+
+/// Moves a paused call clock past the deadline of held call 1 and returns its reply. `wake`,
+/// with ID 2, gives the coordinator the input on which it notices the expiry.
+fn expire_held_call(
+    runtime: &trellis::daemon::registry::CheckoutRuntime,
+    client: &mut std::os::unix::net::UnixStream,
+    reader: &mut BufReader<std::os::unix::net::UnixStream>,
+    wake: &Value,
+) -> Value {
+    runtime.advance_mcp_clock_for_tests(trellis::mcp::CALL_DEADLINE);
+    writeln!(client, "{wake}").unwrap();
+    let mut replies = [next_reply(reader), next_reply(reader)];
+    replies.sort_by_key(|reply| reply["id"].as_i64());
+    let [expired, woken] = replies;
+    assert_eq!(expired["id"], 1, "{expired}");
+    assert_eq!(woken["id"], 2, "{woken}");
+    assert!(woken["result"].is_object(), "{woken}");
+    expired
+}
+
 fn served_session(
     identity: &trellis::store::topology::WorkspaceIdentity,
     registry: &std::sync::Arc<tokio::sync::Mutex<trellis::daemon::registry::CheckoutRegistry>>,
@@ -8200,7 +8237,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 81,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 82,
             "{reply}"
         );
     }
@@ -8311,7 +8348,8 @@ async fn mcp_find_answers_from_its_admitted_snapshot_while_a_publication_is_pend
 }
 
 /// Decision 0009 §7: once read admission sampled catchingUp, a deadline
-/// answer keeps the resolved shape.
+/// answer keeps the resolved shape. The clock is paused, so the deadline passes only once
+/// the read is held after its admission, never before it (#197).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deadline_after_read_admission_keeps_the_resolved_shape() {
     let temp = tempfile::tempdir().unwrap();
@@ -8319,13 +8357,15 @@ async fn a_deadline_after_read_admission_keeps_the_resolved_shape() {
     let gate = ReadGate::default();
     runtime.set_mcp_admitted_gate_for_tests(gate.hook());
     let (mut client, mut reader, session) =
-        socket_session(&identity, &registry, 82, Some(Duration::from_millis(300)));
+        hooked_session(&identity, &registry, 82, None, paused_clock_hooks(&runtime));
     writeln!(client, "{}", describe_call(1)).unwrap();
     let waiter = gate.clone();
     tokio::task::spawn_blocking(move || waiter.await_held(1))
         .await
         .unwrap();
-    let reply = next_reply(&mut reader);
+    // The read is still held, so only the coordinator can answer the expired call.
+    let wake = modern(json!(2), "tools/list", json!({}));
+    let reply = expire_held_call(&runtime, &mut client, &mut reader, &wake);
     gate.open();
     let envelope = &reply["result"]["structuredContent"];
     assert_eq!(envelope["error"]["code"], "deadline_exceeded", "{reply}");
@@ -16750,9 +16790,14 @@ async fn architecture_prompt_cancellation_deadline_and_final_root_are_not_tool_r
             let (identity, registry, runtime) = ready_registry(temp.path(), 1290).await;
             let gate = ReadGate::default();
             runtime.set_mcp_admitted_gate_for_tests(gate.hook());
-            let deadline = (scenario == "deadline").then_some(Duration::from_millis(300));
+            // The deadline passes only after admission, on a paused clock (#197).
+            let hooks = if scenario == "deadline" {
+                paused_clock_hooks(&runtime)
+            } else {
+                Default::default()
+            };
             let (mut client, mut reader, session) =
-                socket_session(&identity, &registry, 1290, deadline);
+                hooked_session(&identity, &registry, 1290, None, hooks);
             if legacy {
                 writeln!(
                     client,
@@ -16800,7 +16845,8 @@ async fn architecture_prompt_cancellation_deadline_and_final_root_are_not_tool_r
                     session.join().unwrap().unwrap();
                 }
                 "deadline" => {
-                    let reply = next_reply(&mut reader);
+                    let wake = frame(2, "prompts/list", json!({}));
+                    let reply = expire_held_call(&runtime, &mut client, &mut reader, &wake);
                     gate.open();
                     assert_eq!(
                         reply["error"]["data"]["code"], "deadline_exceeded",
@@ -19562,8 +19608,14 @@ async fn mcp_search_pending_head_count_stops_at_the_vector_cutoff() {
         .await
         .unwrap();
     runtime.set_mcp_admitted_gate_for_tests(admitted.hook());
-    let (mut client, mut reader, session) =
-        socket_session(&fixture.identity, &fixture.registry, 211, None);
+    // Paused, so the 1.5 s left after the cutoff cannot pass in real time (#197).
+    let (mut client, mut reader, session) = hooked_session(
+        &fixture.identity,
+        &fixture.registry,
+        211,
+        None,
+        paused_clock_hooks(&runtime),
+    );
     writeln!(
         client,
         "{}",
@@ -22286,7 +22338,8 @@ fn call_graph_budget_references_child() {
                 .await
                 .runtime(&checkout.identity.root_key)
                 .unwrap();
-            let mut session = checkout.session(ToolSet::Default);
+            // Paused, so the second left after the cut cannot pass in real time (#197).
+            let mut session = checkout.hooked(ToolSet::Default, paused_clock_hooks(&runtime));
             let id = session.send(
                 "tools/call",
                 json!({"name":"trellis_call_graph","arguments":{"schemaVersion":1,
@@ -22359,18 +22412,14 @@ fn call_graph_handoff_attempts_child() {
                 .await
                 .runtime(&checkout.identity.root_key)
                 .unwrap();
-            let mut session = checkout.session(ToolSet::Default);
-            // A call's deadline is stamped on the connection's real clock, but its expansion
-            // budget and deadline checks read the checkout's call clock, which each cut skews.
-            // Every attempt therefore first cancels the skew so far: the call clock reads real
-            // time again, held still until its own cut advances it past the budget.
-            let mut skew = Duration::ZERO;
+            // One paused clock stamps every call and times its budget, so only the cuts below
+            // move it, and the second left after each cut cannot pass in real time (#197).
+            let mut session = checkout.hooked(ToolSet::Default, paused_clock_hooks(&runtime));
             for (direction, root) in [("callees", &entry), ("callers", &target)] {
                 let mut attempts = Vec::new();
                 // The first attempt searches only the root; the second also searches the
                 // first nodes it admitted.
                 for inspected in [1, 4] {
-                    runtime.freeze_mcp_call_clock_for_tests(std::time::Instant::now() - skew);
                     let id = session.send(
                         "tools/call",
                         json!({"name":"trellis_call_graph","arguments":{"schemaVersion":1,
@@ -22383,7 +22432,6 @@ fn call_graph_handoff_attempts_child() {
                     }
                     let mut gate = hold_at_node_hook(&listener);
                     runtime.advance_mcp_clock_for_tests(Duration::from_millis(4000));
-                    skew += Duration::from_millis(4000);
                     gate.write_all(b"!").unwrap();
                     let reply = session.reply();
                     assert_eq!(reply["id"], id);

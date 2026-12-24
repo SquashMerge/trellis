@@ -145,7 +145,7 @@ fn full_on_wire(session: &mut crate::explore_catalog::Session, mut args: Value) 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_row_bytes_fifty_callers_fit_a_small_page() {
     let checkout = checkout().await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.paused_session(ToolSet::Explore).await;
     let args = json!({"schemaVersion":1,"kind":"symbol",
         "target":"src/call_selection.rs::call_disposition","aspects":["callers"],"limit":50});
     let compact = explore(&mut session, args.clone(), false);
@@ -210,7 +210,7 @@ const _: () = assert!(FULL_FRAME < HOST_CAP);
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_row_bytes_full_detail_callers_stay_under_the_host_cap() {
     let checkout = checkout().await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.paused_session(ToolSet::Explore).await;
     let target = "src/call_selection.rs::call_disposition";
     let args = json!({"schemaVersion":1,"kind":"symbol","target":target,"aspects":["callers"]});
     let (default, size) = full_on_wire(&mut session, args);
@@ -271,7 +271,7 @@ async fn explore_row_bytes_full_detail_callers_stay_under_the_host_cap() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_row_bytes_fifty_callees_fit_a_small_page() {
     let checkout = checkout().await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.paused_session(ToolSet::Explore).await;
     let args = json!({"schemaVersion":1,"kind":"symbol",
         "target":"src/call_selection.rs::classify_all","aspects":["callees"],"limit":50});
     let compact = explore(&mut session, args.clone(), false);

@@ -418,7 +418,6 @@ async fn explore_parity_rules() {
         "aspects":["rules"],"limit":50,"detail":"full"}));
     success(&app);
     let rules = section(&app, "rules");
-    // The app's checker rows are the checker's answer for its member files.
     let members: Vec<_> = rows(rules, "governance")
         .iter()
         .map(|governance| governance["paths"][0]["path"].clone())
@@ -427,9 +426,10 @@ async fn explore_parity_rules() {
         members,
         ["src/lib.rs", "src/main.rs", "src/outside.rs", "tests/it.rs"]
     );
+    // #1783: the app's own check rows, over every source.
     let check = all.ask(
         "trellis_rules_check",
-        json!({"schemaVersion":1,"paths":members,"limit":50}),
+        json!({"schemaVersion":1,"app":"srv","limit":50}),
     );
     for (tag, field) in [
         ("rule_instance", "instances"),

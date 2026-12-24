@@ -530,6 +530,54 @@ async fn bad_calls_fail_typed() {
     assert!(ranked["data"].get("exactName").is_none(), "{ranked}");
 }
 
+/// `structure` and `depth` (#1783) work in `preview`, at a search's basis and back, and a
+/// refused `depth` names no tool the set lacks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn structure_and_depth_work_beside_search() {
+    let checkout = Checkout::with_files(&[
+        ("Cargo.toml", CARGO),
+        ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+        ("src/a/mod.rs", "pub fn one() {}\n"),
+        ("src/b/mod.rs", "pub fn two() { crate::a::one() }\n"),
+    ])
+    .await;
+    let mut session = checkout.session(ToolSet::Preview);
+    let found = search(&mut session, json!({"query":"two","match":"name"}));
+    assert_eq!(hits(&found)[0]["path"], "src/b/mod.rs", "{found}");
+    let mut structure = |fields: Value| {
+        let mut arguments = json!({"schemaVersion":1,"target":"src","kind":"directory",
+            "depth":2,"expectedBasis":found["evidenceBasis"]});
+        for (name, value) in fields.as_object().unwrap() {
+            arguments[name] = value.clone();
+        }
+        let answer = session.explore(arguments);
+        crate::explore_rules::names_only_explore(&answer);
+        answer
+    };
+    let answer = structure(json!({"aspects":["structure"]}));
+    success(&answer);
+    assert_eq!(answer["basis"], found["evidenceBasis"]);
+    assert_ne!(answer["data"]["sections"][0]["rows"], json!([]), "{answer}");
+    for refused in [
+        json!({"aspects":["declaration"]}),
+        json!({"aspects":["structure"],"depth":33}),
+    ] {
+        let answer = structure(refused);
+        assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("`depth`")
+        );
+    }
+    let again = search(
+        &mut session,
+        json!({"query":"two","expectedBasis":answer["basis"]}),
+    );
+    assert_eq!(again["evidenceBasis"], answer["basis"]);
+}
+
 /// A preview connection lists and accepts exactly Explore and search.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preview_serves_exactly_explore_and_search() {

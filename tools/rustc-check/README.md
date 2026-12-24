@@ -89,7 +89,7 @@ makes up for one.
 | `complete but for <limit>` | the same, excused by a limit the answer states; it is listed so that a promoted answer shows |
 | `textual but for callers left out` | the call isn't listed, and the answer says it leaves out unproven callers that point elsewhere. It gives a number and no place |
 | `textual, where it was complete` | an answer that was right and `complete` lost it |
-| `Explore differs` | the two forms of the answer disagree |
+| `Explore differs` | the two forms of the answer disagree. Explore must also list the unproven callers that point elsewhere, which `trellis_incoming_calls` counts and leaves out (#1783): exactly as many, each unproven by its own binding. Nothing else may differ |
 
 A finding names its line, and its column when the line spells the same text twice.
 A finding doesn't depend on the answer's status: a lost call is a finding even when the answer
@@ -156,7 +156,7 @@ the result look right. Each row is a list of controls in `FOLDS`, in the same tw
 | **bases of one page** | a checked and an older one, two with one number, a row with its evidence and one without (stops) |
 
 
-Paths are folded to the fixture's own names, the two forms of an answer to one, and the findings to `known.txt`:
+Paths are folded to the fixture's own names, the two forms of an answer to one but for the callers that only Explore lists, and the findings to `known.txt`:
 two files with one name stop the run, two forms that differ are a finding, and findings are compared with
 their multiplicity. Those have tests of their own. Two folds are deliberate: the number of references at a place is
 not compared, and `implicit` doesn't say whether an operator runs the function or only could.

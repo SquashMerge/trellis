@@ -4523,6 +4523,46 @@
     {
       "arguments": {
         "aspects": [
+          "structure"
+        ],
+        "depth": 0,
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "kind": "directory",
+        "schemaVersion": 1,
+        "target": "src",
+        "workspace": "/checkout"
+      },
+      "code": "invalid_request",
+      "keyword": "minimum",
+      "pointer": "/properties/depth/minimum",
+      "tool": "trellis_explore"
+    },
+    {
+      "arguments": {
+        "aspects": [
+          "structure"
+        ],
+        "depth": 33,
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "kind": "directory",
+        "schemaVersion": 1,
+        "target": "src",
+        "workspace": "/checkout"
+      },
+      "code": "invalid_request",
+      "keyword": "maximum",
+      "pointer": "/properties/depth/maximum",
+      "tool": "trellis_explore"
+    },
+    {
+      "arguments": {
+        "aspects": [
           "callers"
         ],
         "detail": "full",
@@ -5720,10 +5760,14 @@
                 "rules",
                 "endpoints",
                 "source",
-                "metrics"
+                "metrics",
+                "structure"
               ]
             },
             "type": "array"
+          },
+          "depth": {
+            "type": "integer"
           },
           "detail": {
             "default": "compact",
@@ -5852,12 +5896,18 @@
                 "rules",
                 "endpoints",
                 "source",
-                "metrics"
+                "metrics",
+                "structure"
               ]
             },
             "minItems": 1,
             "type": "array",
             "uniqueItems": true
+          },
+          "depth": {
+            "maximum": 32,
+            "minimum": 1,
+            "type": "integer"
           },
           "detail": {
             "default": "compact",
@@ -9669,6 +9719,23 @@
         "offset": 3,
         "schemaVersion": 1,
         "target": ".",
+        "workspace": "/checkout"
+      },
+      "tool": "trellis_explore"
+    },
+    {
+      "arguments": {
+        "aspects": [
+          "structure"
+        ],
+        "depth": 2,
+        "expectedBasis": {
+          "indexGeneration": "123e4567-e89b-42d3-a456-426614174000",
+          "indexRevision": 7
+        },
+        "kind": "directory",
+        "schemaVersion": 1,
+        "target": "src",
         "workspace": "/checkout"
       },
       "tool": "trellis_explore"

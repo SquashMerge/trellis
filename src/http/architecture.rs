@@ -943,6 +943,32 @@ impl DaemonState {
         .into())
     }
 
+    /// [`Self::architecture_published`] for a read that uses no rules part: any outcome of
+    /// `pin` built through `mappings` answers it, and otherwise the core of `rules` is awaited.
+    pub(crate) fn architecture_published_mapped(
+        &self,
+        pin: IndexPin,
+        mappings: &[crate::architecture_inputs::SpecifierMapping],
+        rules: CoreRules<'_>,
+        check: &mut impl FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<Arc<ArchitectureCore>> {
+        check()?;
+        {
+            let state = self.architecture.0.state.lock().unwrap();
+            if let Some(published) = state
+                .published
+                .iter()
+                .find(|published| published.key.pin == pin && published.specifiers == mappings)
+            {
+                return match &published.outcome {
+                    Ok(core) => Ok(core.clone()),
+                    Err(failure) => Err(failure.error()),
+                };
+            }
+        }
+        self.architecture_published(pin, rules, check)
+    }
+
     /// Wait only for owner-published outcomes, without asking for a core. The caller
     /// has released its admission first. `None` means re-admit (an outcome, shutdown
     /// or failed check); `Some` is the still-missing core or the owner's newer head.

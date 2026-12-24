@@ -711,6 +711,7 @@ const SHARED: &[(&[&str], &str, &[&str])] = &[
         &["freshness", "source"],
     ),
     (&["membership"], "/row", &["app", "layer", "freshness"]),
+    (&["reference_group"], "/row", &["view"]),
     (&["incoming_call"], "/row", &["bindingMatch"]),
     (&["declaration"], "/row", &["path"]),
     (&["metric"], "/row", &["path", "kind", "role"]),

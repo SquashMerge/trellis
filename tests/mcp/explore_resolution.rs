@@ -130,10 +130,11 @@ async fn explore_resolution_unknown_and_wrong_kind_fail_typed() {
     for (arguments, expected) in [
         (
             json!({"schemaVersion":1,"target":"no_such_thing"}),
-            json!([]),
+            // #1783: a valid path may be a file about to be written.
+            json!([{"kind":"file","target":"no_such_thing"}]),
         ),
         (
-            json!({"schemaVersion":1,"target":"target","kind":"file"}),
+            json!({"schemaVersion":1,"target":"target","kind":"layer"}),
             json!([{"kind":"symbol","target":syntax_id,"label":"src/lib.rs::target"}]),
         ),
         // A wrong-kind miss still returns ranked suggestions: the exact file
@@ -389,7 +390,7 @@ async fn explore_lookup_suggests_a_file_after_the_first_500_documents() {
     files.push(("src/zz_lookup.rs", "pub fn lookup() {}\n"));
     let checkout = Checkout::with_files(&files).await;
     let mut session = checkout.session(ToolSet::Explore);
-    let miss = session.explore(json!({"schemaVersion":1,"target":"src/zz_lokup.rs","kind":"file"}));
+    let miss = session.explore(json!({"schemaVersion":1,"target":"src/zz_lokup.rs"}));
     assert_eq!(miss["error"]["code"], "not_found", "{miss}");
     let expected = json!({"kind":"file","target":"src/zz_lookup.rs"});
     assert_eq!(miss["error"]["candidates"][0], expected, "{miss}");
@@ -473,6 +474,7 @@ async fn explore_resolution_each_kind_resolves_with_its_defaults() {
             "endpoints",
             "source",
             "metrics",
+            "structure",
         ]
         .into_iter()
         .filter(|aspect| !aspects.contains(aspect))
@@ -489,7 +491,7 @@ async fn explore_resolution_each_kind_resolves_with_its_defaults() {
         answer["data"]["omitted"],
         json!([{"aspect":"callers","reason":"not_applicable"},
             {"reason":"not_requested","aspects":["declaration","callees","references",
-                "endpoints","source","metrics"]}])
+                "endpoints","source","metrics","structure"]}])
     );
     for (target, kind) in [
         ("src/lib.rs::caller", "symbol"),
@@ -503,7 +505,7 @@ async fn explore_resolution_each_kind_resolves_with_its_defaults() {
             answer["data"]["omitted"],
             json!([{"aspect":"metrics","reason":"not_applicable"},
                 {"reason":"not_requested","aspects":["declaration","callers","callees",
-                    "references","rules","endpoints","source"]}])
+                    "references","rules","endpoints","source","structure"]}])
         );
     }
 }

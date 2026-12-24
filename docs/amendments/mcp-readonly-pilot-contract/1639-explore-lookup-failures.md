@@ -19,6 +19,8 @@ admission, index availability and basis failures retain their usual behavior.
   `not_found` from a later evidence read does not carry lookup guidance.
 
   *Proposed amendment [#1744: explicit workspace misses suggest the workspace selector](1744-explore-workspace-target.md#resolution-and-admission).*
+
+  *Amended by [#1744: a valid path is also a file candidate](1744-explore-parity.md#prospective-files).*
 - Candidates are at most five distinct `{kind,target}` pairs. Use the pair verbatim
   as Explore input with `schemaVersion:1` at the same index and configuration. A symbol
   target is its syntax ID, a file target is its indexed relative path, and a layer

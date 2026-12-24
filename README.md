@@ -154,8 +154,9 @@ only the text, such as Google's Antigravity CLI (#1825; see the [quickstart](doc
 Compact Explore pages then stay under 10 KB, the size such a client shows whole (#1852).
 Clients without their own file reader can add `--tools all` to enable `trellis_read_source`.
 `--tools explore` lists only `trellis_explore`, one tool that resolves a literal target (a
-symbol, file, directory, endpoint, layer or app) and returns its declaration, callers, callees,
-references, rules, endpoints or source in independently paged sections (#1584). Sections
+symbol, file, directory, endpoint, layer, app, rule, or the workspace as `.`) and returns its
+declaration, callers, callees, references, rules, endpoints, source, metrics or structure (its
+references summed by app and by directory) in independently paged sections (#1584). Sections
 are compact by default: a field a row leaves out has its section's `meta.defaults` value (#1672),
 and any other missing field has nothing to report (#1852).
 Pass `detail: "full"` for IDs, byte ranges, proofs, provenance, coverage and bindings.

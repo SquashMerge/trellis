@@ -117,6 +117,105 @@ async fn explore_workspace_1775_startup_failure_schemas() {
     assert!(building["error"].get("retryAfterMs").is_some());
     assert!(building["error"].get("indexState").is_none());
     assert!(building.get("data").is_none());
+    // #1783: asked for with others, `structure` is named as what is not ready, with whatever
+    // else waits for the core, and the offered rest does answer.
+    let clock = Arc::downgrade(&runtime);
+    // Spends the wait for the owner, but not the answer reserve.
+    runtime.set_mcp_building_gate_for_tests(Arc::new(move || {
+        clock
+            .upgrade()
+            .unwrap()
+            .advance_mcp_clock_for_tests(std::time::Duration::from_secs(4));
+    }));
+    let clock = runtime.clone();
+    let mut session = checkout.hooked(
+        ToolSet::Explore,
+        trellis::mcp::TransportHooksForTests {
+            paused_clock_for_tests: Some(Arc::new(move || clock.mcp_call_clock_now_for_tests())),
+            ..Default::default()
+        },
+    );
+    for (target, kind, aspects, waiting, ready) in [
+        (
+            ".",
+            "workspace",
+            json!(["declaration", "structure"]),
+            "structure",
+            Some("declaration"),
+        ),
+        (
+            ".",
+            "workspace",
+            json!(["rules", "structure", "metrics"]),
+            "rules, structure",
+            Some("metrics"),
+        ),
+        (
+            "src",
+            "directory",
+            json!(["structure", "metrics", "source"]),
+            "structure",
+            Some("metrics"),
+        ),
+        (
+            "src",
+            "directory",
+            json!(["declaration", "structure"]),
+            "declaration, structure",
+            None,
+        ),
+        ("src", "directory", json!(["structure"]), "", None),
+        // Only aspects that apply are named: `structure` applies to neither of these.
+        (
+            "src/lib.rs",
+            "file",
+            json!(["source", "references", "structure"]),
+            "references",
+            Some("source"),
+        ),
+        (
+            "src/lib.rs::caller",
+            "symbol",
+            json!(["callers", "endpoints", "structure"]),
+            "endpoints",
+            Some("callers"),
+        ),
+        // An app is itself resolved from the core.
+        (
+            "web/package.json",
+            "app",
+            json!(["metrics", "structure"]),
+            "metrics, structure",
+            None,
+        ),
+    ] {
+        let answer = session.explore(json!({"schemaVersion":1,"target":target,"kind":kind,
+            "aspects":aspects}));
+        assert_eq!(answer["error"]["code"], "building", "{answer}");
+        assert_eq!(answer["error"]["retryable"], true, "{answer}");
+        let message = answer["error"]["message"].as_str().unwrap();
+        let named = match (waiting, ready) {
+            ("", _) => "retry shortly".to_owned(),
+            (_, None) => format!("retry shortly. Not ready: {waiting}"),
+            (_, Some(ready)) => {
+                format!("retry shortly. Not ready: {waiting}; {ready} can be asked for now")
+            }
+        };
+        assert!(message.ends_with(&named), "{message}");
+        if let Some(ready) = ready {
+            success(
+                &session.explore(json!({"schemaVersion":1,"target":target,"kind":kind,
+                "aspects":[ready]})),
+            );
+        }
+    }
+    // Without a kind, finding the target waits, so no aspect is named.
+    let answer = session.explore(json!({"schemaVersion":1,"target":"src",
+        "aspects":["metrics","structure"]}));
+    assert_eq!(answer["error"]["code"], "building", "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(message.ends_with("retry shortly"), "{message}");
+    drop(session);
     let mut progressed = building.clone();
     progressed["error"]["progress"] = json!({"phase":"reading","completed":1,"total":2});
     pairs.push(
@@ -233,6 +332,18 @@ impl Checkout {
     /// A session whose relay runs with `--text-results` (#1852).
     pub fn text_session(&self) -> Session {
         self.open(ToolSet::Explore, true, Default::default())
+    }
+
+    /// A session whose calls run on a paused clock, for a test of what an answer holds, not
+    /// of how fast it comes: a busy host cannot pass the call's deadline (#197). One step
+    /// still uses real time: Explore's `callees` scan has 5 real seconds until #1868.
+    ///
+    /// This freezes the clock of the checkout's shared runtime for good, and another call
+    /// resets it. Don't use it to test a real deadline or budget, or beside a session on the
+    /// real clock of the same checkout.
+    pub async fn paused_session(&self, selection: ToolSet) -> Session {
+        let hooks = crate::mcp_protocol::paused_clock_hooks(&self.runtime().await);
+        self.hooked(selection, hooks)
     }
 
     pub fn hooked(
@@ -426,6 +537,7 @@ pub(super) fn expanded_rows(section: &Value) -> Vec<Value> {
             "reference_unresolved" => &[("/row/value", &["freshness", "source"])],
             "membership" => &[("/row", &["app", "layer", "freshness"])],
             "metric" => &[("/row", &["path", "kind", "role"])],
+            "reference_group" => &[("/row", &["view"])],
             "source_line" => &[("/row", &["evidenceTier", "freshness"])],
             "rule_instance" | "rule_test_only" => &[(
                 "/row",
@@ -657,7 +769,7 @@ async fn explore_catalog_answers_and_failures_validate_against_both_schemas() {
         ),
         // #1705: a rule name under another kind, the rules file, and a rule-name miss.
         (
-            json!({"schemaVersion":1,"target":"$layers","kind":"file"}),
+            json!({"schemaVersion":1,"target":"$layers","kind":"layer"}),
             Some("unsupported_target"),
         ),
         (

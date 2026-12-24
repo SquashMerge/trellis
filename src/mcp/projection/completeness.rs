@@ -50,12 +50,43 @@ impl More {
     }
 }
 
-/// An Explore section's page of a call list: the offset that continues it, and the bound and
-/// unproven sites of its whole relation.
+/// Where an Explore section's page of a call list sits in its stream, native calls and then
+/// producer rows (#1690).
+#[derive(Clone, Copy, Debug)]
+pub struct SectionPage {
+    pub offset: usize,
+    pub next: Option<usize>,
+    /// Whether the page was read at an `expectedBasis`.
+    pub pinned: bool,
+}
+
+impl SectionPage {
+    /// #1783: where the counted sites start, by #1700's rule: the whole relation (0) for a
+    /// first page, and for a last page read at an `expectedBasis`; else the page's offset.
+    pub fn counted_from(&self) -> usize {
+        if self.pinned && self.next.is_none() {
+            0
+        } else {
+            self.offset
+        }
+    }
+
+    /// Which of the relation's `calls` the page counts, listing those in `range`.
+    pub fn counted(&self, range: std::ops::Range<usize>, calls: usize) -> std::ops::Range<usize> {
+        if self.counted_from() == 0 {
+            0..calls
+        } else {
+            range
+        }
+    }
+}
+
+/// An Explore section's page, and the bound and unproven sites it counts: of its whole
+/// relation, or of the page's own calls (`counted_from`).
 #[derive(Clone, Copy, Debug)]
 pub struct Section {
-    pub next: Option<usize>,
-    pub whole: (u64, u64),
+    pub page: SectionPage,
+    pub sites: (u64, u64),
     /// #1690: the relation's producer calls, which these sites leave out.
     pub producer_calls: u64,
 }

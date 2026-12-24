@@ -273,6 +273,17 @@ fn expected_row(tag: &str, short: &Value, detail: &Value, whole: &Value) -> Valu
             }
         }
         "references" => remove(&mut row, &["revisionId", "provenanceId"]),
+        // #1783: an end without `target` has the one its view and group give, and a null
+        // `target` (unresolved sites) is always there.
+        "reference_group" => {
+            assert!(short.get("target").is_some(), "{short}");
+            for side in ["source", "target"] {
+                let group = json!({"kind":detail["view"],"target":detail[side]["group"]});
+                if detail[side]["group"].is_string() && detail[side]["target"] == group {
+                    remove(&mut row[side], &["target"]);
+                }
+            }
+        }
         "declaration" => {
             remove(&mut row, &["document"]);
             merge(&mut row, &detail["document"]);

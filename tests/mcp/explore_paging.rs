@@ -582,8 +582,8 @@ async fn explore_paging_shared_layer_policy_rows_page_compactly() {
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explore_call_page_continues_after_native_rows_without_call_truncation() {
-    use crate::explore_catalog::{Checkout, completeness, section, success, typed_rows};
+async fn explore_call_page_continues_after_native_rows() {
+    use crate::explore_catalog::{Checkout, codes, completeness, section, success, typed_rows};
     use crate::graph_query_store::ReferenceCheckout;
     use serde_json::json;
     use trellis::mcp::catalog::ToolSet;
@@ -599,9 +599,9 @@ async fn explore_call_page_continues_after_native_rows_without_call_truncation()
     for detail in ["compact", "full"] {
         let mut arguments = json!({"schemaVersion":1,"kind":"symbol","target":"src/lib.rs::caller",
             "aspects":["callees"],"limit":1,"detail":detail});
-        let first = session.explore(arguments.clone());
-        success(&first);
-        let first = section(&first, "callees");
+        let first_answer = session.explore(arguments.clone());
+        success(&first_answer);
+        let first = section(&first_answer, "callees");
         assert_eq!(typed_rows(first)[0]["type"], "outgoing_call");
         // #1790: the native call carries the native status, scoped to native calls.
         assert_eq!(first["rows"][0]["row"]["list"]["scope"], "nativeCalls");
@@ -609,15 +609,38 @@ async fn explore_call_page_continues_after_native_rows_without_call_truncation()
             crate::list_status::section_cursor(first),
             json!({"offset":0,"nextOffset":1,"total":2})
         );
+        // #1783: a page with a next offset is never the whole section, and the labels say so
+        // too, as the classic call tools' do. A compact answer's are the envelope's (#1852).
+        assert_eq!(first_answer["truncated"], true);
+        assert_eq!(first_answer["truncationReason"], "limit");
         if detail == "full" {
-            assert_eq!(completeness(first)["truncated"], false);
+            assert_eq!(completeness(first)["truncated"], true, "{first}");
+            assert_eq!(first["meta"]["labels"]["truncated"], true);
+            assert_eq!(first["meta"]["labels"]["truncationReason"], "limit");
             assert_eq!(first["meta"]["referenceProvenance"], json!([]));
         }
         arguments["offset"] = first["page"]["nextOffset"].clone();
-        let next = session.explore(arguments.clone());
-        success(&next);
-        let next = section(&next, "callees");
+        let next_answer = session.explore(arguments.clone());
+        success(&next_answer);
+        let mut pinned = arguments.clone();
+        pinned["expectedBasis"] = next_answer["basis"].clone();
+        let pinned = session.explore(pinned);
+        success(&pinned);
+        let pinned = completeness(section(&pinned, "callees"));
+        let next = section(&next_answer, "callees");
         assert_eq!(typed_rows(next)[0]["type"], "references");
+        let unpinned = completeness(next);
+        assert_eq!(unpinned["status"], "partial");
+        assert!(!codes(&next_answer).is_empty(), "{next_answer}");
+        assert_eq!(next_answer["truncated"], false);
+        // The same last page, pinned, counts the whole relation.
+        assert_eq!(pinned["boundSites"], 1, "{pinned}");
+        if detail == "full" {
+            assert_eq!(unpinned["truncated"], false);
+            let note = unpinned["note"].as_str().unwrap();
+            assert!(note.contains("pass expectedBasis"), "{note}");
+            assert_ne!(pinned["note"], unpinned["note"]);
+        }
         // #1790: a page that starts in the producer segment has no native call to mark, and a
         // producer reference never carries the native status.
         assert!(next["rows"][0]["row"].get("list").is_none(), "{next}");
@@ -625,8 +648,10 @@ async fn explore_call_page_continues_after_native_rows_without_call_truncation()
             crate::list_status::section_cursor(next),
             json!({"offset":1,"nextOffset":null,"total":2})
         );
-        assert_eq!(completeness(next)["boundSites"], 1);
-        assert_ne!(next["meta"]["labels"]["truncated"], true);
+        assert_eq!(
+            unpinned["boundSites"], 0,
+            "#1700: an unpinned later page counts its own native calls"
+        );
         // A compact row has no proof (#1852).
         assert_eq!(
             next["rows"][0]["row"].get("provenanceId"),
@@ -733,7 +758,13 @@ async fn explore_reference_byte_cut_resumes_the_first_unreturned_row() {
                 }
             }
             assert_eq!(used, proof_ids);
-            assert_ne!(page["meta"]["labels"]["truncated"], true, "{page}");
+            if detail == "full" {
+                assert_eq!(
+                    page["meta"]["labels"]["truncated"],
+                    page["page"]["nextOffset"].is_number(),
+                    "{page}"
+                );
+            }
             let Some(next) = page["page"]["nextOffset"].as_u64() else {
                 break;
             };

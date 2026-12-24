@@ -336,6 +336,8 @@ fn section_pages(session: &mut Session, arguments: Value, whole: u64) {
         }
         assert_eq!(status, "partial", "{arguments}: {section}");
         arguments["offset"] = page["nextOffset"].clone();
+        // #1783: the last page proves the whole relation only at the first page's basis.
+        arguments["expectedBasis"] = answer["basis"].clone();
     }
     panic!("{aspect} paging does not end");
 }
@@ -343,7 +345,7 @@ fn section_pages(session: &mut Session, arguments: Value, whole: u64) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_status_explore_sections_keep_partial_and_complete_on_their_first_row() {
     let checkout = checkout().await;
-    let mut session = checkout.session(ToolSet::Explore);
+    let mut session = checkout.paused_session(ToolSet::Explore).await;
     for detail in ["compact", "full"] {
         // Callers: sixty bound sites, so a fifty-row page is cut and its last page is whole.
         section_pages(

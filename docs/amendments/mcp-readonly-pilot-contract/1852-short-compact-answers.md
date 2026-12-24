@@ -52,7 +52,7 @@ envelope only.
 | `unmeasuredSource` | another list, the checker, metrics or a language: source was only partly measured | documents |
 | `macroText` | callers: the gaps left don't spell the name in code: other macro text, the name in a string, or a followed include. Never beside the two codes above | documents |
 | `unverifiedInclude` | callers: an `OUT_DIR` include wasn't verified, so the file it includes could hold a call. This is beyond the `textual` claim (#1795) | documents, whatever else they hold |
-| `observedOnly` | rules, endpoints and metrics report what the index holds, not a whole relation | none |
+| `observedOnly` | rules, endpoints, metrics and structure report what the index holds, not a whole relation | none |
 | `unjudgedReferences` | rules: unresolved references that access rules didn't judge | references |
 | `unjudgedEndpointCalls` | rules: endpoint calls that access rules didn't judge, as their endpoint is unresolved | calls |
 | `unjudgedCalls` | rules: calls that access rules didn't judge, as their inheritance isn't proved | calls |
@@ -67,8 +67,8 @@ envelope only.
   `truncationReason` and `page.nextOffset` say. `coverageIncomplete` is left out when
   `unprovenMentions`, `unreadSource`, `unmeasuredSource`, `macroText` or `unverifiedInclude`
   says it more exactly.
-- `observedOnly` comes with every rules, endpoints and metrics section, and an endpoint's
-  `declaration`, so it is no news by itself. What the answer counts as not read or not judged has its own code beside it.
+- `observedOnly` comes with every rules, endpoints and metrics section, an endpoint's
+  `declaration` and a partial structure section, so it is no news by itself. What the answer counts as not read or not judged has its own code beside it.
 - Counts of the same code add up across an envelope's sections. A document that several
   sections count is counted once for each.
 
@@ -114,6 +114,10 @@ and then `sourceSetId` and `language` to every key.
 | `rule_instance`, `rule_test_only` | short evidence, below. `target` and `destination` have no `sid` beside a `path`, except where the target is one declaration of its file. `kindCounts` holds the nonzero counts. No `excepted:false` or `omittedEvidence:0`. |
 | `governance` | each path's `references` is an index into `meta.rules.governance.verdicts`, which holds each distinct verdict list once |
 | `configured_dependency` | layers by name, apps by ordinal |
+
+A `reference_group` row keeps #1783's compact form, and the rule for missing fields doesn't
+apply to it: `target:null` means unresolved sites, and `noApp`'s `target:null` that nothing
+opens the group. Only its type, `view` and an external target's shared fields can be defaults.
 
 **Evidence** of a checker row, and of its constraints, is
 `{line, owner, target, relationKind, spelling, targetReason}`, with:

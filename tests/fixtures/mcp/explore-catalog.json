@@ -50,10 +50,14 @@
               "rules",
               "endpoints",
               "source",
-              "metrics"
+              "metrics",
+              "structure"
             ]
           },
           "type": "array"
+        },
+        "depth": {
+          "type": "integer"
         },
         "detail": {
           "default": "compact",

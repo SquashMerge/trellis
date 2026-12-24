@@ -1604,6 +1604,11 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 ) {
                     Ok((found, sampled)) => {
                         envelope = found;
+                        if name == explore::NAME
+                            && let Some(args) = args
+                        {
+                            explore::name_waiting(&mut envelope, args);
+                        }
                         sampled_catching_up = sampled;
                         // Only a finished read's target can be shown; the coordinator
                         // records it when it decides to send this answer.

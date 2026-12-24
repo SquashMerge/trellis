@@ -95,8 +95,13 @@ impl App {
 pub(crate) fn group_text(app: &App) -> String {
     match &app.manifest {
         Some(manifest) => manifest.clone(),
-        None => format!("[apps.{}]", app.name),
+        None => authored_group(&app.name),
     }
+}
+
+/// [`group_text`] of the authored app `name`.
+pub(crate) fn authored_group(name: &str) -> String {
+    format!("[apps.{name}]")
 }
 
 /// What one manifest detects.
