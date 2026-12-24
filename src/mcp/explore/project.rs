@@ -180,8 +180,9 @@ pub(super) struct Section {
     pub offset: usize,
     pub limit: usize,
     pub architecture: bool,
-    /// #1856: each relation that `paths` left no file, with its completeness's `meta` pointer.
-    pub no_file: Vec<(&'static str, &'static str)>,
+    /// #1856, #1863: what the call left without a file, as its message, with the `meta` pointer
+    /// of the completeness it takes from a relation.
+    pub no_file: Vec<(Option<&'static str>, String)>,
     /// Whether the call named an `expectedBasis` (#1700).
     pub pinned: bool,
 }
@@ -657,13 +658,15 @@ impl Section {
             }
         };
         // #1856: a relation without a file to search proves nothing, whatever its counts say.
-        for (relation, pointer) in &self.no_file {
-            let message = json!(crate::references::completeness::no_relation_file(relation));
-            let completeness = meta
-                .pointer_mut(pointer)
-                .context("store_unavailable: explore completeness absent")?;
-            completeness["status"] = json!("partial");
-            completeness["note"] = message.clone();
+        for (pointer, message) in &self.no_file {
+            let message = json!(message);
+            if let Some(pointer) = pointer {
+                let completeness = meta
+                    .pointer_mut(pointer)
+                    .context("store_unavailable: explore completeness absent")?;
+                completeness["status"] = json!("partial");
+                completeness["note"] = message.clone();
+            }
             let mut none = labels();
             none["partial"] = json!(true);
             none["warnings"] = json!([architecture::no_file_warning(&message)]);

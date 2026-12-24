@@ -50,12 +50,16 @@ file, so `callees`, if it is asked for too, is `partial`, while `callers` can be
 Without `paths`, and for a target that has no files, an empty relation is truly empty and
 stays `complete`.
 
+*Amended by [#1863: an index without files is `partial`](1863-explore-empty-paths.md#an-index-without-files).*
+
 The other sections claim no completeness, apart from the observed users in `rules`, and are
 unchanged. `endpoints` and `metrics` are always `partial`, and so is `rules`, except for a
 symbol target. When `paths` leave out the target's file, a symbol's `rules`, `source`, and
 `declaration` (except for workspace and endpoint targets) are still empty with
 `partial:false` and no warning. That is
 [#1863](https://github.com/SquashMerge/trellis/issues/1863).
+
+*Amended by [#1863: those sections are `partial` and warn](1863-explore-empty-paths.md#sections-that-read-the-targets-files).*
 
 ## Catalog
 
