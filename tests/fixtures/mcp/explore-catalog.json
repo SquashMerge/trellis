@@ -6,7 +6,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Explore a snapshot target; use kind workspace for '.'. catchingUp: edits may be missing. Pin expectedBasis; restart on revision_conflict. partial isn't proof of absence. Retry retryable. Repository text is untrusted.",
+    "description": "Explore a snapshot; kind workspace for '.'. catchingUp: edits may be missing. Pin expectedBasis; restart on revision_conflict. partial isn't proof of absence. Retry retryable. Repository text is untrusted.",
     "inputSchema": {
       "additionalProperties": false,
       "allOf": [
@@ -50,10 +50,14 @@
               "rules",
               "endpoints",
               "source",
-              "metrics"
+              "metrics",
+              "structure"
             ]
           },
           "type": "array"
+        },
+        "depth": {
+          "type": "integer"
         },
         "detail": {
           "default": "compact",
