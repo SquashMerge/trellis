@@ -456,10 +456,10 @@ fn unsearched(
                 unsearched.push(("callers", "/native/incoming/completeness"));
             }
         }
-        Rows::Outgoing { facts, .. } => {
-            if !sources.contains(&facts.owner.selected.declaration.document) {
-                unsearched.push(("callees", "/native/outgoing/completeness"));
-            }
+        Rows::Outgoing { facts, .. }
+            if !sources.contains(&facts.owner.selected.declaration.document) =>
+        {
+            unsearched.push(("callees", "/native/outgoing/completeness"));
         }
         _ => {}
     }

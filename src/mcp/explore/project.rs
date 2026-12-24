@@ -1790,6 +1790,7 @@ mod tests {
             offset,
             limit,
             architecture: true,
+            no_file: Vec::new(),
         }
     }
 
