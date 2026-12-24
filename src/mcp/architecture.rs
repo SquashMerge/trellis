@@ -432,6 +432,12 @@ pub fn prompt_result(envelope: Value, modern: bool) -> Value {
     prompt_result_for(envelope, modern, super::catalog::ToolSet::Default)
 }
 
+/// The prompt with all of its fixed text for `tools`, the per-app text included, and no
+/// evidence.
+pub fn prompt_text(tools: super::catalog::ToolSet) -> Value {
+    prompt_result_for(json!({"data":{"apps":[null, null]}}), true, tools)
+}
+
 pub fn prompt_result_for(
     envelope: Value,
     modern: bool,

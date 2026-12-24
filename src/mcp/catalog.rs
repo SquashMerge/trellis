@@ -1034,7 +1034,8 @@ mod tests {
                 advertised(OutputSchemas::Full, tools)
             );
         }
-        let identity = crate::daemon::protocol::identity_of(advertise);
+        let identity =
+            crate::daemon::protocol::identity_of(advertise, crate::daemon::protocol::listed);
         assert_eq!(identity, crate::daemon::protocol::mcp_identity());
         assert_eq!(catalog.builds.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
