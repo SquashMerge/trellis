@@ -131,6 +131,10 @@ pub(crate) struct Scope {
 /// #1856: the note and warning of a `trellis_references` answer whose filters select no file.
 pub(crate) const NO_FILE: &str = "No indexed file matches `paths`, `prefix` and `app` together; `prefix` is a directory of source files.";
 
+/// #1856: the same, for an Explore section whose `paths` leave its relation no file to search.
+pub(crate) const NO_SECTION_FILE: &str =
+    "No indexed file that this relation searches matches `paths`.";
+
 /// Every limit code, closed.
 pub(crate) const LIMIT_CODES: [&str; 5] = [
     "structuralConventions",

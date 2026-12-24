@@ -436,6 +436,53 @@ fn source_set(
         .collect())
 }
 
+/// #1856: the completeness of each of a section's relations that `sources`, which the caller's
+/// `paths` selected, leave no document to search. Callers are searched in the declaration's
+/// language, callees in its own document, outbound references in the target's files and inbound
+/// ones in every source. A target without files has an empty relation, whatever the filter.
+fn unsearched(
+    rows: &Rows,
+    meta: &Value,
+    sources: &BTreeSet<DocumentKey>,
+    members: &BTreeSet<DocumentKey>,
+) -> Vec<&'static str> {
+    let mut unsearched = Vec::new();
+    match rows {
+        Rows::Incoming { facts, .. } => {
+            let owner = &facts.relation.selected.selected.declaration.document;
+            if !sources.iter().any(|source| {
+                source.source_set_id == owner.source_set_id && source.language == owner.language
+            }) {
+                unsearched.push("/native/incoming/completeness");
+            }
+        }
+        Rows::Outgoing { facts, .. } => {
+            if !sources.contains(&facts.owner.selected.declaration.document) {
+                unsearched.push("/native/outgoing/completeness");
+            }
+        }
+        _ => {}
+    }
+    for (view, pointer, unselected) in [
+        (
+            "out",
+            "/references/out/completeness",
+            members.is_disjoint(sources),
+        ),
+        ("in", "/references/in/completeness", sources.is_empty()),
+        (
+            "users",
+            "/references/users/completeness",
+            sources.is_empty(),
+        ),
+    ] {
+        if !members.is_empty() && unselected && !meta["references"][view].is_null() {
+            unsearched.push(pointer);
+        }
+    }
+    unsearched
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn attempt(
     cx: ReadCx<'_>,
@@ -596,6 +643,10 @@ pub(super) fn attempt(
     }
     let target = targets.pop().expect("one resolved target");
     let sources = source_set(&documents, args)?;
+    let filtered = args
+        .get("paths")
+        .and_then(Value::as_array)
+        .is_some_and(|paths| !paths.is_empty());
     let source_paths: BTreeSet<_> = sources
         .iter()
         .map(|document| document.path.clone())
@@ -1190,6 +1241,11 @@ pub(super) fn attempt(
             }
             _ => unreachable!("closed aspect"),
         };
+        let no_file = if filtered {
+            unsearched(&rows, &meta, &sources, &members)
+        } else {
+            Vec::new()
+        };
         sections.push(Section {
             aspect,
             rows,
@@ -1198,6 +1254,7 @@ pub(super) fn attempt(
             offset,
             limit: effective_limit,
             architecture: matches!(aspect, "references" | "rules" | "endpoints" | "metrics"),
+            no_file,
         });
     }
     check()?;
@@ -1411,6 +1468,7 @@ fn workspace_attempt(
             offset,
             limit,
             architecture: true,
+            no_file: Vec::new(),
         });
     }
     #[cfg(feature = "test-support")]

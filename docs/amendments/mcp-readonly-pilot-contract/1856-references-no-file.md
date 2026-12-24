@@ -1,10 +1,10 @@
-# Amendment (#1856): a references answer that selected no file isn't complete
+# Amendment (#1856): an answer whose filters leave no file to search isn't complete
 
 - **Issue:** [#1856](https://github.com/SquashMerge/trellis/issues/1856)
 - **Owner ruling:** 2026-12-23, owner: fix this in 0.3, so that a references answer over nothing no longer says `complete`
 - **Date:** 2026-12-23
-- **Ratification:** ratified 2026-12-23 by the supervisor, under the owner's delegation
-- **Amends:** [#1688 The summary](1688-reference-completeness.md#the-summary), [#1688 Labels](1688-reference-completeness.md#labels)
+- **Ratification:** the `trellis_references` part was ratified 2026-12-23 by the supervisor, under the owner's delegation; [Explore](#explore) is proposed, for ratification under the same delegation
+- **Amends:** [#1688 The summary](1688-reference-completeness.md#the-summary), [#1688 Labels](1688-reference-completeness.md#labels), [#1674 The summary](1674-answer-completeness.md#the-summary), [#1584 Source scope](1584-explore.md#source-scope)
 
 `toolVersion` is **84** (previously 80).
 
@@ -21,9 +21,33 @@ When a `trellis_references` answer searches no document, in every `groupBy` mode
 - `warnings` has the new code `noFileSelected`, with the same message and null provenance,
   before `syntaxOnly`.
 
-A selected file that was searched and has no references is still `complete`. Explore's
-references headers and observed users are unchanged: their target is resolved before their
-relation is read, and an inbound relation into no file is empty by #1688.
+This includes an empty index, where no filter is needed to select nothing. A selected file
+that was searched and has no references is still `complete`.
 
-The full output schema of `trellis_references` adds the warning code. Its inputs, its
-description and the index are unchanged.
+## Explore
+
+Explore's `paths` select sources after the target resolves, so they can leave a relation no
+file to search although the target exists. That relation's `completeness.status` is then
+`partial` and its `note` says that no indexed file that the relation searches matches
+`paths`. The section's labels are `partial`, with a `noFileSelected` warning. The counts and
+the other fields are unchanged.
+
+| Header | Has no file to search when `paths` select |
+| --- | --- |
+| `meta.references.out` | none of the target's files |
+| `meta.references.in`, and observed users in `meta.references.users` | no file |
+| `meta.native.incoming` (`callers`) | no file in the declaration's language |
+| `meta.native.outgoing` (`callees`) | files that leave out the declaration's own |
+
+Each relation answers for itself: with `paths` on other files than the target's, `out` has no
+file and `in` can still be `complete`. The section's labels combine both, as before.
+
+Without `paths`, and for a target that has no files, an empty relation is truly empty and
+stays `complete`. The other sections (`rules`, `endpoints`, `metrics`) are always `partial`
+and carry no completeness of their own, apart from observed users.
+
+## Catalog
+
+The full output schema of `trellis_references` adds the warning code, and its description of
+`completeness` says that a file was searched. Its inputs, its description, Explore's entry and
+the index are unchanged.

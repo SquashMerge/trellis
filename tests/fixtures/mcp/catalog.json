@@ -15355,7 +15355,7 @@
               "properties": {
                 "completeness": {
                   "$ref": "#/$defs/ReferenceCompleteness",
-                  "description": "The whole relation's completeness before paging (#1688): complete when every site is proved and no uncovered source in the searched documents could hold another; gaps name causes."
+                  "description": "The whole relation's completeness before paging (#1688): complete when a file was searched, every site is proved and no uncovered source in the searched documents could hold another; gaps name causes."
                 },
                 "counts": {
                   "additionalProperties": false,

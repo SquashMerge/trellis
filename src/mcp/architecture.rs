@@ -284,7 +284,7 @@ fn reference_completeness_schema(output: &mut Value) {
     let data = &mut output["oneOf"][0]["properties"]["data"];
     data["properties"]["groups"]["items"]["properties"]["list"] = list;
     data["properties"]["completeness"] = json!({"$ref":"#/$defs/ReferenceCompleteness",
-        "description":"The whole relation's completeness before paging (#1688): complete when every site is proved and no uncovered source in the searched documents could hold another; gaps name causes."});
+        "description":"The whole relation's completeness before paging (#1688): complete when a file was searched, every site is proved and no uncovered source in the searched documents could hold another; gaps name causes."});
     data["required"]
         .as_array_mut()
         .expect("references data required fields")
@@ -332,14 +332,18 @@ pub fn envelope_with(id: &Value, payload: Value, semantic: bool) -> Value {
     }
     // #1856: no file was selected, so there was nothing to search.
     if completeness.is_some_and(|c| c["note"] == crate::references::completeness::NO_FILE) {
-        warnings.push(json!({"code":"noFileSelected",
-            "message":crate::references::completeness::NO_FILE,"provenanceId":null}));
+        warnings.push(no_file_warning(crate::references::completeness::NO_FILE));
     }
     if !semantic {
         warnings.push(json!({"code":"syntaxOnly","message":"Structural syntax evidence is not semantic dependency resolution","provenanceId":null}));
     }
     json!({"schemaVersion":1,"requestId":id,"evidenceBasis":basis,"data":payload,
         "warnings":warnings,"partial":partial,"truncated":false,"truncationReason":null})
+}
+
+/// #1856: the warning of an answer whose filters left no file to search.
+pub(super) fn no_file_warning(message: &str) -> Value {
+    json!({"code":"noFileSelected","message":message,"provenanceId":null})
 }
 
 /// #1688: the scoped `coverageIncomplete` warning of a references answer, present only when

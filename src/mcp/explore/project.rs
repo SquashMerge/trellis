@@ -178,6 +178,8 @@ pub(super) struct Section {
     pub offset: usize,
     pub limit: usize,
     pub architecture: bool,
+    /// #1856: the `meta` pointer of each completeness whose relation `paths` left no file.
+    pub no_file: Vec<&'static str>,
 }
 
 pub(super) fn structural_labels(semantic: bool) -> Value {
@@ -633,6 +635,21 @@ impl Section {
                     .collect()
             }
         };
+        // #1856: a relation without a file to search proves nothing, whatever its counts say.
+        let message = crate::references::completeness::NO_SECTION_FILE;
+        for pointer in &self.no_file {
+            let completeness = meta
+                .pointer_mut(pointer)
+                .context("store_unavailable: explore completeness absent")?;
+            completeness["status"] = json!("partial");
+            completeness["note"] = json!(message);
+        }
+        if !self.no_file.is_empty() {
+            let mut none = labels();
+            none["partial"] = json!(true);
+            none["warnings"] = json!([architecture::no_file_warning(message)]);
+            meta["labels"] = label_union(&meta["labels"], &none)?;
+        }
         let next = (range.end < self.total()).then_some(range.end);
         if next.is_some()
             && !matches!(self.rows, Rows::Workspace { .. })
@@ -748,6 +765,7 @@ fn merge_labels(sections: &[Value]) -> Result<Value> {
                 "staleEvidence",
                 "staleTarget",
                 "bindingAmbiguous",
+                "noFileSelected",
                 "syntaxOnly",
             ]
             .iter()
@@ -1164,6 +1182,7 @@ mod tests {
                 offset,
                 limit: 1,
                 architecture: false,
+                no_file: Vec::new(),
             };
             let resolved = |padding: usize| {
                 json!({"kind":"symbol","path":fixture.caller.document.path,
@@ -1268,6 +1287,7 @@ mod tests {
                 offset,
                 limit: if near_cap { 2 } else { 1 },
                 architecture: false,
+                no_file: Vec::new(),
             };
             let padding = |section: &mut Section, bytes| {
                 let Rows::Outgoing { references, .. } = &mut section.rows else {
@@ -1376,6 +1396,7 @@ mod tests {
                     offset: 0,
                     limit: 2,
                     architecture: false,
+                    no_file: Vec::new(),
                 };
                 let envelope = frame
                     .sections(&resolved, &[section, source], &[], &mut check)
@@ -1448,6 +1469,7 @@ mod tests {
             offset: 0,
             limit: 6,
             architecture: false,
+            no_file: Vec::new(),
         };
         let page = section.project(0, &Default::default(), 0).unwrap();
         assert_eq!(page["rows"], json!([]), "{page}");
@@ -1526,6 +1548,7 @@ mod tests {
                 offset,
                 limit: 1,
                 architecture: false,
+                no_file: Vec::new(),
             };
             let page = section.project(1, &Default::default(), 0).unwrap();
             let completeness = &page["meta"]["native"]["incoming"]["completeness"];
@@ -1612,6 +1635,7 @@ mod tests {
                 offset: 0,
                 limit: 10,
                 architecture: false,
+                no_file: Vec::new(),
             };
             let page = section.project(1, &Default::default(), 0).unwrap();
             let completeness = &page["meta"]["native"]["incoming"]["completeness"];
@@ -1861,6 +1885,7 @@ mod tests {
             offset: 0,
             limit: 2,
             architecture: false,
+            no_file: Vec::new(),
         };
         let sections = [references, source];
         let envelope = page_with_probe_at_the_cap(&sections, &sections[0], 1).unwrap();

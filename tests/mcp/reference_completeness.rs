@@ -69,8 +69,8 @@ fn gap_paths(completeness: &Value) -> Vec<&str> {
 }
 
 /// Outbound answers: filters that select no file say so and are partial (#1856); a clean file
-/// is complete and not partial; an opaque token tree makes its own file's answer partial with a located, coded gap; an unresolved
-/// import is an unproven site, not a gap.
+/// is complete and not partial; an opaque token tree makes its own file's answer partial with
+/// a located, coded gap; an unresolved import is an unproven site, not a gap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reference_completeness_scopes_outbound_answers() {
     let checkout = Checkout::with_files(&files()).await;
