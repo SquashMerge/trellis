@@ -15,8 +15,8 @@ counts, totals, completeness status and omissions are those of the full answer.
 
 ## A missing field
 
-A field that a compact answer leaves out has nothing to report. `--full-output-schemas` says so at `meta.defaults`.
-Left out are:
+A field that a compact answer leaves out has nothing to report. `--full-output-schemas` says so
+at `meta.defaults`. Left out are:
 
 - null, and empty lists and objects;
 - `freshness:"fresh"`, `boundaryReason:"none"` and `disposition:"resolved"`;
