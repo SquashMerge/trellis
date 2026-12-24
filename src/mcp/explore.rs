@@ -283,7 +283,7 @@ pub fn entry() -> Value {
                 },
                  "if":calls,"else":{"properties":{"meta":{"properties":{"referenceCoverage":false}}}}},
                 // #1672 requires the full schema to describe this rule.
-                "description":"Fields that a compact row, its document and its identity leave out when equal."},
+                "description":"A compact row, its document and its identity leave out a field equal to meta.defaults."},
             "omitted":{"type":"array","items":{"type":"object"}},"page":page}),
         &["resolved", "candidates", "sections", "omitted", "page"],
     );
