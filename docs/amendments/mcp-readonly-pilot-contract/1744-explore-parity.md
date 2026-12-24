@@ -3,8 +3,8 @@
 - **Issue:** [#1744](https://github.com/SquashMerge/trellis/issues/1744), [#1783](https://github.com/SquashMerge/trellis/issues/1783)
 - **Owner ruling:** The owner-approved [Explore-first design §2.4](../../design/1744-explore-first-surface.md#24-parity-rules-prospective-files-and-callers), with owner answers 5 (prospective files) and 6 (callers bound elsewhere).
 - **Date:** 2026-12-18
-- **Ratification:** proposed, for ratification under the supervisor's delegation
-- **Amends:** [#1584 input and resolution](1584-explore.md#session-selection-and-input), [#1584 rows](1584-explore.md#closed-output-and-rows), [#1584 metadata](1584-explore.md#exact-metadata-and-closure), [#1584 source scope](1584-explore.md#source-scope), [#1639 lookup failures](1639-explore-lookup-failures.md#lookup-failures), [#1705 instance](1705-explore-rule-targets.md#rule-targets), [#1376 path validator](1376-rules-for.md#the-tool), [#1700 completeness of a page](1700-call-list-paging.md#completeness-of-a-page), [#1674 summary](1674-answer-completeness.md#the-summary), [#1638 shared paths](1638-incoming-omits-points-elsewhere.md#amendment-1638-incoming-calls-leave-out-pointselsewhere-callers-by-default)
+- **Ratification:** ratified 2026-12-24 by the supervisor, under the owner's delegation
+- **Amends:** [#1584 input and resolution](1584-explore.md#session-selection-and-input), [#1584 rows](1584-explore.md#closed-output-and-rows), [#1584 metadata](1584-explore.md#exact-metadata-and-closure), [#1584 source scope](1584-explore.md#source-scope), [#1639 lookup failures](1639-explore-lookup-failures.md#lookup-failures), [#1705 instance](1705-explore-rule-targets.md#rule-targets), [#1376 path validator](1376-rules-for.md#the-tool), [#1700 completeness of a page](1700-call-list-paging.md#completeness-of-a-page), [#1674 summary](1674-answer-completeness.md#the-summary), [#1684 display](1684-producer-references-in-native-gaps.md#explore-and-architecture-display), [#1638 shared paths](1638-incoming-omits-points-elsewhere.md#amendment-1638-incoming-calls-leave-out-pointselsewhere-callers-by-default)
 
 `toolVersion` is **82** (previously 81, #1853). `schemaVersion` remains 1. Every classic tool
 is unchanged.
@@ -28,7 +28,8 @@ whole core is over its work bound. The app target answers `bounded_work`, as the
 
 Routes that share one literal are candidates that differ in `identity`, which is
 `{ordinal,configuration}`. To select one, send the same `target` with `kind:"endpoint"`,
-`instance` equal to that `identity`, and `expectedBasis`.
+`instance` equal to that `identity`, and `expectedBasis`. A non-null `configuration` is exactly
+`{path,source,contentHash}`, the rules file's descriptor, its hash 64 lowercase hex digits.
 
 - An `instance` of another shape, or without `expectedBasis`, is `invalid_request`.
 - A `configuration` whose `contentHash` is not the attempt's captured rules file's, or that
@@ -50,7 +51,8 @@ passes the `trellis_rules_for` path validator (#1376). Any other such literal is
   the live rules file, the path and the head's manifests. It reads no source and no
   architecture core, so it never answers `building`. `partial` is false.
 - A path outside `paths` gives an empty section with total 0.
-- It fails `rules_not_found`, `invalid_rules`, `bounded_work` or `invalid_request`.
+- It fails `rules_not_found`, `invalid_rules`, `bounded_work` or `invalid_request`. Without a
+  valid rules file it fails also when `paths` leaves the file out, as an indexed file does.
 - With `kind:"file"`, this replaces the lookup failures of #1639 and #1705: a rule name, a tool
   name, the rules file's path or a mistyped path is a prospective file too. Every other kind,
   and no kind, keeps them.
@@ -64,6 +66,13 @@ Without `kind`, such a literal stays `not_found`. Its candidates end with
 sections. A last page (`nextOffset` null) past offset 0, read at an `expectedBasis`, counts
 the whole relation the section lists. An unpinned page past offset 0 is `partial`, and its
 note says to pass `expectedBasis`. A page that has a `nextOffset` is never `complete`.
+
+`boundSites` and `unprovenSites` count the whole relation on a page at offset 0, as before, and
+on such a last page. Any other page counts only the native calls it lists, as #1700 does.
+
+**A page before producer rows.** When only producer rows follow, `completeness.truncated` and
+the section's `labels.truncated` are true, as in the call tools (#1690). This replaces #1684's
+rule that a reference-only continuation does not signal call truncation.
 
 **Callers that point elsewhere.** This replaces, for Explore, #1638's rule that the `callers`
 section leaves out what `trellis_incoming_calls` does. A `pointsElsewhere` caller is left out

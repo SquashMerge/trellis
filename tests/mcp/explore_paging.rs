@@ -581,7 +581,7 @@ async fn explore_paging_shared_layer_policy_rows_page_compactly() {
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explore_call_page_continues_after_native_rows_without_call_truncation() {
+async fn explore_call_page_continues_after_native_rows() {
     use crate::explore_catalog::{Checkout, section, success};
     use crate::graph_query_store::ReferenceCheckout;
     use serde_json::json;
@@ -612,11 +612,27 @@ async fn explore_call_page_continues_after_native_rows_without_call_truncation()
             first["meta"]["native"]["outgoing"]["completeness"]["truncated"], true,
             "#1783: a page with a next offset is never the whole section"
         );
+        // #1783: the labels say so too, as the classic call tools' do.
+        assert_eq!(first["meta"]["labels"]["truncated"], true);
+        assert_eq!(first["meta"]["labels"]["truncationReason"], "limit");
         assert_eq!(first["meta"]["referenceProvenance"], json!([]));
         arguments["offset"] = first["page"]["nextOffset"].clone();
         let next = session.explore(arguments.clone());
         success(&next);
+        let mut pinned = arguments.clone();
+        pinned["expectedBasis"] = next["basis"].clone();
+        let pinned = session.explore(pinned);
+        success(&pinned);
+        let pinned = &section(&pinned, "callees")["meta"]["native"]["outgoing"]["completeness"];
         let next = section(&next, "callees");
+        let unpinned = &next["meta"]["native"]["outgoing"]["completeness"];
+        assert_eq!(unpinned["status"], "partial");
+        assert_eq!(unpinned["truncated"], false);
+        let note = unpinned["note"].as_str().unwrap();
+        assert!(note.contains("pass expectedBasis"), "{note}");
+        // The same last page, pinned, counts the whole relation.
+        assert_eq!(pinned["boundSites"], 1, "{pinned}");
+        assert_ne!(pinned["note"], unpinned["note"]);
         assert_eq!(next["rows"][0]["type"], "references");
         // #1790: a page that starts in the producer segment has no native call to mark, and a
         // producer reference never carries the native status.
@@ -626,8 +642,8 @@ async fn explore_call_page_continues_after_native_rows_without_call_truncation()
             json!({"offset":1,"nextOffset":null,"total":2})
         );
         assert_eq!(
-            next["meta"]["native"]["outgoing"]["completeness"]["boundSites"],
-            1
+            next["meta"]["native"]["outgoing"]["completeness"]["boundSites"], 0,
+            "#1700: an unpinned later page counts its own native calls"
         );
         assert_eq!(next["meta"]["labels"]["truncated"], false);
         assert_eq!(
@@ -733,7 +749,11 @@ async fn explore_reference_byte_cut_resumes_the_first_unreturned_row() {
                 }
             }
             assert_eq!(used, proof_ids);
-            assert_eq!(page["meta"]["labels"]["truncated"], false, "{page}");
+            assert_eq!(
+                page["meta"]["labels"]["truncated"],
+                page["page"]["nextOffset"].is_number(),
+                "{page}"
+            );
             let Some(next) = page["page"]["nextOffset"].as_u64() else {
                 break;
             };

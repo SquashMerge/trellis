@@ -165,6 +165,29 @@ async fn explore_workspace_1775_startup_failure_schemas() {
             None,
         ),
         ("src", "directory", json!(["structure"]), "", None),
+        // Only aspects that apply are named: `structure` applies to neither of these.
+        (
+            "src/lib.rs",
+            "file",
+            json!(["source", "references", "structure"]),
+            "references",
+            Some("source"),
+        ),
+        (
+            "src/lib.rs::caller",
+            "symbol",
+            json!(["callers", "endpoints", "structure"]),
+            "endpoints",
+            Some("callers"),
+        ),
+        // An app is itself resolved from the core.
+        (
+            "web/package.json",
+            "app",
+            json!(["metrics", "structure"]),
+            "metrics, structure",
+            None,
+        ),
     ] {
         let answer = session.explore(json!({"schemaVersion":1,"target":target,"kind":kind,
             "aspects":aspects}));
@@ -186,6 +209,12 @@ async fn explore_workspace_1775_startup_failure_schemas() {
             );
         }
     }
+    // Without a kind, finding the target waits, so no aspect is named.
+    let answer = session.explore(json!({"schemaVersion":1,"target":"src",
+        "aspects":["metrics","structure"]}));
+    assert_eq!(answer["error"]["code"], "building", "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(message.ends_with("retry shortly"), "{message}");
     drop(session);
     let mut progressed = building.clone();
     progressed["error"]["progress"] = json!({"phase":"reading","completed":1,"total":2});

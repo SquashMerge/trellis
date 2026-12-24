@@ -211,7 +211,10 @@ pub fn outgoing_rows(
             end: None,
         };
         let page = selection.page(facts.calls.len());
-        let whole = outgoing_sites(whole_semantic, 0..facts.calls.len());
+        let sites = outgoing_sites(
+            whole_semantic,
+            page.counted(selection.range.clone(), facts.calls.len()),
+        );
         project_outgoing(
             &retained,
             &semantic,
@@ -221,7 +224,7 @@ pub fn outgoing_rows(
             shown,
             Paging::Section(completeness::Section {
                 page,
-                whole,
+                sites,
                 producer_calls: selection.producer_calls,
             }),
         )?
@@ -294,7 +297,11 @@ pub fn incoming_rows(
             end: None,
         };
         let page = selection.page(facts.calls.len());
-        let whole = incoming_sites(facts, whole_semantic, 0..facts.calls.len());
+        let sites = incoming_sites(
+            facts,
+            whole_semantic,
+            page.counted(selection.range.clone(), facts.calls.len()),
+        );
         project_incoming(
             &retained,
             &semantic,
@@ -303,7 +310,7 @@ pub fn incoming_rows(
             count,
             Paging::Section(completeness::Section {
                 page,
-                whole,
+                sites,
                 producer_calls: selection.producer_calls,
             }),
         )?

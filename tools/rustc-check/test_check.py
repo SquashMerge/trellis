@@ -98,7 +98,7 @@ class Fake:
         after = offset + limit if offset + limit < len(stream) else None
         calls, made, items = ([r for t, r in page if t == kind] for kind in ("incoming_call", "producerCalls", "references"))
         tags = collections.Counter(r["bindingMatch"] for r in calls)
-        more = offset + limit < len(ROWS if tool == "trellis_explore" else stream)
+        more = after is not None
         completeness = {
             "status": "partial", "truncated": more, "boundSites": 2, "unprovenSites": 1, "limits": ["aliases"],
             "gapDocuments": 2, "causes": [{"cause": "name", "count": 1}, {"cause": "unverifiedInclude", "count": 1}],
@@ -601,7 +601,26 @@ class Pages(unittest.TestCase):
 
     def test_two_forms_that_differ(self):
         change = lambda _, answer: [s["meta"]["native"]["incoming"]["completeness"].update(limits=[]) for s in answer["data"]["sections"]]
-        self.assertNotEqual(asker(change).explore("s"), asker().standalone("s"))
+        good = asker().standalone("s")
+        self.assertTrue(check.same_relation(good, asker().explore("s")))
+        self.assertFalse(check.same_relation(good, asker(change).explore("s")))
+
+    def test_the_callers_that_only_explore_lists(self):
+        """#1783: exactly the unproven ones that point elsewhere, which the other form counts and leaves out."""
+        full = asker().standalone("s")
+        other = {**full["rows"][0], "call": "four", "binding": "pointsElsewhere", "reason": "dispatch"}
+        classic, listed = {**full, "left out": 1}, lambda *rows, **more: {**full, "rows": [*full["rows"], *rows], **more}
+        self.assertTrue(check.same_relation(classic, listed(other)))
+        for what, explored in {
+                "left out by both": {**full, "left out": 1}, "lost by Explore": full, "one more": listed(other, {**other, "call": "five"}),
+                "listed and still left out": listed(other, **{"left out": 1}),
+                "proven, direct": listed({**other, "reason": "none"}), "proven, external": listed({**other, "reason": "external"}),
+                "without a target": listed({**other, "binding": "noTarget"}), "a proven caller": listed({**other, "binding": "boundHere"}),
+                "instead of another row": {**full, "rows": [*full["rows"][1:], other]}, "another status": listed(other, status="complete")}.items():
+            with self.subTest(what):
+                self.assertFalse(check.same_relation(classic, explored))
+        with self.subTest("a caller the other form doesn't count"):
+            self.assertFalse(check.same_relation(full, listed(other)))
 
     def test_a_section_that_hides_the_calls_that_follow(self):
         change = on(0, lambda d: d["sections"][0]["meta"]["native"]["incoming"]["completeness"].update(truncated=False))

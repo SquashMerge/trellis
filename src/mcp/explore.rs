@@ -114,8 +114,8 @@ pub(super) fn reader<'a>(
 }
 
 /// #1783: a `building` answer to a call that asked for `structure` with other aspects names the
-/// aspects that wait for the architecture core. The rest of a workspace or directory call
-/// reads none, so the message offers it; any other target is resolved from the core itself.
+/// requested aspects that apply to the target and wait for the architecture core, and those
+/// that apply and don't. Without a kind, resolving the target itself waits, so nothing is named.
 pub(super) fn name_waiting(envelope: &mut Value, args: &serde_json::Map<String, Value>) {
     if envelope["error"]["code"] != "building" {
         return;
@@ -127,23 +127,22 @@ pub(super) fn name_waiting(envelope: &mut Value, args: &serde_json::Map<String, 
         .flatten()
         .filter_map(Value::as_str)
         .collect();
+    let (Some(kind), Some(target)) = (
+        args.get("kind").and_then(Value::as_str),
+        args.get("target").and_then(Value::as_str),
+    ) else {
+        return;
+    };
     if aspects.len() < 2 || !aspects.contains(&"structure") {
         return;
     }
-    let kind = args.get("kind").and_then(Value::as_str);
-    let (waiting, ready): (Vec<&str>, Vec<&str>) =
-        aspects.into_iter().partition(|aspect| match kind {
-            Some("workspace") => matches!(*aspect, "rules" | "endpoints" | "structure"),
-            Some("directory") => matches!(
-                *aspect,
-                "declaration" | "references" | "rules" | "endpoints" | "structure"
-            ),
-            _ => true,
-        });
-    let ready: Vec<&str> = ready
+    let (waiting, ready): (Vec<&str>, Vec<&str>) = aspects
         .into_iter()
-        .filter(|aspect| kind.is_some_and(|kind| applicable(kind, aspect, false)))
-        .collect();
+        .filter(|aspect| applicable(kind, aspect, true))
+        .partition(|aspect| read::waits_for_core(kind, target, aspect));
+    if waiting.is_empty() {
+        return;
+    }
     let mut message = format!(
         "{}. Not ready: {}",
         envelope["error"]["message"].as_str().unwrap_or_default(),

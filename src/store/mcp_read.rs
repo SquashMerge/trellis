@@ -5810,6 +5810,20 @@ pub(crate) mod explore_semantic_tests {
     }
 
     impl PublishedFixture {
+        /// Sets the freshness of what `path`'s bindings say.
+        pub fn set_freshness(&self, path: &str, freshness: &str) {
+            let changed = self
+                .store
+                .cache_write()
+                .unwrap()
+                .execute(
+                    "UPDATE semantic_coverage_freshness SET freshness=?1 WHERE tuple_id IN (SELECT tuple_id FROM semantic_coverage WHERE path=?2)",
+                    [freshness, path],
+                )
+                .unwrap();
+            assert!(changed >= 1, "{path}: {freshness}");
+        }
+
         pub fn new(files: &[(&str, &str)], call_targets: &[(&str, &str)]) -> Self {
             let state = tempfile::tempdir().unwrap();
             let root = tempfile::tempdir().unwrap();
@@ -6483,16 +6497,7 @@ pub(crate) mod explore_semantic_tests {
                     ),
                 ],
             );
-            {
-                let db = fixture.store.cache_write().unwrap();
-                let changed = db
-                    .execute(
-                        "UPDATE semantic_coverage_freshness SET freshness=?1 WHERE tuple_id IN (SELECT tuple_id FROM semantic_coverage WHERE path='src/b_ext.rs')",
-                        [freshness],
-                    )
-                    .unwrap();
-                assert!(changed >= 1, "{freshness}");
-            }
+            fixture.set_freshness("src/b_ext.rs", freshness);
             let read = fixture.store.evidence_response().unwrap();
             let root = fixture.declaration("defs/target.rs", "Target");
             let scan = |include| {

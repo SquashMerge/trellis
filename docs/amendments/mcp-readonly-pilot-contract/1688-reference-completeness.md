@@ -130,7 +130,7 @@ completeness:{status:"complete"|"partial", truncated:false, boundSites:UInt,
   ordinary `page.nextOffset` and Explore section offsets say which rows remain. Every page of
   one basis, and every `groupBy` mode, repeats the same summary.
   *Amended by [#1740: a `trellis_references` page repeats its completeness](1740-page-completeness.md#references).*
-  *Proposed amendment [#1744: Explore's structure section carries the same summary](1744-explore-structure.md#rows-and-metadata).*
+  *Amended by [#1744: Explore's structure section carries the same summary](1744-explore-structure.md#rows-and-metadata).*
 - **`gapCauses`** counts the gap documents by cause (`count`), most documents first, then by code.
 - **`limits`** is `structuralConventions`, then the language codes of the searched documents
   (`rustNames`, `javascriptNames` for JavaScript and TypeScript, `pythonNames`, `javaNames`),

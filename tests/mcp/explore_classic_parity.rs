@@ -6,10 +6,11 @@ use crate::mcp_protocol::published_inactive_checkout;
 use serde_json::{Value, json};
 use trellis::mcp::catalog::ToolSet;
 
-const CHECKER: [(&str, &str); 3] = [
+const CHECKER: [(&str, &str); 4] = [
     ("rule_instance", "instances"),
     ("rule_test_only", "testOnly"),
     ("rule_unassigned", "unassigned"),
+    ("rule_external_package", "externalPackages"),
 ];
 
 fn without_hint(mut rows: Vec<Value>) -> Vec<Value> {
@@ -47,11 +48,14 @@ fn every_row(session: &mut Session, mut arguments: Value) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_app_rules_equal_the_classic_app_bucket() {
     let files = [
-        ("web/package.json", "{\"name\":\"web\"}\n"),
+        (
+            "web/package.json",
+            "{\"name\":\"web\",\"dependencies\":{\"react\":\"18.0.0\"}}\n",
+        ),
         ("admin/package.json", "{\"name\":\"admin\"}\n"),
         (
             "web/ui/view.js",
-            "import '../core/model.js';\nimport '../../lib/util.js';\n",
+            "import '../core/model.js';\nimport '../../lib/util.js';\nimport React from 'react';\n",
         ),
         (
             "web/core/model.js",
@@ -76,6 +80,7 @@ async fn explore_app_rules_equal_the_classic_app_bucket() {
     let mut explore = checkout.session(ToolSet::Explore);
     let mut direct = checkout.session(ToolSet::Default);
     let mut from_outside = false;
+    let mut external = 0;
     for app in ["web", "admin"] {
         for paths in [
             json!([]),
@@ -101,6 +106,15 @@ async fn explore_app_rules_equal_the_classic_app_bucket() {
                             .iter()
                             .any(|row| row["target"]["path"] == "lib/util.js");
                 }
+                if field == "externalPackages" {
+                    external += expected.len();
+                    // A package is never also an unassigned file.
+                    assert!(
+                        !rows(&rules, "rule_unassigned")
+                            .iter()
+                            .any(|row| { row.to_string().contains("react") })
+                    );
+                }
                 assert_eq!(
                     without_hint(rows(&rules, tag)),
                     expected,
@@ -116,6 +130,7 @@ async fn explore_app_rules_equal_the_classic_app_bucket() {
         }
     }
     assert!(from_outside, "an instance is the app's by its destination");
+    assert!(external > 0, "an app's external package is listed");
 }
 
 /// An app's `endpoints` section keeps a route whose only site in the app is past the five
@@ -219,6 +234,31 @@ async fn explore_endpoint_instance_selects_one_route() {
     let changed = format!("{}# edited\n", std::fs::read_to_string(&rules).unwrap());
     std::fs::write(rules, changed).unwrap();
     let answer = session.explore(select(&candidates[0]["identity"]));
+    assert_eq!(answer["error"]["code"], "revision_conflict", "{answer}");
+    // Nor is it one of a checkout without a rules file.
+    let unconfigured = json!({"ordinal":candidates[0]["identity"]["ordinal"],
+        "configuration":null});
+    let answer = session.explore(select(&unconfigured));
+    assert_eq!(answer["error"]["code"], "revision_conflict", "{answer}");
+
+    // Without a rules file the configuration is null, and any other is another file's.
+    files.retain(|(path, _)| *path != ".trellis/rules.toml");
+    let checkout = Checkout::with_files(&files).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let ambiguous = session.explore(json!({"schemaVersion":1,"target":"GET /twice"}));
+    success(&ambiguous);
+    let identity = &ambiguous["data"]["candidates"][0]["identity"];
+    assert!(identity["configuration"].is_null(), "{identity}");
+    let select = |identity: &Value| {
+        json!({"schemaVersion":1,"target":"GET /twice","kind":"endpoint","instance":identity,
+            "expectedBasis":ambiguous["basis"]})
+    };
+    let answer = session.explore(select(identity));
+    success(&answer);
+    assert_eq!(answer["data"]["resolved"]["identity"], *identity);
+    let configured = json!({"ordinal":identity["ordinal"],
+        "configuration":candidates[0]["identity"]["configuration"]});
+    let answer = session.explore(select(&configured));
     assert_eq!(answer["error"]["code"], "revision_conflict", "{answer}");
 }
 
@@ -325,11 +365,51 @@ async fn explore_prospective_file_answers_its_rules() {
     // The rules file is read live, and its failures are rules_for's.
     let rules = checkout.identity.root.join(".trellis/rules.toml");
     std::fs::write(&rules, "version = \"one\"\n").unwrap();
-    let answer = prospective(&mut session, json!({"target":"src/new.rs"}));
-    assert_eq!(answer["error"]["code"], "invalid_rules", "{answer}");
+    // Also when `paths` leaves the file out, as for an indexed file.
+    let either = [
+        json!({"target":"src/new.rs"}),
+        json!({"target":"src/new.rs","paths":["web/**"]}),
+        json!({"target":"src/lib.rs","paths":["web/**"],"aspects":["rules"]}),
+    ];
+    for fields in &either {
+        let answer = prospective(&mut session, fields.clone());
+        assert_eq!(answer["error"]["code"], "invalid_rules", "{answer}");
+    }
     std::fs::remove_file(&rules).unwrap();
-    let answer = prospective(&mut session, json!({"target":"src/new.rs"}));
-    assert_eq!(answer["error"]["code"], "rules_not_found", "{answer}");
+    for fields in &either {
+        let answer = prospective(&mut session, fields.clone());
+        assert_eq!(answer["error"]["code"], "rules_not_found", "{answer}");
+    }
+}
+
+/// #1569: the head's manifests decide which nested Cargo workspaces are apps, and a nested
+/// rules file governs a file about to be written there, as `trellis_rules_for` answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_prospective_file_in_a_nested_app() {
+    let mut files = files();
+    files.push((
+        "drivers/probe/Cargo.toml",
+        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+    ));
+    files.push(("drivers/probe/src/main.rs", "fn main() {}\n"));
+    files.push((
+        "drivers/probe/.trellis/rules.toml",
+        "version = 1\n[layers.entry]\norder = 1\npaths = [\"src/**\"]\n",
+    ));
+    let checkout = Checkout::with_files(&files).await;
+    let path = "drivers/probe/src/new.rs";
+    let answer = prospective(
+        &mut checkout.session(ToolSet::Explore),
+        json!({"target":path,"detail":"full"}),
+    );
+    success(&answer);
+    let direct = checkout.session(ToolSet::Default).ask(
+        "trellis_rules_for",
+        json!({"schemaVersion":1,"paths":[path]}),
+    );
+    let governance = rows(section(&answer, "rules"), "governance");
+    assert_eq!(governance[0]["paths"], direct["data"]["paths"]);
+    assert_eq!(governance[0]["paths"][0]["scope"], "drivers/probe");
 }
 
 /// Before the architecture is built, a prospective file still answers.

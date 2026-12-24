@@ -526,15 +526,24 @@ fn explore_count(envelope: &Value) -> usize {
         .map(|section| section["rows"].as_array().map_or(0, Vec::len))
         .sum()
 }
-/// An endpoint candidate's `identity`: `{ordinal, configuration}`, the configuration null
-/// without a rules file.
+/// An endpoint candidate's `identity`: `{ordinal, configuration}`, the configuration the rules
+/// file's descriptor (`rules::descriptor`), or null without a rules file.
 fn endpoint_instance(instance: &Value) -> bool {
-    instance.as_object().is_some_and(|fields| {
-        fields.len() == 2
-            && fields.get("ordinal").and_then(super::wire::uint).is_some()
-            && fields.get("configuration").is_some_and(|configuration| {
-                configuration.is_null() || configuration["contentHash"].is_string()
-            })
+    let fields = ["ordinal", "configuration"];
+    let described = ["path", "source", "contentHash"];
+    instance.as_object().is_some_and(|instance| {
+        closed(instance, &fields, &fields)
+            && instance
+                .get("ordinal")
+                .and_then(super::wire::uint)
+                .is_some()
+            && (instance["configuration"].is_null()
+                || instance["configuration"].as_object().is_some_and(|rules| {
+                    closed(rules, &described, &described)
+                        && rules["path"] == crate::rules::RULES_PATH
+                        && rules["source"] == "checkout-config"
+                        && string(rules.get("contentHash")).is_some_and(hash)
+                }))
     })
 }
 fn explore_args(o: &Args, r: &Reject) -> Result<(), Rejection> {

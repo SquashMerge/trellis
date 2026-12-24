@@ -21,7 +21,7 @@ An Explore connection lists only `trellis_explore`, so Explore no longer points 
 
   *Proposed amendment [#1744: append workspace to kind order](1744-explore-workspace-target.md#resolution-and-admission).*
 
-  *Proposed amendment [#1744: `instance` also selects an endpoint](1744-explore-parity.md#endpoint-instance).*
+  *Amended by [#1744: `instance` also selects an endpoint](1744-explore-parity.md#endpoint-instance).*
 - **Resolution.** Resolution of the other kinds is unchanged. A literal is a rule target
   in three cases:
   - `instance` is present;

@@ -374,14 +374,6 @@ fn append_references(
 }
 
 impl Section {
-    fn native_calls(&self) -> Option<usize> {
-        match &self.rows {
-            Rows::Incoming { facts, .. } => Some(facts.relation.calls.len()),
-            Rows::Outgoing { facts, .. } => Some(facts.calls.len()),
-            _ => None,
-        }
-    }
-
     pub fn total(&self) -> usize {
         self.rows.len()
     }
@@ -663,11 +655,7 @@ impl Section {
             }
         };
         let next = self.next(&range);
-        if next.is_some()
-            && !matches!(self.rows, Rows::Workspace { .. })
-            && !self.architecture
-            && self.native_calls().is_none_or(|calls| range.end < calls)
-        {
+        if next.is_some() && !matches!(self.rows, Rows::Workspace { .. }) && !self.architecture {
             meta["labels"]["partial"] = json!(true);
             meta["labels"]["truncated"] = json!(true);
             meta["labels"]["truncationReason"] = json!("limit");
@@ -748,11 +736,9 @@ impl Section {
     }
 
     fn budget_omission(&self, page: &mut Value, next: usize) -> Value {
-        if self.native_calls().is_none_or(|calls| next < calls) {
-            page["meta"]["labels"]["partial"] = json!(true);
-            page["meta"]["labels"]["truncated"] = json!(true);
-            page["meta"]["labels"]["truncationReason"] = json!("response_bytes");
-        }
+        page["meta"]["labels"]["partial"] = json!(true);
+        page["meta"]["labels"]["truncated"] = json!(true);
+        page["meta"]["labels"]["truncationReason"] = json!("response_bytes");
         json!({"aspect":self.aspect,"reason":"over_budget","offset":next,
             "count":self.total()-next})
     }
@@ -1536,6 +1522,21 @@ mod tests {
                 "dispatch:defs/target.rs",
                 Some("pointsHere"),
             ),
+            (
+                "h_stale_elsewhere",
+                "defs/other.rs",
+                Some("pointsElsewhere"),
+            ),
+            (
+                "i_stale_external",
+                "external:rust-analyzer cargo std 1.0.0 Target().",
+                Some("pointsElsewhere"),
+            ),
+            (
+                "j_possibly_external",
+                "external:rust-analyzer cargo std 1.0.0 Target().",
+                Some("pointsElsewhere"),
+            ),
         ];
         let paths: Vec<_> = sources
             .iter()
@@ -1557,6 +1558,10 @@ mod tests {
             .map(|(path, (_, target, _))| (path.as_str(), *target))
             .collect();
         let fixture = PublishedFixture::new(&files, &targets);
+        // A binding that is not fresh proves nothing, whatever it names.
+        fixture.set_freshness("src/h_stale_elsewhere.rs", "stale");
+        fixture.set_freshness("src/i_stale_external.rs", "stale");
+        fixture.set_freshness("src/j_possibly_external.rs", "possiblyStale");
         let read = fixture.store.evidence_response().unwrap();
         let root = fixture.declaration("defs/target.rs", "Target");
         let producer = Some(crate::store::mcp_read::explore_semantic_tests::PRODUCER);
@@ -1633,7 +1638,7 @@ mod tests {
         assert_eq!(incoming["pointsElsewhereOmitted"], 1, "{whole}");
         let completeness = &incoming["completeness"];
         assert_eq!(completeness["boundSites"], 1, "{whole}");
-        assert_eq!(completeness["unprovenSites"], 4, "{whole}");
+        assert_eq!(completeness["unprovenSites"], 7, "{whole}");
         // The last page of two, pinned and not.
         let last =
             |pinned| project(3, 50, pinned)["meta"]["native"]["incoming"]["completeness"].clone();
@@ -1647,6 +1652,19 @@ mod tests {
             unpinned["note"].as_str().unwrap().contains("expectedBasis"),
             "{unpinned}"
         );
+        // #1700: it counts its own five callers, as a pinned page that is not the last does.
+        assert_eq!(unpinned["boundSites"], 0, "{unpinned}");
+        assert_eq!(unpinned["unprovenSites"], 5, "{unpinned}");
+        let middle = project(1, 2, true)["meta"]["native"]["incoming"]["completeness"].clone();
+        assert_eq!(middle["status"], "partial", "{middle}");
+        assert_eq!(middle["boundSites"], 0, "{middle}");
+        assert_eq!(middle["unprovenSites"], 2, "{middle}");
+        // The first page counts the whole relation, whatever it lists.
+        let first = project(0, 2, true)["meta"]["native"]["incoming"]["completeness"].clone();
+        assert_eq!(first["status"], "partial", "{first}");
+        for field in ["boundSites", "unprovenSites"] {
+            assert_eq!(first[field], completeness[field], "{field}: {first}");
+        }
     }
 
     /// #1674: a callers page that holds less than the relation is partial, and its summary

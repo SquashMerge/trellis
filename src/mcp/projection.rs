@@ -1539,10 +1539,10 @@ impl Paging<'_> {
         Some(page)
     }
 
-    /// The site counts an answer reports, and the offset the counts start from: a section's
-    /// whole relation, which starts past 0 unless the page may claim it (#1783); a standalone
-    /// page's own sites; or, on the last page of a relation read at an `expectedBasis`, the
-    /// whole relation's, with the sites `before` it (#1700).
+    /// The site counts an answer reports, and the offset the counts start from: a section's,
+    /// already counted for its page (#1783); a standalone page's own sites; or, on the last
+    /// page of a relation read at an `expectedBasis`, the whole relation's, with the sites
+    /// `before` it (#1700).
     fn sites(
         self,
         page: (u64, u64),
@@ -1551,8 +1551,8 @@ impl Paging<'_> {
     ) -> (u64, u64, usize) {
         match self {
             Self::Section(section) => (
-                section.whole.0,
-                section.whole.1,
+                section.sites.0,
+                section.sites.1,
                 section.page.counted_from(),
             ),
             Self::Standalone { offset, .. } => match before {
@@ -2970,7 +2970,7 @@ fn project_incoming(
     });
     let (reason, _) = paging.cut(count, result.calls.len(), result.has_more);
     let truncated = reason.is_some();
-    // #1674: a section counts its whole relation; a standalone answer counts its callers.
+    // A section has counted its own sites; a standalone answer counts its callers here.
     let (next, raise_limit) = paging.next(count, result.calls.len(), result.has_more);
     let page_sites = match paging {
         Paging::Section(_) => (0, 0),

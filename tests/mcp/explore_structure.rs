@@ -311,6 +311,65 @@ async fn explore_structure_pages_across_views() {
     assert!(any_crossed, "some page holds rows of both views");
 }
 
+/// #908: a page's external descriptors count toward its byte target, each with the first row
+/// that needs it, so such rows page by bytes before `limit`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_structure_charges_descriptors_to_the_page() {
+    const PACKAGES: usize = 50;
+    const PAGE: usize = 24_576;
+    let names: Vec<_> = (0..PACKAGES)
+        .map(|index| format!("package-{index:02}-{}", "x".repeat(150)))
+        .collect();
+    let dependencies: serde_json::Map<_, _> = names
+        .iter()
+        .map(|name| (name.clone(), json!("1.0.0")))
+        .collect();
+    let manifest = json!({"name":"web","dependencies":dependencies}).to_string();
+    let source: String = names
+        .iter()
+        .map(|name| format!("import '{name}';\n"))
+        .collect();
+    let checkout =
+        Checkout::with_files(&[("web/package.json", &manifest), ("web/main.js", &source)]).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    let bytes = |value: &Value| serde_json::to_vec(value).unwrap().len();
+    let mut fields = json!({"target":".","kind":"workspace","detail":"full"});
+    let mut pages = Vec::new();
+    loop {
+        let answer = explore(&mut session, fields.clone());
+        success(&answer);
+        let page = section(&answer, "structure").clone();
+        assert!(bytes(&page) <= PAGE, "{} bytes", bytes(&page));
+        let external: BTreeSet<_> = rows(&page, "reference_group")
+            .iter()
+            .map(|row| row["target"].to_string())
+            .collect();
+        let described: BTreeSet<_> = page["meta"]["structure"]["externalPackages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|package| package["identity"].to_string())
+            .collect();
+        assert_eq!(described, external);
+        fields["expectedBasis"] = answer["basis"].clone();
+        fields["offset"] = page["page"]["nextOffset"].clone();
+        pages.push(page);
+        if fields["offset"].is_null() {
+            break;
+        }
+    }
+    let listed: usize = pages
+        .iter()
+        .map(|page| page["rows"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(listed, PACKAGES);
+    // The first page's next row would fit without the descriptors.
+    assert!(pages.len() > 1);
+    let mut bare = pages[0].clone();
+    bare["meta"]["structure"]["externalPackages"] = json!([]);
+    assert!(bytes(&bare) + bytes(&pages[1]["rows"][0]) < PAGE);
+}
+
 /// Each native end's `target` opens its group, `noApp` opens none, and a compact row leaves
 /// a selector out only when the view and the group text already say it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -383,6 +442,18 @@ async fn explore_structure_applicability_and_invalid_rules() {
         sites(&view(&layer, "directory"))
     );
     assert!(!view(&layer, "directory").is_empty());
+    // The classic tool has no layer filter: the layer's own paths select the same sources.
+    let mut direct = checkout.session(ToolSet::Default);
+    for (name, by) in [("app", "package"), ("directory", "directory")] {
+        assert_eq!(
+            view(&layer, name),
+            groups(&classic(
+                &mut direct,
+                json!({"groupBy":by,"paths":["web/**"]})
+            )),
+            "{name}"
+        );
+    }
     for (target, kind) in [("lib/util.js", "file"), ("$layers", "rule")] {
         let answer = explore(&mut session, json!({"target":target,"kind":kind}));
         success(&answer);

@@ -1686,8 +1686,10 @@ fn explore_structure_and_endpoint_instance_validation() {
         check(name, &with(bad), "invalid_request");
     }
     let basis = json!({"indexGeneration":"00000000-0000-4000-8000-000000000001","indexRevision":1});
-    let configured = json!({"ordinal":1,"configuration":{"path":".trellis/rules.toml",
-        "contentHash":"a","rulesVersion":"architecture-rules:v1"}});
+    let hash = "0123456789abcdef".repeat(4);
+    let rules = json!({"path":".trellis/rules.toml","source":"checkout-config",
+        "contentHash":hash});
+    let configured = json!({"ordinal":1,"configuration":rules});
     for instance in [&configured, &json!({"ordinal":0,"configuration":null})] {
         assert_eq!(
             validate(
@@ -1713,6 +1715,25 @@ fn explore_structure_and_endpoint_instance_validation() {
         json!({"instance":configured,"expectedBasis":basis}),
     ] {
         check(name, &with(bad), "invalid_request");
+    }
+    // The configuration is exactly the descriptor a candidate carries.
+    for (field, value) in [
+        ("contentHash", json!("")),
+        ("contentHash", json!(hash.to_uppercase())),
+        ("contentHash", json!(&hash[1..])),
+        ("contentHash", Value::Null),
+        ("path", json!("other/rules.toml")),
+        ("source", json!("elsewhere")),
+        ("extra", json!(1)),
+    ] {
+        let mut rules = rules.clone();
+        rules[field] = value;
+        check(
+            name,
+            &with(json!({"kind":"endpoint","expectedBasis":basis,
+                "instance":{"ordinal":1,"configuration":rules}})),
+            "invalid_request",
+        );
     }
 }
 

@@ -70,13 +70,23 @@ impl SectionPage {
             self.offset
         }
     }
+
+    /// Which of the relation's `calls` the page counts, listing those in `range`.
+    pub fn counted(&self, range: std::ops::Range<usize>, calls: usize) -> std::ops::Range<usize> {
+        if self.counted_from() == 0 {
+            0..calls
+        } else {
+            range
+        }
+    }
 }
 
-/// An Explore section's page, and the bound and unproven sites of its whole relation.
+/// An Explore section's page, and the bound and unproven sites it counts: of its whole
+/// relation, or of the page's own calls (`counted_from`).
 #[derive(Clone, Copy, Debug)]
 pub struct Section {
     pub page: SectionPage,
-    pub whole: (u64, u64),
+    pub sites: (u64, u64),
     /// #1690: the relation's producer calls, which these sites leave out.
     pub producer_calls: u64,
 }

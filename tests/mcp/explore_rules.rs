@@ -203,6 +203,61 @@ async fn explore_workspace_1775_bounded_core() {
     assert_eq!(failed["error"]["code"], "bounded_work", "{failed}");
     assert_eq!(failed["error"]["currentBasis"], basis);
     assert!(failed.get("data").is_none());
+    // #1783's known parity gaps: an app target's check, and `structure`.
+    let mut all = checkout.session(ToolSet::All);
+    let mut session = checkout.session(ToolSet::Explore);
+    for (tool, arguments, target, kind, aspect, paths) in [
+        (
+            "trellis_rules_check",
+            json!({"app":"web","paths":["web/app.js"]}),
+            "web/package.json",
+            "app",
+            "rules",
+            json!(["web/app.js"]),
+        ),
+        (
+            "trellis_references",
+            json!({"groupBy":"directory","prefix":"web"}),
+            "web",
+            "directory",
+            "structure",
+            Value::Null,
+        ),
+        (
+            "trellis_references",
+            json!({"groupBy":"package","paths":["web/**"]}),
+            ".",
+            "workspace",
+            "structure",
+            json!(["web/**"]),
+        ),
+        (
+            "trellis_references",
+            json!({"groupBy":"directory","paths":["web/**"]}),
+            "web/package.json",
+            "app",
+            "structure",
+            json!(["web/**"]),
+        ),
+    ] {
+        let mut classic = arguments.clone();
+        classic["schemaVersion"] = json!(1);
+        classic["expectedBasis"] = basis.clone();
+        let classic = all.ask(tool, classic);
+        assert!(classic.get("error").is_none(), "{arguments}: {classic}");
+        let mut asked = json!({"schemaVersion":1,"target":target,"kind":kind,
+            "aspects":[aspect],"expectedBasis":basis});
+        if !paths.is_null() {
+            asked["paths"] = paths;
+        }
+        let failed = session.explore(asked);
+        assert_eq!(
+            failed["error"]["code"], "bounded_work",
+            "{target} {aspect}: {failed}"
+        );
+        assert_eq!(failed["error"]["currentBasis"], basis);
+        assert!(failed.get("data").is_none());
+    }
     assert_eq!(
         scheduler.architecture_builds_for_tests(),
         builds,

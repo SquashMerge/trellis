@@ -444,6 +444,22 @@ fn source_globs(args: &serde_json::Map<String, Value>) -> Result<Option<globset:
     Ok(Some(builder.build()?))
 }
 
+/// Whether answering `aspect` of a target of this kind reads the published architecture core.
+/// Every kind but a symbol, file, directory or the workspace is itself resolved from it.
+pub(super) fn waits_for_core(kind: &str, literal: &str, aspect: &str) -> bool {
+    match kind {
+        // A Rust module path resolves through the core's proved module tree (#1671).
+        "symbol" => aspect == "endpoints" || rust_module_path(literal).is_some(),
+        "file" => matches!(aspect, "declaration" | "references" | "rules" | "endpoints"),
+        "directory" => matches!(
+            aspect,
+            "declaration" | "references" | "rules" | "endpoints" | "structure"
+        ),
+        "workspace" => matches!(aspect, "rules" | "endpoints" | "structure"),
+        _ => true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn attempt(
     cx: ReadCx<'_>,
@@ -484,7 +500,6 @@ pub(super) fn attempt(
     let explicit = args.get("aspects").and_then(Value::as_array);
     let requested =
         |aspect| explicit.is_none_or(|aspects| aspects.iter().any(|value| value == aspect));
-    let native = kind.is_some_and(|kind| matches!(kind, "symbol" | "file" | "directory"));
     let literal = args["target"]
         .as_str()
         .context("invalid_request: literal target")?;
@@ -492,22 +507,14 @@ pub(super) fn attempt(
     if kind == Some("file") && !documents.iter().any(|document| document.path == literal) {
         return prospective_attempt(cx, args, response, sampled, pin, literal, check);
     }
-    let core_needed = !native
-        || match kind {
-            // A Rust module path resolves through the core's proved module tree (#1671).
-            Some("symbol") => {
-                (explicit.is_some() && requested("endpoints"))
-                    || rust_module_path(literal).is_some()
-            }
-            Some("file" | "directory") => {
-                explicit.is_none()
-                    || requested("declaration")
-                    || requested("references")
-                    || requested("rules")
-                    || requested("endpoints")
-            }
-            _ => true,
-        };
+    let core_needed = match (kind, explicit) {
+        // A directory's `structure` takes the core itself, whatever its rules file says.
+        (Some(kind), Some(aspects)) => aspects.iter().filter_map(Value::as_str).any(|aspect| {
+            !(kind == "directory" && aspect == "structure") && waits_for_core(kind, literal, aspect)
+        }),
+        (Some("symbol"), None) => rust_module_path(literal).is_some(),
+        _ => true,
+    };
     let strict = core_needed
         || explicit.is_some_and(|aspects| aspects.iter().any(|aspect| aspect == "rules"));
     let configuration = response.capture_architecture_configuration(strict)?;
@@ -1286,7 +1293,7 @@ fn prospective_attempt(
         let mut failure = crate::mcp::tools::failure(cx.id, "invalid_request");
         failure["error"]["message"] = json!(
             "`target` with kind \"file\" must be a checkout-relative file path, not a glob: no \
-             `*` or `?`, no empty, `.` or `..` segment, at most 4096 bytes"
+             `*` or `?`, no backslash or NUL, no empty, `.` or `..` segment, at most 4096 bytes"
         );
         return Ok(failure);
     }
@@ -1316,6 +1323,8 @@ fn prospective_attempt(
             continue;
         }
         let configuration = response.capture_architecture_configuration(true)?;
+        // As for an indexed file, also when `paths` leaves this one out.
+        configuration.config().context("rules_not_found")?;
         let mut meta = project::meta();
         meta["rules"] = configured_meta(configuration.descriptor());
         let mut rows = Vec::new();
@@ -1407,7 +1416,7 @@ fn workspace_attempt(
     };
     let context = if requested
         .iter()
-        .any(|aspect| matches!(*aspect, "rules" | "endpoints" | "structure"))
+        .any(|aspect| waits_for_core("workspace", ".", aspect))
     {
         Some(runtime.explore_architecture_context(response, configuration?, check)?)
     } else {
