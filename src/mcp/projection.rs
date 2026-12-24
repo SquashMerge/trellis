@@ -390,9 +390,10 @@ pub(super) fn with_graph_references(
             .unwrap_or(0);
         // A subject's emitted rows are a prefix of its standalone stream only when no
         // graph filter narrowed them, and no other subject has some of its rows: a root
-        // closure has its own, which its function's stream also holds (#1855).
+        // closure has its outgoing ones, which its function's stream also holds (#1855).
         let shares = subjects.iter().any(|closure| {
-            crate::closures::is_closure(closure)
+            handoff.tool == "trellis_outgoing_calls"
+                && crate::closures::is_closure(closure)
                 && closure.syntax_id != subject.syntax_id
                 && closure.document == subject.document
                 && subject.range.start <= closure.range.start

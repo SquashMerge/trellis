@@ -26,8 +26,10 @@ callers call the closure by that name. Only the name's type and one `=` may be b
 closure, and nothing after it: in `const load = flag ? () => a() : () => b()`, neither closure
 is the whole value. A known limit: a closure in parentheses, behind a cast or after a comment isn't
 found to be the whole value either, so its name gets the `closure` row below. No other declaration
-qualifies. A Rust `static` or a Java field does not, nor does a variable in a class's `static`
-block, or either name in Python's `a = b = lambda: …`.
+qualifies. A Rust `static` or a Java field does not, nor does a variable in a named class's
+`static` block, or either name in Python's `a = b = lambda: …`. A known limit: a class without a
+name has no declaration, so in `export default class { static { const load = () => … } }`,
+`load` counts as a file-level name.
 
 Call and control ownership (#801) and `Call.ownerSyntaxId` are unchanged.
 
@@ -99,8 +101,9 @@ here are null.
 
 The row sets `partial`, not `truncated`, and adds no hint. The answer is then never `complete`:
 `completeness.truncated` is true. For callers, the note says that the walk stopped at a closure
-that no named function contains. For callees, it says how many calls are left out, the sum
-of the rows.
+that no named function contains. For callees, when nothing else cut the graph, it says how many
+calls are left out, the sum of the rows. Otherwise it names the other cut, and the `closure`
+rows are still in `frontier`.
 
 `trellis_outgoing_calls` and Explore's `callees` leave out the same calls and list no row for
 them. They count every call in such a closure of the declaration, also one that a graph reads
