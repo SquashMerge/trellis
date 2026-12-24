@@ -75,6 +75,15 @@ pub enum Method {
     ListTemplates,
 }
 
+/// The skill list a session of `tools` gets.
+pub fn list_for(tools: super::catalog::ToolSet) -> Method {
+    if tools.explore_text() {
+        Method::ListEmpty
+    } else {
+        Method::List
+    }
+}
+
 fn uri(skill: &Skill, path: &str) -> String {
     format!("skill://{}/{path}", skill.name)
 }
