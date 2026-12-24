@@ -15,8 +15,21 @@ pub struct RetainedRows<'a> {
     /// standalone page counts its own stream's.
     pub producer_calls: u64,
     /// #1700: a standalone page's place in its relation (`Paging::Standalone`); `None` is
-    /// the first page. A section computes its own.
+    /// the first page.
     pub paging: Option<Paging<'a>>,
+    /// #1783: a `local_closure` page's place in its section's stream; `None` is an unpinned
+    /// page of the native calls alone.
+    pub section: Option<completeness::SectionPage>,
+}
+
+impl RetainedRows<'_> {
+    fn page(&self, calls: usize) -> completeness::SectionPage {
+        self.section.unwrap_or(completeness::SectionPage {
+            offset: self.range.start,
+            next: (self.range.end < calls).then_some(self.range.end),
+            pinned: false,
+        })
+    }
 }
 
 /// Uncapped DTO rows, their evidence tables and labels. No transport fitting occurs here.
@@ -198,8 +211,11 @@ pub fn outgoing_rows(
             end: None,
             left_out: facts.left_out,
         };
-        let next = (selection.range.end < facts.calls.len()).then_some(selection.range.end);
-        let whole = outgoing_sites(whole_semantic, 0..facts.calls.len());
+        let page = selection.page(facts.calls.len());
+        let sites = outgoing_sites(
+            whole_semantic,
+            page.counted(selection.range.clone(), facts.calls.len()),
+        );
         project_outgoing(
             &retained,
             &semantic,
@@ -208,8 +224,8 @@ pub fn outgoing_rows(
             count,
             shown,
             Paging::Section(completeness::Section {
-                next,
-                whole,
+                page,
+                sites,
                 producer_calls: selection.producer_calls,
             }),
         )?
@@ -281,8 +297,12 @@ pub fn incoming_rows(
             before: None,
             end: None,
         };
-        let next = (selection.range.end < facts.calls.len()).then_some(selection.range.end);
-        let whole = incoming_sites(facts, whole_semantic, 0..facts.calls.len());
+        let page = selection.page(facts.calls.len());
+        let sites = incoming_sites(
+            facts,
+            whole_semantic,
+            page.counted(selection.range.clone(), facts.calls.len()),
+        );
         project_incoming(
             &retained,
             &semantic,
@@ -290,8 +310,8 @@ pub fn incoming_rows(
             selection.compact,
             count,
             Paging::Section(completeness::Section {
-                next,
-                whole,
+                page,
+                sites,
                 producer_calls: selection.producer_calls,
             }),
         )?

@@ -153,8 +153,9 @@ into types the model reads; the server still validates every call in full (#1590
 only the text, such as Google's Antigravity CLI (#1825; see the [quickstart](docs/quickstart.md#4-connect-a-coding-agent-with-mcp)).
 Clients without their own file reader can add `--tools all` to enable `trellis_read_source`.
 `--tools explore` lists only `trellis_explore`, one tool that resolves a literal target (a
-symbol, file, directory, endpoint, layer or app) and returns its declaration, callers, callees,
-references, rules, endpoints or source in independently paged sections (#1584). Sections
+symbol, file, directory, endpoint, layer, app, rule, or the workspace as `.`) and returns its
+declaration, callers, callees, references, rules, endpoints, source, metrics or structure (its
+references summed by app and by directory) in independently paged sections (#1584). Sections
 are compact by default: a field a row leaves out has its section's `meta.defaults` value (#1672).
 Pass `detail: "full"` for IDs, byte ranges, proofs, provenance, coverage and bindings.
 A Rust symbol also resolves by crate-relative module path (`a::b::f` or `crate::a::b::f`), and

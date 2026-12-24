@@ -90,6 +90,35 @@ impl CheckoutRuntime {
         super::ArchitectureContext::from_published(configuration, core, check)
     }
 
+    /// #1783: the outbound references of `files` for a directory's structure view, from the
+    /// admission's published core. They read no rules, so any core that resolves through this
+    /// capture's import mappings answers, as it answers `trellis_references` grouped by
+    /// directory; a missing or invalid rules file maps nothing. Never submits core work.
+    pub(crate) fn explore_directory_references(
+        &self,
+        response: &CheckoutEvidence,
+        configuration: &super::ArchitectureConfiguration,
+        files: &std::collections::BTreeSet<String>,
+        check: &mut (impl FnMut() -> anyhow::Result<()> + Send),
+    ) -> anyhow::Result<serde_json::Value> {
+        check()?;
+        let pin = response.selected_pin(None)?;
+        anyhow::ensure!(
+            pin == configuration.pin(),
+            "store_unavailable: architecture admission mismatch"
+        );
+        let config = configuration.config();
+        let core = self.resources()?.scheduler.architecture_published_mapped(
+            pin,
+            config.map_or(&[][..], crate::rules::Config::specifiers),
+            crate::http::architecture::CoreRules::Exactly(
+                config.map(|config| config.content_hash.as_str()),
+            ),
+            check,
+        )?;
+        crate::architecture_read::structure_references(&core, response, configuration, files, check)
+    }
+
     /// Explore's released-attempt retry wait. The ordinary Architecture wait may ask
     /// the owner for a core; a published-only composite must use this signal-only path.
     pub fn explore_architecture_still_building(

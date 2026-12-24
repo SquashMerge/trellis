@@ -104,6 +104,7 @@ pub(super) fn page(rows: &mut [Value], meta: &mut Value) -> Result<()> {
         &["app", "layer", "freshness"],
         &mut defaults,
     );
+    hoist(rows, "reference_group", "/row", &["view"], &mut defaults);
     if !defaults.is_empty() {
         meta["defaults"] = Value::Object(defaults);
     }
@@ -127,6 +128,13 @@ pub(super) fn page(rows: &mut [Value], meta: &mut Value) -> Result<()> {
         for header in headers.values_mut() {
             summarize_partial_files(header);
             limitation_codes(header);
+        }
+    }
+    if let Some(structure) = meta.get_mut("structure") {
+        for package in items(&mut structure["externalPackages"]) {
+            for evidence in items(&mut package["evidence"]) {
+                omit(evidence, PROOF_FIELDS);
+            }
         }
     }
     for warning in items(&mut meta["labels"]["warnings"]) {
@@ -179,7 +187,7 @@ fn project_row(
     let tag = tagged["type"].as_str().unwrap_or_default().to_owned();
     let row = &mut tagged["row"];
     match tag.as_str() {
-        "workspace_status" | "no_app" | "metric" => {}
+        "workspace_status" | "no_app" | "metric" | "reference_group" => {}
         "language" => {
             if let Some(fields) = row.as_object_mut() {
                 fields
@@ -516,6 +524,8 @@ fn identity_keys(tagged: &Value) -> Vec<String> {
             keys.extend(each(&row["value"]["sites"], "/row/value/sites", "/target"));
             keys
         }
+        // An external target; a native group's end is no document key.
+        "reference_group" => vec!["/row/target".to_owned()],
         "reference_unresolved" => vec![
             "/row/value/source".to_owned(),
             "/row/value/site/target".to_owned(),
