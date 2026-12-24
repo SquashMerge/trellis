@@ -68,8 +68,8 @@ fn gap_paths(completeness: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// Outbound answers: an empty scope and a clean file are complete and not partial; an opaque
-/// token tree makes its own file's answer partial with a located, coded gap; an unresolved
+/// Outbound answers: filters that select no file say so and are partial (#1856); a clean file
+/// is complete and not partial; an opaque token tree makes its own file's answer partial with a located, coded gap; an unresolved
 /// import is an unproven site, not a gap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reference_completeness_scopes_outbound_answers() {
@@ -84,6 +84,7 @@ async fn reference_completeness_scopes_outbound_answers() {
         json!({"prefix":"src/clean.rs"}),
         json!({"paths":["src/clean.rs"],"prefix":"web"}),
         json!({"prefix":"no_such_directory","groupBy":"directory"}),
+        json!({"prefix":"no_such_directory","groupBy":"package"}),
     ] {
         let empty = references(&mut all, filters);
         let completeness = &empty["data"]["completeness"];
@@ -423,4 +424,109 @@ async fn reference_completeness_first_rows_keep_partial_and_complete() {
         }
         assert!(pages >= 1, "{group}");
     }
+}
+
+/// #1856: `app` narrows with the other filters, and an empty index has no file to select.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reference_completeness_without_a_file_covers_apps_and_an_empty_index() {
+    let checkout = Checkout::new().await;
+    let mut all = checkout.session(ToolSet::All);
+    for (paths, selected) in [("web/**", true), ("src/**", false)] {
+        let answer = references(&mut all, json!({"app":"web","paths":[paths]}));
+        assert_eq!(
+            codes(&answer).contains(&"noFileSelected"),
+            !selected,
+            "{paths}: {answer}"
+        );
+    }
+    let empty = Checkout::with_files(&[("README.md", "nothing to index\n")]).await;
+    let mut all = empty.session(ToolSet::All);
+    let answer = references(&mut all, json!({}));
+    assert_eq!(answer["data"]["completeness"]["status"], "partial");
+    assert!(codes(&answer).contains(&"noFileSelected"), "{answer}");
+}
+
+/// #1856: Explore's `paths` select sources after the target resolves. A relation they leave no
+/// document to search is partial and says so; the relations they do search are unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_sections_without_a_selected_file_are_not_complete() {
+    let checkout = Checkout::with_files(&files()).await;
+    let mut explore = checkout.session(ToolSet::Explore);
+    let none = |completeness: &Value| {
+        completeness["note"]
+            .as_str()
+            .unwrap()
+            .starts_with("No indexed file")
+    };
+    for detail in ["compact", "full"] {
+        for (paths, out_none, in_none) in [
+            ("nowhere/**", true, true),
+            ("src/consumer.rs", true, false),
+            ("src/provider.rs", false, false),
+        ] {
+            let answer = explore.explore(json!({"schemaVersion":1,"target":"src/provider.rs",
+                "aspects":["references"],"detail":detail,"paths":[paths]}));
+            success(&answer);
+            let meta = &section(&answer, "references")["meta"];
+            for (view, expected) in [("out", out_none), ("in", in_none)] {
+                let completeness = &meta["references"][view]["completeness"];
+                assert_eq!(none(completeness), expected, "{view} {paths}: {answer}");
+                if expected {
+                    assert_eq!(completeness["status"], "partial", "{view}: {answer}");
+                }
+            }
+            let any = out_none || in_none;
+            assert_eq!(codes(&answer).contains(&"noFileSelected"), any, "{answer}");
+            if any {
+                assert_eq!(meta["labels"]["partial"], true, "{answer}");
+                assert_eq!(answer["partial"], true, "{answer}");
+            }
+        }
+
+        let users = explore.explore(json!({"schemaVersion":1,"target":"core","kind":"layer",
+            "aspects":["rules"],"detail":detail,"paths":["nowhere/**"]}));
+        success(&users);
+        let completeness = &section(&users, "rules")["meta"]["references"]["users"]["completeness"];
+        assert_eq!(completeness["status"], "partial", "{users}");
+        assert!(none(completeness), "{users}");
+        assert!(codes(&users).contains(&"noFileSelected"), "{users}");
+
+        for (paths, expected) in [(json!(["nowhere/**"]), true), (json!([]), false)] {
+            let calls = explore.explore(json!({"schemaVersion":1,
+                "target":"src/clean.rs::clean","aspects":["callers","callees"],
+                "detail":detail,"paths":paths}));
+            success(&calls);
+            for (aspect, direction) in [("callers", "incoming"), ("callees", "outgoing")] {
+                let completeness =
+                    &section(&calls, aspect)["meta"]["native"][direction]["completeness"];
+                assert_eq!(none(completeness), expected, "{aspect}: {calls}");
+                if expected {
+                    assert_eq!(completeness["status"], "partial", "{aspect}: {calls}");
+                }
+            }
+            assert_eq!(
+                codes(&calls).contains(&"noFileSelected"),
+                expected,
+                "{calls}"
+            );
+            // The relation itself is empty: searched, it is still complete.
+            if !expected {
+                assert_eq!(
+                    section(&calls, "callees")["meta"]["native"]["outgoing"]["completeness"]["status"],
+                    "complete",
+                    "{calls}"
+                );
+            }
+        }
+    }
+
+    // Files of another language can't hold a caller, so they are no file to search either.
+    let checkout = Checkout::new().await;
+    let mut explore = checkout.session(ToolSet::Explore);
+    let answer = explore.explore(json!({"schemaVersion":1,"target":"src/lib.rs::target",
+        "aspects":["callers"],"paths":["web/**"]}));
+    success(&answer);
+    let completeness = &section(&answer, "callers")["meta"]["native"]["incoming"]["completeness"];
+    assert_eq!(completeness["status"], "partial", "{answer}");
+    assert!(none(completeness), "{answer}");
 }
