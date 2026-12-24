@@ -1,9 +1,9 @@
 # Amendment (#1875): the restart check covers skills and prompts
 
 - **Issue:** [#1875](https://github.com/SquashMerge/trellis/issues/1875)
-- **Owner ruling:** none; the supervisor asked for this wording on 2026-12-24, with `initialize` and `server/discover` left out
+- **Owner ruling:** the MCP identity also covers skills and prompts for every tool set, and a new version number alone never requires a restart ([owner, 2026-12-24](https://github.com/SquashMerge/trellis/issues/1875#issuecomment-8036799214))
 - **Date:** 2026-12-24
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** ratified by the owner, 2026-12-24
 - **Amends:** [Protocol, negotiation and transport](../../mcp-readonly-pilot-contract.md#protocol-negotiation-and-transport)
 
 This replaces the contract's sentence "The identity binds the complete tool catalog and
