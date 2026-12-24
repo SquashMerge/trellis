@@ -20,6 +20,8 @@ authenticated `generation.origin` is projected as `origin` (`trellisRun` or
 The reference provenance table closes over emitted references independently of any
 native proof table.
 
+*Amended by [#1855: outgoing also selects by the closures a declaration contains](1855-graph-through-closures.md#call-lists-and-explore).*
+
 Reserve the encoded mandatory sidecar fields, empty arrays, and worst-case digits
 for the three wire-safe counters before fitting native rows. This qualifies the
 earlier fit rule: the reservation can move the native byte cut, but the native

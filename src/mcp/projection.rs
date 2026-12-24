@@ -2033,6 +2033,10 @@ fn project_outgoing(
                 "evidenceTier":evidence.evidence_tier,"semanticBasis":evidence.semantic_basis,
                 "freshness":evidence.freshness,"staleBecause":[],
                 "historicalFreshness":evidence.historical_freshness,"projection":evidence.projection});
+        // #1855: the call runs in a closure the declaration contains.
+        if call.owner_syntax_id != result.owner.selected.declaration.syntax_id {
+            row["inClosure"] = json!(true);
+        }
         // #944: compact leaves out the byte-offset site label and the optional name
         // hints; `lines` and `calleeText` locate the call.
         if !compacted {
@@ -2261,6 +2265,7 @@ pub(super) fn call_graph_reserving(
                 proof["evidence"] = evidence;
             }
             clip_edge_spellings(&mut projected);
+            mark_closures(&mut projected, result, node_keys);
             let omitted = json!({"nodes":nodes - result.nodes.len(),
                 "edges":edges - result.edges.len()});
             let mut data = json!({"stableLookupKey":stable_lookup_key,"requested":requested,
@@ -2354,7 +2359,8 @@ pub fn graph_named_nodes(
 /// #1674: a graph's call sites. Bound: edges the graph traversed or ended at an external
 /// target. Unproven: edges cut by missing, unresolved, ambiguous, dispatch, stale or pending
 /// evidence, and in caller mode the counted candidate sites an evidence cut left unread. The
-/// graph's own bounds (depth, nodes, calls, filters, response bytes) cut the relation.
+/// graph's own bounds (depth, nodes, calls, filters, response bytes) cut the relation, and so
+/// does a closure that no named function holds (#1855).
 fn graph_sites<'a>(
     result: &crate::graph_query::GraphResult,
     unmeasured: &'a crate::store::unmeasured::Unmeasured,
@@ -2451,6 +2457,12 @@ fn graph_sites<'a>(
             completeness::More::Bytes
         } else if bounded {
             completeness::More::Bounds
+        } else if result
+            .frontier
+            .iter()
+            .any(|row| row.reason == crate::graph_query::FrontierReason::Closure)
+        {
+            completeness::More::Closure
         } else {
             completeness::More::None
         },
@@ -2460,6 +2472,26 @@ fn graph_sites<'a>(
         producer_calls: 0,
         pinned: false,
         omitted_unproven: 0,
+    }
+}
+
+/// #1855: a closure node has no name of its own. It carries `inClosure:true` and the stable
+/// lookup key of its nearest named function, null when no named function holds it.
+fn mark_closures(
+    projected: &mut Value,
+    result: &crate::graph_query::GraphResult,
+    node_keys: &std::collections::BTreeMap<String, String>,
+) {
+    for (node, closure) in projected["nodes"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .zip(&result.nodes)
+        .filter(|(_, node)| crate::closures::is_closure(&node.declaration))
+    {
+        let key = node_keys.get(&closure.declaration.syntax_id);
+        node["declaration"]["stableLookupKey"] = json!(key);
+        node["declaration"]["inClosure"] = json!(true);
     }
 }
 
@@ -2924,7 +2956,12 @@ fn project_incoming(
         bound: bound_sites,
         unproven: unproven_sites,
         unmeasured: &result.unmeasured,
-        more: completeness::More::of(next, raise_limit),
+        // #1855: no call names a closure, so an empty list says nothing of who runs it.
+        more: if crate::closures::is_closure(&owner.declaration) {
+            completeness::More::Unnamed
+        } else {
+            completeness::More::of(next, raise_limit)
+        },
         offset: from,
         graph: None,
         producer_only: !paging.native(),

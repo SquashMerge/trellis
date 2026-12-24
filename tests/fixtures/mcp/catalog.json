@@ -740,7 +740,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 79
+                  "const": 83
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -5953,6 +5953,9 @@
                               null
                             ]
                           },
+                          "inClosure": {
+                            "const": true
+                          },
                           "lines": {
                             "anyOf": [
                               {
@@ -6120,6 +6123,9 @@
                               "stale",
                               "unavailable"
                             ]
+                          },
+                          "inClosure": {
+                            "const": true
                           },
                           "language": {
                             "$ref": "#/$defs/Language"
@@ -12522,6 +12528,26 @@
                 "result": {
                   "additionalProperties": false,
                   "properties": {
+                    "contains": {
+                      "description": "Function `from` contains closure `to`. Not a call: the closure may run later or never. Uses no depth.",
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "from": {
+                            "$ref": "#/$defs/SyntaxId"
+                          },
+                          "to": {
+                            "$ref": "#/$defs/SyntaxId"
+                          }
+                        },
+                        "required": [
+                          "from",
+                          "to"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
                     "coverage": {
                       "items": {
                         "$ref": "#/$defs/Coverage"
@@ -12976,7 +13002,8 @@
                               "callLimit",
                               "filtered",
                               "responseBytes",
-                              "evidence"
+                              "evidence",
+                              "closure"
                             ]
                           },
                           "targetId": {
@@ -13091,6 +13118,9 @@
                                     ],
                                     "type": "object"
                                   },
+                                  "inClosure": {
+                                    "const": true
+                                  },
                                   "key": {
                                     "$ref": "#/$defs/Key"
                                   },
@@ -13128,6 +13158,14 @@
                                       "production"
                                     ]
                                   },
+                                  "stableLookupKey": {
+                                    "description": "With inClosure: the key of the nearest named function, null without one.",
+                                    "minLength": 1,
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ]
+                                  },
                                   "syntaxId": {
                                     "$ref": "#/$defs/SyntaxId"
                                   }
@@ -13152,6 +13190,9 @@
                               {
                                 "additionalProperties": false,
                                 "properties": {
+                                  "inClosure": {
+                                    "const": true
+                                  },
                                   "kind": {
                                     "$ref": "#/$defs/Kind"
                                   },

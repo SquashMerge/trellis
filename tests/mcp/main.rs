@@ -32,6 +32,7 @@ mod explore_resolution;
 mod explore_row_bytes;
 mod explore_rules;
 mod explore_rust_items;
+mod graph_closures;
 mod graph_query;
 mod graph_query_store;
 mod graph_query_store_filters;

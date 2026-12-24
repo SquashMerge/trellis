@@ -124,6 +124,7 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
   (stale, possibly stale, or another boundary) it counts in `unprovenSites`, so leaving it
   out never makes an answer `complete`. A clipped `calleeText` still sets the envelope's
   `truncated` and `partial`, but cuts no site.
+  *Amended by [#1855: a closure's calls count with its function's](1855-graph-through-closures.md).*
 - **Call graphs.** `boundSites` sums the call sites of the edges the graph traversed or ended
   at an external target. `unprovenSites` sums the edges cut by missing, unresolved,
   ambiguous, dispatch, stale or pending evidence, plus `omitted.evidence`. `gapDocuments`
@@ -134,6 +135,7 @@ completeness:{status:"complete"|"partial", truncated:boolean, boundSites:UInt,
   set by the graph's bounds as its envelope reports them (depth, nodes, calls, response
   bytes), and by filtered sites. A depth cut makes the answer `partial` only through
   `truncated`, and its `frontier` says where to continue.
+  *Amended by [#1855: a graph that stopped at a closure is never `complete`](1855-graph-through-closures.md).*
 - **`limits`** are fixed per relation. Callers: `aliases`, `functionValues`, `reExports`,
   `dynamicDispatch`, `implicitCalls`, `procMacros`. Callees: `dynamicDispatch`,
   `implicitCalls`, `procMacros`. The note ends with one fixed sentence that names them.

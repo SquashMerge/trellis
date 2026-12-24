@@ -294,6 +294,7 @@ fn call(row: &mut Value, documents: &Value, root: &Value) -> Result<()> {
     for field in [
         "callerLookupKey",
         "callerRole",
+        "inClosure",
         "calleeText",
         "bindingMatch",
         "disposition",
