@@ -22,17 +22,21 @@ fn is_function(kind: &str) -> bool {
 /// whole value of, in a language that calls the closure by that name (`const load = () => …`).
 /// The two end together only when nothing wraps the closure; [`is_whole_value`] checks what
 /// is before it.
+///
+/// What `holder` may be in says that it is such a name. A JavaScript variable in a class is
+/// local to its `static` block; a Python variable in a variable is `b` of `a = b = …`.
 fn may_name_value(holder: &Declaration, closure: &Declaration) -> bool {
-    matches!(holder.kind.as_str(), "variable" | "field")
-        && matches!(
-            holder.document.language.as_str(),
-            "javascript" | "typescript" | "python"
-        )
-        && holder.range.end == closure.range.end
-        && !holder
+    let within: &[&str] = match (holder.document.language.as_str(), holder.kind.as_str()) {
+        ("javascript" | "typescript", "variable") => &["module", "namespace"],
+        ("javascript" | "typescript", "field") => &["module", "namespace", "type"],
+        ("python", "variable") => &["module", "type"],
+        _ => return false,
+    };
+    holder.range.end == closure.range.end
+        && holder
             .ancestors
             .iter()
-            .any(|key| is_function(&key.kind) || key.kind == "anonymousFunction")
+            .all(|key| within.contains(&key.kind.as_str()))
 }
 
 /// Whether only an optional type and one `=` are between `holder`'s name and `closure`, so

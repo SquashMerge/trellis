@@ -350,6 +350,26 @@ fn closures_without_a_function_stop_the_walk_and_say_so() {
             "function target() {}\nconst load = flag ? () => {} : () => target();\n",
             1,
         ),
+        // Two names for one closure: neither alone is its function.
+        (
+            s::Language::Python,
+            "a.py",
+            "def target():\n    pass\na = b = lambda: target()\ndef run():\n    a()\n",
+            0,
+        ),
+        // A name in a static block is local to it.
+        (
+            s::Language::Javascript,
+            "a.js",
+            "function target() {}\nclass C { static { const load = () => target(); register(load); } }\n",
+            0,
+        ),
+        (
+            s::Language::Typescript,
+            "a.ts",
+            "function target() {}\nclass C { static { const load = () => target(); register(load); } }\n",
+            0,
+        ),
     ];
     for (language, path, text, nested) in cases {
         let mut spec = Spec::new(&[(path, text)]);
@@ -420,6 +440,22 @@ fn callees_say_which_closure_calls_they_leave_out() {
             js("function a() {}\nfunction b() {}\nconst load = flag ? () => a() : () => b();\n"),
             "load",
             2,
+        ),
+        (
+            js(
+                "function target() {}\nclass C { static { const load = () => target(); register(load); } }\n",
+            ),
+            "C",
+            1,
+        ),
+        (
+            (
+                s::Language::Python,
+                "a.py",
+                "def target():\n    pass\na = b = lambda: target()\n",
+            ),
+            "a",
+            1,
         ),
         (
             (
@@ -915,6 +951,16 @@ async fn closures_give_the_graph_the_lists_and_explore_the_same_calls() {
         assert_eq!(completeness["truncated"], true, "{explore}");
         assert_eq!(incoming["data"]["completeness"]["status"], "partial");
         assert_eq!(incoming["partial"], true);
+        // With no file to search, nothing is cut: the answer says only that.
+        let explore = explorer.explore(json!({"schemaVersion":1,"target":closure,
+            "kind":"symbol","aspects":["callers"],"paths":["nowhere/**"],
+            "detail":if compact {"compact"} else {"full"}}));
+        let section = &explore["data"]["sections"][0];
+        let completeness = &section["meta"]["native"]["incoming"]["completeness"];
+        assert_eq!(completeness["status"], "partial", "{explore}");
+        assert_ne!(completeness["truncated"], true, "{explore}");
+        let warnings = section["meta"]["labels"]["warnings"].to_string();
+        assert!(warnings.contains("noFileSelected"), "{explore}");
     }
 }
 
