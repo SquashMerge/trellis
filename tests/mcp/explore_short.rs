@@ -348,6 +348,7 @@ async fn explore_short_counts_what_the_rules_did_not_judge() {
     let checkout = Checkout::with_files(&[
         ("web/package.json", "{\"name\":\"web\"}\n"),
         ("bad/package.json", "{\"name\": broken\n"),
+        ("bad/x.js", "export const x = 1;\n"),
         ("web/util.js", "export function util() {}\n"),
         (
             "web/app.js",
@@ -512,7 +513,7 @@ async fn explore_short_calls_in_macros_are_marked() {
         ("macros".to_owned(), true),
     ];
     let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
-        "target":"src/lib.rs::price","aspects":["callers"]}));
+        "target":"src/lib.rs::price","aspects":["callers"],"limit":50}));
     assert_eq!(
         marks(rows(section(&answer, "callers"), "incoming_call")),
         expected
@@ -717,7 +718,7 @@ async fn explore_short_text_pages_take_a_large_row_and_page_candidates() {
         arguments["expectedBasis"] = answer["basis"].clone();
         let candidates = answer["data"]["candidates"].as_array().unwrap();
         assert!(!candidates.is_empty(), "{answer}");
-        seen.extend(candidates.iter().map(|row| row["target"].clone()));
+        seen.extend(candidates.iter().map(|row| row["lookupKey"].clone()));
         let next = &answer["data"]["page"]["nextOffset"];
         if next.is_null() {
             break;

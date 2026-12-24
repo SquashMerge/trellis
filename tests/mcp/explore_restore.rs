@@ -10,6 +10,8 @@ pub(super) fn same_section(short: &Value, whole: &Value) {
     let rows = whole["rows"].as_array().unwrap();
     let mut sets = Vec::new();
     source_sets(&whole["rows"], &mut sets);
+    // A full call row has its document in the section's table.
+    source_sets(&whole["meta"]["native"]["documents"], &mut sets);
     let defaults = &short["meta"]["defaults"];
     let check = Check {
         one_set: sets.len() == 1,
