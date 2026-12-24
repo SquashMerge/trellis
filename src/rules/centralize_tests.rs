@@ -726,6 +726,10 @@ fn an_endpoint_access_rule_judges_each_calling_file() {
             .contains(", 1 unresolved endpoint call and "),
         "{limitation}"
     );
+    // #1852: a compact answer has the same counts as codes.
+    let codes = crate::rules::limitation_codes(limitation.as_str().unwrap()).unwrap();
+    assert_eq!(codes[1], ("unjudgedEndpointCalls", 1), "{limitation}");
+    assert_eq!(codes.len(), 3, "{limitation}");
     // An access rule without an endpoint selector keeps its limitation as it was.
     let plain = format!(
         "{LAYERS}[[access_rules]]\nid = \"srv-only\"\nselect = [{{layer = \"srv\"}}]\nallow_only_from = [\"web\"]\n"

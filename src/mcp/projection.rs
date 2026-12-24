@@ -114,6 +114,15 @@ fn producer_call(row: &mut Value, call: &McpProducerReference) -> Result<(), &'s
         row["callerLookupKey"] = json!(caller.lookup_key);
         row["callerRole"] = json!(caller.role);
     }
+    // #1852: the call runs in a closure; a caller's key is its nearest named function's.
+    if site.in_closure {
+        row["inClosure"] = json!(true);
+    }
+    // #1852: the call is written in a macro call, as a native row in one is.
+    let expansion = &row["expansion"];
+    if expansion["origin"] == "source" && expansion["trigger"]["kind"] == "macroInvocation" {
+        row["inMacro"] = json!(true);
+    }
     Ok(())
 }
 
@@ -126,7 +135,7 @@ pub(super) fn compact_producer_call(row: &Value) -> Value {
         "language":document["language"],"line":row["lines"]["start"],
         "calleeText":row["calleeText"],"evidenceTier":row["evidenceTier"],"use":row["use"],
         "freshness":row["freshness"]});
-    for field in ["calleeTextTruncated", "origin"] {
+    for field in ["calleeTextTruncated", "origin", "inMacro", "inClosure"] {
         if let Some(value) = row.get(field) {
             slim[field] = value.clone();
         }
@@ -2108,6 +2117,10 @@ fn project_outgoing(
                 "evidenceTier":evidence.evidence_tier,"semanticBasis":evidence.semantic_basis,
                 "freshness":evidence.freshness,"staleBecause":[],
                 "historicalFreshness":evidence.historical_freshness,"projection":evidence.projection});
+        // #1852: the call is written in a macro call.
+        if item.source.in_macro {
+            row["inMacro"] = json!(true);
+        }
         // #1855: the call runs in a closure the declaration contains.
         if call.owner_syntax_id != result.owner.selected.declaration.syntax_id {
             row["inClosure"] = json!(true);
@@ -2345,6 +2358,7 @@ pub(super) fn call_graph_reserving(
                 proof["evidence"] = evidence;
             }
             clip_edge_spellings(&mut projected);
+            mark_macro_edges(&mut projected, result);
             mark_closures(&mut projected, result, node_keys);
             let omitted = json!({"nodes":nodes - result.nodes.len(),
                 "edges":edges - result.edges.len()});
@@ -2562,6 +2576,21 @@ fn graph_sites<'a>(
         producer_calls: 0,
         pinned: false,
         omitted_unproven: 0,
+    }
+}
+
+/// #1852: an edge whose every call site is written in a macro call carries `inMacro:true`. An
+/// edge with other sites too carries nothing: a callers list shows each site.
+fn mark_macro_edges(projected: &mut Value, result: &crate::graph_query::GraphResult) {
+    for (edge, source) in projected["edges"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .zip(&result.edges)
+    {
+        if source.macro_call_sites == source.call_site_count {
+            edge["inMacro"] = json!(true);
+        }
     }
 }
 
@@ -3000,8 +3029,7 @@ fn project_incoming(
         let tag = BindingMatch::of(bound, &owner.declaration.syntax_id);
         matches[tag as usize] += 1;
         let evidence = call_evidence(bound, call_projection(semantic, &call.document))?;
-        callers.push(
-                json!({"callId":call.id,"ownerSyntaxId":call.owner_syntax_id,
+        let mut row = json!({"callId":call.id,"ownerSyntaxId":call.owner_syntax_id,
                 "callerDisplayKey":crate::references::display_key(&item.caller),"callerRole":item.caller.role,
                 "doc":document_ref(&refs, version).ok_or("store_unavailable: missing caller ref")?,
                 "lines":item.source.lines.map(|lines| json!({"start":lines.start,"end":lines.end})),
@@ -3011,8 +3039,15 @@ fn project_incoming(
                 "evidenceTier":evidence.evidence_tier,"semanticBasis":evidence.semantic_basis,
                 "freshness":evidence.freshness,"staleBecause":[],
                 "historicalFreshness":evidence.historical_freshness,"projection":evidence.projection,
-                "bindingMatch":tag.as_str()}),
-            );
+                "bindingMatch":tag.as_str()});
+        if item.source.in_macro {
+            row["inMacro"] = json!(true);
+        }
+        // #1852: the caller is a closure; a compact row's key is its nearest named function's.
+        if crate::closures::is_closure(&item.caller) {
+            row["inClosure"] = json!(true);
+        }
+        callers.push(row);
     }
     let mut coverage: Vec<_> = coverage.into_values().collect();
     coverage.sort_by(|a, b| {

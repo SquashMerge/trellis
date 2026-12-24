@@ -740,7 +740,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 84
+                  "const": 85
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -5956,6 +5956,9 @@
                           "inClosure": {
                             "const": true
                           },
+                          "inMacro": {
+                            "const": true
+                          },
                           "lines": {
                             "anyOf": [
                               {
@@ -6127,6 +6130,9 @@
                           "inClosure": {
                             "const": true
                           },
+                          "inMacro": {
+                            "const": true
+                          },
                           "language": {
                             "$ref": "#/$defs/Language"
                           },
@@ -6230,6 +6236,12 @@
                           },
                           "freshness": {
                             "$ref": "#/$defs/Freshness"
+                          },
+                          "inClosure": {
+                            "const": true
+                          },
+                          "inMacro": {
+                            "const": true
                           },
                           "lines": {
                             "anyOf": [
@@ -6371,6 +6383,12 @@
                           },
                           "freshness": {
                             "$ref": "#/$defs/Freshness"
+                          },
+                          "inClosure": {
+                            "const": true
+                          },
+                          "inMacro": {
+                            "const": true
                           },
                           "language": {
                             "$ref": "#/$defs/Language"
@@ -8947,6 +8965,12 @@
                               null
                             ]
                           },
+                          "inClosure": {
+                            "const": true
+                          },
+                          "inMacro": {
+                            "const": true
+                          },
                           "lines": {
                             "$ref": "#/$defs/Range"
                           },
@@ -9085,6 +9109,12 @@
                               "stale",
                               "unavailable"
                             ]
+                          },
+                          "inClosure": {
+                            "const": true
+                          },
+                          "inMacro": {
+                            "const": true
                           },
                           "language": {
                             "$ref": "#/$defs/Language"
@@ -9235,6 +9265,12 @@
                           },
                           "freshness": {
                             "$ref": "#/$defs/Freshness"
+                          },
+                          "inClosure": {
+                            "const": true
+                          },
+                          "inMacro": {
+                            "const": true
                           },
                           "lines": {
                             "anyOf": [
@@ -9388,6 +9424,12 @@
                           },
                           "freshness": {
                             "$ref": "#/$defs/Freshness"
+                          },
+                          "inClosure": {
+                            "const": true
+                          },
+                          "inMacro": {
+                            "const": true
                           },
                           "language": {
                             "$ref": "#/$defs/Language"
@@ -12139,6 +12181,12 @@
                           "freshness": {
                             "$ref": "#/$defs/Freshness"
                           },
+                          "inClosure": {
+                            "const": true
+                          },
+                          "inMacro": {
+                            "const": true
+                          },
                           "lines": {
                             "anyOf": [
                               {
@@ -12899,6 +12947,9 @@
                               "stale",
                               null
                             ]
+                          },
+                          "inMacro": {
+                            "const": true
                           },
                           "projection": {
                             "anyOf": [

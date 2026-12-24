@@ -1743,7 +1743,7 @@ fn occurrence_input<'a>(
 }
 /// Whether `range` lies inside one of a document's sorted, disjoint macro expansions. Facts
 /// there order after the owner's other facts (Decision 0019), so the others keep their ordinals.
-fn in_macro_expansion(expansions: &[Range], range: &Range) -> bool {
+pub(crate) fn in_macro_expansion(expansions: &[Range], range: &Range) -> bool {
     let i = expansions.partition_point(|e| e.start <= range.start);
     i > 0 && range.end <= expansions[i - 1].end
 }

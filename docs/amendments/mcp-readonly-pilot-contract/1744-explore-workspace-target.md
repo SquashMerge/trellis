@@ -49,6 +49,8 @@ is its Explore app selector. Compact languages retain `language`, `coverage`
 and `semantic.{available,freshness,documentStatus}`. Compact apps retain
 `name,kind,manifest,roots,entries,languages,fileCount` inside their AppRef.
 
+*Amended by [#1852: a compact answer leaves out what has nothing to report](1852-short-compact-answers.md#a-missing-field).*
+
 `meta.workspace={workspaceLabel,limits,apps:{state}}`. App state is sampled
 passively from the selected pin and that attempt's captured rules, never by
 requesting or waiting for a core. Only `ready` emits app/no-app rows;
