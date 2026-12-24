@@ -57,6 +57,16 @@ struct CoreKey {
     rules_hash: Option<String>,
 }
 
+/// A published build failure that may pass, which the owner tries again by itself (#1877).
+#[derive(Debug)]
+pub(crate) struct BuildMayPass(String);
+impl std::fmt::Display for BuildMayPass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for BuildMayPass {}
+
 /// The head and its rules as one read saw them: what the owner's published core must answer.
 struct Live {
     key: CoreKey,
@@ -1048,6 +1058,9 @@ impl DaemonState {
         if let Some(published) = state.answer(pin, rules) {
             return match &published.outcome {
                 Ok(core) => Ok(core.clone()),
+                Err(failure) if published.report_once => {
+                    Err(BuildMayPass(format!("{:#}", failure.error())).into())
+                }
                 Err(failure) => Err(failure.error()),
             };
         }
