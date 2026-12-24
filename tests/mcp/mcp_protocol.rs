@@ -18421,6 +18421,7 @@ impl trellis::search_embed::SearchEmbedder for McpFillEmbedderFactory {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_search_fill_serves_queued_query_between_real_batches_and_reports_building() {
+    use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
     let source: String = (0..17)
         .map(|index| format!("function orchard{index:02}() {{}}\n"))
         .collect();
@@ -18652,10 +18653,54 @@ async fn mcp_search_fill_serves_queued_query_between_real_batches_and_reports_bu
         assert_eq!(fill.matrix_storage_bytes(), storage_bytes);
         schema_pairs.push(search_schema_pair(&warm));
     }
+    // #1744: `trellis_search` names the vector arm too, alone and beside an exact name.
+    let (mut target_client, mut target_reader, target_session) = served_tool_set(
+        &fixture.identity,
+        &fixture.registry,
+        211,
+        None,
+        Default::default(),
+        Default::default(),
+        ToolSet::Preview,
+    );
+    let full = advertised(OutputSchemas::Full, ToolSet::Preview)[1]["outputSchema"].clone();
+    let small = advertised(OutputSchemas::Envelope, ToolSet::Preview)[1]["outputSchema"].clone();
+    for (id, query, first) in [
+        (1, "orchard16", json!(["name", "lexical", "vector"])),
+        (2, "rainfall", json!(["vector"])),
+    ] {
+        writeln!(
+            target_client,
+            "{}",
+            modern(
+                json!(id),
+                "tools/call",
+                json!({"name":"trellis_search","arguments":{"schemaVersion":1,"query":query}})
+            )
+        )
+        .unwrap();
+        let reply = next_reply(&mut target_reader);
+        let envelope = &reply["result"]["structuredContent"];
+        let data = &envelope["data"];
+        let hit = &data["hits"][0];
+        assert_eq!(hit["name"], "orchard16", "{reply}");
+        let matched = hit
+            .get("matchedBy")
+            .unwrap_or(&data["defaults"]["matchedBy"]);
+        assert_eq!(*matched, first, "{reply}");
+        assert_eq!(data["searchIndex"]["state"], "complete");
+        assert_eq!(data["searchIndex"]["embedded"], 17);
+        assert_eq!(data["exactName"]["status"], "all");
+        schema_pairs.push(json!({"name":"trellis_search","structuredContent":envelope,
+            "fullSchema":full,"advertisedSchema":small}));
+    }
+    drop(target_reader);
+    drop(target_client);
+    target_session.join().unwrap().unwrap();
     assert_eq!(factory.loads.load(std::sync::atomic::Ordering::Acquire), 1);
     assert_eq!(
         factory.queries.load(std::sync::atomic::Ordering::Acquire),
-        4
+        6
     );
     assert_eq!(*factory.batches.lock().unwrap(), [16, 1]);
     drop(reader);

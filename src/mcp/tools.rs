@@ -536,13 +536,14 @@ const TARGET_SEARCH_SPEC: ToolSpec = ToolSpec {
 fn target_search_args(o: &Args, r: &Reject) -> Result<(), Rejection> {
     let mode = super::target_search::mode(o).ok_or_else(|| r.bad("match"))?;
     query(o, r, super::target_search::QUERY_BYTES)?;
-    role(o, r)?;
     if mode == "name" {
         query(o, r, FIND_QUERY_BYTES).map_err(|_| r.bad("query:name"))?;
-        // W2 has no role filter.
+        // W2 has no role filter, so no `role` value is right here.
         if o.contains_key("role") {
             return Err(r.bad("role:name"));
         }
+    } else {
+        role(o, r)?;
     }
     limit(o).map_err(|code| r.coded("limit", code))
 }

@@ -134,6 +134,140 @@ async fn the_exact_tier_says_whether_the_limit_cut_it() {
     }
 }
 
+/// Exact names that end before the page does, or exactly fill it, are `all`, although the
+/// ranked hits behind them overflow `limit`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_exact_tier_is_whole_while_ranked_hits_overflow() {
+    let source =
+        copies("handle", 2) + "pub fn handle_a() {}\npub fn handle_b() {}\npub fn handle_c() {}\n";
+    let checkout = Checkout::with_files(&[("Cargo.toml", CARGO), ("src/lib.rs", &source)]).await;
+    let mut session = checkout.session(ToolSet::Preview);
+    for limit in [3, 2] {
+        let answer = search(&mut session, json!({"query":"handle","limit":limit}));
+        assert_eq!(hits(&answer).len(), limit, "{answer}");
+        assert_eq!(
+            (exact(&answer).len(), status(&answer)),
+            (2, "all"),
+            "{answer}"
+        );
+        assert_eq!(answer["truncated"], true);
+        assert_eq!(answer["truncationReason"], "limit");
+    }
+}
+
+/// Below the 500-name scan, an app's tier is whole or cut by `limit`, with and without `role`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_app_and_role_select_the_exact_tier() {
+    let source = copies("handle", 3) + "#[cfg(test)]\nmod tests {\n    fn handle() {}\n}\n";
+    let checkout = Checkout::with_files(&[
+        (
+            "Cargo.toml",
+            &format!("{CARGO}[workspace]\nmembers = [\"web\"]\n"),
+        ),
+        ("src/lib.rs", &source),
+        ("src/main.rs", "fn main() {}\n"),
+        (
+            "web/Cargo.toml",
+            "[package]\nname = \"web\"\nversion = \"0.1.0\"\n",
+        ),
+        ("web/src/main.rs", "fn main() {}\n"),
+        ("web/src/lib.rs", "pub fn handle() {}\n"),
+        (".trellis/rules.toml", RULES),
+    ])
+    .await;
+    let mut session = checkout.session(ToolSet::Preview);
+    for (filters, rows, expected) in [
+        (json!({"app":"web"}), 1, "all"),
+        (json!({"app":"srv"}), 4, "all"),
+        (json!({"app":"srv","limit":2}), 2, "more"),
+        (json!({"app":"srv","role":"production"}), 3, "all"),
+        (
+            json!({"app":"srv","role":"production","limit":2}),
+            2,
+            "more",
+        ),
+        (json!({"app":"srv","role":"test"}), 1, "all"),
+        (json!({"app":"web","role":"test"}), 0, "all"),
+    ] {
+        let mut call = filters.clone();
+        call["query"] = json!("handle");
+        let answer = search(&mut session, call);
+        assert_eq!(
+            (exact(&answer).len(), status(&answer)),
+            (rows, expected),
+            "{filters}: {answer}"
+        );
+        let directory = if filters["app"] == "web" {
+            "web/"
+        } else {
+            "src/"
+        };
+        for hit in hits(&answer) {
+            assert!(
+                hit["path"].as_str().unwrap().starts_with(directory),
+                "{hit}"
+            );
+            assert!(filters.get("role").is_none_or(|role| hit["role"] == *role));
+        }
+        if expected == "more" {
+            assert_eq!(answer["truncated"], true, "{filters}: {answer}");
+        }
+    }
+}
+
+/// Unmeasured source that could declare the name keeps a `name` answer partial, although
+/// nothing was cut; at most three places are listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn name_completeness_counts_unmeasured_source() {
+    const HIDDEN: &str = "make! { fn render() {} }\n";
+    let checkout = Checkout::with_files(&[
+        ("Cargo.toml", CARGO),
+        (
+            "src/lib.rs",
+            "mod a;\nmod b;\nmod c;\nmod d;\npub fn render() {}\n",
+        ),
+        ("src/a.rs", HIDDEN),
+        ("src/b.rs", HIDDEN),
+        ("src/c.rs", HIDDEN),
+        ("src/d.rs", HIDDEN),
+    ])
+    .await;
+    let mut session = checkout.session(ToolSet::Preview);
+    let answer = search(&mut session, json!({"query":"render","match":"name"}));
+    assert_eq!(hits(&answer).len(), 1, "{answer}");
+    let completeness = &answer["data"]["completeness"];
+    assert_eq!(completeness["status"], "partial", "{answer}");
+    assert_eq!(completeness["truncated"], false);
+    assert_eq!(completeness["gapDocuments"], 4, "{answer}");
+    assert_eq!(
+        completeness["gaps"],
+        json!([
+            {"path":"src/a.rs","line":1},
+            {"path":"src/b.rs","line":1},
+            {"path":"src/c.rs","line":1}
+        ])
+    );
+    let note = completeness["note"].as_str().unwrap();
+    assert!(note.contains("unmeasured source in 4 documents"), "{note}");
+    assert_eq!(
+        (&answer["partial"], &answer["truncated"]),
+        (&json!(true), &json!(false))
+    );
+    assert_eq!(answer["truncationReason"], Value::Null);
+    let codes: Vec<_> = answer["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|warning| warning["code"].as_str().unwrap())
+        .collect();
+    assert!(codes.contains(&"coverageIncomplete"), "{answer}");
+    let classic = checkout.session(ToolSet::Default).ask(
+        "trellis_find_symbols",
+        json!({"schemaVersion":1,"query":"render"}),
+    );
+    assert_eq!(answer["warnings"], classic["warnings"]);
+}
+
 /// 500 out-of-app functions rank before the app's field of the same name, so the scan never
 /// reaches it; and 500 in-app production ones hide whether the role filter's rows exist.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -189,7 +323,7 @@ async fn a_saturated_app_scan_leaves_the_exact_tier_unknown() {
 /// without an app, including an app hit past the lexical arm's cutoff.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn name_and_meaning_equal_the_classic_relations() {
-    let source = copies("render", 210);
+    let source = copies("render", 210) + "#[cfg(test)]\nmod tests {\n    fn render() {}\n}\n";
     let checkout = Checkout::with_files(&[
         ("Cargo.toml", CARGO),
         ("src/lib.rs", &source),
@@ -236,6 +370,26 @@ async fn name_and_meaning_equal_the_classic_relations() {
                 }
             }
         }
+    }
+    for role in ["any", "production", "test"] {
+        let mut call = json!({"schemaVersion":1,"query":"render","role":role,"limit":10});
+        let theirs = classic.ask("trellis_search_symbols", call.clone());
+        call["match"] = json!("meaning");
+        let mine = search(&mut session, call);
+        let targets: Vec<_> = hits(&mine)
+            .iter()
+            .map(|hit| hit["target"].clone())
+            .collect();
+        let symbols: Vec<_> = theirs["data"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|symbol| symbol["symbolId"].clone())
+            .collect();
+        assert!(!targets.is_empty(), "{role}: {mine}");
+        assert_eq!(targets, symbols, "{role}");
+        assert_eq!(mine["truncated"], theirs["truncated"], "{role}");
+        assert!(role == "any" || hits(&mine).iter().all(|hit| hit["role"] == role));
     }
     // The app's one hit is ranked for a word the 210 others lack, and past the arm's
     // 200-row cutoff for the word they share.
@@ -326,6 +480,16 @@ async fn bad_calls_fail_typed() {
             json!({"query":"one","match":"name","role":"any"}),
             "invalid_request",
             "`role`",
+        ),
+        (
+            json!({"query":"one","match":"name","role":null}),
+            "invalid_request",
+            "`role` goes only with",
+        ),
+        (
+            json!({"query":"one","role":"tests"}),
+            "invalid_request",
+            "`role` must be",
         ),
         (
             json!({"query":long,"match":"name"}),
@@ -427,5 +591,40 @@ async fn real_answers_fit_both_schemas() {
             "fullSchema":full,"advertisedSchema":envelope})
     })
     .collect();
+    crate::mcp_protocol::validate_structured_content(&pairs);
+}
+
+/// A failure before the first index publication fits both schemas too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_before_the_index_is_ready_fits_both_schemas() {
+    use trellis::mcp::catalog::{OutputSchemas, advertised};
+    use trellis::store::topology::{TopologyRoots, WorkspaceIdentity};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("checkout");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(root.join("a.js"), "export function a() {}\n").unwrap();
+    let identity = WorkspaceIdentity::discover(Some(&root), &root)
+        .unwrap()
+        .attach_marker()
+        .unwrap();
+    let topology =
+        TopologyRoots::isolated_for_tests(temp.path().join("cache"), temp.path().join("data"));
+    let (checkout, _release) = Checkout::held(temp, identity, topology).await;
+    let mut session = checkout.session(ToolSet::Preview);
+    let schema = |schemas| advertised(schemas, ToolSet::Preview)[1]["outputSchema"].clone();
+    let pairs: Vec<Value> = ["auto", "name", "meaning"]
+        .into_iter()
+        .map(|mode| {
+            let failed = search(&mut session, json!({"query":"a","match":mode}));
+            assert_eq!(
+                failed["error"]["code"], "index_not_ready",
+                "{mode}: {failed}"
+            );
+            assert_eq!(failed["error"]["retryable"], true);
+            json!({"name":"trellis_search","structuredContent":failed,
+                "fullSchema":schema(OutputSchemas::Full),
+                "advertisedSchema":schema(OutputSchemas::Envelope)})
+        })
+        .collect();
     crate::mcp_protocol::validate_structured_content(&pairs);
 }
