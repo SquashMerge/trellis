@@ -1,9 +1,9 @@
 # Amendment (#1856): a references answer that selected no file isn't complete
 
 - **Issue:** [#1856](https://github.com/SquashMerge/trellis/issues/1856)
-- **Owner ruling:** none on the text. [#1856](https://github.com/SquashMerge/trellis/issues/1856) proposes that such an answer says that no file was selected, and isn't `complete`
+- **Owner ruling:** 2026-12-23, owner: fix this in 0.3, so that a references answer over nothing no longer says `complete`
 - **Date:** 2026-12-23
-- **Ratification:** proposed, for ratification under the supervisor's delegation
+- **Ratification:** ratified 2026-12-23 by the supervisor, under the owner's delegation
 - **Amends:** [#1688 The summary](1688-reference-completeness.md#the-summary), [#1688 Labels](1688-reference-completeness.md#labels)
 
 `toolVersion` is **84** (previously 80).
