@@ -179,6 +179,51 @@ struct Signal {
     received_at: Instant,
 }
 
+/// What ingress does with an event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Ingress {
+    Drop,
+    /// Wake the worker, with no capture intent: capture never reads a rules file, and the
+    /// worker compares the checkout's rules after every step (#1865).
+    Wake,
+    /// Queue the event as capture intent, and wake the worker.
+    Capture,
+}
+
+/// Classify an event. This may read file metadata, so a callback runs it before taking its
+/// liveness lock.
+fn classify(event: &notify::Result<Event>, root: &Path, executable: Option<&Path>) -> Ingress {
+    if relevant(event, root, executable) {
+        Ingress::Capture
+    } else if event.as_ref().is_ok_and(|event| changes_rules(event, root)) {
+        Ingress::Wake
+    } else {
+        Ingress::Drop
+    }
+}
+
+/// Whether an event that capture drops may have changed a rules file: the root's, or that of a
+/// nested app, whose root is any directory capture descends into (#1569). A `.trellis`
+/// directory that appears counts too, since a file created in it at once may not be reported.
+fn changes_rules(event: &Event, root: &Path) -> bool {
+    !read_only(event.kind)
+        && event.paths.iter().any(|path| {
+            let relative = path.strip_prefix(root).unwrap_or(path);
+            let dir = if relative.ends_with(crate::rules::RULES_PATH) {
+                relative.parent()
+            } else if matches!(event.kind, EventKind::Create(_)) && relative.ends_with(".trellis") {
+                Some(relative)
+            } else {
+                None
+            };
+            dir.is_some_and(|dir| {
+                !dir.ancestors()
+                    .skip(1)
+                    .any(crate::capture::excluded_directory)
+            })
+        })
+}
+
 /// Whether an event can affect the checkout. This may read file metadata, so
 /// a callback runs it before taking its liveness lock. A rescan or a change
 /// to the root is never filtered by kind or path (#1387).
@@ -309,6 +354,10 @@ fn accept(
     {
         overflow.store(true, Ordering::SeqCst);
     }
+    wake(waker);
+}
+
+fn wake(waker: &std::sync::OnceLock<Waker>) {
     if let Some(wake) = waker.get() {
         wake();
     }
@@ -672,12 +721,12 @@ impl WatchSignals {
                 }
             }
             let classified = Instant::now();
-            let relevant = relevant(&event, &callback_root, callback_executable.as_deref());
+            let ingress = classify(&event, &callback_root, callback_executable.as_deref());
             if crate::diagnostic_markers::diagnostics_enabled() {
                 crate::diagnostic_markers::diagnostic_marker(
                     "-",
                     "watch_event",
-                    &event_detail(&event, relevant, classified.elapsed()),
+                    &event_detail(&event, ingress != Ingress::Drop, classified.elapsed()),
                 );
             }
             // A released watcher has no authority over the checkout. The
@@ -696,18 +745,22 @@ impl WatchSignals {
                     pause();
                 }
             }
-            if relevant {
-                // A watcher error is published at once, not when the worker drains.
-                if let Err(error) = &event {
-                    callback_health.degrade(epoch, error_reason(error));
+            match ingress {
+                Ingress::Drop => {}
+                Ingress::Wake => wake(&callback_waker),
+                Ingress::Capture => {
+                    // A watcher error is published at once, not when the worker drains.
+                    if let Err(error) = &event {
+                        callback_health.degrade(epoch, error_reason(error));
+                    }
+                    accept(
+                        &callback_sender,
+                        &callback_generation,
+                        &callback_overflow,
+                        &callback_waker,
+                        event,
+                    );
                 }
-                accept(
-                    &callback_sender,
-                    &callback_generation,
-                    &callback_overflow,
-                    &callback_waker,
-                    event,
-                );
             }
         });
         // A native watcher first reserves its slot; past the budget none is
@@ -802,7 +855,7 @@ impl WatchSignals {
         release_watcher(&self.budget, self.watcher.take());
     }
 
-    /// Wake `waker` after every accepted signal from now on.
+    /// Wake `waker` after every accepted signal, and every rules file change, from now on.
     pub fn set_waker(&self, waker: Waker) {
         let _ = self.waker.set(waker);
     }
@@ -870,21 +923,29 @@ impl WatchSignals {
     /// Feed the same bounded ingress used by notify's actual callback. A
     /// runtime error or a dropped signal forces a full inventory.
     pub fn submit_event(&self, event: notify::Result<Event>) {
-        if relevant(&event, &self.root, self.executable.as_deref()) {
-            // Fixture ingress uses the callback's claim fence, including
-            // after a test disables native delivery. Classification stays outside.
-            let _ingress = self.lock_ingress();
-            // As in the callback: an error is published before it is queued.
-            if let Err(error) = &event {
-                self.health.degrade(self.epoch, error_reason(error));
+        let ingress = classify(&event, &self.root, self.executable.as_deref());
+        if ingress == Ingress::Drop {
+            return;
+        }
+        // Fixture ingress uses the callback's claim fence, including
+        // after a test disables native delivery. Classification stays outside.
+        let _ingress = self.lock_ingress();
+        match ingress {
+            Ingress::Drop => {}
+            Ingress::Wake => wake(&self.waker),
+            Ingress::Capture => {
+                // As in the callback: an error is published before it is queued.
+                if let Err(error) = &event {
+                    self.health.degrade(self.epoch, error_reason(error));
+                }
+                accept(
+                    &self.sender,
+                    &self.generation,
+                    &self.overflow,
+                    &self.waker,
+                    event,
+                );
             }
-            accept(
-                &self.sender,
-                &self.generation,
-                &self.overflow,
-                &self.waker,
-                event,
-            );
         }
     }
 
