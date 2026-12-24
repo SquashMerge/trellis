@@ -426,7 +426,7 @@ async fn hits_round_trip_through_explore_and_bases_work_in_both_tools() {
     assert!(rows.iter().any(|hit| hit["name"].is_null()), "{every}");
     for hit in &rows {
         let answer = session.explore(json!({"schemaVersion":1,"target":hit["target"],
-            "aspects":["declaration"],"expectedBasis":every["evidenceBasis"]}));
+            "aspects":["declaration"],"expectedBasis":every["evidenceBasis"],"detail":"full"}));
         success(&answer);
         assert_eq!(
             answer["data"]["resolved"]["identity"]["syntaxId"], hit["target"],
@@ -447,7 +447,7 @@ async fn hits_round_trip_through_explore_and_bases_work_in_both_tools() {
             panic!("no label: {twin}");
         };
         let answer = session.explore(json!({"schemaVersion":1,"target":label,
-            "aspects":["declaration"]}));
+            "aspects":["declaration"],"detail":"full"}));
         let resolved = &answer["data"]["resolved"];
         let candidates = answer["data"]["candidates"].as_array().unwrap();
         assert!(
