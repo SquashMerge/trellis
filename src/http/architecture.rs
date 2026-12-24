@@ -2939,25 +2939,32 @@ mod tests {
     }
 
     /// #1877: a panic in a build whose rules changed meanwhile is a failure of old rules. It is
-    /// not published, where it would take the place of a core.
+    /// not published, where it would take the place of the head's core.
     #[test]
     fn a_panic_after_the_rules_changed_is_not_published() {
         let edits = RulesEdits::new();
         let builds = edits.builds();
+        // The first build is held, then panics; the second is held before it reads anything.
         let (entered, reached) = mpsc::channel();
-        let (release, held) = mpsc::channel::<()>();
-        let once = Mutex::new(Some((entered, held)));
+        let (release_first, first) = mpsc::channel::<()>();
+        let (release_second, second) = mpsc::channel::<()>();
+        let holds = Mutex::new(vec![
+            ("architecture_build_started", second),
+            ("resolving", first),
+        ]);
         edits
             .state
             .set_architecture_hook_for_tests(Arc::new(move |at| {
-                if at != "resolving" {
-                    return;
-                }
-                let first = once.lock().unwrap().take();
-                if let Some((entered, held)) = first {
+                let held = {
+                    let mut holds = holds.lock().unwrap();
+                    // The first build passes its own start.
+                    let next = holds.last().is_some_and(|(point, _)| *point == at);
+                    next.then(|| holds.pop()).flatten()
+                };
+                if let Some((_, held)) = held {
                     entered.send(()).unwrap();
                     let _ = held.recv_timeout(crate::testing::HANG_BACKSTOP);
-                    panic!("injected build panic");
+                    assert_ne!(at, "resolving", "injected build panic");
                 }
             }));
         edits.write("", Some("old"));
@@ -2965,10 +2972,16 @@ mod tests {
         reached.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
         edits.write("", Some("new"));
         edits.step();
-        drop(release);
+        drop(release_first);
+        reached.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
+        let kept = edits.state.architecture_published(
+            head(&edits.state),
+            CoreRules::Exactly(None),
+            &mut || Ok(()),
+        );
+        assert!(kept.is_ok(), "the first head's core: {:?}", kept.err());
+        drop(release_second);
         edits.answered(builds + 2);
-        let state = edits.state.architecture.0.state.lock().unwrap();
-        assert!(state.published.iter().all(|p| p.outcome.is_ok()));
     }
 
     /// #1877: context added to a busy error does not make it an ordinary fault, and text that
