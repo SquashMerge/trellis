@@ -42,6 +42,10 @@ const CHECK_WHILE_WAITING: Duration = Duration::from_millis(100);
 const CONTENTION_RETRY: Duration = Duration::from_secs(1);
 /// Then contention waits for the next hint or read, and any other fault is reported.
 const CONTENTION_RETRIES: u32 = 5;
+/// A reported fault that may pass is tried again after this long, then twice as long each
+/// time, up to `LATER_ATTEMPT_MAX` (#1877).
+const LATER_ATTEMPT: Duration = Duration::from_secs(60);
+const LATER_ATTEMPT_MAX: Duration = Duration::from_secs(60 * 60);
 /// A turn waits on a live publication's own end signal before it reads (#1245); this bound
 /// is only a liveness backstop, for a publication that outlasts it.
 const PUBLICATION_WAIT_BACKSTOP: Duration = Duration::from_secs(60);
@@ -90,7 +94,9 @@ impl Live {
 struct Published {
     key: CoreKey,
     outcome: Result<Arc<ArchitectureCore>, CoreFailure>,
-    /// An ordinary fault outlasted its retries: report it once, and let the next read retry.
+    /// An ordinary fault outlasted its retries, and may still pass. One classic read takes
+    /// this failure, and then the head has no answer: the next worker step or read builds it
+    /// again. Explore's reads leave it, and it is tried again when `OwnerState::later` is due.
     report_once: bool,
     /// The import specifier mappings the build resolved through (#1131), whether it
     /// succeeded or failed.
@@ -144,6 +150,9 @@ struct OwnerState {
     head: Option<IndexPin>,
     retry_at: Option<Instant>,
     retries: u32,
+    /// When the live head and rules, whose build last failed in a way that may pass, are due
+    /// another attempt.
+    later: Option<Later>,
     /// The head whose build this owner skipped because a semantic catch-up of that same head
     /// was queued (#1313 T10b): the catch-up's publication supersedes it. The semantic
     /// maintenance owner clears it when a catch-up unit ends.
@@ -165,8 +174,24 @@ struct OwnerState {
 /// A checkout holds at most this many cores.
 const PUBLISHED_CORES: usize = 2;
 
+/// #1877: a failure that may pass is built again without a read asking for it, one build at a
+/// time and ever more rarely. A worker step starts a due attempt; this adds no timer.
+struct Later {
+    failures: u32,
+    due: Instant,
+}
+impl Later {
+    fn wait(failures: u32) -> Duration {
+        let doubled = 1u32.checked_shl(failures.saturating_sub(1));
+        doubled.map_or(LATER_ATTEMPT_MAX, |times| {
+            LATER_ATTEMPT.saturating_mul(times).min(LATER_ATTEMPT_MAX)
+        })
+    }
+}
+
 impl OwnerState {
-    /// Record the head and rules just read.
+    /// Record the head and rules just read. A build for others than the last read starts with
+    /// all its retries (#1877).
     fn observe(&mut self, live: Live) {
         let episode = |live: &Live| (live.key.pin.index_generation, live.key.rules_hash.clone());
         if self.live.as_ref().map(episode) != Some(episode(&live)) {
@@ -179,18 +204,65 @@ impl OwnerState {
                 cancelled.store(true, Ordering::Release);
             }
         }
+        if self.live.as_ref().map(|last| &last.key) != Some(&live.key) {
+            self.retries = 0;
+            self.later = None;
+        }
         self.live = Some(live);
     }
 
-    /// Whether the head and rules last read have no published core, or kept failure, to answer
-    /// them (#1865). It asks what is published, not what changed, so a build that something
-    /// else replaced, skipped or gave up stays owed until it is made. A head deferred to its
-    /// semantic catch-up is not owed: the end of the catch-up's unit wakes the owner.
+    /// The core, or failure, published for the head and rules last read.
+    fn live_answer(&self) -> Option<&Published> {
+        let live = self.live.as_ref()?;
+        self.published.iter().find(|p| live.answered_by(p))
+    }
+
+    /// Whether the published failure of the head and rules last read may pass, and is due
+    /// another attempt.
+    fn later_due(&self) -> bool {
+        self.live_answer().is_some_and(|p| p.report_once)
+            && self
+                .later
+                .as_ref()
+                .is_some_and(|later| later.due <= Instant::now())
+    }
+
+    /// Whether the head and rules last read need a build: nothing published answers them, or
+    /// only a failure that is due another attempt.
+    fn unanswered(&self) -> bool {
+        self.live_answer().is_none() || self.later_due()
+    }
+
+    /// Whether the head and rules last read need a build that nothing else brings (#1865). It
+    /// asks what is published, not what changed, so a build that something else replaced,
+    /// skipped or gave up stays owed until it is made. A head deferred to its semantic
+    /// catch-up is not owed: the end of the catch-up's unit wakes the owner.
     fn owed(&self) -> bool {
-        self.live.as_ref().is_some_and(|live| {
-            self.deferred != Some(live.key.pin)
-                && !self.published.iter().any(|p| live.answered_by(p))
-        })
+        self.live
+            .as_ref()
+            .is_some_and(|live| self.deferred != Some(live.key.pin) && self.unanswered())
+    }
+
+    /// Publish a failure that may pass, and set when the live head and rules are tried again.
+    fn publish_passing(
+        &mut self,
+        key: CoreKey,
+        failure: CoreFailure,
+        specifiers: Vec<crate::architecture_inputs::SpecifierMapping>,
+    ) {
+        if self.live.as_ref().is_some_and(|live| live.key == key) {
+            let failures = self.later.as_ref().map_or(0, |later| later.failures) + 1;
+            self.later = Some(Later {
+                failures,
+                due: Instant::now() + Later::wait(failures),
+            });
+        }
+        self.publish(Published {
+            key,
+            outcome: Err(failure),
+            report_once: true,
+            specifiers,
+        });
     }
 
     /// Whether the running build is the one the head and rules last read need.
@@ -470,18 +542,13 @@ impl ArchitectureOwner {
                 daemon.architecture_step(&self);
             }));
             if step.is_err() {
-                // Report it once; the next read starts over.
                 let mut state = self.state.lock().unwrap();
                 if let Some(running) = state.running.take() {
-                    state.publish(Published {
-                        key: CoreKey {
-                            pin: running.pin,
-                            rules_hash: running.rules_hash,
-                        },
-                        outcome: Err(CoreFailure::panicked()),
-                        report_once: true,
-                        specifiers: running.specifiers,
-                    });
+                    let key = CoreKey {
+                        pin: running.pin,
+                        rules_hash: running.rules_hash,
+                    };
+                    state.publish_passing(key, CoreFailure::panicked(), running.specifiers);
                 }
                 drop(state);
                 self.changed.notify_all();
@@ -634,14 +701,13 @@ fn injected_fault(
     Ok(())
 }
 
+/// Contention, by its typed causes anywhere in the chain, so that context added on the way
+/// does not make it an ordinary fault (#1877).
 fn contention(error: &anyhow::Error) -> bool {
-    crate::store::cli_read_retryable_contention(error)
-        || error.chain().any(|cause| {
-            cause
-                .downcast_ref::<crate::store::RebuildInProgress>()
-                .is_some()
-                || cause.to_string().starts_with("index_not_ready")
-        })
+    crate::store::transient_storage_contention(error)
+        || error
+            .chain()
+            .any(|cause| cause.to_string().starts_with("index_not_ready"))
 }
 
 impl DaemonState {
@@ -668,7 +734,8 @@ impl DaemonState {
     /// After a worker step: hint the owner when the published head and its rules have no core
     /// to answer them (`OwnerState::owed`), unless that build is running. A step with nothing
     /// owed then adds no turn, and no lease a retirement would wait for (#798). An owed build
-    /// that keeps failing gets one more bounded round of retries from each step.
+    /// that contention keeps stopping gets one more bounded round of retries from each step; a
+    /// published failure that may pass gets one build whenever it is due (`Later`).
     /// A runtime that is retiring, closing or closed, or has no readable head, has nothing to
     /// build, and this reads nothing from it.
     /// When contention stops that comparison, the owner is hinted anyway: its turn makes the
@@ -692,7 +759,7 @@ impl DaemonState {
         let live = match read() {
             Ok(live) => live,
             Err(error) => {
-                if crate::store::cli_read_retryable_contention(&error) {
+                if crate::store::transient_storage_contention(&error) {
                     self.architecture_hint();
                 }
                 return;
@@ -1154,8 +1221,8 @@ impl DaemonState {
         let (key, bases, base_cancelled, defer) = {
             let mut state = owner.state.lock().unwrap();
             state.head = Some(head);
-            let head_done = state.published.iter().any(|p| live.answered_by(p));
             state.observe(live);
+            let head_done = !state.unanswered();
             // The rules decide what an older revision shows, so that request is for this
             // file's bundle at that revision. The head's own pin and a published key need no
             // build; the sampled request is kept only for the bundle read for it; a request
@@ -1194,6 +1261,10 @@ impl DaemonState {
             // #1376 part 2: a proposal is built only once the head's own core is.
             state.proposal.retain_current(head, &head_key.rules_hash);
             let key = if building_head && !defer {
+                if state.later_due() {
+                    // One build: its quick retries were used up before it was published.
+                    state.retries = CONTENTION_RETRIES;
+                }
                 head_key
             } else if let Some(older) = state.older.clone().filter(|_| same) {
                 older
@@ -1338,6 +1409,9 @@ impl DaemonState {
         // the hook proves this operation is still current afterwards.
         let built = recheck_build(check().and(built), || self.architecture_current_rules(&key));
         let mut state = owner.state.lock().unwrap();
+        // The head's build, whose head or rules a step read as changed meanwhile: its failure
+        // is of an old input, so it uses none of the new one's retries (#1877).
+        let moved = pin == head && state.live.as_ref().is_some_and(|live| live.key != key);
         let finished = state.finish_running();
         let built = if built.as_ref().is_err_and(cancelled) {
             built
@@ -1378,12 +1452,13 @@ impl DaemonState {
             full_retries: record.full_retries,
             compared: record.compared,
             published: built.is_ok()
-                || built.as_ref().is_err_and(|error| {
-                    kept(error)
-                        || (!cancelled(error)
-                            && !contention(error)
-                            && state.retries >= CONTENTION_RETRIES)
-                }),
+                || (!moved
+                    && built.as_ref().is_err_and(|error| {
+                        kept(error)
+                            || (!cancelled(error)
+                                && !contention(error)
+                                && state.retries >= CONTENTION_RETRIES)
+                    })),
         });
         match &record.path {
             ArchitectureBuildPath::Full(_) => span.label("trellis.architecture.path", "full"),
@@ -1412,6 +1487,9 @@ impl DaemonState {
         match built {
             Ok(core) => {
                 state.retries = 0;
+                if state.live.as_ref().is_some_and(|live| live.key == key) {
+                    state.later = None;
+                }
                 owner.published_build(pin, record.path);
                 state.publish(Published {
                     key,
@@ -1420,7 +1498,7 @@ impl DaemonState {
                     specifiers,
                 });
             }
-            Err(error) if cancelled(&error) => {}
+            Err(error) if cancelled(&error) || moved => {}
             Err(error) if contention(&error) => {
                 drop(state);
                 owner.retry_later();
@@ -1442,12 +1520,7 @@ impl DaemonState {
             }
             Err(error) => {
                 owner.published_build(pin, record.path);
-                state.publish(Published {
-                    key,
-                    outcome: Err(CoreFailure::of(&error)),
-                    report_once: true,
-                    specifiers,
-                });
+                state.publish_passing(key, CoreFailure::of(&error), specifiers);
             }
         }
         // Look again: the head may have moved, and an older revision may be waiting its turn.
@@ -2369,6 +2442,27 @@ mod tests {
                 .set_architecture_fault_for_tests("prepare", error.into());
         }
 
+        /// What Explore reads: the published outcome of the rules on disk.
+        fn explored(&self) -> anyhow::Result<Arc<ArchitectureCore>> {
+            let response = self.state.store.evidence_response_daemon_local()?;
+            let rules = response.owner_rules_at(None).0;
+            let hash = rules.map(|config| config.content_hash);
+            self.state.architecture_published(
+                response.selected_pin(None)?,
+                CoreRules::Exactly(hash.as_deref()),
+                &mut || Ok(()),
+            )
+        }
+
+        /// Pass the wait for the next later attempt, and return how many builds have failed.
+        fn make_later_due(&self) -> u32 {
+            let mut state = self.state.architecture.0.state.lock().unwrap();
+            let later = state.later.as_mut().expect("a later attempt");
+            assert!(later.due > Instant::now());
+            later.due = Instant::now();
+            later.failures
+        }
+
         fn stop_failing(&self) {
             self.state.set_architecture_hook_for_tests(Arc::new(|_| {}));
         }
@@ -2499,20 +2593,201 @@ mod tests {
         edits.answered(builds + 2);
     }
 
-    /// A build that failed otherwise is published as that failure, which answers: no step
-    /// repeats it.
+    /// #1877: a failure that may pass answers until its next attempt is due. A step then starts
+    /// one build at a time, each wait longer than the last, until one succeeds.
     #[test]
-    fn a_published_failure_is_not_built_again_by_a_step() {
+    fn a_failure_that_may_pass_is_built_again_ever_more_rarely() {
+        let edits = RulesEdits::new();
+        let mut builds = edits.builds();
+        edits.write("", Some("new"));
+        for failures in 1..=3 {
+            if failures == 1 {
+                edits.fail_next_build("an ordinary fault");
+            } else {
+                edits.stop_failing();
+                edits
+                    .state
+                    .set_architecture_fault_for_tests("prepare", "an ordinary fault".into());
+            }
+            builds += 1;
+            for _ in 0..3 {
+                edits.step();
+                edits.state.await_architecture_idle_for_tests();
+                assert_eq!(
+                    edits.builds(),
+                    builds,
+                    "one build, then none until it is due"
+                );
+            }
+            assert!(!edits.state.architecture_owes(head(&edits.state)));
+            assert!(edits.explored().is_err());
+            assert_eq!(edits.make_later_due(), failures);
+        }
+        // Explore keeps the failure while an attempt runs, and an attempt that contention
+        // stops has no quick retries: the next step makes it again.
+        let (reached, release) = hold_at(&edits.state, "architecture_build_started", 0);
+        edits
+            .state
+            .set_architecture_fault_for_tests("prepare", "storage_busy: test".into());
+        edits.step();
+        reached.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
+        let error = edits.explored().err().unwrap();
+        assert!(error.downcast_ref::<ArchitectureBuilding>().is_none());
+        drop(release);
+        edits.state.await_architecture_idle_for_tests();
+        assert_eq!(edits.builds(), builds + 1);
+        edits.step();
+        edits.answered(builds + 2);
+        assert!(
+            edits
+                .state
+                .architecture
+                .0
+                .state
+                .lock()
+                .unwrap()
+                .later
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn later_attempts_wait_twice_as_long_up_to_an_hour() {
+        let minutes: Vec<_> = [1, 2, 3, 4, 5, 6, 7, 8, 33, u32::MAX]
+            .into_iter()
+            .map(|failures| Later::wait(failures).as_secs() / 60)
+            .collect();
+        assert_eq!(minutes, [1, 2, 4, 8, 16, 32, 60, 60, 60, 60]);
+    }
+
+    /// #1877: a failure that the same head and rules repeat is never built again.
+    #[test]
+    fn a_failure_that_repeats_is_not_built_again() {
         let edits = RulesEdits::new();
         let builds = edits.builds();
-        edits.fail_next_build("an ordinary fault");
+        edits.fail_next_build("bounded_work: a test bound");
         edits.write("", Some("new"));
         for _ in 0..3 {
             edits.step();
             edits.state.await_architecture_idle_for_tests();
             assert_eq!(edits.builds(), builds + 1);
-            assert!(!edits.state.architecture_owes(head(&edits.state)));
+            assert!(edits.explored().is_err());
         }
+        assert!(
+            edits
+                .state
+                .architecture
+                .0
+                .state
+                .lock()
+                .unwrap()
+                .later
+                .is_none()
+        );
+    }
+
+    /// #1877: an attempt that is due takes no lease, so the runtime can retire, and a retiring
+    /// runtime does not start it.
+    #[test]
+    fn a_due_later_attempt_lets_the_runtime_retire() {
+        let edits = RulesEdits::new();
+        let builds = edits.builds();
+        edits.fail_next_build("an ordinary fault");
+        edits.write("", Some("new"));
+        edits.step();
+        edits.state.await_architecture_idle_for_tests();
+        edits.make_later_due();
+        assert_eq!(edits.state.leases(), 0);
+        assert!(matches!(
+            edits.state.request_retire(|_| true),
+            RetireOutcome::Requested
+        ));
+        edits.state.architecture_hint_after_step();
+        edits.state.await_architecture_idle_for_tests();
+        assert_eq!(edits.builds(), builds + 1);
+    }
+
+    /// #1877: rules that change while the last quick retry waits are built with all retries:
+    /// one contended build does not leave them to the next step.
+    #[test]
+    fn rules_changed_during_the_last_wait_start_with_all_retries() {
+        let edits = RulesEdits::new();
+        let builds = edits.builds();
+        edits.write("", Some("old"));
+        let owner = &edits.state.architecture.0;
+        {
+            // The old rules' last retry is due soon.
+            let mut state = owner.state.lock().unwrap();
+            let response = edits.state.store.evidence_response_daemon_local().unwrap();
+            let rules = response.owner_rules_at(None);
+            state.observe(Live::new(response.selected_pin(None).unwrap(), &rules));
+            state.retries = CONTENTION_RETRIES;
+            state.retry_at = Some(Instant::now() + CONTENTION_RETRY);
+        }
+        edits.write("", Some("new"));
+        edits
+            .state
+            .set_architecture_fault_for_tests("prepare", "storage_busy: test".into());
+        edits.step();
+        edits.answered(builds + 2);
+    }
+
+    /// #1877: the same when they change during the last attempt itself.
+    #[test]
+    fn rules_changed_during_the_last_attempt_start_with_all_retries() {
+        for old_failure in ["storage_busy: test", "an ordinary fault"] {
+            let edits = RulesEdits::new();
+            let builds = edits.builds();
+            let (reached, release) = hold_at(&edits.state, "architecture_build_started", 0);
+            edits.write("", Some("old"));
+            edits.step();
+            reached.recv_timeout(crate::testing::HANG_BACKSTOP).unwrap();
+            edits.state.architecture.0.state.lock().unwrap().retries = CONTENTION_RETRIES;
+            edits
+                .state
+                .set_architecture_fault_for_tests("prepare", old_failure.into());
+            edits.write("", Some("new"));
+            edits.step();
+            // The new rules' first build is contended too.
+            let state = Arc::downgrade(&edits.state);
+            let failed = AtomicBool::new(false);
+            edits
+                .state
+                .set_architecture_hook_for_tests(Arc::new(move |at| {
+                    if at == "architecture_build_started"
+                        && !failed.swap(true, Ordering::AcqRel)
+                        && let Some(state) = state.upgrade()
+                    {
+                        state.set_architecture_fault_for_tests(
+                            "prepare",
+                            "storage_busy: test".into(),
+                        );
+                    }
+                }));
+            drop(release);
+            edits.answered(builds + 3);
+        }
+    }
+
+    /// #1877: context added to a busy error does not make it an ordinary fault, and text that
+    /// only looks like one in a cause does not make a fault contention.
+    #[test]
+    fn contention_is_recognised_by_type_anywhere_in_the_chain() {
+        use anyhow::anyhow;
+        let busy = || anyhow::Error::from(crate::store::topology::StorageBusy);
+        assert!(contention(&busy()));
+        assert!(contention(&busy().context("reading").context("building")));
+        assert!(contention(
+            &anyhow::Error::from(crate::store::RebuildInProgress {
+                since: std::time::SystemTime::now(),
+                documents: 1
+            })
+            .context("building")
+        ));
+        assert!(!contention(
+            &anyhow!("storage_busy: SQLite lock contention").context("building")
+        ));
+        assert!(!contention(&anyhow!("an ordinary fault")));
     }
 
     /// #1865: when contention stops the comparison at a new head, the owner's own turn reads
