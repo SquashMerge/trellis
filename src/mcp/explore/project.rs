@@ -697,7 +697,9 @@ impl Section {
         let mut section = json!({"aspect":self.aspect,"rows":rows,"meta":meta,"page":page});
         // #1852: last, so that every fit measures the short form.
         if self.compact {
-            let uncounted = next.is_none() && self.place(&range).counted_from() > 0;
+            // A relation without a file to search has no earlier sites either.
+            let uncounted =
+                self.no_file.is_empty() && next.is_none() && self.place(&range).counted_from() > 0;
             super::short::section(&mut section, uncounted);
         }
         Ok(section)
@@ -1928,6 +1930,78 @@ mod tests {
                 json!({"scope":"nativeCalls","status":"textual","gapDocuments":1}),
                 "{page}"
             );
+        }
+    }
+
+    /// #1852: a compact last page whose `paths` left no file to search says only that: there are
+    /// no earlier sites to count.
+    #[test]
+    fn explore_callers_without_a_file_have_no_earlier_sites() {
+        let fixture = PublishedFixture::new(
+            &[(
+                "src/lib.rs",
+                "pub fn target() {}\npub fn caller() { target(); }\n",
+            )],
+            &[],
+        );
+        let read = fixture.store.evidence_response().unwrap();
+        let root = fixture.declaration("src/lib.rs", "target");
+        let producer = Some(crate::store::mcp_read::explore_semantic_tests::PRODUCER);
+        for (no_file, listed, missing) in [
+            (
+                vec![("callers", "/native/incoming/completeness")],
+                "noFileSelected",
+                "earlierSitesUncounted",
+            ),
+            (Vec::new(), "earlierSitesUncounted", "noFileSelected"),
+        ] {
+            let facts = read
+                .mcp_native_incoming(
+                    &root.syntax_id,
+                    Some(fixture.pin),
+                    producer,
+                    None,
+                    &mut || Ok(()),
+                )
+                .unwrap()
+                .unwrap();
+            let semantic = read
+                .mcp_native_call_semantics(
+                    producer,
+                    &root.document,
+                    facts.relation.calls.iter().map(|call| &call.call),
+                    std::iter::empty(),
+                    &mut || Ok(()),
+                )
+                .unwrap();
+            let section = Section {
+                aspect: "callers",
+                rows: Rows::Incoming {
+                    facts: Box::new(facts),
+                    semantic,
+                    keys: BTreeMap::new(),
+                    references: McpReferenceRelation {
+                        groups: Vec::new(),
+                        totals: Vec::new(),
+                        call_totals: Vec::new(),
+                        candidate_calls: Default::default(),
+                        offset: 0,
+                        unmeasured: Default::default(),
+                    },
+                },
+                meta: meta(),
+                compact: true,
+                offset: 1,
+                limit: 10,
+                architecture: false,
+                no_file,
+                pinned: false,
+            };
+            assert_eq!(section.total(), 1);
+            let page = section.project(0, &Default::default(), 0).unwrap();
+            let codes = page["meta"]["labels"]["warnings"].to_string();
+            assert!(codes.contains(listed), "{page}");
+            assert!(!codes.contains(missing), "{page}");
         }
     }
 

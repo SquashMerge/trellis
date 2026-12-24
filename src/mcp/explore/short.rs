@@ -231,10 +231,9 @@ fn codes(section: &Value, uncounted: bool) -> Value {
     {
         add("staleEvidence", None);
     }
-    // Rules, endpoints, metrics and structure report what the index holds, never the whole relation. An
-    // endpoint's callees are a call list, whose own codes say why it is partial.
+    // Rules, endpoints, metrics and structure report what the index holds, never the whole
+    // relation. An endpoint's callees do too: which function handles it was only observed.
     if labels["partial"] == true
-        && native.iter().all(|direction| direction.is_null())
         && [
             check,
             &meta["rules"]["governance"],

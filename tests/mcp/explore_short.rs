@@ -490,6 +490,46 @@ async fn explore_short_shows_stale_and_truncated_answers() {
     assert_eq!(callers["page"]["total"], 2);
 }
 
+/// Which function handles an endpoint is only observed, so its call lists say so, whatever
+/// else they report. A complete list of the handler's calls has no gap to report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_endpoint_calls_say_that_the_handler_was_observed() {
+    let mut calling = files();
+    for (path, text) in &mut calling {
+        if *path == "src/main.rs" {
+            *text = "async fn health() { check(); }\nfn check() {}\nfn router() -> Router { Router::new().route(\"/health\", get(health)) }\nfn main() {}\n";
+        }
+    }
+    for (sources, status, expected) in [
+        (files(), "complete", vec!["observedOnly", "syntaxOnly"]),
+        (
+            calling,
+            "partial",
+            vec!["unprovenSites", "observedOnly", "syntaxOnly"],
+        ),
+    ] {
+        let checkout = Checkout::with_files(&sources).await;
+        let mut session = checkout.session(ToolSet::Explore);
+        let mut ask = |aspect: &str| {
+            compare(
+                &mut session,
+                json!({"kind":"endpoint","target":"GET /health","aspects":[aspect]}),
+                &mut BTreeSet::new(),
+            )
+        };
+        let answer = ask("callees");
+        assert_eq!(
+            completeness(section(&answer, "callees"))["status"],
+            status,
+            "{answer}"
+        );
+        assert_eq!(answer["partial"], true, "{answer}");
+        assert_eq!(codes(&answer), expected, "{answer}");
+        let answer = ask("callers");
+        assert!(codes(&answer).contains(&"observedOnly"), "{answer}");
+    }
+}
+
 /// The `source` of a file that `paths` leave out is not that of an empty file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_short_tells_a_file_left_out_from_an_empty_one() {

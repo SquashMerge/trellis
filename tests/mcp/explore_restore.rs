@@ -7,6 +7,11 @@ use serde_json::{Map, Value, json};
 
 /// Compare a compact section with the full one of the same call.
 pub(super) fn same_section(short: &Value, whole: &Value) {
+    let found = differences(short, whole);
+    assert!(found.is_empty(), "{}\n{short}", found.join("\n"));
+}
+
+fn differences(short: &Value, whole: &Value) -> Vec<String> {
     let rows = whole["rows"].as_array().unwrap();
     let mut sets = Vec::new();
     source_sets(&whole["rows"], &mut sets);
@@ -14,6 +19,11 @@ pub(super) fn same_section(short: &Value, whole: &Value) {
     source_sets(&whole["meta"]["native"]["documents"], &mut sets);
     let defaults = &short["meta"]["defaults"];
     let one_set = sets.len() == 1;
+    let shared: Vec<_> = QUIET
+        .iter()
+        .map(|(field, _)| *field)
+        .filter(|field| defaults.get(*field).is_some())
+        .collect();
     let mut found = Vec::new();
     if one_set && defaults.get("sourceSetId").is_some() {
         found.push("a page of one source set names it".to_owned());
@@ -25,6 +35,7 @@ pub(super) fn same_section(short: &Value, whole: &Value) {
         let expected = expected_row(tag, row, detail, whole);
         // These rows keep the source set of their keys.
         let check = Check {
+            shared: shared.clone(),
             one_set: one_set
                 && !["references", "language", "app", "workspace_status"].contains(&tag),
         };
@@ -32,7 +43,10 @@ pub(super) fn same_section(short: &Value, whole: &Value) {
     }
     let expected = expected_meta(short, whole);
     // The rule is about the rows' keys only.
-    let check = Check { one_set: false };
+    let check = Check {
+        shared: Vec::new(),
+        one_set: false,
+    };
     check.compare(&short["meta"], &expected, "meta", &mut found);
     warnings(short, whole, &mut found);
     for field in ["aspect", "page"] {
@@ -41,16 +55,25 @@ pub(super) fn same_section(short: &Value, whole: &Value) {
             check.compare(&short[field], &whole[field], field, &mut found);
         }
     }
-    assert!(found.is_empty(), "{}\n{short}", found.join("\n"));
+    found
 }
 
 struct Check {
+    /// The quiet fields the page has a default for: there, a row that differs writes its value.
+    shared: Vec<&'static str>,
     /// The page has one source set, which no key of the row names. [`expanded_rows`] has
     /// restored every other field.
     one_set: bool,
 }
 
 impl Check {
+    /// Whether a reader would give the missing field another value than the quiet one: the
+    /// page's default, or for a reference site its edge's freshness, which [`expected_row`]
+    /// has already left out where they are equal.
+    fn inherits(&self, field: &str, at: &str) -> bool {
+        self.shared.contains(&field) || field == "freshness" && at.contains(".sites[")
+    }
+
     /// Every difference, so that one run shows them all.
     fn compare(&self, short: &Value, expected: &Value, at: &str, found: &mut Vec<String>) {
         match (short, expected) {
@@ -68,7 +91,7 @@ impl Check {
                             }
                         }
                         Some(kept) => self.compare(kept, value, &at, found),
-                        None if nothing(field, value)
+                        None if nothing(field, value) && !self.inherits(field, &at)
                             || self.one_set && key && field == "sourceSetId" => {}
                         None => found.push(format!("{at} is missing: {value}")),
                     }
@@ -90,19 +113,22 @@ impl Check {
     }
 }
 
+/// The values that report nothing.
+const QUIET: [(&str, &str); 3] = [
+    ("freshness", "fresh"),
+    ("boundaryReason", "none"),
+    ("disposition", "resolved"),
+];
+
 /// Whether a compact answer may leave the field out: a missing field has nothing to report.
 fn nothing(field: &str, value: &Value) -> bool {
     match value {
         Value::Null => true,
         Value::Array(items) => items.is_empty(),
         Value::Object(fields) => fields.iter().all(|(field, value)| nothing(field, value)),
-        _ => [
-            ("freshness", "fresh"),
-            ("boundaryReason", "none"),
-            ("disposition", "resolved"),
-        ]
-        .iter()
-        .any(|(quiet, word)| *quiet == field && value == word),
+        _ => QUIET
+            .iter()
+            .any(|(quiet, word)| *quiet == field && value == word),
     }
 }
 
@@ -764,8 +790,9 @@ fn counted(header: &mut Value) {
     nonzero(&mut header["semanticDocumentStatus"]);
 }
 
-/// Everything the full section's warnings, causes and limitations say is off is a compact
-/// warning, with its count.
+/// What the full section says is off is a compact warning. Checked are its own warnings by
+/// code, and the counts of unproven sites, of gaps by cause, of partly read files and of the
+/// checker's limitations. `staleEvidence` is only asserted by its own tests.
 fn warnings(short: &Value, whole: &Value, found: &mut Vec<String>) {
     let labels = &short["meta"]["labels"];
     // One section's labels are the envelope's, which [`super::explore_short`] passes in.
@@ -783,8 +810,6 @@ fn warnings(short: &Value, whole: &Value, found: &mut Vec<String>) {
         && ["endpoints", "rules", "metrics"]
             .iter()
             .any(|observed| detail[*observed].is_object())
-        && detail["native"]["outgoing"].is_null()
-        && detail["native"]["incoming"].is_null()
     {
         found.push("an observed section is not explained by observedOnly".to_owned());
     }
@@ -794,7 +819,68 @@ fn warnings(short: &Value, whole: &Value, found: &mut Vec<String>) {
             found.push(format!("the warning {code} is missing"));
         }
     }
+    if detail["endpoints"].is_object() && !given.contains_key("observedOnly") {
+        found.push("an endpoint's section has no observedOnly".to_owned());
+    }
     let native = ["incoming", "outgoing"].map(|direction| &detail["native"][direction]);
+    let mut counts = [
+        "unprovenSites",
+        "unprovenMentions",
+        "unreadSource",
+        "unmeasuredSource",
+        "macroText",
+    ]
+    .map(|code| (code, 0));
+    let mut add = |code: &str, count: u64| {
+        counts
+            .iter_mut()
+            .find(|(known, _)| *known == code)
+            .unwrap()
+            .1 += count;
+    };
+    let number = |value: &Value| value.as_u64().unwrap_or(0);
+    let headers = ["out", "in", "users"].map(|view| &detail["references"][view]);
+    for relation in native.into_iter().chain(headers) {
+        let completeness = &relation["completeness"];
+        add("unprovenSites", number(&completeness["unprovenSites"]));
+        let Some(causes) = completeness["causes"].as_array() else {
+            add("unmeasuredSource", number(&completeness["gapDocuments"]));
+            continue;
+        };
+        let spelled = causes.iter().any(|entry| {
+            let cause = entry["cause"].as_str().unwrap();
+            ["name", "alias", "bounds", "unread", "include"].contains(&cause)
+        });
+        for entry in causes {
+            match entry["cause"].as_str().unwrap() {
+                "name" | "alias" | "bounds" => add("unprovenMentions", number(&entry["count"])),
+                "unread" | "include" => add("unreadSource", number(&entry["count"])),
+                // Counted by its own field, below.
+                "unverifiedInclude" => {}
+                _ if spelled => {}
+                _ => add("macroText", number(&entry["count"])),
+            }
+        }
+    }
+    let files = detail["rules"]["check"]["partialFiles"]
+        .as_array()
+        .map_or(0, Vec::len) as u64;
+    add(
+        "unmeasuredSource",
+        files + number(&detail["metrics"]["partialFileCount"]),
+    );
+    for row in whole["rows"].as_array().unwrap() {
+        if row["type"] == "language" {
+            let coverage = &row["row"]["coverage"];
+            let files = number(&coverage["partial"]) + number(&coverage["failed"]);
+            add("unmeasuredSource", files);
+        }
+    }
+    for (code, count) in counts {
+        if given.get(code).map_or(0, number) != count {
+            found.push(format!("{code} is not {count}: {given:?}"));
+        }
+    }
     let includes: u64 = native
         .iter()
         .filter_map(|direction| direction["completeness"]["unverifiedIncludes"].as_u64())
@@ -851,3 +937,66 @@ const LIMITATIONS: [(&str, &str); 7] = [
     (" build manifest", "unreadManifests"),
     (" nested rules file", "unreadRulesFiles"),
 ];
+
+/// The comparison notices a quiet value that is dropped where a reader would take another one.
+#[test]
+fn a_dropped_quiet_value_that_a_reader_would_inherit_is_a_difference() {
+    let key = |path: &str| json!({"path":path,"sourceSetId":"set","language":"rust"});
+    let short_key = |path: &str| json!({"path":path,"language":"rust"});
+    let section = |tag: &str, row: Value, defaults: Value| {
+        json!({"aspect":"rules","page":{},"rows":[{"type":tag,"row":row}],
+            "meta":{"labels":{"warnings":[]},"defaults":defaults}})
+    };
+    // A fresh site of an edge that isn't fresh.
+    let site = |line: u64, freshness: &str| {
+        json!({"lines":{"start":line},"relationKind":"call","ownerSyntaxId":"sid:o",
+            "freshness":freshness})
+    };
+    let short_site =
+        |line: u64| json!({"line":line,"relationKind":"call","ownerLookupKey":"sid:o"});
+    let edge = |source: Value, target: Value, sites: Value| {
+        json!({"view":"in","value":{"source":source,"target":target,
+            "freshness":"possiblyStale","sites":sites}})
+    };
+    let whole = section(
+        "reference_production",
+        edge(
+            key("a.rs"),
+            key("b.rs"),
+            json!([site(1, "fresh"), site(2, "possiblyStale")]),
+        ),
+        Value::Null,
+    );
+    let mut fresh = short_site(1);
+    fresh["freshness"] = json!("fresh");
+    let mut short = section(
+        "reference_production",
+        edge(
+            short_key("a.rs"),
+            short_key("b.rs"),
+            json!([fresh, short_site(2)]),
+        ),
+        json!({}),
+    );
+    assert_eq!(differences(&short, &whole), [""; 0]);
+    remove(
+        &mut short["rows"][0]["row"]["value"]["sites"][0],
+        &["freshness"],
+    );
+    assert_eq!(differences(&short, &whole).len(), 1, "{short}");
+
+    // A fresh rule row on a page whose other rows share another freshness.
+    let rule = |target: Value| {
+        json!({"rule":"r","status":"conforms","target":target,"evidence":[],
+            "freshness":"fresh"})
+    };
+    let whole = section("rule_instance", rule(key("a.rs")), Value::Null);
+    let mut short = section(
+        "rule_instance",
+        rule(short_key("a.rs")),
+        json!({"freshness":"possiblyStale"}),
+    );
+    assert_eq!(differences(&short, &whole), [""; 0]);
+    remove(&mut short["rows"][0]["row"], &["freshness"]);
+    assert_eq!(differences(&short, &whole).len(), 1, "{short}");
+}

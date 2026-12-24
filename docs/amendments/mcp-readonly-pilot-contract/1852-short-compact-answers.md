@@ -70,9 +70,10 @@ envelope only.
   `unprovenMentions`, `unreadSource`, `unmeasuredSource`, `macroText` or `unverifiedInclude`
   says it more exactly.
 - `observedOnly` comes with every rules, endpoints and metrics section, except the rules of a
-  symbol or of a file that isn't indexed, and with an endpoint's `declaration` and a partial structure section.
-  So it is no news by itself. What the answer counts as not read or not judged has its own code
-  beside it.
+  symbol or of a file that isn't indexed. It also comes with an endpoint's `declaration`,
+  `callers` and `callees`, and with a partial structure section. So it is no news by itself.
+  What the answer counts as not read or not judged has its own code beside it. An endpoint's
+  `callees` can be `complete` for the handler that was found: the code is about finding it.
 - The relation `noFileSelected` concerns has `noFileSelected` in its `limits`.
 - Counts of the same code add up across an envelope's sections. A document that several
   sections count is counted once for each.
