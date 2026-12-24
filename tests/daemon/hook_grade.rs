@@ -630,6 +630,7 @@ impl InProcess {
         let outcome = self
             .turn_out_of_owner_time(Phase::Begin, turn, "begin_settled", BORROW_RESERVE)
             .await;
+        assert_no_read_waited(&hold.waits);
         let (start, borrowed) = Self::recorded(&outcome);
         assert!(!borrowed, "the start's result was still being built");
         self.runtime
@@ -736,6 +737,8 @@ impl InProcess {
 struct OwnerHold {
     reached: std::sync::mpsc::Receiver<()>,
     release: std::sync::mpsc::Sender<()>,
+    /// How many reads began to wait for the owner.
+    waits: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl OwnerHold {
@@ -743,10 +746,15 @@ impl OwnerHold {
         let (reached_tx, reached) = std::sync::mpsc::channel();
         let (release, release_rx) = std::sync::mpsc::channel::<()>();
         let release_rx = std::sync::Mutex::new(release_rx);
+        let waits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = waits.clone();
         runtime
             .browser_scheduler()
             .unwrap()
             .set_architecture_hook_for_tests(Arc::new(move |seen| {
+                if seen == "architecture_read_waiting" {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
                 if seen == point {
                     let _ = reached_tx.send(());
                     let _ = release_rx
@@ -755,13 +763,27 @@ impl OwnerHold {
                         .recv_timeout(trellis::testing::HANG_BACKSTOP);
                 }
             }));
-        Self { reached, release }
+        Self {
+            reached,
+            release,
+            waits,
+        }
     }
 }
 
+/// A turn whose time for the owner has ended must not wait for it: that would spend the reserve
+/// it keeps for its answer (#1887). `waits` is [`OwnerHold::waits`].
+fn assert_no_read_waited(waits: &std::sync::atomic::AtomicUsize) {
+    assert_eq!(
+        waits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the turn waited for the owner in its reserve"
+    );
+}
+
 /// Test 6 (A3): with the Architecture owner held mid-build, grade answers `building` when its
-/// time to wait for the owner ends; with the worker held on a watcher hint, `catching_up`. Once released, the same
-/// turn is graded.
+/// time to wait for the owner ends; with the worker held on a watcher hint, `catching_up`. Once
+/// released, the same turn is graded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_owner_or_watcher_is_not_checked_within_the_bound() {
     let fixture = InProcess::new(CLEAN).await;
@@ -777,6 +799,7 @@ async fn a_held_owner_or_watcher_is_not_checked_within_the_bound() {
     let outcome = fixture
         .turn_out_of_owner_time(Phase::Grade, "p1", "grade_settled", DIFF_RESERVE)
         .await;
+    assert_no_read_waited(&hold.waits);
     assert_eq!(
         outcome,
         json!({"outcome": "not_checked", "reason": "building"}),

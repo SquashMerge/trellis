@@ -65,9 +65,10 @@ impl CheckoutRegistry {
         self.turn_baselines.reported(key, ticket, digest, now)
     }
 
-    /// Pause `hook_turn` at its named points: `begin_committing`, just before begin records,
-    /// `grade_looked_up`, just after grade read its baseline, and `grade_settled`, after grade
-    /// settled and compared the head's generation, just before the diff.
+    /// Pause `hook_turn` at its named points: `begin_settled`, just after begin settled,
+    /// `begin_committing`, just before begin records, `grade_looked_up`, just after grade read
+    /// its baseline, and `grade_settled`, after grade settled and compared the head's
+    /// generation, just before the diff.
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn set_turn_hook_for_tests(&mut self, hook: Arc<dyn Fn(&'static str) + Send + Sync>) {
