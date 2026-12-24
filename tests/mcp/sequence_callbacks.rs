@@ -2,7 +2,7 @@
 //! #888 (option C): a callback's body is shown, as a block under the call it is passed to,
 //! only when it holds an interaction: a call whose exact target is drawn in another column.
 //! Any other callback stays the boundary it always was.
-use trellis::behavior::{CALLBACK_KIND, SequenceLimit, SequenceStep, SequenceView};
+use trellis::behavior::{CALLBACK_KIND, EvidenceTier, SequenceLimit, SequenceStep, SequenceView};
 use trellis::semantic_evidence as s;
 
 use crate::graph_fixtures::{Bind, Publisher, Spec, bind, syntax_id};
@@ -122,6 +122,41 @@ fn a_javascript_or_typescript_callback_with_an_interaction_is_shown_under_its_ca
         let json = serde_json::to_value(block).unwrap();
         assert_eq!(json["kind"], "callback");
         assert!(json.get("callback").is_none());
+    }
+}
+
+/// #1881: a bound call in one of the seed's closures is enough to use semantic evidence. One
+/// in a named function written in the seed isn't.
+#[test]
+fn a_binding_only_in_a_closure_of_the_seed_uses_semantic_evidence() {
+    let wrap = |body: &str| format!("function run() {{ {body} }}\nfunction wrap(f) {{ f(); }}\n");
+    for (body, caller) in [
+        ("wrap(() => { other.thing(); });", "anonymous#0"),
+        (
+            "wrap(() => { wrap(() => { other.thing(); }); });",
+            "anonymous#1",
+        ),
+    ] {
+        let text = wrap(body);
+        let files = [("a.js", text.as_str()), ("b.js", JS_OTHER)];
+        let view = publish(
+            &files,
+            s::Language::Javascript,
+            vec![bind(caller, 0, "thing")],
+        );
+        assert_eq!(view.semantic.tier, EvidenceTier::Semantic, "{body}");
+        let (_, targets) = shown_under(&view, "wrap");
+        assert_eq!(targets, ["thing"], "{body}");
+    }
+    let text = wrap("function inner() { other.thing(); } wrap(() => inner());");
+    let files = [("a.js", text.as_str()), ("b.js", JS_OTHER)];
+    for bindings in [vec![], vec![bind("inner", 0, "thing")]] {
+        let view = publish(&files, s::Language::Javascript, bindings);
+        assert_eq!(view.semantic.tier, EvidenceTier::Syntax);
+        assert_eq!(
+            view.semantic.reason.as_deref(),
+            Some("No semantic binding covers this method's calls; showing syntax.")
+        );
     }
 }
 

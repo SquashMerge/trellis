@@ -1050,7 +1050,9 @@ pub(super) fn sequence_calls(
         .get(&view.seed.id)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    if let Some(reason) = syntax_fallback(semantic, seed_calls, &key.path, &mut source)? {
+    if let Some(reason) =
+        syntax_fallback(semantic, seed_calls, &document, &view.seed.id, &mut source)?
+    {
         let documents = std::mem::take(&mut view.semantic.documents);
         view.semantic = SequenceSemantic::syntax(Some(reason));
         view.semantic.documents = documents;
@@ -1237,15 +1239,18 @@ fn seed_gaps(
 }
 
 /// Why a seed with a selected producer still shows syntax (#522): its coverage is not
-/// usable, or none of its measured calls has a fresh selected binding. One fresh binding
-/// is enough to enrich; the others then keep their own stale or missing boundaries.
+/// usable, or none of its measured calls, or of its closures' (#1881), has a fresh selected
+/// binding. One fresh binding is enough to enrich; the others then keep their own stale or
+/// missing boundaries.
 fn syntax_fallback(
     semantic: &SemanticDocument,
     calls: &[crate::native_records::Call],
-    path: &str,
-    source: &mut dyn GraphSource,
+    document: &DocumentFacts,
+    seed: &str,
+    source: &mut SnapshotGraphSource<'_>,
 ) -> Result<Option<String>> {
     use sem::CoverageState;
+    let path = &semantic.coverage.document_path;
     let coverage = &semantic.coverage;
     if !coverage.selected {
         return Ok(Some(format!(
@@ -1265,8 +1270,17 @@ fn syntax_fallback(
     if calls.is_empty() {
         return Ok(None);
     }
+    let closures = crate::closures::Closures::new(document.declarations.values(), &mut || {
+        source.source_bytes(&document.key)
+    })?;
     let mut stale = false;
-    for call in calls {
+    for call in calls.iter().chain(
+        closures
+            .within(seed)
+            .into_iter()
+            .filter_map(|closure| document.calls.get(closure))
+            .flatten(),
+    ) {
         match crate::graph_query::call_disposition(Some(semantic), call, source)
             .map_err(engine_error)?
             .selected
