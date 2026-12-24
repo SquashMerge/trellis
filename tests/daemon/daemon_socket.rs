@@ -77,7 +77,8 @@ fn election_preserves_private_socket_and_only_holder_recovers_stale_socket() {
         UnixStream::connect(&paths.socket).unwrap_err().kind(),
         io::ErrorKind::ConnectionRefused
     );
-    drop(election);
+    // Unlocked, not only closed: a child another test is starting shares the open file (#1879).
+    election.unlock().unwrap();
 
     let next = SocketOwner::acquire(&paths).unwrap().unwrap();
     // Inode numbers are recycled, so prove replacement by behavior: the stale
@@ -453,6 +454,92 @@ fn long_data_root_owner_locks_its_private_socket_directory() {
     drop(owner);
     assert!(!private.exists());
     assert_eq!(flock(&probe), 0, "the owner kept its directory lock");
+}
+
+/// A child of this process held between its fork and its exec. Until the exec it shares every
+/// file that was open at the fork, close-on-exec ones included. Dropping this releases and
+/// reaps it.
+struct ChildBeforeExec {
+    release: Option<io::PipeWriter>,
+    starting: Option<thread::JoinHandle<io::Result<std::process::ExitStatus>>>,
+}
+impl ChildBeforeExec {
+    fn start() -> Self {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let (mut forked, at_fork) = io::pipe().unwrap();
+        let (held, release) = io::pipe().unwrap();
+        let release_fd = release.as_raw_fd();
+        let mut command = std::process::Command::new("/usr/bin/true");
+        // Only async-signal-safe calls. The child closes its own copy of the release end, so
+        // it also goes on if this process dies.
+        unsafe {
+            command.pre_exec(move || {
+                let mut byte = [0u8];
+                libc::close(release_fd);
+                libc::write(at_fork.as_raw_fd(), byte.as_ptr().cast(), 1);
+                libc::read(held.as_raw_fd(), byte.as_mut_ptr().cast(), 1);
+                Ok(())
+            });
+        }
+        let child = Self {
+            release: Some(release),
+            // Starting the child returns only after its exec.
+            starting: Some(thread::spawn(move || command.status())),
+        };
+        forked.read_exact(&mut [0]).unwrap();
+        child
+    }
+}
+impl Drop for ChildBeforeExec {
+    fn drop(&mut self) {
+        self.release = None;
+        let _ = self.starting.take().unwrap().join();
+    }
+}
+
+/// #1879: a child the daemon is starting when it stops shares the owner's open lock files
+/// until it execs. The owner still releases both locks, so the next owner wins at once.
+#[test]
+fn an_owner_releases_its_locks_while_a_child_is_being_started() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = SocketPaths::new(&temp.path().join("child-data-root-".repeat(8)));
+    let private = paths.private_dir().unwrap().to_path_buf();
+    let owner = SocketOwner::acquire(&paths).unwrap().unwrap();
+    let probe = std::fs::File::open(&private).unwrap();
+    let child = ChildBeforeExec::start();
+    drop(owner);
+    let directory = flock(&probe);
+    let next = SocketOwner::acquire(&paths).unwrap();
+    drop(child);
+    assert!(next.is_some(), "the election lock outlived its owner");
+    assert_eq!(directory, 0, "the directory lock outlived its owner");
+}
+
+/// #1879: so does a sweep, whose lock on a directory would otherwise hold up its next owner.
+#[test]
+fn a_sweep_releases_a_directory_it_keeps_while_a_child_is_being_started() {
+    use trellis::daemon::socket_sweep::{STALE_AFTER, Step, sweep_until};
+    let temp = tempfile::Builder::new()
+        .prefix("sweep-1879-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let private = private_socket_dir(temp.path(), unsafe { libc::geteuid() }, 13);
+    dead_socket_dir(&private);
+    let mut child = None;
+    let now = std::time::SystemTime::now() + STALE_AFTER * 2;
+    let report = sweep_until(temp.path(), None, now, &mut |step| {
+        // The sweep holds the directory's lock here. Out of time, it keeps the directory.
+        if step == Step::Unlink {
+            child = Some(ChildBeforeExec::start());
+        }
+        step == Step::Unlink
+    });
+    let released = flock(&std::fs::File::open(&private).unwrap());
+    assert!(child.is_some(), "the sweep never locked the directory");
+    assert!(report.removed.is_empty());
+    assert_eq!(released, 0, "the directory lock outlived the sweep");
 }
 
 /// #1422: a sweep that removes a stale private directory after the owner's
