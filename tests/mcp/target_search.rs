@@ -578,9 +578,9 @@ async fn structure_and_depth_work_beside_search() {
     assert_eq!(again["evidenceBasis"], answer["basis"]);
 }
 
-/// A preview connection lists and accepts exactly Explore and search.
+/// A preview connection lists and accepts exactly Explore, search and show.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn preview_serves_exactly_explore_and_search() {
+async fn preview_serves_exactly_explore_search_and_show() {
     let checkout =
         Checkout::with_files(&[("Cargo.toml", CARGO), ("src/lib.rs", "fn a() {}\n")]).await;
     let mut session = checkout.session(ToolSet::Preview);
@@ -591,8 +591,11 @@ async fn preview_serves_exactly_explore_and_search() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["trellis_explore", "trellis_search"]);
+    assert_eq!(names, ["trellis_explore", "trellis_search", "trellis_show"]);
     for name in trellis::mcp::catalog::NAMES {
+        if name == "trellis_show" {
+            continue;
+        }
         let reply = session.request(
             "tools/call",
             json!({"name":name,"arguments":{"schemaVersion":1}}),

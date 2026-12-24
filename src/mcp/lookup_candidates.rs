@@ -21,10 +21,11 @@ pub(crate) fn schema(kinds: &[&str]) -> Value {
 }
 
 /// What a miss may suggest besides symbols: Explore's file, layer and rule inventories. A classic
-/// tool takes only symbols.
+/// tool takes only symbols, and `trellis_show` symbols and files.
 pub(crate) struct Inventories<'a> {
     pub documents: &'a [DocumentKey],
-    pub configuration: &'a ArchitectureConfiguration,
+    /// The layers' and rules' source, when the caller takes those.
+    pub configuration: Option<&'a ArchitectureConfiguration>,
 }
 
 /// The candidates for a missed `literal`, in order: the one type member a file-qualified
@@ -164,14 +165,16 @@ fn suggestions(
             };
             consider("file", &folded_path, path_bounds, name, path)?;
         }
-        for name in configuration.layer_names() {
-            consider("layer", &leaf, leaf_bounds, name, name)?;
-        }
-        // #1705: a rule name is compared whole, as a layer's is.
-        let rule = literal.to_ascii_lowercase();
-        let rule_bounds = bounds(&rule);
-        for name in BUILT_IN_RULES.into_iter().chain(configuration.rule_names()) {
-            consider("rule", &rule, rule_bounds, name, name)?;
+        if let Some(configuration) = configuration {
+            for name in configuration.layer_names() {
+                consider("layer", &leaf, leaf_bounds, name, name)?;
+            }
+            // #1705: a rule name is compared whole, as a layer's is.
+            let rule = literal.to_ascii_lowercase();
+            let rule_bounds = bounds(&rule);
+            for name in BUILT_IN_RULES.into_iter().chain(configuration.rule_names()) {
+                consider("rule", &rule, rule_bounds, name, name)?;
+            }
         }
     }
     let ranked = best

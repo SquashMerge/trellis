@@ -19,6 +19,7 @@ mod schema_form;
 pub mod search;
 pub mod session;
 pub mod show;
+pub mod show_target;
 pub mod skills;
 pub mod target_search;
 pub mod text_results;
@@ -1540,6 +1541,9 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 ("trellis_outgoing_calls", Some(args)) => readers::outgoing_read(cx, args),
                 ("trellis_incoming_calls", Some(args)) => readers::incoming_read(cx, args),
                 ("trellis_call_graph", Some(args)) => readers::call_graph_read(cx, args),
+                (show::NAME, Some(args)) if workspace.tool_set.shows_targets() => {
+                    show_target::reader(cx, args)
+                }
                 (show::NAME, Some(args)) => readers::show_read(cx, args),
                 ("trellis_read_source", Some(args)) => readers::source_read(cx, args),
                 (explore::NAME, Some(args)) => explore::reader(
@@ -1556,8 +1560,11 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 // An architecture read waits for the owner, leaving its deadline's last
                 // second for the `building` answer. A find, search or call graph `app` filter
                 // reads the head's core too (#851), and answers alike (#1278).
+                // Explore, and a show of an Explore target (#1869), resolve from the published core.
+                let explores = name == explore::NAME
+                    || (name == show::NAME && workspace.tool_set.shows_targets());
                 let architecture_read = architecture::is_tool(&name)
-                    || name == explore::NAME
+                    || explores
                     || name == architecture::PROMPT_NAME
                     || args.is_some_and(|args| args.contains_key("app"));
                 let publish = |sampled: bool| {
@@ -1585,7 +1592,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                         _ => None,
                     },
                     architecture_read,
-                    name == explore::NAME,
+                    explores,
                     name == explore::NAME
                         && args.is_some_and(|args| {
                             args.get("kind").and_then(serde_json::Value::as_str)
@@ -2995,7 +3002,8 @@ impl<W: std::io::Write> Connection<W> {
                 session::Action::Unknown => None,
                 session::Action::Call { name, arguments } => {
                     if name != architecture::PROMPT_NAME
-                        && tools::validate(&name, arguments.as_ref()).is_err()
+                        && tools::validate_in(&name, arguments.as_ref(), self.workspace.tool_set)
+                            .is_err()
                     {
                         // Invalid calls never enter the FIFO. Their immediate
                         // outcome retains the original acceptance deadline.
