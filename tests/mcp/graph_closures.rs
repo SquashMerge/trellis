@@ -529,14 +529,16 @@ fn a_root_closure_that_calls_its_function_counts_each_call_once() {
         let answer = published.answer(&query, GraphDirection::Callees);
         for count in 0..callees.edges.len() {
             let prefix = answer.prefix(count).unwrap();
-            let holds = |graph: &GraphResult, id: &str| {
-                let mut nodes = graph.nodes.iter();
-                nodes.any(|node| node.declaration.syntax_id == id)
+            // The inner closure's calls are the root's, so only `go` can be cut with its call.
+            let go = |graph: &GraphResult| {
+                let mut nodes = graph.nodes.iter().map(|node| &node.declaration);
+                nodes
+                    .find(|node| node.name.as_deref() == Some("go"))
+                    .map(|go| go.syntax_id.clone())
             };
-            let cut = |id: &str| holds(&callees, id) && !holds(&prefix, id);
             let dropped = callees.edges[count..]
                 .iter()
-                .filter(|edge| !cut(&edge.from))
+                .filter(|edge| go(&prefix).is_some() || Some(&edge.from) != go(&callees).as_ref())
                 .count() as u64;
             assert_eq!(prefix.omitted.response_bytes, dropped, "{depth} {count}");
             for edge in &prefix.edges {
