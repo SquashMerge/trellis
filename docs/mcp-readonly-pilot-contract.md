@@ -67,6 +67,8 @@ JSON-RPC error (not a tool result) with `error.data.code:"mcp_restart_required"`
 `error.data.retryable:false`, and an instruction to restart the MCP server. That
 relay stops reconnecting after a mismatch. Tool output schemas are unchanged.
 
+*Amended by [#1875: the restart check covers skills and prompts](amendments/mcp-readonly-pilot-contract/1875-identity-skills-prompts.md): the identity also binds the skills, prompts and events of every tool set.*
+
 For `-32022`, include required JSON-RPC `error.data:{supported:["2026-07-28","2025-11-25"],requested:<requested-version>}` so the client can negotiate; the requested value is the unsupported revision received. `-32021` is reserved for genuinely required missing client capability (none here); `-32020` HeaderMismatch does not apply to stdio. Bad **application** arguments to a known tool instead return the typed error envelope. Oversized wire input is discarded through its line delimiter and receives bounded `-32600`; malformed parsing has `-32700` precedence when no valid request was obtained.
 
 ### Compatibility decision (W7)

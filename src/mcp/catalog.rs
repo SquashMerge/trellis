@@ -534,6 +534,7 @@ fn published() -> &'static [Value] {
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Modern discovery also declares the skills extension and the `resources` capability it
 /// requires (#1437); legacy initialize keeps tools and prompts only.
+// Not in the MCP identity: an incompatible change here bumps the relay protocol revision.
 pub fn discover() -> Value {
     json!({"resultType":"complete","ttlMs":0,"cacheScope":"private",
         "supportedVersions":["2026-07-28","2025-11-25"],
@@ -541,6 +542,7 @@ pub fn discover() -> Value {
             "extensions":{super::skills::EXTENSION:{},super::events::EXTENSION:{}}},
         "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"trellis","version":VERSION}}})
 }
+// Not in the MCP identity: an incompatible change here bumps the relay protocol revision.
 pub fn initialize() -> Value {
     json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{},"prompts":{}},
         "serverInfo":{"name":"trellis","version":VERSION}})
@@ -1052,7 +1054,8 @@ mod tests {
                 advertised(OutputSchemas::Full, tools)
             );
         }
-        let identity = crate::daemon::protocol::identity_of(advertise);
+        let identity =
+            crate::daemon::protocol::identity_of(advertise, crate::daemon::protocol::listed);
         assert_eq!(identity, crate::daemon::protocol::mcp_identity());
         assert_eq!(catalog.builds.load(std::sync::atomic::Ordering::SeqCst), 1);
     }

@@ -193,11 +193,7 @@ impl Session {
             // legacy connection keeps answering its methods as unknown. No list pages:
             // a cursor was never issued, so any cursor is invalid.
             "skills/list" if modern && only_meta => {
-                Action::Skills(if self.tool_set.explore_text() {
-                    Method::ListEmpty
-                } else {
-                    Method::List
-                })
+                Action::Skills(super::skills::list_for(self.tool_set))
             }
             "resources/list" if modern && only_meta => Action::Skills(Method::ListResources),
             "resources/templates/list" if modern && only_meta => {
