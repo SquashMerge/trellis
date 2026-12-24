@@ -143,6 +143,40 @@ pub(super) struct DocumentRows {
     pub(super) work: Work,
 }
 
+/// #1872: the declaration that each closure's calls count for, and that declaration's closures.
+#[derive(Default)]
+struct ClosureCalls<'a> {
+    holders: BTreeMap<&'a str, &'a Declaration>,
+    inner: BTreeMap<&'a str, BTreeSet<&'a str>>,
+}
+
+impl<'a> ClosureCalls<'a> {
+    fn of(doc: &'a crate::references::DocumentInput) -> Result<Self> {
+        let closures = Closures::new(&doc.declarations, &mut || {
+            Ok(Some(doc.file.text.as_bytes().into()))
+        })?;
+        let counted_for: BTreeMap<_, _> = closures.counted_for().collect();
+        let mut calls = Self::default();
+        if counted_for.is_empty() {
+            return Ok(calls);
+        }
+        let declarations: BTreeMap<_, _> = doc
+            .declarations
+            .iter()
+            .map(|d| (d.syntax_id.as_str(), d))
+            .collect();
+        for d in &doc.declarations {
+            let id = d.syntax_id.as_str();
+            if let Some(holder) = counted_for.get(id).and_then(|id| declarations.get(id)) {
+                calls.holders.insert(id, holder);
+                let held = calls.inner.entry(holder.syntax_id.as_str());
+                held.or_default().insert(id);
+            }
+        }
+        Ok(calls)
+    }
+}
+
 pub(super) fn evaluate_document(
     config: &Config,
     targets: &Targets<'_>,
@@ -164,11 +198,7 @@ pub(super) fn evaluate_document(
         BTreeMap::new()
     };
     let mut anchors = BTreeMap::new();
-    let mut closures = Closures::default();
     if !config.rules.is_empty() {
-        closures = Closures::new(&doc.declarations, &mut || {
-            Ok(Some(doc.file.text.clone().into_bytes()))
-        })?;
         for anchor in &doc.semantic.anchors {
             ensure!(work.charge(1), "bounded_work: rule constraint budget");
             if let Some(call) = &anchor.call_id {
@@ -176,23 +206,10 @@ pub(super) fn evaluate_document(
             }
         }
     }
-    // #1872: the declaration each closure's calls count for, and that declaration's closures.
-    let counted_for: BTreeMap<_, _> = closures.counted_for().collect();
-    let mut inner = BTreeMap::<&str, BTreeSet<&str>>::new();
-    for (closure, owner) in &counted_for {
-        inner.entry(owner).or_default().insert(closure);
-    }
-    let holders: BTreeMap<_, _> = doc
-        .declarations
-        .iter()
-        .filter(|d| inner.contains_key(d.syntax_id.as_str()))
-        .map(|d| (d.syntax_id.as_str(), d))
-        .collect();
+    // Read at the first declaration a rule selects, like the callers.
+    let mut closures = None;
     for d in &doc.declarations {
         check()?;
-        let holder = counted_for
-            .get(d.syntax_id.as_str())
-            .and_then(|holder| holders.get(holder));
         for rule in &config.rules {
             ensure!(
                 work.charge(1 + config.roles[&rule.role].paths.len()),
@@ -203,8 +220,12 @@ pub(super) fn evaluate_document(
             if selected == Some(false) {
                 continue;
             }
+            let closures = match &mut closures {
+                Some(closures) => closures,
+                None => closures.insert(ClosureCalls::of(doc)?),
+            };
             // The role selects the declaration these calls count for: one instance has them.
-            if let Some(holder) = holder
+            if let Some(holder) = closures.holders.get(d.syntax_id.as_str())
                 && selection(
                     &config.roles[&rule.role],
                     holder,
@@ -236,7 +257,7 @@ pub(super) fn evaluate_document(
                     targets,
                     &anchors,
                     doc,
-                    (d, inner.get(d.syntax_id.as_str())),
+                    (d, closures.inner.get(d.syntax_id.as_str())),
                     c,
                     &mut work,
                     check,

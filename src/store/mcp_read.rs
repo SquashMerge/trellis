@@ -1704,7 +1704,7 @@ impl EvidenceResponse {
         declarations: &[Declaration],
     ) -> Result<Arc<crate::closures::Closures>> {
         let closures = Arc::new(crate::closures::Closures::new(declarations, &mut || {
-            native_source_bytes(&self.db, scope).map(Some)
+            native_source_bytes(&self.db, scope).map(|bytes| Some(bytes.into()))
         })?);
         self.closures
             .borrow_mut()
