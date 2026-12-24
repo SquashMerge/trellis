@@ -76,16 +76,33 @@ async fn reference_completeness_scopes_outbound_answers() {
     let checkout = Checkout::with_files(&files()).await;
     let mut all = checkout.session(ToolSet::All);
 
-    let empty = references(&mut all, json!({"paths":["nowhere/**"]}));
-    let completeness = &empty["data"]["completeness"];
-    assert_eq!(completeness["status"], "complete", "{empty}");
-    assert_eq!(completeness["boundSites"], 0);
-    assert_eq!(completeness["unprovenSites"], 0);
-    assert_eq!(completeness["gapDocuments"], 0);
-    assert_eq!(completeness["limits"], json!(["structuralConventions"]));
-    assert_eq!(empty["partial"], false);
-    assert!(!codes(&empty).contains(&"coverageIncomplete"));
-    assert_eq!(empty["data"]["semanticComplete"], false);
+    // #1856: filters that select no file prove nothing: a glob or directory that isn't there,
+    // a file given as `prefix`, and `paths` outside `prefix`.
+    for filters in [
+        json!({"paths":["nowhere/**"]}),
+        json!({"prefix":"no_such_directory"}),
+        json!({"prefix":"src/clean.rs"}),
+        json!({"paths":["src/clean.rs"],"prefix":"web"}),
+        json!({"prefix":"no_such_directory","groupBy":"directory"}),
+    ] {
+        let empty = references(&mut all, filters);
+        let completeness = &empty["data"]["completeness"];
+        assert_eq!(completeness["status"], "partial", "{empty}");
+        assert_eq!(completeness["boundSites"], 0);
+        assert_eq!(completeness["unprovenSites"], 0);
+        assert_eq!(completeness["gapDocuments"], 0);
+        assert_eq!(completeness["limits"], json!(["structuralConventions"]));
+        assert!(
+            completeness["note"]
+                .as_str()
+                .unwrap()
+                .starts_with("No indexed file matches"),
+            "{empty}"
+        );
+        assert_eq!(empty["partial"], true);
+        assert_eq!(codes(&empty), ["noFileSelected", "syntaxOnly"]);
+        assert_eq!(empty["data"]["semanticComplete"], false);
+    }
 
     let clean = references(&mut all, json!({"paths":["src/clean.rs"]}));
     assert_eq!(

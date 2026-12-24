@@ -277,6 +277,10 @@ fn reference_completeness_schema(output: &mut Value) {
     for row in ["Module", "ExternalPackage", "Edge", "UnresolvedReference"] {
         output["$defs"][row]["properties"]["list"] = list.clone();
     }
+    output["$defs"]["Warning"]["properties"]["code"]["enum"]
+        .as_array_mut()
+        .expect("warning codes")
+        .push(json!("noFileSelected"));
     let data = &mut output["oneOf"][0]["properties"]["data"];
     data["properties"]["groups"]["items"]["properties"]["list"] = list;
     data["properties"]["completeness"] = json!({"$ref":"#/$defs/ReferenceCompleteness",
@@ -325,6 +329,11 @@ pub fn envelope_with(id: &Value, payload: Value, semantic: bool) -> Value {
     let partial = completeness.is_none_or(|completeness| completeness["status"] != "complete");
     if let Some(warning) = completeness.and_then(reference_gap_warning) {
         warnings.push(warning);
+    }
+    // #1856: no file was selected, so there was nothing to search.
+    if completeness.is_some_and(|c| c["note"] == crate::references::completeness::NO_FILE) {
+        warnings.push(json!({"code":"noFileSelected",
+            "message":crate::references::completeness::NO_FILE,"provenanceId":null}));
     }
     if !semantic {
         warnings.push(json!({"code":"syntaxOnly","message":"Structural syntax evidence is not semantic dependency resolution","provenanceId":null}));

@@ -125,6 +125,7 @@ completeness:{status:"complete"|"partial", truncated:false, boundSites:UInt,
 ```
 
 - **`status`** is `complete` exactly when `unprovenSites` and `gapDocuments` are 0.
+  *Amended by [#1856: an answer that selected no file isn't `complete`](1856-references-no-file.md).*
 - **`truncated`** is always false. The summary describes the whole selected relation before
   paging. Per-edge site sampling (`limit`, `omittedSites`) is not truncation, and the
   ordinary `page.nextOffset` and Explore section offsets say which rows remain. Every page of
@@ -145,6 +146,7 @@ completeness:{status:"complete"|"partial", truncated:false, boundSites:UInt,
   "partial"`, instead of always `true`. `coverageIncomplete` is present exactly when
   `gapDocuments > 0`, with null provenance, before `syntaxOnly`; its message gives the count
   and the first gap's `path:line` and cause. `syntaxOnly` is unchanged.
+  *Amended by [#1856: `noFileSelected` when no file was selected](1856-references-no-file.md).*
 - **Explore's `references` section:** its labels combine the `out` and `in` labels under the
   section rules (#1584 merge: `partial` is either's, warnings joined by code), instead of
   taking only `out`'s.

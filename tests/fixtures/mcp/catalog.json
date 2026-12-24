@@ -740,7 +740,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 79
+                  "const": 84
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -16241,7 +16241,8 @@
                       "staleEvidence",
                       "staleTarget",
                       "bindingAmbiguous",
-                      "syntaxOnly"
+                      "syntaxOnly",
+                      "noFileSelected"
                     ]
                   },
                   "message": {

@@ -128,6 +128,9 @@ pub(crate) struct Scope {
     pub limits: Vec<&'static str>,
 }
 
+/// #1856: the note and warning of a `trellis_references` answer whose filters select no file.
+pub(crate) const NO_FILE: &str = "No indexed file matches `paths`, `prefix` and `app` together; `prefix` is a directory of source files.";
+
 /// Every limit code, closed.
 pub(crate) const LIMIT_CODES: [&str; 5] = [
     "structuralConventions",
