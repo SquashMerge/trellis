@@ -18,6 +18,15 @@ fn is_function(kind: &str) -> bool {
     matches!(kind, "function" | "method" | "constructor")
 }
 
+/// How many declarations are around `declaration`: `ancestors` leaves out the file's module.
+fn depth(declaration: &Declaration) -> usize {
+    if declaration.kind == "module" && declaration.ancestors.is_empty() {
+        0
+    } else {
+        declaration.ancestors.len() + 1
+    }
+}
+
 /// Whether `holder` may be the file- or class-level variable or field that `closure` is the
 /// whole value of, in a language that calls the closure by that name (`const load = () => …`).
 /// The two end together only when nothing wraps the closure; [`is_whole_value`] checks what
@@ -27,9 +36,10 @@ fn is_function(kind: &str) -> bool {
 /// local to its `static` block; a Python variable in a variable is `b` of `a = b = …`.
 fn may_name_value(holder: &Declaration, closure: &Declaration) -> bool {
     let within: &[&str] = match (holder.document.language.as_str(), holder.kind.as_str()) {
-        ("javascript" | "typescript", "variable") => &["module", "namespace"],
-        ("javascript" | "typescript", "field") => &["module", "namespace", "type"],
-        ("python", "variable") => &["module", "type"],
+        ("javascript" | "typescript", "variable") => &["namespace"],
+        // A class can be a name's or another field's value.
+        ("javascript" | "typescript", "field") => &["namespace", "type", "variable", "field"],
+        ("python", "variable") => &["type"],
         _ => return false,
     };
     holder.range.end == closure.range.end
@@ -88,13 +98,7 @@ impl Closures {
         if !ordered.iter().any(|declaration| is_closure(declaration)) {
             return Ok(Self::default());
         }
-        ordered.sort_by_key(|d| {
-            (
-                d.range.start,
-                std::cmp::Reverse(d.range.end),
-                d.ancestors.len(),
-            )
-        });
+        ordered.sort_by_key(|d| (d.range.start, std::cmp::Reverse(d.range.end), depth(d)));
         // The declarations around the current one, outermost first.
         let mut around: Vec<&Declaration> = Vec::new();
         let mut closures = BTreeMap::new();
@@ -115,8 +119,7 @@ impl Closures {
         };
         for declaration in ordered {
             while around.last().is_some_and(|last| {
-                last.range.end < declaration.range.end
-                    || last.ancestors.len() >= declaration.ancestors.len()
+                last.range.end < declaration.range.end || depth(last) >= depth(declaration)
             }) {
                 around.pop();
             }
