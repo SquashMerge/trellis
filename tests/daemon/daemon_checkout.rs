@@ -4065,6 +4065,7 @@ async fn waiting_client_gets_root_changed_for_lost_root_then_gc_lookup_is_not_fo
 
 /// #1888: a request committed, but not yet published as pending, when its root is lost does
 /// not keep the closed checkout from being released: its late publication changes nothing.
+/// The late publication here is the queue wake's; `enqueue_index`'s own takes the same guard.
 #[cfg(feature = "test-support")]
 #[tokio::test]
 async fn a_request_published_after_root_loss_does_not_hold_the_checkout() {
