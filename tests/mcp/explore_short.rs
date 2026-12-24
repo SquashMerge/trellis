@@ -821,7 +821,8 @@ async fn explore_short_says_that_closure_calls_are_left_out() {
     let mut session = checkout.session(ToolSet::Explore);
     for (offset, limit, unproven, left_out, uncounted) in [
         (0, 20, 2, true, false),
-        (0, 1, 1, false, false),
+        // A first page counts the whole list.
+        (0, 1, 2, false, false),
         (1, 20, 1, true, true),
     ] {
         let answer = compare(

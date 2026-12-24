@@ -740,7 +740,7 @@
                   "type": "object"
                 },
                 "toolVersion": {
-                  "const": 84
+                  "const": 85
                 },
                 "watcherDegraded": {
                   "type": "boolean"
@@ -5953,8 +5953,10 @@
                               null
                             ]
                           },
-                          "inMacro": {
                           "inClosure": {
+                            "const": true
+                          },
+                          "inMacro": {
                             "const": true
                           },
                           "lines": {
@@ -6125,8 +6127,10 @@
                               "unavailable"
                             ]
                           },
-                          "inMacro": {
                           "inClosure": {
+                            "const": true
+                          },
+                          "inMacro": {
                             "const": true
                           },
                           "language": {
@@ -6232,6 +6236,9 @@
                           },
                           "freshness": {
                             "$ref": "#/$defs/Freshness"
+                          },
+                          "inClosure": {
+                            "const": true
                           },
                           "inMacro": {
                             "const": true
@@ -6376,6 +6383,9 @@
                           },
                           "freshness": {
                             "$ref": "#/$defs/Freshness"
+                          },
+                          "inClosure": {
+                            "const": true
                           },
                           "inMacro": {
                             "const": true
@@ -8955,6 +8965,9 @@
                               null
                             ]
                           },
+                          "inClosure": {
+                            "const": true
+                          },
                           "inMacro": {
                             "const": true
                           },
@@ -9096,6 +9109,9 @@
                               "stale",
                               "unavailable"
                             ]
+                          },
+                          "inClosure": {
+                            "const": true
                           },
                           "inMacro": {
                             "const": true
@@ -9249,6 +9265,9 @@
                           },
                           "freshness": {
                             "$ref": "#/$defs/Freshness"
+                          },
+                          "inClosure": {
+                            "const": true
                           },
                           "inMacro": {
                             "const": true
@@ -9405,6 +9424,9 @@
                           },
                           "freshness": {
                             "$ref": "#/$defs/Freshness"
+                          },
+                          "inClosure": {
+                            "const": true
                           },
                           "inMacro": {
                             "const": true
@@ -12158,6 +12180,9 @@
                           },
                           "freshness": {
                             "$ref": "#/$defs/Freshness"
+                          },
+                          "inClosure": {
+                            "const": true
                           },
                           "inMacro": {
                             "const": true
