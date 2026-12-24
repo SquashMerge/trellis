@@ -13,7 +13,7 @@ const QUIET: [(&str, &str); 3] = [
 ];
 
 /// A compact answer's warning codes, in the order it lists them.
-pub(super) const CODES: [&str; 20] = [
+pub(super) const CODES: [&str; 22] = [
     "coverageIncomplete",
     "unprovenSites",
     "unprovenMentions",
@@ -22,6 +22,8 @@ pub(super) const CODES: [&str; 20] = [
     "macroText",
     "unverifiedInclude",
     "earlierSitesUncounted",
+    "closureCallsLeftOut",
+    "closureTarget",
     "observedOnly",
     "unjudgedReferences",
     "unjudgedEndpointCalls",
@@ -46,10 +48,10 @@ const COVERAGE: [&str; 5] = [
 ];
 
 /// Shorten a projected compact section, its rows already marked. Its labels keep every field
-/// until [`finish`], since a byte cut still changes them. `uncounted` is whether a call list's
-/// last page leaves the sites of earlier pages out of its counts (#1700).
-pub(super) fn section(section: &mut Value, uncounted: bool) {
-    let codes = codes(section, uncounted);
+/// until [`finish`], since a byte cut still changes them. `unlisted` has the
+/// codes of what a call list leaves out that only its section knows.
+pub(super) fn section(section: &mut Value, unlisted: &[(&'static str, Option<u64>)]) {
+    let codes = codes(section, unlisted);
     let Value::Array(mut rows) = section["rows"].take() else {
         return;
     };
@@ -145,7 +147,7 @@ fn report_only(labels: &mut Map<String, Value>, flags: &[&str]) {
 
 /// Every reason the section reports, as `{code}` or `{code,count}`. A partial section that
 /// its cursor does not explain always has one.
-fn codes(section: &Value, uncounted: bool) -> Value {
+fn codes(section: &Value, unlisted: &[(&'static str, Option<u64>)]) -> Value {
     let (meta, labels) = (&section["meta"], &section["meta"]["labels"]);
     let mut found: Vec<(&str, Option<u64>)> = Vec::new();
     let mut add = |code: &'static str, count: Option<u64>| {
@@ -202,8 +204,8 @@ fn codes(section: &Value, uncounted: bool) -> Value {
             add("unmeasuredSource", Some(documents));
         }
     }
-    if uncounted && native.iter().any(|direction| direction.is_object()) {
-        add("earlierSitesUncounted", None);
+    for (code, count) in unlisted {
+        add(code, *count);
     }
     let check = &meta["rules"]["check"];
     let files = number(&check["partialFileCount"]) + number(&meta["metrics"]["partialFileCount"]);
@@ -879,7 +881,7 @@ mod tests {
             .map(|(tag, row)| json!({"type":tag,"row":row}))
             .collect();
         let mut section = json!({"rows":rows,"meta":{"labels":{"warnings":[],"partial":false}}});
-        super::section(&mut section, false);
+        super::section(&mut section, &[]);
         section
     }
 

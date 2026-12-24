@@ -114,6 +114,10 @@ fn producer_call(row: &mut Value, call: &McpProducerReference) -> Result<(), &'s
         row["callerLookupKey"] = json!(caller.lookup_key);
         row["callerRole"] = json!(caller.role);
     }
+    // #1852: the call runs in a closure; a caller's key is its nearest named function's.
+    if site.in_closure {
+        row["inClosure"] = json!(true);
+    }
     // #1852: the call is written in a macro call, as a native row in one is.
     let expansion = &row["expansion"];
     if expansion["origin"] == "source" && expansion["trigger"]["kind"] == "macroInvocation" {
@@ -131,7 +135,7 @@ pub(super) fn compact_producer_call(row: &Value) -> Value {
         "language":document["language"],"line":row["lines"]["start"],
         "calleeText":row["calleeText"],"evidenceTier":row["evidenceTier"],"use":row["use"],
         "freshness":row["freshness"]});
-    for field in ["calleeTextTruncated", "origin", "inMacro"] {
+    for field in ["calleeTextTruncated", "origin", "inMacro", "inClosure"] {
         if let Some(value) = row.get(field) {
             slim[field] = value.clone();
         }
@@ -3029,6 +3033,10 @@ fn project_incoming(
                 "bindingMatch":tag.as_str()});
         if item.source.in_macro {
             row["inMacro"] = json!(true);
+        }
+        // #1852: the caller is a closure; a compact row's key is its nearest named function's.
+        if crate::closures::is_closure(&item.caller) {
+            row["inClosure"] = json!(true);
         }
         callers.push(row);
     }

@@ -901,6 +901,24 @@ fn warnings(short: &Value, whole: &Value, found: &mut Vec<String>) {
     {
         found.push(format!("{includes} unverified includes, not {given:?}"));
     }
+    let notes = native.map(|direction| {
+        let note = direction["completeness"]["note"].as_str();
+        note.unwrap_or_default().to_lowercase()
+    });
+    let left_out: u64 = notes
+        .iter()
+        .filter_map(|note| note.split_once(" in closures that no named function links"))
+        .map(|(before, _)| before.rsplit(' ').nth(1).unwrap().parse::<u64>().unwrap())
+        .sum();
+    if given.get("closureCallsLeftOut").map_or(0, number) != left_out {
+        found.push(format!("{left_out} closure calls left out, not {given:?}"));
+    }
+    let closure = notes
+        .iter()
+        .any(|note| note.contains("a closure has no name to call"));
+    if given.contains_key("closureTarget") != closure {
+        found.push(format!("a closure is the target: {closure}, not {given:?}"));
+    }
     let uncounted = native.iter().any(|direction| {
         direction["completeness"]["note"]
             .as_str()

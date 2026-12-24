@@ -922,7 +922,11 @@ pub(super) fn attempt(
                         .iter()
                         .skip(offset)
                         .take(effective_limit);
-                    response.mcp_stable_lookup_keys(window.map(|call| &call.caller), pin)?
+                    let callers: Vec<_> = window.map(|call| &call.caller).collect();
+                    let mut keys = response.mcp_stable_lookup_keys(callers.iter().copied(), pin)?;
+                    // #1852: a closure takes the key of its nearest named function.
+                    keys.extend(response.mcp_closure_lookup_keys(callers, pin)?);
+                    keys
                 } else {
                     BTreeMap::new()
                 };

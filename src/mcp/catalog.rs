@@ -243,11 +243,12 @@ fn macro_fields(defs: &mut Value, native: &str) {
     }
 }
 
-/// #1855: a graph links a closure to its nearest named function, and an outgoing call says when
-/// it runs in a closure.
+/// #1855, #1852: a graph links a closure to its nearest named function, and a call of either
+/// list says when it runs in a closure.
 fn closure_fields(defs: &mut Value, native: &str) {
     let rows: &[&str] = match native {
         "calls" => &["CallItem", "CompactCallItem"],
+        "callers" => &["IncomingCaller", "CompactIncomingCaller"],
         "result" => &["Declaration", "CompactDeclaration"],
         _ => return,
     };
@@ -403,7 +404,7 @@ pub(super) fn producer_call_schema(graph: bool) -> Value {
         "ownerSyntaxId":nullable("SyntaxId"),"callerLookupKey":{"type":["string","null"]},
         "callerRole":{"type":["string","null"]},
         "targetDocument":{"$ref":"#/$defs/DocumentKey"},"targetSyntaxId":{"$ref":"#/$defs/SyntaxId"},
-        "expansion":expansion_schema(),"inMacro":{"const":true},
+        "expansion":expansion_schema(),"inMacro":{"const":true},"inClosure":{"const":true},
         "freshness":{"$ref":"#/$defs/Freshness"},"provenanceId":{"$ref":"#/$defs/Text"},"origin":reference_origin_schema(),
         "projection":nullable("SemanticProjection")
     },"required":["evidenceTier","use","document","revisionId","range","lines","calleeText",
@@ -425,7 +426,7 @@ fn compact_producer_call_schema(incoming: bool) -> Value {
         "calleeText":{"type":["string","null"]},"calleeTextTruncated":{"const":true},
         "expansion":{"type":"object","additionalProperties":false,"properties":{
             "origin":{"enum":EXPANSION_ORIGINS},"trigger":{"enum":EXPANSION_TRIGGERS}},
-            "required":["origin","trigger"]},"inMacro":{"const":true},
+            "required":["origin","trigger"]},"inMacro":{"const":true},"inClosure":{"const":true},
         "freshness":{"$ref":"#/$defs/Freshness"},"origin":reference_origin_schema()
     },"required":["evidenceTier","use","path","sourceSetId","language","line","calleeText",
         "expansion","freshness"]});
