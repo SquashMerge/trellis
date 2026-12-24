@@ -652,6 +652,8 @@ async fn explore_sections_that_paths_leave_empty_say_so() {
             ("src/main.rs::health", "symbol", "declaration"),
             ("src/main.rs", "file", "declaration"),
             ("src", "directory", "declaration"),
+            ("server", "layer", "declaration"),
+            ("srv", "app", "declaration"),
             ("src/main.rs::health", "symbol", "rules"),
         ] {
             for (paths, empty) in [
@@ -699,7 +701,8 @@ async fn explore_sections_that_paths_leave_empty_say_so() {
     }
 }
 
-/// #1863: over an index without files, Explore's relations say what `trellis_references` says.
+/// #1863: over an index without files, no Explore relation is complete. Without `paths`, the
+/// workspace's says what `trellis_references` says.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_relations_over_an_empty_index_are_not_complete() {
     let empty = Checkout::with_files(&[
@@ -710,31 +713,43 @@ async fn explore_relations_over_an_empty_index_are_not_complete() {
         ),
     ])
     .await;
+    let classic = references(
+        &mut empty.session(ToolSet::All),
+        json!({"groupBy":"package"}),
+    );
     let mut session = empty.session(ToolSet::Explore);
     for (target, kind, aspect, views) in [
         (".", "workspace", "structure", &["out"][..]),
         ("core", "layer", "structure", &["out"][..]),
         ("core", "layer", "references", &["out", "in"][..]),
+        ("core", "layer", "rules", &["users"][..]),
     ] {
-        for paths in [json!([]), json!(["src/**"])] {
+        for (paths, detail) in [
+            (json!([]), "compact"),
+            (json!(["src/**"]), "compact"),
+            (json!([]), "full"),
+            (json!(["src/**"]), "full"),
+        ] {
             let answer = session.explore(json!({"schemaVersion":1,"target":target,"kind":kind,
-                "aspects":[aspect],"paths":paths}));
+                "aspects":[aspect],"detail":detail,"paths":paths}));
             success(&answer);
             for view in views {
                 let completeness =
                     &section(&answer, aspect)["meta"]["references"][view]["completeness"];
                 assert_eq!(completeness["status"], "partial", "{answer}");
                 assert_eq!(completeness["note"], "The index has no files.", "{answer}");
+                if kind == "workspace" && paths == json!([]) && detail == "full" {
+                    assert_eq!(completeness, &classic["data"]["completeness"], "{answer}");
+                }
             }
-            let warnings = answer["warnings"].as_array().unwrap();
-            assert_eq!(
-                warnings
-                    .iter()
-                    .filter(|warning| warning["code"] == "noFileSelected")
-                    .count(),
-                1,
-                "{answer}"
-            );
+            let none: Vec<_> = answer["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|warning| warning["code"] == "noFileSelected")
+                .map(|warning| warning["message"].as_str().unwrap())
+                .collect();
+            assert_eq!(none, ["The index has no files."], "{answer}");
             assert_eq!(answer["partial"], true, "{answer}");
         }
     }

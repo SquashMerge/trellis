@@ -26,9 +26,10 @@ gives an empty `rules` section with total 0, without a warning.
 
 When the index has no files, every completeness in `meta.references` (`out`, `in` and `users`)
 is `partial`, with or without `paths`, and its `note` is "The index has no files.", as
-`trellis_references` says. The section's labels are `partial`, with a `noFileSelected` warning
-of the same text. This covers `structure`, so its workspace answer still equals
-`trellis_references` with `groupBy:"package"`.
+`trellis_references` says without filters. With `paths`, `trellis_references` names the filter
+instead. The section's labels are `partial`, with a `noFileSelected` warning of the same text.
+This covers `structure`, so without `paths` its workspace answer equals `trellis_references`
+with `groupBy:"package"`.
 
 This replaces #1856's sentence "Without `paths`, and for a target that has no files, an empty
 relation is truly empty and stays `complete`" with: "In an index that has files, an empty
