@@ -13,7 +13,7 @@ const QUIET: [(&str, &str); 3] = [
 ];
 
 /// A compact answer's warning codes, in the order it lists them.
-pub(super) const CODES: [&str; 19] = [
+pub(super) const CODES: [&str; 20] = [
     "coverageIncomplete",
     "unprovenSites",
     "unprovenMentions",
@@ -32,6 +32,7 @@ pub(super) const CODES: [&str; 19] = [
     "staleEvidence",
     "staleTarget",
     "bindingAmbiguous",
+    "noFileSelected",
     "syntaxOnly",
 ];
 /// The codes that say which source or site could be missing, more exactly than

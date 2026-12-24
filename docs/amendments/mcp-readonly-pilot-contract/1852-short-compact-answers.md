@@ -62,6 +62,7 @@ envelope only.
 | `unreadRulesFiles` | rules: nested rules files not read, as the file above absorbs their workspace | files |
 | `staleEvidence` | a row, or a document the section read, rests on evidence that isn't current | none |
 | `staleTarget`, `bindingAmbiguous`, `syntaxOnly` | as before | none |
+| `noFileSelected` | `paths` left a relation no file to search (#1856) | none |
 | `coverageIncomplete` | partial for a reason no other code gives | none |
 
 - **Every partial section has a code**, or is truncated, which `truncated`,
@@ -72,6 +73,7 @@ envelope only.
   file that isn't indexed, and with an endpoint's `declaration` and a partial structure section.
   So it is no news by itself. What the answer counts as not read or not judged has its own code
   beside it.
+- The relation `noFileSelected` concerns has `noFileSelected` in its `limits`.
 - Counts of the same code add up across an envelope's sections. A document that several
   sections count is counted once for each.
 

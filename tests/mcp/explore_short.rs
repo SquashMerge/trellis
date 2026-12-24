@@ -371,6 +371,28 @@ async fn explore_short_every_partial_answer_says_why() {
         }
     }
     assert!(missing.is_empty(), "{}", missing.join("\n"));
+
+    // `paths` that leave a relation no file to search (#1856).
+    for (kind, target, aspect) in [
+        ("symbol", "src/lib.rs::hides", "callers"),
+        ("symbol", "src/lib.rs::hides", "callees"),
+        ("file", "src/lib.rs", "references"),
+        ("workspace", ".", "structure"),
+    ] {
+        let answer = compare(
+            &mut session,
+            json!({"kind":kind,"target":target,"aspects":[aspect],"paths":["nowhere/**"]}),
+            &mut BTreeSet::new(),
+        );
+        assert_eq!(answer["partial"], true, "{aspect}: {answer}");
+        assert!(codes(&answer).contains(&"noFileSelected"), "{answer}");
+        assert!(
+            section(&answer, aspect)["meta"]
+                .to_string()
+                .contains("noFileSelected"),
+            "{answer}"
+        );
+    }
 }
 
 /// What the checker could not judge has a code and its count, beside verdicts that are all

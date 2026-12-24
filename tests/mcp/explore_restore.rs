@@ -675,6 +675,7 @@ fn summary(direction: &Value) -> Value {
             .map(|entry| entry["count"].as_u64().unwrap())
             .sum()
     };
+    no_file(&mut summary);
     // The causes and the unverified includes are counted warnings; see [`warnings`].
     remove(
         &mut summary,
@@ -710,6 +711,7 @@ fn summary(direction: &Value) -> Value {
 /// A relation's header in `meta.references`.
 fn reference_header(detail: &Value, limits: &Value) -> Value {
     let mut header = detail["completeness"].clone();
+    no_file(&mut header);
     remove(&mut header, &["gapCauses", "gaps", "note", "truncated"]);
     // Its own limits, and a code for each limitation's text.
     let codes = limits.as_array().unwrap();
@@ -731,6 +733,16 @@ fn reference_header(detail: &Value, limits: &Value) -> Value {
     }
     counted(&mut header);
     header
+}
+
+/// A relation that had no file to search says so in its note, and here in its limits (#1856).
+fn no_file(summary: &mut Value) {
+    let note = summary["note"].as_str().unwrap_or_default();
+    if note.starts_with("No indexed file") {
+        let mut limits = summary["limits"].as_array().cloned().unwrap_or_default();
+        limits.push(json!("noFileSelected"));
+        summary["limits"] = Value::Array(limits);
+    }
 }
 
 /// The partial files by their number, and only the states that some document is in.
