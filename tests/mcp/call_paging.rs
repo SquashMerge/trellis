@@ -292,7 +292,7 @@ async fn call_paging_outgoing_pages_and_offsets_past_the_end() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn call_paging_compact_rows_are_slim_and_full_rows_unchanged() {
     let checkout = checkout().await;
-    let mut session = checkout.session(ToolSet::All);
+    let mut session = checkout.paused_session(ToolSet::All).await;
     let args = json!({"schemaVersion":1,"lookupKey":CALLEE,"limit":50,"compact":true});
     let compact = ask(&mut session, "trellis_incoming_calls", args.clone());
     let rows = compact["data"]["callers"].as_array().unwrap();
@@ -343,7 +343,8 @@ async fn call_paging_compact_rows_are_slim_and_full_rows_unchanged() {
     }
     // The same rows as an Explore callers section's.
     let explore = checkout
-        .session(ToolSet::Explore)
+        .paused_session(ToolSet::Explore)
+        .await
         .explore(json!({"schemaVersion":1,"kind":"symbol","target":CALLEE,
             "aspects":["callers"],"limit":50}));
     let section = explore["data"]["sections"]
