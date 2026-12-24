@@ -14,6 +14,52 @@ pub(crate) fn is_closure(declaration: &Declaration) -> bool {
     declaration.kind == "anonymousFunction"
 }
 
+/// #1886: whether a closure is an unnamed `function` expression. An arrow function has no such
+/// keyword. What names, lists or finds the code in one looks past it, to what is around it.
+pub(crate) fn is_unnamed_function(declaration: &Declaration) -> bool {
+    is_closure(declaration)
+        && declaration
+            .header
+            .modifiers
+            .iter()
+            .any(|modifier| modifier == "function")
+}
+
+/// Whether a declaration of this kind owns the calls written in it (#801).
+pub(crate) fn is_executable(kind: &str) -> bool {
+    is_container(kind) || is_function(kind) || kind == "anonymousFunction"
+}
+
+/// The nearest declaration around each unnamed `function` expression of a document that isn't
+/// one itself and whose kind `counts`.
+pub(crate) fn around_unnamed_functions(
+    declarations: &[Declaration],
+    counts: fn(&str) -> bool,
+) -> BTreeMap<&str, &Declaration> {
+    let mut found = BTreeMap::new();
+    if !declarations.iter().any(is_unnamed_function) {
+        return found;
+    }
+    let mut ordered: Vec<&Declaration> = declarations.iter().collect();
+    ordered.sort_by_key(|d| (d.range.start, std::cmp::Reverse(d.range.end), depth(d)));
+    let mut around: Vec<&Declaration> = Vec::new();
+    for declaration in ordered {
+        while around.last().is_some_and(|last| {
+            last.range.end < declaration.range.end || depth(last) >= depth(declaration)
+        }) {
+            around.pop();
+        }
+        if !is_unnamed_function(declaration) {
+            if counts(&declaration.kind) {
+                around.push(declaration);
+            }
+        } else if let Some(&holder) = around.last() {
+            found.insert(declaration.syntax_id.as_str(), holder);
+        }
+    }
+    found
+}
+
 /// The #801 executable containers that are neither a function nor a closure.
 fn is_container(kind: &str) -> bool {
     matches!(kind, "module" | "namespace" | "type" | "implementation")

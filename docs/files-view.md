@@ -49,6 +49,9 @@ So does an asked `impl` block with no syntax at its measured range, with its own
 The outline lists types and callables; a container's members show when it is expanded: its
 fields and, for a Rust enum, its variants (`nativeKind:"variant"`, owner ruling 2026-11-19,
 #1234), with a struct-like variant's own fields under that variant.
+
+*Amended by [#1886: an unnamed function expression is an anonymous function](amendments/contract-v1/1886-unnamed-function-expressions.md#what-stays-as-it-was): the outline lists what is in an unnamed JavaScript or TypeScript `function` expression where the expression is.*
+
 Source range and parent identity remain those of the original symbol. Nullable captured metadata, including `header.resultType`, stays nullable. Do not invent
 a return type, name or finer declaration kind from source regexes or optional SCIP labels. The
 default and maximum page size are 200. Order is source order, then original symbol ID; paging

@@ -167,6 +167,51 @@ fn two_apps() -> Published {
     ])
 }
 
+/// #1886: the caller of a request in an unnamed `function` is what is around that `function`, as
+/// before the `function` was a declaration.
+#[test]
+fn a_request_in_an_unnamed_function_has_the_caller_around_it() {
+    let client = "async function load(items) {
+  items.forEach(async function () { await fetch('/health'); });
+}
+(function () {
+  function init() { fetch('/health'); }
+})();
+function silent(items) {
+  items.forEach(() => { fetch('/health'); });
+}
+";
+    let published = publish(&[
+        (".trellis/rules.toml", RULES),
+        ("Cargo.toml", "[package]\nname = \"srv\"\n"),
+        ("src/main.rs", SERVER),
+        ("web/package.json", "{\"name\":\"web-app\"}\n"),
+        ("web/app.js", client),
+    ]);
+    let matched = details(&published, &[("list", "matched")], 100);
+    let mut callers: Vec<_> = matched
+        .iter()
+        .flat_map(|item| item["entry"]["callSites"].as_array().unwrap())
+        .map(|site| {
+            (
+                site["range"]["start"].as_u64(),
+                site["caller"]["stableLookupKey"].clone(),
+            )
+        })
+        .collect();
+    callers.sort_by_key(|(start, _)| *start);
+    let callers: Vec<_> = callers.into_iter().map(|(_, key)| key).collect();
+    // A call in an arrow function has none (#1894).
+    assert_eq!(
+        callers,
+        [
+            json!("web/app.js::load"),
+            json!("web/app.js::init"),
+            Value::Null
+        ]
+    );
+}
+
 /// AC18: the DTO and the layer that owns each end.
 #[test]
 fn dto_shape_and_end_layers() {

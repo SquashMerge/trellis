@@ -2308,11 +2308,23 @@ impl EvidenceResponse {
         for (version, native) in selected_documents {
             check()?;
             let mut statement = self.db.prepare(
-                "SELECT syntax_id FROM native_version_declarations
-                 WHERE vid=?1 AND NOT(kind='module' AND name IS NULL AND owner_syntax_id IS NULL)
-                 AND (?2=0 OR owner_syntax_id IS NULL OR
-                   owner_syntax_id IN (SELECT syntax_id FROM native_version_declarations
-                     WHERE vid=?1 AND kind='module' AND name IS NULL AND owner_syntax_id IS NULL))
+                // #1886: what is in an unnamed `function` around top-level code is top level,
+                // and the `function` itself isn't.
+                "WITH RECURSIVE file(id) AS (SELECT syntax_id FROM native_version_declarations
+                   WHERE vid=?1 AND kind='module' AND name IS NULL AND owner_syntax_id IS NULL),
+                 unnamed(id,owner) AS (SELECT d.syntax_id,d.owner_syntax_id
+                   FROM native_version_header_items h JOIN native_version_declarations d
+                     ON d.vid=h.vid AND d.syntax_id=h.syntax_id
+                   WHERE h.vid=?1 AND h.item_kind='modifier' AND h.value='function'
+                     AND d.kind='anonymousFunction'),
+                 wrapper(id) AS (SELECT id FROM unnamed
+                     WHERE owner IS NULL OR owner IN (SELECT id FROM file)
+                   UNION SELECT u.id FROM unnamed u JOIN wrapper w ON u.owner=w.id)
+                 SELECT syntax_id FROM native_version_declarations
+                 WHERE vid=?1 AND syntax_id NOT IN (SELECT id FROM file)
+                 AND (?2=0 OR (syntax_id NOT IN (SELECT id FROM wrapper)
+                   AND (owner_syntax_id IS NULL OR owner_syntax_id IN (SELECT id FROM file)
+                     OR owner_syntax_id IN (SELECT id FROM wrapper))))
                  ORDER BY start_byte,end_byte,syntax_id",
             )?;
             let mut rows = statement.query(params![native.vid, top_level])?;

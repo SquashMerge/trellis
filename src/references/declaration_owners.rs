@@ -1,16 +1,28 @@
 //! Declaration attribution for grouped rules explanations, independent of the public site owner.
 use super::{DocumentInput, KindCounts, RangeIndex, RelationKind, Work};
+use crate::closures::is_unnamed_function;
 use crate::native_evidence::{Declaration, Range};
 use anyhow::Result;
 use std::collections::BTreeMap;
 
-fn eligible(declaration: &Declaration) -> bool {
+/// `around` are the declarations around the site, which include `declaration`'s ancestors.
+fn eligible<'a>(
+    declaration: &Declaration,
+    around: impl Iterator<Item = &'a Declaration> + Clone,
+) -> bool {
     match declaration.kind.as_str() {
         "function" | "method" | "type" => true,
         "namespace" | "implementation" | "alias" | "variable" => declaration
             .ancestors
             .iter()
-            .all(|key| matches!(key.kind.as_str(), "module" | "namespace")),
+            .enumerate()
+            .all(|(depth, key)| {
+                matches!(key.kind.as_str(), "module" | "namespace")
+                    || key.kind == "anonymousFunction"
+                        && around.clone().any(|d| {
+                            d.ancestors.len() == depth && d.key == *key && is_unnamed_function(d)
+                        })
+            }),
         _ => false,
     }
 }
@@ -29,10 +41,10 @@ impl Attribution {
         candidates: &[usize],
         lookup_work: usize,
     ) -> Result<Self> {
-        let candidates = candidates
-            .iter()
-            .copied()
-            .filter(|&index| eligible(&doc.declarations[index]));
+        let candidates = candidates.iter().copied().filter(|&index| {
+            let around = candidates.iter().map(|&index| &doc.declarations[index]);
+            eligible(&doc.declarations[index], around)
+        });
         let winner = candidates.clone().min_by_key(|&index| {
             let d = &doc.declarations[index];
             (

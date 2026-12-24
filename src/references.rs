@@ -3188,9 +3188,11 @@ fn producer_site(
         .owner_syntax_id
         .as_deref()
         .map(|id| {
+            let measured = source.by_sid.get(id);
             source
-                .by_sid
+                .unnamed
                 .get(id)
+                .or(measured)
                 .context("store_unavailable: reference display owner absent")
         })
         .transpose()?;
@@ -3247,7 +3249,7 @@ fn producer_site(
         metadata.insert("origin".into(), json!(origin));
     }
     Ok(Site {
-        owner_syntax_id: fact.owner_syntax_id.clone(),
+        owner_syntax_id: owner.map(|d| d.syntax_id.clone()),
         role,
         range: fact.range.clone(),
         lines: Some(lines_of(&source.newlines, start, end)),
@@ -3398,6 +3400,8 @@ fn edge_paths(
 struct TargetDocument<'a> {
     newlines: Vec<usize>,
     by_sid: BTreeMap<&'a str, &'a Declaration>,
+    /// What is around each unnamed `function` expression (#1886).
+    unnamed: BTreeMap<&'a str, &'a Declaration>,
 }
 impl<'a> TargetDocument<'a> {
     fn new(doc: &'a DocumentInput) -> Self {
@@ -3408,6 +3412,7 @@ impl<'a> TargetDocument<'a> {
                 .iter()
                 .map(|d| (d.syntax_id.as_str(), d))
                 .collect(),
+            unnamed: crate::closures::around_unnamed_functions(&doc.declarations, |_| true),
         }
     }
 }
@@ -4111,6 +4116,8 @@ pub(crate) fn nested_workspace_roots(
 }
 
 pub(crate) fn owner(doc: &DocumentInput, mut owners: Vec<usize>) -> Option<usize> {
+    // An unnamed `function` names nothing: the site is in what is around it (#1886).
+    owners.retain(|&index| !crate::closures::is_unnamed_function(&doc.declarations[index]));
     owners.sort_by_key(|&index| {
         let d = &doc.declarations[index];
         (

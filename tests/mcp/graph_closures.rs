@@ -1350,3 +1350,37 @@ async fn pages_cross_from_own_calls_to_closure_calls_and_back() {
         assert_eq!(page["data"]["completeness"]["status"], status, "{page}");
     }
 }
+
+/// #1886: a file's top-level declarations still have the names in an unnamed `function` around
+/// top-level code, and not that `function`. An arrow function hides its names (#1894).
+#[test]
+fn an_unnamed_function_around_top_level_code_hides_no_name() {
+    let text = "(function () {
+  const url = 1;
+  function init() { function local() {} }
+  each(function () { function deep() {} });
+  each(() => { function hidden() {} });
+})();
+const load = function () { function inner() {} };
+";
+    let published = publish(&Spec::syntax_only(&[("a.js", text)]));
+    let native = published.publisher.native();
+    let document = (*native.declarations[0].document).clone();
+    let response = published.publisher.store.evidence_response().unwrap();
+    let mut listed = |top_level| {
+        response
+            .mcp_native_declarations(&document, top_level, None, &mut || Ok(()))
+            .unwrap()
+            .symbols
+            .into_iter()
+            .map(|found| found.symbol.declaration)
+            .collect::<Vec<_>>()
+    };
+    let top: Vec<_> = listed(true)
+        .into_iter()
+        .map(|d| d.name.unwrap_or(d.kind))
+        .collect();
+    assert_eq!(top, ["url", "init", "deep", "anonymousFunction", "load"]);
+    // Every declaration but the file's own module.
+    assert_eq!(listed(false).len(), native.declarations.len() - 1);
+}

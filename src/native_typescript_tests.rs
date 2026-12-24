@@ -916,3 +916,55 @@ async function n() { return (await f(12)); }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// #1886: a function expression with no name is an `anonymousFunction` that owns its calls.
+/// `function` in its modifiers tells it from an arrow function.
+#[test]
+fn unnamed_function_expressions_are_declarations() {
+    for (text, modifiers) in [
+        ("run(function () { go(); });\n", &["function"][..]),
+        (
+            "run(async function () { go(); });\n",
+            &["async", "function"],
+        ),
+        ("run(function* () { go(); });\n", &["function"]),
+        (
+            "run(async function* () { go(); });\n",
+            &["async", "function"],
+        ),
+        ("(function () { go(); })();\n", &["function"]),
+        ("export default function () { go(); }\n", &["function"]),
+        (
+            "export default async function () { go(); }\n",
+            &["async", "function"],
+        ),
+        ("class A { load = function () { go(); }; }\n", &["function"]),
+        ("run(() => { go(); });\n", &[]),
+        ("run(async () => { go(); });\n", &["async"]),
+    ] {
+        for path in ["a.js", "a.ts", "a.tsx"] {
+            let artifact = index(&[(path, text)]);
+            let unnamed: Vec<_> = artifact
+                .declarations
+                .iter()
+                .filter(|d| d.kind == "anonymousFunction")
+                .collect();
+            assert_eq!(unnamed.len(), 1, "{path}: {text}");
+            assert_eq!(unnamed[0].name, None);
+            assert_eq!(unnamed[0].header.modifiers, modifiers, "{path}: {text}");
+            let go = artifact
+                .calls
+                .iter()
+                .find(|call| call.spelling.as_deref() == Some("go"))
+                .unwrap();
+            assert_eq!(go.owner_syntax_id, unnamed[0].syntax_id, "{path}: {text}");
+        }
+    }
+    // A named one stays a `function`, whose modifiers don't repeat its kind.
+    for text in ["run(function inner() {});\n", "function inner() {}\n"] {
+        let artifact = index(&[("a.ts", text)]);
+        let inner = &artifact.declarations[1];
+        assert_eq!(inner.kind, "function");
+        assert!(inner.header.modifiers.is_empty(), "{text}");
+    }
+}

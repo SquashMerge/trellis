@@ -763,6 +763,8 @@ Any missing/unknown nested field, mismatch, duplicate manifest document, or wron
 | `.targetId` | `SyntaxId?` | Attached equals captured ID; orphaned is null. | Searching/replacement invalid. |
 | `.reason` | `none \| missing \| headerMismatch \| groupChanged \| unprovenContinuity` | Attached=`none`; orphaned uses a non-none reason. | Wrong combination invalid. |
 
+*Amended by [#1886: an unnamed function expression is an anonymous function](../amendments/contract-v1/1886-unnamed-function-expressions.md): the `modifiers` of an unnamed JavaScript or TypeScript `function` expression include `function`.*
+
 Header is an identity-header metadata projection, not a source snippet, token stream, full AST, or semantic equivalence statement. It excludes bodies, trivia, default-expression bodies, and annotation/decorator argument expressions. Equal projected headers are conservatively identical even if unrepresented details differ.
 
 Reattachment order is fixed: missing old ID → `missing`; unequal header hash → `headerMismatch`. When either captured or current identical-header count exceeds one, require equal group hash, equal counts, and independently `unchanged` membership/order. Changed continuity or unequal hash/count → `groupChanged`; unknown cross-revision continuity → `unprovenContinuity`. Same-revision continuity is implicit. Otherwise attach the exact old ID. A unique-header anchor with matching ID/header does not require unchanged group membership.
