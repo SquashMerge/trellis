@@ -723,8 +723,9 @@ fn injected_fault(
     Ok(())
 }
 
-/// Contention, by its typed causes anywhere in the chain, so that context added on the way
-/// does not make it an ordinary fault (#1877).
+/// Contention, anywhere in the chain, so that context added on the way does not make it an
+/// ordinary fault (#1877). A busy store is recognised by type; the store reports an index that
+/// is not ready by its code alone.
 fn contention(error: &anyhow::Error) -> bool {
     crate::store::transient_storage_contention(error)
         || error
