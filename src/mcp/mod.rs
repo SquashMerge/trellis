@@ -654,6 +654,7 @@ fn evidence_read(
     query: Option<&str>,
     architecture: bool,
     published_only: bool,
+    explicit_workspace: bool,
     read: &EvidenceToolReadFn<'_>,
 ) -> anyhow::Result<(serde_json::Value, bool)> {
     let _profile = query.map(|_| crate::search_model::SearchPhaseTimer::start("search_total"));
@@ -665,7 +666,11 @@ fn evidence_read(
         // A cold evidence call must not activate a checkout merely to discover
         // that it has no derived index yet. Check outside the registry lock.
         let probe = registry.blocking_lock().prior_head_probe(key)?;
-        match probe.check() {
+        match if explicit_workspace {
+            Ok(())
+        } else {
+            probe.check()
+        } {
             Ok(()) => {}
             Err(error) if crate::store::cli_read_retryable_contention(&error) => {
                 if cancelled() || clock_now() >= deadline {
@@ -737,9 +742,21 @@ fn evidence_read(
             anyhow::bail!("deadline_exceeded: MCP selected read deadline");
         }
         let attempt = (|| {
-            let (response, sampled) = match selected {
-                Some(witness) => runtime.evidence_for_selected(witness)?,
-                None => runtime.evidence_response()?,
+            let (response, sampled) = if explicit_workspace {
+                let (response, sampled, state, progress) = runtime.mcp_describe(selected)?;
+                let Some(response) = response else {
+                    publish(sampled);
+                    let mut failure = tools::failure(id, "index_not_ready");
+                    failure["error"]["indexState"] = serde_json::json!(state);
+                    failure["error"]["progress"] = serde_json::json!(progress);
+                    return Ok((failure, sampled));
+                };
+                (response, sampled)
+            } else {
+                match selected {
+                    Some(witness) => runtime.evidence_for_selected(witness)?,
+                    None => runtime.evidence_response()?,
+                }
             };
             publish(sampled);
             last_sampled = sampled;
@@ -1563,6 +1580,11 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                     }),
                     architecture_read,
                     name == explore::NAME,
+                    name == explore::NAME
+                        && args.is_some_and(|args| {
+                            args.get("kind").and_then(serde_json::Value::as_str)
+                                == Some("workspace")
+                        }),
                     &*tool_read,
                 ) {
                     Ok((found, sampled)) => {
@@ -1611,6 +1633,7 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 &arguments,
                 id,
                 modern,
+                workspace.tool_set,
                 envelope,
                 sampled_catching_up,
                 pending_coverage,
@@ -1660,6 +1683,7 @@ fn finish_envelope(
     arguments: &Option<serde_json::Value>,
     id: &serde_json::Value,
     modern: bool,
+    tool_set: catalog::ToolSet,
     mut envelope: serde_json::Value,
     sampled_catching_up: bool,
     pending_coverage: PendingCoverage<'_>,
@@ -1695,7 +1719,11 @@ fn finish_envelope(
         // Tools page their arrays into the response cap; the prompt never pages.
         let paging = architecture::is_tool(name)
             .then(|| architecture::Paging::from_arguments(name, arguments.as_ref()));
-        architecture::capped(id, name, envelope, paging, modern)
+        if name == architecture::PROMPT_NAME {
+            architecture::capped_prompt(id, envelope, modern, tool_set)
+        } else {
+            architecture::capped(id, name, envelope, paging, modern)
+        }
     } else {
         tools::result(name, envelope, modern)
     }
@@ -2295,7 +2323,7 @@ impl<W: std::io::Write> Connection<W> {
             #[cfg(feature = "test-support")]
             waiting_hook: workspace.hooks.settle_waiting.clone(),
         };
-        let session = session::Session::new();
+        let session = session::Session::new().with_tool_set(workspace.tool_set);
         let admission = workspace.call_admission();
         let admission_wake =
             std::task::Waker::from(std::sync::Arc::new(AdmissionWake(sender.clone())));
@@ -3060,7 +3088,7 @@ impl<W: std::io::Write> Connection<W> {
                         session::Action::Discover => catalog::discover(),
                         session::Action::Initialize => catalog::initialize(),
                         session::Action::PromptList => architecture::list(modern),
-                        session::Action::EventsList => events::list(),
+                        session::Action::EventsList => events::list_for(self.workspace.tool_set),
                         session::Action::Skills(method) => skills::answer(method),
                         _ => catalog::list(
                             modern,

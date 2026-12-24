@@ -12,6 +12,134 @@ use std::{
 };
 use tempfile::{Builder, TempDir};
 
+#[path = "../common/graph_fixtures.rs"]
+mod coverage_fixtures;
+
+/// A published semantic fixture served by the real executable. Startup is held before
+/// capture, so each CLI read observes the prepared head rather than a reconciled successor.
+struct StatusCoverageFixture {
+    startup: std::os::unix::net::UnixStream,
+    _daemon: AutoDaemonGuard,
+    home: std::path::PathBuf,
+    root: std::path::PathBuf,
+    _temp: TempDir,
+}
+
+impl StatusCoverageFixture {
+    fn new(prepare: impl FnOnce(&mut coverage_fixtures::Publisher)) -> Self {
+        use std::io::Read;
+        use std::os::unix::net::UnixListener;
+        use trellis::store::{Store, topology::WorkspaceIdentity};
+
+        let temp = short_temp();
+        let home = temp.path().join("home");
+        let root = temp.path().join("workspace");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&root).unwrap();
+        let store = trellis::testing::retry_admission(|| {
+            Store::open(
+                fixture_roots(&home),
+                WorkspaceIdentity::discover(Some(&root), &root).unwrap(),
+            )
+        });
+        store.mcp_prepare_virgin_queue_for_tests().unwrap();
+        let mut publisher = coverage_fixtures::Publisher::from_store(store, &root);
+        prepare(&mut publisher);
+        drop(publisher);
+
+        // No test-process SQLite handle is opened or closed beside the daemon.
+        let daemon = AutoDaemonGuard::for_home(&home);
+        let startup_path = home.join("startup.sock");
+        let listener = UnixListener::bind(&startup_path).unwrap();
+        let stdout = temp.path().join("status.stdout");
+        let stderr = temp.path().join("status.stderr");
+        let mut first = Owned(
+            cli(&home)
+                .args(["status", "--workspace"])
+                .arg(&root)
+                .env("TRELLIS_TEST_DAEMON_STARTUP_SOCKET", &startup_path)
+                .stdout(fs::File::create(&stdout).unwrap())
+                .stderr(fs::File::create(&stderr).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        listener.set_nonblocking(true).unwrap();
+        let mut startup = None;
+        trellis::testing::wait_until("status coverage startup admission", || {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    startup = Some(stream);
+                    true
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+                Err(error) => panic!("startup hook: {error}"),
+            }
+        });
+        let mut startup = startup.unwrap();
+        startup
+            .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
+            .unwrap();
+        startup.read_exact(&mut [0]).unwrap();
+        assert!(
+            first.0.wait().unwrap().success(),
+            "{}",
+            fs::read_to_string(stderr).unwrap()
+        );
+        Self {
+            startup,
+            _daemon: daemon,
+            home,
+            root,
+            _temp: temp,
+        }
+    }
+
+    fn status(&self, args: &[&str]) -> std::process::Output {
+        cli(&self.home)
+            .args(["status", "--workspace"])
+            .arg(&self.root)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn wire(&self, args: Value) -> Value {
+        self.wire_payload(serde_json::json!({"workspace":self.root,"args":args}))
+    }
+
+    fn wire_payload(&self, payload: Value) -> Value {
+        use trellis::daemon::protocol;
+        let mut stream =
+            std::os::unix::net::UnixStream::connect(fixture_socket_paths(&self.home).socket)
+                .unwrap();
+        stream
+            .set_read_timeout(Some(trellis::testing::HANG_BACKSTOP))
+            .unwrap();
+        protocol::write_frame(
+            &mut stream,
+            &protocol::Request {
+                id: u64::MAX,
+                operation: "status".into(),
+                payload,
+            },
+        )
+        .unwrap();
+        loop {
+            let reply: protocol::Reply = protocol::read_frame(&mut stream).unwrap();
+            assert_eq!(reply.id, u64::MAX);
+            if reply.payload.get("progress").is_none() {
+                return reply.payload;
+            }
+        }
+    }
+}
+
+impl Drop for StatusCoverageFixture {
+    fn drop(&mut self) {
+        let _ = std::io::Write::write_all(&mut self.startup, &[1]);
+    }
+}
+
 fn short_temp() -> TempDir {
     // macOS Unix domain sockets have a 104-byte path limit. Long-HOME
     // socket-path behavior has its own regression test in the daemon slice.
@@ -292,6 +420,389 @@ fn serve(home: &Path, root: &Path, bind: SocketAddr, token: &Path) -> Command {
 fn run(home: &Path, command: &str, root: &Path) -> Value {
     crate::child::run_cli_json(cli(home).arg(command).arg("--workspace").arg(root), command)
 }
+
+#[test]
+fn status_coverage_1775_opt_in_and_language() {
+    let temp = short_temp();
+    let home = temp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let _daemon = AutoDaemonGuard::for_home(&home);
+    let root = checkout(temp.path(), "coverage");
+    run(&home, "index", &root);
+    let plain = run(&home, "status", &root);
+    assert!(plain.get("coverageDocuments").is_none(), "{plain}");
+    let covered = crate::child::run_cli_json(
+        cli(&home)
+            .args(["status", "--coverage-documents"])
+            .arg("--workspace")
+            .arg(&root),
+        "status coverage documents",
+    );
+    assert_eq!(covered["coverageDocuments"], serde_json::json!([]));
+    assert_eq!(covered["revision"], plain["revision"]);
+    let mut without_documents = covered.clone();
+    without_documents
+        .as_object_mut()
+        .unwrap()
+        .remove("coverageDocuments");
+    assert_eq!(
+        without_documents
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        plain.as_object().unwrap().keys().collect::<Vec<_>>()
+    );
+    for language in ["java", "rust", "python", "javascript", "typescript"] {
+        let filtered = crate::child::run_cli_json(
+            cli(&home)
+                .args(["status", "--coverage-documents", "--language", language])
+                .arg("--workspace")
+                .arg(&root),
+            "status language",
+        );
+        assert_eq!(filtered["coverageDocuments"], serde_json::json!([]));
+    }
+
+    let usage_home = temp.path().join("usage-home");
+    fs::create_dir(&usage_home).unwrap();
+    for args in [
+        vec!["--language", "rust"],
+        vec!["--coverage-documents", "--language", "Rust"],
+        vec!["--coverage-documents", "--language", "kotlin"],
+        vec!["--coverage-documents", "--offset", "0"],
+    ] {
+        let output = cli(&usage_home)
+            .arg("status")
+            .args(&args)
+            .arg("--workspace")
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert!(!output.stderr.is_empty(), "{args:?}");
+    }
+    assert!(
+        !fixture_socket_paths(&usage_home).run.exists(),
+        "usage started a daemon"
+    );
+
+    // A language with two covering producers has no default. Status must not merge
+    // their failures or choose whichever producer happened to publish first.
+    let ambiguous = StatusCoverageFixture::new(|publisher| {
+        let mut spec = coverage_fixtures::Spec::new(&[("a.rs", "fn a() {}\n")]);
+        spec.states.insert(
+            "a.rs".into(),
+            trellis::semantic_evidence::CoverageState::Failed,
+        );
+        publisher.publish_with_semantic(&spec, coverage_fixtures::add_second_producer);
+    });
+    let status = crate::child::cli_json(
+        &ambiguous.status(&["--coverage-documents"]),
+        "ambiguous producer coverage",
+    );
+    assert_eq!(status["coverageDocuments"], serde_json::json!([]));
+}
+
+#[test]
+fn status_coverage_1775_cli_wire_shape() {
+    use trellis::daemon::{SocketOwner, protocol};
+    let temp = short_temp();
+    let home = temp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let root = checkout(temp.path(), "status-wire");
+    let owner = SocketOwner::acquire(&fixture_socket_paths(&home))
+        .unwrap()
+        .unwrap();
+    let listener = owner.listener().try_clone().unwrap();
+    let cases = [
+        (vec![], serde_json::json!({})),
+        (
+            vec!["--coverage-documents"],
+            serde_json::json!({"coverageDocuments":true}),
+        ),
+        (
+            vec!["--coverage-documents", "--language", "javascript"],
+            serde_json::json!({"coverageDocuments":true,"language":"javascript"}),
+        ),
+    ];
+    let expected: Vec<_> = cases.iter().map(|(_, payload)| payload.clone()).collect();
+    let responder = std::thread::spawn(move || {
+        for args in expected {
+            let mut stream = trellis::testing::accept_within_backstop(&listener);
+            let request: protocol::Request = protocol::read_frame(&mut stream).unwrap();
+            assert_eq!(request.operation, "status");
+            assert_eq!(request.payload["args"], args);
+            protocol::write_frame(
+                &mut stream,
+                &protocol::Reply {
+                    id: request.id,
+                    payload: serde_json::json!({"result":{}}),
+                },
+            )
+            .unwrap();
+        }
+    });
+    for (args, _) in cases {
+        crate::child::run_cli_json(
+            cli(&home)
+                .arg("status")
+                .args(args)
+                .arg("--workspace")
+                .arg(&root),
+            "status request shape",
+        );
+    }
+    responder.join().unwrap();
+}
+
+#[test]
+fn status_coverage_1775_reasons_order_and_older_basis() {
+    use serde_json::json;
+    use trellis::semantic_evidence::{CoverageReasons, CoverageState, Language};
+    let fixture = StatusCoverageFixture::new(|publisher| {
+        let mut spec = coverage_fixtures::Spec::new(&[
+            ("A.java", "class A {}\n"),
+            ("a.rs", "fn a() {}\n"),
+            ("b.rs", "fn b() {}\n"),
+            ("w.rs", "fn w() {}\n"),
+            ("x.rs", "fn x() {}\n"),
+            ("y.rs", "fn y() {}\n"),
+            ("z.rs", "fn z() {}\n"),
+            ("a.py", "def a():\n    pass\n"),
+            ("a.js", "function a() {}\n"),
+            ("a.ts", "function a() {}\n"),
+            ("complete.rs", "fn complete() {}\n"),
+            ("omitted.rs", "fn omitted() {}\n"),
+            ("unsupported.rs", "fn unsupported() {}\n"),
+        ]);
+        spec.languages = vec![
+            Language::Java,
+            Language::Rust,
+            Language::Python,
+            Language::Javascript,
+            Language::Typescript,
+        ];
+        for path in ["A.java", "w.rs", "x.rs", "y.rs", "z.rs", "a.py", "a.ts"] {
+            spec.states.insert(path.into(), CoverageState::Failed);
+        }
+        for path in ["a.rs", "b.rs", "a.js"] {
+            spec.states.insert(path.into(), CoverageState::Partial);
+        }
+        spec.states
+            .insert("omitted.rs".into(), CoverageState::Omitted);
+        spec.states
+            .insert("unsupported.rs".into(), CoverageState::Unsupported);
+        for (path, diagnostic) in [
+            ("w.rs", "private diagnostic /sensitive/source.rs"),
+            ("x.rs", "selected raw capture unavailable: batch 3 missing"),
+            ("y.rs", "excluded_failed_by_producer"),
+            ("z.rs", "unmeasurable_source_anchor"),
+            ("a.rs", "unsupported_native_gap"),
+        ] {
+            spec.diagnostics.insert(path.into(), diagnostic.into());
+        }
+        publisher.publish_with_semantic(&spec, |semantic, _| {
+            semantic
+                .coverage
+                .iter_mut()
+                .find(|row| row.document_path == "a.rs")
+                .unwrap()
+                .reasons = Some(CoverageReasons {
+                macro_invocation: 1,
+                attribute_item: 0,
+                macro_definition: 0,
+                other: 0,
+                capped: true,
+                omitted: true,
+                captured_diagnostics: true,
+            });
+        });
+    });
+    let expected = json!([
+        {"language":"java","path":"A.java","state":"failed","reasons":["other"]},
+        {"language":"rust","path":"w.rs","state":"failed","reasons":["other"]},
+        {"language":"rust","path":"x.rs","state":"failed","reasons":["rawCaptureUnavailable"]},
+        {"language":"rust","path":"y.rs","state":"failed","reasons":["notInProducerOutput"]},
+        {"language":"rust","path":"z.rs","state":"failed","reasons":["unmeasurableSourceAnchor"]},
+        {"language":"rust","path":"a.rs","state":"partial",
+            "reasons":["nativeGaps","capped","omitted","capturedDiagnostics"]},
+        {"language":"rust","path":"b.rs","state":"partial","reasons":["unrecorded"]},
+        {"language":"python","path":"a.py","state":"failed","reasons":["other"]},
+        {"language":"javascript","path":"a.js","state":"partial","reasons":["unrecorded"]},
+        {"language":"typescript","path":"a.ts","state":"failed","reasons":["other"]},
+    ]);
+    let all = crate::child::cli_json(&fixture.status(&["--coverage-documents"]), "all coverage");
+    assert_eq!(all["coverageDocuments"], expected);
+    let plain = crate::child::cli_json(&fixture.status(&[]), "plain semantic status");
+    assert!(plain.get("coverageDocuments").is_none(), "{plain}");
+    assert_eq!(plain["revision"], all["revision"]);
+    for language in ["java", "rust", "python", "javascript", "typescript"] {
+        let filtered = crate::child::cli_json(
+            &fixture.status(&["--coverage-documents", "--language", language]),
+            "filtered coverage",
+        );
+        let expected: Vec<_> = expected
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["language"] == language)
+            .cloned()
+            .collect();
+        assert_eq!(filtered["coverageDocuments"], json!(expected));
+        assert_eq!(filtered["revision"], all["revision"]);
+    }
+    drop(fixture);
+
+    let mut head = None;
+    let older = StatusCoverageFixture::new(|publisher| {
+        let files = [
+            ("retained.rs", "fn retained() {}\n"),
+            ("changed.rs", "fn changed() {}\n"),
+        ];
+        let mut spec = coverage_fixtures::Spec::new(&files);
+        spec.states
+            .insert("retained.rs".into(), CoverageState::Partial);
+        spec.declaration_bindings.push("retained".into());
+        let basis = publisher.publish(&spec);
+        let pin = publisher.publish(&coverage_fixtures::Spec::syntax_only(&[
+            files[0],
+            ("changed.rs", "fn changed() { changed(); }\n"),
+        ]));
+        let projection = publisher
+            .store
+            .semantic_projection_at(pin, coverage_fixtures::PRODUCER, "rust", "retained.rs")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            projection.semantic_status,
+            trellis::model::SemanticStatus::OlderBasis
+        );
+        assert_eq!(projection.semantic_basis_pin, basis);
+        assert_ne!(basis, pin);
+        head = Some(pin);
+    });
+    let status = crate::child::cli_json(&older.status(&["--coverage-documents"]), "older coverage");
+    assert_eq!(status["revision"], json!(head.unwrap()));
+    assert_eq!(
+        status["coverageDocuments"],
+        json!([
+            {"language":"rust","path":"retained.rs","state":"partial","reasons":["unrecorded"]}
+        ])
+    );
+}
+
+#[test]
+fn status_coverage_1775_closed_wire_and_whole_response_bound() {
+    use serde_json::json;
+    use trellis::semantic_evidence::{CoverageState, Language};
+    let mut expected = Vec::new();
+    let fixture = StatusCoverageFixture::new(|publisher| {
+        let mut spec = coverage_fixtures::Spec::new(&[]);
+        spec.languages = vec![Language::Rust, Language::Javascript];
+        // Escaped paths make the serialized complete list exceed the real transport
+        // cap without needing a large source corpus. Each language alone still fits.
+        let prefix = std::iter::repeat_n("\"".repeat(90), 6)
+            .collect::<Vec<_>>()
+            .join("/");
+        for (language, extension, source) in [
+            ("rust", "rs", "fn item() {}\n"),
+            ("javascript", "js", "function item() {}\n"),
+        ] {
+            for number in 0..512 {
+                let path = format!("{prefix}/item{number:04}.{extension}");
+                spec.files.push((path.clone(), source.into()));
+                spec.states.insert(path.clone(), CoverageState::Failed);
+                expected.push(json!({
+                    "language":language,"path":path,"state":"failed","reasons":["other"],
+                }));
+            }
+        }
+        publisher.publish(&spec);
+    });
+    for args in [
+        Value::Null,
+        json!([]),
+        json!(true),
+        json!({"coverageDocuments":false}),
+        json!({"coverageDocuments":null}),
+        json!({"coverageDocuments":"true"}),
+        json!({"coverageDocuments":{}}),
+        json!({"language":"rust"}),
+        json!({"coverageDocuments":true,"language":null}),
+        json!({"coverageDocuments":true,"language":4}),
+        json!({"coverageDocuments":true,"language":"Rust"}),
+        json!({"coverageDocuments":true,"language":"kotlin"}),
+        json!({"coverageDocuments":true,"language":"go"}),
+        json!({"coverageDocuments":true,"limit":1}),
+        json!({"coverageDocuments":true,"offset":0}),
+        json!({"unknown":true}),
+    ] {
+        let reply = fixture.wire(args.clone());
+        assert!(
+            reply["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("invalid_argument:")),
+            "{args}: {reply}"
+        );
+        assert!(reply.get("result").is_none(), "{reply}");
+    }
+    let missing = fixture.wire_payload(json!({"workspace":fixture.root}));
+    assert_eq!(
+        missing,
+        json!({"error":"invalid_argument: missing status args"})
+    );
+    let plain = fixture.wire(json!({}));
+    assert!(plain.get("error").is_none(), "{plain}");
+    assert!(plain["result"].get("coverageDocuments").is_none());
+    for language in ["rust", "javascript"] {
+        let reply = fixture.wire(json!({"coverageDocuments":true,"language":language}));
+        assert!(reply.get("error").is_none(), "{reply}");
+        let expected: Vec<_> = expected
+            .iter()
+            .filter(|row| row["language"] == language)
+            .cloned()
+            .collect();
+        assert_eq!(expected.len(), 512);
+        assert_eq!(reply["result"]["coverageDocuments"], json!(expected));
+        assert_eq!(reply["result"]["revision"], plain["result"]["revision"]);
+        let complete_frame = trellis::daemon::protocol::Reply {
+            id: u64::MAX,
+            payload: reply,
+        };
+        assert!(
+            serde_json::to_vec(&complete_frame).unwrap().len()
+                <= trellis::daemon::protocol::MAX_FRAME
+        );
+    }
+    assert!(
+        serde_json::to_vec(&json!({"coverageDocuments":expected}))
+            .unwrap()
+            .len()
+            > trellis::daemon::protocol::MAX_FRAME
+    );
+    let oversized = fixture.wire(json!({"coverageDocuments":true}));
+    assert!(
+        oversized["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("response_too_large:"),
+        "{oversized}"
+    );
+    assert!(oversized.get("result").is_none(), "{oversized}");
+    let output = fixture.status(&["--coverage-documents"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "partial status output");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("response_too_large:"),
+        "{output:?}"
+    );
+    let empty = fixture.wire(json!({"coverageDocuments":true,"language":"java"}));
+    assert_eq!(empty["result"]["coverageDocuments"], json!([]));
+    assert_eq!(empty["result"]["revision"], plain["result"]["revision"]);
+}
+
 const REVIEWED_MODEL_NAME: &str = "voyageai/voyage-4-nano";
 const REVIEWED_MODEL_REVISION: &str = "5fb34e870f49f19e79c94d5e118f5ee730133279";
 

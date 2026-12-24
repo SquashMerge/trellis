@@ -20,6 +20,8 @@ resources are the skill files, with no subscriptions and no list-changed notific
 Legacy `initialize` still advertises `capabilities:{tools:{},prompts:{}}`.
 `<build-version>` is the binary's package version, in both modes.
 
+<a id="skill-serving-and-lookup"></a>
+
 **Methods, modern mode only.** Each takes the required protocol `_meta`, and every
 result carries `resultType:"complete",ttlMs:0,cacheScope:"private"`.
 
@@ -41,6 +43,8 @@ An unknown URI, a file URI given to `skills/get`, a missing or non-string `uri`,
 other params key (including a `cursor`, since none is ever issued) is a protocol `-32602`.
 After legacy initialization the five methods stay unknown methods (`-32601`).
 
+*Proposed amendment [#1744: Explore skills and URI admission](1744-explore-profile-text.md#skills-and-proposal-prompt).*
+
 **The skills.** `explore-checkout`, `impact-analysis`, `evidence-freshness` and
 `propose-rules`, from the repository's `skills/` directory. They describe how to use the
 tools and read their answers; they carry no repository data and do not depend on the
@@ -49,6 +53,10 @@ workspace. `propose-rules` has three reference files: `references/rules-grammar.
 ordinary 65,536-byte response cap. Skills requests are non-call requests: they count
 toward the 16 outstanding non-call requests (Decision 0009), not toward call capacity.
 
+<a id="composed-proposal-prompt"></a>
+
 **The proposal prompt is unchanged.** Its closed grammar, apps and per-app text are now
 the `propose-rules` reference files, and `prompts/get` composes the same instructions
 from them, byte for byte. Clients without the skills extension keep all of it.
+
+*Proposed amendment [#1744: profile-safe composed prompt](1744-explore-profile-text.md#skills-and-proposal-prompt).*

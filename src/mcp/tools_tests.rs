@@ -738,7 +738,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         json!(-9007199254740991_i64),
     ];
     let describe_expected = json!({"schemaVersion":1,"requestId":7,"evidenceBasis":null,"data":{
-        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":79,"schemaVersion":1,
+        "workspaceLabel":"selected","indexState":"unavailable","progress":null,"watcherDegraded":false,"languages":[],"toolVersion":80,"schemaVersion":1,
         "searchIndex":{"backend":null,"unavailableReason":null},
         "apps":{"state":"unavailable","items":[],"noApp":null},
         "limits":{"requestBytes":16384,"responseBytes":65536,"sourceBytes":16384,"sourceLines":200,"defaultLimit":20,"callDefaultLimit":6,"maxLimit":50,"pageBytes":24576,"calleeTextBytes":1024,"hintWorkMs":1000,"deadlineMs":5000,"concurrency":8}},
@@ -1576,6 +1576,15 @@ fn explore_entry_stays_within_its_budget() {
     for field in ["schemaVersion", "catchingUp", "basis", "data", "error"] {
         assert!(output["properties"].get(field).is_some(), "{field}: {text}");
     }
+    // #1672: the full schema says where a field that a compact row leaves out is read.
+    let sections = "/outputSchema/oneOf/0/properties/data/properties/sections/description";
+    let described = full[0].pointer(sections).and_then(Value::as_str);
+    assert!(
+        described
+            .is_some_and(|text| text.contains("leave out a field equal to")
+                && text.contains("meta.defaults")),
+        "{described:?}"
+    );
     // #1698: the advertised `data` names its top-level keys with coarse types.
     let object = json!({"type":"object"});
     let objects = json!({"type":"array","items":object});
@@ -1583,6 +1592,66 @@ fn explore_entry_stays_within_its_budget() {
         output["properties"]["data"],
         json!({"type":"object","properties":{"resolved":{"type":["null","object"]},
             "candidates":objects,"sections":objects,"omitted":objects,"page":object}})
+    );
+}
+
+#[test]
+fn explore_metrics_1775_schema_and_validation() {
+    let name = crate::mcp::explore::NAME;
+    let base = json!({"schemaVersion":1,"target":".","kind":"workspace","aspects":["metrics"]});
+    assert_eq!(validate(name, Some(&base)), Ok(()));
+    for metric in ["cognitive", "cyclomatic", "loc", "parameters"] {
+        let mut args = base.clone();
+        args["metric"] = json!(metric);
+        assert_eq!(validate(name, Some(&args)), Ok(()));
+    }
+    for bad in [
+        json!({"schemaVersion":1,"target":".","metric":"loc"}),
+        json!({"schemaVersion":1,"target":".","metric":"loc","aspects":["declaration"]}),
+        json!({"schemaVersion":1,"target":".","aspects":["metrics"],"metric":null}),
+        json!({"schemaVersion":1,"target":".","aspects":["metrics"],"metric":"sloc"}),
+        json!({"schemaVersion":1,"target":".","aspects":["metrics"],"offset":1}),
+        json!({"schemaVersion":1,"target":".","aspects":["metrics"],"min":0}),
+        json!({"schemaVersion":1,"target":".","aspects":["metrics"],"role":"all"}),
+        json!({"schemaVersion":1,"target":".","aspects":["metrics"],"sourceSetId":"app"}),
+    ] {
+        check(name, &bad, "invalid_request");
+    }
+    let message = |args: Value| {
+        let rejection = super::check(name, Some(&args)).unwrap_err();
+        assert_eq!(rejection.code, "invalid_request");
+        rejection.message.unwrap().into_owned()
+    };
+    let kinds = message(json!({"schemaVersion":1,"target":".","kind":"Workspace"}));
+    for kind in crate::mcp::explore::KINDS {
+        assert!(kinds.contains(kind), "{kind}: {kinds}");
+    }
+    let unpinned =
+        message(json!({"schemaVersion":1,"target":".","aspects":["metrics"],"offset":20}));
+    assert!(unpinned.contains("`expectedBasis`"), "{unpinned}");
+    let authored = crate::mcp::explore::entry();
+    assert_eq!(
+        authored["inputSchema"]["properties"]["metric"],
+        json!({"enum":["cognitive","cyclomatic","loc","parameters"],"default":"cognitive"})
+    );
+    // The budget trim only reuses the already identical integer definition. Expansion
+    // preserves each bound, including the startup-progress exception and section pages.
+    let output = crate::mcp::schema_form::expanded(&authored["outputSchema"]);
+    let uint = json!({"type":"integer","minimum":0,"maximum":9007199254740991_u64});
+    for field in ["offset", "total"] {
+        assert_eq!(
+            output["oneOf"][0]["properties"]["data"]["properties"]["page"]["properties"][field],
+            uint
+        );
+    }
+    let startup = crate::mcp::schema_form::expanded(&json!({
+        "$defs":authored["outputSchema"]["$defs"],"$ref":"#/$defs/StartupProgress"}));
+    assert_eq!(startup["type"], json!(["object", "null"]));
+    assert_eq!(startup["properties"]["completed"], uint);
+    assert_eq!(startup["properties"]["total"]["anyOf"][0], uint);
+    assert_eq!(
+        authored["inputSchema"]["properties"]["limit"],
+        json!({"type":"integer","minimum":1,"maximum":50,"description":"At most 50."})
     );
 }
 
@@ -1608,6 +1677,41 @@ fn explore_failure_branch_is_the_shared_failure() {
             continue;
         }
         let (mut ours, mut theirs) = (ours.clone(), definition);
+        let original_error = &theirs["properties"]["error"];
+        let error = &mut ours["properties"]["error"];
+        assert_eq!(
+            error["then"]["properties"]["progress"],
+            json!({"$ref":"#/$defs/BuildingProgress"})
+        );
+        assert_eq!(
+            schema["$defs"]["BuildingProgress"],
+            original_error["properties"]["progress"]
+        );
+        assert_eq!(error["then"]["properties"]["indexState"], false);
+        // Every branch types `progress` or forbids it, so the property itself is open.
+        assert_eq!(error["properties"]["progress"], json!({}));
+        assert_eq!(
+            error["else"]["then"]["properties"]["progress"],
+            json!({"$ref":"#/$defs/StartupProgress"})
+        );
+        assert_eq!(error["else"]["if"], json!({"required":["indexState"]}));
+        assert_eq!(
+            error["else"]["then"]["properties"]["code"],
+            json!({"const":"index_not_ready"})
+        );
+        assert_eq!(
+            error["else"]["then"]["properties"]["retryable"],
+            json!({"const":true})
+        );
+        assert_eq!(error["else"]["then"]["required"], json!(["progress"]));
+        assert_eq!(error["else"]["else"], original_error["else"]);
+        error["properties"]["progress"] = original_error["properties"]["progress"].clone();
+        error["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("indexState");
+        error["then"] = original_error["then"].clone();
+        error["else"] = original_error["else"].clone();
         let own = [
             "code",
             "acceptedKinds",

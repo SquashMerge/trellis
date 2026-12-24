@@ -657,6 +657,8 @@ changes, only the order of rows within two arrays. This section wins over the #7
 
 ## Amendment (#780): describe pages the failed and partial semantic documents
 
+*Proposed amendment [#1744: CLI opt-in coverage documents, preserving classic MCP paging](amendments/mcp-readonly-pilot-contract/1744-explore-workspace-target.md#status-coverage-and-discovery).*
+
 **Status: proposed, for ratification of the approved #780 scope.** `toolVersion` is **18** (previously 17, #818), shared with [Amendment (#775)](#amendment-775-references-group-by-directory-or-package). From the 2026-11-07 dogfood: describe reported 33 Rust documents as `failed: 33 · not in producer output` and gave no way to learn which. The `semantic.documents` array was the #620 per-document projection status, not this list; since [Amendment (#930)](#amendment-930-language-rows-count-document-statuses) the rows carry per-status counts instead. This section wins over the W1 input and data text.
 
 - **Input.** Describe accepts the optional `coverageDocuments:{language?:Language,limit?:UInt,offset?:UInt}`. An empty object asks for every language. `limit` is 1–50 and defaults to 20; `offset` is any safe UInt. An unknown field, a wrong type or an unknown language is `invalid_request`; a `limit` out of range is `range_too_large`.
@@ -842,6 +844,8 @@ changes, only the order of rows within two arrays. This section wins over the #7
 ## Tool catalog
 
 ### `trellis_workspace_describe` (W1)
+
+*Proposed amendment [#1744: Explore workspace inventory and startup failures](amendments/mcp-readonly-pilot-contract/1744-explore-workspace-target.md#declaration).*
 
 Input exactly `{schemaVersion:1,workspace?:string}`; no pins or indexing flags. Data exactly `{workspaceLabel:Text,indexState:"indexing"|"reconciling"|"ready"|"unavailable",progress:{completed:UInt,total:UInt|null}|null,watcherDegraded:boolean,languages:LanguageStatus[],toolVersion:7,schemaVersion:1,limits:Limits,searchIndex:SearchAvailability}`. `SearchAvailability={backend:"cpu"|"metal"|null,unavailableReason:null|"model_not_configured"|"model_load_failed",configuration?:SearchConfiguration}` is daemon-wide diagnostics, not query-pinned readiness or coverage. The same diagnostics appear under `searchIndex` in CLI status; `SearchConfiguration` follows the [#594 amendment](#amendment-594-user-model-configuration-diagnostics). A missing model configuration reports `model_not_configured`; verification/loading failures report `model_load_failed` until a successful load clears the reason. No failure is inferred from an untried, loading or idle model. Standalone registries without a search service have null backend and reason because configuration is unknown. Label is not an absolute path. `completed<=total` when total known; progress null if ready, unavailable or unmeasured. `LanguageStatus={language:Language,nativeCoverageTier:"syntax",coverage:{selected:UInt,complete:UInt,partial:UInt,failed:UInt,unselected:UInt},semantic:SemanticStatus}` (`semantic` per [#528](#amendment-528-imported-evidence-and-agent-sized-responses)); `coverage` counts native coverage tuples, **not** universal language capabilities, and complete+partial+failed=selected. When ready return exactly five languages in #22 order (java, rust, python, javascript, typescript), even with zero counts. Otherwise `languages:[]`, null basis, no previous coverage advertised as current. Describe warnings=[], truncated=false, truncationReason=null; partial iff not ready or any selected partial/failed count is nonzero.
 

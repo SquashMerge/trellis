@@ -2,7 +2,7 @@
 use crate::metrics::{DeclarationMetrics, Score};
 use crate::metrics_read::{MetricsOptions, PreparedMetrics};
 use crate::model::IndexPin;
-use crate::native_records::{DeclarationRole, Range};
+use crate::native_records::{DeclarationRole, DocumentKey, Range};
 use crate::store::EvidenceResponse;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -131,6 +131,9 @@ pub struct RankedMetricsRow {
     pub kind: String,
     pub role: DeclarationRole,
     pub value: usize,
+    /// Cognitive, cyclomatic, LOC and parameters, without changing the classic wire row.
+    #[serde(skip)]
+    pub(crate) scores: [usize; 4],
 }
 
 #[derive(Debug, Serialize)]
@@ -164,13 +167,18 @@ pub struct RankedMetricsPayload {
 pub(crate) struct RankedCollector<'a> {
     options: &'a RankedMetricsOptions,
     files: Option<&'a BTreeSet<String>>,
+    documents: Option<&'a BTreeSet<DocumentKey>>,
     eligible: u64,
     rows: Vec<RankedMetricsRow>,
 }
 
 impl RankedCollector<'_> {
-    pub(crate) fn includes(&self, path: &str) -> bool {
-        self.files.is_none_or(|files| files.contains(path))
+    pub(crate) fn includes(&self, document: &DocumentKey) -> bool {
+        self.files
+            .is_none_or(|files| files.contains(&document.path))
+            && self
+                .documents
+                .is_none_or(|documents| documents.contains(document))
     }
 
     pub(crate) fn accept(
@@ -198,10 +206,22 @@ impl RankedCollector<'_> {
                 kind: row.kind,
                 role: row.role,
                 value,
+                scores: [
+                    row.metrics.cognitive,
+                    row.metrics.cyclomatic,
+                    row.metrics.loc,
+                    row.metrics.parameters,
+                ],
             });
         }
         Ok(())
     }
+}
+
+pub(crate) struct ScopedRankedMetrics {
+    pub(crate) rows: Vec<RankedMetricsRow>,
+    pub(crate) eligible_count: u64,
+    pub(crate) partial_files: Vec<crate::syntax_bounds::PartialFile>,
 }
 
 fn compare_rows(a: &RankedMetricsRow, b: &RankedMetricsRow) -> std::cmp::Ordering {
@@ -226,6 +246,42 @@ fn compare_rows(a: &RankedMetricsRow, b: &RankedMetricsRow) -> std::cmp::Orderin
 }
 
 impl EvidenceResponse {
+    /// Explore selects complete document identities before traversal. In particular, a
+    /// partial document with no measured callable still contributes its partial-file row.
+    /// Classic selectors and their validation remain on `ranked_metrics_at_prepared`.
+    pub(crate) fn ranked_metrics_in(
+        &self,
+        metric: RankedMetric,
+        documents: &BTreeSet<DocumentKey>,
+        prepared: Option<PreparedMetrics<'_>>,
+        check: &mut (impl FnMut() -> Result<()> + Send),
+    ) -> Result<ScopedRankedMetrics> {
+        let options = RankedMetricsOptions::new(metric);
+        let mut collector = RankedCollector {
+            options: &options,
+            files: None,
+            documents: Some(documents),
+            eligible: 0,
+            rows: Vec::new(),
+        };
+        let metadata = self.visit_metrics(
+            &options.selection(),
+            None,
+            false,
+            prepared,
+            Some(&mut collector),
+            check,
+        )?;
+        check()?;
+        collector.rows.sort_by(compare_rows);
+        check()?;
+        Ok(ScopedRankedMetrics {
+            rows: collector.rows,
+            eligible_count: collector.eligible,
+            partial_files: metadata.partial_files,
+        })
+    }
+
     /// A revision or directory read. App reads require the runtime's selected-pin assignment.
     pub fn ranked_metrics_at(
         &self,
@@ -254,6 +310,7 @@ impl EvidenceResponse {
         let mut collector = RankedCollector {
             options,
             files,
+            documents: None,
             eligible: 0,
             rows: Vec::new(),
         };
@@ -315,6 +372,113 @@ mod tests {
     use crate::store::selected_read_once_tests::published_store;
 
     #[test]
+    fn explore_metrics_1775_complete_document_scope_and_prepared_rows() {
+        let (_state, _root, store) = published_store(3);
+        let response = store.evidence_response().unwrap();
+        let pin = response.selected_pin(None).unwrap();
+        let documents = response.mcp_native_documents(None, &mut || Ok(())).unwrap();
+        let selected = documents
+            .iter()
+            .find(|document| document.path == "f1.js")
+            .unwrap();
+        let scope = BTreeSet::from([selected.clone()]);
+        let core = response
+            .architecture_core_at(pin, None, true, &mut || Ok(()), &|_| {})
+            .unwrap();
+        for (index, metric) in [
+            RankedMetric::Cognitive,
+            RankedMetric::Cyclomatic,
+            RankedMetric::Loc,
+            RankedMetric::Parameters,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let classic = response
+                .ranked_metrics_at(&RankedMetricsOptions::new(metric), &mut || Ok(()))
+                .unwrap();
+            let expected: Vec<_> = classic
+                .declarations
+                .into_iter()
+                .filter(|row| row.path == selected.path)
+                .collect();
+            for prepared in [
+                None,
+                Some(PreparedMetrics {
+                    pin,
+                    documents: core.metrics().unwrap(),
+                }),
+            ] {
+                let scoped = response
+                    .ranked_metrics_in(metric, &scope, prepared, &mut || Ok(()))
+                    .unwrap();
+                assert_eq!(scoped.eligible_count, 1);
+                assert_eq!(
+                    serde_json::to_value(&scoped.rows).unwrap(),
+                    serde_json::to_value(&expected).unwrap()
+                );
+                assert_eq!(scoped.rows[0].scores[index], scoped.rows[0].value);
+                assert!(scoped.partial_files.is_empty());
+            }
+        }
+        for component in 0..3 {
+            let mut other = selected.clone();
+            match component {
+                0 => other.source_set_id.push_str("-other"),
+                1 => other.language = "typescript".into(),
+                _ => other.path.push_str(".other"),
+            }
+            let scoped = response
+                .ranked_metrics_in(
+                    RankedMetric::Loc,
+                    &BTreeSet::from([other]),
+                    None,
+                    &mut || Ok(()),
+                )
+                .unwrap();
+            assert!(scoped.rows.is_empty(), "document component {component}");
+            assert_eq!(scoped.eligible_count, 0);
+            assert!(scoped.partial_files.is_empty());
+        }
+        let scoped = response
+            .ranked_metrics_in(RankedMetric::Loc, &BTreeSet::new(), None, &mut || Ok(()))
+            .unwrap();
+        assert_eq!(scoped.eligible_count, 0);
+        let missing = response
+            .ranked_metrics_in(
+                RankedMetric::Loc,
+                &scope,
+                Some(PreparedMetrics {
+                    pin,
+                    documents: &Default::default(),
+                }),
+                &mut || Ok(()),
+            )
+            .err()
+            .expect("an incomplete matching prepared map must fail");
+        assert_eq!(
+            missing.to_string(),
+            "store_unavailable: prepared metrics document"
+        );
+        let wrong_pin = IndexPin {
+            index_revision: pin.index_revision + 1,
+            ..pin
+        };
+        let fallback = response
+            .ranked_metrics_in(
+                RankedMetric::Loc,
+                &scope,
+                Some(PreparedMetrics {
+                    pin: wrong_pin,
+                    documents: &Default::default(),
+                }),
+                &mut || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(fallback.eligible_count, 1);
+    }
+
+    #[test]
     fn metrics_ranked_ordering_every_tie_component() {
         use std::cmp::Ordering::{Greater, Less};
         let base = RankedMetricsRow {
@@ -327,6 +491,7 @@ mod tests {
             kind: "function".into(),
             role: DeclarationRole::Production,
             value: 1,
+            scores: [0; 4],
         };
         for field in 0..7 {
             let mut later = base.clone();
