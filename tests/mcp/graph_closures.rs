@@ -397,11 +397,18 @@ fn unnamed_function_expressions_are_closures() {
                     "function target() {{}}\nfunction Thing() {{}}\nThing.prototype.go = {value};\n"
                 ),
                 format!("function target() {{}}\nlet b;\nconst a = b = {value};\n"),
+                // A name in an unnamed function is local to it.
+                format!(
+                    "function target() {{}}\ndescribe({});\n",
+                    value.replace("target();", "const load = () => target(); register(load);")
+                ),
                 format!(
                     "function target() {{}}\nclass C {{ static {{ const load = {value}; register(load); }} }}\n"
                 ),
             ] {
-                let published = publish(&text, vec![bind("anonymous#0", 0, "target")]);
+                let owner = usize::from(text.contains("=> target()"));
+                let owner = format!("anonymous#{owner}");
+                let published = publish(&text, vec![bind(&owner, 0, "target")]);
                 let callers = published.callers("target");
                 assert_eq!(nodes(&callers), [("target", 0), ("||", 1)], "{text}");
                 assert_eq!(callers.frontier[0].reason, FrontierReason::Closure);

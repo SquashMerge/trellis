@@ -13,7 +13,9 @@ calls and control regions in its body (#801). A `function` expression with a nam
 
 In #1855, this replaces the sentence that such an expression has no declaration. It is a
 **closure** there, so every rule for closures applies: `const load = function () { … }` at
-file or class level is the nearest named function of its closure.
+file or class level is the nearest named function of its closure. A name inside such an
+expression is local to it, so in #1855's known limit about names inside a class or `function`
+without a name, only the class remains.
 
 An unnamed class still has no declaration. The declarations in it, and the calls of its field
 initializers, belong to the container around it.
