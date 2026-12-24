@@ -9,9 +9,9 @@
 `toolVersion` is **85** (previously 84, #1855).
 
 **`detail:"full"` Explore answers and the single-purpose tools are unchanged**, apart from the
-new `inMacro` and `inClosure` markers below and one note: the last page of a callee list that
-leaves out closure calls (#1855) and was read without `expectedBasis` also says to pass it, to
-count every listed site. The rules here are for compact Explore answers, where they
+new `inMacro` and `inClosure` markers, the `callerLookupKey` of a caller that is a closure
+(below), and one note: the last page of a callee list that leaves out closure calls (#1855) and
+was read without `expectedBasis` also says to pass it, to count every listed site. The rules here are for compact Explore answers, where they
 replace what #1640, #1672, #1744 and the others say about the same field. Rows, order,
 counts, totals, completeness status and omissions are those of the full answer.
 
@@ -148,7 +148,9 @@ opens the group. Only its type, `view` and an external target's shared fields ca
 - **`meta.completeness`** replaces `meta.native`:
   `{status, boundSites, unprovenSites, gapDocuments, limits}`, then, when there are any,
   `gapCandidates`, `boundElsewhereOmitted`, `pointsElsewhereOmitted` and `externalOmitted`.
-  Its truncation is the section's. A first row's `list` marker (#1790) is unchanged.
+  Its truncation is the section's, except that `closureCallsLeftOut` and `closureTarget` each
+  mean `completeness.truncated: true` in full detail. A first row's `list` marker (#1790) is
+  unchanged.
 - **`gapCandidates`** keeps `path`, `line`, `cause` and `producerCall`, for at most eight
   places. `gapCandidateCount` is the number of documents with such a place, when there are more
   than are listed. By owner ruling of 2026-12-24

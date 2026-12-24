@@ -962,11 +962,12 @@ async fn closures_give_the_graph_the_lists_and_explore_the_same_calls() {
             "kind":"symbol","aspects":["callers"],"paths":["nowhere/**"],
             "detail":if compact {"compact"} else {"full"}}));
         let section = &explore["data"]["sections"][0];
-        let completeness = &section["meta"]["native"]["incoming"]["completeness"];
+        let completeness = crate::explore_catalog::completeness(section);
         assert_eq!(completeness["status"], "partial", "{explore}");
         assert_ne!(completeness["truncated"], true, "{explore}");
-        let warnings = section["meta"]["labels"]["warnings"].to_string();
-        assert!(warnings.contains("noFileSelected"), "{explore}");
+        let codes = crate::explore_catalog::codes(&explore);
+        assert!(codes.contains(&"noFileSelected"), "{explore}");
+        assert!(!codes.contains(&"closureTarget"), "{explore}");
     }
 }
 

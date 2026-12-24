@@ -919,6 +919,16 @@ fn warnings(short: &Value, whole: &Value, found: &mut Vec<String>) {
     if given.contains_key("closureTarget") != closure {
         found.push(format!("a closure is the target: {closure}, not {given:?}"));
     }
+    // A call list's truncation is the section's, or one of these codes says it.
+    let codes = ["closureCallsLeftOut", "closureTarget"];
+    let cut = !whole["page"]["nextOffset"].is_null()
+        || codes.iter().any(|code| given.contains_key(*code));
+    for direction in native.iter().filter(|direction| direction.is_object()) {
+        // A byte cut can end the two pages at different rows.
+        if short["page"] == whole["page"] && direction["completeness"]["truncated"] != cut {
+            found.push(format!("the list's truncation isn't {cut}: {given:?}"));
+        }
+    }
     let uncounted = native.iter().any(|direction| {
         direction["completeness"]["note"]
             .as_str()
