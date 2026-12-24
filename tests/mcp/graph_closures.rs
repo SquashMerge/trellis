@@ -291,6 +291,100 @@ fn closures_link_in_every_indexed_language() {
     }
 }
 
+/// #1886: a JavaScript or TypeScript function expression with no name is a closure, as an arrow
+/// function is. With a name, it is a function of that name.
+#[test]
+fn unnamed_function_expressions_are_closures() {
+    for (value, kind) in [
+        ("function () { target(); }", "anonymousFunction"),
+        ("async function () { target(); }", "anonymousFunction"),
+        ("function* () { target(); }", "anonymousFunction"),
+        ("function inner() { target(); }", "function"),
+    ] {
+        for (language, path) in [
+            (s::Language::Javascript, "a.js"),
+            (s::Language::Typescript, "a.ts"),
+        ] {
+            let publish = |text: &str, bindings: Vec<graph_fixtures::Bind>| {
+                let mut spec = Spec::new(&[(path, text)]);
+                spec.languages = vec![language];
+                spec.bindings = bindings;
+                publish(&spec)
+            };
+            let text = format!(
+                "function target() {{}}\nconst load = {value};\nfunction boot() {{ load(); }}\n"
+            );
+            let published = publish(&text, vec![]);
+            let owner = published
+                .publisher
+                .native()
+                .declarations
+                .iter()
+                .find(|d| text[d.range.start..].starts_with(value))
+                .unwrap();
+            assert_eq!(owner.kind, kind, "{text}");
+            if kind == "function" {
+                assert_eq!(owner.name.as_deref(), Some("inner"));
+                // A known limit: nothing links `inner` to the name it is the value of.
+                let published = publish(
+                    &text,
+                    vec![bind("inner", 0, "target"), bind("boot", 0, "load")],
+                );
+                let callees = published.callees("load");
+                assert_eq!(nodes(&callees), [("load", 0)], "{text}");
+                assert!(!callees.partial, "{text}");
+                let callers = published.callers("target");
+                assert_eq!(nodes(&callers), [("target", 0), ("inner", 1)], "{text}");
+                assert!(!callers.partial, "{text}");
+                continue;
+            }
+            assert_eq!(owner.name, None);
+            let published = publish(
+                &text,
+                vec![bind("anonymous#0", 0, "target"), bind("boot", 0, "load")],
+            );
+            let callers = published.callers("target");
+            assert_eq!(
+                nodes(&callers),
+                [("target", 0), ("||", 1), ("load", 1), ("boot", 2)],
+                "{text}"
+            );
+            let callees = published.callees("load");
+            assert!(nodes(&callees).contains(&("target", 1)), "{text}");
+            assert_eq!(callees.frontier, [], "{text}");
+
+            // An argument belongs to the function around it.
+            let text = format!(
+                "function target() {{}}\nfunction each(f) {{}}\nfunction boot() {{ each({value}); }}\n"
+            );
+            let published = publish(&text, vec![bind("anonymous#0", 0, "target")]);
+            assert_eq!(
+                nodes(&published.callers("target")),
+                [("target", 0), ("||", 1), ("boot", 1)],
+                "{text}"
+            );
+
+            // A property's value belongs to no named function: both directions say so.
+            let text = format!("function target() {{}}\nconst api = {{ load: {value} }};\n");
+            let published = publish(&text, vec![bind("anonymous#0", 0, "target")]);
+            for graph in [published.callers("target"), published.callees("api")] {
+                let reasons: Vec<_> = graph.frontier.iter().map(|row| row.reason).collect();
+                assert_eq!(reasons, [FrontierReason::Closure], "{text}");
+                assert!(graph.partial, "{text}");
+            }
+
+            // Nor does a method assigned to a prototype.
+            let text = format!(
+                "function target() {{}}\nfunction Thing() {{}}\nThing.prototype.go = {value};\n"
+            );
+            let callers = publish(&text, vec![bind("anonymous#0", 0, "target")]).callers("target");
+            assert_eq!(nodes(&callers), [("target", 0), ("||", 1)], "{text}");
+            assert_eq!(callers.frontier[0].reason, FrontierReason::Closure);
+            assert!(callers.partial, "{text}");
+        }
+    }
+}
+
 /// A closure that no named function holds stops a caller graph, which says so and is partial.
 #[test]
 fn closures_without_a_function_stop_the_walk_and_say_so() {
@@ -493,7 +587,8 @@ fn a_left_out_call_counts_once_and_never_when_it_is_shown() {
         "mod m {\n  fn target() {}\n  static RUN: fn() = || target();\n  static GO: () = RUN();\n}\n",
     )]);
     spec.bindings = vec![bind("m", 0, "RUN")];
-    let callees = publish(&spec).callees("m");
+    let published = publish(&spec);
+    let callees = published.callees("m");
     assert_eq!(nodes(&callees), [("m", 0), ("RUN", 1)]);
     let [row] = &callees.frontier[..] else {
         panic!("one row: {:?}", callees.frontier);
@@ -501,6 +596,14 @@ fn a_left_out_call_counts_once_and_never_when_it_is_shown() {
     assert_eq!(row.reason, FrontierReason::Closure);
     assert_eq!(row.node_id, callees.nodes[0].declaration.syntax_id);
     assert_eq!(row.omitted_calls, 1);
+    // A byte cut keeps the row of a node it keeps, and counts the dropped edge beside it.
+    let none = published
+        .answer(&published.query("m"), GraphDirection::Callees)
+        .prefix(0)
+        .unwrap();
+    assert_eq!(nodes(&none), [("m", 0)]);
+    assert!(none.frontier.contains(row), "{:?}", none.frontier);
+    assert_eq!(none.omitted.response_bytes, 1);
 
     // The class holds the closure, but its named function is `form`, which the class calls.
     let mut spec = Spec::new(&[(

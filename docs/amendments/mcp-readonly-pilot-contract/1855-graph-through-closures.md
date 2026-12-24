@@ -30,6 +30,8 @@ qualifies. A Rust `static` or a Java field does not.
 
 Call and control ownership (#801) and `Call.ownerSyntaxId` are unchanged.
 
+*Amended by [#1886: an unnamed function expression is an anonymous function](../contract-v1/1886-unnamed-function-expressions.md): a JavaScript or TypeScript `function` expression with no name is a closure too.*
+
 ## The contains step
 
 `GraphResult.contains` is a list of `{from, to}`: the named function `from` contains the
