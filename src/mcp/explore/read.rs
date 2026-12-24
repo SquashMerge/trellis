@@ -460,6 +460,68 @@ pub(super) fn waits_for_core(kind: &str, literal: &str, aspect: &str) -> bool {
     }
 }
 
+/// Whether the call gave a `paths` filter.
+fn filtered(args: &serde_json::Map<String, Value>) -> bool {
+    args.get("paths")
+        .and_then(Value::as_array)
+        .is_some_and(|paths| !paths.is_empty())
+}
+
+/// #1856: each of a section's relations, with its completeness's pointer, that `sources`, which the caller's
+/// `paths` selected, leave no document to search. Callers are searched in the declaration's
+/// language, callees in its own document, outbound references in the target's files and inbound
+/// ones in every source. A target without files has an empty relation, whatever the filter.
+fn unsearched(
+    rows: &Rows,
+    meta: &Value,
+    sources: &BTreeSet<DocumentKey>,
+    members: &BTreeSet<DocumentKey>,
+) -> Vec<(&'static str, &'static str)> {
+    let mut unsearched = Vec::new();
+    match rows {
+        Rows::Incoming { facts, .. } => {
+            let owner = &facts.relation.selected.selected.declaration.document;
+            if !sources.iter().any(|source| {
+                source.source_set_id == owner.source_set_id && source.language == owner.language
+            }) {
+                unsearched.push(("callers", "/native/incoming/completeness"));
+            }
+        }
+        Rows::Outgoing { facts, .. }
+            if !sources.contains(&facts.owner.selected.declaration.document) =>
+        {
+            unsearched.push(("callees", "/native/outgoing/completeness"));
+        }
+        _ => {}
+    }
+    let no_source = sources.is_empty();
+    for (view, relation, pointer, unselected) in [
+        (
+            "out",
+            "outbound references",
+            "/references/out/completeness",
+            members.is_disjoint(sources),
+        ),
+        (
+            "in",
+            "inbound references",
+            "/references/in/completeness",
+            no_source,
+        ),
+        (
+            "users",
+            "observed users",
+            "/references/users/completeness",
+            no_source,
+        ),
+    ] {
+        if !members.is_empty() && unselected && !meta["references"][view].is_null() {
+            unsearched.push((relation, pointer));
+        }
+    }
+    unsearched
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn attempt(
     cx: ReadCx<'_>,
@@ -631,6 +693,7 @@ pub(super) fn attempt(
     }
     let target = targets.pop().expect("one resolved target");
     let sources = source_set(&documents, args)?;
+    let filtered = filtered(args);
     let source_paths: BTreeSet<_> = sources
         .iter()
         .map(|document| document.path.clone())
@@ -1255,6 +1318,11 @@ pub(super) fn attempt(
             }
             _ => unreachable!("closed aspect"),
         };
+        let no_file = if filtered {
+            unsearched(&rows, &meta, &sources, &members)
+        } else {
+            Vec::new()
+        };
         sections.push(Section {
             aspect,
             rows,
@@ -1267,6 +1335,7 @@ pub(super) fn attempt(
                 "references" | "rules" | "endpoints" | "metrics" | "structure"
             ),
             pinned: args.contains_key("expectedBasis"),
+            no_file,
         });
     }
     check()?;
@@ -1347,6 +1416,7 @@ fn prospective_attempt(
             limit: count("limit").unwrap_or(20),
             architecture: true,
             pinned: args.contains_key("expectedBasis"),
+            no_file: Vec::new(),
         });
     }
     let frame = Frame {
@@ -1464,6 +1534,7 @@ fn workspace_attempt(
             continue;
         }
         let mut meta = project::meta();
+        let mut no_file = Vec::new();
         let rows = match aspect {
             "metrics" => {
                 let documents = response.mcp_native_documents(None, check)?;
@@ -1558,12 +1629,19 @@ fn workspace_attempt(
             "structure" => {
                 let context = context.as_ref().expect("structure context");
                 let documents = response.mcp_native_documents(None, check)?;
-                let files = source_set(&documents, args)?
-                    .into_iter()
-                    .map(|document| document.path)
+                let sources = source_set(&documents, args)?;
+                let files = sources
+                    .iter()
+                    .map(|document| document.path.clone())
                     .collect();
                 let relation = context.structure_references(response, &files, check)?;
-                structure_section(relation, Some(structure_apps(context)), None, &mut meta)
+                let rows =
+                    structure_section(relation, Some(structure_apps(context)), None, &mut meta);
+                if filtered(args) {
+                    let all = documents.iter().cloned().collect();
+                    no_file = unsearched(&rows, &meta, &sources, &all);
+                }
+                rows
             }
             _ => unreachable!("workspace applicability"),
         };
@@ -1575,6 +1653,7 @@ fn workspace_attempt(
             offset,
             limit,
             architecture: true,
+            no_file,
             pinned: args.contains_key("expectedBasis"),
         });
     }

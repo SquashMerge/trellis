@@ -1963,7 +1963,16 @@ impl EvidenceResponse {
         check: &mut (impl FnMut() -> Result<()> + Send),
     ) -> Result<serde_json::Value> {
         let mut payload = match kind {
-            "references" => references.data,
+            "references" => {
+                let mut data = references.data;
+                // #1856: a search of no document proves nothing, so the answer says so.
+                if references.scope.documents.is_empty() && !data["completeness"].is_null() {
+                    data["completeness"]["status"] = serde_json::json!("partial");
+                    data["completeness"]["note"] =
+                        serde_json::json!(crate::references::completeness::no_file(arguments));
+                }
+                data
+            }
             "prompt" => serde_json::json!({
                 // #1569: a checkout with only nested apps' own files has no root file to show.
                 "rulesText": config.and_then(crate::rules::Config::root_text),

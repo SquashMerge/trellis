@@ -3694,22 +3694,22 @@ impl EvidenceResponse {
                 "deadline_exceeded: native outgoing calls"
             );
             // Root closure needs raw line bounds, not decoded callee text or hint work.
-            let result = self
-                .mcp_outgoing_lines(
-                    McpOutgoing {
-                        owner,
-                        calls: Vec::new(),
-                        has_more: false,
-                    },
-                    None,
-                    0,
-                    check,
-                )?
-                // The scope leaves out all of the declaration's calls.
-                .map(|result| McpOutgoingWithLines {
-                    left_out: 0,
-                    ..result
-                });
+            let mut result = self.mcp_outgoing_lines(
+                McpOutgoing {
+                    owner,
+                    calls: Vec::new(),
+                    has_more: false,
+                },
+                None,
+                0,
+                check,
+            )?;
+            // #1856: a file that is not searched leaves no gap in what was, and leaves out all
+            // of the declaration's calls, not those of its closures alone (#1855).
+            if let Some(result) = result.as_mut() {
+                result.unmeasured = Default::default();
+                result.left_out = 0;
+            }
             check()?;
             return Ok(result);
         }
