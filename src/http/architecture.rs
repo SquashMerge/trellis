@@ -1094,6 +1094,7 @@ impl DaemonState {
 
     /// [`Self::architecture_published`] for a read that uses no rules part: any outcome of
     /// `pin` built through `mappings` answers it, and otherwise the core of `rules` is awaited.
+    /// A failure that may pass answers only for its own rules, whose build is tried again.
     pub(crate) fn architecture_published_mapped(
         &self,
         pin: IndexPin,
@@ -1104,11 +1105,11 @@ impl DaemonState {
         check()?;
         {
             let state = self.architecture.0.state.lock().unwrap();
-            if let Some(published) = state
-                .published
-                .iter()
-                .find(|published| published.key.pin == pin && published.specifiers == mappings)
-            {
+            if let Some(published) = state.published.iter().find(|published| {
+                published.key.pin == pin
+                    && published.specifiers == mappings
+                    && !published.report_once
+            }) {
                 return match &published.outcome {
                     Ok(core) => Ok(core.clone()),
                     Err(failure) => Err(failure.error()),

@@ -28,12 +28,17 @@ async fn a_failed_build_is_retryable_in_explore_and_preview_show_while_it_may_pa
     scheduler.architecture_hint();
     tokio::task::block_in_place(|| scheduler.await_architecture_idle_for_tests());
     let mut preview = checkout.session(ToolSet::Preview);
-    let mut both = || {
+    let mut ask = || {
         [
             (
                 "trellis_explore",
                 json!({"schemaVersion":1,"kind":"file","target":"src/outside.rs",
                     "aspects":["rules"]}),
+            ),
+            (
+                "trellis_explore",
+                json!({"schemaVersion":1,"kind":"directory","target":"src",
+                    "aspects":["structure"]}),
             ),
             (
                 "trellis_show",
@@ -42,14 +47,18 @@ async fn a_failed_build_is_retryable_in_explore_and_preview_show_while_it_may_pa
         ]
         .map(|(name, arguments)| (name, preview.ask(name, arguments)))
     };
-    for (_, answer) in both() {
+    for (_, answer) in ask() {
         assert!(answer.get("error").is_none(), "{answer}");
     }
     let rules = checkout.identity.root.join(".trellis/rules.toml");
-    // New rules need a core of their own, whose build fails as the caller arranged.
+    // New rules need a core of their own, whose build fails as the caller arranged. Their import
+    // mapping differs too, so that no earlier core answers for a directory's structure.
     let fail_build_of = |layer: &str| {
         let builds = scheduler.architecture_builds_for_tests();
-        let text = format!("version = 1\n[layers.{layer}]\norder = 1\npaths = [\"src/**\"]\n");
+        let text = format!(
+            "version = 1\n[[specifiers]]\nprefix = \"{layer}:\"\ndir = \"src\"\nsuffix = \".js\"\n\
+             [layers.{layer}]\norder = 1\npaths = [\"src/**\"]\n"
+        );
         std::fs::write(&rules, text).unwrap();
         scheduler.architecture_hint();
         tokio::task::block_in_place(|| {
@@ -64,7 +73,7 @@ async fn a_failed_build_is_retryable_in_explore_and_preview_show_while_it_may_pa
     // A build that repeats its failure for the same head and rules.
     scheduler.set_architecture_fault_for_tests("every", "bounded_work: a test bound".into());
     fail_build_of("repeating");
-    let repeating = both();
+    let repeating = ask();
     for (name, answer) in &repeating {
         assert_eq!(answer["error"]["code"], "bounded_work", "{name}: {answer}");
         assert_eq!(answer["error"]["retryable"], false, "{name}: {answer}");
@@ -80,7 +89,7 @@ async fn a_failed_build_is_retryable_in_explore_and_preview_show_while_it_may_pa
     }));
     fail_build_of("passing");
     assert!(!panics.load(Ordering::Acquire));
-    let passing = both();
+    let passing = ask();
     for (name, answer) in &passing {
         let error = &answer["error"];
         assert_eq!(error["code"], "store_unavailable", "{name}: {answer}");
