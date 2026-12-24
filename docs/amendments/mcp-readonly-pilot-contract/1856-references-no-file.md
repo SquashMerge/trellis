@@ -34,7 +34,7 @@ same text. The counts are those of an empty relation: a file that wasn't searche
 
 | Header | Has no file to search when `paths` select |
 | --- | --- |
-| `meta.references.out` | none of the target's files |
+| `meta.references.out`, also in `structure`, where a workspace target's files are all files | none of the target's files |
 | `meta.references.in`, and observed users in `meta.references.users` | no file |
 | `meta.native.incoming` (`callers`) | no file in the declaration's language |
 | `meta.native.outgoing` (`callees`) | files that leave out the declaration's own |

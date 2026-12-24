@@ -203,6 +203,61 @@ async fn explore_workspace_1775_bounded_core() {
     assert_eq!(failed["error"]["code"], "bounded_work", "{failed}");
     assert_eq!(failed["error"]["currentBasis"], basis);
     assert!(failed.get("data").is_none());
+    // #1783's known parity gaps: an app target's check, and `structure`.
+    let mut all = checkout.session(ToolSet::All);
+    let mut session = checkout.session(ToolSet::Explore);
+    for (tool, arguments, target, kind, aspect, paths) in [
+        (
+            "trellis_rules_check",
+            json!({"app":"web","paths":["web/app.js"]}),
+            "web/package.json",
+            "app",
+            "rules",
+            json!(["web/app.js"]),
+        ),
+        (
+            "trellis_references",
+            json!({"groupBy":"directory","prefix":"web"}),
+            "web",
+            "directory",
+            "structure",
+            Value::Null,
+        ),
+        (
+            "trellis_references",
+            json!({"groupBy":"package","paths":["web/**"]}),
+            ".",
+            "workspace",
+            "structure",
+            json!(["web/**"]),
+        ),
+        (
+            "trellis_references",
+            json!({"groupBy":"directory","paths":["web/**"]}),
+            "web/package.json",
+            "app",
+            "structure",
+            json!(["web/**"]),
+        ),
+    ] {
+        let mut classic = arguments.clone();
+        classic["schemaVersion"] = json!(1);
+        classic["expectedBasis"] = basis.clone();
+        let classic = all.ask(tool, classic);
+        assert!(classic.get("error").is_none(), "{arguments}: {classic}");
+        let mut asked = json!({"schemaVersion":1,"target":target,"kind":kind,
+            "aspects":[aspect],"expectedBasis":basis});
+        if !paths.is_null() {
+            asked["paths"] = paths;
+        }
+        let failed = session.explore(asked);
+        assert_eq!(
+            failed["error"]["code"], "bounded_work",
+            "{target} {aspect}: {failed}"
+        );
+        assert_eq!(failed["error"]["currentBasis"], basis);
+        assert!(failed.get("data").is_none());
+    }
     assert_eq!(
         scheduler.architecture_builds_for_tests(),
         builds,
@@ -484,7 +539,8 @@ async fn explore_rules_routing_is_deterministic() {
                 "references",
                 "endpoints",
                 "source",
-                "metrics"
+                "metrics",
+                "structure"
             ]
         );
         assert_eq!(
@@ -496,7 +552,8 @@ async fn explore_rules_routing_is_deterministic() {
                 {"aspect":"references","reason":"not_requested"},
                 {"aspect":"endpoints","reason":"not_requested"},
                 {"aspect":"source","reason":"not_requested"},
-                {"aspect":"metrics","reason":"not_requested"}
+                {"aspect":"metrics","reason":"not_requested"},
+                {"aspect":"structure","reason":"not_requested"}
             ])
         );
         let metrics = explore(
@@ -516,7 +573,8 @@ async fn explore_rules_routing_is_deterministic() {
                 {"aspect":"rules","reason":"not_requested"},
                 {"aspect":"endpoints","reason":"not_requested"},
                 {"aspect":"source","reason":"not_requested"},
-                {"aspect":"metrics","reason":"not_applicable"}
+                {"aspect":"metrics","reason":"not_applicable"},
+                {"aspect":"structure","reason":"not_requested"}
             ])
         );
     }
@@ -527,7 +585,8 @@ async fn explore_rules_routing_is_deterministic() {
         ),
         (
             json!({"schemaVersion":1,"target":"no-call"}),
-            json!([{"kind":"rule","target":"no-calls"}]),
+            // #1783: without a kind, a valid path may be a file about to be written.
+            json!([{"kind":"rule","target":"no-calls"},{"kind":"file","target":"no-call"}]),
         ),
         (
             json!({"schemaVersion":1,"target":"no_such_rule_anywhere","kind":"rule"}),
@@ -555,7 +614,7 @@ async fn explore_rules_routing_is_deterministic() {
     // Another explicit kind misses a rule's name, and points at the rule.
     let answer = explore(
         &mut session,
-        json!({"schemaVersion":1,"target":"$layers","kind":"file"}),
+        json!({"schemaVersion":1,"target":"$layers","kind":"layer"}),
     );
     assert_eq!(answer["error"]["code"], "unsupported_target", "{answer}");
     let alternative = &answer["error"]["alternative"];
@@ -565,6 +624,17 @@ async fn explore_rules_routing_is_deterministic() {
         json!({"schemaVersion":1,"target":alternative["target"],"kind":alternative["kind"]}),
     );
     success(&answer);
+    // #1783: as an explicit file, the same text is the path of a file about to be written.
+    let answer = explore(
+        &mut session,
+        json!({"schemaVersion":1,"target":"$layers","kind":"file"}),
+    );
+    success(&answer);
+    assert_eq!(
+        answer["data"]["resolved"]["identity"],
+        json!({"path":"$layers","indexed":false}),
+        "{answer}"
+    );
     // A malformed instance is `invalid_request`.
     let target = json!({"sourceSetId":"s","language":"rust","path":"src/lib.rs",
         "sid":"sid:v1:00000000000000000000000000000000"});

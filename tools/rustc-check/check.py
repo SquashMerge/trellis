@@ -31,6 +31,8 @@ UNSTABLE = "app"
 DRIVER = "trellis-rust-analyzer-driver"
 PRODUCER = "rust-analyzer"
 PAGE = 2
+# The reasons a binding gives when its target is certain: a direct call, or one of another package.
+PROVED = {"none", "external"}
 # What `autoRun` says while a run is on its way. The daemon looks again every 60 seconds at least, so any other state
 # that holds for longer than that is its last word.
 COMING = {"scheduled", "deferred", "running"}
@@ -389,7 +391,7 @@ class Asker:
             if row["callId"] in rows:
                 raise Broken(f"one row twice: {row}")
             rows[row["callId"]] = {"place": token(path, row["calleeRange"], row["calleeText"], self.sources),
-                                   "binding": row["bindingMatch"], "call": row["callId"],
+                                   "binding": row["bindingMatch"], "reason": row["boundaryReason"], "call": row["callId"],
                                    "caller": self.owner(row, path)}
         return tags
 
@@ -510,7 +512,7 @@ class Asker:
 
     def explore(self, symbol):
         """The same relation as an Explore section."""
-        rows, made, references, offset, more, whole = {}, {}, {}, 0, True, None
+        rows, made, references, offset, whole = {}, {}, {}, 0, None
         while offset is not None:
             answer = self.explorer.call("trellis_explore", target=symbol, aspects=["callers"], detail="full", limit=PAGE,
                                         offset=offset, expectedBasis=self.basis)
@@ -523,17 +525,16 @@ class Asker:
             self.pinned(answer, native["documents"])
             self.produced(native)
             calls = [t["row"] for t in tagged if t["type"] == "incoming_call"]
-            if calls and not more:
-                raise Broken("calls after a page that says there are no more")
             meta, completeness = native["incoming"], native["incoming"]["completeness"]
             self.counted(symbol, self.rows(symbol, native, calls, rows), meta)
             self.produced_calls(symbol, [t["row"] for t in tagged if t["type"] == "producerCalls"],
                                 section["meta"]["referenceProvenance"] or [], made)
             self.references(symbol, [t["row"] for t in tagged if t["type"] == "references"], section["meta"]["referenceProvenance"] or [], references)
             whole = self.steady(whole, completeness, section["page"]["total"])
-            # A section says whether calls follow; the references after them don't count.
             more = completeness["truncated"]
             offset = self.following(offset, section["page"], len(tagged), more)
+            if offset is not None and not more:
+                raise Broken(f"a page that says nothing follows, and goes on at {offset}")
         return self.answer(symbol, rows, made, references, meta, completeness, section["page"]["total"] - len(rows))
 
     @staticmethod
@@ -567,6 +568,17 @@ class Asker:
                 "candidates": places("gapCandidates"), "left out": completeness["unprovenSites"] - unproven,
                 "rows": sorted([*rows.values(), *calls.values()], key=str),
                 "references": sorted(references.values())}
+
+
+def same_relation(answer, explored):
+    """Whether Explore lists what the classic answer does, and the callers that one counts and leaves out (#1783).
+
+    Those are unproven callers that point elsewhere. Explore leaves out only the proven ones, so it has none left.
+    """
+    extra = [row for row in explored["rows"] if row not in answer["rows"]]
+    as_classic = {**explored, "rows": [row for row in explored["rows"] if row in answer["rows"]], "left out": len(extra)}
+    return (not explored["left out"] and as_classic == answer
+            and all(row["binding"] == "pointsElsewhere" and row["reason"] not in PROVED for row in extra))
 
 
 def materialize(fixture, into):
@@ -732,7 +744,7 @@ def check(fixture, tools, work):
                 symbol, asked = asker.declaration(case)
                 want = compare.truth(case, asked, by_build, sources, name, repaired)
                 answer, explored = asker.standalone(symbol), asker.explore(symbol)
-                if explored != answer:
+                if not same_relation(answer, explored):
                     found[f"{case['name']}: Explore differs from trellis_incoming_calls"] += 1
                 statuses[answer["status"]] += 1
                 here = compare.listed(want, answer)

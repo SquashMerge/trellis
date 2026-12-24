@@ -1298,7 +1298,7 @@ fn page_packages(data: &mut Value, packages: &[Value], used: &std::collections::
 /// The `package` group of a native module in no app (#837). An app's group is its manifest
 /// path, which always ends in a manifest file name (`Cargo.toml`, `package.json`,
 /// `pyproject.toml`), so the two never collide.
-const NO_APP: &str = "noApp";
+pub(super) const NO_APP: &str = "noApp";
 
 /// One endpoint's group (#775): an external destination is its own package identity; a
 /// native module is its app's manifest path or [`NO_APP`] (`package`, #837), or its
@@ -1331,14 +1331,14 @@ fn group_key(endpoint: &Value, group: &Grouping, apps: Option<&Value>) -> GroupK
 /// A group row's target: a native group, an external package (its identity, serialized),
 /// or unresolved sites. Rows order targets in this order.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum GroupKey {
+pub(super) enum GroupKey {
     Native(String),
     External(String),
     Unresolved,
 }
 
 impl GroupKey {
-    fn value(&self) -> Value {
+    pub(super) fn value(&self) -> Value {
         match self {
             Self::Native(key) => json!(key),
             Self::External(identity) => serde_json::from_str(identity).unwrap_or(Value::Null),
@@ -1347,13 +1347,29 @@ impl GroupKey {
     }
 }
 
-/// #775: replace the file-level arrays of one references:v2 result with `groups`, rows
-/// `{source,target,sites,production,test}` that sum every edge's exact `count` and every
-/// unresolved site (target null) by source and target group. Production and test split
-/// as the file-level arrays do (an unresolved site by its own role). Rows are ordered by
-/// sites, largest first, then source and target. `modules` and the file-level arrays
-/// are left empty; counts, `externalPackages`, limitations and the pin are unchanged.
-fn group_references(data: &mut Value, group: &Grouping, apps: Option<&Value>) {
+/// One aggregated row of a references:v2 result (#775).
+pub(super) struct ReferenceGroup {
+    pub(super) source: String,
+    pub(super) target: GroupKey,
+    pub(super) production: u64,
+    pub(super) test: u64,
+}
+
+impl ReferenceGroup {
+    pub(super) fn sites(&self) -> u64 {
+        self.production + self.test
+    }
+}
+
+/// #775: the groups of one references:v2 result's file-level arrays, which sum every edge's
+/// exact `count` and every unresolved site (target null) by source and target group.
+/// Production and test split as the file-level arrays do (an unresolved site by its own
+/// role). They are ordered by sites, largest first, then source and target.
+pub(super) fn reference_groups(
+    data: &Value,
+    group: &Grouping,
+    apps: Option<&Value>,
+) -> Vec<ReferenceGroup> {
     use std::collections::BTreeMap;
     let mut sums: BTreeMap<(String, GroupKey), [u64; 2]> = BTreeMap::new();
     let mut add = |source: &Value, target: GroupKey, test: bool, sites: u64| {
@@ -1377,13 +1393,28 @@ fn group_references(data: &mut Value, group: &Grouping, apps: Option<&Value>) {
         let test = row["site"]["role"] == "test";
         add(&row["source"], GroupKey::Unresolved, test, 1);
     }
-    let mut rows: Vec<_> = sums.into_iter().collect();
-    rows.sort_by_key(|(_, [production, test])| std::cmp::Reverse(production + test));
-    data["groups"] = rows
+    let mut rows: Vec<_> = sums
         .into_iter()
-        .map(|((source, target), [production, test])| {
-            json!({"source":source,"target":target.value(),"sites":production + test,
-                "production":production,"test":test})
+        .map(|((source, target), [production, test])| ReferenceGroup {
+            source,
+            target,
+            production,
+            test,
+        })
+        .collect();
+    rows.sort_by_key(|row| std::cmp::Reverse(row.sites()));
+    rows
+}
+
+/// #775: replace the file-level arrays with `groups`, one `{source,target,sites,production,
+/// test}` row per [`reference_groups`] group. `modules` and the file-level arrays are left
+/// empty; counts, `externalPackages`, limitations and the pin are unchanged.
+fn group_references(data: &mut Value, group: &Grouping, apps: Option<&Value>) {
+    data["groups"] = reference_groups(data, group, apps)
+        .into_iter()
+        .map(|row| {
+            json!({"source":row.source,"target":row.target.value(),"sites":row.sites(),
+                "production":row.production,"test":row.test})
         })
         .collect();
     for field in ["modules", "production", "tests", "unresolved"] {

@@ -523,6 +523,27 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
             }
         }
 
+        // The structure aspect sums the outbound relation, so it is no more complete (#1783).
+        for (target, kind) in [("src", "directory"), ("core", "layer"), (".", "workspace")] {
+            for (paths, expected) in [("nowhere/**", true), ("src/**", false)] {
+                let answer = explore.explore(json!({"schemaVersion":1,"target":target,
+                    "kind":kind,"aspects":["structure"],"detail":detail,"paths":[paths]}));
+                success(&answer);
+                let meta = &section(&answer, "structure")["meta"];
+                let completeness = &meta["references"]["out"]["completeness"];
+                assert_eq!(none(completeness), expected, "{kind} {paths}: {answer}");
+                assert_eq!(
+                    codes(&answer).contains(&"noFileSelected"),
+                    expected,
+                    "{answer}"
+                );
+                if expected {
+                    assert_eq!(completeness["status"], "partial", "{kind}: {answer}");
+                    assert_eq!(meta["labels"]["partial"], true, "{kind}: {answer}");
+                }
+            }
+        }
+
         let users = explore.explore(json!({"schemaVersion":1,"target":"core","kind":"layer",
             "aspects":["rules"],"detail":detail,"paths":["nowhere/**"]}));
         success(&users);
