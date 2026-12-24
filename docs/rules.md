@@ -965,6 +965,8 @@ role selects (`typeRelationship` evidence). Then:
   completely; otherwise it stays `unknown` with `call_binding_incomplete`. Forbidden
   type relationships never conform by absence.
 
+*Amended by [#1872: a rule's calls include those in closures](amendments/rules/1872-calls-in-closures.md): a call in a closure counts for its nearest named function, or without one for the container around it.*
+
 Unbound, stale, ambiguous, unresolved and dispatched (virtual, interface, dynamic or
 unknown dispatch) calls, and targets a role selects only by `extends`/`implements`
 selector, are uncertain. A rule instance whose declaration is certainly selected

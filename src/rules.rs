@@ -1173,6 +1173,9 @@ mod unassigned_tests;
 mod rules_for_tests;
 
 #[cfg(test)]
+mod closure_call_tests;
+
+#[cfg(test)]
 pub(crate) mod inheritance_tests;
 
 /// The `within` call classifier of `snapshot`, as a rules part builds it (#1266).

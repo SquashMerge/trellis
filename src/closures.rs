@@ -14,6 +14,11 @@ pub(crate) fn is_closure(declaration: &Declaration) -> bool {
     declaration.kind == "anonymousFunction"
 }
 
+/// The #801 executable containers that are neither a function nor a closure.
+fn is_container(kind: &str) -> bool {
+    matches!(kind, "module" | "namespace" | "type" | "implementation")
+}
+
 fn is_function(kind: &str) -> bool {
     matches!(kind, "function" | "method" | "constructor")
 }
@@ -74,6 +79,8 @@ struct Closure {
     function: Option<String>,
     /// The closure directly around it inside that function.
     outer: Option<String>,
+    /// With no named function around it, the innermost other executable container.
+    container: Option<String>,
 }
 
 /// One document's closures, by syntax ID.
@@ -165,8 +172,12 @@ impl Closures {
             if is_function(&declaration.kind)
                 || is_closure(inner) && names_value(declaration, inner)?
             {
-                let function = Some(declaration.syntax_id.clone());
-                return Ok((Closure { function, outer }, holders));
+                let closure = Closure {
+                    function: Some(declaration.syntax_id.clone()),
+                    outer,
+                    container: None,
+                };
+                return Ok((closure, holders));
             }
             if !is_closure(declaration) {
                 holders.push(declaration);
@@ -175,13 +186,29 @@ impl Closures {
             }
             inner = declaration;
         }
-        let function = None;
-        Ok((Closure { function, outer }, holders))
+        let closure = Closure {
+            function: None,
+            outer,
+            container: holders
+                .iter()
+                .find(|holder| is_container(&holder.kind))
+                .map(|holder| holder.syntax_id.clone()),
+        };
+        Ok((closure, holders))
     }
 
     /// The nearest named function around the closure `id`, if one holds it.
     pub(crate) fn function(&self, id: &str) -> Option<&str> {
         self.closures.get(id)?.function.as_deref()
+    }
+
+    /// #1872: each closure and the declaration a rule counts its calls for: its named function,
+    /// or without one the container that would own the calls if there were no closure.
+    pub(crate) fn counted_for(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.closures.iter().filter_map(|(id, closure)| {
+            let owner = closure.function.as_ref().or(closure.container.as_ref())?;
+            Some((id.as_str(), owner.as_str()))
+        })
     }
 
     /// The closures whose calls belong to `id`: of a function, those it is the nearest named
