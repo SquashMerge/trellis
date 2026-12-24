@@ -4351,8 +4351,8 @@ fn a_producer_site_in_an_unnamed_function_keeps_its_owner() {
     let [row] = rows.as_mut_slice() else {
         panic!("expected the fixture's selected reference")
     };
-    let mut owners = |row: &crate::store::mcp_read::McpProducerReference| {
-        let shown = project_display(&snapshot, &selection, vec![row.clone()], &mut || Ok(()));
+    let owners = |snapshot: &_, row: &crate::store::mcp_read::McpProducerReference| {
+        let shown = project_display(snapshot, &selection, vec![row.clone()], &mut || Ok(()));
         let shown = shown.unwrap().data;
         shown["production"]
             .as_array()
@@ -4363,7 +4363,7 @@ fn a_producer_site_in_an_unnamed_function_keeps_its_owner() {
             .map(|site| (site["ownerSyntaxId"].clone(), site["owner"].clone()))
             .collect::<Vec<_>>()
     };
-    let before = owners(row);
+    let before = owners(&snapshot, row);
     assert_eq!(before.len(), 1);
     let doc = snapshot
         .documents
@@ -4388,7 +4388,7 @@ fn a_producer_site_in_an_unnamed_function_keeps_its_owner() {
     unnamed.header.modifiers = vec!["function".into()];
     row.fact.owner_syntax_id = Some(unnamed.syntax_id.clone());
     doc.declarations.push(unnamed);
-    assert_eq!(owners(row), before);
+    assert_eq!(owners(&snapshot, row), before);
 }
 
 #[test]
