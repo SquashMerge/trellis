@@ -352,5 +352,157 @@
       },
       "type": "object"
     }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Show the user an Explore target in open Trellis viewers: a symbol's `sequence` (default) or `class`, or a file's `source` at `line`. Changes only what viewers display.",
+    "inputSchema": {
+      "$defs": {
+        "Basis": {
+          "additionalProperties": false,
+          "properties": {
+            "indexGeneration": {
+              "type": "string"
+            },
+            "indexRevision": {
+              "$ref": "#/$defs/UInt"
+            }
+          },
+          "required": [
+            "indexGeneration",
+            "indexRevision"
+          ],
+          "type": "object"
+        },
+        "UInt": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false,
+      "else": {
+        "properties": {
+          "kind": {
+            "const": "symbol"
+          },
+          "view": {
+            "enum": [
+              "sequence",
+              "class"
+            ]
+          }
+        }
+      },
+      "if": {
+        "required": [
+          "line"
+        ]
+      },
+      "properties": {
+        "expectedBasis": {
+          "$ref": "#/$defs/Basis"
+        },
+        "kind": {
+          "enum": [
+            "symbol",
+            "file"
+          ]
+        },
+        "line": {
+          "type": "integer"
+        },
+        "schemaVersion": {
+          "const": 1
+        },
+        "target": {
+          "type": "string"
+        },
+        "view": {
+          "enum": [
+            "sequence",
+            "class",
+            "source"
+          ]
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "target"
+      ],
+      "then": {
+        "properties": {
+          "kind": {
+            "const": "file"
+          },
+          "view": {
+            "const": "source"
+          }
+        }
+      },
+      "type": "object"
+    },
+    "name": "trellis_show",
+    "outputSchema": {
+      "properties": {
+        "catchingUp": {
+          "type": "boolean"
+        },
+        "data": {
+          "properties": {
+            "candidates": {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "generation": {
+              "type": [
+                "null",
+                "number"
+              ]
+            },
+            "message": {
+              "type": "string"
+            },
+            "outcome": {
+              "type": "string"
+            },
+            "view": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "error": {
+          "type": "object"
+        },
+        "evidenceBasis": {
+          "type": "object"
+        },
+        "partial": {
+          "type": "boolean"
+        },
+        "requestId": {
+          "type": [
+            "number",
+            "string"
+          ]
+        },
+        "schemaVersion": {
+          "type": "number"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    }
   }
 ]

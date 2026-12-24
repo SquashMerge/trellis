@@ -3799,7 +3799,10 @@ mod relay_failure_tests {
         ] {
             assert!(explicit_selection(valid, set).is_some(), "{set:?}");
             assert!(explicit_selection(invalid, set).is_none(), "{set:?}");
-            for (request, code) in [(valid, "daemon_unavailable"), (invalid, "invalid_request")] {
+            for (request, code) in [
+                (valid, "workspace_selection_failed"),
+                (invalid, "invalid_request"),
+            ] {
                 let reply = mcp_failure(request, "daemon_unavailable", workspace, set);
                 let error = &reply["result"]["structuredContent"]["error"];
                 assert_eq!(error["code"], code, "{set:?}: {reply}");
