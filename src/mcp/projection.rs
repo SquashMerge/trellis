@@ -758,7 +758,12 @@ pub fn coverage_documents(
 
 /// The bytes of describe's complete JSON-RPC response line for `envelope`, LF included.
 pub fn line_bytes(id: &Value, envelope: &Value, modern: bool) -> usize {
-    let result = super::tools::result("trellis_workspace_describe", envelope.clone(), modern);
+    line_bytes_of("trellis_workspace_describe", id, envelope, modern)
+}
+
+/// [`line_bytes`] of the tool `name`, whose text summary the line holds.
+fn line_bytes_of(name: &str, id: &Value, envelope: &Value, modern: bool) -> usize {
+    let result = super::tools::result(name, envelope.clone(), modern);
     serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"result":result}))
         .map_or(usize::MAX, |line| line.len() + 1)
 }
@@ -1228,6 +1233,8 @@ fn symbols(
     }
     Ok(last)
 }
+
+pub(super) mod targets;
 
 #[cfg(test)]
 mod find_tests;

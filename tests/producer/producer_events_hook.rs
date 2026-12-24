@@ -224,7 +224,13 @@ fn pending_with_tools(home: &Path, root: &Path, session: &str, tools: Option<&st
 fn explore_profile_1775_events_pending_wire_and_delivery() {
     use trellis::daemon::{client, protocol};
 
-    for tools in [None, Some("explore"), Some("default"), Some("all")] {
+    for tools in [
+        None,
+        Some("explore"),
+        Some("preview"),
+        Some("default"),
+        Some("all"),
+    ] {
         let (_temp, home, root) = no_daemon();
         let listener = std::os::unix::net::UnixListener::bind(daemon_socket(&home)).unwrap();
         let served = std::thread::spawn(move || {
@@ -275,6 +281,7 @@ fn explore_profile_1775_events_pending_wire_and_delivery() {
     let selections = [
         ("omitted", None),
         ("explore", Some("explore")),
+        ("preview", Some("preview")),
         ("default", Some("default")),
         ("all", Some("all")),
     ];
@@ -294,7 +301,7 @@ fn explore_profile_1775_events_pending_wire_and_delivery() {
             reply["result"]["ready"] == true
         })
     });
-    assert_eq!(hook_status(&world)["hookSessions"], 4);
+    assert_eq!(hook_status(&world)["hookSessions"], 5);
     world.emitting();
     let imported = world.run(&[]);
     assert_eq!(
@@ -310,7 +317,6 @@ fn explore_profile_1775_events_pending_wire_and_delivery() {
         json!(7),
         json!([]),
         json!({}),
-        json!("preview"),
         json!("full"),
         json!("unknown"),
     ] {
@@ -320,7 +326,7 @@ fn explore_profile_1775_events_pending_wire_and_delivery() {
             refused["error"]
                 .as_str()
                 .unwrap()
-                .starts_with("invalid_request"),
+                .starts_with("invalid_request: toolSet must be default, all, explore or preview"),
             "{refused}"
         );
     }
@@ -349,7 +355,7 @@ fn explore_profile_1775_events_pending_wire_and_delivery() {
             lines.starts_with("Trellis: JavaScript semantic evidence is fresh at index revision "),
             "{lines}"
         );
-        let guidance = if tools == Some("explore") {
+        let guidance = if matches!(tools, Some("explore" | "preview")) {
             "trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"declaration\"]}"
         } else {
             "trellis_workspace_describe"
@@ -359,7 +365,13 @@ fn explore_profile_1775_events_pending_wire_and_delivery() {
             "{lines}"
         );
         // A rendering selection is not session identity: none registers or redelivers.
-        for next_tools in [None, Some("explore"), Some("default"), Some("all")] {
+        for next_tools in [
+            None,
+            Some("explore"),
+            Some("preview"),
+            Some("default"),
+            Some("all"),
+        ] {
             let mut payload = json!({"session":session,"workspace":world.checkout.root});
             if let Some(tools) = next_tools {
                 payload["toolSet"] = json!(tools);
@@ -372,7 +384,7 @@ fn explore_profile_1775_events_pending_wire_and_delivery() {
             );
         }
     }
-    assert_eq!(hook_status(&world)["hookSessions"], 4);
+    assert_eq!(hook_status(&world)["hookSessions"], 5);
     assert_eq!(world.run_ids().len(), 1, "only the owner's manual run");
     assert!(auto_records(&world).is_empty());
 }

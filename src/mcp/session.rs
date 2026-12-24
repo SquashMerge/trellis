@@ -192,19 +192,19 @@ impl Session {
             // The skills extension (#1437) is declared only by modern discovery, so a
             // legacy connection keeps answering its methods as unknown. No list pages:
             // a cursor was never issued, so any cursor is invalid.
-            "skills/list" if modern && only_meta => Action::Skills(
-                if matches!(self.tool_set, super::catalog::ToolSet::Explore) {
+            "skills/list" if modern && only_meta => {
+                Action::Skills(if self.tool_set.explore_text() {
                     Method::ListEmpty
                 } else {
                     Method::List
-                },
-            ),
+                })
+            }
             "resources/list" if modern && only_meta => Action::Skills(Method::ListResources),
             "resources/templates/list" if modern && only_meta => {
                 Action::Skills(Method::ListTemplates)
             }
             "skills/get" | "resources/read" if modern => {
-                if matches!(self.tool_set, super::catalog::ToolSet::Explore) {
+                if self.tool_set.explore_text() {
                     return Err(bad(-32602));
                 }
                 let uri = obj

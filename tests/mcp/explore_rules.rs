@@ -309,7 +309,7 @@ fn explore_hint(row: &mut Value) {
 }
 
 /// Every tool name an answer carries, as a `tool` field or in any text, is Explore's.
-fn names_only_explore(answer: &Value) {
+pub(crate) fn names_only_explore(answer: &Value) {
     fn walk(value: &Value, answer: &Value) {
         match value {
             Value::Object(fields) => {

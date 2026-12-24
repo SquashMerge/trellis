@@ -25,6 +25,8 @@ candidates are already their readable selector and have no `label`.
 Labels are derived only for the at most five candidates returned. #1639's ranking, its
 bounds and its five-candidate limit are unchanged.
 
+*Amended by [#1744: `trellis_search`, and the `preview` tool set](1744-trellis-search.md): its hits carry the same `label`.*
+
 ## The type-member candidate
 
 When the literal is an indexed document path, `::` and one further segment with no

@@ -403,6 +403,7 @@ incoming `scopeCoverage` and the lookup alternatives other tools return keep the
   The byte fit uses the smaller compact frame, so more items may fit, and `truncationReason`
   can be `limit` where the full answer is `response_bytes`. Byte ranges, display keys,
   revisions and proofs need the full answer.
+  *Amended by [#1744: `trellis_search`, and the `preview` tool set](amendments/mcp-readonly-pilot-contract/1744-trellis-search.md): its rows are always compact, in their own shape.*
 - **Compact graph node keys.** Each compact `trellis_call_graph` node declaration adds the
   required `stableLookupKey:Text|null`, the node's #593 stable lookup key, or null when it
   has none (a partial Rust impl parse). This is the cheap, durable handle for follow-up
@@ -863,6 +864,7 @@ Input `{schemaVersion:1,workspace?:string,query:string,limit?:UInt,expectedBasis
 - **Bounds:** the 65,536-byte cap applies to the whole structured-content-plus-summary JSON-RPC line, including LF and its scope rows. Emit the longest fitting ordered symbol prefix and recompute its coverage, provenance and warnings. If the first hit cannot fit but the empty prefix does, return `symbols:[],documents:[]`, `truncated:true`, `truncationReason:"response_bytes"` (not a false negative). Only a fixed empty-prefix envelope that cannot fit is `range_too_large`. No pagination or path/kind filter.
 
 *Amended by [#1674: completeness per answer, not per document](amendments/mcp-readonly-pilot-contract/1674-answer-completeness.md).*
+*Amended by [#1744: `trellis_search`, and the `preview` tool set](amendments/mcp-readonly-pilot-contract/1744-trellis-search.md): `match:"name"` gives this relation as Explore targets, in `preview`.*
 
 ### `trellis_search_symbols` (#211)
 
@@ -875,6 +877,8 @@ the output prefix, so a filtered search can return up to `limit` hits of that ro
 role value, including explicit null, is typed `invalid_request`. No other filter, score/debug
 flag, backend selector, cursor, indexing flag or `view` is accepted. Backend configuration is
 not a new tool input.
+
+*Amended by [#1744: `trellis_search`, and the `preview` tool set](amendments/mcp-readonly-pilot-contract/1744-trellis-search.md): `match:"meaning"` gives this relation as Explore targets, in `preview`.*
 
 Data exactly `{role:"any"|"production"|"test",hits:SearchHit[],documents:DocumentRef[],coverage:Coverage[],
 scopeCoverage:LanguageStatus[],provenance:Provenance[],searchIndex:SearchIndexStatus}`.

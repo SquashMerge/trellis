@@ -39,6 +39,8 @@ Classic prompt composition and the neutral `prompts/list` text are unchanged.
 
 ## Events and hook rendering
 
+*Amended by [#1744: the `preview` rendering selection](1744-trellis-search.md#the-preview-set).*
+
 Explore's `evidence.fresh` description and fixed hook sentence point to
 `trellis_explore {target:".",kind:"workspace",aspects:["declaration"]}`.
 Its `rules.deviations_changed` description and both complete and incomplete
