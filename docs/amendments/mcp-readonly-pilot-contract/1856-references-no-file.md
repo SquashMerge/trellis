@@ -16,13 +16,13 @@ When a `trellis_references` answer searches no document, in every `groupBy` mode
 
 - `completeness.status` is `partial`, although `unprovenSites` and `gapDocuments` are 0, and
   so the envelope's `partial` is true;
-- `completeness.note` says that no indexed file matches the filters, and that `prefix` is a
-  directory;
+- `completeness.note` says that no indexed file matches, and names only the filters that were
+  given; when `prefix` is one of them, it adds that `prefix` is a directory of source files.
+  Without a filter it says that the index has no files;
 - `warnings` has the new code `noFileSelected`, with the same message and null provenance,
   before `syntaxOnly`.
 
-This includes an empty index, where no filter is needed to select nothing. A selected file
-that was searched and has no references is still `complete`.
+A selected file that was searched and has no references is still `complete`.
 
 ## Explore
 

@@ -637,12 +637,12 @@ impl Section {
         };
         // #1856: a relation without a file to search proves nothing, whatever its counts say.
         for (relation, pointer) in &self.no_file {
-            let message = crate::references::completeness::no_relation_file(relation);
+            let message = json!(crate::references::completeness::no_relation_file(relation));
             let completeness = meta
                 .pointer_mut(pointer)
                 .context("store_unavailable: explore completeness absent")?;
             completeness["status"] = json!("partial");
-            completeness["note"] = json!(message);
+            completeness["note"] = message.clone();
             let mut none = labels();
             none["partial"] = json!(true);
             none["warnings"] = json!([architecture::no_file_warning(&message)]);

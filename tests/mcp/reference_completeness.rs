@@ -68,6 +68,24 @@ fn gap_paths(completeness: &Value) -> Vec<&str> {
         .collect()
 }
 
+/// #1856: a `trellis_references` answer that searched no file: its note, and one warning with
+/// the same message.
+fn assert_no_file(answer: &Value, note: &str) {
+    let completeness = &answer["data"]["completeness"];
+    assert_eq!(completeness["status"], "partial", "{answer}");
+    assert_eq!(completeness["note"], note, "{answer}");
+    let warnings: Vec<_> = answer["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|warning| warning["code"] == "noFileSelected")
+        .collect();
+    assert_eq!(
+        json!(warnings),
+        json!([{"code":"noFileSelected","message":note,"provenanceId":null}])
+    );
+}
+
 /// Outbound answers: filters that select no file say so and are partial (#1856); a clean file
 /// is complete and not partial; an opaque token tree makes its own file's answer partial with
 /// a located, coded gap; an unresolved import is an unproven site, not a gap.
@@ -77,14 +95,29 @@ async fn reference_completeness_scopes_outbound_answers() {
     let mut all = checkout.session(ToolSet::All);
 
     // #1856: filters that select no file prove nothing: a glob or directory that isn't there,
-    // a file given as `prefix`, and `paths` outside `prefix`.
-    for filters in [
-        json!({"paths":["nowhere/**"]}),
-        json!({"prefix":"no_such_directory"}),
-        json!({"prefix":"src/clean.rs"}),
-        json!({"paths":["src/clean.rs"],"prefix":"web"}),
-        json!({"prefix":"no_such_directory","groupBy":"directory"}),
-        json!({"prefix":"no_such_directory","groupBy":"package"}),
+    // a file given as `prefix`, and `paths` outside `prefix`. The note names the filters given.
+    for (filters, named) in [
+        (json!({"paths":["nowhere/**"]}), "`paths`."),
+        (
+            json!({"prefix":"no_such_directory"}),
+            "`prefix`; `prefix` is a directory of source files.",
+        ),
+        (
+            json!({"prefix":"src/clean.rs"}),
+            "`prefix`; `prefix` is a directory of source files.",
+        ),
+        (
+            json!({"paths":["src/clean.rs"],"prefix":"web"}),
+            "`paths` and `prefix` together; `prefix` is a directory of source files.",
+        ),
+        (
+            json!({"prefix":"no_such_directory","groupBy":"directory"}),
+            "`prefix`; `prefix` is a directory of source files.",
+        ),
+        (
+            json!({"prefix":"no_such_directory","groupBy":"package"}),
+            "`prefix`; `prefix` is a directory of source files.",
+        ),
     ] {
         let empty = references(&mut all, filters);
         let completeness = &empty["data"]["completeness"];
@@ -93,13 +126,7 @@ async fn reference_completeness_scopes_outbound_answers() {
         assert_eq!(completeness["unprovenSites"], 0);
         assert_eq!(completeness["gapDocuments"], 0);
         assert_eq!(completeness["limits"], json!(["structuralConventions"]));
-        assert!(
-            completeness["note"]
-                .as_str()
-                .unwrap()
-                .starts_with("No indexed file matches"),
-            "{empty}"
-        );
+        assert_no_file(&empty, &format!("No indexed file matches {named}"));
         assert_eq!(empty["partial"], true);
         assert_eq!(codes(&empty), ["noFileSelected", "syntaxOnly"]);
         assert_eq!(empty["data"]["semanticComplete"], false);
@@ -431,19 +458,22 @@ async fn reference_completeness_first_rows_keep_partial_and_complete() {
 async fn reference_completeness_without_a_file_covers_apps_and_an_empty_index() {
     let checkout = Checkout::new().await;
     let mut all = checkout.session(ToolSet::All);
-    for (paths, selected) in [("web/**", true), ("src/**", false)] {
-        let answer = references(&mut all, json!({"app":"web","paths":[paths]}));
-        assert_eq!(
-            codes(&answer).contains(&"noFileSelected"),
-            !selected,
-            "{paths}: {answer}"
-        );
-    }
+    let web = references(&mut all, json!({"app":"web","paths":["web/**"]}));
+    assert!(!codes(&web).contains(&"noFileSelected"), "{web}");
+    let none = references(&mut all, json!({"app":"web","paths":["src/**"]}));
+    assert_no_file(&none, "No indexed file matches `paths` and `app` together.");
+    let none = references(
+        &mut all,
+        json!({"app":"web","paths":["src/**"],"prefix":"src"}),
+    );
+    assert_no_file(
+        &none,
+        "No indexed file matches `paths`, `prefix` and `app` together; `prefix` is a directory of source files.",
+    );
+
     let empty = Checkout::with_files(&[("README.md", "nothing to index\n")]).await;
     let mut all = empty.session(ToolSet::All);
-    let answer = references(&mut all, json!({}));
-    assert_eq!(answer["data"]["completeness"]["status"], "partial");
-    assert!(codes(&answer).contains(&"noFileSelected"), "{answer}");
+    assert_no_file(&references(&mut all, json!({})), "The index has no files.");
 }
 
 /// #1856: Explore's `paths` select sources after the target resolves. A relation they leave no

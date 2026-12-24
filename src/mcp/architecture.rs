@@ -330,9 +330,14 @@ pub fn envelope_with(id: &Value, payload: Value, semantic: bool) -> Value {
     if let Some(warning) = completeness.and_then(reference_gap_warning) {
         warnings.push(warning);
     }
-    // #1856: no file was selected, so there was nothing to search.
-    if completeness.is_some_and(|c| c["note"] == crate::references::completeness::NO_FILE) {
-        warnings.push(no_file_warning(crate::references::completeness::NO_FILE));
+    // #1856: with nothing unproven and no gap, an answer is partial only because it searched no
+    // document.
+    if let Some(completeness) = completeness.filter(|completeness| {
+        completeness["status"] == "partial"
+            && completeness["unprovenSites"] == 0
+            && completeness["gapDocuments"] == 0
+    }) {
+        warnings.push(no_file_warning(&completeness["note"]));
     }
     if !semantic {
         warnings.push(json!({"code":"syntaxOnly","message":"Structural syntax evidence is not semantic dependency resolution","provenanceId":null}));
@@ -341,8 +346,8 @@ pub fn envelope_with(id: &Value, payload: Value, semantic: bool) -> Value {
         "warnings":warnings,"partial":partial,"truncated":false,"truncationReason":null})
 }
 
-/// #1856: the warning of an answer whose filters left no file to search.
-pub(super) fn no_file_warning(message: &str) -> Value {
+/// #1856: the warning of an answer that had no file to search.
+pub(super) fn no_file_warning(message: &Value) -> Value {
     json!({"code":"noFileSelected","message":message,"provenanceId":null})
 }
 

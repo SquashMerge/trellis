@@ -1912,11 +1912,11 @@ impl EvidenceResponse {
         let mut payload = match kind {
             "references" => {
                 let mut data = references.data;
-                // #1856: filters that select no file prove nothing, so the answer says so.
+                // #1856: a search of no document proves nothing, so the answer says so.
                 if references.scope.documents.is_empty() && !data["completeness"].is_null() {
                     data["completeness"]["status"] = serde_json::json!("partial");
                     data["completeness"]["note"] =
-                        serde_json::json!(crate::references::completeness::NO_FILE);
+                        serde_json::json!(crate::references::completeness::no_file(arguments));
                 }
                 data
             }
