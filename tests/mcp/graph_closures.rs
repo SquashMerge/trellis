@@ -390,6 +390,24 @@ fn unnamed_function_expressions_are_closures() {
                 assert!(graph.partial, "{text}");
             }
 
+            // Nor does a method assigned to a prototype, a name that isn't alone, or a name in a
+            // static block.
+            for text in [
+                format!(
+                    "function target() {{}}\nfunction Thing() {{}}\nThing.prototype.go = {value};\n"
+                ),
+                format!("function target() {{}}\nlet b;\nconst a = b = {value};\n"),
+                format!(
+                    "function target() {{}}\nclass C {{ static {{ const load = {value}; register(load); }} }}\n"
+                ),
+            ] {
+                let published = publish(&text, vec![bind("anonymous#0", 0, "target")]);
+                let callers = published.callers("target");
+                assert_eq!(nodes(&callers), [("target", 0), ("||", 1)], "{text}");
+                assert_eq!(callers.frontier[0].reason, FrontierReason::Closure);
+                assert!(callers.partial, "{text}");
+            }
+
             // A name in one still counts as a file-level name, unless something else hides it.
             // The module leaves out the calls directly in it.
             for (open, close, holder) in [("", "", "load"), ("function boot() {", "}", "boot")] {
@@ -412,32 +430,15 @@ fn unnamed_function_expressions_are_closures() {
                 }
             }
 
-            let value = value.replace("target();", "const load = () => target(); return { load };");
-            let text = format!("function target() {{}}\nconst api = {value};\n");
+            let wrapper =
+                value.replace("target();", "const load = () => target(); return { load };");
+            let text = format!("function target() {{}}\nconst api = {wrapper};\n");
             let published = publish(&text, vec![bind("anonymous#1", 0, "target")]);
             assert_eq!(
                 nodes(&published.callers("target")),
                 [("target", 0), ("||", 1), ("api", 1)],
                 "{text}"
             );
-
-            // Nor does a method assigned to a prototype, a name that isn't alone, or a name in a
-            // static block.
-            for text in [
-                format!(
-                    "function target() {{}}\nfunction Thing() {{}}\nThing.prototype.go = {value};\n"
-                ),
-                format!("function target() {{}}\nlet b;\nconst a = b = {value};\n"),
-                format!(
-                    "function target() {{}}\nclass C {{ static {{ const load = {value}; register(load); }} }}\n"
-                ),
-            ] {
-                let published = publish(&text, vec![bind("anonymous#0", 0, "target")]);
-                let callers = published.callers("target");
-                assert_eq!(nodes(&callers), [("target", 0), ("||", 1)], "{text}");
-                assert_eq!(callers.frontier[0].reason, FrontierReason::Closure);
-                assert!(callers.partial, "{text}");
-            }
         }
     }
 }
