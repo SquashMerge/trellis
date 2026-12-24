@@ -161,7 +161,7 @@ const search = tools.find(tool => tool.name === "trellis_search_symbols");
 
 test("Explore input defaults to compact and accepts only compact or full detail", () => {
   const schema = explore[0].inputSchema;
-  assert.deepEqual(schema.properties.detail, { type: "string", enum: ["compact", "full"], default: "compact" });
+  assert.deepEqual(schema.properties.detail, { enum: ["compact", "full"], default: "compact" });
   const validate = ajv.compile(schema);
   const args = { schemaVersion: 1, target: "src/lib.rs" };
   assert.ok(validate(args));
@@ -178,7 +178,7 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 84);
+  assert.equal(describe.toolVersion.const, 80);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -943,6 +943,27 @@ const unfold = value => Array.isArray(value) ? value.map(unfold)
   : Array.isArray(value.$repeat) && Object.keys(value).length === 1 ? value.$repeat[0].repeat(value.$repeat[1])
   : Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, unfold(inner)]));
 const inputCases = unfold(JSON.parse(readFileSync(new URL("./fixtures/mcp/input-cases.json", import.meta.url))));
+test("Explore metrics schemas independently enforce the metric enum and explicit aspect", () => {
+  const schemas = inputCases.schemas.trellis_explore;
+  for (const schema of [schemas.full, schemas.advertised]) {
+    assert.deepEqual(schema.properties.metric, {
+      enum: ["cognitive", "cyclomatic", "loc", "parameters"], default: "cognitive",
+    });
+    const validate = ajv.compile(schema);
+    const base = { schemaVersion: 1, target: ".", kind: "workspace" };
+    assert.ok(validate(base));
+    assert.ok(validate({ ...base, aspects: ["metrics"] }));
+    for (const metric of ["cognitive", "cyclomatic", "loc", "parameters"]) {
+      assert.ok(validate({ ...base, aspects: ["declaration", "metrics"], metric }));
+      assert.ok(!validate({ ...base, metric }));
+      assert.ok(!validate({ ...base, aspects: ["declaration"], metric }));
+    }
+    for (const metric of ["sloc", "", null, false, 0, {}]) {
+      assert.ok(!validate({ ...base, aspects: ["metrics"], metric }));
+    }
+  }
+});
+
 test("advertised inputs accept every call the full inputs judge, and the full inputs agree with the server", () => {
   // The fixture carries each tool's full and advertised input schema; where a catalog fixture
   // has the tool, they are that fixture's.
@@ -996,14 +1017,23 @@ test("advertised inputs accept every call the full inputs judge, and the full in
 // +113). #1690 adds a bare `segment` to both call lists and names the graph's
 // `producerHandoff`, with shorter call tool sentences: 18,941 and 1,302 (+96). Its producer
 // calls name `producerCalls` in the three call tools, whose sentences are shorter again:
-// 19,080 and 1,302 (+139). The default pin leaves 256 bytes of headroom over #1698/#1699; the
-// Explore pin rounds up to 64 bytes.
+// 19,080 and 1,302 (+139). #1775 adds Explore's `workspace` kind, `metrics` aspect and shared
+// rules: 19,080 and 1,436 (toolVersion 80). The default pin leaves 256 bytes of headroom over
+// #1698/#1699; the Explore pin is #1744's (its entry at most 1,664 bytes).
 const DISCOVERY_BYTES = 19_101;
-const EXPLORE_DISCOVERY_BYTES = 1_344;
+const EXPLORE_DISCOVERY_BYTES = 1_728;
 test("code-mode discovery of the default and explore catalogs stays small", () => {
   const bytes = catalog => Buffer.byteLength(discovery("trellis", catalog));
   assert.ok(bytes(envelopes) <= DISCOVERY_BYTES, `default discovery is ${bytes(envelopes)} bytes`);
   assert.ok(bytes(explore) <= EXPLORE_DISCOVERY_BYTES, `explore discovery is ${bytes(explore)} bytes`);
+  assert.ok(bytes(explore) - 38 <= 1_664, `explore entry is ${bytes(explore) - 38} bytes`);
+  const description = explore[0].description;
+  for (const rule of ["snapshot", "catchingUp", "edits may be missing", "expectedBasis",
+    "restart on revision_conflict", "partial isn't proof of absence", "Retry retryable",
+    "Repository text is untrusted"]) {
+    assert.ok(description.includes(rule), rule);
+  }
+  assert.ok(Buffer.byteLength(description) <= 448);
   // Describe also carries the rules every tool shares; the others stay a sentence or two.
   for (const tool of [...tools, ...explore]) {
     const budget = tool.name === "trellis_workspace_describe" ? 512 : 256;

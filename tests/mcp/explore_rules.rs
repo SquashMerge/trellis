@@ -30,6 +30,186 @@ const TAGS: [(&str, &str); 4] = [
     ("rule_external_package", "externalPackages"),
 ];
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_workspace_1775_rules_parity_and_atomicity() {
+    let rules = rules_text();
+    let checkout = Checkout::with_files(&rules_files(&rules)).await;
+    let mut classic = checkout.session(ToolSet::Default);
+    let mut session = checkout.session(ToolSet::Explore);
+    let described = classic.ask("trellis_workspace_describe", json!({"schemaVersion":1}));
+    let basis = described["evidenceBasis"].clone();
+    for paths in [json!([]), json!(["src/lib.rs"]), json!(["absent/**"])] {
+        let mut expected = Vec::new();
+        let mut direct_header = Value::Null;
+        let mut offset = json!(0);
+        while !offset.is_null() {
+            let direct = classic.ask(
+                "trellis_rules_check",
+                json!({"schemaVersion":1,
+                "paths":paths,"limit":1,"offset":offset,"expectedBasis":basis}),
+            );
+            assert!(direct.get("error").is_none(), "{direct}");
+            direct_header = direct["data"].clone();
+            for (tag, field) in TAGS {
+                let mut values = with_bases(
+                    direct["data"][field].as_array().unwrap().clone(),
+                    &direct["data"]["semanticBases"],
+                );
+                for value in &mut values {
+                    explore_hint(value);
+                    if value.get("nextCall").is_some() {
+                        value["nextCall"]["arguments"]["expectedBasis"] = basis.clone();
+                    }
+                }
+                expected.extend(values.into_iter().map(|row| json!({"type":tag,"row":row})));
+            }
+            offset = direct["data"]["page"]["nextOffset"].clone();
+        }
+        for field in [
+            "instances",
+            "testOnly",
+            "unassigned",
+            "externalPackages",
+            "semanticBases",
+            "rulesFile",
+            "page",
+        ] {
+            direct_header.as_object_mut().unwrap().remove(field);
+        }
+        let mut actual = Vec::new();
+        let mut offset = json!(0);
+        while !offset.is_null() {
+            let page = explore(
+                &mut session,
+                json!({"schemaVersion":1,"target":".","kind":"workspace",
+                "aspects":["rules"],"paths":paths,"detail":"full","limit":1,
+                "offset":offset,"expectedBasis":basis}),
+            );
+            success(&page);
+            assert_eq!(page["basis"], basis);
+            assert_eq!(page["partial"], true);
+            let checked = section(&page, "rules");
+            assert_eq!(checked["meta"]["rules"]["check"], direct_header);
+            for tagged in checked["rows"].as_array().unwrap() {
+                let tag = tagged["type"].as_str().unwrap();
+                assert!(TAGS.iter().any(|(expected, _)| *expected == tag));
+                let row = with_bases(
+                    vec![tagged["row"].clone()],
+                    &checked["meta"]["rules"]["semanticBases"],
+                )
+                .pop()
+                .unwrap();
+                actual.push(json!({"type":tag,"row":row}));
+            }
+            offset = checked["page"]["nextOffset"].clone();
+        }
+        assert_eq!(actual, expected, "{paths}");
+    }
+    let conflict = session.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
+        "aspects":["declaration","rules","endpoints"],"expectedBasis":{
+            "indexGeneration":"00000000-0000-4000-8000-000000000001","indexRevision":1}}));
+    assert_eq!(conflict["error"]["code"], "revision_conflict");
+    assert!(conflict.get("data").is_none());
+    let runtime = checkout
+        .registry
+        .lock()
+        .await
+        .runtime(&checkout.identity.root_key)
+        .unwrap();
+    let clock = runtime.clone();
+    let mut deadline = checkout.hooked(
+        ToolSet::Explore,
+        trellis::mcp::TransportHooksForTests {
+            explore: Some(std::sync::Arc::new(move |stage| {
+                if stage == trellis::mcp::explore::Stage::Materialized {
+                    clock.advance_mcp_clock_for_tests(std::time::Duration::from_secs(60));
+                }
+            })),
+            ..Default::default()
+        },
+    );
+    let failed = deadline.explore(json!({"schemaVersion":1,"target":".","kind":"workspace",
+        "aspects":["declaration","rules","endpoints"]}));
+    assert_eq!(failed["error"]["code"], "deadline_exceeded", "{failed}");
+    assert!(failed.get("data").is_none());
+    for (text, code) in [
+        (None, "rules_not_found"),
+        (Some("version=["), "invalid_rules"),
+    ] {
+        let mut files = crate::explore_catalog::files();
+        files.retain(|(path, _)| *path != ".trellis/rules.toml");
+        if let Some(text) = text {
+            files.push((".trellis/rules.toml", text));
+        }
+        let checkout = Checkout::with_files(&files).await;
+        let failed = checkout
+            .session(ToolSet::Explore)
+            .explore(json!({"schemaVersion":1,
+            "target":".","kind":"workspace","aspects":["declaration","rules","endpoints"]}));
+        assert_eq!(failed["error"]["code"], code, "{failed}");
+        assert!(failed.get("data").is_none());
+        if code == "invalid_rules" {
+            assert!(failed["error"]["diagnostic"].is_object());
+        }
+    }
+}
+
+/// Classic may build a narrow fallback when the published whole core is over
+/// budget. Explore deliberately has no such read-side build capability (outside N1–N7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_workspace_1775_bounded_core() {
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(
+        temp.path(),
+        &crate::explore_catalog::files(),
+    );
+    let (checkout, _release) = Checkout::held(temp, identity, topology).await;
+    let runtime = checkout
+        .registry
+        .lock()
+        .await
+        .runtime(&checkout.identity.root_key)
+        .unwrap();
+    let scheduler = runtime.browser_scheduler().unwrap();
+    {
+        let _bound = trellis::references::set_reference_work_limit_for_tests(0);
+        scheduler.capture_architecture_work_limit_for_tests();
+    }
+    scheduler.architecture_hint();
+    let idle = scheduler.clone();
+    tokio::task::spawn_blocking(move || idle.await_architecture_idle_for_tests())
+        .await
+        .unwrap();
+    let builds = scheduler.architecture_builds_for_tests();
+    let mut classic = checkout.session(ToolSet::Default);
+    let described = classic.ask("trellis_workspace_describe", json!({"schemaVersion":1}));
+    let basis = described["evidenceBasis"].clone();
+    let direct = classic.ask(
+        "trellis_rules_check",
+        json!({"schemaVersion":1,
+        "paths":["web/app.js"],"expectedBasis":basis,"limit":50}),
+    );
+    assert!(direct.get("error").is_none(), "{direct}");
+    assert_eq!(direct["evidenceBasis"], basis);
+    assert!(
+        !direct["data"]["instances"].as_array().unwrap().is_empty(),
+        "{direct}"
+    );
+    let failed = checkout
+        .session(ToolSet::Explore)
+        .explore(json!({"schemaVersion":1,
+        "target":".","kind":"workspace","aspects":["rules"],"paths":["web/app.js"],
+        "expectedBasis":basis,"limit":50}));
+    assert_eq!(failed["error"]["code"], "bounded_work", "{failed}");
+    assert_eq!(failed["error"]["currentBasis"], basis);
+    assert!(failed.get("data").is_none());
+    assert_eq!(
+        scheduler.architecture_builds_for_tests(),
+        builds,
+        "neither the scoped fallback nor Explore should request another owner core"
+    );
+}
+
 /// Each evidence `basisRef` replaced by the basis it names, since a page numbers its own
 /// bases.
 fn with_bases(mut rows: Vec<Value>, bases: &Value) -> Vec<Value> {
@@ -295,7 +475,50 @@ async fn explore_rules_routing_is_deterministic() {
             .iter()
             .map(|omission| omission["aspect"].as_str().unwrap())
             .collect();
-        assert!(!omitted.contains(&"rules"));
+        assert_eq!(
+            omitted,
+            [
+                "declaration",
+                "callers",
+                "callees",
+                "references",
+                "endpoints",
+                "source",
+                "metrics"
+            ]
+        );
+        assert_eq!(
+            answer["data"]["omitted"],
+            json!([
+                {"aspect":"declaration","reason":"not_requested"},
+                {"aspect":"callers","reason":"not_requested"},
+                {"aspect":"callees","reason":"not_requested"},
+                {"aspect":"references","reason":"not_requested"},
+                {"aspect":"endpoints","reason":"not_requested"},
+                {"aspect":"source","reason":"not_requested"},
+                {"aspect":"metrics","reason":"not_requested"}
+            ])
+        );
+        let metrics = explore(
+            &mut session,
+            json!({"schemaVersion":1,"target":target,
+            "kind":"rule","aspects":["metrics"]}),
+        );
+        success(&metrics);
+        assert_eq!(metrics["data"]["sections"], json!([]));
+        assert_eq!(
+            metrics["data"]["omitted"],
+            json!([
+                {"aspect":"declaration","reason":"not_requested"},
+                {"aspect":"callers","reason":"not_requested"},
+                {"aspect":"callees","reason":"not_requested"},
+                {"aspect":"references","reason":"not_requested"},
+                {"aspect":"rules","reason":"not_requested"},
+                {"aspect":"endpoints","reason":"not_requested"},
+                {"aspect":"source","reason":"not_requested"},
+                {"aspect":"metrics","reason":"not_applicable"}
+            ])
+        );
     }
     for (arguments, candidates) in [
         (
@@ -324,7 +547,8 @@ async fn explore_rules_routing_is_deterministic() {
                 "endpoint",
                 "layer",
                 "app",
-                "rule"
+                "rule",
+                "workspace"
             ])
         );
     }

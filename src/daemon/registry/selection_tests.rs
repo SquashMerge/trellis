@@ -77,6 +77,13 @@ fn cli_status_names_a_blocked_reconciliation_and_clears_after_recovery() {
     let blocker = runtime.cli_status().unwrap_err().to_string();
     // The reply and the row carry the typed cause, never the fault's path (#768).
     assert_eq!(blocker, "recovery_blocked: internal error");
+    assert_eq!(
+        runtime
+            .cli_status_with_args(&serde_json::json!({"coverageDocuments":true}))
+            .unwrap_err()
+            .to_string(),
+        blocker
+    );
     let row = resources.store.request_by_id(&queued.id).unwrap().unwrap();
     assert_eq!(row.state, "failed");
     assert_eq!(
@@ -92,6 +99,12 @@ fn cli_status_names_a_blocked_reconciliation_and_clears_after_recovery() {
         .force_root_transition_tick_for_tests()
         .unwrap();
     assert!(runtime.cli_status().is_ok());
+    assert_eq!(
+        runtime
+            .cli_status_with_args(&serde_json::json!({"coverageDocuments":true}))
+            .unwrap()["coverageDocuments"],
+        serde_json::json!([])
+    );
     assert_eq!(
         resources
             .store

@@ -367,7 +367,7 @@ fn cli_api_result(
 }
 
 /// `trellis events pending` (#1463): one poll of a client prompt hook's session. The payload
-/// is closed: `{session, workspace}`. The checkout is resolved read-only, as an MCP event
+/// is closed: `{session, workspace, toolSet?}`. The checkout is resolved read-only, as an MCP event
 /// stream resolves it: no marker, attachment, activation or Git. The reply lists the pending
 /// events as fixed sentences, now delivered, and `ready`: whether every one of the session's
 /// subscriptions has a baseline (adopted at registration when its kind was already observed,
@@ -383,9 +383,17 @@ fn events_pending_result(
         .filter(|payload| {
             payload
                 .keys()
-                .all(|key| key == "session" || key == "workspace")
+                .all(|key| matches!(key.as_str(), "session" | "workspace" | "toolSet"))
         })
-        .context("invalid_request: events_pending takes only session and workspace")?;
+        .context(
+            "invalid_request: events_pending takes only session, workspace and optional toolSet",
+        )?;
+    let tool_set = payload
+        .get("toolSet")
+        .map(|value| serde_json::from_value::<mcp::catalog::ToolSet>(value.clone()))
+        .transpose()
+        .map_err(|_| anyhow::anyhow!("invalid_request: toolSet must be default, all or explore"))?
+        .unwrap_or_default();
     let session = payload
         .get("session")
         .and_then(serde_json::Value::as_str)
@@ -404,7 +412,7 @@ fn events_pending_result(
             .hook_events_pending(session, &identity)
     });
     Ok(serde_json::json!({
-        "events": mcp::event_prompt::render(&poll.events),
+        "events": mcp::event_prompt::render_for(&poll.events, tool_set),
         "registered": poll.registered,
         "ready": poll.ready,
     }))
@@ -598,7 +606,14 @@ fn run_read(
     let checkout = in_read_scope(policy.read_scope, activation_deadline, || {
         activate_checkout(ctx, &identity, activation_deadline)
     })?;
-    let args = request.payload.get("args").context("missing args")?;
+    let args = request
+        .payload
+        .get("args")
+        .context(if operation == Operation::Status {
+            "invalid_argument: missing status args"
+        } else {
+            "missing args"
+        })?;
     // #1459: a rules diff's base worktree is selected and activated beside the head's, so the
     // first index of each runs at once.
     let base = select_base_checkout(ctx, &identity, args, activation_deadline)?;
@@ -834,7 +849,7 @@ impl SelectedRead<'_> {
             request_deadline,
         } = *self;
         match ctx.operation {
-            Operation::Status => checkout.cli_status(),
+            Operation::Status => checkout.cli_status_with_args(args),
             #[cfg(feature = "test-support")]
             Operation::SettledForTests => {
                 let at: Option<trellis::model::IndexPin> =
@@ -1229,7 +1244,7 @@ fn reply_to_read(
         std::thread::sleep(delay);
     }
     let expired_success = bounded && result.is_ok() && Instant::now() >= request_deadline;
-    let reply = protocol::Reply {
+    let mut reply = protocol::Reply {
         id: request.id,
         payload: match result {
             Ok(_) if expired_success => serde_json::json!({"error": "deadline_exceeded"}),
@@ -1237,6 +1252,19 @@ fn reply_to_read(
             Err(error) => serde_json::json!({"error": format!("{error:#}")}),
         },
     };
+    // Coverage documents have no cursor: charge the actual envelope before writing any
+    // bytes, and refuse an oversized complete list rather than dropping its tail.
+    if ctx.operation == Operation::Status
+        && request.payload["args"]["coverageDocuments"] == true
+        && serde_json::to_vec(&reply)?.len() > protocol::MAX_FRAME
+    {
+        reply = result_reply::<serde_json::Value>(
+            request.id,
+            Err(anyhow::anyhow!(
+                "response_too_large: status exceeds daemon frame limit"
+            )),
+        );
+    }
     if bounded {
         let transfer_window = Duration::from_secs(30);
         #[cfg(feature = "test-support")]

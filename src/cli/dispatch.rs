@@ -96,7 +96,16 @@ impl<'a> CliCall<'a> {
 pub(crate) fn cli_call(command: &Command) -> Result<CliCall<'_>> {
     let call = CliCall::new;
     Ok(match command {
-        Command::Status(args) => call("status", args, serde_json::json!({}), true),
+        Command::Status(args) => {
+            let mut payload = serde_json::json!({});
+            if args.coverage_documents {
+                payload["coverageDocuments"] = serde_json::json!(true);
+            }
+            if let Some(language) = &args.language {
+                payload["language"] = serde_json::json!(language);
+            }
+            call("status", &args.workspace, payload, true)
+        }
         #[cfg(feature = "test-support")]
         Command::TestSettled(args) => call(
             "settled_for_tests",
