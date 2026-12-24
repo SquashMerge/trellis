@@ -66,7 +66,7 @@ envelope only.
 | `unreadRulesFiles` | rules: nested rules files not read, as the file above absorbs their workspace | files |
 | `staleEvidence` | a row, or a document the section read, rests on evidence that isn't current | none |
 | `staleTarget`, `bindingAmbiguous`, `syntaxOnly` | as before | none |
-| `noFileSelected` | `paths` left a relation no file to search (#1856), or leave out every file of the target (#1863) | none |
+| `noFileSelected` | `paths` left a relation no file to search (#1856), or left `source`, `declaration` or a symbol's `rules` no file of the target to read (#1863) | none |
 | `indexEmpty` | a relation had no file to search, because the index has none, with or without `paths` (#1863) | none |
 | `coverageIncomplete` | partial for a reason no other code gives | none |
 
