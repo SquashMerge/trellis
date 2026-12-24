@@ -4063,6 +4063,55 @@ async fn waiting_client_gets_root_changed_for_lost_root_then_gc_lookup_is_not_fo
     );
 }
 
+/// #1888: a request committed, but not yet published as pending, when its root is lost does
+/// not keep the closed checkout from being released: its late publication changes nothing.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_request_published_after_root_loss_does_not_hold_the_checkout() {
+    let base = tempfile::tempdir().unwrap();
+    let lost = base.path().join("lost");
+    fs::create_dir(&lost).unwrap();
+    fs::write(lost.join("a.js"), "function lost() {}\n").unwrap();
+    let id = identity(&lost);
+    let mut registry = CheckoutRegistry::with_roots(roots(base.path()));
+    registry.attach_launch(1, &id).unwrap();
+    let runtime = registry.activate(&id.root_key).unwrap();
+    ready(&runtime).await;
+    let scheduler = runtime.browser_scheduler().unwrap();
+    let store =
+        trellis::testing::retry_admission(|| Store::open(roots(base.path()), identity(&lost)));
+    let (committed_tx, committed_rx) = std::sync::mpsc::channel();
+    let (publish, published) = std::sync::mpsc::channel::<()>();
+    store.set_after_enqueue_commit_hook_for_tests(move || {
+        committed_tx.send(()).unwrap();
+        let _ = published.recv();
+    });
+    let indexer = runtime.clone();
+    let options = trellis::indexer::IndexOptions::new(lost.clone());
+    let waiter = tokio::task::spawn_blocking(move || indexer.cli_index(&options));
+    entered(committed_rx, "the request's commit").await;
+    fs::rename(&lost, base.path().join("moved")).unwrap();
+    fs::create_dir(&lost).unwrap();
+    // The paused request has not woken the worker yet, so an edit does.
+    let _ = scheduler.submit_watch_event_for_tests(Ok(notify::Event::new(
+        notify::EventKind::Create(notify::event::CreateKind::Any),
+    )
+    .add_path(lost.join("a.js"))));
+    retired(&scheduler).await;
+    publish.send(()).unwrap();
+    let error = tokio::time::timeout(trellis::testing::HANG_BACKSTOP, waiter)
+        .await
+        .expect("waiting client was not answered")
+        .unwrap()
+        .expect_err("a lost root cannot complete its request");
+    assert!(error.to_string().starts_with("root_changed"), "{error:#}");
+    registry.disconnect(1);
+    assert!(
+        registry.release(&id.root_key).unwrap(),
+        "the late publication holds the closed checkout"
+    );
+}
+
 /// A CLI queue read may pass its first root check before rename, then lose
 /// the pathname to legitimate GC before it acquires SH. The protected second
 /// root check must preserve the accepted request's root_changed outcome.
