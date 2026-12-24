@@ -299,28 +299,61 @@ fn closures_without_a_function_stop_the_walk_and_say_so() {
             s::Language::Rust,
             "a.rs",
             "fn target() {}\nstatic RUN: fn() = || target();\n",
+            0,
         ),
         (
             s::Language::Java,
             "A.java",
             "class A {\n  static void target() {}\n  Runnable run = () -> target();\n}\n",
+            0,
         ),
         (
             s::Language::Javascript,
             "a.js",
             "function target() {}\nfunction wrap(f) {}\nconst run = wrap(() => { const inner = () => target(); });\n",
+            1,
         ),
         (
             s::Language::Python,
             "a.py",
             "def target():\n    pass\nlist(map(lambda: target(), []))\n",
+            0,
+        ),
+        // The closure ends with the name's declaration, but isn't its whole value.
+        (
+            s::Language::Python,
+            "a.py",
+            "def target():\n    pass\nentry = \"run\", lambda: target()\ndef run():\n    entry[1]()\n",
+            0,
+        ),
+        (
+            s::Language::Python,
+            "a.py",
+            "def target():\n    pass\nentry = fallback or lambda: target()\n",
+            0,
+        ),
+        (
+            s::Language::Python,
+            "a.py",
+            "def target():\n    pass\nsaved = handlers.on_click = lambda: target()\n",
+            0,
+        ),
+        (
+            s::Language::Javascript,
+            "a.js",
+            "function target() {}\nconst saved = handlers.onClick = () => target();\nfunction run() { handlers.onClick(); }\n",
+            0,
+        ),
+        (
+            s::Language::Javascript,
+            "a.js",
+            "function target() {}\nconst load = flag ? () => {} : () => target();\n",
+            1,
         ),
     ];
-    for (language, path, text) in cases {
+    for (language, path, text, nested) in cases {
         let mut spec = Spec::new(&[(path, text)]);
         spec.languages = vec![language];
-        // The innermost closure is the last in source order.
-        let nested = usize::from(language == s::Language::Javascript);
         spec.bindings = vec![bind(&format!("anonymous#{nested}"), 0, "target")];
         let published = publish(&spec);
         let callers = published.callers("target");
@@ -335,6 +368,256 @@ fn closures_without_a_function_stop_the_walk_and_say_so() {
         assert!(callers.partial && !callers.truncated, "{text}");
         assert_eq!(callers.hints, [] as [&str; 0], "{text}");
     }
+}
+
+/// The calls of a closure that no named function links to the declaration it is in are left out
+/// of that declaration's callees. The graph counts them in a `closure` row and is partial.
+#[test]
+fn callees_say_which_closure_calls_they_leave_out() {
+    let js = |text: &'static str| (s::Language::Javascript, "a.js", text);
+    let cases = [
+        (
+            (
+                s::Language::Rust,
+                "a.rs",
+                "fn target() {}\nstatic RUN: fn() = || target();\n",
+            ),
+            "RUN",
+            1,
+        ),
+        (
+            (
+                s::Language::Java,
+                "A.java",
+                "class A {\n  static void target() {}\n  Runnable run = () -> target();\n}\n",
+            ),
+            "run",
+            1,
+        ),
+        // The class's own code holds the closure.
+        (
+            (
+                s::Language::Java,
+                "A.java",
+                "class A {\n  static void target() {}\n  Runnable run = () -> target();\n}\n",
+            ),
+            "A",
+            1,
+        ),
+        (
+            js("function target() {}\nconst load = debounce(() => target());\n"),
+            "load",
+            1,
+        ),
+        // A local name isn't a function: the closure belongs to `form`.
+        (
+            js("function target() {}\nfunction form() { const onClick = () => target(); }\n"),
+            "onClick",
+            1,
+        ),
+        // Neither closure is the whole value.
+        (
+            js("function a() {}\nfunction b() {}\nconst load = flag ? () => a() : () => b();\n"),
+            "load",
+            2,
+        ),
+        (
+            (
+                s::Language::Python,
+                "a.py",
+                "def g():\n    pass\nload = f if c else lambda: g()\n",
+            ),
+            "load",
+            1,
+        ),
+    ];
+    for ((language, path, text), root, calls) in cases {
+        let mut spec = Spec::new(&[(path, text)]);
+        spec.languages = vec![language];
+        let published = publish(&spec);
+        let callees = published.callees(root);
+        assert_eq!(nodes(&callees), [(root, 0)], "{text}");
+        let [row] = &callees.frontier[..] else {
+            panic!("one row for {root}: {:?} {text}", callees.frontier);
+        };
+        assert_eq!(row.reason, FrontierReason::Closure, "{text}");
+        assert_eq!(row.node_id, callees.nodes[0].declaration.syntax_id);
+        assert_eq!(row.omitted_calls, calls, "{text}");
+        assert!(callees.partial && !callees.truncated, "{text}");
+        assert_eq!(callees.hints, [] as [&str; 0], "{text}");
+    }
+
+    // Reached from a caller, also at the depth limit.
+    let mut spec = Spec::new(&[(
+        "a.js",
+        "function target() {}\nconst load = debounce(() => target());\nfunction boot() { load(); }\n",
+    )]);
+    spec.languages = vec![s::Language::Javascript];
+    spec.bindings = vec![bind("boot", 0, "load")];
+    let published = publish(&spec);
+    for depth in [1, 3] {
+        let mut query = published.query("boot");
+        query.depth = depth;
+        let callees = published
+            .answer(&query, GraphDirection::Callees)
+            .outcome
+            .unwrap();
+        assert_eq!(nodes(&callees), [("boot", 0), ("load", 1)]);
+        assert_eq!(callees.frontier.len(), 1, "{depth}");
+        assert_eq!(callees.frontier[0].reason, FrontierReason::Closure);
+        assert!(callees.partial, "{depth}");
+    }
+
+    // A function in between owns its closure's calls, and a class says nothing of them. A
+    // local name whose closure the graph already read through its function leaves out nothing.
+    let mut spec = Spec::new(&[(
+        "a.js",
+        "function target() {}\nclass Panel {\n  middle = () => target();\n  draw() { [1].map(() => target()); }\n}\nfunction form() { const onClick = () => target(); onClick(); }\n",
+    )]);
+    spec.languages = vec![s::Language::Javascript];
+    spec.bindings = vec![bind("anonymous#2", 0, "target"), bind("form", 0, "onClick")];
+    let published = publish(&spec);
+    assert_eq!(published.callees("Panel").frontier, []);
+    let form = published.callees("form");
+    assert!(nodes(&form).contains(&("onClick", 1)));
+    assert_eq!(form.frontier, []);
+    assert!(!form.partial);
+}
+
+/// A typed name whose whole value is the closure is still that function.
+#[test]
+fn a_typed_name_is_the_function_of_its_closure() {
+    let mut spec = Spec::new(&[(
+        "a.ts",
+        "function target(): void {}\nconst load: (n: number) => void = async () => target();\n",
+    )]);
+    spec.languages = vec![s::Language::Typescript];
+    spec.bindings = vec![bind("anonymous#0", 0, "target")];
+    let callees = publish(&spec).callees("load");
+    assert_eq!(steps(&callees), [("load", "||")]);
+    assert_eq!(callees.frontier, []);
+}
+
+/// A closure that leads back to its own function, which holds it: each call is read once.
+#[test]
+fn a_root_closure_that_calls_its_function_counts_each_call_once() {
+    let mut spec = Spec::new(&[(
+        "a.rs",
+        "fn each(_: impl Fn()) {}\nfn go(n: u32) { each(|| { go(n); each(|| each(|| ())); }); }\n",
+    )]);
+    spec.bindings = vec![
+        bind("go", 0, "each"),
+        bind("anonymous#0", 0, "go"),
+        bind("anonymous#0", 1, "each"),
+        bind("anonymous#1", 0, "each"),
+    ];
+    let published = publish(&spec);
+    for (depth, omitted) in [(1, 1), (3, 0)] {
+        let mut query = published.query("anonymous#0");
+        query.depth = depth;
+        let callees = published
+            .answer(&query, GraphDirection::Callees)
+            .outcome
+            .unwrap();
+        let ids: std::collections::BTreeSet<_> =
+            callees.edges.iter().map(|edge| &edge.call.id).collect();
+        assert_eq!(ids.len(), callees.edges.len(), "{depth}");
+        assert_eq!(callees.edges.len(), 4 - omitted, "{depth}");
+        assert_eq!(callees.omitted.depth, omitted as u64, "{depth}");
+        // A byte cut keeps the step of each closure whose edge it keeps, and counts each
+        // dropped call once.
+        let answer = published.answer(&query, GraphDirection::Callees);
+        for count in 0..callees.edges.len() {
+            let prefix = answer.prefix(count).unwrap();
+            let dropped = (callees.edges.len() - count) as u64;
+            assert_eq!(prefix.omitted.response_bytes, dropped, "{depth} {count}");
+            for edge in &prefix.edges {
+                let root = &callees.nodes[0].declaration.syntax_id;
+                let named = prefix.nodes.iter().any(|node| {
+                    node.declaration.syntax_id == edge.from && node.declaration.name.is_some()
+                });
+                assert!(
+                    edge.from == *root
+                        || named
+                        || prefix.contains.iter().any(|step| step.to == edge.from),
+                    "{depth} {count}: a closure without its step"
+                );
+            }
+        }
+    }
+}
+
+/// The closure of a test function, as the root: its call of that function is filtered once.
+#[test]
+fn a_root_closure_in_a_test_counts_a_filtered_call_once() {
+    let mut spec = Spec::new(&[(
+        "a.rs",
+        "fn each(_: impl Fn()) {}\nfn target() {}\n#[test]\nfn check() { each(|| { target(); check(); }); }\n",
+    )]);
+    spec.bindings = vec![
+        bind("check", 0, "each"),
+        bind("anonymous#0", 0, "target"),
+        bind("anonymous#0", 1, "check"),
+    ];
+    let callees = publish(&spec).callees("anonymous#0");
+    assert_eq!(nodes(&callees), [("||", 0), ("target", 1)]);
+    assert_eq!((callees.edges.len(), callees.omitted.filtered), (1, 1));
+}
+
+/// A test closure in a production function: its calls are test calls, the function's own aren't.
+#[test]
+fn a_test_closure_in_a_production_function_is_filtered() {
+    let mut spec = Spec::new(&[(
+        "a.rs",
+        "fn each(_: impl Fn()) {}\nfn target() {}\nfn prod() { #[cfg(test)] each(|| target()); each(|| ()); }\n",
+    )]);
+    spec.bindings = vec![
+        bind("prod", 0, "each"),
+        bind("prod", 1, "each"),
+        bind("anonymous#0", 0, "target"),
+    ];
+    let published = publish(&spec);
+    let callees = published.callees("prod");
+    assert!(!nodes(&callees).contains(&("target", 1)));
+    assert_eq!(callees.contains, []);
+    assert_eq!(callees.omitted.filtered, 1);
+    let callers = published.callers("target");
+    assert_eq!(nodes(&callers), [("target", 0)]);
+    assert_eq!(callers.omitted.filtered, 1);
+    let mut query = published.query("prod");
+    query.include_tests = true;
+    let all = published
+        .answer(&query, GraphDirection::Callees)
+        .outcome
+        .unwrap();
+    assert_eq!(steps(&all), [("prod", "||")]);
+    assert!(nodes(&all).contains(&("target", 1)));
+}
+
+/// A named function in a closure keeps its own calls: only a call of it links the two.
+#[test]
+fn a_named_function_in_a_closure_keeps_its_calls() {
+    let mut spec = Spec::new(&[(
+        "a.rs",
+        "fn each(_: impl Fn()) {}\nfn target() {}\nfn outer() { each(|| { fn inner() { target(); } inner(); }); }\n",
+    )]);
+    spec.bindings = vec![
+        bind("outer", 0, "each"),
+        bind("inner", 0, "target"),
+        bind("anonymous#0", 0, "inner"),
+    ];
+    let published = publish(&spec);
+    let callees = published.callees("outer");
+    assert_eq!(steps(&callees), [("outer", "||")]);
+    assert!(nodes(&callees).contains(&("inner", 1)));
+    assert!(nodes(&callees).contains(&("target", 2)));
+    assert_eq!((callees.edges.len(), callees.frontier.len()), (3, 0));
+    let callers = published.callers("target");
+    assert_eq!(
+        nodes(&callers),
+        [("target", 0), ("inner", 1), ("||", 2), ("outer", 2)]
+    );
+    assert_eq!(callers.frontier, []);
 }
 
 /// The node limit covers both ends of a contains step, `includeTests` its closures, and every
@@ -570,6 +853,14 @@ async fn closures_give_the_graph_the_lists_and_explore_the_same_calls() {
             json!({"schemaVersion":1,"symbolId":closure,"compact":compact}),
         );
         assert_eq!(incoming["data"]["callers"], json!([]));
+        let explore = explorer.explore(json!({"schemaVersion":1,"target":closure,
+            "kind":"symbol","aspects":["callers"],
+            "detail":if compact {"compact"} else {"full"}}));
+        let section = &explore["data"]["sections"][0];
+        assert_eq!(section["rows"], json!([]), "{explore}");
+        let completeness = &section["meta"]["native"]["incoming"]["completeness"];
+        assert_eq!(completeness["status"], "partial", "{explore}");
+        assert_eq!(completeness["truncated"], true, "{explore}");
         assert_eq!(incoming["data"]["completeness"]["status"], "partial");
         assert_eq!(incoming["partial"], true);
     }
@@ -605,5 +896,124 @@ async fn closures_without_a_function_are_never_complete() {
         let closure = &data["result"]["nodes"][1]["declaration"];
         assert_eq!(closure["stableLookupKey"], Value::Null, "{page}");
         assert_eq!(closure["inClosure"], true, "{page}");
+    }
+}
+
+/// The call list, Explore's `callees` and the graph all say that they leave out the calls of a
+/// `static`'s closure, and none is `complete`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn callees_that_leave_out_closure_calls_are_never_complete() {
+    let checkout = checkout(&Spec::new(&[(
+        "src/a.rs",
+        "fn target() {}\nstatic RUN: fn() = || target();\n",
+    )]))
+    .await;
+    let mut session = checkout.session(ToolSet::All);
+    let mut explorer = checkout.session(ToolSet::Explore);
+    for compact in [false, true] {
+        let outgoing = ask(
+            &mut session,
+            "trellis_outgoing_calls",
+            json!({"schemaVersion":1,"lookupKey":"src/a.rs::RUN","compact":compact}),
+        );
+        assert_eq!(outgoing["data"]["calls"], json!([]));
+        assert_eq!(outgoing["partial"], true, "{outgoing}");
+        let graph = ask(
+            &mut session,
+            "trellis_call_graph",
+            json!({"schemaVersion":1,"lookupKey":"src/a.rs::RUN","direction":"callees",
+                "compact":compact}),
+        );
+        assert_eq!(graph["partial"], true, "{graph}");
+        assert_eq!(graph["truncated"], false, "{graph}");
+        let explore = explorer.explore(json!({"schemaVersion":1,"target":"src/a.rs::RUN",
+            "kind":"symbol","aspects":["callees"],
+            "detail":if compact {"compact"} else {"full"}}));
+        let list =
+            "1 call in closures that no named function links to their declaration is left out";
+        for (completeness, note) in [
+            (&outgoing["data"]["completeness"], format!("{list}.")),
+            (
+                &graph["data"]["completeness"],
+                format!("{list} (see frontier)."),
+            ),
+            (
+                &explore["data"]["sections"][0]["meta"]["native"]["outgoing"]["completeness"],
+                format!("{list}."),
+            ),
+        ] {
+            assert_eq!(completeness["status"], "partial", "{completeness}");
+            assert_eq!(completeness["truncated"], true, "{completeness}");
+            assert_eq!(completeness["note"], json!(note), "{completeness}");
+        }
+    }
+}
+
+/// A closure without a measured call adds no row, but a macro in it is still a gap: neither
+/// answer is `complete`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_macro_in_a_left_out_closure_keeps_callees_partial() {
+    let checkout = checkout(&Spec::new(&[(
+        "src/a.rs",
+        "macro_rules! run { ($e:expr) => { $e }; }\nfn target() {}\nstatic RUN: fn() = || run!(target());\n",
+    )]))
+    .await;
+    let mut session = checkout.session(ToolSet::All);
+    let outgoing = ask(
+        &mut session,
+        "trellis_outgoing_calls",
+        json!({"schemaVersion":1,"lookupKey":"src/a.rs::RUN"}),
+    );
+    let graph = ask(
+        &mut session,
+        "trellis_call_graph",
+        json!({"schemaVersion":1,"lookupKey":"src/a.rs::RUN","direction":"callees"}),
+    );
+    assert_eq!(graph["data"]["result"]["frontier"], json!([]), "{graph}");
+    for page in [&outgoing, &graph] {
+        let completeness = &page["data"]["completeness"];
+        assert_eq!(completeness["status"], "partial", "{page}");
+        assert_eq!(completeness["gapDocuments"], 1, "{page}");
+        assert_eq!(completeness["truncated"], false, "{page}");
+    }
+}
+
+/// Pages follow the source order of a function's own calls and its closures' calls, with an
+/// own call after the closure's; the last pinned page completes the list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pages_cross_from_own_calls_to_closure_calls_and_back() {
+    let mut spec = Spec::new(&[(
+        "src/a.rs",
+        "fn each(_: impl Fn()) {}\nfn target() {}\nfn last() {}\nfn middle() { each(|| target()); last(); }\n",
+    )]);
+    spec.bindings = vec![
+        bind("middle", 0, "each"),
+        bind("anonymous#0", 0, "target"),
+        bind("middle", 1, "last"),
+    ];
+    let checkout = checkout(&spec).await;
+    let mut session = checkout.session(ToolSet::All);
+    let mut basis = Value::Null;
+    for (offset, (text, in_closure)) in [
+        ("each", Value::Null),
+        ("target", json!(true)),
+        ("last", Value::Null),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut arguments = json!({"schemaVersion":1,"lookupKey":"src/a.rs::middle","limit":1,
+            "offset":offset});
+        if offset > 0 {
+            arguments["expectedBasis"] = basis.clone();
+        }
+        let page = ask(&mut session, "trellis_outgoing_calls", arguments);
+        basis = page["evidenceBasis"].clone();
+        let calls = page["data"]["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1, "{page}");
+        assert_eq!(calls[0]["calleeText"], text, "{page}");
+        assert_eq!(calls[0]["inClosure"], in_closure, "{page}");
+        let status = if offset == 2 { "complete" } else { "partial" };
+        assert_eq!(page["data"]["completeness"]["status"], status, "{page}");
     }
 }

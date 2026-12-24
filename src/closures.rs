@@ -1,8 +1,12 @@
 //! #1855: which named function holds each closure of a document. A closure has no name, so
 //! no call names it; the call graph, the outgoing calls and their producer references go
-//! through it to that function. Pure over shared records, with no I/O.
+//! through it to that function. Pure over shared records; the caller reads the source.
 use crate::native_records::Declaration;
+use anyhow::Result;
 use std::collections::BTreeMap;
+
+/// Reads the document's source, `None` when the caller has none.
+pub(crate) type ReadSource<'a> = &'a mut dyn FnMut() -> Result<Option<Vec<u8>>>;
 
 /// Whether `declaration` is a closure: a Rust closure, a JavaScript or TypeScript arrow
 /// function, or a Java or Python lambda.
@@ -14,10 +18,11 @@ fn is_function(kind: &str) -> bool {
     matches!(kind, "function" | "method" | "constructor")
 }
 
-/// The file- or class-level variable or field `holder` that `closure` is the whole value of, in
-/// a language that calls the closure by that name (`const load = () => …`). The two end
-/// together only when nothing wraps the closure.
-fn names_value(holder: &Declaration, closure: &Declaration) -> bool {
+/// Whether `holder` may be the file- or class-level variable or field that `closure` is the
+/// whole value of, in a language that calls the closure by that name (`const load = () => …`).
+/// The two end together only when nothing wraps the closure; [`is_whole_value`] checks what
+/// is before it.
+fn may_name_value(holder: &Declaration, closure: &Declaration) -> bool {
     matches!(holder.kind.as_str(), "variable" | "field")
         && matches!(
             holder.document.language.as_str(),
@@ -28,6 +33,25 @@ fn names_value(holder: &Declaration, closure: &Declaration) -> bool {
             .ancestors
             .iter()
             .any(|key| is_function(&key.kind) || key.kind == "anonymousFunction")
+}
+
+/// Whether only an optional type and one `=` are between `holder`'s name and `closure`, so
+/// not `const load = flag ? () => a() : () => b()`. A type can hold `=>`, never `=`.
+fn is_whole_value(source: &[u8], holder: &Declaration, closure: &Declaration) -> bool {
+    let Some(between) = holder
+        .name_range
+        .as_ref()
+        .and_then(|name| source.get(name.end..closure.range.start))
+    else {
+        return false;
+    };
+    let between = between.trim_ascii_end();
+    let equals = between
+        .iter()
+        .enumerate()
+        .filter(|(at, byte)| **byte == b'=' && between.get(at + 1) != Some(&b'>'))
+        .count();
+    between.ends_with(b"=") && equals == 1
 }
 
 #[derive(Clone, Debug)]
@@ -44,14 +68,21 @@ pub(crate) struct Closures {
     closures: BTreeMap<String, Closure>,
     /// The closures of each named function that holds any.
     functions: BTreeMap<String, Vec<String>>,
+    /// The closures written in each declaration that is neither a function nor a closure, with
+    /// no named function between: their calls aren't the declaration's.
+    left_out: BTreeMap<String, Vec<String>>,
 }
 
 impl Closures {
     /// Reads the closures of one document's `declarations`, in one sweep over their ranges.
-    pub(crate) fn new<'a>(declarations: impl IntoIterator<Item = &'a Declaration>) -> Self {
+    /// `source` is read at most once, and only when a name may have a closure as its value.
+    pub(crate) fn new<'a>(
+        declarations: impl IntoIterator<Item = &'a Declaration>,
+        source: ReadSource<'_>,
+    ) -> Result<Self> {
         let mut ordered: Vec<&Declaration> = declarations.into_iter().collect();
         if !ordered.iter().any(|declaration| is_closure(declaration)) {
-            return Self::default();
+            return Ok(Self::default());
         }
         ordered.sort_by_key(|d| {
             (
@@ -63,6 +94,21 @@ impl Closures {
         // The declarations around the current one, outermost first.
         let mut around: Vec<&Declaration> = Vec::new();
         let mut closures = BTreeMap::new();
+        let mut left_out = BTreeMap::<String, Vec<String>>::new();
+        let mut text = None;
+        let mut names_value = |holder: &Declaration, closure: &Declaration| -> Result<bool> {
+            if !may_name_value(holder, closure) {
+                return Ok(false);
+            }
+            if text.is_none() {
+                text = Some(source()?.unwrap_or_default());
+            }
+            Ok(is_whole_value(
+                text.as_deref().unwrap_or_default(),
+                holder,
+                closure,
+            ))
+        };
         for declaration in ordered {
             while around.last().is_some_and(|last| {
                 last.range.end < declaration.range.end
@@ -71,10 +117,14 @@ impl Closures {
                 around.pop();
             }
             if is_closure(declaration) {
-                closures.insert(
-                    declaration.syntax_id.clone(),
-                    Self::resolve(declaration, &around),
-                );
+                let (closure, holders) = Self::resolve(declaration, &around, &mut names_value)?;
+                for holder in holders {
+                    left_out
+                        .entry(holder.syntax_id.clone())
+                        .or_default()
+                        .push(declaration.syntax_id.clone());
+                }
+                closures.insert(declaration.syntax_id.clone(), closure);
             }
             around.push(declaration);
         }
@@ -87,33 +137,39 @@ impl Closures {
                     .push(id.clone());
             }
         }
-        Self {
+        Ok(Self {
             closures,
             functions,
-        }
+            left_out,
+        })
     }
 
-    fn resolve(closure: &Declaration, around: &[&Declaration]) -> Closure {
+    /// The closure's named function and outer closure, and the other declarations it is in up
+    /// to that function.
+    fn resolve<'a>(
+        closure: &Declaration,
+        around: &[&'a Declaration],
+        names_value: &mut dyn FnMut(&Declaration, &Declaration) -> Result<bool>,
+    ) -> Result<(Closure, Vec<&'a Declaration>)> {
         let mut outer = None;
+        let mut holders = Vec::new();
         let mut inner = closure;
         for &declaration in around.iter().rev() {
             if is_function(&declaration.kind)
-                || is_closure(inner) && names_value(declaration, inner)
+                || is_closure(inner) && names_value(declaration, inner)?
             {
-                return Closure {
-                    function: Some(declaration.syntax_id.clone()),
-                    outer,
-                };
+                let function = Some(declaration.syntax_id.clone());
+                return Ok((Closure { function, outer }, holders));
             }
-            if is_closure(declaration) && outer.is_none() {
+            if !is_closure(declaration) {
+                holders.push(declaration);
+            } else if outer.is_none() {
                 outer = Some(declaration.syntax_id.clone());
             }
             inner = declaration;
         }
-        Closure {
-            function: None,
-            outer,
-        }
+        let function = None;
+        Ok((Closure { function, outer }, holders))
     }
 
     /// The nearest named function around the closure `id`, if one holds it.
@@ -140,5 +196,12 @@ impl Closures {
             .filter(|(_, closure)| nested(closure))
             .map(|(closure, _)| closure.as_str())
             .collect()
+    }
+
+    /// The closures written in `id` whose calls aren't its own and belong to no named function
+    /// in it: those of a `static`, a class's field or a local name, for example.
+    pub(crate) fn left_out(&self, id: &str) -> impl Iterator<Item = &str> {
+        let closures = self.left_out.get(id);
+        closures.into_iter().flatten().map(String::as_str)
     }
 }

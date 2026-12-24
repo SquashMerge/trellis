@@ -38,6 +38,9 @@ pub enum More {
     Deadline,
     /// #1855: a caller graph stopped at a closure that no named function holds.
     Closure,
+    /// #1855: this many calls are in closures that no named function links to the declaration
+    /// they are written in.
+    LeftOut(u64),
     /// #1855: the callers of a closure, which no call names.
     Unnamed,
 }
@@ -283,6 +286,12 @@ impl Sites<'_> {
                     "the walk stopped at a closure that no named function contains (see frontier)"
                         .into(),
                 ),
+                More::LeftOut(calls) => clauses.push(format!(
+                    "{calls} {} in closures that no named function links to their declaration {} left out{}",
+                    if calls == 1 { "call" } else { "calls" },
+                    if calls == 1 { "is" } else { "are" },
+                    if self.graph.is_some() { " (see frontier)" } else { "" }
+                )),
                 More::Unnamed => clauses.push(
                     "a closure has no name to call: ask for the callers of the function that contains it"
                         .into(),

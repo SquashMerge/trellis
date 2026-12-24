@@ -2131,7 +2131,12 @@ fn project_outgoing(
         bound: bound_sites,
         unproven: unproven_sites,
         unmeasured: &result.unmeasured,
-        more: completeness::More::of(next, raise_limit),
+        more: match completeness::More::of(next, raise_limit) {
+            completeness::More::None if result.left_out > 0 => {
+                completeness::More::LeftOut(result.left_out as u64)
+            }
+            more => more,
+        },
         offset: from,
         graph: None,
         producer_only: !paging.native(),
@@ -2514,7 +2519,17 @@ fn graph_sites<'a>(
             .iter()
             .any(|row| row.reason == crate::graph_query::FrontierReason::Closure)
         {
-            completeness::More::Closure
+            match result.request.direction {
+                crate::graph_query::GraphDirection::Callers => completeness::More::Closure,
+                crate::graph_query::GraphDirection::Callees => completeness::More::LeftOut(
+                    result
+                        .frontier
+                        .iter()
+                        .filter(|row| row.reason == crate::graph_query::FrontierReason::Closure)
+                        .map(|row| row.omitted_calls)
+                        .sum(),
+                ),
+            }
         } else {
             completeness::More::None
         },

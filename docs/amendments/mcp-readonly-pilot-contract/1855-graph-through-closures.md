@@ -15,14 +15,18 @@ reached one stopped there, a callee graph never entered one, and both could say 
 
 A **closure** is a declaration of kind `anonymousFunction`: a Rust closure, a JavaScript or
 TypeScript arrow function, or a Java or Python lambda. A JavaScript `function` expression with
-no name has no declaration, so its calls already belong to the callable around it.
+no name has no declaration, so its calls already belong to the callable around it, or at file
+level to the module.
 
 The **nearest named function** of a closure is the innermost `function`, `method` or
 `constructor` declaration around it, however many closures are between them. In JavaScript,
 TypeScript and Python, when none is around it, it is the file- or class-level `variable` or
 `field` whose whole value is the closure (`const load = () => …`), or is a closure around it:
-callers call the closure by that name. No other declaration qualifies. A Rust `static` or a
-Java field does not.
+callers call the closure by that name. Only the name's type and one `=` may be before the
+closure, and nothing after it: in `const load = flag ? () => a() : () => b()`, neither closure
+is the whole value. A known limit: a closure in parentheses or behind a cast isn't found to be
+the whole value either, so its name gets the `closure` row below. No other declaration
+qualifies. A Rust `static` or a Java field does not.
 
 Call and control ownership (#801) and `Call.ownerSyntaxId` are unchanged.
 
@@ -45,14 +49,16 @@ is the `functionValues` limit. So a caller above the step may never run the clos
   function of, in source order. An edge's `from` is still the call's owner. A closure is
   admitted, at the function's depth, with its first emitted edge, so a closure that calls
   nothing the graph shows isn't a node. When the root is a closure, its calls include those
-  of the closures nested in it, and each step starts at the root.
+  of the closures nested in it, and each step starts at the root. Each call is read once: when
+  such a root leads back to its own function, the function adds only the calls not yet read.
 - **Closure nodes.** A closure's `declaration` carries `inClosure:true` and, in both detail
   modes, `stableLookupKey`: its nearest named function's key, or null when it has none. Its
   own `syntaxId` stays.
 
 The bounds still apply. A closure and its function each use a node of `maxNodes`, and the
 deadline covers the whole walk. Omissions of a closure's calls (depth, filters, call limit,
-response bytes) are counted on its function's `frontier` rows. When `maxNodes` leaves out an
+response bytes) are counted on its function's `frontier` rows, or on the root when the root is
+the closure. When `maxNodes` leaves out an
 end of a step, the step still names it, as a refused caller edge names its caller, and a
 `nodeLimit` row says so:
 
@@ -65,21 +71,44 @@ and for each closure a caller graph keeps, its function.
 
 `includeTests` treats a closure's calls as its function's: a test function's are test calls,
 unless it is the root. A call in a closure that is itself test code in a production function
-is a test call.
+is a test call, and a producer reference such a closure owns is a test reference, also when the
+root is that production function.
 
 ## Stopping at a closure
 
-A caller graph that reaches a closure with no nearest named function stops there. It adds a
-`frontier` row with the new reason `closure`, last in the reason order: `nodeId` is the
-closure, `omittedCalls` is 0, and the other fields are null. The row sets `partial`, not
-`truncated`, and adds no hint. The answer is then never `complete`: `completeness.truncated`
-is true, and the note says that the walk stopped at a closure that no named function contains.
+A closure stops the walk where no nearest named function links it. The graph then adds a
+`frontier` row with the new reason `closure`, last in the reason order. The fields not named
+here are null.
+
+- **Callers.** The walk reaches a closure with no nearest named function. `nodeId` is the
+  closure, and `omittedCalls` is 0.
+- **Callees.** The walk inspects a declaration that is neither a function nor a closure, and a
+  closure written in it has calls. Those calls are left out, unless the closure's nearest named
+  function is also inside the declaration, or the graph has already read them. Examples are a
+  Rust `static`, a Java field, `const load = debounce(() => …)`, a local name for a closure,
+  and a class or module whose own code holds one. `nodeId` is the declaration, with one row for
+  each, and `omittedCalls` counts the calls left out. No total in `omitted` includes them:
+  those totals count what a bound or filter of the request cut, and no other request to this
+  declaration brings these calls back. So zero totals don't mean that nothing was left out;
+  the `closure` rows and `partial` say it.
+  A closure without measured calls adds no row. Unmeasured source in it, such as a macro that
+  isn't expanded, is still a gap in the declaration's range (#1674), so the answer isn't
+  `complete`.
+
+The row sets `partial`, not `truncated`, and adds no hint. The answer is then never `complete`:
+`completeness.truncated` is true. For callers, the note says that the walk stopped at a closure
+that no named function contains. For callees, it says how many calls are left out.
+
+`trellis_outgoing_calls` and Explore's `callees` leave out the same calls and list no row for
+them. On the page that ends the list, `completeness.truncated` is true and the note counts them,
+so the answer is never `complete`.
 
 ## Call lists and Explore
 
 - `trellis_outgoing_calls` and Explore's `callees` list the same calls as the graph at depth
   1: the declaration's own and those of its closures, in source order. A call in a closure
-  carries `inClosure:true`. This replaces W4's rule that a nested callable's call is excluded.
+  that the declaration contains carries `inClosure:true`. When the declaration asked for is
+  itself a closure, its own calls don't, and those of closures nested in it do. This replaces W4's rule that a nested callable's call is excluded.
   A **named** nested function's calls stay its own: a call of it is an edge to it.
 - The producer references of a declaration's outgoing relation include those its closures own.
 - `trellis_incoming_calls` and Explore's `callers` still list the call sites, whose owner may

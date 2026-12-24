@@ -196,6 +196,7 @@ pub fn outgoing_rows(
             unmeasured: facts.unmeasured.clone(),
             before: None,
             end: None,
+            left_out: facts.left_out,
         };
         let next = (selection.range.end < facts.calls.len()).then_some(selection.range.end);
         let whole = outgoing_sites(whole_semantic, 0..facts.calls.len());

@@ -205,6 +205,7 @@ pub(super) fn with_lines(result: McpOutgoing) -> McpOutgoingWithLines {
         unmeasured: Default::default(),
         before: None,
         end: None,
+        left_out: 0,
     }
 }
 

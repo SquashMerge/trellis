@@ -66,7 +66,8 @@ pub struct McpReferenceScope<'a> {
     /// Eligible opposite-end documents (source for callers, destination for callees).
     pub documents: Option<&'a BTreeSet<DocumentKey>>,
     pub include_tests: bool,
-    /// The root of an outgoing graph may itself be a test declaration.
+    /// The root of an outgoing graph. When it is itself test code, its uses are kept; those of
+    /// a test closure in a production root are not (#1855).
     pub test_root: Option<&'a str>,
     /// If supplied, start and end must both be in this handler's range.
     pub range: Option<&'a crate::native_records::Range>,
@@ -227,7 +228,9 @@ impl EvidenceResponse {
                 GraphDirection::Callees => (
                     &key.target_document,
                     key.target_test
-                        || (key.source_test && scope.test_root != Some(&subject.syntax_id)),
+                        || (key.source_test
+                            && !(subject.role == crate::native_records::DeclarationRole::Test
+                                && scope.test_root == Some(&subject.syntax_id))),
                 ),
             };
             if (scope.include_tests || !test)
@@ -409,6 +412,8 @@ impl EvidenceResponse {
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<(&'static str, String)> {
         let mut keys = Vec::with_capacity(subjects.len());
+        // #1855: a closure and its function may both be subjects; its uses count once.
+        let mut seen = BTreeSet::new();
         for (index, subject) in subjects.iter().enumerate() {
             check()?;
             let mut ids = vec![subject.syntax_id.clone()];
@@ -425,6 +430,9 @@ impl EvidenceResponse {
                 );
             }
             for id in ids {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
                 let id = id_codec::encode_sid(&id).ok_or_else(|| {
                     self.corrupt_evidence("store_unavailable: reference subject ID")
                 })?;
@@ -1558,6 +1566,17 @@ fn lookup_keys_refused(error: &anyhow::Error) -> bool {
     message.starts_with("input_bounds_exceeded:") || message.starts_with("unsupported_encoding:")
 }
 
+/// The stored source of a selected document version.
+pub(crate) fn native_source_bytes(db: &Connection, scope: &V8NativeScope) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    super::count_selected_read(|counts| counts.source_reads += 1);
+    Ok(db.query_row(
+        "SELECT source_bytes FROM document_versions WHERE id=?1 AND language=?2 AND path=?3",
+        params![scope.version_id, scope.key.language, scope.key.path],
+        |row| row.get(0),
+    )?)
+}
+
 impl EvidenceResponse {
     fn mcp_document_lookup_keys(
         &self,
@@ -1569,10 +1588,7 @@ impl EvidenceResponse {
             return Ok(keys.clone());
         }
         let declarations = read_native_declarations_v8(&self.db, scope, None, true)?;
-        self.closures.borrow_mut().insert(
-            scope.key.clone(),
-            Arc::new(crate::closures::Closures::new(&declarations)),
-        );
+        self.document_closures(scope, &declarations)?;
         let needs_source = scope.key.language == "rust"
             && declarations.iter().any(|declaration| {
                 declaration.name.is_some()
@@ -1678,11 +1694,42 @@ impl EvidenceResponse {
             return Ok(closures.clone());
         }
         let declarations = read_native_declarations_v8(&self.db, scope, None, true)?;
-        let closures = Arc::new(crate::closures::Closures::new(&declarations));
+        self.document_closures(scope, &declarations)
+    }
+
+    /// The closures of `declarations`, all of `scope`'s, kept for the response.
+    fn document_closures(
+        &self,
+        scope: &V8NativeScope,
+        declarations: &[Declaration],
+    ) -> Result<Arc<crate::closures::Closures>> {
+        let closures = Arc::new(crate::closures::Closures::new(declarations, &mut || {
+            native_source_bytes(&self.db, scope).map(Some)
+        })?);
         self.closures
             .borrow_mut()
             .insert(scope.key.clone(), closures.clone());
         Ok(closures)
+    }
+
+    /// #1855: how many calls are left out of `declaration`'s outgoing relation, because they
+    /// are in closures written in it that belong to no named function here.
+    fn mcp_left_out_calls(
+        &self,
+        selected: &ReadRevision,
+        declaration: &Declaration,
+    ) -> Result<usize> {
+        let scope = v8_native_scope_for(&self.db, &declaration.document, selected)?
+            .ok_or_else(|| self.corrupt_evidence("store_unavailable: closure scope absent"))?;
+        let closures = self.mcp_document_closures(&scope)?;
+        let left_out: BTreeSet<&str> = closures.left_out(&declaration.syntax_id).collect();
+        if left_out.is_empty() {
+            return Ok(0);
+        }
+        Ok(read_native_calls_v8(&self.db, &scope, None)?
+            .iter()
+            .filter(|call| left_out.contains(call.owner_syntax_id.as_str()))
+            .count())
     }
 
     /// #1855: for each closure among `declarations`, the stable lookup key of its nearest named
@@ -2908,6 +2955,8 @@ pub struct McpOutgoingWithLines {
     /// #1690: the kept calls' count when this page reached their end, so that the producer
     /// references after them can be paged; `None` when more calls follow, or unknown.
     pub end: Option<usize>,
+    /// #1855: the calls in closures written in the owner that aren't its own, so not listed.
+    pub left_out: usize,
 }
 
 /// An outgoing page, its left-out external calls and those of them unproven (#1674), and the
@@ -3645,16 +3694,22 @@ impl EvidenceResponse {
                 "deadline_exceeded: native outgoing calls"
             );
             // Root closure needs raw line bounds, not decoded callee text or hint work.
-            let result = self.mcp_outgoing_lines(
-                McpOutgoing {
-                    owner,
-                    calls: Vec::new(),
-                    has_more: false,
-                },
-                None,
-                0,
-                check,
-            )?;
+            let result = self
+                .mcp_outgoing_lines(
+                    McpOutgoing {
+                        owner,
+                        calls: Vec::new(),
+                        has_more: false,
+                    },
+                    None,
+                    0,
+                    check,
+                )?
+                // The scope leaves out all of the declaration's calls.
+                .map(|result| McpOutgoingWithLines {
+                    left_out: 0,
+                    ..result
+                });
             check()?;
             return Ok(result);
         }
@@ -3712,6 +3767,7 @@ impl EvidenceResponse {
             &outgoing.owner.coverage,
             true,
         )?;
+        let left_out = self.mcp_left_out_calls(&selected, &outgoing.owner.declaration)?;
         let calls = outgoing
             .calls
             .into_iter()
@@ -3766,6 +3822,7 @@ impl EvidenceResponse {
             unmeasured,
             before: None,
             end: None,
+            left_out,
         }))
     }
 }
@@ -5239,6 +5296,77 @@ pub(crate) mod producer_reference_tests {
         }
     }
 
+    /// #1855: `holder`, a function whose closure owns one producer reference, and the closure.
+    fn closure_reference() -> (ReferenceFixture, Declaration, Declaration) {
+        const HOLDER: &str = "pub fn holder() { let run = || target(); run(); }\n";
+        let fixture = ReferenceFixture::with_source_suffix(HOLDER);
+        let holder = fixture.endpoint("holder");
+        let closure = fixture
+            .store
+            .evidence_response()
+            .unwrap()
+            .architecture_reference_document(fixture.pin, &fixture.target.document)
+            .unwrap()
+            .declarations
+            .into_iter()
+            .find(crate::closures::is_closure)
+            .unwrap();
+        let start = fixture.source_text().find("|| target()").unwrap() + 3;
+        let id = id_codec::encode_sid(&closure.syntax_id).unwrap();
+        fixture.edit(&format!(
+            "INSERT INTO semantic_producer_references
+             SELECT payload_id,{start},{end},target_language,target_path,target_id,x'{id}',
+                 provenance_ordinal,json_set(body,'$.ownerSyntaxId','{owner}',
+                     '$.range.start',{start},'$.range.end',{end}),is_call
+             FROM semantic_producer_references WHERE target_path='{path}' AND is_call LIMIT 1",
+            end = start + "target".len(),
+            id = hex::encode(id),
+            owner = closure.syntax_id,
+            path = fixture.target.document.path,
+        ));
+        (fixture, holder, closure)
+    }
+
+    /// #1855: a function's uses include those its closure owns, once, also when the closure is
+    /// asked for with it, as a call graph from a closure back to its function does.
+    #[test]
+    fn a_function_has_the_references_its_closure_owns_once() {
+        let (fixture, holder, closure) = closure_reference();
+        let totals = |subjects: &[&Declaration]| {
+            fixture
+                .relation(
+                    fixture.pin,
+                    GraphDirection::Callees,
+                    subjects,
+                    &McpReferenceScope::default(),
+                )
+                .totals
+        };
+        assert_eq!(totals(&[&holder]), [1]);
+        assert_eq!(totals(&[&closure, &holder]), [1, 0]);
+    }
+
+    /// #1855: a test closure in a production root: only the root's own test role keeps its uses.
+    #[test]
+    fn a_test_closures_references_are_filtered_from_a_production_root() {
+        let (fixture, holder, closure) = closure_reference();
+        fixture.edit(&format!(
+            "UPDATE native_version_declarations SET role='test' WHERE syntax_id=x'{}'",
+            hex::encode(id_codec::encode_sid(&closure.syntax_id).unwrap())
+        ));
+        let production = fixture.relation(
+            fixture.pin,
+            GraphDirection::Callees,
+            &[&holder],
+            &McpReferenceScope {
+                include_tests: false,
+                test_root: Some(&holder.syntax_id),
+                ..Default::default()
+            },
+        );
+        assert_eq!(production.totals, [0]);
+    }
+
     /// #1690: a gap candidate is a producer call only when the call's record is an occurrence,
     /// a name in the source. A generated use at the very same range marks nothing.
     #[test]
@@ -5477,12 +5605,16 @@ pub(crate) mod producer_reference_tests {
         );
         assert!(read(incoming, &fixture.target, &no_tests).is_empty());
         assert!(read(outgoing, &fixture.caller, &no_tests).is_empty());
+        let caller = Declaration {
+            role: crate::native_records::DeclarationRole::Test,
+            ..fixture.caller.clone()
+        };
         assert_eq!(
             read(
                 outgoing,
-                &fixture.caller,
+                &caller,
                 &McpReferenceScope {
-                    test_root: Some(&fixture.caller.syntax_id),
+                    test_root: Some(&caller.syntax_id),
                     ..no_tests
                 }
             )

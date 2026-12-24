@@ -59,7 +59,8 @@ pub enum FrontierReason {
     ResponseBytes,
     Evidence,
     /// #1855: a caller graph reached a closure that no named function holds, so nothing
-    /// says who runs it.
+    /// says who runs it; or a callee graph left out the calls of a closure written in a
+    /// declaration that isn't its function.
     Closure,
 }
 
@@ -899,6 +900,8 @@ struct Expansion {
     inspected: BTreeSet<String>,
     /// The inspected nodes whose relation was searched below the depth bound (#1701).
     expanded: BTreeSet<String>,
+    /// The owners whose calls a callee graph has read: nodes and closures in them (#1855).
+    read: BTreeSet<String>,
     /// Whether the expansion's budget ran out (#1701).
     interrupted: bool,
 }
@@ -921,6 +924,7 @@ impl Expansion {
             head: 0,
             inspected: BTreeSet::new(),
             expanded: BTreeSet::new(),
+            read: BTreeSet::new(),
             interrupted: false,
         }
     }
@@ -980,11 +984,19 @@ impl Expansion {
     }
 
     /// `doc`'s closures, read once per walk.
-    fn closures(&mut self, doc: &DocumentFacts) -> Arc<Closures> {
-        self.closures
-            .entry(doc.key.clone())
-            .or_insert_with(|| Arc::new(Closures::new(doc.declarations.values())))
-            .clone()
+    fn closures(
+        &mut self,
+        doc: &DocumentFacts,
+        source: &mut dyn GraphSource,
+    ) -> Result<Arc<Closures>> {
+        if let Some(closures) = self.closures.get(&doc.key) {
+            return Ok(closures.clone());
+        }
+        let closures = Arc::new(Closures::new(doc.declarations.values(), &mut || {
+            source.source_bytes(&doc.key)
+        })?);
+        self.closures.insert(doc.key.clone(), closures.clone());
+        Ok(closures)
     }
 
     /// #1855: when the caller graph's `node` is a closure, continues at the named function that
@@ -1002,7 +1014,7 @@ impl Expansion {
         }
         let (id, depth) = (declaration.syntax_id.clone(), *depth);
         let doc = source.document(&declaration.document)?;
-        let closures = self.closures(&doc);
+        let closures = self.closures(&doc, source)?;
         let mut stop = |reason, target_id| {
             self.frontier.push(Frontier {
                 reason,
@@ -1112,12 +1124,32 @@ impl Expansion {
             return Ok(());
         }
         let doc = source.document(&document)?;
-        let closures = self.closures(&doc);
-        let mut local: Vec<_> = std::iter::once(node_id.as_str())
+        let closures = self.closures(&doc, source)?;
+        // A root closure's calls were read before its function's.
+        let owners: Vec<_> = std::iter::once(node_id.as_str())
             .chain(closures.within(&node_id))
+            .filter(|owner| self.read.insert((*owner).to_owned()))
+            .collect();
+        let mut local: Vec<_> = owners
+            .into_iter()
             .filter_map(|owner| doc.calls.get(owner))
             .flatten()
             .collect();
+        // #1855: calls in closures that belong to no function here are left out, and said so.
+        let left_out: usize = closures
+            .left_out(&node_id)
+            .filter(|closure| !self.read.contains(*closure))
+            .filter_map(|closure| doc.calls.get(closure))
+            .map(Vec::len)
+            .sum();
+        if left_out > 0 {
+            add_omission(
+                &mut self.frontier,
+                &node_id,
+                FrontierReason::Closure,
+                left_out as u64,
+            );
+        }
         local.sort_by_key(|call| {
             (
                 &call.document.path,
@@ -1883,7 +1915,8 @@ fn finish(
     let partial = !semantic_projections.is_empty()
         || truncated
         || omitted.filtered > 0
-        // #1855: nothing says who runs a closure that no named function holds.
+        // #1855: nothing says who runs a closure that no named function holds, or whose its
+        // calls are.
         || frontier
             .iter()
             .any(|f| f.reason == FrontierReason::Closure)
