@@ -3,7 +3,7 @@
 - **Issue:** [#1856](https://github.com/SquashMerge/trellis/issues/1856)
 - **Owner ruling:** 2026-12-23, owner: fix this in 0.3, so that a references answer over nothing no longer says `complete`
 - **Date:** 2026-12-23
-- **Ratification:** the `trellis_references` part was ratified 2026-12-23 by the supervisor, under the owner's delegation; [Explore](#explore) is proposed, for ratification under the same delegation
+- **Ratification:** ratified 2026-12-23 by the supervisor, under the owner's delegation; the [Explore](#explore) part on 2026-12-24 UTC
 - **Amends:** [#1688 The summary](1688-reference-completeness.md#the-summary), [#1688 Labels](1688-reference-completeness.md#labels), [#1674 The summary](1674-answer-completeness.md#the-summary), [#1584 Source scope](1584-explore.md#source-scope)
 
 `toolVersion` is **84** (previously 80).
@@ -28,9 +28,9 @@ that was searched and has no references is still `complete`.
 
 Explore's `paths` select sources after the target resolves, so they can leave a relation no
 file to search although the target exists. That relation's `completeness.status` is then
-`partial` and its `note` says that no indexed file that the relation searches matches
-`paths`. The section's labels are `partial`, with a `noFileSelected` warning. The counts and
-the other fields are unchanged.
+`partial` and its `note` names the relation and says that no indexed file to search for it
+matches `paths`. The section's labels are `partial`, with a `noFileSelected` warning of the
+same text. The counts and the other fields are unchanged.
 
 | Header | Has no file to search when `paths` select |
 | --- | --- |
@@ -40,7 +40,9 @@ the other fields are unchanged.
 | `meta.native.outgoing` (`callees`) | files that leave out the declaration's own |
 
 Each relation answers for itself: with `paths` on other files than the target's, `out` has no
-file and `in` can still be `complete`. The section's labels combine both, as before.
+file and `in` can still be `complete`. The section's labels combine both, as before, so the
+section and the envelope are `partial` even when the `in` that was asked about is `complete`;
+the warning names `out`'s relation alone.
 
 Without `paths`, and for a target that has no files, an empty relation is truly empty and
 stays `complete`. The other sections (`rules`, `endpoints`, `metrics`) are always `partial`

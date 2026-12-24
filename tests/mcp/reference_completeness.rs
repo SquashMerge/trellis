@@ -477,6 +477,10 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
             }
             let any = out_none || in_none;
             assert_eq!(codes(&answer).contains(&"noFileSelected"), any, "{answer}");
+            // The warning names the relation that had no file, so the other one isn't doubted.
+            let named = answer["warnings"].to_string();
+            assert_eq!(named.contains("outbound references"), out_none, "{answer}");
+            assert_eq!(named.contains("inbound references"), in_none, "{answer}");
             if any {
                 assert_eq!(meta["labels"]["partial"], true, "{answer}");
                 assert_eq!(answer["partial"], true, "{answer}");

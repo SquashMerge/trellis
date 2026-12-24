@@ -178,8 +178,8 @@ pub(super) struct Section {
     pub offset: usize,
     pub limit: usize,
     pub architecture: bool,
-    /// #1856: the `meta` pointer of each completeness whose relation `paths` left no file.
-    pub no_file: Vec<&'static str>,
+    /// #1856: each relation that `paths` left no file, with its completeness's `meta` pointer.
+    pub no_file: Vec<(&'static str, &'static str)>,
 }
 
 pub(super) fn structural_labels(semantic: bool) -> Value {
@@ -636,18 +636,16 @@ impl Section {
             }
         };
         // #1856: a relation without a file to search proves nothing, whatever its counts say.
-        let message = crate::references::completeness::NO_SECTION_FILE;
-        for pointer in &self.no_file {
+        for (relation, pointer) in &self.no_file {
+            let message = crate::references::completeness::no_relation_file(relation);
             let completeness = meta
                 .pointer_mut(pointer)
                 .context("store_unavailable: explore completeness absent")?;
             completeness["status"] = json!("partial");
             completeness["note"] = json!(message);
-        }
-        if !self.no_file.is_empty() {
             let mut none = labels();
             none["partial"] = json!(true);
-            none["warnings"] = json!([architecture::no_file_warning(message)]);
+            none["warnings"] = json!([architecture::no_file_warning(&message)]);
             meta["labels"] = label_union(&meta["labels"], &none)?;
         }
         let next = (range.end < self.total()).then_some(range.end);

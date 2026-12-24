@@ -436,7 +436,7 @@ fn source_set(
         .collect())
 }
 
-/// #1856: the completeness of each of a section's relations that `sources`, which the caller's
+/// #1856: each of a section's relations, with its completeness's pointer, that `sources`, which the caller's
 /// `paths` selected, leave no document to search. Callers are searched in the declaration's
 /// language, callees in its own document, outbound references in the target's files and inbound
 /// ones in every source. A target without files has an empty relation, whatever the filter.
@@ -445,7 +445,7 @@ fn unsearched(
     meta: &Value,
     sources: &BTreeSet<DocumentKey>,
     members: &BTreeSet<DocumentKey>,
-) -> Vec<&'static str> {
+) -> Vec<(&'static str, &'static str)> {
     let mut unsearched = Vec::new();
     match rows {
         Rows::Incoming { facts, .. } => {
@@ -453,31 +453,39 @@ fn unsearched(
             if !sources.iter().any(|source| {
                 source.source_set_id == owner.source_set_id && source.language == owner.language
             }) {
-                unsearched.push("/native/incoming/completeness");
+                unsearched.push(("callers", "/native/incoming/completeness"));
             }
         }
         Rows::Outgoing { facts, .. } => {
             if !sources.contains(&facts.owner.selected.declaration.document) {
-                unsearched.push("/native/outgoing/completeness");
+                unsearched.push(("callees", "/native/outgoing/completeness"));
             }
         }
         _ => {}
     }
-    for (view, pointer, unselected) in [
+    let no_source = sources.is_empty();
+    for (view, relation, pointer, unselected) in [
         (
             "out",
+            "outbound references",
             "/references/out/completeness",
             members.is_disjoint(sources),
         ),
-        ("in", "/references/in/completeness", sources.is_empty()),
+        (
+            "in",
+            "inbound references",
+            "/references/in/completeness",
+            no_source,
+        ),
         (
             "users",
+            "observed users",
             "/references/users/completeness",
-            sources.is_empty(),
+            no_source,
         ),
     ] {
         if !members.is_empty() && unselected && !meta["references"][view].is_null() {
-            unsearched.push(pointer);
+            unsearched.push((relation, pointer));
         }
     }
     unsearched
