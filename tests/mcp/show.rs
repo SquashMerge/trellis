@@ -914,7 +914,15 @@ async fn preview_shows_in(other: bool) {
     let checkout = Checkout::with_files(&[("a.js", "function Owner() {}\n")]).await;
     let launch = &checkout.identity;
     let root = launch.root.parent().unwrap().join("selected");
-    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    // Selecting a checkout asks Git for its common directory.
+    for root in [&launch.root, &root] {
+        let git = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(root)
+            .status();
+        assert!(git.unwrap().success());
+    }
     std::fs::write(root.join("b.js"), "function Elsewhere() {}\n").unwrap();
     let selected = WorkspaceIdentity::discover(Some(&root), &root)
         .unwrap()

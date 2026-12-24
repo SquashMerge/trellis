@@ -13,7 +13,12 @@ fn preview_shows_a_selected_workspace_through_the_relay_and_after_a_reconnect() 
     let _cleanup = Cleanup(home.path());
     let [launch, selected] = ["launch", "selected"].map(|name| {
         let root = home.path().join(name);
-        fs::create_dir_all(root.join(".git")).unwrap();
+        // Selecting a checkout asks Git for its common directory.
+        let git = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(&root)
+            .status();
+        assert!(git.unwrap().success());
         fs::write(root.join(format!("{name}.js")), "function f() {}\n").unwrap();
         root.canonicalize().unwrap()
     });
