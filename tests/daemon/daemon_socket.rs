@@ -67,7 +67,7 @@ fn election_preserves_private_socket_and_only_holder_recovers_stale_socket() {
             .create(private)
             .unwrap();
     }
-    drop(UnixListener::bind(&paths.socket).unwrap());
+    dead_socket(&paths.socket);
     let stale_inode = std::fs::metadata(&paths.socket).unwrap().ino();
     let election = std::fs::File::open(&paths.lock).unwrap();
     assert_eq!(flock(&election), 0);
@@ -330,7 +330,31 @@ fn private_socket_dir(root: &std::path::Path, uid: libc::uid_t, seed: u8) -> std
 /// A private socket directory whose `daemon.sock` has no listener.
 fn dead_socket_dir(dir: &std::path::Path) {
     std::fs::create_dir(dir).unwrap();
-    drop(UnixListener::bind(dir.join("daemon.sock")).unwrap());
+    dead_socket(&dir.join("daemon.sock"));
+}
+
+/// A socket file that refuses connections, as a killed daemon leaves. It never listens: a
+/// closed listener still accepts while a child another test is starting shares it (#1879).
+fn dead_socket(path: &std::path::Path) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    assert!(bytes.len() < address.sun_path.len(), "{path:?}");
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+        *slot = *byte as libc::c_char;
+    }
+    let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    assert!(raw >= 0, "{}", io::Error::last_os_error());
+    let socket = unsafe { OwnedFd::from_raw_fd(raw) };
+    let bound = unsafe {
+        libc::bind(
+            socket.as_raw_fd(),
+            (&raw const address).cast(),
+            size_of_val(&address) as libc::socklen_t,
+        )
+    };
+    assert_eq!(bound, 0, "{path:?}: {}", io::Error::last_os_error());
 }
 
 fn flock(file: &std::fs::File) -> i32 {
@@ -456,6 +480,29 @@ fn long_data_root_owner_locks_its_private_socket_directory() {
     assert_eq!(flock(&probe), 0, "the owner kept its directory lock");
 }
 
+const ALONE_ENV: &str = "TRELLIS_TEST_HELD_CHILD_ALONE";
+
+/// Whether this process runs only the named test. If not, runs it in one that does: a held
+/// child shares every open file of its process, so it would hold its neighbours' too.
+fn alone(test: &str) -> bool {
+    if std::env::var_os(ALONE_ENV).is_some() {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--color", "never"])
+        .env(ALONE_ENV, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "{test}: {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 /// A child of this process held between its fork and its exec. Until the exec it shares every
 /// file that was open at the fork, close-on-exec ones included. Dropping this releases and
 /// reaps it.
@@ -483,19 +530,24 @@ impl ChildBeforeExec {
                 Ok(())
             });
         }
-        let child = Self {
+        let mut child = Self {
             release: Some(release),
             // Starting the child returns only after its exec.
             starting: Some(thread::spawn(move || command.status())),
         };
-        forked.read_exact(&mut [0]).unwrap();
+        if let Err(error) = forked.read_exact(&mut [0]) {
+            let started = child.starting.take().unwrap().join();
+            panic!("no child was held: {error}; starting it gave {started:?}");
+        }
         child
     }
 }
 impl Drop for ChildBeforeExec {
     fn drop(&mut self) {
         self.release = None;
-        let _ = self.starting.take().unwrap().join();
+        if let Some(starting) = self.starting.take() {
+            let _ = starting.join();
+        }
     }
 }
 
@@ -503,6 +555,9 @@ impl Drop for ChildBeforeExec {
 /// until it execs. The owner still releases both locks, so the next owner wins at once.
 #[test]
 fn an_owner_releases_its_locks_while_a_child_is_being_started() {
+    if !alone("daemon_socket::an_owner_releases_its_locks_while_a_child_is_being_started") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let paths = SocketPaths::new(&temp.path().join("child-data-root-".repeat(8)));
     let private = paths.private_dir().unwrap().to_path_buf();
@@ -519,7 +574,10 @@ fn an_owner_releases_its_locks_while_a_child_is_being_started() {
 
 /// #1879: so does a sweep, whose lock on a directory would otherwise hold up its next owner.
 #[test]
-fn a_sweep_releases_a_directory_it_keeps_while_a_child_is_being_started() {
+fn a_sweep_releases_its_lock_while_a_child_is_being_started() {
+    if !alone("daemon_socket::a_sweep_releases_its_lock_while_a_child_is_being_started") {
+        return;
+    }
     use trellis::daemon::socket_sweep::{STALE_AFTER, Step, sweep_until};
     let temp = tempfile::Builder::new()
         .prefix("sweep-1879-")
@@ -638,7 +696,7 @@ fn owner_never_publishes_where_a_paused_sweep_can_remove_it() {
         .unwrap();
     let private = private_socket_dir(temp.path(), unsafe { libc::geteuid() }, 12);
     let paths = fixture_private_paths(&temp, &private);
-    drop(UnixListener::bind(&paths.socket).unwrap()); // a killed owner's socket
+    dead_socket(&paths.socket); // a killed owner's socket
     let now = std::time::SystemTime::now() + STALE_AFTER * 2;
     let mut outcome = None;
     let report = sweep_until(temp.path(), None, now, &mut |step| {
@@ -693,7 +751,7 @@ fn socket_sweep_stops_between_removals_when_its_budget_expires() {
         let dir = private_socket_dir(temp.path(), uid, 13);
         std::fs::create_dir(&dir).unwrap();
         for name in ["a.sock", "b.sock"] {
-            drop(UnixListener::bind(dir.join(name)).unwrap());
+            dead_socket(&dir.join(name));
         }
         // Expire once the first removal of `expire_at`'s kind has been allowed.
         let mut seen = 0;
