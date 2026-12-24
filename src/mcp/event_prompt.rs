@@ -234,7 +234,7 @@ pub fn sentence(occurrence: &Value) -> Option<String> {
 }
 
 pub fn sentence_for(occurrence: &Value, tool_set: super::catalog::ToolSet) -> Option<String> {
-    let explore = matches!(tool_set, super::catalog::ToolSet::Explore);
+    let explore = tool_set.explore_text();
     let declaration = if explore {
         "trellis_explore {target:\".\",kind:\"workspace\",aspects:[\"declaration\"]}"
     } else {
@@ -615,6 +615,10 @@ mod tests {
         for (event, expected) in cases {
             assert_eq!(
                 sentence_for(&event, ToolSet::Explore).as_deref(),
+                Some(expected)
+            );
+            assert_eq!(
+                sentence_for(&event, ToolSet::Preview).as_deref(),
                 Some(expected)
             );
             assert!(expected.len() <= MAX_MESSAGE_BYTES);

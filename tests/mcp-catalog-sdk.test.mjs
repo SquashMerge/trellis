@@ -126,6 +126,22 @@ test("the explore catalog is a valid one-tool tools/list result for the MCP SDK"
   assert.ok("basis" in entry.outputSchema.properties);
 });
 
+// `trellis mcp --tools preview` (#1744): Explore as `--tools explore` lists it, and search.
+const preview = JSON.parse(readFileSync(new URL("./fixtures/mcp/preview-catalog.json", import.meta.url)));
+
+test("the preview catalog is Explore and search, within its discovery budgets", () => {
+  assert.ok(ListToolsResultSchema.safeParse({ tools: preview }).success);
+  assert.deepEqual(preview.map(tool => tool.name), ["trellis_explore", "trellis_search"]);
+  assert.deepEqual(preview[0], explore[0]);
+  assert.ok(![...tools, ...explore].some(tool => tool.name === "trellis_search"));
+  assert.deepEqual(Object.keys(preview[1].outputSchema.properties.data.properties).sort(),
+    ["completeness", "defaults", "exactName", "hits", "match", "searchIndex"]);
+  const bytes = catalog => Buffer.byteLength(discovery("trellis", catalog));
+  assert.ok(Buffer.byteLength(preview[1].description) <= 256);
+  assert.ok(bytes([preview[1]]) - bytes([]) <= 1_000, `search is ${bytes([preview[1]]) - bytes([])} bytes`);
+  assert.ok(bytes(preview) <= 2_702, `preview discovery is ${bytes(preview)} bytes`);
+});
+
 test("find and declaration schemas require closed declaration roles", () => {
   for (const [toolName, pointer] of [
     ["trellis_find_symbols", SYMBOL],
@@ -178,7 +194,7 @@ test("the opt-in sixteen-tool order and describe version are explicit", () => {
     "trellis_rules_for", "trellis_metrics",
   ]);
   const describe = tools[0].outputSchema.oneOf[0].properties.data.properties;
-  assert.equal(describe.toolVersion.const, 80);
+  assert.equal(describe.toolVersion.const, 81);
   assert.equal(search.inputSchema.additionalProperties, false);
   assert.equal(search.inputSchema.properties.limit.default, 10);
   assert.equal(search.inputSchema.properties.limit.maximum, 50);
@@ -893,7 +909,7 @@ test("trellis_endpoints input is closed and its rows are structural evidence", (
 // branches rendered as `unknown`, hiding every parameter, so a tool's selector choice is
 // advertised as `allOf:[{oneOf:[...]}]` instead, which validates the same.
 test("every tool's input renders with its parameters in code mode", () => {
-  for (const tool of [...tools, ...envelopes, ...explore]) {
+  for (const tool of [...tools, ...envelopes, ...preview]) {
     const rendered = inputType(tool);
     assert.notEqual(rendered, "unknown", tool.name);
     const required = new Set(tool.inputSchema.required);
@@ -968,9 +984,9 @@ test("advertised inputs accept every call the full inputs judge, and the full in
   // The fixture carries each tool's full and advertised input schema; where a catalog fixture
   // has the tool, they are that fixture's.
   const { schemas } = inputCases;
-  assert.deepEqual(Object.keys(schemas).sort(), [...tools, ...explore].map(tool => tool.name).sort());
+  assert.deepEqual(Object.keys(schemas).sort(), [...tools, ...preview].map(tool => tool.name).sort());
   for (const tool of tools) assert.deepEqual(schemas[tool.name].full, tool.inputSchema, tool.name);
-  for (const tool of [...envelopes, ...explore]) {
+  for (const tool of [...envelopes, ...preview]) {
     assert.deepEqual(schemas[tool.name].advertised, tool.inputSchema, tool.name);
   }
   const compiled = Object.fromEntries(Object.entries(schemas).map(([name, { full, advertised }]) =>
@@ -992,7 +1008,7 @@ test("advertised inputs accept every call the full inputs judge, and the full in
   assert.deepEqual([...broken].sort(), ["maxItems", "maxLength", "maximum", "minItems", "minLength", "minimum", "pattern", "uniqueItems"]);
   // Every `oneOf` is advertised as `anyOf`: without its bounds, a second alternative can match a
   // call only one matched in full, which a `oneOf` would refuse.
-  for (const { inputSchema } of [...envelopes, ...explore]) {
+  for (const { inputSchema } of [...envelopes, ...preview]) {
     assert.ok(!JSON.stringify(inputSchema).includes('"oneOf"'));
   }
   const { overlap } = inputCases;

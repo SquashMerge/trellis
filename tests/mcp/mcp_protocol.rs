@@ -1763,6 +1763,16 @@ fn tool_set_and_output_schema_flags_are_independent() {
             json!(advertised(OutputSchemas::Full, ToolSet::Explore)),
             false,
         ),
+        (
+            &["--tools", "preview"][..],
+            json!(advertised(OutputSchemas::Envelope, ToolSet::Preview)),
+            false,
+        ),
+        (
+            &["--tools", "preview", "--full-output-schemas"][..],
+            json!(advertised(OutputSchemas::Full, ToolSet::Preview)),
+            false,
+        ),
     ] {
         for legacy in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
@@ -2322,8 +2332,14 @@ async fn explore_profile_1775_served_text_matrix() {
         "skill://propose-rules/references/per-app-layers.md",
     ];
     let mut classic_instructions = None;
-    for tool_set in [ToolSet::Default, ToolSet::All, ToolSet::Explore] {
-        let explore = matches!(tool_set, ToolSet::Explore);
+    for tool_set in [
+        ToolSet::Default,
+        ToolSet::All,
+        ToolSet::Explore,
+        ToolSet::Preview,
+    ] {
+        // `preview` (#1744 slice 5) is served `explore`'s text, which never names search.
+        let explore = matches!(tool_set, ToolSet::Explore | ToolSet::Preview);
         for legacy in [false, true] {
             let (mut client, mut reader, thread) = served_tool_set(
                 &checkout.identity,
@@ -2448,6 +2464,7 @@ async fn explore_profile_1775_served_text_matrix() {
                         for unavailable in trellis::mcp::catalog::NAMES {
                             assert!(!description.contains(unavailable), "{description}");
                         }
+                        assert!(!description.contains("trellis_search"), "{description}");
                         if index < 2 {
                             assert!(description.contains(
                                 "trellis_explore {target:\".\",kind:\"workspace\",aspects:"
@@ -2491,6 +2508,7 @@ async fn explore_profile_1775_served_text_matrix() {
             assert!(instructions.contains(skills::RULES_APPS.trim_end()));
             assert!(instructions.contains(skills::RULES_PER_APP.trim_end()));
             if explore {
+                assert!(!instructions.contains("trellis_search"), "{instructions}");
                 for unavailable in trellis::mcp::catalog::NAMES {
                     assert!(
                         !instructions.contains(unavailable),
@@ -8219,7 +8237,7 @@ async fn an_oversized_answer_is_typed_and_keeps_the_connection() {
     }] {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         assert_eq!(
-            reply["result"]["structuredContent"]["data"]["toolVersion"], 80,
+            reply["result"]["structuredContent"]["data"]["toolVersion"], 81,
             "{reply}"
         );
     }
@@ -18449,6 +18467,7 @@ impl trellis::search_embed::SearchEmbedder for McpFillEmbedderFactory {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_search_fill_serves_queued_query_between_real_batches_and_reports_building() {
+    use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
     let source: String = (0..17)
         .map(|index| format!("function orchard{index:02}() {{}}\n"))
         .collect();
@@ -18680,10 +18699,54 @@ async fn mcp_search_fill_serves_queued_query_between_real_batches_and_reports_bu
         assert_eq!(fill.matrix_storage_bytes(), storage_bytes);
         schema_pairs.push(search_schema_pair(&warm));
     }
+    // #1744: `trellis_search` names the vector arm too, alone and beside an exact name.
+    let (mut target_client, mut target_reader, target_session) = served_tool_set(
+        &fixture.identity,
+        &fixture.registry,
+        211,
+        None,
+        Default::default(),
+        Default::default(),
+        ToolSet::Preview,
+    );
+    let full = advertised(OutputSchemas::Full, ToolSet::Preview)[1]["outputSchema"].clone();
+    let small = advertised(OutputSchemas::Envelope, ToolSet::Preview)[1]["outputSchema"].clone();
+    for (id, query, first) in [
+        (1, "orchard16", json!(["name", "lexical", "vector"])),
+        (2, "rainfall", json!(["vector"])),
+    ] {
+        writeln!(
+            target_client,
+            "{}",
+            modern(
+                json!(id),
+                "tools/call",
+                json!({"name":"trellis_search","arguments":{"schemaVersion":1,"query":query}})
+            )
+        )
+        .unwrap();
+        let reply = next_reply(&mut target_reader);
+        let envelope = &reply["result"]["structuredContent"];
+        let data = &envelope["data"];
+        let hit = &data["hits"][0];
+        assert_eq!(hit["name"], "orchard16", "{reply}");
+        let matched = hit
+            .get("matchedBy")
+            .unwrap_or(&data["defaults"]["matchedBy"]);
+        assert_eq!(*matched, first, "{reply}");
+        assert_eq!(data["searchIndex"]["state"], "complete");
+        assert_eq!(data["searchIndex"]["embedded"], 17);
+        assert_eq!(data["exactName"]["status"], "all");
+        schema_pairs.push(json!({"name":"trellis_search","structuredContent":envelope,
+            "fullSchema":full,"advertisedSchema":small}));
+    }
+    drop(target_reader);
+    drop(target_client);
+    target_session.join().unwrap().unwrap();
     assert_eq!(factory.loads.load(std::sync::atomic::Ordering::Acquire), 1);
     assert_eq!(
         factory.queries.load(std::sync::atomic::Ordering::Acquire),
-        4
+        6
     );
     assert_eq!(*factory.batches.lock().unwrap(), [16, 1]);
     drop(reader);
