@@ -6,7 +6,7 @@
 - **Ratification:** proposed, for ratification under the owner's amendment-ratification delegation (2026-11-08)
 - **Amends:** [#1584 closed output and rows](1584-explore.md#closed-output-and-rows), [#1584 metadata](1584-explore.md#exact-metadata-and-closure), [#1584 admission and fit](1584-explore.md#admission-hints-and-fit), [#1640 compact rows and metadata](1640-explore-compact-sections.md#default-compact-rows-and-metadata), [#1672 section defaults](1672-slim-compact-rows.md#section-defaults), [#1672 compact rows](1672-slim-compact-rows.md#compact-rows), [#1672 compact metadata](1672-slim-compact-rows.md#compact-metadata), [#1674 the summary](1674-answer-completeness.md#the-summary), [#1684 Explore display](1684-producer-references-in-native-gaps.md#explore-and-architecture-display), [#1690 Explore and the graph](1690-producer-call-rows.md#explore-and-the-graph), [#1690 call lists](1690-producer-call-rows.md#call-lists), [#1744 metrics rows](1744-explore-metrics.md#rows-metadata-and-labels), [#1744 workspace declaration](1744-explore-workspace-target.md#declaration), [#1825 text results](1825-text-results.md#amendment-1825-whole-results-in-the-text-opt-in), [compact call graphs](1672-slim-compact-rows.md#compact-call-graph), [outgoing calls (W4)](../../mcp-readonly-pilot-contract.md#trellis_outgoing_calls-w4), [incoming calls](../../mcp-readonly-pilot-contract.md#incoming-calls-syntax-tier)
 
-`toolVersion` is **85** (previously 83, #1855).
+`toolVersion` is **85** (previously 84, #1855).
 
 **`detail:"full"` Explore answers and the single-purpose tools are unchanged**, apart from the
 new `inMacro` marker below. The rules here are for compact Explore answers, where they
