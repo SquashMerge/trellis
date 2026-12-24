@@ -390,7 +390,7 @@ fn unnamed_function_expressions_are_closures() {
                 assert!(graph.partial, "{text}");
             }
 
-            // A name in one still counts as a file-level name, unless a named function is between.
+            // A name in one still counts as a file-level name, unless something else hides it.
             // The module leaves out the calls directly in it.
             for (open, close, holder) in [("", "", "load"), ("function boot() {", "}", "boot")] {
                 let body = format!("{open} const load = () => target(); register(load); {close}");
@@ -411,6 +411,15 @@ fn unnamed_function_expressions_are_closures() {
                     assert!(reasons.any(|reason| reason == FrontierReason::Closure));
                 }
             }
+
+            let value = value.replace("target();", "const load = () => target(); return { load };");
+            let text = format!("function target() {{}}\nconst api = {value};\n");
+            let published = publish(&text, vec![bind("anonymous#1", 0, "target")]);
+            assert_eq!(
+                nodes(&published.callers("target")),
+                [("target", 0), ("||", 1), ("api", 1)],
+                "{text}"
+            );
 
             // Nor does a method assigned to a prototype, a name that isn't alone, or a name in a
             // static block.
@@ -1437,6 +1446,17 @@ async fn the_callers_list_keeps_the_key_of_the_function_around_an_unnamed_one() 
     spec.bindings = vec![bind("anonymous#0", 0, "target")];
     let checkout = checkout(&spec).await;
     let mut session = checkout.session(ToolSet::All);
+    // Explore's `callers` has the same compact row. No producer row has a caller here: only
+    // rust-analyzer's calls in macros have one.
+    let mut explore = checkout.session(ToolSet::Explore);
+    let explored = explore.explore(json!({"schemaVersion":1,"kind":"symbol",
+        "target":"a.js::target","aspects":["callers"]}));
+    let section = crate::explore_catalog::section(&explored, "callers");
+    let [row] = &crate::explore_catalog::rows(section, "incoming_call")[..] else {
+        panic!("one caller: {explored}");
+    };
+    assert_eq!(row["callerLookupKey"], "a.js::boot", "{explored}");
+    assert_eq!(row["inClosure"], true, "{explored}");
     let mut callers = |compact: bool| {
         let arguments = json!({"schemaVersion":1,"lookupKey":"a.js::target","compact":compact});
         let answer = ask(&mut session, "trellis_incoming_calls", arguments);

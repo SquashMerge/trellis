@@ -17,9 +17,11 @@ The header of an unnamed `function` expression has its written `function` keywor
 
 In #1855, this replaces the sentence that such an expression has no declaration. It is a
 **closure** there, so every rule for closures applies: `const load = function () { … }` at
-file or class level is the nearest named function of its closure. A name inside such an
-expression still counts as a file-level name, as in #1855's known limit, unless a named function
-is between: so does `load` in `(function () { const load = () => … })()`.
+file or class level is the nearest named function of its closure.
+
+Such an expression doesn't stop a name in it from counting as a file-level name: `load` in
+`(function () { const load = () => … })()` does. Anything else around the name that hides it
+still does: a named function, an arrow function, or a variable whose value the expression is in.
 
 An unnamed class still has no declaration. The declarations in it, and the calls of its field
 initializers, belong to the container around it.
