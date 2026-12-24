@@ -492,6 +492,7 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
         for (paths, out_none, in_none) in [
             ("nowhere/**", true, true),
             ("src/consumer.rs", true, false),
+            ("src/facade.rs", true, false),
             ("src/provider.rs", false, false),
         ] {
             let answer = explore.explore(json!({"schemaVersion":1,"target":"src/provider.rs",
@@ -504,6 +505,11 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
                 if expected {
                     assert_eq!(completeness["status"], "partial", "{view}: {answer}");
                 }
+            }
+            // The facade is searched and has no gap, whatever `out` says.
+            if paths == "src/facade.rs" {
+                let incoming = &meta["references"]["in"]["completeness"];
+                assert_eq!(incoming["status"], "complete", "{answer}");
             }
             let any = out_none || in_none;
             assert_eq!(codes(&answer).contains(&"noFileSelected"), any, "{answer}");
@@ -552,6 +558,50 @@ async fn explore_sections_without_a_selected_file_are_not_complete() {
                 );
             }
         }
+    }
+
+    // A file in the declaration's language is searched for callers, although it isn't the
+    // declaration's own; its callees then have no file, and no gap of the file left out.
+    let checkout = Checkout::with_files(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/lib.rs", "pub mod gap;\npub mod other;\n"),
+        (
+            "src/gap.rs",
+            "pub fn hidden() {}\npub fn opaque() {\n    hide!(hidden());\n}\n",
+        ),
+        ("src/other.rs", "pub fn other() {}\n"),
+    ])
+    .await;
+    let mut explore = checkout.session(ToolSet::Explore);
+    for (paths, searched) in [("src/other.rs", false), ("src/gap.rs", true)] {
+        let answer = explore.explore(json!({"schemaVersion":1,"target":"src/gap.rs::opaque",
+            "aspects":["callers","callees"],"paths":[paths]}));
+        success(&answer);
+        let callers = &section(&answer, "callers")["meta"];
+        assert!(
+            !none(&callers["native"]["incoming"]["completeness"]),
+            "{answer}"
+        );
+        assert!(
+            !callers["labels"].to_string().contains("noFileSelected"),
+            "{answer}"
+        );
+        let callees = &section(&answer, "callees")["meta"];
+        let completeness = &callees["native"]["outgoing"]["completeness"];
+        assert_eq!(none(completeness), !searched, "{answer}");
+        assert_eq!(
+            completeness["gapDocuments"],
+            u64::from(searched),
+            "{answer}"
+        );
+        assert_eq!(
+            callees["labels"].to_string().contains("coverageIncomplete"),
+            searched,
+            "{answer}"
+        );
     }
 
     // Files of another language can't hold a caller, so they are no file to search either.

@@ -30,7 +30,7 @@ Explore's `paths` select sources after the target resolves, so they can leave a 
 file to search although the target exists. That relation's `completeness.status` is then
 `partial` and its `note` names the relation and says that no indexed file to search for it
 matches `paths`. The section's labels are `partial`, with a `noFileSelected` warning of the
-same text. The counts and the other fields are unchanged.
+same text. The counts are those of an empty relation: a file that wasn't searched adds no gap.
 
 | Header | Has no file to search when `paths` select |
 | --- | --- |
@@ -44,9 +44,18 @@ file and `in` can still be `complete`. The section's labels combine both, as bef
 section and the envelope are `partial` even when the `in` that was asked about is `complete`;
 the warning names `out`'s relation alone.
 
+The same holds for calls. `paths` chosen for `callers` often leave out the declaration's own
+file, so `callees`, if it is asked for too, is `partial`, while `callers` can be `complete`.
+
 Without `paths`, and for a target that has no files, an empty relation is truly empty and
-stays `complete`. The other sections (`rules`, `endpoints`, `metrics`) are always `partial`
-and carry no completeness of their own, apart from observed users.
+stays `complete`.
+
+The other sections claim no completeness, apart from the observed users in `rules`, and are
+unchanged. `endpoints` and `metrics` are always `partial`, and so is `rules`, except for a
+symbol target. When `paths` leave out the target's file, a symbol's `rules`, `source`, and
+`declaration` (except for workspace and endpoint targets) are still empty with
+`partial:false` and no warning. That is
+[#1863](https://github.com/SquashMerge/trellis/issues/1863).
 
 ## Catalog
 
