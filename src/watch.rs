@@ -162,8 +162,9 @@ impl WatcherHealth {
     }
 }
 
-/// Wakes the checkout worker. Called after ingress records its generation, so a
-/// wake can coalesce but never carries state the worker would not re-read.
+/// Wakes the checkout worker. Called after ingress records its generation, or for a rules file
+/// change, whose durable condition is the file on disk (#1865). A wake can coalesce but never
+/// carries state the worker would not re-read.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 /// A generation can be cleared only after the corresponding capture was verified and published.
@@ -1552,6 +1553,30 @@ mod reaper_tests {
             1,
             "a released watcher's callback woke the worker"
         );
+    }
+
+    /// #1865: the native callback, too, wakes the worker for a rules file change and records no
+    /// capture intent.
+    #[test]
+    fn the_callback_only_wakes_the_worker_for_a_rules_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let rules = temp.path().join(crate::rules::RULES_PATH);
+        fs::create_dir(rules.parent().unwrap()).unwrap();
+        fs::write(&rules, "version = 1\n").unwrap();
+        let mut watch = WatchSignals::synthetic_for_tests(temp.path().to_path_buf());
+        let initial = watch.drain();
+        assert!(watch.acknowledge(&initial));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&wakes);
+        watch.set_waker(Arc::new(move || {
+            counted.fetch_add(1, Ordering::AcqRel);
+        }));
+        (watch.callback)(Ok(Event::new(EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Content,
+        )))
+        .add_path(rules)));
+        assert_eq!(wakes.load(Ordering::Acquire), 1);
+        assert!(!watch.accepted_unacked(), "a rules file is not captured");
     }
 
     /// Classification (which may read file metadata) runs outside the lock:

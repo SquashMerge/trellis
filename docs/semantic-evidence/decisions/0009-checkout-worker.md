@@ -215,6 +215,7 @@ After read admission, `deadline_exceeded` keeps the resolved failure shape.
 
 **Senders.** Every sender updates its durable or sticky condition first, then sets `wake` or pushes its command, then notifies the condition variable:
 - watcher events increment the watcher generation, or set overflow;
+  *Proposed amendment [#1865: a rules file change only wakes the worker](../../amendments/0009-checkout-worker/1865-rules-file-wake.md).*
 - enqueues COMMIT their row;
 - registrations publish their version.
 
