@@ -6,6 +6,8 @@
 - **Ratification:** proposed, for ratification under the supervisor's delegation
 - **Amends:** [#1688 The summary](1688-reference-completeness.md#the-summary), [#1688 Labels](1688-reference-completeness.md#labels)
 
+`toolVersion` is **84** (previously 80).
+
 `trellis_references` answered `complete` when `paths`, `prefix` and `app` together selected no
 indexed file: "All 0 reference sites in scope are proved". A mistyped directory, or a file
 given as `prefix`, read as proof that nothing is referenced.
