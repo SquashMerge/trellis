@@ -155,6 +155,10 @@ fn a_call_in_an_unnamed_function_still_deviates() {
         let data = check(&rule, &source(path, text, true));
         assert_eq!(data["instances"][0]["status"], "deviates", "{path}");
     }
+    // A name in one is still the nearest named function of its arrow function.
+    let text = "function forbidden() {}\n(function () { const load = () => forbidden(); function boot() { load(); } })();\n";
+    let load = instance_of("forbid", "{name='load'}", &source("src/a.js", text, true));
+    assert_eq!(load["status"], "deviates");
 }
 
 /// #1886: the caller in a call's evidence is the function around an unnamed `function`, as

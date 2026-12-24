@@ -688,7 +688,6 @@ fn index_from_another_native_producer_version_is_rebuilt_not_served() {
         "native-v8",
         "native-v8.1",
         "native-v9",
-        // Before #1886, an unnamed function expression had no declaration.
         "native-v21",
     ] {
         let (state, root, store, cancel) = fixture();
@@ -767,6 +766,8 @@ fn index_from_another_native_producer_version_is_rebuilt_not_served() {
             .query_row("SELECT version FROM native_producers", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, "native-v22");
+        // The refusals above and the new generation prove the rebuild. This only shows that the
+        // rebuilt index has the declaration, which a v21 index lacks (#1886).
         let unnamed: u32 = db
             .query_row(
                 "SELECT count(*) FROM native_version_declarations WHERE kind='anonymousFunction'",

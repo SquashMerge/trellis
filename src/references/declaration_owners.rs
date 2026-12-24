@@ -1,6 +1,6 @@
 //! Declaration attribution for grouped rules explanations, independent of the public site owner.
 use super::{DocumentInput, KindCounts, RangeIndex, RelationKind, Work};
-use crate::closures::is_unnamed_function;
+use crate::closures::is_unnamed_ancestor;
 use crate::native_evidence::{Declaration, Range};
 use anyhow::Result;
 use std::collections::BTreeMap;
@@ -18,10 +18,7 @@ fn eligible<'a>(
             .enumerate()
             .all(|(depth, key)| {
                 matches!(key.kind.as_str(), "module" | "namespace")
-                    || key.kind == "anonymousFunction"
-                        && around.clone().any(|d| {
-                            d.ancestors.len() == depth && d.key == *key && is_unnamed_function(d)
-                        })
+                    || is_unnamed_ancestor(key, depth, around.clone())
             }),
         _ => false,
     }

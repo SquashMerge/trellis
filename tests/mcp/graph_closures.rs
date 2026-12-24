@@ -390,6 +390,28 @@ fn unnamed_function_expressions_are_closures() {
                 assert!(graph.partial, "{text}");
             }
 
+            // A name in one still counts as a file-level name, unless a named function is between.
+            // The module leaves out the calls directly in it.
+            for (open, close, holder) in [("", "", "load"), ("function boot() {", "}", "boot")] {
+                let body = format!("{open} const load = () => target(); register(load); {close}");
+                let wrapper = value.replace("target();", &body);
+                let text = format!("function target() {{}}\ndescribe({wrapper});\n");
+                let published = publish(&text, vec![bind("anonymous#1", 0, "target")]);
+                assert_eq!(
+                    nodes(&published.callers("target")),
+                    [("target", 0), ("||", 1), (holder, 1)],
+                    "{text}"
+                );
+                if holder == "load" {
+                    let query = published.query_id(module_id(published.publisher.native()));
+                    let module = published.answer(&query, GraphDirection::Callees);
+                    let module = module.outcome.unwrap();
+                    assert!(module.partial, "{text}");
+                    let mut reasons = module.frontier.iter().map(|row| row.reason);
+                    assert!(reasons.any(|reason| reason == FrontierReason::Closure));
+                }
+            }
+
             // Nor does a method assigned to a prototype, a name that isn't alone, or a name in a
             // static block.
             for text in [
@@ -397,18 +419,11 @@ fn unnamed_function_expressions_are_closures() {
                     "function target() {{}}\nfunction Thing() {{}}\nThing.prototype.go = {value};\n"
                 ),
                 format!("function target() {{}}\nlet b;\nconst a = b = {value};\n"),
-                // A name in an unnamed function is local to it.
-                format!(
-                    "function target() {{}}\ndescribe({});\n",
-                    value.replace("target();", "const load = () => target(); register(load);")
-                ),
                 format!(
                     "function target() {{}}\nclass C {{ static {{ const load = {value}; register(load); }} }}\n"
                 ),
             ] {
-                let owner = usize::from(text.contains("=> target()"));
-                let owner = format!("anonymous#{owner}");
-                let published = publish(&text, vec![bind(&owner, 0, "target")]);
+                let published = publish(&text, vec![bind("anonymous#0", 0, "target")]);
                 let callers = published.callers("target");
                 assert_eq!(nodes(&callers), [("target", 0), ("||", 1)], "{text}");
                 assert_eq!(callers.frontier[0].reason, FrontierReason::Closure);
@@ -1410,4 +1425,31 @@ const load = function () { function inner() {} };
     assert_eq!(top, ["url", "init", "deep", "anonymousFunction", "load"]);
     // Every declaration but the file's own module.
     assert_eq!(listed(false).len(), native.declarations.len() - 1);
+}
+
+/// #1886: a compact caller row of a call in an unnamed `function` still has the key of the
+/// function around it, which works as the next target; a full row names the closure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_callers_list_keeps_the_key_of_the_function_around_an_unnamed_one() {
+    let text = "function target() {}\nfunction boot(items) { items.forEach(function () { target(); }); }\n";
+    let mut spec = Spec::new(&[("a.js", text)]);
+    spec.languages = vec![s::Language::Javascript];
+    spec.bindings = vec![bind("anonymous#0", 0, "target")];
+    let checkout = checkout(&spec).await;
+    let mut session = checkout.session(ToolSet::All);
+    let mut callers = |compact: bool| {
+        let arguments = json!({"schemaVersion":1,"lookupKey":"a.js::target","compact":compact});
+        let answer = ask(&mut session, "trellis_incoming_calls", arguments);
+        let rows = answer["data"]["callers"].as_array().unwrap().clone();
+        assert_eq!(rows.len(), 1, "{answer}");
+        rows[0].clone()
+    };
+    let compact = callers(true);
+    assert_eq!(compact["callerLookupKey"], "a.js::boot", "{compact}");
+    assert_eq!(compact["inClosure"], true, "{compact}");
+    let start = text.find("function () {").unwrap();
+    assert_eq!(
+        callers(false)["callerDisplayKey"],
+        format!("a.js#boot.anonymousFunction@{start}")
+    );
 }

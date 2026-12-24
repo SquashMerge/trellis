@@ -18,8 +18,8 @@ The header of an unnamed `function` expression has its written `function` keywor
 In #1855, this replaces the sentence that such an expression has no declaration. It is a
 **closure** there, so every rule for closures applies: `const load = function () { … }` at
 file or class level is the nearest named function of its closure. A name inside such an
-expression is local to it, so in #1855's known limit about names inside a class or `function`
-without a name, only the class remains.
+expression still counts as a file-level name, as in #1855's known limit, unless a named function
+is between: so does `load` in `(function () { const load = () => … })()`.
 
 An unnamed class still has no declaration. The declarations in it, and the calls of its field
 initializers, belong to the container around it.
@@ -33,15 +33,19 @@ What names, lists or finds the code in an unnamed `function` expression looks pa
   (#1894).
 - **Explore's top-level declarations (#1584).** Those of a directory, layer or app include what is
   directly in an unnamed `function` expression around top-level code, and not the expression
-  itself.
+  itself. The list of a single file has a row for the expression, like any declaration.
 - **Files outline.** It lists the types and callables in such an expression where the expression
   is.
-- **Callers.** The `caller` of a call in such an expression is that of a call written directly
-  around it.
+- **Callers.** The `caller` of an HTTP request and of a rule's evidence, for a call in such an
+  expression, is that of a call written directly around it. `trellis_incoming_calls` names the
+  expression as it does any closure: `callerDisplayKey` is the expression's, and in compact
+  rows `callerLookupKey` is the key of its nearest named function (#1852).
 - **Reference sites (#785).** The `owner` and `ownerSyntaxId` of a site, and the declaration that
-  a grouped rules explanation counts it for, skip such an expression.
+  a grouped rules explanation counts it for, skip such an expression. The producer rows of
+  the call and reference lists keep the measured `ownerSyntaxId`, which is the expression's.
 
-An arrow function hides the names in it in all these places, as before.
+An arrow function still leaves the names in it without a key and out of the lists and the
+outline, and the calls in it without a `caller`.
 
 `displayKey`, a label and never a target, does change. It names every unnamed ancestor, so a
 function `init` in an unnamed `function` around `a.js`'s top-level code goes from `a.js#init` to
