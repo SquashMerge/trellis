@@ -520,8 +520,8 @@ async fn closures_give_the_graph_the_lists_and_explore_the_same_calls() {
         let explore = ask(
             &mut session,
             "trellis_explore",
-            json!({"schemaVersion":1,"target":{"kind":"symbol","lookupKey":"src/a.rs::middle"},
-                "sections":[{"aspect":"callees"},{"aspect":"callers"}],
+            json!({"schemaVersion":1,"target":"src/a.rs::middle","kind":"symbol",
+                "aspects":["callees"],
                 "detail":if compact {"compact"} else {"full"}}),
         );
         let section = &explore["data"]["sections"][0];

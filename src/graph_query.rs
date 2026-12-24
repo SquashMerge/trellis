@@ -1174,6 +1174,7 @@ impl Expansion {
                 Candidate {
                     rank,
                     owner: node_id.clone(),
+                    source: node_id.clone(),
                     owner_depth: node_depth,
                     owner_document: doc.key.clone(),
                     group,
@@ -1356,6 +1357,7 @@ impl Expansion {
                 Candidate {
                     rank: 0,
                     owner: target_id.clone(),
+                    source: caller.syntax_id.clone(),
                     owner_depth: node.depth,
                     owner_document: (*caller.document).clone(),
                     group,
@@ -1650,6 +1652,9 @@ struct Candidate {
     rank: u8,
     /// The inspected node, whose omissions count this call: a closure's function (#1855).
     owner: String,
+    /// Whose calls rank together, in source order: the inspected function in a callee graph,
+    /// its closures' calls included, and the caller in a caller graph.
+    source: String,
     owner_depth: u64,
     owner_document: DocumentKey,
     group: Option<String>,
@@ -1663,7 +1668,7 @@ impl Candidate {
             self.rank,
             self.owner_depth,
             &self.owner_document,
-            &self.edge.from,
+            &self.source,
             &self.edge.call.document.path,
             self.edge.call.range.start,
             self.edge.call.range.end,
