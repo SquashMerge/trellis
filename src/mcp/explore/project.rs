@@ -180,6 +180,8 @@ pub(super) struct Section {
     pub offset: usize,
     pub limit: usize,
     pub architecture: bool,
+    /// #1856: each relation that `paths` left no file, with its completeness's `meta` pointer.
+    pub no_file: Vec<(&'static str, &'static str)>,
     /// Whether the call named an `expectedBasis` (#1700).
     pub pinned: bool,
 }
@@ -654,6 +656,19 @@ impl Section {
                     .collect()
             }
         };
+        // #1856: a relation without a file to search proves nothing, whatever its counts say.
+        for (relation, pointer) in &self.no_file {
+            let message = json!(crate::references::completeness::no_relation_file(relation));
+            let completeness = meta
+                .pointer_mut(pointer)
+                .context("store_unavailable: explore completeness absent")?;
+            completeness["status"] = json!("partial");
+            completeness["note"] = message.clone();
+            let mut none = labels();
+            none["partial"] = json!(true);
+            none["warnings"] = json!([architecture::no_file_warning(&message)]);
+            meta["labels"] = label_union(&meta["labels"], &none)?;
+        }
         let next = self.next(&range);
         if next.is_some() && !matches!(self.rows, Rows::Workspace { .. }) && !self.architecture {
             meta["labels"]["partial"] = json!(true);
@@ -763,6 +778,7 @@ fn merge_labels(sections: &[Value]) -> Result<Value> {
                 "staleEvidence",
                 "staleTarget",
                 "bindingAmbiguous",
+                "noFileSelected",
                 "syntaxOnly",
             ]
             .iter()
@@ -1187,6 +1203,7 @@ mod tests {
                 offset,
                 limit: 1,
                 architecture: false,
+                no_file: Vec::new(),
                 pinned: true,
             };
             let resolved = |padding: usize| {
@@ -1292,6 +1309,7 @@ mod tests {
                 offset,
                 limit: if near_cap { 2 } else { 1 },
                 architecture: false,
+                no_file: Vec::new(),
                 pinned: true,
             };
             let padding = |section: &mut Section, bytes| {
@@ -1401,6 +1419,7 @@ mod tests {
                     offset: 0,
                     limit: 2,
                     architecture: false,
+                    no_file: Vec::new(),
                     pinned: true,
                 };
                 let envelope = frame
@@ -1477,6 +1496,7 @@ mod tests {
             offset: 0,
             limit: 6,
             architecture: false,
+            no_file: Vec::new(),
             pinned: true,
         };
         let page = section.project(0, &Default::default(), 0).unwrap();
@@ -1607,6 +1627,7 @@ mod tests {
                 limit,
                 architecture: false,
                 pinned,
+                no_file: Vec::new(),
             };
             section
                 .project(limit.min(total - offset), &Default::default(), 0)
@@ -1731,6 +1752,7 @@ mod tests {
                 offset,
                 limit: 1,
                 architecture: false,
+                no_file: Vec::new(),
                 pinned: true,
             };
             let page = section.project(1, &Default::default(), 0).unwrap();
@@ -1818,6 +1840,7 @@ mod tests {
                 offset: 0,
                 limit: 10,
                 architecture: false,
+                no_file: Vec::new(),
                 pinned: true,
             };
             let page = section.project(1, &Default::default(), 0).unwrap();
@@ -1975,6 +1998,7 @@ mod tests {
             offset,
             limit,
             architecture: true,
+            no_file: Vec::new(),
             pinned: true,
         }
     }
@@ -2069,6 +2093,7 @@ mod tests {
             offset: 0,
             limit: 2,
             architecture: false,
+            no_file: Vec::new(),
             pinned: true,
         };
         let sections = [references, source];

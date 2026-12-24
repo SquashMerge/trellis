@@ -266,6 +266,8 @@ ORs, with reason priority response_bytes, limit, callee_text.
 
 *Proposed amendment [#1744: workspace declaration ignores paths; rules and endpoints select sources](1744-explore-workspace-target.md).*
 
+*Amended by [#1856: a relation that `paths` leave no file to search isn't `complete`](1856-references-no-file.md#explore).*
+
 S is native documents matching paths. M is the unfiltered resolved member set.
 Resolution, identity, full assignment/configuration, stored roles and destination mappings
 are never scoped. An excluded applicable aspect is an empty total-zero section, not absence.
