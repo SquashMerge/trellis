@@ -22,7 +22,7 @@ use trellis::{
     mcp::wire::RESPONSE_BYTES,
 };
 
-struct Peer {
+pub(crate) struct Peer {
     child: Child,
     stdin: ChildStdin,
     lines: Receiver<Vec<u8>>,
@@ -30,7 +30,7 @@ struct Peer {
 }
 
 impl Peer {
-    fn start(home: &Path, root: &Path, args: &[&str], modern: bool) -> Self {
+    pub(crate) fn start(home: &Path, root: &Path, args: &[&str], modern: bool) -> Self {
         let mut child = trellis::testing::owned(Command::new(env!("CARGO_BIN_EXE_trellis")))
             .args(["mcp", "--workspace"])
             .arg(root)
@@ -93,7 +93,7 @@ impl Peer {
         self.ask("tools/call", json!({"name":name,"arguments":arguments}))
     }
     /// A call's answer once the checkout has settled.
-    fn settled(&mut self, name: &str, arguments: &Value) -> Vec<u8> {
+    pub(crate) fn settled(&mut self, name: &str, arguments: &Value) -> Vec<u8> {
         let deadline = Instant::now() + trellis::testing::HANG_BACKSTOP;
         loop {
             let line = self.call(name, arguments);
@@ -115,7 +115,7 @@ impl Peer {
 }
 
 /// The client goes first, then the daemon it started.
-struct Cleanup<'a>(&'a Path);
+pub(crate) struct Cleanup<'a>(pub(crate) &'a Path);
 impl Drop for Cleanup<'_> {
     fn drop(&mut self) {
         stop_fixture_daemon(self.0);

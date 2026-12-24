@@ -1474,7 +1474,14 @@ fn run_call(ctx: CallContext) -> std::io::Result<CallOutcome> {
                 Ok(selected_workspace) => selected_workspace,
             };
             let answering = selected_workspace.as_ref().unwrap_or(&workspace);
-            let mut tool = tools::prepare(&name, arguments.as_ref(), &id, modern, answering);
+            let mut tool = tools::prepare(
+                &name,
+                arguments.as_ref(),
+                &id,
+                modern,
+                workspace.tool_set,
+                answering,
+            );
             let mut sampled_catching_up = catching_up;
             let mut envelope = tool.response["structuredContent"].clone();
             let mut pending_coverage = None;
@@ -3027,6 +3034,7 @@ impl<W: std::io::Write> Connection<W> {
                                 arguments.as_ref(),
                                 &admission.id,
                                 modern,
+                                self.workspace.tool_set,
                                 &self.workspace,
                             )
                             .response

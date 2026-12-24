@@ -1778,17 +1778,19 @@ fn identity_error(error: IdentityError) -> &'static str {
     }
 }
 /// Build one envelope; the text is a display summary of the structured result.
+/// `tool_set` is the connection's: a `workspace` that a call selects has none of its own.
 pub fn prepare(
     name: &str,
     args: Option<&Value>,
     id: &Value,
     modern: bool,
+    tool_set: super::catalog::ToolSet,
     workspace: &OpenedWorkspace,
 ) -> PreparedTool {
     let validation = if name == super::architecture::PROMPT_NAME {
         Ok(())
     } else {
-        check_in(name, args, workspace.tool_set)
+        check_in(name, args, tool_set)
     };
     let valid_arguments = validation.is_ok();
     let invalid_workspace = args.and_then(Value::as_object).and_then(|object| {
@@ -1801,7 +1803,7 @@ pub fn prepare(
         }
         let mut without = object.clone();
         let attempted = without.remove("workspace")?;
-        validate_in(name, Some(&Value::Object(without)), workspace.tool_set)
+        validate_in(name, Some(&Value::Object(without)), tool_set)
             .ok()
             .map(|_| attempted)
     });

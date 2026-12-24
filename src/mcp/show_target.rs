@@ -19,6 +19,8 @@ pub(super) const VIEWS: [&str; 3] = ["sequence", "class", "source"];
 
 const MISSED: &str =
     "The target names no indexed symbol or file. `candidates` lists any similar ones.";
+const MISSED_KIND: &str = "The target names no indexed symbol or file of that `kind`. `candidates` \
+     lists any similar ones.";
 const AMBIGUOUS: &str = "The target names several indexed symbols or files. Pass the `kind` and \
      `target` of one of `candidates`.";
 const AMBIGUOUS_MORE: &str = "The target names several indexed symbols or files. Pass the \
@@ -62,10 +64,18 @@ pub(super) fn reader<'a>(
         let found = match explore::showable(target, kind, runtime, response, &documents, &mut check)
         {
             Ok(found) => found,
-            Err(error) => return explore::failed(cx.id, error),
+            Err(error) => {
+                let mut failure = explore::failed(cx.id, error)?;
+                // Explore is what locates the fault in a rules file (#837).
+                if let Some(error) = failure["error"].as_object_mut() {
+                    error.remove("diagnostic");
+                }
+                return Ok(failure);
+            }
         };
         let [only] = found.as_slice() else {
             let (outcome, message) = match found.len() {
+                0 if kind.is_some() => ("not_found", MISSED_KIND),
                 0 => ("not_found", MISSED),
                 1..=SUGGESTIONS => ("invalid", AMBIGUOUS),
                 _ => ("invalid", AMBIGUOUS_MORE),

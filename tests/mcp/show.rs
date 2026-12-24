@@ -729,6 +729,12 @@ async fn preview_shows_explore_targets_with_the_same_outcomes_and_side_effect() 
         "no refusal recorded a request"
     );
 
+    // An indexed file asked for as a symbol is a miss of that kind only.
+    let other_kind = show(&mut session, json!({"target":"a.js","kind":"symbol"}));
+    assert_eq!(other_kind["data"]["outcome"], "not_found", "{other_kind}");
+    let message = other_kind["data"]["message"].as_str().unwrap();
+    assert!(message.contains("of that `kind`"), "{message}");
+
     // An ambiguous target lists its matches by ID and key, at most five; one resolves alone.
     let twins = show(&mut session, json!({"target":"Twin"}));
     let labels: Vec<_> = twins["data"]["candidates"]
@@ -808,10 +814,158 @@ async fn preview_shows_plain_targets_with_an_invalid_rules_file() {
     ])
     .await;
     let mut session = checkout.session(ToolSet::Preview);
+    let mut ask = |name: &str, arguments: Value| session.ask(name, arguments);
+    let plain = ask(
+        "trellis_show",
+        json!({"schemaVersion":1,"target":"src/outside.rs::outside"}),
+    );
+    assert_eq!(plain["data"]["outcome"], "no_viewer", "{plain}");
+    // Neither tool's failure locates the fault, which its closed schema has no field for.
+    let failed = [
+        (
+            "trellis_show",
+            json!({"schemaVersion":1,"target":"outside::outside"}),
+        ),
+        (
+            "trellis_search",
+            json!({"schemaVersion":1,"query":"outside","app":"srv"}),
+        ),
+    ]
+    .map(|(name, arguments)| {
+        let answer = ask(name, arguments);
+        assert_eq!(answer["error"]["code"], "invalid_rules", "{name}: {answer}");
+        (name, answer)
+    });
+    matches_both_schemas(&failed);
+}
+
+/// Each answer of a `preview` tool satisfies its full and its advertised output schema.
+fn matches_both_schemas(answers: &[(&str, Value)]) {
+    use trellis::mcp::catalog::{OutputSchemas, ToolSet, advertised};
+    let schema = |schemas, name: &str| {
+        advertised(schemas, ToolSet::Preview)
+            .into_iter()
+            .find(|entry| entry["name"] == name)
+            .unwrap()["outputSchema"]
+            .clone()
+    };
+    let pairs: Vec<_> = answers
+        .iter()
+        .map(|(name, answer)| {
+            json!({"name":name,"structuredContent":answer,
+                "fullSchema":schema(OutputSchemas::Full, name),
+                "advertisedSchema":schema(OutputSchemas::Envelope, name)})
+        })
+        .collect();
+    crate::mcp_protocol::validate_structured_content(&pairs);
+}
+
+/// #1869: while the head's core is not built, a module path answers `building`, and a target
+/// that needs no core is shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_shows_plain_targets_while_the_core_is_building() {
+    use crate::explore_catalog::Checkout;
+    use trellis::mcp::catalog::ToolSet;
+    let temp = tempfile::tempdir().unwrap();
+    let (identity, topology) = crate::mcp_protocol::published_inactive_checkout(
+        temp.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"srv\"\nversion = \"0.1.0\"\n",
+            ),
+            ("src/lib.rs", "mod outside;\n"),
+            ("src/outside.rs", "pub fn outside() {}\n"),
+        ],
+    );
+    let (checkout, _release) = Checkout::held(temp, identity, topology).await;
+    let runtime = checkout.runtime().await;
+    let clock = Arc::downgrade(&runtime);
+    // Spends the wait for the owner, but not the answer reserve.
+    runtime.set_mcp_building_gate_for_tests(Arc::new(move || {
+        clock
+            .upgrade()
+            .unwrap()
+            .advance_mcp_clock_for_tests(std::time::Duration::from_secs(4));
+    }));
+    let clock = runtime.clone();
+    let mut session = checkout.hooked(
+        ToolSet::Preview,
+        trellis::mcp::TransportHooksForTests {
+            paused_clock_for_tests: Some(Arc::new(move || clock.mcp_call_clock_now_for_tests())),
+            ..Default::default()
+        },
+    );
     let mut show =
         |target: &str| session.ask("trellis_show", json!({"schemaVersion":1,"target":target}));
+    let building = show("outside::outside");
+    assert_eq!(building["error"]["code"], "building", "{building}");
+    assert_eq!(building["error"]["retryable"], true, "{building}");
     let plain = show("src/outside.rs::outside");
     assert_eq!(plain["data"]["outcome"], "no_viewer", "{plain}");
-    let path = show("outside::outside");
-    assert_eq!(path["error"]["code"], "invalid_rules", "{path}");
+    matches_both_schemas(&[("trellis_show", building), ("trellis_show", plain)]);
+}
+
+/// #1869: a `preview` call that selects a checkout with `workspace` keeps its connection's
+/// contract, and its request goes to the selected checkout only.
+async fn preview_shows_in(other: bool) {
+    use crate::explore_catalog::Checkout;
+    use trellis::mcp::catalog::ToolSet;
+    let checkout = Checkout::with_files(&[("a.js", "function Owner() {}\n")]).await;
+    let launch = &checkout.identity;
+    let root = launch.root.parent().unwrap().join("selected");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(root.join("b.js"), "function Elsewhere() {}\n").unwrap();
+    let selected = WorkspaceIdentity::discover(Some(&root), &root)
+        .unwrap()
+        .attach_marker()
+        .unwrap();
+    let runtime = {
+        let mut registry = checkout.registry.lock().await;
+        registry.attach_launch(1585, &selected).unwrap();
+        registry.activate(&selected.root_key).unwrap()
+    };
+    runtime.settled_for_tests(None).await.unwrap();
+    let app = trellis::http::ProvisionedBrowser::new(
+        checkout.registry.clone(),
+        TOKEN.to_owned(),
+        "127.0.0.1:7331".parse().unwrap(),
+    )
+    .unwrap()
+    .router();
+    let path =
+        |identity: &WorkspaceIdentity| format!("/api/checkouts/{}/status", identity.root_key);
+    // A status read is what makes a viewer.
+    for identity in [launch, &selected] {
+        assert_eq!(
+            browser(&app, &path(identity)).await["viewRequest"],
+            Value::Null
+        );
+    }
+    let (target, shown, untouched) = if other {
+        ("b.js", &selected, launch)
+    } else {
+        ("a.js", launch, &selected)
+    };
+    let answer = checkout.session(ToolSet::Preview).ask(
+        "trellis_show",
+        json!({"schemaVersion":1,"target":target,"line":1,"workspace":shown.root}),
+    );
+    assert_eq!(answer["data"]["outcome"], "recorded", "{answer}");
+    let request = browser(&app, &path(shown)).await["viewRequest"].clone();
+    assert_eq!(request["path"], target, "{request}");
+    assert_eq!(
+        browser(&app, &path(untouched)).await["viewRequest"],
+        Value::Null
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_shows_targets_with_the_launch_root_as_workspace() {
+    preview_shows_in(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_shows_targets_in_another_selected_workspace() {
+    preview_shows_in(true).await;
 }

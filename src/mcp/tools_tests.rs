@@ -748,7 +748,14 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         for id in &max_ids {
             for name in TOOLS {
                 let good = good(name);
-                let prepared = prepare(name, Some(&good), id, modern, &workspace);
+                let prepared = prepare(
+                    name,
+                    Some(&good),
+                    id,
+                    modern,
+                    workspace.tool_set,
+                    &workspace,
+                );
                 let result = &prepared.response;
                 assert_eq!(result.get("resultType").is_some(), modern);
                 assert_eq!(result["isError"], name != "trellis_workspace_describe");
@@ -779,6 +786,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
                     Some(&json!({"schemaVersion":1,"unknown":0})),
                     id,
                     modern,
+                    workspace.tool_set,
                     &workspace,
                 );
                 assert_eq!(
@@ -830,6 +838,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
         Some(&good("trellis_workspace_describe")),
         &json!("pending"),
         true,
+        workspace.tool_set,
         &workspace,
     );
     assert_eq!(unsent.response["isError"], false);
@@ -842,7 +851,14 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
     );
     for name in TOOLS {
         let valid = good(name);
-        let mut prepared = prepare(name, Some(&valid), &json!(2), true, &workspace);
+        let mut prepared = prepare(
+            name,
+            Some(&valid),
+            &json!(2),
+            true,
+            workspace.tool_set,
+            &workspace,
+        );
         assert_eq!(
             prepared.response["structuredContent"]["error"]["code"],
             "root_changed"
@@ -857,6 +873,7 @@ fn exact_envelopes_identity_precedence_and_complete_wire_bound() {
             Some(&json!({"schemaVersion":1,"unknown":0})),
             &json!(2),
             true,
+            workspace.tool_set,
             &workspace,
         );
         final_check(&mut invalid, &workspace);
@@ -879,6 +896,7 @@ fn marker_verification_error_is_sanitized_and_does_not_repair() {
         Some(&good("trellis_workspace_describe")),
         &json!(5),
         false,
+        workspace.tool_set,
         &workspace,
     );
     assert_eq!(prepared.response["isError"], false);
@@ -895,6 +913,7 @@ fn marker_verification_error_is_sanitized_and_does_not_repair() {
         Some(&good("trellis_find_symbols")),
         &json!(6),
         true,
+        workspace.tool_set,
         &workspace,
     );
     assert_eq!(
@@ -906,6 +925,7 @@ fn marker_verification_error_is_sanitized_and_does_not_repair() {
         Some(&json!({"schemaVersion":1,"query":""})),
         &json!(7),
         true,
+        workspace.tool_set,
         &workspace,
     );
     assert_eq!(
@@ -1048,7 +1068,14 @@ fn incoming_is_prepared_and_catalogued() {
     check(name, &valid, "invalid_request");
     valid["symbolId"] = json!(sid());
     let (_dir, workspace) = context();
-    let prepared = prepare(name, Some(&valid), &json!(1), true, &workspace);
+    let prepared = prepare(
+        name,
+        Some(&valid),
+        &json!(1),
+        true,
+        workspace.tool_set,
+        &workspace,
+    );
     assert!(prepared.valid_arguments);
 }
 /// #467: the call tools take an optional explicit producer of 1..=512 bytes; anything
