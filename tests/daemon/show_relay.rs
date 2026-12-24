@@ -1,7 +1,7 @@
 #![cfg(feature = "test-support")]
 //! `trellis_show` on the `preview` set (#1869) through the real relay and daemon.
 use crate::daemon_mcp::stop_fixture_daemon;
-use crate::text_results::{Cleanup, Peer};
+use crate::text_results::{Cleanup, Peer, index};
 use serde_json::{Value, json};
 use std::fs;
 
@@ -22,6 +22,7 @@ fn preview_shows_a_selected_workspace_through_the_relay_and_after_a_reconnect() 
         fs::write(root.join(format!("{name}.js")), "function f() {}\n").unwrap();
         root.canonicalize().unwrap()
     });
+    index(home.path(), &selected);
     let mut peer = Peer::start(home.path(), &launch, &["--tools", "preview"], false);
     let mut show = || {
         let arguments = json!({"schemaVersion":1,"target":"selected.js","line":1,

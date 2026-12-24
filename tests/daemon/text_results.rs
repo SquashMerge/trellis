@@ -264,7 +264,7 @@ fn checkout(home: &Path) -> std::path::PathBuf {
 }
 
 /// A describe starts a cold checkout's first index; wait for it.
-fn index(home: &Path, root: &Path) {
+pub(crate) fn index(home: &Path, root: &Path) {
     let mut peer = Peer::start(home, root, &[], true);
     let describe = json!({"schemaVersion":1});
     let deadline = Instant::now() + trellis::testing::HANG_BACKSTOP;
