@@ -643,10 +643,12 @@ pub(super) fn incoming_read<'a>(
         };
         // #1671, #1700: a compact caller row names its caller by the key Explore accepts.
         let keys = if compact {
-            response.mcp_stable_lookup_keys(
-                found.calls.iter().map(|call| &call.caller),
-                found.selected.selected.pin,
-            )?
+            let pin = found.selected.selected.pin;
+            let callers = || found.calls.iter().map(|call| &call.caller);
+            let mut keys = response.mcp_stable_lookup_keys(callers(), pin)?;
+            // #1852: a closure takes the key of its nearest named function.
+            keys.extend(response.mcp_closure_lookup_keys(callers(), pin)?);
+            keys
         } else {
             Default::default()
         };
@@ -794,14 +796,20 @@ pub(super) fn call_graph_read<'a>(
         let node_keys = match &answer.outcome {
             Ok(result) => {
                 let named = projection::graph_named_nodes(result);
-                response.mcp_stable_lookup_keys(
+                let mut keys = response.mcp_stable_lookup_keys(
                     result
                         .nodes
                         .iter()
                         .map(|node| &node.declaration)
                         .filter(|node| compact || named.contains(node.syntax_id.as_str())),
                     answer.basis,
-                )?
+                )?;
+                // #1855: a closure takes the key of its nearest named function.
+                keys.extend(response.mcp_closure_lookup_keys(
+                    result.nodes.iter().map(|node| &node.declaration),
+                    answer.basis,
+                )?);
+                keys
             }
             Err(_) => Default::default(),
         };
@@ -883,13 +891,20 @@ fn graph_reference_subjects<'a>(
     // at the depth limit are never searched, so only recorded, still-retained nodes are
     // reference subjects; admission order and depth do not prove a search.
     let expanded: BTreeSet<&str> = result.expanded.iter().map(String::as_str).collect();
+    // #1855: a function's outgoing references include those of the closures it contains.
+    let contained: BTreeSet<&str> = result
+        .contains
+        .iter()
+        .filter(|_| result.request.direction == GraphDirection::Callees)
+        .map(|step| step.to.as_str())
+        .collect();
     result
         .nodes
         .iter()
         .map(|node| &node.declaration)
         .filter(|declaration| {
             let id = declaration.syntax_id.as_str();
-            retained.contains(id) && expanded.contains(id)
+            retained.contains(id) && expanded.contains(id) && !contained.contains(id)
         })
         .collect()
 }

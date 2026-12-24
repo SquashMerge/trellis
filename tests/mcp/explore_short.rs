@@ -68,7 +68,11 @@ pub(super) async fn published(spec: &Spec) -> Checkout {
 }
 
 /// Ask for one aspect in both detail modes and compare them. Adds the row tags it saw.
-fn compare(session: &mut Session, mut arguments: Value, seen: &mut BTreeSet<String>) -> Value {
+pub(super) fn compare(
+    session: &mut Session,
+    mut arguments: Value,
+    seen: &mut BTreeSet<String>,
+) -> Value {
     arguments["schemaVersion"] = json!(1);
     let compact = session.explore(arguments.clone());
     arguments["detail"] = json!("full");
@@ -347,6 +351,7 @@ async fn explore_short_every_partial_answer_says_why() {
         ("symbol", "src/lib.rs::hides", "callees", "unmeasuredSource"),
         ("file", "src/lib.rs", "references", "unmeasuredSource"),
         ("file", "web/bad.js", "metrics", "unmeasuredSource"),
+        ("file", "web/bad.js", "declaration", "coverageIncomplete"),
         ("workspace", ".", "metrics", "unmeasuredSource"),
         ("file", "src/lib.rs", "metrics", "observedOnly"),
         ("file", "src/lib.rs", "rules", "observedOnly"),
@@ -669,17 +674,20 @@ async fn explore_short_keeps_unindexed_files_and_unresolved_groups_visible() {
     assert_eq!(unresolved, 2, "{answer}");
 }
 
-/// The example of #1852: a call in a macro's arguments is marked wherever Trellis lists it, and
-/// one outside has no new field.
+/// The example of #1852: a call in a macro's arguments or in a closure is marked wherever Trellis
+/// lists it and names its function, and one outside has no new field.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explore_short_calls_in_macros_are_marked() {
+async fn explore_short_calls_in_macros_and_closures_are_marked() {
     let source = "pub struct Cart {\n    units: Vec<u32>,\n}\n\n\
         pub fn price(units: u32) -> u32 {\n    units * 3\n}\n\n\
         impl Cart {\n    pub fn direct(&self) -> u32 {\n        price(1)\n    }\n\n    \
         pub fn in_macro(&self) {\n        assert!(price(1) > 0);\n    }\n\n    \
         pub fn both(&self) {\n        price(2);\n        assert!(price(2) > 0);\n    }\n\n    \
         pub fn mixed(&self) {\n        price(3);\n        assert!(price(3) > 0);\n    }\n\n    \
-        pub fn macros(&self) {\n        assert!(price(4) > 0);\n        assert!(price(4) > 1);\n    }\n}\n";
+        pub fn macros(&self) {\n        assert!(price(4) > 0);\n        assert!(price(4) > 1);\n    }\n\n    \
+        pub fn total(&self) -> u32 {\n        \
+        self.units.iter().map(|units| price(*units)).sum()\n    }\n}\n\n\
+        pub static LATE: fn() = || {\n    price(3);\n};\n";
     let mut spec = Spec::new(&[("src/lib.rs", source)]);
     spec.bindings = vec![
         bind("direct", 0, "price"),
@@ -690,65 +698,89 @@ async fn explore_short_calls_in_macros_are_marked() {
         bind("mixed", 1, "price"),
         bind("macros", 0, "price"),
         bind("macros", 1, "price"),
+        bind("anonymous#0", 0, "price"),
+        bind("anonymous#1", 0, "price"),
     ];
     // One proof for a caller's two calls makes them one graph edge.
-    for call in &mut spec.bindings[4..] {
+    for call in &mut spec.bindings[4..8] {
         call.provenance = format!("call-{}", call.caller);
     }
     let checkout = published(&spec).await;
     let mut session = checkout.session(ToolSet::Explore);
     let mut tools = checkout.session(ToolSet::Default);
-    let marks = |rows: Vec<Value>| -> Vec<(String, bool)> {
+    let marks = |rows: Vec<Value>| -> Vec<(String, &str)> {
         rows.into_iter()
             .map(|row| {
                 let key = row["callerLookupKey"].as_str().unwrap_or_default();
-                let marked = row.get("inMacro").is_some();
-                assert!(!marked || row["inMacro"] == true, "{row}");
-                (key.replace("src/lib.rs::Cart::", ""), marked)
+                let marked: Vec<_> = ["inMacro", "inClosure"]
+                    .into_iter()
+                    .filter(|field| {
+                        row.get(*field)
+                            .inspect(|mark| assert_eq!(*mark, &json!(true), "{row}"))
+                            .is_some()
+                    })
+                    .collect();
+                assert!(marked.len() < 2, "{row}");
+                let mark = marked.first().copied().unwrap_or_default();
+                (key.replace("src/lib.rs::Cart::", ""), mark)
             })
             .collect()
     };
-    let expected = [
-        ("direct".to_owned(), false),
-        ("in_macro".to_owned(), true),
-        ("both".to_owned(), false),
-        ("both".to_owned(), true),
-        ("mixed".to_owned(), false),
-        ("mixed".to_owned(), true),
-        ("macros".to_owned(), true),
-        ("macros".to_owned(), true),
-    ];
     let answer = session.explore(json!({"schemaVersion":1,"kind":"symbol",
         "target":"src/lib.rs::price","aspects":["callers"],"limit":50}));
-    assert_eq!(
-        marks(rows(section(&answer, "callers"), "incoming_call")),
-        expected
+    let mut listed = marks(rows(section(&answer, "callers"), "incoming_call"));
+    // No named function holds a static's closure, so its row keeps the closure's own ID.
+    let (late, mark) = listed.pop().unwrap();
+    assert!(late.starts_with("sid:"), "{late}");
+    assert_eq!(mark, "inClosure");
+    let expected = [
+        ("direct", ""),
+        ("in_macro", "inMacro"),
+        ("both", ""),
+        ("both", "inMacro"),
+        ("mixed", ""),
+        ("mixed", "inMacro"),
+        ("macros", "inMacro"),
+        ("macros", "inMacro"),
+        ("total", "inClosure"),
+    ];
+    assert_eq!(listed, expected.map(|(name, mark)| (name.to_owned(), mark)));
+    // No call names a closure, so the callers of one are never the whole answer.
+    let answer = compare(
+        &mut session,
+        json!({"kind":"symbol","target":late,"aspects":["callers"]}),
+        &mut BTreeSet::new(),
     );
+    assert!(codes(&answer).contains(&"closureTarget"), "{answer}");
     for compact in [true, false] {
         let listed = tools.ask(
             "trellis_incoming_calls",
             json!({"schemaVersion":1,"lookupKey":"src/lib.rs::price","compact":compact,"limit":50}),
         );
-        let listed = listed["data"]["callers"].as_array().unwrap().clone();
-        let marked: Vec<_> = marks(listed)
-            .into_iter()
-            .map(|(_, marked)| marked)
-            .collect();
-        assert_eq!(
-            marked,
-            [false, true, false, true, false, true, true, true],
-            "compact:{compact}"
-        );
-        let listed = tools.ask(
-            "trellis_outgoing_calls",
-            json!({"schemaVersion":1,"lookupKey":"src/lib.rs::Cart::both","compact":compact}),
-        );
-        let listed = listed["data"]["calls"].as_array().unwrap().clone();
-        let marked: Vec<_> = marks(listed)
-            .into_iter()
-            .map(|(_, marked)| marked)
-            .collect();
-        assert_eq!(marked, [false, true], "compact:{compact}");
+        let listed = marks(listed["data"]["callers"].as_array().unwrap().clone());
+        assert_eq!(listed.len(), 10, "compact:{compact}");
+        for ((name, mark), expected) in listed.iter().zip(expected) {
+            assert_eq!(*mark, expected.1, "compact:{compact}");
+            // A full row names its caller by `callerDisplayKey`.
+            assert_eq!(name, if compact { expected.0 } else { "" });
+        }
+        assert_eq!(listed[9].1, "inClosure", "compact:{compact}");
+        for (caller, expected) in [
+            ("both", vec!["", "inMacro"]),
+            ("total", vec!["", "", "", "inClosure"]),
+        ] {
+            let listed = tools.ask(
+                "trellis_outgoing_calls",
+                json!({"schemaVersion":1,"lookupKey":format!("src/lib.rs::Cart::{caller}"),
+                    "compact":compact}),
+            );
+            let mut marked: Vec<_> = marks(listed["data"]["calls"].as_array().unwrap().clone())
+                .into_iter()
+                .map(|(_, mark)| mark)
+                .collect();
+            marked.sort_unstable();
+            assert_eq!(marked, expected, "{caller} compact:{compact}");
+        }
         // A graph edge is marked only when every one of its sites is in a macro.
         for (caller, marked) in [
             ("direct", vec![false]),
@@ -771,6 +803,40 @@ async fn explore_short_calls_in_macros_are_marked() {
             if ["mixed", "macros"].contains(&caller) {
                 assert_eq!(edges[0]["callSiteCount"], 2, "{graph}");
             }
+        }
+    }
+}
+
+/// A class's own calls are listed, unproven, and its closure's are left out: a compact answer
+/// says both, and on a last page read alone also that earlier sites aren't counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explore_short_says_that_closure_calls_are_left_out() {
+    let mut spec = Spec::new(&[(
+        "A.java",
+        "class A {\n  static int target() { return 1; }\n  int x = target();\n  int y = target();\n  \
+         Runnable run = () -> target();\n}\n",
+    )]);
+    spec.languages = vec![trellis::semantic_evidence::Language::Java];
+    let checkout = published(&spec).await;
+    let mut session = checkout.session(ToolSet::Explore);
+    for (offset, limit, unproven, left_out, uncounted) in [
+        (0, 20, 2, true, false),
+        (0, 1, 1, false, false),
+        (1, 20, 1, true, true),
+    ] {
+        let answer = compare(
+            &mut session,
+            json!({"kind":"symbol","target":"A.java::A","aspects":["callees"],
+                "offset":offset,"limit":limit}),
+            &mut BTreeSet::new(),
+        );
+        let warnings = answer["warnings"].as_array().unwrap();
+        for (warning, given) in [
+            (json!({"code":"unprovenSites","count":unproven}), true),
+            (json!({"code":"closureCallsLeftOut","count":1}), left_out),
+            (json!({"code":"earlierSitesUncounted"}), uncounted),
+        ] {
+            assert_eq!(warnings.contains(&warning), given, "{warning}: {answer}");
         }
     }
 }

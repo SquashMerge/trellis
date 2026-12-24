@@ -1,4 +1,4 @@
-# Amendment (#1852): short compact Explore answers, a text-mode page, and calls in macros
+# Amendment (#1852): short compact Explore answers, a text-mode page, and calls in macros and closures
 
 - **Issue:** [#1852](https://github.com/SquashMerge/trellis/issues/1852), a slice of [#1744](https://github.com/SquashMerge/trellis/issues/1744)
 - **Owner ruling:** on 2026-12-23 the owner approved [#1852](https://github.com/SquashMerge/trellis/issues/1852)'s four cuts (facts written once, internal IDs and byte ranges only in full detail, short evidence samples, and a smaller page with `--text-results`) and the two added call facts, and directed that a compact answer keep every signal and leave its explanation to `detail:"full"`. A ready-made `nextCall` stays complete
@@ -9,7 +9,9 @@
 `toolVersion` is **85** (previously 84, #1855).
 
 **`detail:"full"` Explore answers and the single-purpose tools are unchanged**, apart from the
-new `inMacro` marker below. The rules here are for compact Explore answers, where they
+new `inMacro` and `inClosure` markers, the `callerLookupKey` of a caller that is a closure
+(below), and one note: the last page of a callee list that leaves out closure calls (#1855) and
+was read without `expectedBasis` also says to pass it, to count every listed site. The rules here are for compact Explore answers, where they
 replace what #1640, #1672, #1744 and the others say about the same field. Rows, order,
 counts, totals, completeness status and omissions are those of the full answer.
 
@@ -53,7 +55,9 @@ envelope only.
 | `macroText` | callers: the gaps left don't spell the name in code: other macro text, the name in a string, or a followed include. Never beside the two codes above | documents |
 | `unverifiedInclude` | callers: an `OUT_DIR` include wasn't verified, so the file it includes could hold a call. This is beyond the `textual` claim (#1795) | documents, whatever else they hold |
 | `earlierSitesUncounted` | callers and callees: this is the last page, read without `expectedBasis`, so the sites of earlier pages aren't in its counts and it can't prove the whole list. Pass `expectedBasis` to count them all (#1700) | none |
-| `observedOnly` | rules, endpoints, metrics and structure report what the index holds, not a whole relation | none |
+| `closureCallsLeftOut` | callees: calls in closures that no named function links to the target aren't in the list (#1855). On the last page | calls |
+| `closureTarget` | callers: the target is a closure, which no call names. Ask for the callers of the function that contains it, if there is one (#1855) | none |
+| `observedOnly` | rules, endpoints, metrics and structure report what the index holds, not a whole relation; for an endpoint's call lists, which function handles it | none |
 | `unjudgedReferences` | rules: unresolved references that access rules didn't judge | references |
 | `unjudgedEndpointCalls` | rules: endpoint calls that access rules didn't judge, as their endpoint is unresolved | calls |
 | `unjudgedCalls` | rules: calls that access rules didn't judge, as their inheritance isn't proved | calls |
@@ -72,9 +76,13 @@ envelope only.
   says it more exactly.
 - `observedOnly` comes with every rules, endpoints and metrics section, except the rules of a
   symbol or of a file that isn't indexed. It also comes with an endpoint's `declaration`,
-  `callers` and `callees`, and with a partial structure section. So it is no news by itself.
-  What the answer counts as not read or not judged has its own code beside it. An endpoint's
-  `callees` can be `complete` for the handler that was found: the code is about finding it.
+  `callers` and `callees`, and with a structure section whose references are partial. So it is
+  no news by itself. What the answer counts as not read or not judged has its own code beside
+  it. An endpoint's `callees` can be `complete` for the handler that was found: the code is
+  about finding it.
+- Neither `closureCallsLeftOut` nor `closureTarget` comes with `noFileSelected` or
+  `indexEmpty`: nothing was searched. The list's `completeness.truncated` is then false in full
+  detail.
 - The relation `noFileSelected` or `indexEmpty` concerns has that code in its `limits`. A
   section that had no file of the target to read has no `limits`. With several sections, its own
   `meta.labels.warnings` has the code; with one, the envelope's `warnings` does.
@@ -145,7 +153,9 @@ opens the group. Only its type, `view` and an external target's shared fields ca
 - **`meta.completeness`** replaces `meta.native`:
   `{status, boundSites, unprovenSites, gapDocuments, limits}`, then, when there are any,
   `gapCandidates`, `boundElsewhereOmitted`, `pointsElsewhereOmitted` and `externalOmitted`.
-  Its truncation is the section's. A first row's `list` marker (#1790) is unchanged.
+  Its truncation is the section's, except that `closureCallsLeftOut` and `closureTarget` each
+  mean `completeness.truncated: true` in full detail. A first row's `list` marker (#1790) is
+  unchanged.
 - **`gapCandidates`** keeps `path`, `line`, `cause` and `producerCall`, for at most eight
   places. `gapCandidateCount` is the number of documents with such a place, when there are more
   than are listed. By owner ruling of 2026-12-24
@@ -185,6 +195,21 @@ nothing, to several calls, or only in some builds. Any other call has no such fi
 - a call graph edge, when every one of its call sites is in a macro. An edge with sites of both
   kinds has no marker. A callers list shows each site.
 
+## Calls inside a closure
+
+#1855 marks an outgoing call that runs in a closure with `inClosure: true`. A callers list does
+the same for a caller that is a closure: the native rows of `trellis_incoming_calls` and
+Explore's `callers`, in both detail modes, and producer calls in both directions. Any other call
+has no such field.
+
+A compact `callerLookupKey` is then the key of the closure's nearest named function (#1855), so
+it can be asked about, and so is a producer call's in full detail. `callerRole` stays the
+closure's. When no named function holds the closure, the key is as before: a compact row has the
+closure's syntax ID, and a full producer call has null. A full native row keeps the closure's
+`ownerSyntaxId` and `callerDisplayKey`.
+
+The marker says where the call is written, not who runs the closure.
+
 ## The text-mode page
 
 `trellis mcp --text-results` (#1825) tells the daemon its mode when it attaches, as
@@ -207,4 +232,5 @@ default mode, whose page targets and frames are unchanged.
   answer can leave out. A declaration's callers and callees carry either `completeness`, or
   `referenceCoverage` and `referenceProvenance`. `ReferenceItem` doesn't require
   `revisionId`, `provenanceId`, `projection` or `ownerSyntaxId` there.
-- `inMacro` is in the row and edge schemas of the three call tools.
+- `inMacro` is in the row and edge schemas of the three call tools, and `inClosure` in the rows
+  of `trellis_incoming_calls` and in producer calls.

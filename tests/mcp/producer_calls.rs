@@ -766,6 +766,55 @@ async fn a_call_an_inactive_cfg_strips_is_listed_and_settles_nothing() {
     }
 }
 
+/// #1852: a producer call in a closure says so in both directions, and its caller is the
+/// closure's nearest named function.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_producer_call_in_a_closure_names_the_function_around_it() {
+    let before = "    let _ = || passthrough!(";
+    let world = published_from(ReferenceCheckout::publish_expanded_line(&MacroLine {
+        from_body: false,
+        text: &format!("{before}target());\n"),
+        at: before.len() as i32,
+        callee: "target",
+        name: "target",
+    }))
+    .await;
+    let mut session = world.checkout.session(ToolSet::Default);
+    let mut explore = world.checkout.session(ToolSet::Explore);
+    for compact in [true, false] {
+        for (tool, rows, key) in [
+            (
+                "trellis_incoming_calls",
+                "callers",
+                "src/endpoint.rs::target",
+            ),
+            ("trellis_outgoing_calls", "calls", "src/lib.rs::caller"),
+        ] {
+            let listed = ask(
+                &mut session,
+                tool,
+                json!({"schemaVersion":1,"lookupKey":key,"compact":compact}),
+            );
+            let aspect = if rows == "calls" { "callees" } else { rows };
+            let explored = explore.explore(json!({"schemaVersion":1,"kind":"symbol",
+                "target":key,"aspects":[aspect],
+                "detail":if compact {"compact"} else {"full"}}));
+            let explored = crate::explore_catalog::rows(
+                crate::explore_catalog::section(&explored, aspect),
+                "producerCalls",
+            );
+            let calls = producer_calls(&listed["data"][rows]);
+            for calls in [calls.into_iter().cloned().collect(), explored] {
+                assert_eq!(calls.len(), 1, "{tool}: {listed}");
+                assert_eq!(calls[0]["inClosure"], true, "{tool}: {calls:?}");
+                if rows == "callers" {
+                    assert_eq!(calls[0]["callerLookupKey"], "src/lib.rs::caller");
+                }
+            }
+        }
+    }
+}
+
 /// The first `gapCandidates` in an answer.
 fn gap_candidates(answer: &Value) -> Vec<Value> {
     match answer {

@@ -403,6 +403,35 @@ impl Section {
         }
     }
 
+    /// #1852: what a call list's page leaves out for a reason that only its note gives in full
+    /// detail, as compact codes. A relation without a file to search has none of them.
+    fn unlisted(&self, range: &std::ops::Range<usize>) -> Vec<(&'static str, Option<u64>)> {
+        let mut found = Vec::new();
+        if !self.no_file.is_empty() {
+            return found;
+        }
+        let last = self.next(range).is_none();
+        match &self.rows {
+            // #1855: no call names a closure, so its callers have no sites to count.
+            Rows::Incoming { facts, .. }
+                if crate::closures::is_closure(&facts.relation.selected.selected.declaration) =>
+            {
+                found.push(("closureTarget", None));
+                return found;
+            }
+            Rows::Outgoing { facts, .. } if last && facts.left_out > 0 => {
+                found.push(("closureCallsLeftOut", Some(facts.left_out as u64)));
+            }
+            Rows::Incoming { .. } | Rows::Outgoing { .. } => {}
+            _ => return found,
+        }
+        // #1700: the sites of earlier pages aren't counted.
+        if last && self.place(range).counted_from() > 0 {
+            found.push(("earlierSitesUncounted", None));
+        }
+        found
+    }
+
     fn project(&self, count: usize, tiers: &projection::Tiers, hints: usize) -> Result<Value> {
         self.project_range(self.offset..self.offset + count, tiers, hints)
     }
@@ -679,6 +708,10 @@ impl Section {
                     .context("store_unavailable: explore completeness absent")?;
                 completeness["status"] = json!("partial");
                 completeness["note"] = message;
+                // Nothing was listed, so nothing is cut: not even a closure's callers (#1855).
+                if let Some(truncated) = completeness.get_mut("truncated") {
+                    *truncated = json!(false);
+                }
                 // A compact header has no note either: its `limits` say it.
                 if self.compact {
                     match completeness["limits"].as_array_mut() {
@@ -713,10 +746,7 @@ impl Section {
         let mut section = json!({"aspect":self.aspect,"rows":rows,"meta":meta,"page":page});
         // #1852: last, so that every fit measures the short form.
         if self.compact {
-            // A relation without a file to search has no earlier sites either.
-            let uncounted =
-                self.no_file.is_empty() && next.is_none() && self.place(&range).counted_from() > 0;
-            super::short::section(&mut section, uncounted);
+            super::short::section(&mut section, &self.unlisted(&range));
         }
         Ok(section)
     }

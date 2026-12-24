@@ -4,6 +4,7 @@
 //! store reader supplies a source over one admitted snapshot; fixtures and response-byte
 //! prefix projection use [`GraphFacts`].
 use crate::{
+    closures::{Closures, is_closure},
     model::IndexPin,
     native_evidence::{self as native, DocumentKey},
     semantic_evidence::{self as sem, CallBinding, CoverageState, Freshness, Resolution, Target},
@@ -57,6 +58,10 @@ pub enum FrontierReason {
     Filtered,
     ResponseBytes,
     Evidence,
+    /// #1855: a caller graph reached a closure that no named function holds, so nothing
+    /// says who runs it; or a callee graph left out the calls of a closure written in a
+    /// declaration that isn't its function.
+    Closure,
 }
 
 /// Declaration order is the contract enum order and the warning sort order.
@@ -236,6 +241,25 @@ pub struct GraphEdge {
     pub boundary_reason: BoundaryReason,
 }
 
+/// #1855: the named function `from` contains the closure `to`. It is a step of the walk but
+/// not a call: the closure may run later, or never. It counts no call site and no level of
+/// `depth`. Like a caller edge's `from`, an end that `maxNodes` left out has no node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Contains {
+    pub from: String,
+    pub to: String,
+}
+
+/// The endpoint a contains step goes to from the walk's last node: a callee graph enters the
+/// closure, a caller graph leaves it for its function.
+fn step_ends(step: &Contains, direction: GraphDirection) -> (&str, &str) {
+    match direction {
+        GraphDirection::Callees => (&step.from, &step.to),
+        GraphDirection::Callers => (&step.to, &step.from),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Frontier {
@@ -279,6 +303,9 @@ pub struct GraphResult {
     pub resolved_revision_id: String,
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
+    /// #1855: the steps between closures and the named functions that contain them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contains: Vec<Contains>,
     pub frontier: Vec<Frontier>,
     pub coverage: Vec<sem::Coverage>,
     pub provenance: Vec<sem::Provenance>,
@@ -525,25 +552,51 @@ impl GraphAnswer {
                 retained.insert(neighbor.to_owned());
             }
         }
+        // #1855: a callee prefix keeps the closures its edges start in, whose functions it
+        // already holds; a caller prefix keeps the function of each closure it holds.
+        let starts: BTreeSet<&str> = edges.iter().map(|edge| edge.from.as_str()).collect();
+        let contains: Vec<_> = full
+            .contains
+            .iter()
+            .filter(|step| match direction {
+                GraphDirection::Callees => starts.contains(step.to.as_str()),
+                GraphDirection::Callers => retained.contains(&step.to),
+            })
+            .cloned()
+            .collect();
+        retained.extend(
+            contains
+                .iter()
+                .map(|step| step_ends(step, direction).1.to_owned()),
+        );
         let mut nodes: Vec<_> = full
             .nodes
             .iter()
             .filter(|node| retained.contains(&node.declaration.syntax_id))
             .cloned()
             .collect();
-        shortest_depths(&mut nodes, &edges, direction);
+        shortest_depths(&mut nodes, &edges, &contains, direction);
         let mut frontier: Vec<_> = full
             .frontier
             .iter()
             .filter(|f| retained.contains(&f.node_id))
             .filter(|f| {
                 f.reason != FrontierReason::NodeLimit
+                    || f.call_id.is_none()
                     || edges.iter().any(|e| Some(&e.call.id) == f.call_id.as_ref())
             })
             .cloned()
             .collect();
+        // A closure's calls are its function's to report (#1855).
+        let functions: BTreeMap<&str, &str> = full
+            .contains
+            .iter()
+            .filter(|_| direction == GraphDirection::Callees)
+            .map(|step| (step.to.as_str(), step.from.as_str()))
+            .collect();
         for edge in &full.edges[count..] {
             let owner = direction.owner(edge);
+            let owner = functions.get(owner).copied().unwrap_or(owner);
             if retained.contains(owner) {
                 add_omission(
                     &mut frontier,
@@ -568,6 +621,7 @@ impl GraphAnswer {
             defaults.as_ref(),
             nodes,
             edges,
+            contains,
             frontier,
             full.filtered_hints
                 .iter()
@@ -794,7 +848,12 @@ pub fn evaluate(
         .ok_or_else(|| integrity("root declaration missing from located document"))?;
     let mut expansion = Expansion::new(request, root);
     expansion.run(request, source, scope)?;
-    shortest_depths(&mut expansion.nodes, &expansion.edges, request.direction);
+    shortest_depths(
+        &mut expansion.nodes,
+        &expansion.edges,
+        &expansion.contains,
+        request.direction,
+    );
     let in_order = |set: &BTreeSet<String>, member: bool| -> Vec<String> {
         expansion
             .nodes
@@ -815,6 +874,7 @@ pub fn evaluate(
         defaults.as_ref(),
         expansion.nodes,
         expansion.edges,
+        expansion.contains,
         expansion.frontier,
         expansion.filtered_hints,
     )?;
@@ -832,6 +892,9 @@ struct Expansion {
     // Declarations admitted only as a dispatch boundary's target (#557): never expanded.
     declared_only: BTreeSet<String>,
     edges: Vec<GraphEdge>,
+    contains: Vec<Contains>,
+    /// The closures of each document whose nodes the walk reached (#1855).
+    closures: BTreeMap<DocumentKey, Arc<Closures>>,
     frontier: Vec<Frontier>,
     filtered_hints: BTreeMap<String, BTreeSet<String>>,
     pending: Vec<Candidate>,
@@ -841,6 +904,11 @@ struct Expansion {
     inspected: BTreeSet<String>,
     /// The inspected nodes whose relation was searched below the depth bound (#1701).
     expanded: BTreeSet<String>,
+    /// The owners whose calls a callee graph has read: nodes and closures in them (#1855).
+    read: BTreeSet<String>,
+    /// Each inspected node with the closures written in it that aren't its own, and each
+    /// closure's calls (#1855).
+    left_out: Vec<(String, Vec<(String, u64)>)>,
     /// Whether the expansion's budget ran out (#1701).
     interrupted: bool,
 }
@@ -855,12 +923,16 @@ impl Expansion {
             admitted: BTreeSet::from([request.root_syntax_id.clone()]),
             declared_only: BTreeSet::new(),
             edges: Vec::new(),
+            contains: Vec::new(),
+            closures: BTreeMap::new(),
             frontier: Vec::new(),
             filtered_hints: BTreeMap::new(),
             pending: Vec::new(),
             head: 0,
             inspected: BTreeSet::new(),
             expanded: BTreeSet::new(),
+            read: BTreeSet::new(),
+            left_out: Vec::new(),
             interrupted: false,
         }
     }
@@ -878,9 +950,23 @@ impl Expansion {
             Err(error) if error.is::<GraphBudget>() => {
                 self.interrupted = true;
                 self.pending.clear();
-                Ok(())
             }
-            outcome => outcome,
+            outcome => outcome?,
+        }
+        self.say_left_out();
+        Ok(())
+    }
+
+    /// #1855: after the walk, one `closure` row for each node that holds closure calls the
+    /// walk never read. A call counts once, for the first such node.
+    fn say_left_out(&mut self) {
+        for (node_id, closures) in std::mem::take(&mut self.left_out) {
+            let calls = closures
+                .into_iter()
+                .filter(|(closure, _)| self.read.insert(closure.clone()))
+                .map(|(_, calls)| calls)
+                .sum();
+            add_omission(&mut self.frontier, &node_id, FrontierReason::Closure, calls);
         }
     }
 
@@ -900,6 +986,9 @@ impl Expansion {
         source: &mut dyn GraphSource,
         scope: Option<&BTreeSet<String>>,
     ) -> Result<()> {
+        if request.direction == GraphDirection::Callers {
+            self.leave_closure(request, source, 0)?;
+        }
         loop {
             // Each admitted owner is inspected once. Only the best remaining edge groups
             // are kept; discarded candidates contribute measured-site omissions immediately.
@@ -916,8 +1005,125 @@ impl Expansion {
         }
     }
 
-    /// Inspects the next admitted owner: its calls, in source order, become pending candidates,
-    /// filtered omissions or call-limit omissions.
+    /// `doc`'s closures, read once per walk.
+    fn closures(
+        &mut self,
+        doc: &DocumentFacts,
+        source: &mut dyn GraphSource,
+    ) -> Result<Arc<Closures>> {
+        if let Some(closures) = self.closures.get(&doc.key) {
+            return Ok(closures.clone());
+        }
+        let closures = Arc::new(Closures::new(doc.declarations.values(), &mut || {
+            source.source_bytes(&doc.key)
+        })?);
+        self.closures.insert(doc.key.clone(), closures.clone());
+        Ok(closures)
+    }
+
+    /// #1855: when the caller graph's `node` is a closure, continues at the named function that
+    /// contains it, at the same depth: no call names a closure, so its own callers are none. A
+    /// closure that no named function holds stops the walk there, and says so.
+    fn leave_closure(
+        &mut self,
+        request: &GraphRequest,
+        source: &mut dyn GraphSource,
+        node: usize,
+    ) -> Result<()> {
+        let GraphNode { declaration, depth } = &self.nodes[node];
+        if !is_closure(declaration) {
+            return Ok(());
+        }
+        let (id, depth) = (declaration.syntax_id.clone(), *depth);
+        let doc = source.document(&declaration.document)?;
+        let closures = self.closures(&doc, source)?;
+        let mut stop = |reason, target_id| {
+            self.frontier.push(Frontier {
+                reason,
+                node_id: id.clone(),
+                call_id: None,
+                target_id,
+                next_ordinal: None,
+                omitted_calls: 0,
+                boundary_reason: None,
+            });
+        };
+        let Some(function) = closures.function(&id) else {
+            stop(FrontierReason::Closure, None);
+            return Ok(());
+        };
+        if !self.admitted.contains(function) {
+            if self.nodes.len() as u64 == request.max_nodes {
+                stop(FrontierReason::NodeLimit, Some(function.to_owned()));
+            } else {
+                let declaration = doc
+                    .declarations
+                    .get(function)
+                    .cloned()
+                    .ok_or_else(|| integrity("containing function missing from document"))?;
+                self.admitted.insert(function.to_owned());
+                self.nodes.push(GraphNode { declaration, depth });
+            }
+        }
+        self.contains.push(Contains {
+            from: function.to_owned(),
+            to: id,
+        });
+        Ok(())
+    }
+
+    /// #1855: before a callee graph's edge that starts in a closure of the inspected function,
+    /// records the contains step and admits the closure, at the function's depth. Its calls
+    /// were inspected with the function's. Returns whether the node limit allowed it.
+    fn enter_closure(
+        &mut self,
+        request: &GraphRequest,
+        source: &mut dyn GraphSource,
+        candidate: &Candidate,
+    ) -> Result<bool> {
+        let id = &candidate.edge.from;
+        if request.direction != GraphDirection::Callees
+            || *id == candidate.owner
+            || self.admitted.contains(id)
+        {
+            return Ok(true);
+        }
+        if !self.contains.iter().any(|step| step.to == *id) {
+            self.contains.push(Contains {
+                from: candidate.owner.clone(),
+                to: id.clone(),
+            });
+        }
+        if self.nodes.len() as u64 == request.max_nodes {
+            self.frontier.push(Frontier {
+                reason: FrontierReason::NodeLimit,
+                node_id: candidate.owner.clone(),
+                call_id: Some(candidate.edge.call.id.clone()),
+                target_id: Some(id.clone()),
+                next_ordinal: None,
+                omitted_calls: 0,
+                boundary_reason: None,
+            });
+            return Ok(false);
+        }
+        let declaration = source
+            .document(&candidate.owner_document)?
+            .declarations
+            .get(id)
+            .cloned()
+            .ok_or_else(|| integrity("closure missing from its function's document"))?;
+        self.admitted.insert(id.clone());
+        self.inspected(id, true);
+        self.nodes.push(GraphNode {
+            declaration,
+            depth: candidate.owner_depth,
+        });
+        Ok(true)
+    }
+
+    /// Inspects the next admitted owner: its calls, those of the closures it contains included
+    /// (#1855), in source order, become pending candidates, filtered omissions or call-limit
+    /// omissions.
     fn inspect_owner(
         &mut self,
         request: &GraphRequest,
@@ -928,17 +1134,36 @@ impl Expansion {
         let node = &self.nodes[self.head];
         let node_id = node.declaration.syntax_id.clone();
         let node_depth = node.depth;
+        let node_role = node.declaration.role;
+        let document = node.declaration.document.clone();
         self.head += 1;
+        // A closure's calls were inspected with its function's.
+        if self.inspected.contains(&node_id) {
+            return Ok(());
+        }
         if self.declared_only.contains(&node_id) {
             self.inspected(&node_id, false);
             return Ok(());
         }
-        let doc = source.document(&node.declaration.document)?;
-        let mut local: Vec<_> = doc
-            .calls
-            .get(&node_id)
-            .map(|calls| calls.iter().collect())
-            .unwrap_or_default();
+        let doc = source.document(&document)?;
+        let closures = self.closures(&doc, source)?;
+        // A root closure's calls were read before its function's.
+        let owners: Vec<_> = std::iter::once(node_id.as_str())
+            .chain(closures.within(&node_id))
+            .filter(|owner| self.read.insert((*owner).to_owned()))
+            .collect();
+        let mut local: Vec<_> = owners
+            .into_iter()
+            .filter_map(|owner| doc.calls.get(owner))
+            .flatten()
+            .collect();
+        let left_out: Vec<_> = closures
+            .left_out(&node_id)
+            .filter_map(|id| Some((id.to_owned(), doc.calls.get(id)?.len() as u64)))
+            .collect();
+        if !left_out.is_empty() {
+            self.left_out.push((node_id.clone(), left_out));
+        }
         local.sort_by_key(|call| {
             (
                 &call.document.path,
@@ -959,18 +1184,27 @@ impl Expansion {
             self.inspected(&node_id, false);
             return Ok(());
         }
-        let owner_test = node_id != request.root_syntax_id
-            && node.declaration.role == native::DeclarationRole::Test;
+        let node_test = node_role == native::DeclarationRole::Test;
         let semantic = semantic(scope, &doc)?;
         for call in local {
             source.check_work()?;
+            // Only the requested root's own test role never suppresses its calls.
+            let owner_test = if node_test {
+                node_id != request.root_syntax_id
+            } else {
+                doc.declarations
+                    .get(&call.owner_syntax_id)
+                    .is_some_and(|owner| owner.role == native::DeclarationRole::Test)
+            };
             let class = classify(request, source, &doc, semantic, owner_test, call)?;
             if self.filtered(request, &node_id, &class) {
                 continue;
             }
             let group = group_key(&class)?;
             if let Some(existing) = self.pending.iter_mut().find(|candidate| {
-                candidate.edge.from == node_id && group.is_some() && candidate.group == group
+                candidate.edge.from == call.owner_syntax_id
+                    && group.is_some()
+                    && candidate.group == group
             }) {
                 existing.edge.call_site_count += 1;
                 existing.edge.macro_call_sites += macro_site(&doc, call);
@@ -986,6 +1220,8 @@ impl Expansion {
             self.offer(
                 Candidate {
                     rank,
+                    owner: node_id.clone(),
+                    source: node_id.clone(),
                     owner_depth: node_depth,
                     owner_document: doc.key.clone(),
                     group,
@@ -997,7 +1233,7 @@ impl Expansion {
                         call_site_count: 1,
                         macro_call_sites: macro_site(&doc, call),
                         call: call.clone(),
-                        from: node_id.clone(),
+                        from: call.owner_syntax_id.clone(),
                         to: None,
                         binding: selected.map(|(b, _)| b.clone()),
                         projection: semantic.and_then(|s| s.projection.clone()),
@@ -1014,7 +1250,6 @@ impl Expansion {
                     },
                 },
                 request.max_calls,
-                request.direction,
             );
         }
         self.inspected(&node_id, true);
@@ -1170,6 +1405,8 @@ impl Expansion {
             self.offer(
                 Candidate {
                     rank: 0,
+                    owner: target_id.clone(),
+                    source: caller.syntax_id.clone(),
                     owner_depth: node.depth,
                     owner_document: (*caller.document).clone(),
                     group,
@@ -1189,7 +1426,6 @@ impl Expansion {
                     },
                 },
                 request.max_calls,
-                request.direction,
             );
             Ok(())
         })?;
@@ -1269,14 +1505,14 @@ impl Expansion {
 
     /// Adds a candidate in rank order. Past the call limit, the last one is discarded and
     /// counted as a call-limit omission of its owner.
-    fn offer(&mut self, candidate: Candidate, max_calls: u64, direction: GraphDirection) {
+    fn offer(&mut self, candidate: Candidate, max_calls: u64) {
         self.pending.push(candidate);
         self.pending.sort_by(|a, b| a.key().cmp(&b.key()));
         if self.pending.len() > (max_calls as usize).saturating_sub(self.edges.len()) {
             let discarded = self.pending.pop().expect("one pending candidate");
             add_omission(
                 &mut self.frontier,
-                direction.owner(&discarded.edge),
+                &discarded.owner,
                 FrontierReason::CallLimit,
                 discarded.edge.call_site_count,
             );
@@ -1292,6 +1528,13 @@ impl Expansion {
         // no fan-out, no expansion (#557). It ranks after every eligible edge, so no later
         // edge can need to expand a declaration admitted this way.
         let boundary = candidate.edge.boundary_reason == BoundaryReason::Dispatch;
+        if !self.enter_closure(request, source, &candidate)? {
+            if candidate.edge.boundary_reason == BoundaryReason::None {
+                candidate.edge.boundary_reason = BoundaryReason::NodeLimit;
+            }
+            self.edges.push(candidate.edge);
+            return Ok(());
+        }
         if let Some((id, key)) = candidate.target {
             if self.admitted.contains(&id) {
                 if direction == GraphDirection::Callees {
@@ -1308,7 +1551,7 @@ impl Expansion {
                 candidate.edge.boundary_reason = BoundaryReason::NodeLimit;
                 self.frontier.push(Frontier {
                     reason: FrontierReason::NodeLimit,
-                    node_id: direction.owner(&candidate.edge).to_owned(),
+                    node_id: candidate.owner,
                     call_id: Some(candidate.edge.call.id.clone()),
                     target_id: Some(id),
                     next_ordinal: None,
@@ -1334,6 +1577,9 @@ impl Expansion {
                     self.declared_only.insert(id);
                 } else {
                     candidate.edge.visit = Visit::New;
+                }
+                if direction == GraphDirection::Callers {
+                    self.leave_closure(request, source, self.nodes.len() - 1)?;
                 }
             }
         }
@@ -1462,6 +1708,11 @@ fn rank(class: &CallClass<'_>, call: &native::Call, source: &mut dyn GraphSource
 
 struct Candidate {
     rank: u8,
+    /// The inspected node, whose omissions count this call: a closure's function (#1855).
+    owner: String,
+    /// Whose calls rank together, in source order: the inspected function in a callee graph,
+    /// its closures' calls included, and the caller in a caller graph.
+    source: String,
     owner_depth: u64,
     owner_document: DocumentKey,
     group: Option<String>,
@@ -1475,7 +1726,7 @@ impl Candidate {
             self.rank,
             self.owner_depth,
             &self.owner_document,
-            &self.edge.from,
+            &self.source,
             &self.edge.call.document.path,
             self.edge.call.range.start,
             self.edge.call.range.end,
@@ -1506,7 +1757,12 @@ fn add_omission(frontier: &mut Vec<Frontier>, node_id: &str, reason: FrontierRea
     }
 }
 
-fn shortest_depths(nodes: &mut [GraphNode], edges: &[GraphEdge], direction: GraphDirection) {
+fn shortest_depths(
+    nodes: &mut [GraphNode],
+    edges: &[GraphEdge],
+    contains: &[Contains],
+    direction: GraphDirection,
+) {
     let mut depths = BTreeMap::from([(nodes[0].declaration.syntax_id.clone(), 0)]);
     loop {
         let mut changed = false;
@@ -1518,6 +1774,15 @@ fn shortest_depths(nodes: &mut [GraphNode], edges: &[GraphEdge], direction: Grap
             ) && depths.get(to).is_none_or(|depth| *depth > from + 1)
             {
                 depths.insert(to.to_owned(), from + 1);
+                changed = true;
+            }
+        }
+        // A contains step uses no level (#1855).
+        for (from, to) in contains.iter().map(|step| step_ends(step, direction)) {
+            if let Some(from) = depths.get(from).copied()
+                && depths.get(to).is_none_or(|depth| *depth > from)
+            {
+                depths.insert(to.to_owned(), from);
                 changed = true;
             }
         }
@@ -1550,6 +1815,7 @@ fn finish(
     defaults: Option<&DefaultProducers>,
     nodes: Vec<GraphNode>,
     edges: Vec<GraphEdge>,
+    contains: Vec<Contains>,
     mut frontier: Vec<Frontier>,
     filtered_hints: BTreeMap<String, BTreeSet<String>>,
 ) -> Result<GraphResult> {
@@ -1565,6 +1831,7 @@ fn finish(
         FrontierReason::Filtered => 3,
         FrontierReason::ResponseBytes => 4,
         FrontierReason::Evidence => 5,
+        FrontierReason::Closure => 6,
     };
     frontier.sort_by_key(|f| {
         (
@@ -1588,7 +1855,7 @@ fn finish(
             FrontierReason::CallLimit => omitted.call_limit += f.omitted_calls,
             FrontierReason::Filtered => omitted.filtered += f.omitted_calls,
             FrontierReason::ResponseBytes => omitted.response_bytes += f.omitted_calls,
-            FrontierReason::NodeLimit => {}
+            FrontierReason::NodeLimit | FrontierReason::Closure => {}
             FrontierReason::Evidence => *omitted.evidence.get_or_insert(0) += f.omitted_calls,
         }
     }
@@ -1611,7 +1878,7 @@ fn finish(
     }
     if frontier
         .iter()
-        .any(|f| f.reason != FrontierReason::Filtered)
+        .any(|f| !matches!(f.reason, FrontierReason::Filtered | FrontierReason::Closure))
     {
         hints.insert("rootSyntaxId".to_string());
     }
@@ -1636,7 +1903,7 @@ fn finish(
     let truncated = frontier.iter().any(|f| {
         !matches!(
             f.reason,
-            FrontierReason::Filtered | FrontierReason::Evidence
+            FrontierReason::Filtered | FrontierReason::Evidence | FrontierReason::Closure
         )
     });
     let mut semantic_projections = Vec::new();
@@ -1674,6 +1941,11 @@ fn finish(
     let partial = !semantic_projections.is_empty()
         || truncated
         || omitted.filtered > 0
+        // #1855: nothing says who runs a closure that no named function holds, or whose its
+        // calls are.
+        || frontier
+            .iter()
+            .any(|f| f.reason == FrontierReason::Closure)
         // #1687: an evidence cut counts by the sites it cuts. A zero-site cut (a node whose
         // own document lacks usable evidence, with no name-matched caller) leaves none
         // unproven; its frontier row still names the node.
@@ -1693,6 +1965,7 @@ fn finish(
         resolved_revision_id: request.revision_id.clone(),
         nodes,
         edges,
+        contains,
         frontier,
         coverage,
         provenance,

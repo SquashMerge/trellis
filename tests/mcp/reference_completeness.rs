@@ -783,6 +783,7 @@ async fn explore_relations_over_an_empty_index_are_not_complete() {
                 let completeness = &header["completeness"];
                 assert_eq!(completeness["status"], "partial", "{answer}");
                 assert_eq!(completeness["note"], "The index has no files.", "{answer}");
+                assert_eq!(completeness["truncated"], false, "{answer}");
                 if kind == "workspace" && paths == json!([]) {
                     assert_eq!(completeness, &classic["data"]["completeness"], "{answer}");
                 }

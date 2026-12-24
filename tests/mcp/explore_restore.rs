@@ -806,12 +806,20 @@ fn warnings(short: &Value, whole: &Value, found: &mut Vec<String>) {
         })
         .collect();
     let detail = &whole["meta"];
-    if given.contains_key("coverageIncomplete")
-        && ["endpoints", "rules", "metrics"]
-            .iter()
-            .any(|observed| detail[*observed].is_object())
-    {
+    // `meta.rules` alone is only the rules file that a declaration or a symbol names.
+    let observed = [
+        &detail["endpoints"],
+        &detail["metrics"],
+        &detail["rules"]["check"],
+    ]
+    .iter()
+    .any(|observed| observed.is_object());
+    if observed && given.contains_key("coverageIncomplete") {
         found.push("an observed section is not explained by observedOnly".to_owned());
+    }
+    // The rules of a symbol, or of a file that isn't indexed.
+    if whole["aspect"] == "rules" && !observed && given.contains_key("observedOnly") {
+        found.push("rules that nothing was checked for have observedOnly".to_owned());
     }
     for warning in detail["labels"]["warnings"].as_array().unwrap() {
         let code = if warning["message"] == EMPTY_INDEX {
@@ -896,6 +904,34 @@ fn warnings(short: &Value, whole: &Value, found: &mut Vec<String>) {
         != includes
     {
         found.push(format!("{includes} unverified includes, not {given:?}"));
+    }
+    let notes = native.map(|direction| {
+        let note = direction["completeness"]["note"].as_str();
+        note.unwrap_or_default().to_lowercase()
+    });
+    let left_out: u64 = notes
+        .iter()
+        .filter_map(|note| note.split_once(" in closures that no named function links"))
+        .map(|(before, _)| before.rsplit(' ').nth(1).unwrap().parse::<u64>().unwrap())
+        .sum();
+    if given.get("closureCallsLeftOut").map_or(0, number) != left_out {
+        found.push(format!("{left_out} closure calls left out, not {given:?}"));
+    }
+    let closure = notes
+        .iter()
+        .any(|note| note.contains("a closure has no name to call"));
+    if given.contains_key("closureTarget") != closure {
+        found.push(format!("a closure is the target: {closure}, not {given:?}"));
+    }
+    // A call list's truncation is the section's, or one of these codes says it.
+    let codes = ["closureCallsLeftOut", "closureTarget"];
+    let cut = !whole["page"]["nextOffset"].is_null()
+        || codes.iter().any(|code| given.contains_key(*code));
+    for direction in native.iter().filter(|direction| direction.is_object()) {
+        // A byte cut can end the two pages at different rows.
+        if short["page"] == whole["page"] && direction["completeness"]["truncated"] != cut {
+            found.push(format!("the list's truncation isn't {cut}: {given:?}"));
+        }
     }
     let uncounted = native.iter().any(|direction| {
         direction["completeness"]["note"]

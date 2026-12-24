@@ -224,6 +224,9 @@ paths = [
   # functions over shared records, no I/O. The query engine (re-exported at its old paths
   # in graph_query.rs) and storage's semantic reads (store/semantic_display.rs) share it.
   "src/call_selection.rs",
+  # Each closure's nearest named function (#1855), which the call graph and storage's
+  # outgoing calls go through. Pure over native records.
+  "src/closures.rs",
   # The class catalog's composition (S13): the persisted Catalog record, its limits and
   # per-file summaries, the ordered bounded composer, the complete-catalog plan and the fit
   # to the per-document budgets. Pure over model records and evidence_limits. Storage
