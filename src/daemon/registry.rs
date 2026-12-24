@@ -56,7 +56,6 @@ pub use selection::event_checkout;
 mod test_support;
 
 #[cfg(test)]
-#[cfg(test)]
 pub(crate) use runtime_cli::wait_for_request;
 #[cfg(test)]
 use runtime_cli::{cli_index_contention, cli_index_request};

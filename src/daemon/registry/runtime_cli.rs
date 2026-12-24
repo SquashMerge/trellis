@@ -54,15 +54,15 @@ impl CheckoutRuntime {
     pub fn cli_gc_run(&self) -> anyhow::Result<serde_json::Value> {
         let resources = self.resources()?;
         resources.store.verify_root()?;
-        // Hold the request until the runtime has closed.
+        // Hold the request until the runtime has closed and its worker has ended.
         #[cfg(all(feature = "test-support", unix))]
         if let Some(path) = std::env::var_os("TRELLIS_TEST_GC_RUN_SOCKET") {
             use std::io::Write;
             let _ = std::os::unix::net::UnixStream::connect(path)
                 .and_then(|mut hook| hook.write_all(b"G"));
-            resources
-                .scheduler
-                .wait_retired(crate::testing::HANG_BACKSTOP);
+            crate::testing::wait_until("the worker's end", || {
+                resources.scheduler.worker_ended_for_tests()
+            });
         }
         let report = resources.scheduler.run_gc_now(GC_RUN_WAIT)?;
         Ok(serde_json::to_value(report)?)

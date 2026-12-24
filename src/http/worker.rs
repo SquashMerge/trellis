@@ -157,6 +157,13 @@ impl DaemonState {
         *self.inbox.asleep.lock().unwrap()
     }
 
+    /// Whether the worker's loop has returned, after it closed the `gc --run` slot.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn worker_ended_for_tests(&self) -> bool {
+        self.inbox.ended.load(Ordering::Acquire)
+    }
+
     pub fn startup_error(&self) -> Option<String> {
         self.startup_error.lock().unwrap().clone()
     }
@@ -491,6 +498,9 @@ pub(super) struct WorkerInbox {
     /// While the worker is blocked with no wake pending: its deadline.
     #[cfg(feature = "test-support")]
     asleep: std::sync::Mutex<Option<Option<Instant>>>,
+    /// The worker's loop has returned.
+    #[cfg(feature = "test-support")]
+    ended: AtomicBool,
 }
 
 /// Who woke the worker. Only the optional diagnostics markers read it: the
@@ -705,7 +715,11 @@ impl DaemonState {
             .spawn(move || {
                 // Steps start async helpers (dependency indexing) on the daemon runtime.
                 let _runtime = runtime.enter();
-                worker_loop(weak, inbox)
+                #[cfg(feature = "test-support")]
+                let ended = inbox.clone();
+                worker_loop(weak, inbox);
+                #[cfg(feature = "test-support")]
+                ended.ended.store(true, Ordering::Release);
             });
         if let Err(error) = spawned {
             self.worker_started.store(false, Ordering::Release);

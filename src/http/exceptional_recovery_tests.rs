@@ -2290,7 +2290,6 @@ fn deferred_full_gate_clears_only_matching_explicit_registration() {
     ));
 }
 
-#[cfg(feature = "test-support")]
 /// #1889: a request that finishes just before its runtime closes is reported finished, and one
 /// still open after the close ends the wait.
 #[test]
@@ -2304,7 +2303,12 @@ fn a_request_wait_reads_the_close_before_the_row() {
         // Between this read and the wait's decision, the request finishes and the runtime closes.
         if std::mem::take(&mut first) {
             state.worker_step().unwrap();
-            state.request_retire(|_| true);
+            // The finished index started an architecture build, which briefly holds a lease.
+            state.await_architecture_idle_for_tests();
+            assert!(matches!(
+                state.request_retire(|_| true),
+                RetireOutcome::Requested
+            ));
             state.worker_step().unwrap();
             assert!(state.retired());
             assert_eq!(row.as_ref().unwrap().state, "queued");
@@ -2318,6 +2322,7 @@ fn a_request_wait_reads_the_close_before_the_row() {
     assert_eq!(error.to_string(), CLOSED_ACCEPTED);
 }
 
+#[cfg(feature = "test-support")]
 #[test]
 fn causal_watch_ack_follows_published_fifo_and_watch_status() {
     let (_tmp, store, state, options) = serving_queue_watch_fixture();
